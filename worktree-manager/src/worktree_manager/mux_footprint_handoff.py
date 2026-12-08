@@ -15,7 +15,10 @@ it. The profile's install-footprint selector decides which footprint serves:
   the bounded outgoing cutoff in ``visions/installer/README.md`` (replacement
   is kill by default, handoff only for one bounded attempt) and introduces no
   periodic resident retirement reaper (``CONTRIBUTING.md``). Its result is
-  reported, never a veto on the incoming activation;
+  reported, never a veto on the incoming activation. A ready but passive peer
+  is the other footprint's own successor mid-cutover and is left to that
+  owner; a draining peer is already leaving, so it is retired and this
+  attempt never undoes its drain;
 * an unselected footprint's resident daemon retires itself once the selected
   footprint's daemon is confirmed serving, so a daemon whose footprint was
   deselected without an activation still converges on one daemon. The
@@ -46,7 +49,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import signal
 import subprocess
 import sys
@@ -62,7 +64,7 @@ from agent_procutil import no_window_kwargs
 from zdd import routing
 from zdd.darwin_identity import native_identity
 from zdd.diagnostics import process_start_time, terminate_pid_if_identity
-from zdd.process_exit import open_process
+from zdd.process_exit import observe_original_exit, open_process
 
 from . import mux_daemon_cutover
 from .mux_file_lock import _try_lock_file_once, _unlock_file
@@ -99,6 +101,9 @@ class _State:
     #: Consecutive checks whose routed peer was alive but did not answer.
     unanswered: int = 0
     worker: threading.Thread | None = None
+    #: The daemon's footprint, classified once by its first check; its root is fixed for its life.
+    classified: bool = False
+    mine: tuple[str, Path] | None = None
 
 
 _STATES: weakref.WeakKeyDictionary[Any, _State] = weakref.WeakKeyDictionary()
@@ -201,8 +206,16 @@ def _is_me(process: dict[str, Any]) -> bool:
 
 
 def _alive(process: dict[str, Any]) -> bool:
-    birth = process_start_time(int(process["pid"]))
-    return birth is not None and (process.get("birth") is None or birth == process.get("birth"))
+    """Whether the recorded process still runs; one that exited but is not yet reaped does not."""
+    pid = int(process["pid"])
+    birth = process.get("birth") or process_start_time(pid)
+    if birth is None:
+        return False
+    try:
+        # An exited, unreaped process keeps its start time; only its exit proves it is gone.
+        return not observe_original_exit(pid, birth)
+    except (OSError, ValueError, NotImplementedError):
+        return process_start_time(pid) == birth
 
 
 def _valid_record(data: Any) -> bool:
@@ -407,7 +420,8 @@ def sync(runtime: Any, *, resident: bool) -> str:
     state = _STATES.setdefault(runtime, _State())
     if state.worker is not None and state.worker.is_alive():
         return "checking"
-    if classify(Path(runtime.root)) is None:
+    # Classification resolves paths, so only the worker does it; a cached negative needs no filesystem.
+    if state.classified and state.mine is None:
         return "not-applicable"
     if time.monotonic() < state.next_check:
         return "throttled"
@@ -441,7 +455,10 @@ def check(runtime: Any, *, resident: bool, now: float | None = None) -> str:
 
 
 def _check(runtime: Any, state: _State) -> str:
-    mine = classify(Path(runtime.root))
+    if not state.classified:
+        state.mine = classify(Path(runtime.root))
+        state.classified = True
+    mine = state.mine
     if mine is None:
         state.confirms = 0
         return "not-applicable"
@@ -489,8 +506,12 @@ def _selected_serving(root: Path, deadline: float) -> bool:
 
 
 def _command_line(pid: int, timeout: float) -> list[str]:
-    """``pid``'s command-line tokens from one native probe bounded by ``timeout``; empty when unknown."""
-    if os.name == "nt":
+    """``pid``'s argv from one native probe bounded by ``timeout``; empty when it cannot be read exactly.
+
+    Each argument keeps its embedded spaces and quotes, so a ``--root`` that
+    contains them still compares as one path.
+    """
+    if sys.platform == "win32":
         argv = [
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
             f'(Get-CimInstance Win32_Process -Filter "ProcessId={pid}").CommandLine',
@@ -499,26 +520,98 @@ def _command_line(pid: int, timeout: float) -> list[str]:
             argv, capture_output=True, text=True, timeout=timeout, check=False, **no_window_kwargs(),
         )
         text = (out.stdout or "").strip()
-        return shlex.split(text, posix=False) if text else []
-    proc = Path(f"/proc/{pid}/cmdline")
-    if proc.is_file():
-        return [part for part in proc.read_text("utf-8").split("\0") if part]
-    out = subprocess.run(  # noqa: S603
-        ["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=timeout,
-        check=False, env=mux_daemon_cutover._ps_env_without_width_override(), **no_window_kwargs(),
-    )
-    text = (out.stdout or "").strip()
-    return shlex.split(text) if text else []
+        return _windows_argv(text) if text else []
+    if sys.platform == "linux":
+        try:
+            parts = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except FileNotFoundError:
+            return []
+        if parts and not parts[-1]:
+            parts.pop()  # The terminator after the last argument.
+        return [os.fsdecode(part) for part in parts]
+    if sys.platform == "darwin":
+        payload = _darwin_procargs(pid)
+        return [] if payload is None else _procargs_argv(payload)
+    return []
+
+
+def _windows_argv(command_line: str) -> list[str]:
+    """Split a Windows command line as the C runtime does when it builds a process's argv."""
+    import ctypes
+    from ctypes import wintypes
+
+    windll: Any = ctypes
+    shell32 = windll.WinDLL("shell32", use_last_error=True)
+    kernel32 = windll.WinDLL("kernel32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    count = ctypes.c_int(0)
+    argv = shell32.CommandLineToArgvW(command_line, ctypes.byref(count))
+    if not argv:
+        raise OSError(windll.get_last_error(), "CommandLineToArgvW failed")
+    try:
+        return [str(argv[index]) for index in range(count.value)]
+    finally:
+        kernel32.LocalFree(argv)
+
+
+def _darwin_procargs(pid: int) -> bytes | None:
+    """``pid``'s bounded ``KERN_PROCARGS2`` payload, or ``None`` when it cannot be read."""
+    import ctypes
+
+    try:
+        query = ctypes.CDLL(None, use_errno=True).sysctl
+        query.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        query.restype = ctypes.c_int
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, exact PID
+        size = ctypes.c_size_t()
+        if query(mib, 3, None, ctypes.byref(size), None, 0) != 0 or not 4 < size.value <= 1 << 20:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        if query(mib, 3, buffer, ctypes.byref(size), None, 0) != 0 or not 4 < size.value <= len(buffer):
+            return None
+        return buffer.raw[:size.value]
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _procargs_argv(payload: bytes) -> list[str]:
+    """The argv in a ``KERN_PROCARGS2`` payload: argc, the exec path, padding, then argc arguments.
+
+    The environment strings that follow the arguments are never read. A
+    truncated or malformed payload yields no arguments.
+    """
+    if len(payload) < 4:
+        return []
+    argc = int.from_bytes(payload[:4], sys.byteorder, signed=True)
+    if not 0 < argc <= 4096:
+        return []
+    executable, separator, remaining = payload[4:].partition(b"\0")
+    if not executable or not separator:
+        return []
+    remaining = remaining.lstrip(b"\0")
+    arguments: list[str] = []
+    for _ in range(argc):
+        argument, separator, remaining = remaining.partition(b"\0")
+        if not separator:
+            return []
+        arguments.append(os.fsdecode(argument))
+    return arguments
 
 
 def _is_target_daemon(pid: int, root: Path, *, timeout: float) -> bool:
     """Whether ``pid`` runs ``worktree_manager mux-daemon run`` bound to ``root``, in any root spelling."""
-    tokens = [token.strip("\"'") for token in _command_line(pid, timeout)]
+    tokens = _command_line(pid, timeout)
     if not mux_daemon_cutover._is_mux_daemon_cmdline(" ".join(tokens)):
         return False
     for token in tokens:
         if token.startswith("--root="):
-            return _same(Path(token.split("=", 1)[1].strip("\"'")).expanduser(), root)
+            return _same(Path(token.split("=", 1)[1]).expanduser(), root)
     return _same(default_root(), root)
 
 
@@ -614,18 +707,22 @@ def _cancel(target: dict[str, Any], root: Path, sent: bool, deadline: float) -> 
     return _restore(target, root, "selection-changed", timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
 
 
-def _retire(target: dict[str, Any], root: Path, footprint: str, deadline: float) -> str:
+def _retire(
+    target: dict[str, Any], root: Path, footprint: str, deadline: float, *, owns_drain: bool = True,
+) -> str:
     """One bounded drain, then shutdown, else an identity-scoped force-stop of the recorded target.
 
     Every step runs on the budget left before ``deadline``, minus a reserve
-    that lets a cancelled or unproven attempt restore its drain in time.
+    that lets a cancelled or unproven attempt restore its drain in time. A
+    target that was already draining (its own self-retirement) is never
+    undrained by this attempt, which does not own that drain.
     """
     work = deadline - _RESTORE_RESERVE_S
     sent = drained = False
     drain_s = min(RETIRE_DRAIN_S, max(0.0, _remaining(work)) / 3)
     try:
         client = _client(target, root, timeout=_remaining(work, drain_s + _REQUEST_TIMEOUT_S))
-        sent = True
+        sent = owns_drain
         # Not ControlClient.drain(): that adopts a successor routed in the *same* root.
         result = client._request(
             mux_daemon_cutover.drain_kind(), {"timeout": drain_s, "poll": 0.05, "force": False},
@@ -686,8 +783,9 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
     }
     report: dict[str, Any] = {"pid": endpoint.pid, "footprint": other}
     status = _health(target, other_root, timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
-    if status is not None and status.get("active") is False:
+    if status is not None and status.get("status") == "ready" and status.get("active") is False:
         # A passive peer is the other footprint's own successor mid-cutover; leave it to that owner.
+        # A draining peer also reports inactive, but it is already leaving: retire it within the deadline.
         return {**report, "outcome": "other-passive"}
     if not _selected_serving(root, min(deadline, time.monotonic() + SERVING_WAIT_S)):
         # The outgoing daemon may be the only one serving; its own self-retirement converges later.
@@ -702,4 +800,5 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
             return {**report, "outcome": "busy"}
         if not _write_record({"owner": _me(), "target": target}):
             return {**report, "outcome": "retire-failed"}
-        return {**report, "outcome": _retire(target, other_root, footprint, deadline)}
+        owns_drain = status is None or status.get("status") != "draining"
+        return {**report, "outcome": _retire(target, other_root, footprint, deadline, owns_drain=owns_drain)}

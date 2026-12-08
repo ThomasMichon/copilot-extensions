@@ -22,6 +22,7 @@ from worktree_manager import mux_daemon_cutover as mdc
 from worktree_manager import mux_footprint_handoff as handoff
 from worktree_manager.mux_file_lock import _try_lock_file_once, _unlock_file
 from zdd.diagnostics import process_start_time
+from zdd.process_exit import observe_original_exit
 
 # Pids no real process holds; a fake peer's liveness comes only from the ``serving`` fixture.
 LEGACY_PID = 999_901
@@ -37,6 +38,7 @@ class _Peer(_FakeMuxDaemon):
     def __init__(self, pid: int, **kwargs: Any) -> None:
         super().__init__(pid, **kwargs)
         self.active: bool | None = None  # None: an older daemon that omits ``active``.
+        self.reaped = True  # False: exited, but its start time stays readable until its parent reaps it.
         self.faults: dict[str, str] = {}  # kind -> "fail" (before effect) | "lose" (after effect)
         self.hooks: dict[str, Callable[[], object]] = {}  # kind -> callable run before handling
 
@@ -111,16 +113,24 @@ class _Serving:
 
 @pytest.fixture
 def serving(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Serving]:
-    """A fake peer's liveness comes only from this fixture."""
+    """A fake peer's liveness comes only from this fixture; real processes keep their native identity."""
     start = _Serving()
+    observe = observe_original_exit
 
     def start_time(pid: int) -> str | None:
-        if pid == os.getpid():
-            return process_start_time(pid)
         peer = start.peers.get(pid)
-        return f"birth-{pid}" if peer is not None and peer.alive else None
+        if peer is None:
+            return process_start_time(pid)
+        return f"birth-{pid}" if peer.alive or not peer.reaped else None
+
+    def exited(pid: int, birth: str) -> bool:
+        peer = start.peers.get(pid)
+        if peer is None:
+            return observe(pid, birth)
+        return not peer.alive or birth != f"birth-{pid}"
 
     monkeypatch.setattr(handoff, "process_start_time", start_time)
+    monkeypatch.setattr(handoff, "observe_original_exit", exited)
     monkeypatch.setattr(handoff, "_MY_BIRTH", [])
     yield start
     for daemon in start.peers.values():
@@ -256,6 +266,47 @@ def test_an_unprovable_force_stop_is_reported_and_leaves_the_peer_serving(
     assert _record() is None
 
 
+@pytest.mark.parametrize("fault", [None, "busy"])
+def test_an_exited_but_unreaped_outgoing_daemon_counts_as_gone(
+    fault: str | None, profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    # Its start time stays readable until its parent reaps it; only its exit proves it gone.
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.reaped = False
+    _incoming(serving, profile[handoff.NEW])
+    if fault == "busy":
+        legacy.busy.set()
+
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)
+
+    assert result["outcome"] == ("retired" if fault is None else "force-stopped")
+    assert not legacy.alive and getattr(handoff, "process_start_time")(LEGACY_PID) == f"birth-{LEGACY_PID}"
+    assert _record() is None
+
+
+@pytest.mark.parametrize("case", ["idle", "busy", "unproven"])
+def test_a_self_retiring_outgoing_daemon_is_retired_without_undoing_its_drain(
+    case: str, profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    # A draining daemon also reports inactive, but it is leaving rather than a passive successor.
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.draining = True
+    legacy.active = False
+    _incoming(serving, profile[handoff.NEW])
+    if case != "idle":
+        legacy.busy.set()
+    force.proven = case != "unproven"
+
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)
+
+    expected = {"idle": "retired", "busy": "force-stopped", "unproven": "cleanup-unproven"}[case]
+    assert result == {"outcome": expected, "pid": LEGACY_PID, "footprint": handoff.LEGACY}
+    assert legacy.draining and legacy.alive == (case == "unproven")
+    assert _record() is None
+
+
 def test_a_selector_reversal_during_the_drain_cancels_retirement(
     profile: Roots, serving: _Serving, force: SimpleNamespace,
 ) -> None:
@@ -337,8 +388,9 @@ def test_slow_steps_stay_within_the_one_retirement_deadline(
     assert force.calls == [] and _untouched(legacy) and _record() is None
 
 
-def test_the_identity_probe_matches_only_a_mux_daemon_bound_to_the_root(tmp_path: Path) -> None:
-    root = tmp_path / "root"
+@pytest.mark.parametrize("name", ["root", "a b root", "o'brien", "o'brien root"])
+def test_the_identity_probe_matches_only_a_mux_daemon_bound_to_the_root(name: str, tmp_path: Path) -> None:
+    root = tmp_path / name
     root.mkdir()
     child = subprocess.Popen([
         sys.executable, "-c", "import time;time.sleep(60)",
@@ -354,6 +406,24 @@ def test_the_identity_probe_matches_only_a_mux_daemon_bound_to_the_root(tmp_path
     finally:
         child.kill()
         child.wait(timeout=10)
+
+
+def _procargs(argc: int, body: bytes) -> bytes:
+    return argc.to_bytes(4, sys.byteorder, signed=True) + body
+
+
+def test_a_procargs_payload_yields_the_exact_argv_and_never_the_environment() -> None:
+    arguments = [b"python", b"--root=/a b root", b"o'brien"]
+    body = b"/usr/bin/python3\0\0\0\0" + b"\0".join(arguments) + b"\0"
+
+    assert handoff._procargs_argv(_procargs(3, body + b"HOME=/h\0PATH=/p\0")) == [
+        "python", "--root=/a b root", "o'brien",
+    ]
+    assert handoff._procargs_argv(_procargs(3, body[:-1])) == []  # Truncated inside the last argument.
+    assert handoff._procargs_argv(_procargs(4, body)) == []  # Fewer arguments than argc.
+    assert handoff._procargs_argv(_procargs(0, body)) == []
+    assert handoff._procargs_argv(_procargs(1, b"\0\0python\0")) == []  # No executable path.
+    assert handoff._procargs_argv(b"\0\0") == []
 
 
 @pytest.mark.parametrize("case", ["not-selected", "invalid-selector", "custom-root", "no-other"])
@@ -421,6 +491,30 @@ def test_a_drain_orphaned_by_a_vanished_owner_is_restored_by_a_resident(
 
     assert handoff.check(runtime, resident=True, now=0.0) == "restored-other"
     assert _untouched(legacy) and _record() is None
+
+
+def test_an_owner_that_exited_but_is_not_yet_reaped_has_vanished(profile: Roots, serving: _Serving) -> None:
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.draining = True
+    child = subprocess.Popen([sys.executable, "-c", "pass"], **no_window_kwargs())
+    try:
+        birth = process_start_time(child.pid)
+        assert birth is not None
+        owner = {"pid": child.pid, "birth": birth}
+        deadline = time.monotonic() + 10.0
+        while handoff._alive(owner):
+            assert time.monotonic() < deadline, "the child never exited"
+            time.sleep(0.05)
+        if sys.platform != "darwin":
+            assert process_start_time(child.pid) == birth  # Still readable: nothing reaped it yet.
+        _write_record(owner, legacy, handoff.LEGACY)
+        runtime = _runtime(profile[handoff.NEW])
+
+        assert handoff.check(runtime, resident=True, now=0.0) == "restored-other"
+        assert _untouched(legacy) and _record() is None
+    finally:
+        child.wait(timeout=10)
 
 
 def test_a_failed_restore_stays_recorded_until_a_resident_restores_it(
@@ -523,6 +617,32 @@ def test_resident_handoff_is_inert_outside_its_scope(
     assert action == ("inactive" if case in {"not-resident", "passive"} else "not-applicable")
     time.sleep(0.1)
     assert _untouched(legacy) and not runtime.retire_requested
+
+
+def test_a_daemon_classifies_its_root_once_and_only_off_the_work_loop(
+    profile: Roots, serving: _Serving, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _select("legacy")
+    classified: list[Path] = []
+    classify = handoff.classify
+
+    def counted(root: Path) -> tuple[str, Path] | None:
+        classified.append(root)
+        return classify(root)
+
+    monkeypatch.setattr(handoff, "classify", counted)
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    runtimes = {"custom": _runtime(custom), "new": _runtime(profile[handoff.NEW])}
+    for runtime in runtimes.values():
+        assert handoff.sync(runtime, resident=True) == "started"
+        _settle(runtime)
+    assert len(classified) == 2
+
+    assert handoff.sync(runtimes["custom"], resident=True) == "not-applicable"
+    assert handoff.sync(runtimes["new"], resident=True) == "throttled"
+    assert handoff.check(runtimes["new"], resident=True, now=time.monotonic() + 3600.0) == "no-other"
+    assert len(classified) == 2
 
 
 @pytest.mark.parametrize("during", ["first-health", "final-health"])
