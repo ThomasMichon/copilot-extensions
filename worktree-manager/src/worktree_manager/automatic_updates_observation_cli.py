@@ -1,4 +1,4 @@
-"""Read-only public projection of the executing Manager's update contract."""
+"""Public discovery and explicitly selected automatic-update receivers."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from .automatic_updates_policy import PolicyError, load_policy
 from .self_install import default_root
 
 SCHEMA = "copilot-extensions.automatic-update-observation"
+WORKER_CAPABILITY = "windows-automatic-worker-receiver-v1"
 
 
 def capabilities() -> dict[str, object]:
@@ -23,6 +24,7 @@ def capabilities() -> dict[str, object]:
         "capabilities": [
             "ownership-v1", "automatic-trigger-receiver-v1", "unattended-receiver-v1",
             QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY,
+            *([WORKER_CAPABILITY] if sys.platform == "win32" else []),
         ],
         "automatic_triggers": ["manager", "external", "legacy-agent-machines"],
     }
@@ -38,7 +40,17 @@ def main(argv: list[str]) -> int:
     ownership = commands.add_parser("ownership", allow_abbrev=False)
     ownership.add_argument("--root", type=Path)
     ownership.add_argument("--json", action="store_true")
+    for action in ("ensure", "run"):
+        worker = commands.add_parser(action, allow_abbrev=False)
+        worker.add_argument("--root", type=Path)
+        worker.add_argument("--json", action="store_true")
+        if action == "run":
+            worker.add_argument("--standby", type=_standby, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.action in ("ensure", "run"):
+        from .automatic_updates_worker_cli import execute
+
+        return execute(args)
     result = capabilities()
     if args.action == "ownership":
         root = (args.root or default_root()).expanduser().absolute()
@@ -53,3 +65,9 @@ def main(argv: list[str]) -> int:
             return 1
     print(json.dumps(result, sort_keys=True, indent=None if args.json else 2))
     return 0
+
+
+def _standby(value: str) -> str:
+    if len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
+        raise argparse.ArgumentTypeError("standby identity must be 32 lowercase hexadecimal characters")
+    return value

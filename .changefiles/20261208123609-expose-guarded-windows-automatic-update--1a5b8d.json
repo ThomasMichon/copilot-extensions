@@ -1,0 +1,9 @@
+{
+  "comment": "Expose guarded Windows automatic-update worker startup receivers without enabling enrollment.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
