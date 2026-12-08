@@ -154,12 +154,11 @@ def _rule_dirs(plugin_root: Path) -> list[Path]:
     return [plugin_root / entry for entry in entries]
 
 
-def always_apply_rules(plugin_root: Path) -> list[tuple[Path, str]]:
-    """Return the path and body of every always-on plugin rule
-    (``rules/*.mdc`` whose frontmatter sets ``alwaysApply: true``) the plugin
-    ships. A disabled-by-default rule is not ambient, and frontmatter such as
-    the description is not shown as guidance, so neither is included."""
-    rules: list[tuple[Path, str]] = []
+def plugin_rule_files(plugin_root: Path) -> list[Path]:
+    """Return every ``*.mdc`` rule file in the plugin's rule directories: the
+    manifest's ``rules`` paths, or ``rules/`` when the manifest declares none.
+    Directories outside the plugin root are ignored."""
+    files: list[Path] = []
     plugin_root_resolved = plugin_root.resolve()
     for rule_dir in _rule_dirs(plugin_root):
         try:
@@ -170,17 +169,27 @@ def always_apply_rules(plugin_root: Path) -> list[tuple[Path, str]]:
             continue
         if not resolved_dir.is_dir():
             continue
-        for rule in sorted(resolved_dir.glob("*.mdc")):
-            try:
-                text = rule.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            parsed = _split_frontmatter(text)
-            if parsed is None:
-                continue
-            frontmatter, body = parsed
-            if any(_ALWAYS_APPLY_TRUE.fullmatch(line) for line in frontmatter):
-                rules.append((rule, body))
+        files.extend(sorted(resolved_dir.glob("*.mdc")))
+    return files
+
+
+def always_apply_rules(plugin_root: Path) -> list[tuple[Path, str]]:
+    """Return the path and body of every always-on plugin rule (a rule file
+    from ``plugin_rule_files`` whose frontmatter sets ``alwaysApply: true``) the plugin
+    ships. A disabled-by-default rule is not ambient, and frontmatter such as
+    the description is not shown as guidance, so neither is included."""
+    rules: list[tuple[Path, str]] = []
+    for rule in plugin_rule_files(plugin_root):
+        try:
+            text = rule.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        parsed = _split_frontmatter(text)
+        if parsed is None:
+            continue
+        frontmatter, body = parsed
+        if any(_ALWAYS_APPLY_TRUE.fullmatch(line) for line in frontmatter):
+            rules.append((rule, body))
     return rules
 
 
