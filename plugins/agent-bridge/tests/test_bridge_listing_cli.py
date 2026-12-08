@@ -92,15 +92,22 @@ def test_verb_local_project_overrides_cwd_for_show_and_potential_targets(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     calls: list[tuple[str, dict[str, Any]]] = []
+
+    def resolve_bridge(target: str, **scope: Any) -> dict[str, Any]:
+        calls.append(("show", scope))
+        return {"bridge": {}, "complete": True}
+
+    def list_potential_targets(**scope: Any) -> dict[str, Any]:
+        calls.append(("targets", scope))
+        return {"targets": [], "complete": True}
+
     monkeypatch.setattr(cli, "_sender_repo", lambda: cli._PROJECT_OVERRIDE or "cwd-project")
     monkeypatch.setattr(
         cli,
         "_get_client",
         lambda **_kwargs: SimpleNamespace(
-            resolve_bridge=lambda target, **scope: calls.append(("show", scope))
-            or {"bridge": {}, "complete": True},
-            list_potential_targets=lambda **scope: calls.append(("targets", scope))
-            or {"targets": [], "complete": True},
+            resolve_bridge=resolve_bridge,
+            list_potential_targets=list_potential_targets,
         ),
     )
     cli.main(["show", "native-a", "--project", "other", "--json"])
