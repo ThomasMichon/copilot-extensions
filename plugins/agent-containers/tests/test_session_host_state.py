@@ -100,16 +100,91 @@ def test_pinned_removed_container_is_missing_on_that_engine(capsys: pytest.Captu
     assert reply["running"] is False and reply["engine_id"] == "ENGINE-1"
 
 
-@pytest.mark.parametrize("engines", [["ENGINE-1", "ENGINE-2"], ["ENGINE-1", None],
-                                     [None, "ENGINE-1"]])
-def test_an_engine_change_across_the_query_fails_it(engines: list[str | None]) -> None:
+def test_an_engine_change_across_the_query_fails_it() -> None:
     with (
-        patch.object(session_host_state, "_engine_id", side_effect=engines),
+        patch.object(session_host_state, "_engine_id", side_effect=["ENGINE-1", "ENGINE-2"]),
         patch("agent_containers.lifecycle._docker",
               _docker(_completed(0, json.dumps([_doc()])))),
         pytest.raises(RuntimeError, match="engine changed"),
     ):
         session_host_state.run(_args(FULL_ID), _Drivers(), object())
+
+
+@pytest.mark.parametrize("engines", [["ENGINE-1", None], [None]])
+def test_an_unanswered_engine_read_omits_engine_id_and_keeps_the_reply(
+    capsys: pytest.CaptureFixture[str], engines: list[str | None],
+) -> None:
+    # A first read that did not answer skips the second: no bracket is possible.
+    with (
+        patch.object(session_host_state, "_engine_id", side_effect=engines) as read,
+        patch("agent_containers.lifecycle._docker",
+              _docker(_completed(0, json.dumps([_doc()])))),
+    ):
+        reply = _run(capsys, _args(FULL_ID))
+    assert read.call_count == len(engines)
+    assert "engine_id" not in reply
+    assert reply["container_id"] == FULL_ID and reply["running"] is True
+
+
+class _SlowDocker:
+    """``subprocess.run`` on a fake clock: ``info`` answers after ``info_delays``
+    seconds each (``None`` hangs until killed at its timeout), ``inspect`` after
+    ``inspect_delay``."""
+
+    def __init__(self, info_delays: list[float | None], inspect_delay: float) -> None:
+        self.now = 0.0
+        self.info_delays = info_delays
+        self.inspect_delay = inspect_delay
+        self.info_timeouts: list[float] = []
+        self.info_elapsed = 0.0
+
+    def clock(self) -> float:
+        return self.now
+
+    def run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        timeout = float(kwargs["timeout"])
+        if argv[1] == "info":
+            self.info_timeouts.append(timeout)
+            delay = self.info_delays.pop(0)
+            spent = timeout if delay is None or delay > timeout else delay
+            self.now += spent
+            self.info_elapsed += spent
+            if spent == timeout:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return _completed(0, "ENGINE-1\n")
+        assert argv[1] == "inspect" and timeout >= self.inspect_delay
+        self.now += self.inspect_delay
+        return _completed(0, json.dumps([_doc()]))
+
+
+# ContainerTransport.is_running() stops waiting for the provider after 45 s;
+# leave room for interpreter start-up and configuration. No runtime-driver
+# fleet is configured here, so discovery adds nothing.
+_BRIDGE_PROVIDER_DEADLINE_S = 45.0
+_START_UP_ALLOWANCE_S = 10.0
+
+
+@pytest.mark.parametrize(("info_delays", "reads", "engine"), [
+    ([None], 1, None),            # the first read hangs: the second is not attempted
+    ([3.9], 1, None),             # a slow answer leaves too little for the second read
+    ([1.0, None], 2, None),       # the second read hangs within what is left
+    ([0.2, 0.2], 2, "ENGINE-1"),  # prompt reads still bracket the inspect
+])
+def test_a_slow_docker_info_still_returns_the_inspect_result_in_time(
+    capsys: pytest.CaptureFixture[str], info_delays: list[float | None], reads: int,
+    engine: str | None,
+) -> None:
+    docker = _SlowDocker(info_delays, inspect_delay=session_host_state._INSPECT_TIMEOUT_S)
+    with (
+        patch.object(session_host_state, "_clock", docker.clock),
+        patch("agent_containers.lifecycle.subprocess.run", docker.run),
+    ):
+        reply = _run(capsys, _args(FULL_ID))
+    assert reply["container_id"] == FULL_ID and reply["running"] is True
+    assert reply["status"] == "running" and reply.get("engine_id") == engine
+    assert len(docker.info_timeouts) == reads
+    assert docker.info_elapsed <= session_host_state._ENGINE_ID_BUDGET_S
+    assert docker.now <= _BRIDGE_PROVIDER_DEADLINE_S - _START_UP_ALLOWANCE_S
 
 
 @pytest.mark.parametrize("inspect", [
@@ -188,6 +263,7 @@ def test_an_unreadable_engine_id_is_omitted(capsys: pytest.CaptureFixture[str]) 
     (_completed(0, ""), None),
     (_completed(0, "two words"), None),
     (RuntimeError("docker missing"), None),
+    (PermissionError("not executable"), None),
 ])
 def test_engine_id_reads_only_a_well_formed_id(
     result: subprocess.CompletedProcess[str] | Exception, expected: str | None,
