@@ -30,6 +30,11 @@ updates remain independent of automatic consent. The admission adapter serialize
 both under the installation's update transaction.
 Startup and ensure return successfully without starting a worker for a valid
 disabled or external-owner policy; malformed policy remains an error.
+Slot inspection accepts the current wheel-installed application layout
+(`application.json` and a nested `.venv`) and the historical direct-slot
+environment with retained payload sources. Current application slots do not
+need `payload/src`. Running identity names the outer immutable generation,
+including when the interpreter prefix is its nested environment.
 
 No automatic-update flag is added to ordinary callers in this provider layer.
 The existing update event adapter accepts optional trigger/origin arguments while
@@ -48,6 +53,14 @@ Healthy worker polling reuses immutable-slot validation while the selector's
 file identity and metadata are unchanged. Selection observation runs off the
 health-server event loop; selector changes invalidate the cache. Actual command
 launch and handover still perform full selected-slot validation independently.
+
+An unconfirmed successor-launch failure retains its native process/error custody
+and original instance receipt. Its diagnostic pointer survives worker resumption;
+another replacement is refused until the recorded native identity is gone and
+the existing instance owner confirms settlement. Missing identity remains
+unknown, not permission to guess a PID or retry a launch. The exact-instance
+settlement observation is non-terminating and bounded; this adds no cleanup
+daemon or manual-installer veto.
 
 ## Validation scope
 

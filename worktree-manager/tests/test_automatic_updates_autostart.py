@@ -44,6 +44,83 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
+def application_installation(installation: Path) -> Path:
+    slot = startup.completed_slot(installation)
+    environment = slot / ".venv"
+    environment.mkdir()
+    for name in ("pyvenv.cfg", "bin", "Scripts"):
+        (slot / name).replace(environment / name)
+    for name in (
+        "payload/pyproject.toml", "payload/src/worktree_manager/__init__.py",
+        "payload/src/worktree_manager/__main__.py",
+    ):
+        (slot / name).unlink()
+    package_root = (
+        environment / "Lib" if os.name == "nt"
+        else environment / f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
+    )
+    package = package_root / "site-packages/worktree_manager/__init__.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("", encoding="utf-8")
+    (slot / "application.json").write_text('{"name":"worktree-manager"}', encoding="utf-8")
+    return installation
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_application_slot_uses_nested_environment_without_payload_sources(
+    application_installation: Path, windows: bool,
+) -> None:
+    slot = application_installation / "versions/0.1.0-dev97"
+    assert startup.completed_slot(application_installation) == slot
+    command = startup.retained_command(application_installation, ["update"], windows=windows)
+    assert command[0] == str(slot / ".venv" / ("Scripts/python.exe" if windows else "bin/python"))
+    assert command[6] == str(slot / ".runtime-bootstrap/runtime_launcher.py")
+    assert not (slot / "payload/pyproject.toml").exists()
+
+
+def test_application_startup_registration_uses_completed_nested_slot(
+    application_installation: Path, linux: LinuxCalls,
+) -> None:
+    result = autostart.register_autostart(application_installation)
+    assert result["registered"] is True
+    assert result["activation"] == "pending"
+
+
+def test_native_owner_recognizes_retained_nested_application_worker(
+    application_installation: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = application_installation
+    pid = os.getpid()
+    group = f"/user.slice/{startup.installation_name(root)}.service"
+    command = startup.retained_command(
+        root, ["automatic-updates", "run", "--root", str(root)], windows=False,
+    )
+    monkeypatch.setattr(
+        startup, "process_snapshot", lambda requested: (100, 1, tuple(command), (group,)),
+    )
+    assert startup.systemd_process_owner(root, pid, group)
+
+
+def test_source_profile_repair_generation_uses_the_canonical_outer_slot(
+    application_installation: Path,
+) -> None:
+    root = application_installation
+    version = f"0.1.0-dev97+source.{'a' * 64}.{'b' * 16}.profile.{'c' * 16}.repair.{'d' * 32}"
+    old = root / "versions/0.1.0-dev97"
+    slot = old.with_name(version)
+    old.rename(slot)
+    marker = slot / ".install-complete.json"
+    completion = json.loads(marker.read_text(encoding="utf-8"))
+    completion["version"] = version
+    marker.write_text(json.dumps(completion), encoding="utf-8")
+    (root / "current-version").write_text(version + "\n", encoding="utf-8")
+    assert startup.completed_slot(root) == slot
+    assert startup.retained_command(root, ["update"], windows=False)[0] == str(
+        slot / ".venv/bin/python"
+    )
+
+
+@pytest.fixture
 def linux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[tuple[str, ...]]:
     monkeypatch.setattr(autostart, "_platform", lambda: "linux")
     monkeypatch.setattr(autostart, "_unit_path", lambda name: tmp_path / "units" / f"{name}.service")

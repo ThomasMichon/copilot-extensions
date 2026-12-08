@@ -16,8 +16,8 @@ from typing import Any
 
 from agent_procutil import DaemonSpawnError
 from agent_procutil.daemon_broker import WindowsDaemonProcess
-from agent_procutil.daemon_instances import admit_daemon_instance
-from agent_procutil._daemon_instance_identity import birth_identity
+from agent_procutil.daemon_instances import DaemonInstanceReceipt, admit_daemon_instance, cleanup_instance
+from agent_procutil._daemon_instance_identity import birth_identity, identity_state
 from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
 from . import automatic_updates_process as process
@@ -45,8 +45,9 @@ class Worker:
         }
         self.restart_after = 0.0
         self.stop_requested = asyncio.Event()
-        self._native_candidate: subprocess.Popen[bytes] | WindowsDaemonProcess | None = None
+        self._replacement_candidate: subprocess.Popen[bytes] | WindowsDaemonProcess | None = None
         self._selection: tuple[tuple[int, ...], str] | None = None
+        self._failed_launch: DaemonSpawnError | None = None
 
     def request_stop(self) -> None:
         self.snapshot["stop_requested"] = True
@@ -74,6 +75,11 @@ class Worker:
             if type(value) is not int or (key == "failures" and value < 0):
                 raise PolicyError(f"invalid saved maintenance schedule field: {key}")
             self.snapshot[key] = value
+        if "unsettled_launch" in previous:
+            pending = previous["unsettled_launch"]
+            if not isinstance(pending, dict):
+                raise PolicyError("invalid saved maintenance launch custody")
+            self.snapshot["unsettled_launch"] = dict(pending)
 
     async def health(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -199,10 +205,52 @@ class Worker:
         if previous is not None:
             self.resume_schedule(previous)
 
+    def _retain_failed_launch(self, failure: DaemonSpawnError) -> None:
+        self._failed_launch = failure
+        receipt = getattr(failure, "instance_receipt", None)
+        identity = failure.process_identity
+        self.snapshot["unsettled_launch"] = {
+            "instance_id": receipt.instance_id if isinstance(receipt, DaemonInstanceReceipt) else None,
+            "registry_root": str(receipt.registry_root) if isinstance(receipt, DaemonInstanceReceipt) else None,
+            "pid": identity[0] if identity is not None else None,
+            "birth": identity[1] if identity is not None else None,
+        }
+
+    def _failed_launch_is_settled(self) -> bool:
+        pending = self.snapshot.get("unsettled_launch")
+        if pending is None:
+            return True
+        try:
+            child = getattr(self._failed_launch, "process", None)
+            if child is not None and child.poll() is None:
+                return False
+            pid, birth = pending.get("pid"), pending.get("birth")
+            instance, registry = pending.get("instance_id"), pending.get("registry_root")
+            if (
+                type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth
+                or not isinstance(instance, str) or not isinstance(registry, str)
+                or identity_state(pid, birth) != "dead"
+            ):
+                return False
+            result = cleanup_instance(
+                DaemonInstanceReceipt(instance, Path(registry)),
+                terminate=False, runtime_root=self.root, deadline=time.monotonic() + 1,
+            )
+            if result.status != "settled":
+                return False
+        except (OSError, ValueError, TypeError, KeyError):
+            log.warning("failed-launch custody remains unconfirmed", exc_info=True)
+            return False
+        return True
+
     async def handover(self, *, native_restart: bool = False) -> bool:
         """Qualify a standby before releasing scheduling custody; recover on failure."""
-        if native_restart and self._native_candidate is not None and self._native_candidate.poll() is None:
-            return self._defer_replacement("previous native successor qualification remains unsettled")
+        if not await asyncio.to_thread(self._failed_launch_is_settled):
+            return self._defer_replacement("failed launch cleanup remains unsettled; retaining original custody")
+        self._failed_launch = None
+        self.snapshot.pop("unsettled_launch", None)
+        if self._replacement_candidate is not None and self._replacement_candidate.poll() is None:
+            return self._defer_replacement("previous successor qualification remains unsettled")
         selected = process.selected_slot(self.root).resolve() if native_restart else None
         if selected is not None and str(selected) == self.snapshot["runtime"]:
             return False
@@ -214,10 +262,11 @@ class Worker:
         try:
             child = await asyncio.to_thread(process.spawn_worker, self.root, standby=nonce)
         except (DaemonSpawnError, OSError, PolicyError, ValueError) as exc:
+            if isinstance(exc, DaemonSpawnError) and not exc.cleanup_confirmed:
+                self._retain_failed_launch(exc)
             log.exception("maintenance successor launch deferred; retaining current controller")
             return self._defer_replacement(f"successor launch failed: {exc}")
-        if native_restart:
-            self._native_candidate = child
+        self._replacement_candidate = child
         deadline = time.monotonic() + 15
         ready = None
         while time.monotonic() < deadline:
@@ -298,6 +347,8 @@ class Worker:
                 self.snapshot["state"] = "standby"
                 atomic_json(candidate_path, self.snapshot)
             if not await self.acquire():
+                return 0
+            if load_policy(self.root).owner != "manager":
                 return 0
             from .automatic_updates_autostart import inspect_autostart, register_autostart
 

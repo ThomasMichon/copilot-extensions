@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -14,6 +15,7 @@ from typing import Any, Iterator, Literal
 
 import pytest
 from agent_procutil import DaemonSpawnError
+from agent_procutil.daemon_instances import DaemonInstanceReceipt, InstanceCleanupResult
 from zdd.cutover_lock import CutoverLock
 
 from worktree_manager import automatic_updates_autostart as autostart
@@ -94,6 +96,30 @@ def test_invalid_startup_policy_still_fails_without_starting_a_worker(
     monkeypatch.setattr(asyncio, "start_server", forbidden)
     with pytest.raises(policy.PolicyError, match="invalid automatic update policy"):
         asyncio.run(getattr(runtime.Worker(tmp_path), entry)())
+
+
+def test_disable_during_lease_acquisition_prevents_startup_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        _enabled(tmp_path)
+        worker = runtime.Worker(tmp_path)
+
+        async def acquire() -> bool:
+            worker.lease.acquire()
+            policy.configure(tmp_path, owner="disabled", provenance="user")
+            return True
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("disabled owner reached startup refresh")
+
+        monkeypatch.setattr(worker, "acquire", acquire)
+        monkeypatch.setattr(autostart, "inspect_autostart", forbidden)
+        assert await worker._run() == 0
+        assert not worker.lease.held
+        assert not (policy.state_dir(tmp_path) / process.STATUS_NAME).exists()
+
+    asyncio.run(exercise())
 
 
 def test_worker_stays_responsive_and_drains_overdue_update_before_disable(
@@ -208,6 +234,7 @@ def test_native_qualification_timeout_does_not_spawn_another_live_candidate(
         assert not await worker.replace_if_stale()
         worker.restart_after = 0
         assert not await worker.replace_if_stale()
+        assert not await worker.handover(native_restart=False)
         assert len(calls) == 1 and worker.lease.held
         assert "unsettled" in worker.snapshot["reason"]
         worker.lease.release()
@@ -343,6 +370,124 @@ def test_daemon_broker_failure_does_not_retire_a_healthy_controller(
         assert worker.snapshot["state"] == "replacement-deferred"
         assert worker.snapshot["next_due"] == due
         assert "lifetime broker denied" in worker.snapshot["reason"]
+        worker.lease.release()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("native_restart", [False, True])
+def test_unconfirmed_failed_launch_keeps_custody_and_prevents_another_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_restart: bool,
+) -> None:
+    async def exercise() -> None:
+        worker = runtime.Worker(tmp_path)
+        worker.lease.acquire()
+        receipt = DaemonInstanceReceipt("a" * 32, tmp_path / "registry")
+        failure = DaemonSpawnError(
+            "fixture launch custody uncertain", cleanup_confirmed=False,
+            process_created=True, process_identity=(12345, "fixture-birth"),
+        )
+        child = SimpleNamespace(poll=lambda: None)
+        setattr(failure, "process", child)
+        setattr(failure, "instance_receipt", receipt)
+        calls = []
+
+        def spawn(*args: object, **kwargs: object) -> None:
+            calls.append(True)
+            raise failure
+
+        monkeypatch.setattr(process, "spawn_worker", spawn)
+        monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "new")
+        assert not await worker.handover(native_restart=native_restart)
+        worker.restart_after = 0
+        assert not await worker.handover(native_restart=native_restart)
+        assert len(calls) == 1
+        assert worker._failed_launch is failure
+        assert worker.snapshot["unsettled_launch"]["instance_id"] == receipt.instance_id
+        assert worker.lease.held
+        worker.lease.release()
+
+    asyncio.run(exercise())
+
+
+def test_resumed_failed_launch_fence_requires_native_and_receipt_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        worker = runtime.Worker(tmp_path)
+        owner_thread = threading.get_ident()
+
+        class LoopSnapshot(dict[str, Any]):
+            def pop(self, key: str, default: Any = None) -> Any:
+                assert threading.get_ident() == owner_thread
+                return super().pop(key, default)
+
+        worker.snapshot = LoopSnapshot(worker.snapshot)
+        worker.resume_schedule({"unsettled_launch": {
+            "instance_id": "a" * 32, "registry_root": str(tmp_path / "registry"),
+            "pid": 12345, "birth": "fixture-birth",
+        }})
+        worker.lease.acquire()
+        spawned = []
+        observed = ["matching"]
+        cleanup: list[Literal["held", "missing", "settled"]] = ["held"]
+
+        def spawn(*args: object, **kwargs: object) -> None:
+            spawned.append(True)
+            raise DaemonSpawnError("fixture confirmed refusal", cleanup_confirmed=True)
+
+        def settle(receipt: DaemonInstanceReceipt, **kwargs: object) -> InstanceCleanupResult:
+            assert receipt.instance_id == "a" * 32
+            assert kwargs["terminate"] is False
+            assert kwargs["runtime_root"] == tmp_path
+            deadline = kwargs["deadline"]
+            assert isinstance(deadline, float) and 0 < deadline - time.monotonic() <= 1
+            return InstanceCleanupResult(receipt.instance_id, cleanup[0], "fixture")
+
+        monkeypatch.setattr(runtime, "identity_state", lambda pid, birth: observed[0], raising=False)
+        monkeypatch.setattr(runtime, "cleanup_instance", settle, raising=False)
+        monkeypatch.setattr(process, "spawn_worker", spawn)
+        assert not await worker.handover()
+        assert not spawned
+        observed[0] = "dead"
+        assert not await worker.handover()
+        assert not spawned
+        cleanup[0] = "missing"
+        assert not await worker.handover()
+        assert not spawned
+        cleanup[0] = "settled"
+        assert not await worker.handover()
+        assert len(spawned) == 1
+        assert "unsettled_launch" not in worker.snapshot
+        assert worker.lease.held
+        worker.lease.release()
+
+    asyncio.run(exercise())
+
+
+def test_failed_launch_without_native_identity_never_guesses_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        worker = runtime.Worker(tmp_path)
+        worker.lease.acquire()
+        calls = []
+
+        def spawn(*args: object, **kwargs: object) -> None:
+            calls.append(True)
+            raise DaemonSpawnError("fixture identity unavailable", cleanup_confirmed=False)
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("unknown launch custody reached cleanup")
+
+        monkeypatch.setattr(process, "spawn_worker", spawn)
+        monkeypatch.setattr(runtime, "cleanup_instance", forbidden)
+        assert not await worker.handover()
+        worker.restart_after = 0
+        assert not await worker.handover()
+        assert len(calls) == 1
+        assert worker.snapshot["unsettled_launch"]["pid"] is None
+        assert worker.lease.held
         worker.lease.release()
 
     asyncio.run(exercise())

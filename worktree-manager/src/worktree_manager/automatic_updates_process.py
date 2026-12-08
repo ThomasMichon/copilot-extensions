@@ -7,7 +7,6 @@ import os
 import secrets
 import socket
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, TypedDict, cast
@@ -46,11 +45,11 @@ def selected_command(root: Path, args: list[str]) -> list[str]:
 
 
 def runtime_identity() -> str:
-    from .self_install import running_payload_dir
+    from .runtime_identity import running_payload_dir, running_slot
 
-    prefix = Path(sys.prefix).resolve()
-    if prefix.parent.name == "versions":
-        return str(prefix)
+    slot = running_slot()
+    if slot is not None:
+        return str(slot)
     return str(running_payload_dir().resolve())
 
 

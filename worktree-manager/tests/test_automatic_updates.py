@@ -25,11 +25,12 @@ from worktree_manager import automatic_updates_process as process
 from worktree_manager import automatic_updates_runtime as runtime
 
 
+@pytest.mark.parametrize("nested", [False, True])
 def test_constructed_worker_identity_is_its_retained_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool,
 ) -> None:
     slot = tmp_path / "versions" / "1.2.3"
-    monkeypatch.setattr(sys, "prefix", str(slot))
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv" if nested else slot))
     assert process.runtime_identity() == str(slot)
 
 

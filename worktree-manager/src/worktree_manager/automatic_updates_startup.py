@@ -12,23 +12,27 @@ import stat
 import subprocess
 import sys
 
-_VERSION = re.compile(r"[0-9][A-Za-z0-9.+_-]{0,127}")
+_VERSION = re.compile(r"[0-9][A-Za-z0-9.+_-]{0,254}")
 AUTOSTART_SCHEMA = "worktree-manager.automatic-updates-autostart"
 AUTOSTART_FIELDS = frozenset({
     "schema", "version", "root", "platform", "name", "bootstrap", "entry",
 })
-_KEY_FILES = (
-    ".install-complete.json",
-    "pyvenv.cfg",
-    "payload/pyproject.toml",
-    "payload/src/worktree_manager/__init__.py",
-    "payload/src/worktree_manager/__main__.py",
+_BOOTSTRAP_KEY_FILES = (
     ".runtime-bootstrap/runtime_launcher.py",
     ".runtime-bootstrap/versioned_runtime.py",
     ".runtime-bootstrap/versioned_runtime_leases.py",
     ".runtime-bootstrap/versioned_runtime_source.py",
     ".runtime-bootstrap/versioned_runtime_construction.py",
     ".runtime-bootstrap/versioned_runtime_publication.py",
+)
+_KEY_FILES = (
+    ".install-complete.json", "pyvenv.cfg", "payload/pyproject.toml",
+    "payload/src/worktree_manager/__init__.py",
+    "payload/src/worktree_manager/__main__.py", *_BOOTSTRAP_KEY_FILES,
+)
+_APPLICATION_KEY_FILES = (
+    ".install-complete.json", "application.json", ".venv/pyvenv.cfg",
+    *_BOOTSTRAP_KEY_FILES,
 )
 
 
@@ -85,12 +89,23 @@ def completed_slot(root: Path) -> Path:
     version = marker.read_text(encoding="utf-8").strip()
     if _VERSION.fullmatch(version) is None:
         raise ValueError("invalid Manager current-version selector")
-    slot = checked_path(root / "versions" / version, directory=True)
-    for relative in _KEY_FILES:
+    return _completed_slot(root / "versions" / version)
+
+
+def _completed_slot(slot: Path) -> Path:
+    slot = checked_path(slot, directory=True)
+    keys: tuple[str, ...]
+    try:
+        checked_path(slot / "application.json")
+    except FileNotFoundError:
+        keys = _KEY_FILES
+    else:
+        keys = _APPLICATION_KEY_FILES
+    for relative in keys:
         checked_path(slot / relative)
     completion = json.loads((slot / ".install-complete.json").read_text(encoding="utf-8"))
     if (
-        not isinstance(completion, dict) or completion.get("version") != version
+        not isinstance(completion, dict) or completion.get("version") != slot.name
         or not isinstance(completion.get("payload_hash"), str)
         or re.fullmatch(r"[0-9a-f]{64}", completion["payload_hash"]) is None
     ):
@@ -100,7 +115,8 @@ def completed_slot(root: Path) -> Path:
 
 def retained_command(root: Path, args: list[str], *, windows: bool) -> list[str]:
     slot = completed_slot(root)
-    executable = slot / ("Scripts/python.exe" if windows else "bin/python")
+    environment = slot / ".venv" if (slot / "application.json").is_file() else slot
+    executable = environment / ("Scripts/python.exe" if windows else "bin/python")
     checked_path(executable.parent, directory=True)
     target = checked_path(executable.resolve(strict=True))
     if not windows and not os.access(executable, os.X_OK):
@@ -202,8 +218,7 @@ def systemd_process_owner(root: Path, pid: int, group: str) -> bool:
             return False
         if launcher != slot / ".runtime-bootstrap/runtime_launcher.py":
             return False
-        for relative in _KEY_FILES:
-            checked_path(slot / relative)
+        _completed_slot(slot)
     ancestor = current
     for _ in range(64):
         if ancestor == pid:
