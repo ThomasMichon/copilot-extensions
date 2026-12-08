@@ -41,6 +41,8 @@ class Host:
         self.codes: dict[tuple[str, str], int] = {}
         self.replies: dict[tuple[str, str], Any] = {}
         self.durable: list[bool] = []
+        # The head each worktree's ``embody --dry-run`` reports.
+        self.heads: dict[str, str | None] = {}
 
     def capture(
         self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
@@ -56,9 +58,14 @@ class Host:
             reply: Any = self.rows.get(project, [])
         elif verb == "restart":
             reply = {"ok": True, "method": "graceful", "had_session": True}
+        elif "--dry-run" in arguments:
+            verb = "preview"
+            reply = {"ok": True, "dry_run": True, "would": "create",
+                     "resume_session": self.heads.get(arguments[4])}
         else:
-            reply = {"ok": True, "created": True, "session": "wt-" + arguments[4]}
-        key = (verb, arguments[3] if verb == "restart" else (arguments[4] if verb == "embody" else ""))
+            reply = {"ok": True, "created": True, "session": "wt-" + arguments[4],
+                     "resume_session": self.heads.get(arguments[4])}
+        key = (verb, arguments[3] if verb == "restart" else (arguments[4] if verb != "list" else ""))
         reply = self.replies.get(key, reply)
         return self.codes.get(key, 0), json.dumps(reply)
 
@@ -150,9 +157,12 @@ def test_a_stop_that_found_no_session_is_not_confirmed(home: Path) -> None:
     assert host.durable == [False, False]
 
 
-def test_relaunch_resumes_confirmed_sessions_and_seeds_the_invoker(home: Path) -> None:
+def test_relaunch_resumes_each_head_once_a_dry_run_shows_it_is_the_recorded_one(
+    home: Path,
+) -> None:
     install_worktrees_launcher(home)
     host = Host()
+    host.heads.update(a1="s1", c3="mine")
     found = [
         HostedSession("demo", "a1", "/w/a1", "s1"),
         HostedSession("demo", "b2", "/w/b2", "s2"),
@@ -164,21 +174,58 @@ def test_relaunch_resumes_confirmed_sessions_and_seeds_the_invoker(home: Path) -
     )
 
     assert failed == []
+    preview = ["--resume-head", "--dry-run", "--json"]
     assert [call[3:] for call in host.calls] == [
-        ["--worktree-id", "a1", "--copilot-arg=--resume=s1", "--verify-timeout", "30", "--json"],
-        # Its stop was not confirmed, so the conversation may still run: resume the head.
+        ["--worktree-id", "a1", *preview],
+        ["--worktree-id", "a1", "--resume-head", "--verify-timeout", "30", "--json"],
+        # Its stop was not confirmed, so the conversation may still run: embody refuses
+        # the head while it does, and no dry run is needed.
         ["--worktree-id", "b2", "--resume-head", "--verify-timeout", "30", "--json"],
-        ["--worktree-id", "c3", "--copilot-arg=--resume=mine", "--verify-timeout", "30", "--json",
+        ["--worktree-id", "c3", *preview],
+        ["--worktree-id", "c3", "--resume-head", "--verify-timeout", "30", "--json",
          "--seed", "read status"],
     ]
     assert [entry["resumed"] for entry in relaunched] == ["session", "head", "session"]
-    # The relaunches start multiplexer sessions that must outlive the call.
-    assert host.durable == [True, True, True]
+    assert [entry["resumedSession"] for entry in relaunched] == ["s1", None, "mine"]
+    # A dry run is an owned call; a relaunch starts a multiplexer session that must
+    # outlive the call.
+    assert host.durable == [False, True, True, False, True]
+
+
+def test_a_head_that_is_not_the_recorded_session_is_not_relaunched(home: Path) -> None:
+    install_worktrees_launcher(home)
+    host = Host()
+    # a1's head moved to another conversation, a2 has none, a3's dry run fails, and
+    # a4 is already live again, so embody would report it rather than launch.
+    host.heads.update(a1="newer", a2=None)
+    host.codes[("preview", "a3")] = 2
+    host.replies[("preview", "a3")] = {"ok": False, "error": "record not found"}
+    host.replies[("preview", "a4")] = {"ok": True, "dry_run": True, "would": "resume",
+                                       "resume_session": None}
+    found = [HostedSession("demo", name, f"/w/{name}", "s" + name[-1])
+             for name in ("a1", "a2", "a3", "a4")]
+
+    relaunched, failed = sessions.relaunch(
+        home, found, host.capture, home / "log", stopped=["a1", "a2", "a3", "a4"], prompt=None,
+    )
+
+    assert [call[4] for call in host.calls if "--dry-run" not in call] == ["a4"]
+    assert [entry["worktreeId"] for entry in relaunched] == ["a4"]
+    assert [(entry["worktreeId"], entry["manual"]) for entry in failed] == [
+        # Resuming that conversation by id skips the launch profile saved for it.
+        ("a1", "agent-worktrees --project demo embody --worktree-id a1 --copilot-arg=--resume=s1"),
+        ("a2", "agent-worktrees --project demo embody --worktree-id a2 --copilot-arg=--resume=s2"),
+        ("a3", "agent-worktrees --project demo embody --worktree-id a3 --resume-head"),
+    ]
+    assert "would resume conversation newer, not the recorded s1" in failed[0]["error"]
+    assert "would resume a fresh conversation, not the recorded s2" in failed[1]["error"]
+    assert failed[2]["error"] == "embody --dry-run: record not found"
 
 
 def test_a_failed_relaunch_names_the_manual_resume(home: Path) -> None:
     install_worktrees_launcher(home)
     host = Host()
+    host.heads["a1"] = "s1"
     host.codes[("embody", "a1")] = 3
     host.codes[("embody", "b2")] = 3
     found = [HostedSession("demo", "a1", "/w/a1", "s1"), HostedSession("demo", "b2", "/w/b2", "s2")]
@@ -189,7 +236,7 @@ def test_a_failed_relaunch_names_the_manual_resume(home: Path) -> None:
 
     assert relaunched == []
     assert [entry["manual"] for entry in failed] == [
-        "agent-worktrees --project demo embody --worktree-id a1 --copilot-arg=--resume=s1",
+        "agent-worktrees --project demo embody --worktree-id a1 --resume-head",
         "agent-worktrees --project demo embody --worktree-id b2 --resume-head",
     ]
 
@@ -197,6 +244,7 @@ def test_a_failed_relaunch_names_the_manual_resume(home: Path) -> None:
 def test_a_relaunch_that_times_out_is_reported_as_uncertain(home: Path) -> None:
     install_worktrees_launcher(home)
     host = Host()
+    host.heads["a1"] = "s1"
     host.codes[("embody", "a1")] = 124
     found = [HostedSession("demo", "a1", "/w/a1", "s1")]
 
@@ -208,6 +256,59 @@ def test_a_relaunch_that_times_out_is_reported_as_uncertain(home: Path) -> None:
     assert failed[0]["uncertain"] is True
     assert "may still complete" in failed[0]["error"]
     assert "agent-worktrees --project demo list" in failed[0]["error"]
+
+
+def test_a_stop_whose_end_is_unconfirmed_is_reported_unsettled(home: Path) -> None:
+    install_worktrees_launcher(home)
+    host = Host()
+    host.codes[("restart", "a1")] = 125
+    host.replies[("restart", "a1")] = None
+    found = [HostedSession("demo", "a1", "/w/a1", "s1"), HostedSession("demo", "b2", "/w/b2", "s2")]
+
+    results, failures = sessions.stop(home, found, host.capture, home / "log")
+
+    assert [(entry["worktreeId"], entry.get("unsettled")) for entry in results] == [
+        ("a1", True), ("b2", None),
+    ]
+    assert failures == [
+        "a1: 'agent-worktrees --project demo restart a1' could not be confirmed ended "
+        "and may still stop it",
+    ]
+    steps = [{"step": "quiesce", "result": {"sessions": {"unsettled": ["a1"]}}}]
+    assert sessions.unsettled(steps) == ["a1"]
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_an_owned_call_retries_cleanup_and_keeps_custody_it_cannot_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settles: bool,
+) -> None:
+    from agent_procutil import owned_process
+
+    retries: list[float] = []
+
+    def failing(*_args: Any, **_kwargs: Any) -> Any:
+        raise owned_process.OwnedCleanupError(
+            None, cleanup_retry=retries.append if settles else None,
+        )
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", failing)
+    monkeypatch.setattr(sessions, "_held", [])
+    log = tmp_path / "calls.log"
+
+    code, output = sessions.run_captured(["agent-worktrees"], {}, 5.0, log)
+
+    logged = log.read_text(encoding="utf-8")
+    assert "could not be confirmed ended" in logged
+    if settles:
+        # Its tree ended on the retry, but whether it acted first is unknown.
+        assert (code, output, sessions._held) == (1, "", [])
+        assert len(retries) == 1 and "outcome is unknown" in logged
+    else:
+        # Its exact custody is kept for this process's life, never dropped.
+        assert (code, output) == (125, "")
+        assert len(sessions._held) == 1
+        assert isinstance(sessions._held[0], owned_process.OwnedCleanupError)
+        assert "retrying its cleanup failed" in logged
 
 
 def test_a_timed_out_call_ends_its_whole_process_tree(tmp_path: Path) -> None:

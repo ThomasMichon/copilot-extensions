@@ -540,8 +540,8 @@ HOSTED = {"step": "quiesce", "result": {"stopped": [], "waitingFor": [], "notes"
     ],
     "stopped": ["abc"], "errors": ["def: restart exited 2"],
 }}}
-RESUME_ABC = "agent-worktrees --project demo embody --worktree-id abc --copilot-arg=--resume=s-1"
-# The stop of def was not confirmed, so its manual resume follows the worktree's head.
+RESUME_ABC = "agent-worktrees --project demo embody --worktree-id abc --resume-head"
+# Each manual resume follows the worktree's head, the resume that replays its saved profile.
 RESUME_DEF = "agent-worktrees --project demo embody --worktree-id def --resume-head"
 
 
@@ -563,6 +563,10 @@ RESUME_DEF = "agent-worktrees --project demo embody --worktree-id def --resume-h
       "steps": [HOSTED, {"step": "handoff", "error": "RuntimeError: ensure exited 1"}]},
      ["not relaunched since handing the Manager daemon back failed",
       "'worktree-manager mux-daemon ensure' first", RESUME_ABC, RESUME_DEF], []),
+    ({"outcome": "failed", "relaunchSkipped": "stop-unsettled", "unsettledStops": ["def"],
+      "steps": [HOSTED]},
+     ["not relaunched since a stop could not be confirmed ended",
+      "'agent-worktrees ... restart' process remains for def", RESUME_ABC, RESUME_DEF], []),
     ({"outcome": "applied", "steps": [HOSTED], "relaunchError": "OSError: no launcher"},
      ["relaunching sessions failed (OSError: no launcher)", RESUME_ABC, RESUME_DEF], []),
     ({"outcome": "applied", "steps": [HOSTED, {"step": "relaunch", "result": {

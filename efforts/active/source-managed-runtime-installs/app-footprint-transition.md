@@ -888,21 +888,33 @@ the Manager's own entry points.
   migration is stopped last. A failed stop is reported, not fatal: the drain
   still waits for its processes. A stop counts as confirmed only when restart
   found the session and ended it; a stop that found none resumes the
-  worktree's head rather than the recorded conversation, which may still run
-  elsewhere. List and stop calls run as owned process trees, so a timeout also
-  ends the engine behind the launcher. Once maintenance is released (after apply,
+  worktree's head without checking it is the recorded conversation, which may
+  still run elsewhere. List and stop calls run as owned process trees, so a
+  timeout also ends the engine behind the launcher. _(agent-recommended
+  revision:)_ when that tree's cleanup cannot be confirmed, even after one
+  bounded retry, the migration retains its custody for the rest of the run,
+  reports the stop as `unsettled` and fails quiesce before any service stops,
+  since that restart could still end a relaunched session; no session is
+  relaunched (`relaunchSkipped: stop-unsettled`) and the advice names the
+  worktrees to check first. Once maintenance is released (after apply,
   rollback, or a run that stopped before copying), each recorded session is
-  launched again through `agent-worktrees embody` resuming the same Copilot
-  session (`--copilot-arg=--resume=<id>`; `--resume-head` when its stop was
-  not confirmed), so the global launcher, now routed to the selected
-  footprint, refreshes its environment. The invoking session also receives a
+  launched again through `agent-worktrees embody --worktree-id <id>
+  --resume-head`, embody's head resume that replays the worktree's saved
+  launch profile, so the global launcher, now routed to the selected
+  footprint, refreshes its environment. _(agent-recommended revision:)_ a
+  by-id resume (`--copilot-arg=--resume=<id>`) skips that profile, so for a
+  confirmed stop a non-mutating `embody --dry-run` first checks that the head
+  it would resume is the recorded conversation; when it is not, the session
+  is not relaunched and the receipt gives the by-id command to run by hand.
+  The invoking session also receives a
   prompt to read `migrate --status`. An `embody` that times out is reported
   as uncertain, since its multiplexer launch may still complete; the advice
   is to check `agent-worktrees --project <project> list` before resuming by
   hand. These calls go through the global
   launcher with the hosting session's pinned roots and session identity
-  removed. Sessions stay stopped while maintenance could not be released,
-  when the kept incoming footprint's services did not start, when handing
+  removed. Sessions stay stopped when a stop is unsettled, while maintenance
+  could not be released, when the kept incoming footprint's services did not
+  start, when handing
   the Manager daemon back after a reverted switch failed, since the incoming
   daemon may still run, or when the selection is uncertain, since neither
   footprint is known to be selected (`relaunchSkipped`); an uncertain
@@ -1021,6 +1033,10 @@ Known gaps _(agent-recommended)_:
   locations; an operator-overridden `AGENT_INDEX_ROUTING_DIR` or
   `AGENT_INDEX_RUN_DIR` is not followed.
 - An `uncertain` hold is recovered by hand from the printed steps.
+- Embody has no way to resume a chosen conversation with its saved launch
+  profile, so a recorded session that is no longer its worktree's head is
+  left stopped with a by-id resume command, which starts it without that
+  profile.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.
@@ -1055,7 +1071,8 @@ Known gaps _(agent-recommended)_:
   `new` after a completed migration. _(In review, stacked on the receivers:
   session discovery, graceful stop and resumed relaunch through the selected
   footprint in both directions, relaunch skipped while maintenance is held or
-  the kept footprint is not whole, the receipt's resume commands, and the
+  the kept footprint is not whole, unsettled stops kept in custody, the
+  dry-run head check, the receipt's resume commands, and the
   Manager and agent-worktrees guards with their exemptions.)_
 - [ ] agent-dispatch-service shares agent-dispatch's legacy root; confirm the
   state split between the two apps before the dogfood apply.

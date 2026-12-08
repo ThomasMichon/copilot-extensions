@@ -447,6 +447,11 @@ def _relaunch(context: Context, steps: Steps, result: dict[str, Any]) -> None:
         # Neither footprint is known to be selected; the recovery names each resume.
         result["relaunchSkipped"] = context.uncertain
         return
+    if held := sessions.unsettled(context.steps):
+        # A stop that may still run could end the session it relaunches.
+        result["relaunchSkipped"] = "stop-unsettled"
+        result["unsettledStops"] = held
+        return
     maintenance = result.get("maintenance")
     if not isinstance(maintenance, dict) or maintenance.get("released") is not True:
         # Agent work stays suspended while the maintenance record is held.

@@ -542,6 +542,11 @@ def _relaunch_advice(result: dict[str, Any], failed: list[dict[str, Any]]) -> li
             "maintenance-not-released": "while maintenance is held",
             "handoff-failed": "since handing the Manager daemon back failed; run "
                               "'worktree-manager mux-daemon ensure' first",
+            "stop-unsettled": "since a stop could not be confirmed ended and may still end a "
+                              "relaunched session; first check no 'agent-worktrees ... restart' "
+                              "process remains for "
+                              + ", ".join(str(worktree) for worktree in result.get(
+                                  "unsettledStops", ())),
         }.get(str(skipped), "since the incoming footprint's services did not start")
         return [f"stopped sessions were not relaunched {why}; once resolved, resume each: "
                 + "; ".join(commands)]

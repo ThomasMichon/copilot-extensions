@@ -434,15 +434,24 @@ class ReceiverSteps:
         self.sessions = found
         sessions.write_record(folder, found, errors=errors)
         results, failures = sessions.stop(home, found, self.capture, log)
-        # Only a session restart found and ended is resumed by id; the others resume their head.
+        # A session restart found and ended relaunches only once a dry run shows its
+        # conversation is the head; the others resume their head, refused while live.
         self.sessions_stopped = [
             str(entry["worktreeId"]) for entry in results if entry.get("confirmed")
         ]
         sessions.write_record(folder, found, errors=errors, stopped=results)
-        return {
+        unsettled = [str(entry["worktreeId"]) for entry in results if entry.get("unsettled")]
+        hosted = {
             "found": [session.record() for session in found], "stopped": self.sessions_stopped,
-            "errors": errors + failures,
+            "unsettled": unsettled, "errors": errors + failures,
         }
+        if unsettled:
+            # A stop still running could end the session once it is relaunched, and
+            # the drain skips this process's descendants: stop before any service does.
+            raise StepFailed([
+                str(entry["error"]) for entry in results if entry.get("unsettled")
+            ], {"stopped": [], "waitingFor": [], "notes": [], "sessions": hosted})
+        return hosted
 
     def quiesce(self, context: Context) -> dict[str, Any]:
         # Sessions first: a stopped session no longer restarts a service quiesce stops.
