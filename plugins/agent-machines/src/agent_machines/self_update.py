@@ -27,7 +27,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agent_procutil.owned_process import OwnedCleanupError
+
+from . import runtime_repair
 from . import self_update_tasks as _tasks
+from .maintenance_sources import is_user_source
 from .self_update_dtssh import (
     DtsshConfig,
     ensure_dtssh_host_healthy,
@@ -52,6 +56,7 @@ from .self_update_state import (
     record_task_config,
     write_status,
 )
+from .self_update_suite import run_suite_updates
 from .self_update_tasks import (
     ScheduledTaskReconcileResult,
     ScheduledTaskSnapshot,
@@ -72,7 +77,6 @@ from .self_update_types import (
     StepResult,
     default_command_runner,
     shutil_which,
-    update_was_inhibited,
 )
 
 LIVE_SESSION_DEFER_STATUSES = {"awaiting-operator", "busy", "idle", "running"}
@@ -547,7 +551,11 @@ def run_tier(
                     steps=steps,
                 )
         else:
-            steps = list(sweep_repo_paths(discovered_repos or [], runner=runner))
+            repositories = [
+                repo for repo in discovered_repos or []
+                if not is_user_source(getattr(repo, "name", ""), getattr(repo, "path", None), home)
+            ]
+            steps = list(sweep_repo_paths(repositories, runner=runner))
             pull_errors = [step for step in steps if step.status == "error"]
             if pull_errors:
                 return RunResult(
@@ -559,45 +567,21 @@ def run_tier(
                     attempted_at=attempted_at,
                     steps=steps,
                 )
-            repo_names = [
-                getattr(repo, "name", "")
-                for repo in (discovered_repos or [])
-                if getattr(repo, "name", "")
-            ]
-            if not repo_names:
+            repo_names: list[str] = []
+            only_synthetic = bool(discovered_repos) and not repositories
+            for repo in repositories:
+                name = getattr(repo, "name", "")
+                if isinstance(name, str) and name:
+                    repo_names.append(name)
+            if not repo_names and not only_synthetic:
                 repo_names = ["copilot-extensions"]
-            for repo_name in sorted(set(repo_names)):
-                plugin_refresh = runner(
-                    [
-                        "agent-worktrees",
-                        "-p",
-                        repo_name,
-                        "update",
-                        "--auto",
-                        "--no-manager",
-                    ],
-                    timeout=3600,
+            suite = run_suite_updates(repo_names, runner=runner, home=home)
+            steps.extend(suite.steps)
+            if suite.blocks_restore:
+                return RunResult(
+                    tier=tier, status=suite.status, opted_in=True, detail=suite.detail,
+                    lock_reclaimed=lock.reclaimed, attempted_at=attempted_at, steps=steps,
                 )
-                update_output = plugin_refresh.output
-                inhibited = update_was_inhibited(plugin_refresh.returncode, update_output)
-                steps.append(
-                    StepResult(
-                        f"update:{repo_name}",
-                        "noop" if inhibited else "changed" if plugin_refresh.returncode == 0 else "error",
-                        update_output or "updated plugin payloads and runtimes",
-                        command=plugin_refresh.argv,
-                    )
-                )
-                if plugin_refresh.returncode != 0:
-                    return RunResult(
-                        tier=tier,
-                        status="noop" if inhibited else "error",
-                        opted_in=True,
-                        detail=update_output or "agent-worktrees update failed",
-                        lock_reclaimed=lock.reclaimed,
-                        attempted_at=attempted_at,
-                        steps=steps,
-                    )
             restore_cmd = [
                 "agent-machines",
                 "restore",
@@ -625,12 +609,18 @@ def run_tier(
                     command=restore_result.argv,
                 )
             )
-            if restore_status != "ok":
+            phases = ((suite.status, suite.detail), (restore_status, restore_detail))
+            states = {state for state, _detail in phases}
+            combined_status = (
+                "error" if "error" in states else
+                "deferred" if "deferred" in states else suite.status
+            )
+            if combined_status != "ok":
                 return RunResult(
                     tier=tier,
-                    status=restore_status,
+                    status=combined_status,
                     opted_in=True,
-                    detail=restore_detail,
+                    detail="; ".join(detail for state, detail in phases if state != "ok"),
                     lock_reclaimed=lock.reclaimed,
                     attempted_at=attempted_at,
                     steps=steps,
@@ -647,7 +637,10 @@ def run_tier(
             success_at=status.last_success,
             steps=steps,
         )
+    except OwnedCleanupError:
+        raise
     except Exception as exc:
+        runtime_repair.settle_transport_cleanup(exc)
         # Every anticipated failure above already returns its own `RunResult`
         # with status="error" from inside the `try`. This is a backstop for
         # anything NOT anticipated (a bug in a step, an OSError resolving a

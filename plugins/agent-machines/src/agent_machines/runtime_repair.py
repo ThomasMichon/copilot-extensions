@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
+from agent_procutil.owned_budget import OwnedExecutionBudget
 from configuration_context.runtime import deployed_runtime_python
 
 from . import _peer_launch, resources
@@ -119,13 +120,34 @@ def settle_transport_cleanup(error: Exception) -> None:
             )
 
 
-def repair_command(
-    selection: EngineSelection, name: str, *, runner: CommandRunner,
-) -> list[str]:
+def run_command(
+    argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> resources.RunOutcome:
+    """Run the retained receiver with explicit routing and bounded custody."""
+    if environment is None:
+        raise ValueError("selected Engine execution requires its explicit environment")
+    response_margin = min(1.0, timeout / 10)
+    budget = OwnedExecutionBudget(
+        deadline=time.monotonic() + timeout - response_margin,
+        cleanup_reserve=min(5.0, (timeout - response_margin) / 4),
+    )
+    result = run_caller_owned(
+        argv, env=environment, cwd=cwd, timeout=timeout,
+        max_stdout_bytes=INVENTORY_LIMIT, max_stderr_bytes=INVENTORY_LIMIT,
+        budget=budget,
+    )
+    return resources.RunOutcome(result.returncode, result.stdout or "", result.stderr or "")
+
+
+def qualify_engine(
+    selection: EngineSelection, *, runner: CommandRunner, timeout: int = 60,
+    project: str | None = None,
+) -> None:
     """Require actual receiver support before sending automatic update intent."""
     result = runner(
-        [*selection.prefix, "update", "--inventory", "--json"],
-        timeout=60, environment=selection.environment,
+        [*selection.prefix, *(["-p", project] if project else []), "update", "--inventory", "--json"],
+        timeout=timeout, environment=selection.environment,
     )
     if result.returncode:
         raise ValueError(
@@ -159,7 +181,16 @@ def repair_command(
         or delegation.get("isolated_runtime_phase") is not True
     ):
         raise ValueError("selected Engine lacks isolated runtime repair support")
+
+
+def repair_command(
+    selection: EngineSelection, name: str, *, runner: CommandRunner,
+    project: str | None = None,
+) -> list[str]:
+    """Select the existing same-version repair form only after qualification."""
+    qualify_engine(selection, runner=runner, project=project)
     return [
-        *selection.prefix, "update", "--phase", "runtimes", "--plugin", name,
+        *selection.prefix, *(["-p", project] if project else []),
+        "update", "--phase", "runtimes", "--plugin", name,
         "--force-runtime", name, "--auto", "--no-manager",
     ]

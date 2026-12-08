@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_kwargs
-from agent_procutil.owned_process import run_caller_owned
 
 from . import fleet_update as _fleet_update
 from . import fleet_update_state as _fleet_update_state
@@ -40,6 +39,7 @@ from .authority import (
     sort_decisions,
 )
 from .discover import current_platform
+from .maintenance_sources import is_user_source
 from .manifest import RequirementPackage, resolve_for_machine
 from .surfaces import apply_surfaces, collect_contributions
 from .surfaces._common import SurfaceResult, merge_enforce
@@ -118,12 +118,9 @@ def _runtime_command_runner(
     argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
 ) -> _resources.RunOutcome:
     if environment is not None:
-        result = run_caller_owned(
-            argv, env=environment, timeout=timeout,
-            max_stdout_bytes=_runtime_repair.INVENTORY_LIMIT,
-            max_stderr_bytes=_runtime_repair.INVENTORY_LIMIT,
+        return _runtime_repair.run_command(
+            argv, environment=environment, timeout=timeout,
         )
-        return _resources.RunOutcome(result.returncode, result.stdout or "", result.stderr or "")
     # Same PATHEXT-resolution fix as self_update.default_command_runner: a
     # bare plugin binstub name (e.g. "agent-machines") is really a `.cmd`
     # shim on Windows, and CreateProcess (shell=False) does not search
@@ -163,6 +160,7 @@ def runtime_spot_check_results(
     plat: str,
     dry_run: bool,
     runner: _runtime_repair.CommandRunner = _runtime_command_runner,
+    project: str | None = None,
 ) -> list[_resources.ResourceResult]:
     """Spot-check installed runtime plugins during maintenance-safe restores.
 
@@ -214,7 +212,7 @@ def runtime_spot_check_results(
             continue
         try:
             selection = _runtime_repair.select_engine(home)
-            repair_cmd = _runtime_repair.repair_command(selection, name, runner=runner)
+            repair_cmd = _runtime_repair.repair_command(selection, name, runner=runner, project=project)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             _runtime_repair.settle_transport_cleanup(exc)
             detail = _runtime_detail(check, check_error)
@@ -681,7 +679,13 @@ def restore(
         )
         if maintenance_safe and resource_types is None:
             resource_results.extend(
-                runtime_spot_check_results(home=home_path, plat=plat, dry_run=dry_run)
+                runtime_spot_check_results(
+                    home=home_path, plat=plat, dry_run=dry_run,
+                    project=next((
+                        name for name in sorted(ctx.repo_paths)
+                        if name and not is_user_source(name, ctx.repo_paths[name], home_path)
+                    ), None),
+                )
             )
         resource_results.extend(
             _resources.apply_resources(

@@ -559,12 +559,40 @@ without advancing its last-success timestamp, including an incomplete restore
 after a successful suite-update phase. Existing non-runtime resource deferral
 semantics are unchanged.
 
-This is an additive outcome contract, not automatic-owner admission. Existing
-suite dispatch, runtime repair execution and scheduling remain unchanged.
-Ownership/transaction wiring must bind the actual accepted update executor's
-lifetime before exclusive-owner adoption; a lock around a waiting CLI does not
-cover a durable worker that survives it. Enrollment remains unexposed, and this
-outcome prerequisite neither enables an owner nor claims handover qualification.
+The sweep observes the optional automatic-update policy before its suite phase.
+A declared Manager/external owner or explicit disable skips that phase, not
+repository synchronization or independent machine restore. Invalid policy
+remains an error even when the subsequent restore succeeds or defers.
+The production automatic-update transport selects and qualifies the retained
+Engine through the same read-only boundary used for runtime repair, then leaves
+admission and execution with its existing queue and borrowed receiver. An early
+policy observation or a lock around a waiting caller is not lifetime ownership.
+Qualification retains the request's explicit project selector even from a
+neutral scheduled-task working directory. Maintenance restore supplies a
+resolved repository project to its runtime checks when available. The synthetic
+home-scoped user source is not an update project; a real repository with the
+same name remains valid. A user-only selection preserves independent restore
+without inventing a repository target. The same source classification excludes
+the user configuration directory before Git synchronization, not merely before
+update dispatch.
+
+An unaddressed legacy Manager policy does not inhibit a cell-scoped suite
+update. An explicit Manager-root binding still applies, matching the Engine's
+existing automatic-admission scope; actual cell selection remains validated by
+the retained receiver boundary.
+
+Pre-dispatch qualification failures still permit independent restore but cannot
+advance last-success. An attempted failed or unconfirmed update blocks restore;
+its original exit/output and completed project steps remain visible.
+Timeout results retain captured request IDs, log paths and progress streams
+alongside the uncertainty diagnostic. The selected transport uses the existing
+native execution budget with cleanup and response-framing reserves, including
+the POSIX completion supervisor. Selection
+and qualification consume the existing execution allowance rather than restarting
+it for dispatch. Unsettled transport cleanup propagates without another cleanup
+retry at each orchestration layer. Explicit/manual transport, watchdog behavior
+and schedule registration are unchanged. This does not enroll an owner or claim
+installed handover qualification.
 
 ### `fleet-update`
 
