@@ -64,6 +64,7 @@ _MAX_PID = 4_194_304
 #: closed vocabulary so a verdict can be logged without echoing far-side output.
 REASONS = frozenset({
     "host exited",
+    "host is running",
     "host pid was reused",
     "far side rebooted",
     "authority absent",
@@ -301,6 +302,7 @@ nonce_sha = args["nonce_sha256"]
 recorded_pids = [int(pid) for pid in args["pids"]]
 wait = float(args["wait"])
 retire = bool(args["retire"])
+inspect = bool(args.get("inspect"))
 recorded_boot = args["boot"]
 UNREADABLE = "unreadable"
 DEAD = ("Z", "X")
@@ -519,6 +521,9 @@ state, reason = assess()
 sent = False
 failure = "host did not exit"
 while state == "live":
+    if inspect:
+        state, reason = "pending", "host is running"
+        break
     if not stoppable:
         state, reason = "pending", "host lifetime is not acp"
         break
@@ -566,6 +571,7 @@ def remote_stop_command(
     wait_seconds: float = 10.0,
     retire_authority: bool = False,
     boot_id: str = "",
+    inspect_only: bool = False,
 ) -> str:
     """Far-side command that stops one launch through its own Session Host.
 
@@ -583,12 +589,19 @@ def remote_stop_command(
     recorded ``pids`` builds an absence-only check: it asks no Host to stop and
     reports gone only when those pids and the Host's session are empty.
 
+    ``inspect_only`` makes the same verdict read-only: a running Host is
+    reported pending ("host is running") instead of being asked to stop, so
+    the answer is gone only when the launch's Host, child and session census
+    are already empty. It retires nothing.
+
     Raises ``ValueError`` for an invalid argument, naming none of their values.
     """
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("a far-side stop requires the session id")
     if not all(type(pid) is int and 1 < pid <= _MAX_PID for pid in pids):
         raise ValueError("far-side stop pids must be integers in 2..PID_MAX_LIMIT")
+    if inspect_only and retire_authority:
+        raise ValueError("an inspection retires nothing")
     if state_path == "" and nonce == "":
         if not pids or retire_authority:
             raise ValueError("an absence-only check requires pids and retires nothing")
@@ -608,6 +621,7 @@ def remote_stop_command(
         "pids": list(pids),
         "wait": float(wait_seconds),
         "retire": bool(retire_authority),
+        "inspect": bool(inspect_only),
         "boot": boot_id,
     })
     script = f"ARGS = {args!r}\n{_SCRIPT}"

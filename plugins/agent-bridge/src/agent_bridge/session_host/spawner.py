@@ -57,6 +57,15 @@ class RemoteSpawnCleanupPendingError(RuntimeError):
     """A launched far-side Host could not be confirmed dead after failure."""
 
 
+class RemoteLaunchStageError(RuntimeError):
+    """A launch stage the far side refused (bundle preflight or launch command).
+
+    Its message is written here: the stage, plus whatever
+    :meth:`CodeSpaceSpawner._remote_failure_detail` adds, so a subclass that
+    keeps that detail value-free can keep the message too.
+    """
+
+
 def _as_list(value: Any) -> list[Any]:
     if value is None:
         return []
@@ -421,7 +430,7 @@ class CodeSpaceSpawner:
             preflight, timeout=30.0,
         )
         if preflight_rc != 0:
-            raise RuntimeError(
+            raise RemoteLaunchStageError(
                 "remote Session Host bundle preflight failed "
                 + self._remote_failure_detail(preflight_rc, preflight_out, preflight_err)
             )
@@ -443,7 +452,9 @@ class CodeSpaceSpawner:
                 )
             )
         ):
-            raise RuntimeError("remote Session Host bundle lacks required native ACP support")
+            raise RemoteLaunchStageError(
+                "remote Session Host bundle lacks required native ACP support"
+            )
 
         # Deploy helpers without running checkout-creating hooks before auth.
         hooks = None
@@ -495,12 +506,13 @@ class CodeSpaceSpawner:
             active_reap_seconds=self._active_reap_seconds,
             policy_context=policy_context,
         )
+        await self._admit_launch(session_id, nonce)
         try:
             rc, out, err = await self._transport.run(
                 launch, timeout=self._launch_timeout,
             )
             if rc != 0:
-                raise RuntimeError(
+                raise RemoteLaunchStageError(
                     "remote Session Host launch failed "
                     + self._remote_failure_detail(rc, out, err)
                 )
@@ -607,6 +619,13 @@ class CodeSpaceSpawner:
             relay=started_relays,
             _refresh=_refresh,
         )
+
+    async def _admit_launch(self, session_id: str, nonce: str) -> None:
+        """Called once, just before the detached launch command is sent.
+
+        A subclass whose far side outlives the bridge records the submission
+        durably here (or raises to refuse it); nothing has been launched yet.
+        """
 
     async def _require_remote_cleanup(
         self, state_remote: str, session_id: str, nonce: str, failure: BaseException,

@@ -4,19 +4,25 @@
 detached launch, forwarding and Host-owned stop, and changes only what a
 persistent mesh machine needs:
 
-* **Launch refusal.** A mesh machine's authority file outlives reboots and its
-  PIDs can belong to unrelated processes of the same account, so a launch
-  first inspects the earlier Host read-only (:mod:`.ssh_probe`) and refuses --
-  raising :class:`RemoteSpawnCleanupPendingError` -- unless that Host is
-  provably dead or never published an authority. An unreachable machine, a
-  drifted destination or unparseable output refuses too.
+* **Launch refusal.** A launch first passes the read-only gate in
+  :mod:`.ssh_relaunch_gate` (usable Linux boot and process evidence, an
+  indexed launch inspected only on its recorded machine and matched by nonce
+  and both PIDs, and an empty old session), and refuses -- raising
+  :class:`RemoteSpawnCleanupPendingError` -- otherwise. An unreachable
+  machine, a drifted destination or unparseable output refuses too.
+* **Durable admission.** A detached launch outlives the bridge, so the caller
+  supplies ``launch_admission``: it durably records the ``(session, nonce)``
+  submission before the launch command is sent and refuses while an earlier
+  submission is unresolved. Without it the spawner refuses to launch.
 * **Value-free diagnostics.** ssh and far-side output can carry the login
   user, destination, remote home or machine identity. Every error this
-  spawner raises and every forward or relay it starts logs and raises without
-  them (``redact_ssh_diagnostics``), and the Host log never leaves the far
-  side.
+  spawner raises is detached from any cause or context, and keeps its text
+  only for the spawner's own typed errors (see :func:`_launch_failure`);
+  every forward or relay it starts logs and raises without them
+  (``redact_ssh_diagnostics``), and the Host log never leaves the far side.
 * **Verified bundle.** A bundle already on the far side is trusted only once
-  its size and SHA-256 match the local one.
+  its directory is private to the account and the bundle, not a symlink,
+  matches the local size and SHA-256.
 
 Stopping a launch that failed after the Host started (and
 :meth:`~CodeSpaceSpawner.abort_spawned`) is inherited: the Host-owned verified
@@ -34,23 +40,29 @@ import asyncio
 import json
 import logging
 import shlex
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
+
+from agent_remote_driver.session_host.protocol import PROTOCOL_VERSION
+from ssh_manager.redaction import raise_detached
 
 from .deferred_cleanup import DeferredCleanup
 from .endpoints import CredentialRelayReadinessError
-from .spawner import CodeSpaceSpawner, RemoteSpawnCleanupPendingError, SpawnedHost
-from .ssh_destination import SshDestinationError
-from .ssh_probe import (
-    AuthorityProbe,
-    HostAuthority,
-    host_liveness,
-    parse_authority,
-    probe_host,
-    remote_failure,
-    valid_pid,
+from .spawner import (
+    CodeSpaceSpawner,
+    RemoteLaunchStageError,
+    RemoteSpawnCleanupPendingError,
+    SpawnedHost,
 )
-from .ssh_transport import MeshSshTransport, far_side_ssh_supported, ssh_remote_dir
+from .ssh_destination import SshDestinationError, SshEndpointError, SshTransportError
+from .ssh_probe import parse_authority, remote_failure
+from .ssh_relaunch_gate import IndexedLaunch, relaunch_refusal
+from .ssh_transport import (
+    MeshSshTransport,
+    far_side_ssh_supported,
+    ssh_remote_dir,
+    ssh_transport_from_endpoint,
+)
 
 if TYPE_CHECKING:
     from ..spawn_target import SpawnTarget
@@ -58,58 +70,57 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent-bridge.session-host.ssh-spawner")
 
+#: Durably records a ``(session_id, nonce)`` launch submission before it is
+#: sent, raising to refuse it (see :class:`MeshSshSpawner`).
+LaunchAdmission = Callable[[str, str], Awaitable[None]]
+
 #: Default bound for :meth:`MeshSshSpawner.aclose`.
 CLOSE_TIMEOUT = 20.0
 _POLL_INTERVAL = 0.5
-#: One deadline for a whole prelaunch inspection: resolving the remote home
-#: and every probe it takes to classify the earlier Host.
+#: One deadline for a whole prelaunch inspection: resolving the remote home,
+#: the probe and the session census.
 INSPECT_TIMEOUT = 45.0
 _STATE_READ_TIMEOUT = 15.0
-#: Launch failures whose text the bridge itself writes (session ids, relay
-#: ports, value-free transport outcomes); they keep their type so callers can
-#: still classify them.
-_LOCAL_LAUNCH_ERRORS = (
-    RemoteSpawnCleanupPendingError, CredentialRelayReadinessError, SshDestinationError,
-)
-#: The base launch's own messages. For a mesh Host their far-side detail comes
-#: only from :meth:`MeshSshSpawner._remote_failure_detail` (exit status and
-#: stderr presence) and :meth:`MeshSshSpawner._poll_state`, so they stay.
-_LAUNCH_MESSAGE_PREFIX = "remote Session Host "
 
 
-def _authority_of(probe: AuthorityProbe, session_id: str) -> HostAuthority | None:
-    if probe.authority != "present" or probe.record is None:
-        return None
-    try:
-        return parse_authority(probe.record, session_id)
-    except ValueError:
-        return None
+class MeshReadyTimeout(TimeoutError):
+    """The launched Host published no valid ready state within ``ready_timeout``."""
+
+
+#: The spawner's own errors, matched by exact type: their text is written by
+#: the bridge (session ids, stage names, exit status, value-free transport
+#: outcomes), so they keep it and their type. Anything else -- including an
+#: error a callback raises with similar wording -- is redacted.
+_VALUE_FREE = frozenset({
+    RemoteSpawnCleanupPendingError, CredentialRelayReadinessError, RemoteLaunchStageError,
+    MeshReadyTimeout, SshDestinationError, SshEndpointError, SshTransportError,
+})
 
 
 def _launch_failure(exc: Exception) -> Exception:
-    """A value-free, unchained stand-in for a failed mesh launch.
+    """A value-free stand-in for a failed mesh launch (see :data:`_VALUE_FREE`).
 
     The base spawner re-raises ssh-manager errors (login user, destination,
-    raw stderr) and chains them under its own; callers record ``str(exc)`` in
-    event logs and retry markers. Only the bridge's own refusals keep their
-    text and type.
+    raw stderr) and callbacks may raise backend output; callers record
+    ``str(exc)`` in event logs and retry markers.
     """
-    if isinstance(exc, _LOCAL_LAUNCH_ERRORS):
+    if type(exc) in _VALUE_FREE:
         return type(exc)(str(exc))
-    if type(exc) in (RuntimeError, TimeoutError) and str(exc).startswith(_LAUNCH_MESSAGE_PREFIX):
-        return type(exc)(str(exc))
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+    if isinstance(exc, TimeoutError):
         return TimeoutError("the mesh SSH Session Host launch timed out")
     kind = ConnectionError if isinstance(exc, OSError) else RuntimeError
     return kind(f"the mesh SSH Session Host launch failed ({type(exc).__name__})")
 
 
 def _ready_state(out: object, session_id: str, nonce: str) -> dict[str, Any] | None:
-    """The Host's published state for this launch once it is ready, else None.
+    """The Host's published receipt for this launch once it runs, else None.
 
-    The far-side text is parsed as written (never stripped first) and every
-    field the launch then uses is type- and range-checked, so a partial or
-    corrupt file keeps the launch waiting instead of raising mid-launch.
+    The far-side text is parsed as written (never stripped first). The receipt
+    must be a version-2 authority with the full process identity the verified
+    stop needs (:func:`.ssh_probe.parse_authority`), name this launch's nonce,
+    be ``running``, and publish the protocol version the bundle preflight
+    accepted. A partial or corrupt file keeps the launch waiting instead of
+    raising mid-launch.
     """
     if not isinstance(out, str) or not out:
         return None
@@ -117,15 +128,16 @@ def _ready_state(out: object, session_id: str, nonce: str) -> dict[str, Any] | N
         data = json.loads(out)
     except ValueError:
         return None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or type(data.get("pid")) is not int:
         return None
-    port = data.get("port")
-    protocol = data.get("protocol_version", 1)
-    if not (
-        data.get("session_id") == session_id and data.get("nonce") == nonce
-        and type(port) is int and 1 <= port <= 65535
-        and valid_pid(data.get("pid")) and valid_pid(data.get("child_pid"))
-        and type(protocol) is int and protocol >= 1
+    try:
+        authority = parse_authority(data, session_id)
+    except ValueError:
+        return None
+    protocol = data.get("protocol_version")
+    if (
+        authority.nonce != nonce or authority.state != "running"
+        or type(protocol) is not int or protocol != PROTOCOL_VERSION
     ):
         return None
     return data
@@ -138,9 +150,12 @@ class MeshSshSpawner(CodeSpaceSpawner):
     #: argv, destination or stderr), and a relay failure is logged by stage.
     redact_ssh_diagnostics = True
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, launch_admission: LaunchAdmission | None = None, **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
-        self._expected: dict[str, tuple[int, int]] = {}
+        self._launch_admission = launch_admission
+        self._indexed: dict[str, IndexedLaunch] = {}
         #: Tracks cancellation cleanup that outlived one of this spawner's
         #: deadlines (see :class:`DeferredCleanup`); :meth:`aclose` drains it.
         self._cleanup = DeferredCleanup()
@@ -155,22 +170,20 @@ class MeshSshSpawner(CodeSpaceSpawner):
             await close(max(deadline - loop.time(), 0.0))
 
     def expect_record(self, record: Any) -> None:
-        """Register an indexed launch's PIDs for the prelaunch inspection.
+        """Register an indexed launch for the prelaunch gate (:mod:`.ssh_relaunch_gate`).
 
         An indexed Host published an authority file, and only the Host-owned
-        stop retires it once the launch is proven gone. A missing file with an
-        indexed record is therefore accepted only once those PIDs are provably
-        gone: a launch interrupted before it published one, or a file removed
-        out of band, must not let a second Host start beside the first.
+        stop retires it once the launch is proven gone, so a relaunch is
+        inspected -- and sent -- only through a transport bound to the
+        record's machine (:meth:`.IndexedLaunch.binds`); a record this
+        spawner's transport does not reach refuses the launch. Raises
+        ``ValueError`` (naming no value) for a record that is not a valid
+        mesh launch.
         """
         session_id = getattr(record, "session_id", None)
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("mesh SSH Session Host record has an invalid session id")
-        pids = (getattr(record, "host_pid", None), getattr(record, "child_pid", None))
-        # ``None``/``0`` mean "not recorded"; anything else is an in-range pid.
-        if not all(pid is None or pid == 0 and type(pid) is int or valid_pid(pid) for pid in pids):
-            raise ValueError("mesh SSH Session Host record has invalid PIDs")
-        self._expected[session_id] = (pids[0] or 0, pids[1] or 0)
+        self._indexed[session_id] = IndexedLaunch.from_record(record)
 
     async def _ensure_bundle(self, local_path: str, remote_path: str) -> None:
         # The bundle name is its content hash, but a file under that name is
@@ -217,7 +230,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
             if state is not None:
                 return state
             await asyncio.sleep(min(_POLL_INTERVAL, max(deadline - loop.time(), 0)))
-        raise TimeoutError(
+        raise MeshReadyTimeout(
             f"remote Session Host did not report ready within {self._ready_timeout}s "
             "(the Host log stays on the far side)"
         )
@@ -233,55 +246,35 @@ class MeshSshSpawner(CodeSpaceSpawner):
             f"mesh SSH Session Host recovery is not available for {session_id}"
         )
 
-    async def _expected_gone(self, session_id: str) -> bool:
-        # Without indexed PIDs a missing authority proves nothing (a launch can
-        # be interrupted before it publishes one), so it stays inconclusive.
-        if session_id not in self._expected:
-            return False
-        pids = tuple(pid for pid in self._expected[session_id] if pid > 1)
-        if not pids:
-            return False
-        probe = await probe_host(self.transport, "", pids, cleanup=self._cleanup)
-        return bool(probe.boot_id) and all(probe.process(pid).gone for pid in pids)
+    async def _admit_launch(self, session_id: str, nonce: str) -> None:
+        # Runs just before the detached launch is sent: nothing runs yet, so a
+        # refusal here leaves nothing to clean up on the far side.
+        try:
+            if self._launch_admission is None:
+                raise LookupError
+            await self._launch_admission(session_id, nonce)
+        except Exception:
+            pending = RemoteSpawnCleanupPendingError(
+                f"could not durably admit the mesh Session Host launch for {session_id}; "
+                "refusing to submit it"
+            )
+        else:
+            return
+        raise_detached(pending)
 
-    async def _observe(self, session_id: str) -> tuple[AuthorityProbe, bool]:
-        """Read the earlier Host's state for ``session_id`` under one deadline.
+    async def _refusal(self, session_id: str) -> str | None:
+        """The gate's refusal for this launch; raises when it cannot be inspected."""
+        indexed = self._indexed.get(session_id)
+        if indexed is not None and not indexed.binds(self.transport, self._remote_dir):
+            return "the transport is not bound to the indexed launch's machine"
 
-        Returns the authority probe and -- for an absent authority -- whether
-        the indexed PIDs (:meth:`expect_record`) are provably gone. Every
-        failure (an unreachable or drifted machine, malformed output, the
-        deadline, an SSH connection the transport reports lost) raises a
-        value-free, unchained ``ConnectionError``: the state is unknown, never
-        "absent" or "dead"; cancellation cleanup that outlives the deadline is
-        tracked, never awaited. A destination that no longer matches the
-        recorded one keeps its :class:`SshDestinationError` type and the
-        destination module's own message, which names the drifted fields but
-        never their values. Cancellation propagates.
-        """
-        async def observe() -> tuple[AuthorityProbe, bool]:
-            probe = await probe_host(
-                self.transport, await self._authority_path(session_id),
+        async def inspect() -> str | None:
+            return await relaunch_refusal(
+                self.transport, await self._authority_path(session_id), session_id, indexed,
                 cleanup=self._cleanup,
             )
-            gone = probe.authority == "absent" and await self._expected_gone(session_id)
-            return probe, gone
 
-        failure: ConnectionError
-        try:
-            return await self._cleanup.within(observe(), INSPECT_TIMEOUT)
-        except TimeoutError:
-            failure = ConnectionError(
-                f"inspecting the earlier mesh Session Host for {session_id} timed out"
-            )
-        except SshDestinationError as exc:
-            failure = type(exc)(str(exc))
-        except Exception:
-            failure = ConnectionError(
-                f"inspecting the earlier mesh Session Host for {session_id} failed"
-            )
-        # Raised outside the handler, so neither ``__cause__`` nor
-        # ``__context__`` carries the transport's error text.
-        raise failure
+        return await self._cleanup.within(inspect(), INSPECT_TIMEOUT)
 
     async def spawn(
         self,
@@ -291,48 +284,66 @@ class MeshSshSpawner(CodeSpaceSpawner):
         env: dict[str, str] | None = None,
         session_id: str = "",
     ) -> SpawnedHost:
-        """Launch unless an earlier Host for this session is not provably dead.
+        """Launch once the read-only gate allows it and the caller admitted it.
 
-        Any state other than "no authority" or "provably dead" -- including a
-        machine that cannot be reached, an alias that no longer resolves to the
-        recorded machine, or probe output that cannot be parsed -- raises
-        :class:`RemoteSpawnCleanupPendingError`, so callers keep the session's
-        ownership and never retry the launch as an ordinary failure. When the
-        caller registered the indexed launch (:meth:`expect_record`), a missing
-        authority is accepted only once those PIDs are provably gone. Every
-        error this raises is value-free and unchained (see
-        :func:`_launch_failure`).
+        Refuses -- raising :class:`RemoteSpawnCleanupPendingError`, so callers
+        keep the session's ownership and never retry it as an ordinary
+        failure -- without a ``launch_admission``, when an indexed launch
+        (:meth:`expect_record`) is not reached through a transport bound to
+        its machine, when the gate (:mod:`.ssh_relaunch_gate`) refuses or
+        cannot inspect the far side (unreachable, drifted, unparseable, past
+        its deadline), and when the admission fails. Every error this raises
+        is value-free (see :func:`_launch_failure`) and detached from any cause
+        or context, including an exception the caller is handling.
         """
-        observed: tuple[AuthorityProbe, bool] | None
+        failure: Exception
         try:
-            observed = await self._observe(session_id)
-        except ConnectionError:
-            observed = None
-        if observed is None:
-            raise RemoteSpawnCleanupPendingError(
+            if self._launch_admission is None:
+                reason: str | None = "no durable launch admission was supplied"
+            else:
+                reason = await self._refusal(session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            failure = RemoteSpawnCleanupPendingError(
                 f"could not inspect the earlier mesh Session Host state for "
                 f"{session_id}; refusing to launch over it"
             )
-        probe, gone = observed
-        if probe.authority == "absent" and session_id in self._expected and not gone:
-            raise RemoteSpawnCleanupPendingError(
-                f"the indexed mesh Session Host processes for {session_id} may still "
-                "run without an authority record; refusing to launch over them"
-            )
-        if probe.authority != "absent":
-            authority = _authority_of(probe, session_id)
-            verdict = "malformed" if authority is None else host_liveness(probe, authority)
-            if verdict != "dead":
-                raise RemoteSpawnCleanupPendingError(
-                    f"an earlier mesh Session Host for {session_id} is {verdict} "
-                    f"(authority {probe.authority}); refusing to launch over it"
+        else:
+            if reason is None:
+                try:
+                    return await super().spawn(
+                        child_argv, cwd=cwd, env=env, session_id=session_id,
+                    )
+                except Exception as exc:
+                    failure = _launch_failure(exc)
+            else:
+                failure = RemoteSpawnCleanupPendingError(
+                    f"refusing to launch a mesh Session Host for {session_id}: {reason}"
                 )
-        failure: Exception | None = None
-        try:
-            return await super().spawn(child_argv, cwd=cwd, env=env, session_id=session_id)
-        except Exception as exc:
-            failure = _launch_failure(exc)
-        raise failure
+        raise_detached(failure)
+
+
+async def _launch_remote_dir(transport: MeshSshTransport) -> str:
+    """The per-user Host directory below the far-side home, value-free on failure.
+
+    A destination drift keeps its value-free :class:`SshDestinationError`; a
+    deadline is a ``TimeoutError``; any other unusable reply (a failed or
+    malformed home check, a home not below ``/``, no machine id) is an
+    inconclusive destination, a ``ConnectionError``.
+    """
+    failure: Exception
+    try:
+        return ssh_remote_dir(await transport.home_dir())
+    except asyncio.CancelledError:
+        raise
+    except SshDestinationError as exc:
+        failure = type(exc)(str(exc))
+    except TimeoutError:
+        failure = TimeoutError("resolving the mesh SSH Session Host directory timed out")
+    except Exception:
+        failure = ConnectionError("could not resolve the mesh SSH Session Host directory")
+    raise_detached(failure)
 
 
 async def build_ssh_spawner(
@@ -345,28 +356,64 @@ async def build_ssh_spawner(
     require_relay_ready: bool = False,
     relay_ready_timeout: float | None = None,
     transport: MeshSshTransport | None = None,
+    record: HostRecord | None = None,
+    launch_admission: LaunchAdmission | None = None,
 ) -> MeshSshSpawner:
     """Build the far-side Session Host spawner for a POSIX mesh SSH target.
 
     Raises ``ValueError`` unless :func:`.ssh_transport.far_side_ssh_supported`
-    accepts ``target``. Resolves the remote home over SSH (raising
-    ``ConnectionError`` or ``TimeoutError`` when the machine is unreachable) so
-    the bundle and logs live in a per-user ``0700`` directory.
-    ``reverse_forwards`` are credential-relay specs from
-    :func:`.ssh_transport.plan_ssh_auth_hooks`.
+    accepts ``target``: a target that cannot use a far-side Host is refused,
+    with no local-Host fallback. ``reverse_forwards`` are credential-relay
+    specs from :func:`.ssh_transport.plan_ssh_auth_hooks`.
+
+    ``launch_admission(session_id, nonce)`` must durably record a launch
+    submission before it is sent and raise while an earlier one for the
+    session is unresolved; the caller clears it once the launch is indexed, or
+    once :meth:`MeshSshSpawner.spawn` raises anything but
+    :class:`RemoteSpawnCleanupPendingError`. Without it, ``spawn`` refuses.
+
+    Relaunching an indexed session passes its ``record``: the transport is then
+    rebuilt from the recorded endpoint (pinned to the recorded machine, see
+    :func:`.ssh_transport.ssh_transport_from_endpoint`) and the record is
+    registered with :meth:`MeshSshSpawner.expect_record`; a record that is not
+    a valid mesh launch for this target's alias raises
+    :class:`RemoteSpawnCleanupPendingError`. Otherwise the far-side home is
+    resolved over SSH, so the bundle and logs live in a per-user ``0700``
+    directory; an unusable reply raises a value-free ``ConnectionError`` (or
+    ``TimeoutError``). Every error is detached from any cause or context.
     """
     if not far_side_ssh_supported(target):
-        raise ValueError("target does not support a far-side SSH Session Host")
-    transport = transport or MeshSshTransport(
-        str(target.host), reverse_forwards=reverse_forwards,
-    )
-    transport.remote_dir = ssh_remote_dir(await transport.home_dir())
-    return MeshSshSpawner(
+        raise_detached(ValueError("target does not support a far-side SSH Session Host"))
+    forwards = list(reverse_forwards or [])
+    indexed: IndexedLaunch | None = None
+    if record is not None:
+        try:
+            indexed = IndexedLaunch.from_record(record)
+        except ValueError:
+            indexed = None
+        if indexed is None or indexed.alias != target.host:
+            raise_detached(RemoteSpawnCleanupPendingError(
+                f"the indexed mesh Session Host record for {record.session_id} does not "
+                "name this target's SSH profile; refusing to relaunch it"
+            ))
+        transport = transport or ssh_transport_from_endpoint(
+            record.endpoint, reverse_forwards=forwards,
+        )
+        remote_dir = indexed.remote_dir
+    else:
+        transport = transport or MeshSshTransport(str(target.host), reverse_forwards=forwards)
+        remote_dir = await _launch_remote_dir(transport)
+    transport.remote_dir = remote_dir
+    spawner = MeshSshSpawner(
         transport,
-        remote_dir=transport.remote_dir,
+        remote_dir=remote_dir,
         ready_timeout=ready_timeout,
         unexpected_reap_seconds=unexpected_reap_seconds,
         active_reap_seconds=active_reap_seconds,
         require_relay_ready=require_relay_ready,
         relay_ready_timeout=relay_ready_timeout,
+        launch_admission=launch_admission,
     )
+    if record is not None:
+        spawner.expect_record(record)
+    return spawner

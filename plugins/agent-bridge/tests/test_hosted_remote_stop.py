@@ -196,11 +196,12 @@ class _Host:
         self.state.write_text(json.dumps({**self.authority, **changes}), encoding="utf-8")
 
     def stop(self, *, nonce: str = NONCE, path: str | None = None, wait: float = 10.0,
-             retire: bool = False, pids: tuple[int, ...] | None = None) -> StopVerdict:
+             retire: bool = False, pids: tuple[int, ...] | None = None,
+             inspect: bool = False) -> StopVerdict:
         return _run(remote_stop_command(
             str(self.state) if path is None else path, "s1", nonce,
             pids=self.pids if pids is None else pids, wait_seconds=wait,
-            retire_authority=retire,
+            retire_authority=retire, inspect_only=inspect,
         ))
 
     def kill(self) -> None:
@@ -270,6 +271,31 @@ def test_a_session_member_outliving_the_host_stays_pending_on_every_retry(
     assert (first.gone, first.reason) == (False, "session members outlived the host")
     assert (again.gone, again.reason) == (False, "session members outlived the host")
     assert launch.stop() == StopVerdict(True, "host exited", "kept")
+
+
+@linux_only
+def test_an_inspection_reports_a_running_host_without_asking_it_to_stop(
+    host_factory: Any,
+) -> None:
+    launch = host_factory()
+
+    verdict = launch.stop(inspect=True)
+
+    assert verdict == StopVerdict(False, "host is running", "kept")
+    assert launch.noted() == []
+    assert launch.process.poll() is None
+    assert launch.state.exists()
+
+
+@linux_only
+def test_an_inspection_confirms_an_exited_launch_and_its_empty_session(
+    host_factory: Any,
+) -> None:
+    launch = host_factory()
+    launch.kill()
+
+    assert launch.stop(inspect=True) == StopVerdict(True, "host exited", "kept")
+    assert launch.state.exists()
 
 
 @linux_only
@@ -486,7 +512,7 @@ def test_the_command_carries_only_the_nonce_digest() -> None:
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": "/home/u/.agent-bridge/session-hosts/host-s1.json",
         "session_id": "s1", "nonce_sha256": hashlib.sha256(b"secret-nonce").hexdigest(),
-        "pids": [900, 901], "wait": 5.0, "retire": True, "boot": "",
+        "pids": [900, 901], "wait": 5.0, "retire": True, "inspect": False, "boot": "",
     }
 
 
@@ -504,6 +530,7 @@ def test_the_command_carries_only_the_nonce_digest() -> None:
     (("", "s1", ""), {"pids": (900,), "retire_authority": True}),
     (("", "s1", "n"), {"pids": (900,)}),
     (("", "s1", ""), {"pids": (900,), "boot_id": 7}),
+    (("/state.json", "s1", "n"), {"inspect_only": True, "retire_authority": True}),
 ])
 def test_invalid_stop_arguments_raise_without_naming_values(
     args: tuple[str, str, str], kwargs: dict[str, Any],
@@ -1060,7 +1087,7 @@ async def test_remote_reap_asks_the_records_own_host(
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": _STATE_FILE, "session_id": "s1",
         "nonce_sha256": hashlib.sha256(NONCE.encode()).hexdigest(),
-        "pids": [900, 901], "wait": 10.0, "retire": False, "boot": "",
+        "pids": [900, 901], "wait": 10.0, "retire": False, "inspect": False, "boot": "",
     }
     # Only the caller's admitted retirement may release the launch's targets.
     released.assert_not_called()

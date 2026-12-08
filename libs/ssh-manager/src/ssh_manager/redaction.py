@@ -233,7 +233,7 @@ async def redacted_call(
     # whatever unwinds past it. Resuming once more raises the error through the
     # task's ordinary path instead.
     await asyncio.sleep(0)
-    _raise_detached(error)
+    raise_detached(error)
 
 
 async def _settle(future: asyncio.Future[Any]) -> None:
@@ -346,7 +346,7 @@ def _fresh_instance(cls: type[Exception]) -> Exception:
         return cls.__new__(cls)
 
 
-def _raise_detached(error: Exception) -> NoReturn:
+def raise_detached(error: Exception) -> NoReturn:
     """Raise ``error`` with no cause or context, even inside a caller's handler.
 
     A plain ``raise`` attaches whatever exception the calling frames are

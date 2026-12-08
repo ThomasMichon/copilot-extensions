@@ -48,6 +48,7 @@ from agent_bridge.session_host.ssh_remote_scripts import (
     HOME_END_MARKER,
     IDENTITY_MISMATCH_EXIT,
     IDENTITY_MISMATCH_MARKER,
+    VERIFY_UNSAFE,
     home_command,
     identity_guard,
     identity_mismatch,
@@ -516,8 +517,11 @@ async def test_remote_paths_are_shell_quoted() -> None:
     assert push.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 3
     shell, flag, verify = shlex.split(manager.commands[3][1])
     assert (shell, flag) == ("sh", "-c")
-    # -f, -r, wc and each of the three hash tools.
-    assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 6
+    # The directory is made private before the cached bundle is trusted.
+    assert "mkdir -p '/home/u/odd dir/$(touch x)'" in verify
+    assert "[ ! -O '/home/u/odd dir/$(touch x)' ]" in verify
+    # -L, -f, -r, wc and each of the three hash tools.
+    assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 7
 
 
 @pytest.mark.parametrize(
@@ -1999,6 +2003,73 @@ async def test_verify_file_compares_size_and_digest(tmp_path: Path) -> None:
     dest.unlink()
     dest.mkdir()
     assert await transport.verify_file(str(payload), str(dest)) is False
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_a_cached_bundle_is_trusted_only_in_a_private_directory(tmp_path: Path) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    parent = tmp_path / "remote" / "session-host"
+    dest = parent / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+    await transport.push_file(str(payload), str(dest))
+
+    # A directory widened since the copy is made private again before reuse.
+    parent.chmod(0o755)
+    assert await transport.verify_file(str(payload), str(dest)) is True
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o700
+
+    # A symlinked bundle is never followed, even to an identical file.
+    elsewhere = tmp_path / "elsewhere.pyz"
+    elsewhere.write_bytes(payload.read_bytes())
+    dest.unlink()
+    dest.symlink_to(elsewhere)
+    assert await transport.verify_file(str(payload), str(dest)) is False
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_a_symlinked_bundle_directory_is_refused(tmp_path: Path) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o755)
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+    transport = _transport(_LocalShellManager())
+
+    with pytest.raises(SshRemoteError, match="not private to this account") as caught:
+        await transport.verify_file(str(payload), str(linked / "bundle.pyz"))
+    _assert_value_free(caught.value)
+    with pytest.raises(SshRemoteError, match="not private to this account"):
+        await transport.push_file(str(payload), str(linked / "bundle.pyz"))
+    assert list(real.iterdir()) == []
+    assert stat.S_IMODE(real.stat().st_mode) == 0o755
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root owns every directory",
+)
+async def test_a_bundle_directory_owned_by_another_account_is_refused() -> None:
+    # "/" exists and belongs to root: the check only reads it.
+    transport = _transport(_LocalShellManager())
+
+    with pytest.raises(SshRemoteError, match="not private to this account"):
+        await transport.verify_file(__file__, "/agent-bridge-never-created.pyz")
+
+
+@pytest.mark.asyncio
+async def test_an_unsafe_bundle_directory_reply_is_an_error() -> None:
+    transport = _transport(
+        _ScriptedManager({"__AGENT_BRIDGE_FILE_": (0, f"{VERIFY_UNSAFE}\n")}),
+    )
+
+    with pytest.raises(SshRemoteError, match="not private to this account") as caught:
+        await transport.verify_file(__file__, "/home/u/b.pyz")
+    _assert_value_free(caught.value)
 
 
 @pytest.mark.asyncio

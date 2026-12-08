@@ -850,7 +850,8 @@ async def test_remote_authority_without_a_nonce_never_stops_a_survivor(
     # the recorded processes and the Host's whole session are gone.
     assert t.stops == ([{
         "marker": STOP_MARKER, "path": "", "session_id": "sess1", "nonce_sha256": "",
-        "pids": [111, 222], "wait": 10.0, "retire": False, "boot": "boot-one",
+        "pids": [111, 222], "wait": 10.0, "retire": False, "inspect": False,
+        "boot": "boot-one",
     }] if checked else [])
 
 

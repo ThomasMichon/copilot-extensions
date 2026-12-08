@@ -104,6 +104,7 @@ from .ssh_remote_scripts import (
     HOME_COMMAND,
     VERIFY_MATCH,
     VERIFY_MISMATCH,
+    VERIFY_UNSAFE,
     VERIFY_UNVERIFIABLE,
     identity_guard,
     identity_mismatch,
@@ -207,6 +208,11 @@ class MeshSshTransport:
     @property
     def host_alias(self) -> str:
         return self._config.host_alias
+
+    @property
+    def expected_destination(self) -> dict[str, str] | None:
+        """The recorded destination this transport is pinned to, if rebuilt."""
+        return dict(self._expected) if self._expected is not None else None
 
     async def run(
         self,
@@ -455,7 +461,8 @@ class MeshSshTransport:
             )
         if rc == COPY_DESTINATION_EXIT:
             raise SshRemoteError(
-                "mesh Session Host bundle copy destination is a directory or symlink"
+                "mesh Session Host bundle copy destination is a directory or symlink, "
+                "or its directory is not private to this account"
             )
         if rc != 0:
             raise SshRemoteError(
@@ -493,6 +500,10 @@ class MeshSshTransport:
             raise SshRemoteError(
                 "mesh Session Host bundle check is impossible: the far side has no "
                 "SHA-256 tool"
+            )
+        if reply == VERIFY_UNSAFE:
+            raise SshRemoteError(
+                "mesh Session Host bundle directory is not private to this account"
             )
         if reply not in (VERIFY_MATCH, VERIFY_MISMATCH):
             raise SshRemoteError("mesh Session Host bundle check reply is malformed")
@@ -804,7 +815,10 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
 
 
 def ssh_transport_from_endpoint(
-    endpoint: object, *, manager: ConnectionManager | None = None,
+    endpoint: object,
+    *,
+    manager: ConnectionManager | None = None,
+    reverse_forwards: Iterable[str] | None = None,
 ) -> MeshSshTransport:
     """Rebuild the mesh transport recorded in a ``kind="ssh"`` endpoint.
 
@@ -818,12 +832,15 @@ def ssh_transport_from_endpoint(
     The transport only connects to the destination the endpoint recorded and
     derives its pins from that record; a missing Host directory or any drift
     surfaces as :class:`SshDestinationError` on first use, so recovery
-    classifies it as inconclusive too.
+    classifies it as inconclusive too. ``reverse_forwards`` replaces the
+    recorded relay specs (a relaunch carries the new launch's credential
+    relays); ``None`` keeps the recorded ones.
     """
     fields = _endpoint_fields(endpoint)
+    forwards = fields["reverse_forwards"] if reverse_forwards is None else list(reverse_forwards)
     transport = MeshSshTransport(
         fields["host_alias"],
-        reverse_forwards=fields["reverse_forwards"],
+        reverse_forwards=forwards,
         manager=manager,
         expected_destination=fields["expected_destination"],
     )

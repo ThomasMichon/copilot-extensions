@@ -1721,28 +1721,48 @@ bridge treats such a record.
 
 `build_ssh_spawner` (`session_host/ssh_spawner.py`) builds the launch half for
 a target that `far_side_ssh_supported` accepts: a POSIX shell, a valid host
-alias, not elevated and no CodeSpace or container. Session start does not call
-it yet; recovery of a launched mesh Host is a later change.
+alias, not elevated and no CodeSpace or container. A target it refuses has no
+local-Host fallback. Session start does not call it yet; recovery of a
+launched mesh Host is a later change.
 
 - **Per-user directory.** The bundle and Host logs live under
-  `$HOME/.cache/agent-bridge/session-host` (mode `0700`), resolved over SSH,
-  rather than a shared temporary directory where another account's files
-  could collide or be read.
-- **Refuse unless provably dead.** Before it launches, `MeshSshSpawner`
-  inspects the earlier Host read-only (`ssh_probe.py`). An unreachable
-  machine, a drifted destination, unparseable output or a Host that may still
-  run raises `RemoteSpawnCleanupPendingError`, so the caller keeps the
-  session's ownership. For an indexed launch (`expect_record`), a missing
-  authority file is accepted only once the recorded PIDs are provably gone.
+  `$HOME/.cache/agent-bridge/session-host`, resolved over SSH, rather than a
+  shared temporary directory where another account's files could collide or
+  be read. Every copy and every reuse check first requires that directory to
+  be a real directory the account owns (not a symlink) and makes it `0700`.
+- **Durable admission.** A detached launch outlives the bridge, so the
+  caller passes `launch_admission(session_id, nonce)`. It durably records the
+  submission before the launch command is sent and raises while an earlier
+  submission for the session is unresolved. Without it, or when it fails,
+  `MeshSshSpawner.spawn` raises `RemoteSpawnCleanupPendingError` and sends
+  nothing.
+- **Refuse unless provably gone** (`ssh_relaunch_gate.py`). Before it
+  launches, the spawner inspects the earlier Host read-only and requires:
+  - usable Linux boot and process evidence, even for a session never launched;
+  - for an indexed launch (`expect_record`, or `build_ssh_spawner(record=...)`),
+    a transport rebuilt from and bound to the recorded endpoint, and an
+    authority whose nonce and both PIDs match the record; a record without an
+    authority needs both recorded PIDs;
+  - a read-only census (`remote_stop.py`, `inspect_only`) showing the old
+    launch's Host, child and session are gone, or that the machine rebooted.
+  An unreachable machine, a drifted destination, unparseable output or a Host
+  that may still run raises `RemoteSpawnCleanupPendingError`, so the caller
+  keeps the session's ownership.
+- **Ready means this launch.** The ready poll accepts only a state file that
+  parses as a full authority for this session, carries this launch's nonce
+  and the Host protocol version, and reports `running`.
 - **Verified bundle.** A bundle already on the far side is reused only when
-  its size and SHA-256 match the local one.
+  its size and SHA-256 match the local one; a symlink is never followed.
 - **Value-free errors.** Preflight and launch errors carry the exit status and
-  whether stderr was present, never far-side output. The ready poll reads only
-  the state file, never the Host log. Forward and relay failures follow the
+  whether stderr was present, never far-side output. Any other error becomes a
+  generic one of the same allowed type. Every error is raised detached from
+  any cause or context, even inside a caller's exception handler. The ready
+  poll never reads the Host log. Forward and relay failures follow the
   redacted policy above. Launch-time relay serving probes run over the mesh
-  transport, whose errors never chain far-side detail. The base spawner exposes these as overridable seams
-  (`redact_ssh_diagnostics`, `_ensure_bundle`, `_remote_failure_detail`), so
-  CodeSpace and container launches keep their existing diagnostics.
+  transport, whose errors never chain far-side detail. The base spawner
+  exposes these as overridable seams (`redact_ssh_diagnostics`,
+  `_ensure_bundle`, `_remote_failure_detail`, `_admit_launch`), so CodeSpace
+  and container launches keep their existing behavior.
 - **Inherited stop.** Cleanup of a launch that failed after the Host started
   uses the Host-owned verified stop (`remote_stop.py`); the bridge sends no
   signal of its own.

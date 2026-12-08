@@ -111,6 +111,8 @@ COPY_DESTINATION_EXIT = 99
 VERIFY_MATCH = "__AGENT_BRIDGE_FILE_MATCH__"
 VERIFY_MISMATCH = "__AGENT_BRIDGE_FILE_MISMATCH__"
 VERIFY_UNVERIFIABLE = "__AGENT_BRIDGE_FILE_UNVERIFIABLE__"
+#: The file's directory is a symlink or belongs to another account.
+VERIFY_UNSAFE = "__AGENT_BRIDGE_FILE_UNSAFE__"
 _PY_SHA256 = "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"
 
 
@@ -143,6 +145,20 @@ def _digest_lines(source: str, unavailable: str) -> str:
     )
 
 
+def _private_directory(parent: str, refuse: str) -> str:
+    """Create ``parent`` (a quoted shell word) private to this account.
+
+    ``refuse`` runs when it is a symlink or another account owns it: making
+    such a directory ``0700`` would follow the link or change nothing the
+    account controls, so whatever is placed there could not be kept private.
+    """
+    return (
+        f"umask 077 && mkdir -p {parent} || exit $?\n"
+        f"if [ -L {parent} ] || [ ! -O {parent} ]; then {refuse}; fi\n"
+        f"chmod 700 {parent} || exit $?\n"
+    )
+
+
 def install_script(path: str, size: int, digest: str) -> str:
     """POSIX script installing stdin at ``path`` only if it arrives intact.
 
@@ -150,17 +166,19 @@ def install_script(path: str, size: int, digest: str) -> str:
     SHA-256 must equal ``size``/``digest`` before ``mv`` renames it into
     place. ``path`` must not be a directory or a symlink: ``mv`` would move
     the file *into* a directory (or the directory a symlink names) and still
-    succeed. Any failure removes the temporary file: a size or digest mismatch
-    exits :data:`COPY_CORRUPT_EXIT`, a missing hash tool
-    :data:`COPY_UNVERIFIABLE_EXIT`, a directory or symlink destination
-    :data:`COPY_DESTINATION_EXIT`, anything else with its own status.
+    succeed. Its directory must be a real directory this account owns; it is
+    made ``0700``. Any failure removes the temporary file: a size or digest
+    mismatch exits :data:`COPY_CORRUPT_EXIT`, a missing hash tool
+    :data:`COPY_UNVERIFIABLE_EXIT`, a directory or symlink destination (or a
+    symlinked or foreign directory) :data:`COPY_DESTINATION_EXIT`, anything
+    else with its own status.
     """
     checked_remote_path(path)
     parent = shlex.quote(posixpath.dirname(path))
     target = shlex.quote(path)
     return (
-        f"umask 077 && mkdir -p {parent} && chmod 700 {parent} || exit $?\n"
-        f"tmp={shlex.quote(f'{path}.tmp.')}$$\n"
+        _private_directory(parent, f"exit {COPY_DESTINATION_EXIT}")
+        + f"tmp={shlex.quote(f'{path}.tmp.')}$$\n"
         'fail() { rm -f "$tmp"; exit "$1"; }\n'
         'cat > "$tmp" || fail $?\n'
         'chmod 600 "$tmp" || fail $?\n'
@@ -177,12 +195,21 @@ def verify_script(path: str, size: int, digest: str) -> str:
     """POSIX script printing whether ``path`` has ``size`` bytes and ``digest``.
 
     Prints exactly one of :data:`VERIFY_MATCH`, :data:`VERIFY_MISMATCH` (also
-    for a missing, non-regular or unreadable file) or
-    :data:`VERIFY_UNVERIFIABLE`.
+    for a missing, non-regular, symlinked or unreadable file),
+    :data:`VERIFY_UNVERIFIABLE` or :data:`VERIFY_UNSAFE`.
+
+    A cached file is reused without being copied again, so this is also where
+    its directory is made private: it is created if missing, must be a real
+    directory this account owns (else :data:`VERIFY_UNSAFE`), and is made
+    ``0700`` before anything is compared. A symlink at ``path`` is never
+    followed; it reads as a mismatch, which the copy then refuses to replace.
     """
     checked_remote_path(path)
+    parent = shlex.quote(posixpath.dirname(path))
     target = shlex.quote(path)
     return (
+        _private_directory(parent, f"{{ echo {VERIFY_UNSAFE}; exit 0; }}")
+        + f"[ -L {target} ] && {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
         f"[ -f {target} ] && [ -r {target} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
         f"size=$(wc -c < {target} | tr -d '[:space:]')\n"
         f'[ "$size" = {int(size)} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n'
