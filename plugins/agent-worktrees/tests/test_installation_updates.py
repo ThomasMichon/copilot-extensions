@@ -1,6 +1,7 @@
 """One-plugin update admission, exact effects and read-only observed inventory."""
 
 import argparse
+from collections.abc import Callable, Iterator
 import contextlib
 import json
 import os
@@ -12,18 +13,27 @@ import time
 import venv
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypeVar
 
 import pytest
 
 from agent_worktrees import installation_updates as owner
-from agent_worktrees import reconcile, update_cli, update_options, update_runtime, update_runtime_plan
+from agent_worktrees import config, reconcile, update_cli, update_options, update_runtime, update_runtime_plan
+from agent_worktrees.update_runtime_source import PreparedRuntimeSource
 
 PLAN_REGISTERED = update_runtime_plan.plan_registered
 DEPLOYED_VERSION = reconcile.runtime_deployed_version
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def _record(calls: list[_T], value: _T, result: _R) -> _R:
+    calls.append(value)
+    return result
 
 
 @pytest.fixture
-def installed(tmp_path, monkeypatch):
+def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     payloads = {}
     for name, scope in (("agent-example", "universal"), ("guide", "none"), ("agent-other", "universal")):
         path = tmp_path / name
@@ -39,14 +49,16 @@ def installed(tmp_path, monkeypatch):
     ))
     monkeypatch.setattr(reconcile, "runtime_deployed_version", lambda *a, **k: "1")
     monkeypatch.setattr(reconcile, "runtime_running_version", lambda *a, **k: "0")
-    monkeypatch.setattr(owner.config, "detect_platform", lambda: "linux")
+    monkeypatch.setattr(config, "detect_platform", lambda: "linux")
     monkeypatch.setattr(update_runtime, "_refresh_marketplace", lambda *a, **k: True)
     monkeypatch.setattr(update_runtime_plan, "plan_registered", lambda name, *a, **k:
         update_runtime_plan.RuntimeUpdateStep(name, "runtime_reconcile", payloads[name], eligible=True))
     return payloads
 
 
-def test_inventory_is_read_only_and_does_not_confuse_versions(installed, monkeypatch):
+def test_inventory_is_read_only_and_does_not_confuse_versions(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda *a, **k: pytest.fail("browse acquired a payload"))
     before = {p: p.read_bytes() for root in installed.values() for p in root.rglob("*") if p.is_file()}
     facts = owner.inventory()
@@ -66,7 +78,7 @@ def test_inventory_is_read_only_and_does_not_confuse_versions(installed, monkeyp
     assert before == {p: p.read_bytes() for p in before}
 
 
-def installed_capability_runtime(tmp_path, monkeypatch):
+def installed_capability_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     from agent_worktrees import project_update_controller
 
     root = tmp_path / "engine"
@@ -75,12 +87,14 @@ def installed_capability_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(
         project_update_controller, "__file__", str(prefix / "site" / "agent_worktrees" / "project_update_controller.py"),
     )
-    monkeypatch.setattr(owner.config, "install_dir", lambda: root)
+    monkeypatch.setattr(config, "install_dir", lambda: root)
     return prefix
 
 
 @pytest.mark.parametrize("capable", [False, True])
-def test_inventory_advertises_delegation_only_with_a_capable_driver(installed, monkeypatch, tmp_path, capable):
+def test_inventory_advertises_delegation_only_with_a_capable_driver(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capable: bool,
+) -> None:
     from agent_worktrees import update_driver_cli
 
     prefix = installed_capability_runtime(tmp_path, monkeypatch)
@@ -106,7 +120,9 @@ def test_inventory_advertises_delegation_only_with_a_capable_driver(installed, m
 
 
 @pytest.mark.parametrize("foreign", ["options", "driver"])
-def test_runtime_backend_intent_capability_requires_selected_modules(monkeypatch, tmp_path, foreign):
+def test_runtime_backend_intent_capability_requires_selected_modules(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, foreign: str,
+) -> None:
     from agent_worktrees import project_update_controller, update_driver_cli
 
     prefix = tmp_path / "selected"
@@ -117,7 +133,9 @@ def test_runtime_backend_intent_capability_requires_selected_modules(monkeypatch
 
 
 @pytest.mark.parametrize("foreign", [False, True])
-def test_project_integration_capability_requires_selected_runtime(installed, monkeypatch, tmp_path, foreign):
+def test_project_integration_capability_requires_selected_runtime(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, foreign: bool,
+) -> None:
     from agent_worktrees import manager_launch_cli, manager_recovery, picker_profiles_cli, update_integration
 
     prefix = installed_capability_runtime(tmp_path, monkeypatch)
@@ -139,7 +157,9 @@ def test_project_integration_capability_requires_selected_runtime(installed, mon
 
 
 @pytest.mark.parametrize("missing", ["foreign-profile", "profile-binding", "controller-selection"])
-def test_project_integration_requires_verified_profile_owner(monkeypatch, tmp_path, missing):
+def test_project_integration_requires_verified_profile_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str,
+) -> None:
     from agent_worktrees import (
         manager_launch_cli, manager_recovery, picker_profiles_cli,
         project_update_controller, update_integration,
@@ -157,7 +177,9 @@ def test_project_integration_requires_verified_profile_owner(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("foreign", [False, True])
-def test_targeted_payload_install_requires_local_activation_owner(installed, monkeypatch, tmp_path, foreign):
+def test_targeted_payload_install_requires_local_activation_owner(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, foreign: bool,
+) -> None:
     from agent_worktrees import update_acquisition, update_driver_cli
 
     prefix = installed_capability_runtime(tmp_path, monkeypatch)
@@ -187,7 +209,9 @@ def test_targeted_payload_install_requires_local_activation_owner(installed, mon
     assert capability["targeted_payload_install"] is (not foreign)
 
 
-def test_inventory_does_not_advertise_an_incomplete_driver(installed, monkeypatch, tmp_path):
+def test_inventory_does_not_advertise_an_incomplete_driver(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     prefix = installed_capability_runtime(tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "update_driver", SimpleNamespace(
         __file__=str(prefix / "site" / "update_driver" / "__init__.py"),
@@ -197,7 +221,9 @@ def test_inventory_does_not_advertise_an_incomplete_driver(installed, monkeypatc
 
 
 @pytest.mark.parametrize("foreign", ["controller", "driver", "installation"])
-def test_inventory_does_not_advertise_foreign_runtime_code(installed, monkeypatch, tmp_path, foreign):
+def test_inventory_does_not_advertise_foreign_runtime_code(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, foreign: str,
+) -> None:
     from agent_worktrees import project_update_controller
 
     prefix = installed_capability_runtime(tmp_path, monkeypatch)
@@ -214,14 +240,14 @@ def test_inventory_does_not_advertise_foreign_runtime_code(installed, monkeypatc
     elif foreign == "driver":
         driver.__file__ = str(tmp_path / "checkout" / "driver.py")
     else:
-        monkeypatch.setattr(owner.config, "install_dir", lambda: tmp_path / "other-engine")
+        monkeypatch.setattr(config, "install_dir", lambda: tmp_path / "other-engine")
     assert owner.inventory()["project_controller_delegation"] is None
 
 
 @pytest.mark.parametrize("valid", [False, True])
 def test_inventory_observes_application_selection_not_stale_legacy_version(
-    installed, tmp_path, valid,
-):
+    installed: dict[str, Path], tmp_path: Path, valid: bool,
+) -> None:
     root = tmp_path / "selected" / "agent-example"
     version = "2.0.0+source.fixture.profile.fixture"
     slot = root / "versions" / version
@@ -239,8 +265,8 @@ def test_inventory_observes_application_selection_not_stale_legacy_version(
 
 @pytest.mark.parametrize("selected", ["dev", "dev-" + "a" * 32, "dev-" + "b" * 64, "dev-../outside"])
 def test_inventory_keeps_legacy_dev_manifest_fallback_without_accepting_unsafe_names(
-    installed, tmp_path, selected,
-):
+    installed: dict[str, Path], tmp_path: Path, selected: str,
+) -> None:
     root = tmp_path / "selected" / "agent-example"
     root.mkdir(parents=True)
     marker = root / "current-version"
@@ -254,8 +280,8 @@ def test_inventory_keeps_legacy_dev_manifest_fallback_without_accepting_unsafe_n
 
 @pytest.mark.parametrize("available", [False, True])
 def test_inventory_source_profile_support_does_not_change_marketplace_eligibility(
-    installed, monkeypatch, tmp_path, available,
-):
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, available: bool,
+) -> None:
     from agent_worktrees import update_runtime_target as target
 
     payload = tmp_path / "agent-containers"
@@ -269,7 +295,9 @@ def test_inventory_source_profile_support_does_not_change_marketplace_eligibilit
     calls = []
     monkeypatch.setattr(reconcile, "runtime_installer_environment", lambda *a: ({"PROFILE_ENV": "selected"}, root))
 
-    def profile(name, owner, runtime, environment):
+    def profile(
+        name: str, owner: Path, runtime: Path, environment: dict[str, str],
+    ) -> dict[str, str]:
         calls.append(name)
         assert (name, owner, runtime, environment) == (
             "agent-containers", payload, root, {"PROFILE_ENV": "selected"},
@@ -282,14 +310,17 @@ def test_inventory_source_profile_support_does_not_change_marketplace_eligibilit
     result = owner.inventory()
     row = next(row for row in result["entries"] if row["id"] == "agent-containers")
     assert row["updatable"] and row["limitation"] == ""
-    assert result["runtime_sources"]["application_profiles"] == {
-        "agent-containers": {"selection": selection} if available else {"error": "update installed profile tooling"},
-    }
+    expected: dict[str, object] = (
+        {"selection": selection} if available else {"error": "update installed profile tooling"}
+    )
+    assert result["runtime_sources"]["application_profiles"] == {"agent-containers": expected}
     assert calls == ["agent-containers"]
     assert not root.exists()
 
 
-def test_inventory_does_not_spawn_current_footprint_probes(installed, monkeypatch, tmp_path):
+def test_inventory_does_not_spawn_current_footprint_probes(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     engine = tmp_path / "agent-worktrees"
     (engine / "scripts").mkdir(parents=True)
     (engine / "plugin.json").write_text('{"name":"agent-worktrees","version":"2","runtimeScope":"universal"}')
@@ -312,10 +343,12 @@ def test_inventory_does_not_spawn_current_footprint_probes(installed, monkeypatc
 
 
 @pytest.mark.parametrize("name", ["guide", "agent-example"])
-def test_target_acquires_and_executes_only_selected_owner(installed, monkeypatch, name):
-    calls = []
-    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda target, market, **k: calls.append(("payload", target)) or "OK")
-    monkeypatch.setattr(update_runtime, "_execute_runtime_step", lambda step: calls.append(("runtime", step.name)) or "OK")
+def test_target_acquires_and_executes_only_selected_owner(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda target, market, **k: _record(calls, ("payload", target), "OK"))
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", lambda step: _record(calls, ("runtime", step.name), "OK"))
     monkeypatch.setattr(update_runtime, "_fast_forward_project_anchors", lambda: pytest.fail("target updated anchors"))
     monkeypatch.setattr(update_cli, "_prune_stale_pivots_after_update", lambda: pytest.fail("target pruned unrelated pivots"))
     before = (installed["agent-other"] / "plugin.json").read_bytes()
@@ -324,18 +357,22 @@ def test_target_acquires_and_executes_only_selected_owner(installed, monkeypatch
     assert (installed["agent-other"] / "plugin.json").read_bytes() == before
 
 
-def test_failed_acquisition_stops_runtime_and_retry_reuses_target(installed, monkeypatch):
-    calls = []
+def test_failed_acquisition_stops_runtime_and_retry_reuses_target(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
     results = iter(["authentication denied", "OK"])
     monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda target, market, **k: next(results))
-    monkeypatch.setattr(update_runtime, "_execute_runtime_step", lambda step: calls.append(step.name) or "OK")
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", lambda step: _record(calls, step.name, "OK"))
     assert owner.update_target("agent-example") == 1
     assert calls == []
     assert owner.update_target("agent-example") == 0
     assert calls == ["agent-example"]
 
 
-def test_policy_block_is_visible_and_refuses_before_acquisition(installed, monkeypatch):
+def test_policy_block_is_visible_and_refuses_before_acquisition(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(update_runtime_plan, "plan_registered", lambda name, *a, **k:
         update_runtime_plan.RuntimeUpdateStep(name, "runtime_reconcile", installed[name], status="SKIPPED (machine policy)"))
     monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda *a, **k: pytest.fail("blocked policy acquired"))
@@ -346,12 +383,16 @@ def test_policy_block_is_visible_and_refuses_before_acquisition(installed, monke
 
 
 @pytest.mark.parametrize("name", ["unknown", "../other", "agent-example/other"])
-def test_unknown_or_unsafe_target_never_becomes_suite_update(installed, monkeypatch, name):
+def test_unknown_or_unsafe_target_never_becomes_suite_update(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
     monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda *a, **k: pytest.fail("invalid target acquired"))
     assert owner.update_target(name) == 1
 
 
-def test_old_engine_installer_cannot_recover_manager_as_target_effect(tmp_path, monkeypatch):
+def test_old_engine_installer_cannot_recover_manager_as_target_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     (tmp_path / "scripts").mkdir()
     (tmp_path / "plugin.json").write_text('{"runtimeScope":"universal"}')
     for ext in ("sh", "ps1"):
@@ -359,16 +400,19 @@ def test_old_engine_installer_cannot_recover_manager_as_target_effect(tmp_path, 
     monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda name: tmp_path)
     monkeypatch.setattr(update_runtime_plan, "plan_engine", lambda *a, **k:
         update_runtime_plan.RuntimeUpdateStep("agent-worktrees", "engine_runtime", tmp_path))
+    selected = update_runtime._RegisteredPluginTarget(None, update_runtime._PluginActivation.ACTIVE)
     with pytest.raises(ValueError, match="lacks targeted"):
-        owner.target_plan("agent-worktrees", None)
+        owner.target_plan("agent-worktrees", selected)
     for ext in ("sh", "ps1"):
         (tmp_path / "scripts" / f"install.{ext}").write_text("AGENT_WORKTREES_TARGETED_UPDATE")
-    assert owner.target_plan("agent-worktrees", None).environment["AGENT_WORKTREES_TARGETED_UPDATE"] == "1"
+    assert owner.target_plan("agent-worktrees", selected).environment["AGENT_WORKTREES_TARGETED_UPDATE"] == "1"
 
 
 @pytest.mark.parametrize("prepared_supported", [False, True])
 @pytest.mark.parametrize("declared", [False, True])
-def test_isolated_engine_checks_execution_artifact_not_authority(tmp_path, prepared_supported, declared):
+def test_isolated_engine_checks_execution_artifact_not_authority(
+    tmp_path: Path, prepared_supported: bool, declared: bool,
+) -> None:
     authority, prepared = tmp_path / "authority", tmp_path / "prepared"
     for payload, supported in ((authority, not prepared_supported), (prepared, prepared_supported)):
         (payload / "scripts").mkdir(parents=True)
@@ -382,9 +426,20 @@ def test_isolated_engine_checks_execution_artifact_not_authority(tmp_path, prepa
                 "windows": {"script": "scripts/construct.ps1", "argument": "-FromBundle"},
                 "posix": {"script": "scripts/construct.sh", "argument": "--from-bundle"},
             }))
+    identity = {
+        "runtime_source": {"plugin": "agent-worktrees", "package_version": "1"},
+        "runtime_version": "1",
+    }
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
     step = update_runtime_plan.RuntimeUpdateStep(
         "agent-worktrees", "engine_runtime", authority,
-        source=SimpleNamespace(payload=prepared, install_source=tmp_path / "inputs" if declared else None),
+        source=PreparedRuntimeSource(
+            prepared, json.dumps(identity), install_source=inputs if declared else None,
+            native=json.dumps({
+                "identity": identity, "runtime_version": "1.profile.fixture", "payload_hash": "a" * 64,
+            }) if declared else None,
+        ),
     )
     if prepared_supported:
         assert owner.isolated_engine_step(step).environment["AGENT_WORKTREES_TARGETED_UPDATE"] == "1"
@@ -395,7 +450,7 @@ def test_isolated_engine_checks_execution_artifact_not_authority(tmp_path, prepa
 
 @pytest.mark.skipif(os.name == "nt", reason="native POSIX installer function")
 @pytest.mark.parametrize("targeted", [False, True])
-def test_posix_engine_installer_recovery_matches_selected_scope(tmp_path, targeted):
+def test_posix_engine_installer_recovery_matches_selected_scope(tmp_path: Path, targeted: bool) -> None:
     from agent_procutil import no_window_kwargs
 
     payload = Path(__file__).resolve().parents[1]
@@ -415,6 +470,7 @@ def test_posix_engine_installer_recovery_matches_selected_scope(tmp_path, target
 set -eu
 ACTION=update
 OWNER_ARG=
+INSTALL_SOURCE_ARG=
 CONTEXTUAL_INSTALL=false
 PLUGIN_DIR="$FIXTURE_ROOT"
 SCRIPT_DIR="$FIXTURE_ROOT"
@@ -440,7 +496,7 @@ _deploy_python_runtime
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_installer_branches_preserve_unrelated_finishing_effects():
+def test_installer_branches_preserve_unrelated_finishing_effects() -> None:
     root = Path(__file__).resolve().parents[1] / "scripts"
     for ext, start, finish in (
         ("sh", 'if [[ "${AGENT_WORKTREES_TARGETED_UPDATE', "\n        fi"),
@@ -455,7 +511,7 @@ def test_installer_branches_preserve_unrelated_finishing_effects():
         assert "reconcile_binstubs" not in branch and "Reconcile-Binstubs" not in branch
 
 
-def test_target_flags_survive_driver_forwarding_and_reject_force():
+def test_target_flags_survive_driver_forwarding_and_reject_force() -> None:
     args = argparse.Namespace(target="guide")
     assert update_options.forwarded_flags(args) == ["--target", "guide"]
     with pytest.raises(SystemExit):
@@ -464,7 +520,9 @@ def test_target_flags_survive_driver_forwarding_and_reject_force():
         update_options.validate_auth_flags(argparse.Namespace(target="guide", skip_modules=[]))
 
 
-def test_disabled_payload_only_plugin_update_does_not_require_enabling(installed, monkeypatch):
+def test_disabled_payload_only_plugin_update_does_not_require_enabling(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     inactive = update_runtime._RegisteredPluginTarget(None, update_runtime._PluginActivation.INACTIVE)
     monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {"guide": inactive})
     monkeypatch.setattr(update_runtime_plan, "plan_registered", lambda name, *a, **k:
@@ -475,14 +533,14 @@ def test_disabled_payload_only_plugin_update_does_not_require_enabling(installed
     assert owner.update_target("guide") == 0
 
 
-def test_real_update_parser_routes_inventory_without_execution(monkeypatch):
+def test_real_update_parser_routes_inventory_without_execution(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import update_driver_cli
 
     parser = argparse.ArgumentParser()
     update_cli.add_parsers(parser.add_subparsers(dest="command"))
     args = parser.parse_args(["update", "--inventory", "--json"])
-    calls = []
-    monkeypatch.setattr(owner, "print_inventory", lambda: calls.append("read") or 0)
+    calls: list[str] = []
+    monkeypatch.setattr(owner, "print_inventory", lambda: _record(calls, "read", 0))
     assert update_driver_cli.cmd_update_request(args) == 0
     assert calls == ["read"]
     with pytest.raises(SystemExit):
@@ -492,7 +550,9 @@ def test_real_update_parser_routes_inventory_without_execution(monkeypatch):
 
 
 @pytest.mark.parametrize("target", ["", " ", "../plugin"])
-def test_empty_or_invalid_target_is_never_dropped_into_suite(installed, monkeypatch, target):
+def test_empty_or_invalid_target_is_never_dropped_into_suite(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
     monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda *a, **k: pytest.fail("invalid target acquired"))
     args = argparse.Namespace(target=target)
     with pytest.raises(SystemExit):
@@ -501,10 +561,12 @@ def test_empty_or_invalid_target_is_never_dropped_into_suite(installed, monkeypa
     assert update_cli._update_in_plugin_steps(args) == 1
 
 
-def test_inventory_warnings_stay_on_stderr_not_in_json(installed, monkeypatch, capsys):
+def test_inventory_warnings_stay_on_stderr_not_in_json(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     original = update_runtime._registered_plugin_targets
 
-    def warned():
+    def warned() -> dict[str, update_runtime._RegisteredPluginTarget]:
         print("Warning: activation metadata unavailable")
         return original()
 
@@ -515,13 +577,15 @@ def test_inventory_warnings_stay_on_stderr_not_in_json(installed, monkeypatch, c
     assert "activation metadata" in captured.err
 
 
-def test_payload_only_scope_change_cannot_install_disabled_runtime(installed, monkeypatch):
+def test_payload_only_scope_change_cannot_install_disabled_runtime(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     inactive = update_runtime._RegisteredPluginTarget(None, update_runtime._PluginActivation.INACTIVE)
     monkeypatch.setattr(update_runtime, "_registered_plugin_targets", lambda: {"guide": inactive})
     monkeypatch.setattr(update_runtime_plan, "plan_registered", lambda name, *a, **k:
         update_runtime_plan.RuntimeUpdateStep(name, "runtime_reconcile", installed[name], status="payload-only"))
 
-    def acquire(*args, **kwargs):
+    def acquire(*args: object, **kwargs: object) -> str:
         (installed["guide"] / "plugin.json").write_text('{"name":"guide","version":"3","runtimeScope":"universal"}')
         return "OK"
 
@@ -530,17 +594,19 @@ def test_payload_only_scope_change_cannot_install_disabled_runtime(installed, mo
     assert owner.update_target("guide") == 1
 
 
-def test_target_executes_under_engine_custody_without_legacy_manager_handoff(monkeypatch):
+def test_target_executes_under_engine_custody_without_legacy_manager_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees import __main__ as core
 
     monkeypatch.setattr(update_cli, "_usable_worktree_manager", lambda: pytest.fail("target probed legacy Manager"))
-    calls = []
-    monkeypatch.setattr(core, "_cmd_update_in_plugin", lambda args: calls.append(args.target) or 0)
+    calls: list[str] = []
+    monkeypatch.setattr(core, "_cmd_update_in_plugin", lambda args: _record(calls, args.target, 0))
     assert update_cli.cmd_update(argparse.Namespace(target="guide")) == 0
     assert calls == ["guide"]
 
 
-def test_target_authentication_prepares_only_its_owning_context(monkeypatch):
+def test_target_authentication_prepares_only_its_owning_context(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import update_auth_context as auth
 
     prepared = []
@@ -550,13 +616,13 @@ def test_target_authentication_prepares_only_its_owning_context(monkeypatch):
     )
 
     @contextlib.contextmanager
-    def session():
+    def session() -> Iterator[SimpleNamespace]:
         yield value
 
     monkeypatch.setattr(auth, "session", session)
     monkeypatch.setattr(auth, "_marketplace_context", lambda: "unrelated-default")
 
-    def steps(args):
+    def steps(args: argparse.Namespace) -> int:
         value.prepare("selected-target")
         return 0
 
@@ -564,7 +630,9 @@ def test_target_authentication_prepares_only_its_owning_context(monkeypatch):
     assert prepared == ["selected-target"]
 
 
-def test_engine_target_preserves_no_install_fallback_acquisition_policy(installed, monkeypatch, tmp_path):
+def test_engine_target_preserves_no_install_fallback_acquisition_policy(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     import subprocess
     from agent_worktrees import update_acquisition, update_auth_context
 
@@ -583,7 +651,7 @@ def test_engine_target_preserves_no_install_fallback_acquisition_policy(installe
     monkeypatch.setattr(update_acquisition, "_WINDOWS", False)
     calls = []
 
-    def fail(argv, **kwargs):
+    def fail(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 1, "", "plugin agent-worktrees is not installed")
 
@@ -596,8 +664,8 @@ def test_engine_target_preserves_no_install_fallback_acquisition_policy(installe
 @pytest.mark.parametrize("name", ["efforts", "visions", "customizing-copilot"])
 @pytest.mark.parametrize("enabled", [True, False])
 def test_shipped_payload_only_manifest_without_scope_remains_updatable(
-    installed, monkeypatch, tmp_path, name, enabled,
-):
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str, enabled: bool,
+) -> None:
     payload = tmp_path / name
     payload.mkdir()
     shipped = Path(__file__).resolve().parents[2] / name / "plugin.json"
@@ -620,7 +688,9 @@ def test_shipped_payload_only_manifest_without_scope_remains_updatable(
 
 
 @pytest.mark.parametrize("scope", [None, 42, "invalid", {}])
-def test_malformed_explicit_runtime_scope_is_not_payload_only(installed, monkeypatch, scope):
+def test_malformed_explicit_runtime_scope_is_not_payload_only(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, scope: object,
+) -> None:
     (installed["guide"] / "plugin.json").write_text(json.dumps({
         "name": "guide", "version": "2", "runtimeScope": scope,
     }))
@@ -632,14 +702,16 @@ def test_malformed_explicit_runtime_scope_is_not_payload_only(installed, monkeyp
     assert owner.update_target("guide") == 1
 
 
-def test_acquired_runtime_policy_block_is_failure_not_success(installed, monkeypatch):
+def test_acquired_runtime_policy_block_is_failure_not_success(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     plans = iter([
         update_runtime_plan.RuntimeUpdateStep("guide", "runtime_reconcile", installed["guide"], status="payload-only"),
         update_runtime_plan.RuntimeUpdateStep("guide", "runtime_reconcile", installed["guide"], status="SKIPPED (machine policy)"),
     ])
     monkeypatch.setattr(owner, "target_plan", lambda *a: next(plans))
 
-    def acquire(*args, **kwargs):
+    def acquire(*args: object, **kwargs: object) -> str:
         (installed["guide"] / "plugin.json").write_text('{"name":"guide","version":"3","runtimeScope":"machine-gated"}')
         return "OK"
 
@@ -649,7 +721,9 @@ def test_acquired_runtime_policy_block_is_failure_not_success(installed, monkeyp
 
 
 @pytest.mark.parametrize("document", ["[]", "null", '"not-an-object"', "{invalid"])
-def test_malformed_manifest_cannot_hide_valid_peer_inventory(installed, monkeypatch, document):
+def test_malformed_manifest_cannot_hide_valid_peer_inventory(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, document: str,
+) -> None:
     (installed["guide"] / "plugin.json").write_text(document)
     monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda *a, **k: pytest.fail("malformed payload acquired"))
     rows = {row["id"]: row for row in owner.inventory()["entries"]}
@@ -664,8 +738,9 @@ def test_malformed_manifest_cannot_hide_valid_peer_inventory(installed, monkeypa
     "missing-interpreter", "incomplete", "wrong-selection", "failed-repair",
 ])
 def test_current_manifest_recovers_selected_runtime_through_target_update(
-    installed, monkeypatch, tmp_path, fault, record_testsuite_property,
-):
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: str,
+    record_testsuite_property: Callable[[str, object], None],
+) -> None:
     name = "agent-example"
     payload = installed[name]
     scripts = payload / "scripts"
@@ -716,13 +791,13 @@ def test_current_manifest_recovers_selected_runtime_through_target_update(
     monkeypatch.setattr(reconcile, "runtime_deployed_version", DEPLOYED_VERSION)
     monkeypatch.setattr(reconcile, "runtime_installer_environment", lambda *a: (dict(os.environ), root))
     monkeypatch.setattr(update_runtime, "_machine_gate_blocks", lambda *a: False)
-    monkeypatch.setattr(owner.config, "detect_platform", lambda: "windows" if os.name == "nt" else "linux")
+    monkeypatch.setattr(config, "detect_platform", lambda: "windows" if os.name == "nt" else "linux")
     monkeypatch.setattr(update_runtime, "_installer_timeout", lambda *a: 30)
     monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda *a, **k: "OK")
     probe = update_runtime_plan._runtime_footprint_current
     timings = []
 
-    def measured(step):
+    def measured(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
         started = time.monotonic()
         try:
             return probe(step)
@@ -740,12 +815,12 @@ def test_current_manifest_recovers_selected_runtime_through_target_update(
         return
     assert result == 0
     assert (root / "installer-ran").is_file()
-    result = subprocess.run(
+    observed = subprocess.run(
         [str(python), "-I", "-B", "-c", "import sys; print(sys.prefix)"],
         capture_output=True, text=True, timeout=10,
     )
-    assert result.returncode == 0, result.stderr
-    assert Path(result.stdout.strip()) == slot
+    assert observed.returncode == 0, observed.stderr
+    assert Path(observed.stdout.strip()) == slot
     assert (root / "current-version").read_text() == "2"
     assert state.read_text() == '{"preserved":true}'
     (root / "installer-ran").unlink()
@@ -758,7 +833,9 @@ def test_current_manifest_recovers_selected_runtime_through_target_update(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX actual-installer fixture; native Windows remains separate")
-def test_real_selected_installer_publishes_version_without_unrelated_effects(installed, monkeypatch, tmp_path):
+def test_real_selected_installer_publishes_version_without_unrelated_effects(
+    installed: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     name = "agent-example"
     selected = tmp_path / "selected-runtime"
     selected.mkdir()
@@ -773,8 +850,8 @@ def test_real_selected_installer_publishes_version_without_unrelated_effects(ins
     monkeypatch.setattr(reconcile, "runtime_installer_environment", lambda *a: (dict(os.environ), selected))
     monkeypatch.setattr(update_runtime, "_machine_gate_blocks", lambda *a: False)
     monkeypatch.setattr(update_runtime, "_installer_timeout", lambda *a: 30)
-    acquisition = []
-    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda target, *a, **k: acquisition.append(target) or "OK")
+    acquisition: list[str] = []
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda target, *a, **k: _record(acquisition, target, "OK"))
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     assert owner.update_target(name) == 0
     assert acquisition == [name]

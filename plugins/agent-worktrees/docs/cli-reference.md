@@ -2113,6 +2113,14 @@ The public command submits a durable request before Manager or standalone
 execution. `--wait` observes it by default; `--detach --json` returns an
 acceptance receipt, and `--request-status <id> --json` is a project-independent
 read-only query. `--no-manager` still uses the same execution authority.
+Raw automatic engine requests also recheck the optional automatic-ownership
+policy at their borrowed execution entry, under the existing authenticated queue
+custody. This preserves admission when an older already-running worker drains
+a request for the newer engine. An enrolled Manager/external owner, explicit
+disable or invalid policy returns exit 3 before native update work. An absent
+policy preserves standalone automation; manual requests and Manager-origin
+requests retain their existing admission. No submitting/waiting caller lock
+stands in for executor lifetime.
 `--supervised-debug` uses foreground supervision under that authority.
 `--recovery-status` reports restart-confirmed settlement availability;
 `--recover-after-restart` settles only old-boot interrupted work without
@@ -2520,6 +2528,13 @@ returns `{contract: 1, entries: [...]}` with installed/enabled distinctions,
 payload, selected-runtime and observed-running versions, installation provenance,
 update readiness and actionable limitations. `execution_source` identifies the
 executing engine installation for attribution of its durable requests.
+The additive `automatic_update_capabilities` list declares
+`queued-automatic-ownership/v1` and `borrowed-engine-automatic-ownership/v1`
+only when the executing immutable engine and its shared policy implementation
+belong to that selected runtime. Missing, older or foreign support returns an
+empty list, not inferred capability from a newer payload or package version.
+Older version-1 readers may ignore this list. These declarations do not establish
+support for a separate Manager policy writer or change any caller's dispatch.
 It does not enqueue work, acquire
 payloads, start services or request credentials. Missing running evidence is
 unknown, not the on-disk package version.
