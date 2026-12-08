@@ -831,7 +831,9 @@ the Manager's own entry points.
   slot's setup and, since #15732, retires the outgoing Manager daemon once
   the incoming one serves), then starts the stopped services through the new
   launchers. Rollback restores the launcher snapshot the applied migration
-  recorded, runs `worktree-manager mux-daemon ensure` through the restored
+  recorded (on POSIX each file's mode as well, even when its bytes already
+  match, and verification compares the mode), runs
+  `worktree-manager mux-daemon ensure` through the restored
   launcher, retires the app-footprint daemon (`retire_outgoing`) and starts
   the services. The legacy `runtime_install.py` is not needed: restoring the
   launchers is the legacy route back, and it is absent on the dogfood

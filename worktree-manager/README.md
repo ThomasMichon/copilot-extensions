@@ -296,7 +296,8 @@ The steps around the copy run through the Manager's own entry points:
   staged applications (their setup rewrites the launchers, and Manager
   activation retires the outgoing Manager daemon), then starts the stopped
   services through the new launchers. Rollback restores the launchers the
-  applied migration recorded, ensures the legacy Manager daemon through
+  applied migration recorded (on POSIX their mode too, and verification
+  reports a mode-only drift), ensures the legacy Manager daemon through
   `worktree-manager mux-daemon ensure`, retires the app-footprint one and
   starts the services. Lifecycle verbs and setup run without the roots and
   runtime locations (routing, run, socket, pipe, PID and log paths) the

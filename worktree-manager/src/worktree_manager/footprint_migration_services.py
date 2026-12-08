@@ -321,7 +321,7 @@ def snapshot(home: Path, commands: Iterable[str], directory: Path) -> dict[str, 
             data = path.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             write_private(directory / "blobs" / digest, data)
-            rows.append({"name": path.name, "sha256": digest, "mode": stat.S_IMODE(info.st_mode)})
+            rows.append({"name": path.name, "sha256": digest, "mode": _mode(path)})
     record = {
         "schema": SNAPSHOT_SCHEMA, "version": 1, "binDir": str(bin_dir(home)),
         "commands": names, "files": rows,
@@ -347,7 +347,15 @@ def _blob(directory: Path, row: dict[str, Any]) -> bytes:
     return data
 
 
-def _current(path: Path, row: dict[str, Any]) -> bool:
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def _chmod(path: Path, mode: int) -> None:
+    os.chmod(path, mode)
+
+
+def _same_target(path: Path, row: dict[str, Any]) -> bool:
     if not os.path.lexists(path):
         return False
     if "link" in row:
@@ -357,8 +365,20 @@ def _current(path: Path, row: dict[str, Any]) -> bool:
     return hashlib.sha256(path.read_bytes()).hexdigest() == str(row["sha256"])
 
 
+def _same_mode(path: Path, row: dict[str, Any]) -> bool:
+    """A POSIX launcher file must keep its recorded mode; Windows mode bits mean nothing."""
+    return not _POSIX or "link" in row or _mode(path) == int(row["mode"])
+
+
+def _current(path: Path, row: dict[str, Any]) -> bool:
+    return _same_target(path, row) and _same_mode(path, row)
+
+
 def differences(home: Path, record: dict[str, Any]) -> list[str]:
-    """Launchers that do not match ``record``: changed, missing or extra variants."""
+    """Launchers that do not match ``record``: changed, missing or extra variants.
+
+    On POSIX a launcher file whose mode drifted counts as changed.
+    """
     directory = bin_dir(home)
     expected = {str(row["name"]).casefold(): row for row in record["files"]}
     problems = [
@@ -372,15 +392,22 @@ def differences(home: Path, record: dict[str, Any]) -> list[str]:
 
 
 def unchanged(home: Path, record: dict[str, Any]) -> list[str]:
-    """Launchers still exactly what ``record`` captured: activation never replaced them."""
+    """Launchers still routing as ``record`` captured: activation never replaced them.
+
+    Only the target matters here: a mode change alone does not reroute a launcher.
+    """
     directory = bin_dir(home)
     return sorted(
-        str(row["name"]) for row in record["files"] if _current(directory / row["name"], row)
+        str(row["name"]) for row in record["files"] if _same_target(directory / row["name"], row)
     )
 
 
 def restore(home: Path, record: dict[str, Any], directory: Path) -> dict[str, Any]:
-    """Make the launchers for the snapshot's commands exactly what it recorded."""
+    """Make the launchers for the snapshot's commands exactly what it recorded.
+
+    A launcher whose bytes already match still gets its recorded POSIX mode back, so a
+    retry after a failed chmod completes the restore.
+    """
     target = bin_dir(home)
     expected = {str(row["name"]).casefold() for row in record["files"]}
     blobs = {row["name"]: _blob(directory, row) for row in record["files"] if "link" not in row}
@@ -392,7 +419,11 @@ def restore(home: Path, record: dict[str, Any], directory: Path) -> dict[str, An
     restored = []
     for row in record["files"]:
         path = target / row["name"]
-        if _current(path, row):
+        if _same_target(path, row):
+            if _same_mode(path, row):
+                continue
+            _chmod(path, int(row["mode"]))
+            restored.append(str(row["name"]))
             continue
         if path.is_symlink():
             path.unlink()
@@ -403,6 +434,6 @@ def restore(home: Path, record: dict[str, Any], directory: Path) -> dict[str, An
         else:
             write_private(path, blobs[row["name"]])
             if _POSIX:
-                os.chmod(path, int(row["mode"]))
+                _chmod(path, int(row["mode"]))
         restored.append(str(row["name"]))
     return {"restored": restored, "removed": removed}

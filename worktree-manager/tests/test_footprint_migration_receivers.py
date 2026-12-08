@@ -997,6 +997,60 @@ def test_launcher_snapshot_restores_changed_missing_and_extra_variants(home: Pat
     assert (services.bin_dir(home) / unrelated).read_text(encoding="utf-8") == "changed\n"
 
 
+def test_launcher_restore_repairs_and_reports_a_mode_only_drift(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching bytes are not enough on POSIX: a launcher must keep its recorded mode.
+
+    That includes a retry after the chmod of a rewritten launcher failed. Windows
+    mode bits mean nothing to a launcher, so there the modes are simulated.
+    """
+    monkeypatch.setattr(services, "_POSIX", True)
+    modes: dict[str, int] = {}
+
+    def set_mode(path: Path, mode: int) -> None:
+        if os.name == "nt":
+            modes[path.name] = mode
+        else:
+            os.chmod(path, mode)
+
+    def get_mode(path: Path) -> int:
+        return modes.get(path.name, 0o644) if os.name == "nt" else path.stat().st_mode & 0o7777
+
+    if os.name == "nt":
+        monkeypatch.setattr(services, "_mode", get_mode, raising=False)
+        monkeypatch.setattr(services, "_chmod", set_mode, raising=False)
+    path = install_launcher(home, "agent-dispatch", "legacy\n")
+    set_mode(path, 0o755)
+    folder = home / "snapshot"
+    record = services.snapshot(home, ["agent-dispatch"], folder)
+
+    set_mode(path, 0o600)
+    assert services.differences(home, record) == [path.name]
+    assert services.restore(home, record, folder)["restored"] == [path.name]
+    assert get_mode(path) == 0o755
+    assert services.differences(home, record) == []
+
+    write(path, "new\n")
+    set_mode(path, 0o600)
+    attempts: list[int] = []
+
+    def chmod_failing_once(target: Path, mode: int) -> None:
+        attempts.append(mode)
+        if len(attempts) == 1:
+            raise PermissionError("chmod refused")
+        set_mode(target, mode)
+
+    monkeypatch.setattr(services, "_chmod", chmod_failing_once, raising=False)
+    with pytest.raises(PermissionError):
+        services.restore(home, record, folder)
+    assert path.read_text(encoding="utf-8") == "legacy\n"
+    assert services.differences(home, record) == [path.name]
+    assert services.restore(home, record, folder)["restored"] == [path.name]
+    assert get_mode(path) == 0o755
+    assert services.differences(home, record) == []
+
+
 def process(cmdline: str, exe: str = "python.exe", pid: int = 4242) -> ProcessInfo:
     return ProcessInfo(pid, None, exe, cmdline)
 
