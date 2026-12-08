@@ -67,8 +67,8 @@ event). Read it before you add or change a hook.
    - Do not add per-session `register-*` drop-in hooks for static plugin
      manifests. Consuming services discover static manifests on demand through
      registered repositories and active plugin roots with TTL/mtime caching.
-   - Deliver static policy prose and static command catalogs through
-     declarative `instruction-projection`. Reserve dynamic `sessionStart`
+   - Deliver static policy prose and static command-catalog pointers as
+     always-applied plugin rules (`rules/<topic>.mdc`). Reserve dynamic `sessionStart`
      writers for genuine per-session computed facts with bounded output and
      caching.
 8. **Keep `preToolUse` and `postToolUse` hot paths narrow and bounded.** Every

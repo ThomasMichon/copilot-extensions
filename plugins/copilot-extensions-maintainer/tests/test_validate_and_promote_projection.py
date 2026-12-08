@@ -12,7 +12,6 @@ import pytest
 pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
-_DECLARATION = _PLUGIN / "instruction-projections.json"
 _RULE = _PLUGIN / "rules" / "validate-and-promote-triage.mdc"
 _TROUBLESHOOTING_INDEX = _PLUGIN / "troubleshooting-index.json"
 
@@ -36,13 +35,11 @@ def _rule_body(path: Path) -> str:
     return text.split("\n---\n", 1)[1]
 
 
-def test_rule_replaces_the_projection_declaration() -> None:
-    assert not _DECLARATION.exists()
-    assert not (_PLUGIN / "instructions" / "validate-and-promote-triage.instructions.md").exists()
+def test_rule_ships_as_plugin_rule() -> None:
     assert _RULE.is_file()
 
 
-def test_rule_is_reviewable_static_fallback() -> None:
+def test_rule_is_reviewable_static_policy() -> None:
     content = _rule_body(_RULE)
     assert "validate-and-promote" in content
     assert "contributing-to-copilot-extensions" in content
@@ -55,7 +52,7 @@ def test_rule_is_reviewable_static_fallback() -> None:
         assert "Required CI remains a merge gate" in scoped
     assert "only when the change or explicit" in content
     assert "even if the failure predates your own change" not in " ".join(content.split())
-    # No live/session/host state -- a checked-in static fallback must never
+    # No live/session/host state -- a static plugin rule must never
     # embed a resolved filesystem path or session identifier.
     for forbidden in (
         "COPILOT_AGENT_SESSION_ID",

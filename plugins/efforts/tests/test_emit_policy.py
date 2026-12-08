@@ -15,7 +15,6 @@ BASH_PRODUCER = PLUGIN / "scripts" / "emit-policy.sh"
 POWERSHELL_PRODUCER = PLUGIN / "scripts" / "emit-policy.ps1"
 PLUGIN_MANIFEST = PLUGIN / "plugin.json"
 SETUP_SKILL = PLUGIN / "skills" / "efforts-setup" / "SKILL.md"
-PROJECTION_DECLARATION = PLUGIN / "instruction-projections.json"
 COMPLETION_GATE_RULE = PLUGIN / "rules" / "completion-gate.mdc"
 PLANNING_SKILL = PLUGIN / "skills" / "planning-efforts" / "SKILL.md"
 PLANNING_REFERENCE = (
@@ -24,16 +23,6 @@ PLANNING_REFERENCE = (
 README = PLUGIN / "README.md"
 ROOT = PLUGIN.parents[1]
 ROOT_INSTRUCTIONS = ROOT / "AGENTS.md"
-ROOT_PROJECTION = (
-    ROOT
-    / ".github"
-    / "instructions"
-    / "efforts"
-    / "completion-gate.instructions.md"
-)
-ROOT_FALLBACK = (
-    ROOT / ".github" / "copilot" / "context-fallbacks" / "efforts" / "completion-gate.md"
-)
 WORKING_CROSS_REPO = (
     ROOT / "plugins" / "agent-worktrees" / "skills" / "working-cross-repo" / "SKILL.md"
 )
@@ -790,15 +779,10 @@ def test_setup_contract_ships_rule_fallback_and_defers_hook_registration() -> No
     assert "[owner: efforts]" in rule
     assert '{"version": 1, "enforcement": "required"}' in setup
     assert "rules/completion-gate.mdc" in setup
-    assert "manage-instruction-projections.py" not in setup
     assert "hand-copying the rule" in setup
-    assert not PROJECTION_DECLARATION.exists()
     assert "issue #1234" in setup
     assert "efforts:static-fallback:start" not in root_instructions
     assert "efforts:static-fallback:end" not in root_instructions
-    # The plugin rule replaces this repository's checked-in consumer copies.
-    assert not ROOT_PROJECTION.exists()
-    assert not ROOT_FALLBACK.exists()
     assert "hooks" not in manifest
     assert "#1234" in readme
 

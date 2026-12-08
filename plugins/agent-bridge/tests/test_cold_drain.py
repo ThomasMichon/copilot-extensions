@@ -7,9 +7,10 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -22,18 +23,31 @@ from agent_bridge import cold_outages
 from agent_bridge.auth import BearerAuthMiddleware
 from agent_bridge.client import BridgeClient, BridgeClientError
 from agent_bridge.connect import ConnectTracker
+from agent_bridge.db import Database
 from agent_bridge.drain_contract import DrainRequest
 from agent_bridge.events import EventLog
-from agent_bridge.models import SessionStatus
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 from agent_bridge.routes.admin import router
 from agent_bridge.routes.health import router as health_router
 from agent_bridge.session_cold_drain import cold_drain, owned_execution
 from agent_bridge.session_manager import DaemonDrainingError, Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
+
+if TYPE_CHECKING:
+    from zdd.cutover import CutoverOrchestrator
+    from zdd.cutover_result import CutoverResult
+    from zdd.routing import Endpoint
 
 NATIVE = "11111111-2222-4333-8444-555555555555"
 COLD = {"drain_contract": {"minimum": 2, "maximum": 2}, "on_incompatible": "cold"}
+
+_T = TypeVar("_T")
+
+
+def present(value: _T | None) -> _T:
+    assert value is not None
+    return value
 
 
 def api(manager: SessionManager) -> TestClient:
@@ -65,7 +79,9 @@ def api(manager: SessionManager) -> TestClient:
         {"drain_contract": {"minimum": 1, "maximum": 1}, "on_incompatible": "yes"},
     ],
 )
-def test_cold_drain_malformed_contract_has_no_effect(session_manager, body) -> None:
+def test_cold_drain_malformed_contract_has_no_effect(
+    session_manager: SessionManager, body: object,
+) -> None:
     with api(session_manager) as client:
         response = client.post("/api/v1/drain", content=json.dumps(body))
     assert response.status_code == 422
@@ -73,7 +89,7 @@ def test_cold_drain_malformed_contract_has_no_effect(session_manager, body) -> N
     assert session_manager.db.execute_read("SELECT * FROM cold_outages") == []
 
 
-def test_cold_drain_authentication_precedes_control(session_manager) -> None:
+def test_cold_drain_authentication_precedes_control(session_manager: SessionManager) -> None:
     with api(session_manager) as client:
         client.headers.pop("Authorization")
         assert client.post("/api/v1/drain", json=COLD).status_code == 401
@@ -81,7 +97,7 @@ def test_cold_drain_authentication_precedes_control(session_manager) -> None:
     assert session_manager.db.execute_read("SELECT * FROM cold_outages") == []
 
 
-def test_cold_drain_missing_compatible_and_refused_mismatch(session_manager) -> None:
+def test_cold_drain_missing_compatible_and_refused_mismatch(session_manager: SessionManager) -> None:
     with api(session_manager) as client:
         response = client.post("/api/v1/drain", json={"timeout": 0})
         assert response.json()["contract_status"] == "legacy-unnegotiated"
@@ -113,7 +129,7 @@ def test_cold_drain_missing_compatible_and_refused_mismatch(session_manager) -> 
         assert response.status_code == 409 and not session_manager.is_draining
 
 
-def test_cold_drain_independent_full_control_vector(session_manager) -> None:
+def test_cold_drain_independent_full_control_vector(session_manager: SessionManager) -> None:
     path = Path(__file__).resolve().parents[1] / "contract/inputs/http47/negotiated-drain.json"
     expected = json.loads(path.read_text())
     expected["advertised"]["protocol_version"] = HTTP_PROTOCOL_VERSION
@@ -133,17 +149,17 @@ def test_cold_drain_independent_full_control_vector(session_manager) -> None:
     assert cold_outages.RECONNECT_PROMPT == expected["reconnect_prompt"]
 
 
-def test_cold_drain_client_refuses_legacy_before_post(monkeypatch) -> None:
+def test_cold_drain_client_refuses_legacy_before_post(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient("http://127.0.0.1:1", "unused")
     monkeypatch.setattr(client, "health", lambda: {"protocol_version": 45})
-    calls = []
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     monkeypatch.setattr(client, "_request", lambda *a, **kw: calls.append((a, kw)))
     with pytest.raises(BridgeClientError, match="does not support"):
         client.drain(on_incompatible="cold", contract_minimum=2, contract_maximum=2)
     assert calls == []
 
 
-def test_cold_drain_client_does_not_accept_a_legacy_success_shape(monkeypatch) -> None:
+def test_cold_drain_client_does_not_accept_a_legacy_success_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient("http://127.0.0.1:1", "unused")
     monkeypatch.setattr(
         client,
@@ -208,24 +224,26 @@ def test_cold_drain_client_requires_boolean_completion_flags(
         {"protocol_version": 47, "drain_contract": {"minimum": 3, "maximum": 2}},
     ],
 )
-def test_cold_drain_default_unknown_negotiation_never_posts(monkeypatch, health) -> None:
+def test_cold_drain_default_unknown_negotiation_never_posts(
+    monkeypatch: pytest.MonkeyPatch, health: dict[str, Any],
+) -> None:
     client = BridgeClient("http://127.0.0.1:1", "unused")
     monkeypatch.setattr(client, "health", lambda: health)
-    posts = []
+    posts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     monkeypatch.setattr(client, "_request", lambda *a, **kw: posts.append((a, kw)))
     with pytest.raises(BridgeClientError, match="no mismatch established"):
         client.drain()
     assert posts == []
 
 
-def test_cold_drain_default_health_failure_is_not_a_mismatch(monkeypatch) -> None:
+def test_cold_drain_default_health_failure_is_not_a_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient("http://127.0.0.1:1", "unused")
 
-    def failure():
+    def failure() -> NoReturn:
         raise BridgeClientError(500, "fixture unavailable negotiation")
 
     monkeypatch.setattr(client, "health", failure)
-    posts = []
+    posts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     monkeypatch.setattr(client, "_request", lambda *a, **kw: posts.append((a, kw)))
     with pytest.raises(BridgeClientError, match="unavailable negotiation"):
         client.drain()
@@ -234,9 +252,9 @@ def test_cold_drain_default_health_failure_is_not_a_mismatch(monkeypatch) -> Non
 
 @pytest.mark.asyncio
 async def test_cold_drain_default_client_automatic_and_strict_cutover_precedes_effects(
-    session_manager,
-    tmp_path,
-    monkeypatch,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_bridge import drain_contract
     from agent_bridge.routes import admin, health
@@ -244,7 +262,7 @@ async def test_cold_drain_default_client_automatic_and_strict_cutover_precedes_e
 
     manager = session_manager
     transport_api = api(manager)
-    calls = []
+    calls: list[tuple[str, str, Any]] = []
     loop = asyncio.get_running_loop()
     session, _ = await live_session(manager, tmp_path, monkeypatch)
     execution = owned_execution(manager, session, manager._host_index.get(session.session_id))
@@ -256,11 +274,21 @@ async def test_cold_drain_default_client_automatic_and_strict_cutover_precedes_e
         ) as wire:
 
             class WireClient(BridgeClient):
-                def _request(self, method, path, body=None, *, params=None, request_timeout=None):
-                    async def request():
+                def _request(
+                    self,
+                    method: str,
+                    path: str,
+                    body: dict[str, Any] | None = None,
+                    *,
+                    params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+                    request_timeout: float | None = None,
+                    allow_retry: bool = True,
+                    _endpoint: str | None = None,
+                ) -> dict[str, Any] | None:
+                    async def request() -> dict[str, Any] | None:
                         calls.append((method, path, body))
                         response = await wire.request(method, path, json=body, params=params)
-                        data = response.json()
+                        data: dict[str, Any] = response.json()
                         if response.status_code >= 400:
                             raise BridgeClientError(response.status_code, data["detail"])
                         return data
@@ -299,9 +327,9 @@ async def test_cold_drain_default_client_automatic_and_strict_cutover_precedes_e
             with pytest.raises(BridgeClientError, match="graceful-only"):
                 await asyncio.to_thread(
                     _drain_old,
-                    owner,
-                    endpoint,
-                    SimpleNamespace(steps=[], drain=None),
+                    cast("CutoverOrchestrator", owner),
+                    cast("Endpoint", endpoint),
+                    cast("CutoverResult", SimpleNamespace(steps=[], drain=None)),
                     drain_timeout=10,
                     force=False,
                 )
@@ -328,9 +356,9 @@ async def test_cold_drain_default_client_automatic_and_strict_cutover_precedes_e
             result = SimpleNamespace(steps=[], drain=None)
             await asyncio.to_thread(
                 _drain_old,
-                owner,
-                endpoint,
-                result,
+                cast("CutoverOrchestrator", owner),
+                cast("Endpoint", endpoint),
+                cast("CutoverResult", result),
                 drain_timeout=10,
                 force=False,
             )
@@ -345,7 +373,8 @@ async def test_cold_drain_default_client_automatic_and_strict_cutover_precedes_e
                 process_exit.observe_original_exit(v["pid"], v["start_time"])
                 for v in execution.values()
             )
-            assert cold_outages.latest(manager.db, session.session_id)["state"] == "interrupted"
+            outage = present(cold_outages.latest(manager.db, session.session_id))
+            assert outage["state"] == "interrupted"
     finally:
         transport_api.close()
         await cleanup(manager)
@@ -353,7 +382,7 @@ async def test_cold_drain_default_client_automatic_and_strict_cutover_precedes_e
 
 @pytest.mark.asyncio
 async def test_cold_drain_acquisition_timeout_does_not_bypass_or_mutate(
-    session_manager,
+    session_manager: SessionManager,
 ) -> None:
     session_manager._active_acquisitions = 1
     result = await cold_drain(
@@ -368,9 +397,9 @@ async def test_cold_drain_acquisition_timeout_does_not_bypass_or_mutate(
 
 @pytest.mark.asyncio
 async def test_cold_drain_uncertain_reconnect_admission_is_never_replayed(
-    session_manager,
-    tmp_path,
-    monkeypatch,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = session_manager
     successor = None
@@ -386,26 +415,29 @@ async def test_cold_drain_uncertain_reconnect_admission_is_never_replayed(
         release = asyncio.Event()
         original = successor._run_prompt
 
-        async def delayed(*args):
+        async def delayed(*args: Any) -> None:
             await release.wait()
             await original(*args)
 
-        successor._run_prompt = delayed
-        successor._notify_host_reapable = AsyncMock(
-            side_effect=ConnectionError("lost acceptance response")
+        monkeypatch.setattr(successor, "_run_prompt", delayed)
+        monkeypatch.setattr(
+            successor,
+            "_notify_host_reapable",
+            AsyncMock(side_effect=ConnectionError("lost acceptance response")),
         )
         with pytest.raises(ConnectionError):
             await successor.resume_session(session.session_id)
-        retained = cold_outages.latest(manager.db, session.session_id)
+        retained = present(cold_outages.latest(manager.db, session.session_id))
         assert retained["state"] == "reconnect_unknown"
         assert retained["reconnect_evidence_json"] is None
         assert not [m for m in messages(transcript) if m.get("method") == "session/prompt"]
-        successor._notify_host_reapable = AsyncMock()
+        monkeypatch.setattr(successor, "_notify_host_reapable", AsyncMock())
         assert await cold_outages.recover(successor) == 0
-        assert cold_outages.latest(manager.db, session.session_id)["state"] == "reconnect_unknown"
+        unknown = present(cold_outages.latest(manager.db, session.session_id))
+        assert unknown["state"] == "reconnect_unknown"
         release.set()
-        await successor.get_session(session.session_id)._prompt_task
-        confirmed = cold_outages.latest(manager.db, session.session_id)
+        await present(present(successor.get_session(session.session_id))._prompt_task)
+        confirmed = present(cold_outages.latest(manager.db, session.session_id))
         assert confirmed["state"] == "reconnected"
         assert (
             json.loads(confirmed["reconnect_evidence_json"])["kind"] == "provider-prompt-response"
@@ -419,7 +451,7 @@ async def test_cold_drain_uncertain_reconnect_admission_is_never_replayed(
 
 
 @pytest.mark.asyncio
-async def test_cold_drain_legacy_database_read_path_does_not_invent_recovery(tmp_db) -> None:
+async def test_cold_drain_legacy_database_read_path_does_not_invent_recovery(tmp_db: Database) -> None:
     tmp_db.execute_write("DROP TABLE cold_outages")
     assert cold_outages.latest(tmp_db, "legacy") is None
     manager = SessionManager(tmp_db)
@@ -431,7 +463,7 @@ async def test_cold_drain_legacy_database_read_path_does_not_invent_recovery(tmp
     assert not manager.is_draining
 
 
-async def until(predicate) -> None:
+async def until(predicate: Callable[[], bool]) -> None:
     deadline = time.monotonic() + 10
     while not predicate():
         if time.monotonic() >= deadline:
@@ -439,16 +471,20 @@ async def until(predicate) -> None:
         await asyncio.sleep(0.01)
 
 
-def messages(path: Path) -> list[dict]:
+def messages(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def bind_peer(tmp_path, monkeypatch, *, reject_reconnect=False) -> Path:
-    from agent_bridge import local_cache_refresh, transport
+def bind_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reject_reconnect: bool = False,
+) -> Path:
+    from agent_bridge import local_static_preparation, transport
 
     transcript = tmp_path / "peer.jsonl"
 
-    async def launch(*_args, **_kwargs):
+    async def launch(
+        *_args: object, **_kwargs: object,
+    ) -> tuple[list[str], str, dict[str, str]]:
         return (
             [
                 sys.executable,
@@ -462,11 +498,13 @@ def bind_peer(tmp_path, monkeypatch, *, reject_reconnect=False) -> Path:
         )
 
     monkeypatch.setattr(transport, "resolve_local_launch", launch)
-    monkeypatch.setattr(local_cache_refresh, "refresh_local_cache", AsyncMock())
+    monkeypatch.setattr(local_static_preparation, "prepare_for_launch", AsyncMock())
     return transcript
 
 
-async def live_session(manager, tmp_path, monkeypatch) -> tuple[Session, Path]:
+async def live_session(
+    manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Session, Path]:
     transcript = bind_peer(tmp_path, monkeypatch)
     target = SpawnTarget(type="local", cwd=str(tmp_path))
     session = Session("cold-session", "cold", target)
@@ -511,9 +549,9 @@ async def cleanup(manager: SessionManager) -> None:
 
 @pytest.mark.asyncio
 async def test_cold_drain_real_owned_termination_same_native_reconnect_once(
-    session_manager,
-    tmp_path,
-    monkeypatch,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = session_manager
     successor = None
@@ -524,8 +562,9 @@ async def test_cold_drain_real_owned_termination_same_native_reconnect_once(
         execution = owned_execution(manager, session, record)
         successor = SessionManager(manager.db, read_only_rehydrate=True)
         successor._generation_id = "fixture-successor"
-        assert successor.get_session(session.session_id).status == SessionStatus.IDLE
-        assert successor.get_session(session.session_id).turn_count == 0
+        rehydrated = present(successor.get_session(session.session_id))
+        assert rehydrated.status == SessionStatus.IDLE
+        assert rehydrated.turn_count == 0
         await manager.submit_prompt(session.session_id, "original work -- never replay")
         await until(lambda: any(m.get("method") == "session/prompt" for m in messages(transcript)))
         result = await cold_drain(
@@ -541,7 +580,7 @@ async def test_cold_drain_real_owned_termination_same_native_reconnect_once(
         assert result["interrupted"] == [session.session_id]
         for item in execution.values():
             assert process_exit.observe_original_exit(item["pid"], item["start_time"])
-        retained = cold_outages.latest(manager.db, session.session_id)
+        retained = present(cold_outages.latest(manager.db, session.session_id))
         assert retained["native_session_id"] == NATIVE
         assert retained["target_json"] == session.target.to_json()
         assert retained["previous_status"] == "running"
@@ -556,7 +595,7 @@ async def test_cold_drain_real_owned_termination_same_native_reconnect_once(
             await manager.resume_session(session.session_id)
 
         assert await successor.reattach_session_hosts(remote_recovery_timeout=1) == 1
-        resumed = successor.get_session(session.session_id)
+        resumed = present(successor.get_session(session.session_id))
         await until(lambda: resumed._prompt_task is not None and resumed._prompt_task.done())
         assert resumed.acp_session_id == NATIVE
         assert await cold_outages.recover(successor) == 0
@@ -583,7 +622,9 @@ async def test_cold_drain_real_owned_termination_same_native_reconnect_once(
             if row["event_type"] == "user_message"
         ]
         assert bubbles == ["original work -- never replay", cold_outages.RECONNECT_PROMPT]
-        assert cold_outages.latest(manager.db, session.session_id)["state"] == "reconnected"
+        assert present(cold_outages.latest(manager.db, session.session_id))["state"] == (
+            "reconnected"
+        )
         second_outage = await cold_drain(
             successor,
             timeout=10,
@@ -596,8 +637,8 @@ async def test_cold_drain_real_owned_termination_same_native_reconnect_once(
         third = SessionManager(manager.db)
         third._generation_id = "fixture-third-generation"
         assert await third.reattach_session_hosts(remote_recovery_timeout=1) == 1
-        recovered_again = third.get_session(session.session_id)
-        await until(lambda: recovered_again._prompt_task.done())
+        recovered_again = present(third.get_session(session.session_id))
+        await until(lambda: present(recovered_again._prompt_task).done())
         assert recovered_again.acp_session_id == NATIVE
         assert len([m for m in messages(transcript) if "boot" in m]) == 3
         turns = manager.db.get_turns(session.session_id)
@@ -619,9 +660,9 @@ async def test_cold_drain_real_owned_termination_same_native_reconnect_once(
 
 @pytest.mark.asyncio
 async def test_cold_drain_confirmed_series_resume_keeps_registered_same_native_host(
-    session_manager,
-    tmp_path,
-    monkeypatch,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     successor = None
     try:
@@ -639,8 +680,8 @@ async def test_cold_drain_confirmed_series_resume_keeps_registered_same_native_h
         successor = SessionManager(session_manager.db)
         successor._generation_id = "fixture-successor"
         resumed = await successor.resume_session(session.session_id)
-        await resumed._prompt_task
-        confirmed = cold_outages.latest(session_manager.db, session.session_id)
+        await present(resumed._prompt_task)
+        confirmed = present(cold_outages.latest(session_manager.db, session.session_id))
         assert confirmed["state"] == "reconnected" and confirmed["reconnect_evidence_json"]
         session_manager.db.flush()
         progress = [
@@ -675,22 +716,24 @@ async def test_cold_drain_confirmed_series_resume_keeps_registered_same_native_h
 
 @pytest.mark.asyncio
 async def test_cold_drain_settlement_failure_journal_keeps_kernel_custody(
-    session_manager,
-    tmp_path,
-    monkeypatch,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_bridge import session_cold_drain
 
     session, _ = await live_session(session_manager, tmp_path, monkeypatch)
     finish = cold_outages.finish
-    recorded = []
+    recorded: list[str] = []
 
-    def guarded_finish(db, outage_id, state, error=None):
+    def guarded_finish(
+        db: Database, outage_id: str, state: str, error: str | None = None,
+    ) -> None:
         cold_outages.require_custody(session_manager, session.session_id)
         recorded.append(state)
         finish(db, outage_id, state, error)
 
-    async def settlement_error(*_args):
+    async def settlement_error(*_args: object) -> NoReturn:
         raise RuntimeError("fixture settlement failure")
 
     monkeypatch.setattr(cold_outages, "finish", guarded_finish)
@@ -705,21 +748,24 @@ async def test_cold_drain_settlement_failure_journal_keeps_kernel_custody(
             exclude_session_id=None,
         )
         assert not result["drained"] and recorded == ["failed"]
-        assert cold_outages.latest(session_manager.db, session.session_id)["state"] == "failed"
+        failed = present(cold_outages.latest(session_manager.db, session.session_id))
+        assert failed["state"] == "failed"
     finally:
         await cleanup(session_manager)
 
 
 @pytest.mark.asyncio
 async def test_cold_drain_failed_termination_is_fenced(
-    session_manager,
-    tmp_path,
-    monkeypatch,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     try:
         session, _ = await live_session(session_manager, tmp_path, monkeypatch)
+        host_client = getattr(session.client, "session_host_client", None)
+        assert host_client is not None
         monkeypatch.setattr(
-            session.client.session_host_client,
+            host_client,
             "terminate",
             AsyncMock(
                 side_effect=ConnectionError("fixture send failed"),
@@ -734,7 +780,8 @@ async def test_cold_drain_failed_termination_is_fenced(
             exclude_session_id=None,
         )
         assert result["drained"] is False and result["failures"]
-        assert cold_outages.latest(session_manager.db, session.session_id)["state"] == "failed"
+        failed = present(cold_outages.latest(session_manager.db, session.session_id))
+        assert failed["state"] == "failed"
         assert session_manager._host_index.get(session.session_id) is not None
         session_manager.set_draining(False)
         with pytest.raises(ValueError, match="fences"):
@@ -745,14 +792,18 @@ async def test_cold_drain_failed_termination_is_fenced(
 
 @pytest.mark.asyncio
 async def test_cold_drain_no_native_does_not_create_on_recovery(
-    session_manager,
-    tmp_path,
-    monkeypatch,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     try:
         session, transcript = await live_session(session_manager, tmp_path, monkeypatch)
         session.acp_session_id = None
-        session_manager.db.update_session_acp_id(session.session_id, None)
+        session_manager.db.execute_write(
+            "UPDATE sessions SET acp_session_id=NULL WHERE id=?",
+            (session.session_id,),
+            membership=True,
+        )
         session_manager.db.execute_write(
             "INSERT INTO workspace_embodiments (key_digest,facts_digest,state,session_id)"
             " VALUES ('allocated','retained-facts','allocated','reserved-no-native')"
@@ -796,14 +847,14 @@ async def test_cold_drain_no_native_does_not_create_on_recovery(
     ],
 )
 async def test_cold_drain_owner_identity_and_exclusion_refuse(
-    session_manager,
-    tmp_path,
-    monkeypatch,
-    fault,
+    session_manager: SessionManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
 ) -> None:
     try:
         session, transcript = await live_session(session_manager, tmp_path, monkeypatch)
-        record = session_manager._host_index.get(session.session_id)
+        record = present(session_manager._host_index.get(session.session_id))
         if fault == "generation":
             record.owner_generation = "another-owner"
         elif fault == "pid":
@@ -868,17 +919,19 @@ def test_cold_drain_strict_graceful_rejects_even_mislabelled_clean(
         snapshot=SimpleNamespace(drain_predecessor=lambda *_: response),
     )
     conditional_owner = SimpleNamespace(
-        drain_predecessor=lambda timeout: PreparedCutover.drain_predecessor(prepared, timeout),
+        drain_predecessor=lambda timeout: PreparedCutover.drain_predecessor(
+            cast(PreparedCutover, prepared), timeout,
+        ),
     )
     result = SimpleNamespace(steps=[], drain=None)
     with pytest.raises(CutoverError, match="cold mode|did not drain"):
         _drain_old(
-            owner,
-            SimpleNamespace(port=1, base_url="fixture"),
-            result,
+            cast("CutoverOrchestrator", owner),
+            cast("Endpoint", SimpleNamespace(port=1, base_url="fixture")),
+            cast("CutoverResult", result),
             drain_timeout=1,
             force=False,
-            conditional=conditional_owner if conditional else None,
+            conditional=cast(PreparedCutover, conditional_owner) if conditional else None,
         )
 
 

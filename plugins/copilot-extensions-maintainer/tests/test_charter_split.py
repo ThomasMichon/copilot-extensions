@@ -54,7 +54,6 @@ def test_source_adapters_resolve_without_enabling_maintainer() -> None:
 
 def test_rule_sources_are_bounded_and_owned_by_their_plugin() -> None:
     for plugin in (BASE, MAINTAINER):
-        assert not (plugin / "instruction-projections.json").exists()
         rules = sorted((plugin / "rules").glob("*.mdc"))
         assert rules
         for rule in rules:

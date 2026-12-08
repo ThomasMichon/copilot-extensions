@@ -1,0 +1,49 @@
+{
+  "comment": "Drop test assertions about retired instruction projection declarations",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-index",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-logger",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-machines",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-vault",
+      "type": "dev"
+    },
+    {
+      "plugin": "budget-guidance",
+      "type": "dev"
+    },
+    {
+      "plugin": "ai-attribution",
+      "type": "dev"
+    },
+    {
+      "plugin": "efforts",
+      "type": "dev"
+    }
+  ]
+}

@@ -18,7 +18,6 @@ BASH_HOOK = PLUGIN / "scripts" / "emit-policy.sh"
 POWERSHELL_HOOK = PLUGIN / "scripts" / "emit-policy.ps1"
 HOOKS = PLUGIN / "hooks.json"
 SETUP_SKILL = PLUGIN / "skills" / "ai-attribution-setup" / "SKILL.md"
-PROJECTION_DECLARATION = PLUGIN / "instruction-projections.json"
 PUBLICATION_SAFETY_RULE = PLUGIN / "rules" / "publication-safety.mdc"
 SESSION_GUIDANCE_RULE = PLUGIN / "rules" / "session-guidance.mdc"
 REPO_CONFIG = Path(".copilot-extensions") / "ai-attribution" / "config.conf"
@@ -1616,11 +1615,9 @@ def test_setup_skill_structurally_owns_fallback_and_policy_setup() -> None:
     source = SETUP_SKILL.read_text(encoding="utf-8")
     assert source.startswith("---\nname: ai-attribution-setup\n")
     assert "rules/publication-safety.mdc" in source
-    assert "manage-instruction-projections.py" not in source
     assert "do not hand-copy" in source.lower()
     assert "owned_account=github.com/example-owner" in source
     assert "hook-less launch paths" in source
-    assert not PROJECTION_DECLARATION.exists()
     assert not (PLUGIN / "instructions").exists()
     for rule in (PUBLICATION_SAFETY_RULE, SESSION_GUIDANCE_RULE):
         text = rule.read_text(encoding="utf-8")

@@ -17,7 +17,6 @@ import pytest
 from agent_procutil import no_window_kwargs
 
 from agent_bridge import _peer_launch, acquisition_authority as authority
-from agent_bridge import local_cache_refresh
 from agent_bridge import session_lifecycle_cli as lifecycle
 from agent_bridge import worktree_lineage as lineage
 from agent_bridge._peer_launch import ContextRefused
@@ -396,23 +395,6 @@ def test_missing_cell_peer_never_captures_legacy_runtime(
     }))
     assert lifecycle._agent_worktrees_launch_prefix() is None
     which.assert_not_called()
-
-
-def test_guidance_renderer_retains_service_derived_cell(
-    installation: Installation, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    own, _, _ = installation
-    cell_own = own.parent / "marketplaces" / "test-cell" / "plugins" / "agent-bridge"
-    monkeypatch.setattr(lifecycle, "_agent_bridge_owner_root", lambda: cell_own)
-    monkeypatch.setattr(lifecycle, "_agent_worktrees_launch_prefix", lambda: ["peer", "-I"])
-    monkeypatch.setattr(
-        local_cache_refresh, "_resolve_same_cell_agent_worktrees_path", lambda: "/cell/command",
-    )
-    assert local_cache_refresh._resolve_agent_worktrees_path() == ("/cell/command", False)
-    monkeypatch.setattr(
-        lifecycle, "_agent_worktrees_launch_prefix", Mock(side_effect=ContextRefused("refused")),
-    )
-    assert local_cache_refresh._resolve_agent_worktrees_path() == (None, True)
 
 
 @pytest.mark.asyncio

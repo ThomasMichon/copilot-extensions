@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -13,14 +12,6 @@ FORBIDDEN_LIVE_STATE = ("COPILOT_AGENT_SESSION_ID", "session-state", "C:\\", "/h
 
 def rule_path(rule_id: str) -> Path:
     return RULES / f"{rule_id}.mdc"
-
-
-def declared_projection_ids() -> set[str]:
-    declaration = PLUGIN / "instruction-projections.json"
-    if not declaration.is_file():
-        return set()
-    data = json.loads(declaration.read_text(encoding="utf-8"))
-    return {str(entry["id"]) for entry in data["projections"]}
 
 
 def read_rule_body(rule_id: str) -> str:
@@ -35,7 +26,6 @@ def read_rule_body(rule_id: str) -> str:
     assert body.strip(), path
     assert "](" not in body, path
     assert len(body.encode("utf-8")) <= MAX_BODY_BYTES, path
-    assert rule_id not in declared_projection_ids(), rule_id
     assert not (PLUGIN / "instructions" / f"{rule_id}.instructions.md").exists()
     return body
 

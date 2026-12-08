@@ -580,13 +580,6 @@ def test_packaged_manager_provider_loads_its_declared_canonical_owners(tmp_path:
         assert modules["local_install_source"].repository_source(
             tmp_path, {"source": "github", "repo": "Example/Suite"}, deadline=1,
         ) == {"kind": "github", "canonical": "github:example/suite", "ref": ""}
-        projection = bundle / (
-            "plugins/customizing-copilot/skills/reviewing-customizations/scripts"
-        )
-        # Keep both path changes on the same undo stack.
-        monkeypatch.setattr(sys, "path", [str(projection), *sys.path])
-        loaded = importlib.import_module("instruction_projections")
-        assert Path(cast(str, loaded.__file__)).is_relative_to(bundle)
     finally:
         for name, module in list(sys.modules.items()):
             filename = getattr(module, "__file__", None)

@@ -2,9 +2,9 @@
 
 Parallel to
 ``plugins/copilot-extensions-maintainer/tests/test_session_context_declarations.py``'s
-``test_dynamic_pointer_projections_have_exact_session_writers`` -- this scans
-each plugin's *static* instruction-projection templates (not skills, not a
-consumer repo's synced copies) and asserts every category a plugin's
+``test_dynamic_pointer_rules_have_exact_session_writers`` -- this scans
+each plugin's always-on plugin rules (not skills) and asserts every category a
+plugin's
 ``troubleshooting-index.json`` claims is actually backed by a matching marker
 string somewhere in that ambient content. A category that is claimed but
 unindexed is a "dead end" in the ``ambient-guidance-navigability`` audit's own
@@ -37,36 +37,20 @@ REPO = Path(__file__).resolve().parents[3]
 PLUGINS = REPO / "plugins"
 
 
-def _write_projected_plugin(
+def _write_rule_plugin(
     root: Path,
     name: str,
     *,
-    template_body: str,
+    rule_body: str,
     categories: list[dict[str, Any]],
 ) -> Path:
-    """Build a synthetic plugin with a static projection + a
+    """Build a synthetic plugin with an always-on rule + a
     troubleshooting-index.json, mirroring the real on-disk shape."""
     plugin = root / name
-    template = plugin / "instructions" / "fallback.instructions.md"
-    template.parent.mkdir(parents=True, exist_ok=True)
-    template.write_text(template_body, encoding="utf-8")
-    (plugin / "instruction-projections.json").write_text(
-        json.dumps(
-            {
-                "schema": "copilot-extensions.instruction-projections",
-                "version": 1,
-                "projections": [
-                    {
-                        "id": "fallback",
-                        "template": "instructions/fallback.instructions.md",
-                        "destination": f".github/instructions/{name}/fallback.instructions.md",
-                        "customizationKind": "instructions",
-                        "applyTo": "**",
-                        "legacyMarkers": [],
-                    }
-                ],
-            }
-        ),
+    rule = plugin / "rules" / "fallback.mdc"
+    rule.parent.mkdir(parents=True, exist_ok=True)
+    rule.write_text(
+        "---\ndescription: Fallback.\nalwaysApply: true\n---\n\n" + rule_body,
         encoding="utf-8",
     )
     (plugin / tix.DECLARATION_FILE).write_text(
@@ -83,10 +67,10 @@ def _write_projected_plugin(
 
 
 def test_uncovered_category_is_reported(tmp_path: Path) -> None:
-    plugin = _write_projected_plugin(
+    plugin = _write_rule_plugin(
         tmp_path,
         "synthetic-plugin",
-        template_body="# Fallback\n\nNothing relevant here.\n",
+        rule_body="# Fallback\n\nNothing relevant here.\n",
         categories=[
             {
                 "id": "widget-jam",
@@ -103,10 +87,10 @@ def test_uncovered_category_is_reported(tmp_path: Path) -> None:
 
 
 def test_covered_category_is_not_reported(tmp_path: Path) -> None:
-    plugin = _write_projected_plugin(
+    plugin = _write_rule_plugin(
         tmp_path,
         "synthetic-plugin",
-        template_body=(
+        rule_body=(
             "# Fallback\n\nIf a widget-jam occurs, run `widget-tool unjam`.\n"
         ),
         categories=[
@@ -128,13 +112,13 @@ def test_plugin_without_declaration_reports_nothing(tmp_path: Path) -> None:
     assert tix.uncovered_categories(plugin) == []
 
 
-def test_declared_category_with_no_static_projections_is_uncovered(
+def test_declared_category_with_no_rules_is_uncovered(
     tmp_path: Path,
 ) -> None:
     # A plugin can declare troubleshooting-index.json without shipping any
-    # instruction-projections.json at all -- that must fail closed (every
+    # always-on rule at all -- that must fail closed (every
     # category uncovered), not silently pass because there's nothing to scan.
-    plugin = tmp_path / "unprojected-plugin"
+    plugin = tmp_path / "ruleless-plugin"
     plugin.mkdir()
     (plugin / tix.DECLARATION_FILE).write_text(
         json.dumps(

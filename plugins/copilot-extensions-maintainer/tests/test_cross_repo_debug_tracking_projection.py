@@ -9,7 +9,6 @@ import pytest
 pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
-_DECLARATION = _PLUGIN / "instruction-projections.json"
 _RULE = _PLUGIN / "rules" / "cross-repo-debug-tracking.mdc"
 
 
@@ -21,9 +20,8 @@ def _rule_body(path: Path) -> str:
     return text.split("\n---\n", 1)[1]
 
 
-def test_rule_replaces_the_projection_declaration() -> None:
-    assert not _DECLARATION.exists()
-    assert not (_PLUGIN / "instructions" / "cross-repo-debug-tracking.instructions.md").exists()
+def test_rule_ships_as_an_always_applied_plugin_rule() -> None:
+    assert not (_PLUGIN / "instructions").exists()
     assert _RULE.is_file()
 
 
@@ -50,9 +48,8 @@ def test_postmerge_guidance_waits_for_promotion_and_local_update() -> None:
     assert "promote it to `main`" in content
     assert "`<repo> update` installs that promoted release" in content
     assert "Manual instruction sync is not required" in content
-    assert "permissionless local rendering" in content
-    assert "reviewed offline fallback" in content
-    assert "missing/corrupt locked artifacts remain blocking" in content
+    assert "plugin rules load from the installed payload" in content
+    assert "reviewed offline fallback" not in content
     assert "Before promotion, report merged/pending release" in content
     assert "After promotion but before local rollout, report released/pending rollout" in content
     assert "Neither state means live or deployed" in content

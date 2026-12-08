@@ -1,12 +1,11 @@
 ---
-applyTo: "**"
+description: 'Inspect and settle a live agent-dispatch task that is structurally blocked'
+alwaysApply: true
 ---
 
 # Agent Dispatch -- a live task is structurally blocked
 
-This file is reflected directly into the consuming repo's own source tree, so
-it loads on every session regardless of whether `agent-dispatch` registered
-correctly this session.
+[owner: agent-dispatch]
 
 ## If a dispatched task is live but not actually making progress
 

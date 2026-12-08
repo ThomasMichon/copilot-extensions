@@ -77,15 +77,14 @@ validator and consistent with other always-on text:
 | Content | Home |
 |---------|------|
 | Static plugin-owned standing policy every session needs | `rules/<topic>.mdc` with `alwaysApply: true` |
-| Static text a consuming repository must carry as a checked-in copy (hookless or non-plugin readers, cloud agents reading the clone) | Declared static instruction projection |
 | A fact computed at session start (resolved command, readiness, local state) | Output-free `sessionStart` exact-session writer |
 | Task-time procedure, reference or trigger-driven detail | The owning skill and its `references/` |
 | Occurrence-specific intervention | A circumstantial hook (see [circumstantial-hooks](circumstantial-hooks.md)) |
 
-Do not duplicate the same policy text in a rule and a projection or writer.
-When migrating, remove the superseded projection entry, template, reviewed
-fallback and hook in the same change, or record an explicit compatibility
-window for hosts below the rules-capable runtime floor.
+Do not duplicate the same policy text in a rule and a writer. There is no
+static instruction projection channel: plugins do not copy guidance into
+consumer checkouts. When migrating, remove the superseded template and hook in
+the same change.
 
 ## Validation
 
@@ -98,5 +97,5 @@ body without Markdown links, and rule directories that stay inside their plugin
 and hold only `.mdc` files.
 
 The `reviewing-customizations` troubleshooting-index guard counts an
-`alwaysApply: true` rule as ambient coverage, so a category's pointer may move
-from a projection into a rule.
+`alwaysApply: true` rule as ambient coverage, so a category's pointer belongs
+in a rule.

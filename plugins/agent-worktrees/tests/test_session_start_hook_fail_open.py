@@ -66,15 +66,8 @@ def _rule(rule_id: str) -> str:
 
 
 def test_session_guidance_rule_points_to_hook_written_file() -> None:
-    projections = json.loads(
-        (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
-    )
-    declared = [entry["id"] for entry in projections["projections"]]
-    assert declared == [
-        "head-claim-fallback",
-        "cli-fallback",
-        "ownership-boundary-fallback",
-    ]
+    for rule_id in ("head-claim-fallback", "cli-fallback", "ownership-boundary-fallback"):
+        assert "projected" not in _rule(rule_id)
     assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
     assert not (
         _PLUGIN / "instructions" / "worktree-context-guide.instructions.md"

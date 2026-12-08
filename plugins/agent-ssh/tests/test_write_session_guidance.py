@@ -674,7 +674,6 @@ def test_hook_and_rule_contracts() -> None:
     assert "write-session-guidance" not in json.dumps(entries)
     assert (_PLUGIN / "scripts" / "write_session_guidance.py").is_file()
 
-    assert not (_PLUGIN / "instruction-projections.json").exists()
     assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
     pointer = (_PLUGIN / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
     assert pointer.startswith("---\ndescription: '")

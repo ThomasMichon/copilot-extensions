@@ -164,15 +164,10 @@ def _retire_invalid_pair_overlay(
     harness_path: str | Path,
     *,
     pair_error: str,
-    pair_pending: bool = False,
 ) -> dict[str, Any]:
     harness = Path(harness_path).resolve()
     output_path = harness / ".github" / "copilot" / "settings.local.json"
     with _overlay_transaction(output_path):
-        if pair_pending:
-            from .local_cache_refresh import mark_pair_pending
-
-            mark_pair_pending(harness)
         return _retire_invalid_pair_overlay_locked(
             harness,
             pair_error=pair_error,
@@ -198,15 +193,10 @@ def compose(
     knowledge = Path(knowledge_path).resolve()
     _ensure_distinct_checkouts(harness, knowledge)
     output_path = harness / ".github" / "copilot" / "settings.local.json"
-    from . import local_cache_refresh as refresh
 
     with _overlay_transaction(output_path):
-        if pair_id:
-            refresh.mark_pair_pending(harness)
-        if pair_id and pair_kind == "worktree":
-            refresh.prepare_companion_instructions(knowledge)
         from .copilot_plugin_profile import validate_marker
-        summary = overlay._compose_locked(
+        return overlay._compose_locked(
             harness,
             knowledge,
             pair_id=pair_id,
@@ -214,8 +204,6 @@ def compose(
             legacy_knowledge_path=legacy_knowledge_path,
             validate_tool=validate_marker,
         )
-        refresh.complete_pair_composition(harness, summary)
-        return summary
 
 
 def _resolve_pair_state(
@@ -333,25 +321,19 @@ def _is_tracked_harness(
     return bool(repo_config.stateless)
 
 
-def _retire_disabled_overlay(harness_path: str | Path, *, knowledge_path: Path | None = None) -> dict[str, Any]:
+def _retire_disabled_overlay(harness_path: str | Path) -> dict[str, Any]:
     """Retire a marker-owned overlay when composition is config-disabled
     (pair stays valid -- only composition is off; see `_retire_invalid_pair_overlay`)."""
     harness = Path(harness_path).resolve()
     output_path = harness / ".github" / "copilot" / "settings.local.json"
-    from . import local_cache_refresh as refresh
 
     def completed(changed: bool) -> dict[str, Any]:
-        summary = {
+        return {
             "action": "disabled", "paired": True, "changed": changed,
             "settings_local": str(output_path), "harness_path": str(harness),
         }
-        refresh.complete_pair_composition(harness, summary)
-        return summary
 
     with _overlay_transaction(output_path):
-        refresh.mark_pair_pending(harness)
-        if knowledge_path is not None:
-            refresh.prepare_companion_instructions(knowledge_path)
         existing = _load_json_object(output_path)
         marker = _managed_marker(existing, output_path)
         if marker is None or not marker.get("pairId"):
@@ -388,17 +370,13 @@ def compose_from_pair(
     resolution, loaded_config, config_error = _resolve_pair_state(
         cwd=cwd, config=config
     )
-    from .local_cache_refresh import mark_failed_pair_composition
-
     if config_error:
         # A config read failure does not prove the pair is invalid. Preserve
         # the last known-good overlay and fail the launch preflight closed.
-        mark_failed_pair_composition(resolution)
         raise KnowledgePluginError(config_error)
     try:
         pair = _validate_pair(resolution, loaded_config, config_error)
     except KnowledgePairIntegrityError:
-        mark_failed_pair_composition(resolution)
         raise
     except KnowledgePluginError as exc:
         pair_error = str(exc)
@@ -406,9 +384,7 @@ def compose_from_pair(
             assert resolution.current is not None
             return _retire_invalid_pair_overlay(
                 resolution.current.path, pair_error=pair_error,
-                pair_pending=resolution.paired,
             )
-        mark_failed_pair_composition(resolution)
         return {
             "action": "no-op",
             "paired": False,
@@ -422,10 +398,7 @@ def compose_from_pair(
     if repo_config is not None and not repo_config.compose_knowledge_plugins:
         # Opted out via `RepoConfig.compose_knowledge_plugins`: state-root
         # pairing stays valid; only the plugin overlay is retired/withheld.
-        summary = _retire_disabled_overlay(
-            pair.harness_path,
-            knowledge_path=pair.knowledge_path if pair.pair_kind == "worktree" else None,
-        )
+        summary = _retire_disabled_overlay(pair.harness_path)
         summary["knowledge_repo"] = pair.knowledge_repo
         return summary
 

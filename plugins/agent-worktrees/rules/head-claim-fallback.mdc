@@ -1,12 +1,15 @@
 ---
-applyTo: "**"
+description: 'Recover head-session claims, outbound obligations, stuck cutovers and PR stewardship in agent-worktrees'
+alwaysApply: true
 ---
 
 # Agent Worktrees -- durable head-claim / stuck-cutover fallback guidance
 
-This file is reflected into the consuming repo's tree, so it loads every
-session even if `agent-worktrees` (or a peer plugin like `context-handoff`)
-didn't register (see the paired `session-guidance.instructions.md`).
+[owner: agent-worktrees]
+
+This rule applies even when a peer plugin such as `context-handoff` did not
+register this session. It complements the exact-session guidance that
+`agent-worktrees` writes at session start.
 
 ## If you don't seem to be this worktree's head session
 

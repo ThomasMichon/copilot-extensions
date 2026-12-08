@@ -25,12 +25,9 @@ cross-linking flow. A merge to `dev` does not make the change live: the release
 pipeline must first promote it to `main`, then an authorized local
 `<repo> update` installs that promoted release. Updating immediately after a
 `dev` merge cannot install a change that has not been promoted.
-Manual instruction sync is not required after a merge or update.
-Keep permissionless local rendering current with the installed
-payload and preserve the reviewed offline fallback. Block missing verified
-guidance delivery, but keep valid stale guidance advisory; foreign ownership,
-unsafe paths and missing/corrupt locked
-artifacts remain blocking. Before promotion, report merged/pending release.
+Manual instruction sync is not required after a merge or update: plugin
+rules load from the installed payload and exact-session guidance is
+recomputed at session start. Before promotion, report merged/pending release.
 After promotion but before local rollout, report released/pending rollout.
 Neither state means live or deployed. Payload/runtime updates still require explicit rollout
 authorization and the target's required safety/permission gates; do not

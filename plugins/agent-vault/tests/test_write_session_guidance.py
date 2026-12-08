@@ -136,7 +136,6 @@ def test_hook_and_rule_contracts() -> None:
     )
     assert declaration["contributors"] == []
     assert declaration["sessionStart"]["context"] == "none"
-    assert not (PLUGIN / "instruction-projections.json").exists()
     assert not (PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
     pointer = (PLUGIN / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
     assert pointer.startswith("---\ndescription: '")

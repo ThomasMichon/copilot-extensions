@@ -557,9 +557,9 @@ prepared toolset without first-use environment rebuilding. The caller waits
 for admitted construction/start outcomes, not complete background draining.
 
 Plugins remain bounded discovery and guidance connectors, not runtime
-installation triggers. Prepared reconciliation/instruction/hoist selections
-keep fresh worktrees correct: current managed bodies reach model discovery
-before execution, with reviewed fallbacks only when current bodies are absent.
+installation triggers. Prepared reconciliation and hoist selections keep fresh
+worktrees correct before execution; static plugin guidance loads as plugin
+rules with the enabled plugin rather than as copies in the worktree.
 An optional once-per-session prepared-update notice does not create another
 maintenance loop or claim activation.
 

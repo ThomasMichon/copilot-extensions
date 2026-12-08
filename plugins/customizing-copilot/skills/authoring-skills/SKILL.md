@@ -247,9 +247,8 @@ plugin at session start (no hook, writer or consumer-repo copy). Ship
 `rules/<topic>.mdc` with a `description` and `alwaysApply: true` -- a `false`
 rule stays disabled until the user enables it, and invalid frontmatter is
 skipped with only a warning, so CI validates every shipped rule. Prefer a rule
-over a static projection unless consumers need a checked-in copy, and over a
-`sessionStart` writer unless the text is computed; never ship the same text in
-two channels. Spec, conventions and channel matrix:
+over a `sessionStart` writer unless the text is computed; never ship the same
+text in two channels. Spec, conventions and channel matrix:
 [`references/plugin-rules.md`](references/plugin-rules.md).
 
 > **Static instructions dir vs. a dynamic `sessionStart` hook.** The
@@ -472,9 +471,9 @@ supported runtime floor does not reliably preserve every plugin-owned
 guidance through several direct output hooks.
 
 Use a static plugin-rule pointer (`rules/<topic>.mdc`, `alwaysApply: true`) plus
-an output-free `sessionStart` writer for dynamic guidance. Use a checked-in
-instruction projection for the pointer only when consumers need a repository
-copy. The writer validates `sessionId`, writes beneath
+an output-free `sessionStart` writer for dynamic guidance. Do not copy the
+pointer or any other static guidance into consumer repositories. The writer
+validates `sessionId`, writes beneath
 that exact session's `instructions/<plugin>/` directory, and emits only `{}`.
 Declare the hook as `sideEffects: restart-safe-idempotent`, `context: none` so
 the customization scanner can prove that a stack of independent writers and

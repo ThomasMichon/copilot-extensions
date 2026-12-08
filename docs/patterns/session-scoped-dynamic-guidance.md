@@ -83,11 +83,9 @@ Every plugin that needs to deliver genuinely dynamic per-session guidance ships 
 ordinary static fail-safe pointer as a plugin rule, `rules/<topic>.mdc` with
 `alwaysApply: true`, which the host loads whenever the plugin is enabled (see
 `plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`).
-Reserve a declarative instruction projection (`instruction-projections.json` +
-`customizing-copilot:reviewing-customizations` sync/scan) for guidance a
-consumer must keep as a checked-in copy, such as recovery text that has to load
-when the plugin itself fails. The rule's entire body is a minimal, literal,
-non-interpolated pointer:
+Static instruction projection into consumer checkouts is retired; plugin rules
+are the only static plugin-owned policy surface. The rule's entire body is a
+minimal, literal, non-interpolated pointer:
 
 ```markdown
 ---
@@ -149,9 +147,8 @@ using the `sessionId` supplied in the hook's own stdin payload. The write:
   stable repo/machine-scoped plugins such as `agent-codespaces`,
   `agent-index`, `agent-ssh`, bypassing cache on explicit refresh) — so the
   session file stays accurate without launching redundant cold subprocesses;
-- stays within a bounded size (recommend the same 4 KiB per-file guidance as
-  the static projection budget) -- this is a targeted per-session fact sheet,
-  not a spill dump.
+- stays within a bounded size (recommend at most 4 KiB per file) -- this is a
+  targeted per-session fact sheet, not a spill dump.
 
 The hook emits exactly `{}`. The static pointer plus the agent's own file read
 is the delivery path. Direct plugin-owned `additionalContext` is activated only
@@ -231,7 +228,7 @@ Moving delivery from host-mediated hook-output composition (observed unreliable)
 to agent-initiated, statically-instructed file reads (observed reliable)
 sidesteps the exact mechanism that is failing, without waiting on an upstream
 runtime fix. It also composes cleanly with existing `applyTo`-scoped instruction
-file support and the projection sync/scan tooling, so no new distribution or
+file support and plugin rules, so no new distribution or
 review mechanism is needed -- only a documented content convention.
 
 ## Exemplars
@@ -273,6 +270,5 @@ review mechanism is needed -- only a documented content convention.
   -- which content belongs in this mechanism's dynamic half versus a repo's
   root `AGENTS.md` visitor contract.
 - [`worktree-scoped-dynamic-guidance.md`](worktree-scoped-dynamic-guidance.md)
-  -- the sibling pattern for content this one's §2a rule excludes: large or
-  worktree-stable projected instruction bodies, refreshed at worktree
-  create/resume rather than every session start.
+  -- the retired worktree-scoped projection and the cleanup of copies it left
+  behind; static content this pattern excludes now ships as plugin rules.

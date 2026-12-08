@@ -3,14 +3,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import shutil
 
 import pytest
 
 from rule_contract import normalized_rule_body, read_rule_body
-from test_multi_agent_rules_of_engagement import _projection_source
-
-import instruction_projections as projections  # sys.path set by the import above
 
 pytestmark = pytest.mark.guard
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -31,23 +27,11 @@ def test_always_applied_rule_contains_the_complete_bounded_standby_policy() -> N
         assert required in text, required
 
 
-def test_standby_needs_no_runtime_or_consumer_copy_and_activates_no_hold(tmp_path: Path) -> None:
+def test_standby_is_static_plugin_content_without_a_shipped_notice() -> None:
     # The rule is static plugin content: no hook, script or service has to run
     # for it to load, which is what keeps it usable while core tools are down.
-    payload = tmp_path / "payload"
-    shutil.copytree(
-        PLUGIN, payload,
-        ignore=shutil.ignore_patterns("tests", "__pycache__", ".pytest_cache"),
-    )
-    adopter = tmp_path / "adopter"
-    adopter.mkdir()
-    result = projections.sync_repository(adopter, [_projection_source(payload)])
-    assert result.blocking == 0, result.findings
-    assert (payload / "rules" / f"{RULE_ID}.mdc").is_file()
-    assert not (
-        adopter / ".github/instructions/agent-conduct-guidance/maintenance-standby.instructions.md"
-    ).exists()
-    assert not (adopter / ".copilot-extensions/maintenance.json").exists()
+    assert (PLUGIN / "rules" / f"{RULE_ID}.mdc").is_file()
+    assert not (PLUGIN / ".copilot-extensions/maintenance.json").exists()
 
 
 def test_notice_example_and_rule_are_inert_and_organization_neutral() -> None:

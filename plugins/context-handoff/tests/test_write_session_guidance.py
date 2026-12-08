@@ -188,11 +188,7 @@ def test_hook_and_rule_contracts() -> None:
     assert "invoke-context-contributor" not in json.dumps(entries)
     assert (_PLUGIN / "scripts" / "write_session_guidance.py").is_file()
 
-    declaration = json.loads(
-        (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
-    )
-    assert "session-guidance" not in {row["id"] for row in declaration["projections"]}
-    assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
+    assert not (_PLUGIN / "instructions").exists()
     pointer = (_PLUGIN / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
     assert pointer.startswith("---\ndescription: '")
     assert "\nalwaysApply: true\n---\n" in pointer
