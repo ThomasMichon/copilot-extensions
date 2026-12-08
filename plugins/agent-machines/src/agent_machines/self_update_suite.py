@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-import subprocess
 
 from zdd.cutover_lock import CutoverLockedError
 
@@ -72,7 +71,7 @@ def run_suite_updates(
             steps=[*steps, StepResult("suite-update-ownership", "deferred", str(exc))],
             blocks_restore=update_attempted,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except Exception as exc:
         return SuiteUpdateResult(
             status="error", detail=f"suite update refused: {exc}",
             steps=[*steps, StepResult("suite-update", "error", str(exc))],

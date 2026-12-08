@@ -162,10 +162,13 @@ def test_watchdog_does_not_read_suite_policy(
     assert [step.name for step in result.steps] == ["dtssh-launcher", "dtssh-host-health", "mesh"]
 
 
-def test_second_project_exception_retains_the_completed_update_step(tmp_path: Path) -> None:
+@pytest.mark.parametrize("error", [OSError, RuntimeError, ValueError])
+def test_second_project_exception_retains_the_completed_update_step(
+    tmp_path: Path, error: type[Exception],
+) -> None:
     def runner(argv: list[str], **kwargs: Any) -> CommandResult:
         if argv[2] == "second":
-            raise OSError("fixture second update outcome unavailable")
+            raise error("fixture second update outcome unavailable")
         return CommandResult(argv, 0)
 
     result = self_update_suite.run_suite_updates(
