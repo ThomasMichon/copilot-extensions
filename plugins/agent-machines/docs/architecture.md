@@ -688,7 +688,7 @@ only, not native execution or installed maintenance.
 ## Manager capability observation
 
 `agent_machines.manager_capability.negotiate_manager_capability()` is an
-standalone compatibility observer used by the fleet execution path below.
+standalone compatibility observer used by the explicit fleet execution path below.
 Its caller supplies a bounded runner; the observer
 only requests `--version`, global `--help` and, after positive guarded-protocol
 recognition, `automatic-updates ownership --json`. It never requests an update,
@@ -730,9 +730,11 @@ policy and capability evidence.
 
 `agent_machines.manager_compatibility.run_compatible_manager_update()` composes
 the selected-Manager observer above with one automatic update invocation. It is
-the execution API used by the existing opted-in fleet sweep, not a new suite
-updater. Restore and setup do not call it, and it does not enroll a controller
-or register startup.
+the execution API used by explicit opted-in `fleet-update run`, not a new suite
+updater. Existing Windows task and Linux unit actions still invoke Manager's
+`update --auto` directly and do not reach this boundary. Their migration is
+separate work. Restore and setup do not call it, and it does not enroll a
+controller or register startup.
 
 A proven legacy receiver runs its existing `update --auto` under the shared
 suite-update transaction, after selection/capability renegotiation inside that
@@ -760,7 +762,7 @@ Manager, native Windows, scheduler retirement or enrollment qualification.
 The [prepared Manager observation flow](../tests/README.md#prepared-manager-read-only-compatibility)
 separately exercises actual read-only Manager code, not an actual update.
 
-The existing daily fleet sweep and explicit `fleet-update run` are callers.
+Explicit `fleet-update run` is the caller; this path has no scheduled frequency.
 One guarded invocation makes three read-only runner
 calls and one update; a legacy invocation makes two probes before and two
 after transaction acquisition, followed by one update. Exact work-count tests
@@ -771,7 +773,7 @@ or roster, and does no network or installation work. The observer's existing
 before/after checks detect a changed generation or policy during a probe;
 the executor adds final admission, not a second provenance framework.
 
-The fleet caller starts one monotonic 3,600-second command budget before tier
+The explicit fleet caller starts one monotonic 3,600-second command budget before tier
 lock admission. Each probe/update receives at most its existing timeout or
 the remaining aggregate budget, whichever is smaller; exhausted budget stops
 before another process dispatch. Probe allowances do not extend the update

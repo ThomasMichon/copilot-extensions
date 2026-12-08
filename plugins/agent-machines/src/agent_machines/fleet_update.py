@@ -1,8 +1,7 @@
-"""Unattended fleet-update for agent-machines.
+"""Explicit fleet-update execution for agent-machines.
 
-A single scheduled tier -- ``sweep`` -- that runs ``worktree-manager update``
-on a daily cadence, so the fleet's plugin install/update orchestration
-happens asynchronously on a schedule rather than inline during a session.
+``fleet-update run`` executes the declared ``sweep`` tier. Existing scheduler
+actions still invoke Manager directly; their migration is separate.
 The existing Manager compatibility executor owns protocol selection and the
 single update invocation. This module owns opt-in, tier locking, status and
 one aggregate command budget around that execution.

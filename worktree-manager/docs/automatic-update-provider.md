@@ -4,8 +4,9 @@ Parent: [Worktree Manager](../README.md).
 
 The `automatic_updates_*` modules are a default-off implementation library.
 The existing update receiver uses their admission and telemetry boundary for
-explicit automatic intent. The existing fleet sweep negotiates that receiver
-before emitting its automatic origin; setup and schedulers do not enroll the
+explicit automatic intent. Explicit `fleet-update run` negotiates that receiver
+before emitting its automatic origin; scheduled direct invocations do not yet
+use that consumer boundary. Setup and schedulers do not enroll the
 worker. The public `worktree-manager automatic-updates`
 command exposes only read-only capability and ownership observations.
 Enrollment/startup command wiring and native lifetime qualification remain

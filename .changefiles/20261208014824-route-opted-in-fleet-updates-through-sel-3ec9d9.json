@@ -1,5 +1,5 @@
 {
-  "comment": "Route opted-in fleet updates through selected Manager compatibility under one aggregate command budget.",
+  "comment": "Route explicit opted-in fleet runs through selected Manager compatibility under one aggregate command budget.",
   "changes": [
     {
       "plugin": "agent-machines",
