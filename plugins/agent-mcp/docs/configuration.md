@@ -29,7 +29,12 @@ starts a service.
 
 ## Files, precedence and ownership
 
-Explicit `--config` paths/extensions are loaded directly. Bare names select the
+Explicit `--config` paths/extensions are loaded directly, with one exception for
+in-repo bridge configs. A path to `.copilot-extensions/agent-mcp/agents/<file>`
+or the deprecated `.github/agents/<file>` selects the canonical
+`.copilot-extensions/agent-mcp/agents/<file>` when it exists. Otherwise it reads
+the legacy `.github/agents/<file>` and prints one deprecation notice per process
+to stderr. When neither exists, the named path is reported missing. Bare names select the
 first `.yaml`, `.yml`, `.json` under the installation's `bridges` directory,
 then a unique plugin bridge under `agents`/`mcp` (including `.mcp` filename
 suffixes). Live directory marketplaces from nearest workspace settings precede

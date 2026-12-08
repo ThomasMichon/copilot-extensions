@@ -158,9 +158,39 @@ def validate(value: object) -> Profile:
     return cast(Profile, value)
 
 
+REPO_PROFILE = Path(".copilot-extensions") / "ai-attribution" / "config.json"
+LEGACY_REPO_PROFILE = Path(".github") / "ai-attribution.json"
+_REPORTED_NOTICES: set[str] = set()
+
+
+def _present(path: Path) -> bool:
+    return path.is_symlink() or path.exists()
+
+
+def repo_profile_path(repo: Path) -> tuple[Path, Path | None, bool]:
+    """Select the repository profile, an absent alternate to watch, and legacy use.
+
+    The canonical file wins whenever anything exists at its path, so an unsafe
+    canonical entry is rejected rather than silently replaced by the legacy one.
+    """
+    canonical, legacy = repo / REPO_PROFILE, repo / LEGACY_REPO_PROFILE
+    if _present(canonical):
+        return canonical, None, False
+    if _present(legacy):
+        return legacy, canonical, True
+    return canonical, legacy, False
+
+
+def _report_notice(notice: str) -> None:
+    if notice not in _REPORTED_NOTICES:
+        _REPORTED_NOTICES.add(notice)
+        print(f"[ai-attribution] {notice}", file=sys.stderr)
+
+
 def profile_paths(
     home: Path, repo: Path | None, env: Mapping[str, str] | None = None, *,
-    excluded: list[Path] | None = None,
+    excluded: list[Path] | None = None, watched: list[Path] | None = None,
+    notices: list[str] | None = None,
 ) -> list[Path]:
     """Repository presentation defaults, trusted instruction defaults, personal."""
     env = os.environ if env is None else env
@@ -170,7 +200,17 @@ def profile_paths(
     directories = re.split("[" + re.escape(os.pathsep) + ",]", raw_dirs)
     if len(directories) > 128:
         raise ProfileError("instruction directories exceed entry limit")
-    paths = [repo / ".github" / "ai-attribution.json"] if repo else []
+    paths: list[Path] = []
+    if repo:
+        selected, alternate, legacy = repo_profile_path(repo)
+        paths.append(selected)
+        if watched is not None and alternate is not None:
+            watched.append(alternate)
+        if legacy and notices is not None:
+            notices.append(
+                f"deprecated {LEGACY_REPO_PROFILE.as_posix()}; "
+                f"move it to {REPO_PROFILE.as_posix()}"
+            )
     for raw in directories:
         if not raw.strip():
             continue
@@ -209,13 +249,22 @@ def load_profile(
     profile: Profile = {"version": 1, "variables": {}, "rules": [], "_inputs": [], "_probes": []}
     errors = []
     excluded: list[Path] = []
+    watched: list[Path] = []
+    notices: list[str] = []
     try:
-        paths = profile_paths(home, repo, env, excluded=excluded)
+        paths = profile_paths(
+            home, repo, env, excluded=excluded, watched=watched, notices=notices,
+        )
     except (OSError, ValueError, RuntimeError):
         return profile, ["profile discovery rejected"]
+    for notice in notices:
+        _report_notice(notice)
     profile["_probes"].extend(
         {"path": str(path), "sha256": None, "kind": "excluded"}
         for path in dict.fromkeys(excluded)
+    )
+    profile["_probes"].extend(
+        {"path": str(path), "sha256": None} for path in watched if path not in paths
     )
     for index, path in enumerate(paths):
         probe: Probe = {"path": str(path), "sha256": None}

@@ -683,7 +683,7 @@ flowchart LR
   atomic across both environments.
 
 > agent-mcp's transport configuration is **per-agent**, not dependent on the
-> mesh topology — preferably **in-repo** (`--config .github/agents/<name>.mcp.yaml`)
+> mesh topology — preferably **in-repo** (`--config .copilot-extensions/agent-mcp/agents/<name>.mcp.yaml`)
 > for repo-scoped agents, or **user-global** under `~/.agent-mcp/bridges/<name>`
 > for personal/cross-repo MCPs.
 

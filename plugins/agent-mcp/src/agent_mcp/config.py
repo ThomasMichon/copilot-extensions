@@ -75,6 +75,12 @@ DECORATOR_TYPES = ("filter", "rename", "defer", "code-mode", "storage", "transfo
 
 BRIDGES_DIR = default_home_dir() / "bridges"
 
+# In-repo bridge declarations live with the plugin's other repository-owned
+# configuration. ``.github/agents`` is a deprecated location kept as a fallback.
+REPO_BRIDGES_DIR = Path(".copilot-extensions") / "agent-mcp" / "agents"
+LEGACY_REPO_BRIDGES_DIR = Path(".github") / "agents"
+_REPORTED_NOTICES: set[str] = set()
+
 
 def _marketplace_roots() -> list[Path]:
     """Return explicit same-marketplace payload roots, when provided."""
@@ -478,11 +484,59 @@ def discover_plugin_bridges() -> dict[str, Path]:
     return found
 
 
+def _report_notice(notice: str) -> None:
+    """Write a configuration notice to stderr once per process.
+
+    Stdout may carry the MCP protocol, so notices never go there.
+    """
+    if notice in _REPORTED_NOTICES:
+        return
+    _REPORTED_NOTICES.add(notice)
+    print(f"[agent-mcp] {notice}", file=sys.stderr)
+
+
+def _repository_bridge_locations(path: Path) -> tuple[Path, Path, bool] | None:
+    """Return ``(canonical, legacy, named_legacy)`` for an in-repo bridge path."""
+    if path.suffix.casefold() not in {".yaml", ".yml", ".json"}:
+        return None
+    parent = path.parent
+    if parent.name != "agents":
+        return None
+    if parent.parent.name == LEGACY_REPO_BRIDGES_DIR.parts[0]:
+        root, named_legacy = parent.parent.parent, True
+    elif (parent.parent.name == REPO_BRIDGES_DIR.parts[1]
+          and parent.parent.parent.name == REPO_BRIDGES_DIR.parts[0]):
+        root, named_legacy = parent.parent.parent.parent, False
+    else:
+        return None
+    return root / REPO_BRIDGES_DIR / path.name, root / LEGACY_REPO_BRIDGES_DIR / path.name, named_legacy
+
+
+def _select_repository_bridge(path: Path) -> Path:
+    """Prefer the canonical in-repo bridge location over the legacy one."""
+    locations = _repository_bridge_locations(path)
+    if locations is None:
+        return path
+    canonical, legacy, named_legacy = locations
+    canonical_name = (REPO_BRIDGES_DIR / path.name).as_posix()
+    legacy_name = (LEGACY_REPO_BRIDGES_DIR / path.name).as_posix()
+    if os.path.lexists(canonical):
+        if named_legacy:
+            _report_notice(f"deprecated --config {legacy_name}; using {canonical_name}")
+        return canonical
+    if os.path.lexists(legacy):
+        _report_notice(f"deprecated {legacy_name}; move it to {canonical_name}")
+        return legacy
+    return path
+
+
 def resolve_config_path(name_or_path: str, *, repository_root: Path | None = None) -> Path:
     """Resolve a ``--config`` value or a bare bridge name to a file path.
 
     A value containing a path separator or an explicit extension is treated as a
-    path. A bare name resolves in order:
+    path. An in-repo path under ``.copilot-extensions/agent-mcp/agents/`` or the
+    deprecated ``.github/agents/`` selects the canonical file first, then the
+    legacy file with a deprecation notice. A bare name resolves in order:
 
     1. ``~/.agent-mcp/bridges/<name>.{yaml,yml,json}`` (user-space; explicit
        override wins first);
@@ -492,7 +546,8 @@ def resolve_config_path(name_or_path: str, *, repository_root: Path | None = Non
     """
     candidate = Path(name_or_path).expanduser()
     if candidate.suffix or os.sep in name_or_path or "/" in name_or_path:
-        return candidate if repository_root is None else repository_root / candidate
+        path = candidate if repository_root is None else repository_root / candidate
+        return _select_repository_bridge(path)
     for ext in (".yaml", ".yml", ".json"):
         p = BRIDGES_DIR / f"{name_or_path}{ext}"
         if p.exists():

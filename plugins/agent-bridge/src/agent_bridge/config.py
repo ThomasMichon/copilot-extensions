@@ -436,7 +436,6 @@ def _state_root_machines_yaml(repo: Path) -> str | None:
         kroot / "machines.yaml",
         kroot / ".agent-worktrees" / "machines.yaml",  # marketplace-isolation: allow registry
         kroot / "config" / "machines.yaml",
-        kroot / ".github" / "machines.yaml",
     ]:
         if candidate.is_file():
             return str(candidate)
@@ -536,7 +535,6 @@ def adopt_topology(
             repo / "machines.yaml",
             repo / ".agent-worktrees" / "machines.yaml",  # marketplace-isolation: allow registry
             repo / "config" / "machines.yaml",
-            repo / ".github" / "machines.yaml",
         ]:
             if candidate.is_file():
                 machines_yaml = str(candidate)

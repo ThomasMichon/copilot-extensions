@@ -41,7 +41,9 @@ LEGACY_MACHINE_STATE_ROOT = ".agent-machines"  # marketplace-isolation: allow le
 MACHINE_STATE_ROOT = str(CANONICAL_MACHINE_STATE_ROOT)
 ALL_PACKAGES_DIR = "all"
 MACHINES_PACKAGES_DIR = "machines"
-LEGACY_MACHINE_STATE_DIR = ".github/machine-state"
+#: Retired flat package directory. Discovery never reads it; ``doctor``
+#: reports it and ``migrate`` moves its packages to the canonical root.
+RETIRED_MACHINE_STATE_DIR = ".github/machine-state"
 MARKETPLACE_OVERLAYS_DIR = CANONICAL_MACHINE_STATE_ROOT / "marketplaces"
 PROJECT_CONFIG_FILE = "config.yaml"
 _AWT = ".agent-worktrees"  # marketplace-isolation: allow registry
@@ -537,15 +539,12 @@ def _validate_canonical_root(root: Path) -> None:
         )
 
 
-def _selected_repo_package_root(repo_path: Path) -> tuple[Path | None, str]:
+def _selected_repo_package_root(repo_path: Path) -> Path | None:
     canonical = repo_path / MACHINE_STATE_ROOT
     if canonical.exists():
-        return canonical, "structured"
+        return canonical
     legacy = repo_path / LEGACY_MACHINE_STATE_ROOT
-    if legacy.exists():
-        return legacy, "structured"
-    fallback = repo_path / LEGACY_MACHINE_STATE_DIR
-    return (fallback, "flat-legacy") if fallback.exists() else (None, "flat-legacy")
+    return legacy if legacy.exists() else None
 
 
 def _marketplace_overlay_root(repo_path: Path) -> Path | None:
@@ -575,14 +574,11 @@ def _package_file_layers_in_repo(
     accepted_machines: tuple[str, ...] | None = None,
 ) -> list[tuple[str, list[Path]]]:
     layers: list[tuple[str, list[Path]]] = []
-    root, layout_kind = _selected_repo_package_root(repo_path)
+    root = _selected_repo_package_root(repo_path)
     if root is not None:
-        files = (
-            _structured_package_files(root, machine, accepted_machines)
-            if layout_kind == "structured"
-            else _yaml_files(root)
+        layers.append(
+            ("structured", _structured_package_files(root, machine, accepted_machines))
         )
-        layers.append((layout_kind, files))
     overlay = _marketplace_overlay_root(repo_path)
     if overlay is not None:
         layers.append(("structured", _structured_package_files(overlay, machine, accepted_machines)))
@@ -620,9 +616,9 @@ def package_files_in_repo(
     """Resolve effective package files with bounded legacy fallback.
 
     ``.copilot-extensions/agent-machines/`` is authoritative whenever it
-    exists. Legacy ``.agent-machines/`` remains readable, and the older
-    ``.github/machine-state/`` directory is consulted only when neither newer
-    root exists. An explicit marketplace overlay under
+    exists. Legacy ``.agent-machines/`` remains readable only when the
+    canonical root is absent. The retired ``.github/machine-state/``
+    directory is never read. An explicit marketplace overlay under
     ``.copilot-extensions/agent-machines/marketplaces/<marketplace-id>/`` may
     add or replace packages on top of the selected base layer.
     """
@@ -754,10 +750,10 @@ def discover(
     ``.copilot-extensions/agent-machines/machines/<machine>/`` packages that
     (b) gate to ``machine``. Plugin-enable status is annotated; set
     ``require_enable`` to also require the project to enable
-    ``agent-machines``. Legacy ``.agent-machines/`` and
-    ``.github/machine-state/`` locations are used only when the canonical root
-    is absent. A home-relative :func:`user_package_root` (no adopted repo
-    required) is always additionally scanned -- see its docstring.
+    ``agent-machines``. The legacy ``.agent-machines/`` location is used only
+    when the canonical root is absent. A home-relative
+    :func:`user_package_root` (no adopted repo required) is always
+    additionally scanned -- see its docstring.
     """
     candidates = candidate_repos(registry, projects)
     if not machine:

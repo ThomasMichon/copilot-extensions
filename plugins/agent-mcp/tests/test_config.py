@@ -234,6 +234,54 @@ def test_resolve_explicit_path(tmp_path):
     assert resolve_config_path(str(p)) == p
 
 
+CANONICAL_BRIDGE = Path(".copilot-extensions") / "agent-mcp" / "agents" / "svc.mcp.yaml"
+LEGACY_BRIDGE = Path(".github") / "agents" / "svc.mcp.yaml"
+
+
+def _write_bridge(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_http_doc()), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def notices(monkeypatch):
+    monkeypatch.setattr("agent_mcp.config._REPORTED_NOTICES", set())
+
+
+@pytest.mark.parametrize("named", [CANONICAL_BRIDGE, LEGACY_BRIDGE])
+def test_repository_bridge_prefers_canonical_location(tmp_path, capsys, notices, named):
+    canonical = _write_bridge(tmp_path / CANONICAL_BRIDGE)
+    _write_bridge(tmp_path / LEGACY_BRIDGE)
+
+    assert resolve_config_path(named.as_posix(), repository_root=tmp_path) == canonical
+    expected = (
+        "[agent-mcp] deprecated --config .github/agents/svc.mcp.yaml; "
+        "using .copilot-extensions/agent-mcp/agents/svc.mcp.yaml\n"
+        if named == LEGACY_BRIDGE else ""
+    )
+    assert capsys.readouterr() == ("", expected)
+
+
+@pytest.mark.parametrize("named", [CANONICAL_BRIDGE, LEGACY_BRIDGE])
+def test_repository_bridge_falls_back_to_legacy_location_once(tmp_path, capsys, notices, named):
+    legacy = _write_bridge(tmp_path / LEGACY_BRIDGE)
+
+    assert resolve_config_path(named.as_posix(), repository_root=tmp_path) == legacy
+    assert resolve_config_path(str(tmp_path / named)) == legacy
+    assert capsys.readouterr() == ("", (
+        "[agent-mcp] deprecated .github/agents/svc.mcp.yaml; "
+        "move it to .copilot-extensions/agent-mcp/agents/svc.mcp.yaml\n"
+    ))
+    assert load_config(str(tmp_path / named)).server.url == "https://mcp.example/org"
+
+
+def test_missing_repository_bridge_keeps_named_path(tmp_path, capsys, notices):
+    named = tmp_path / CANONICAL_BRIDGE
+    assert resolve_config_path(str(named)) == named
+    assert capsys.readouterr() == ("", "")
+
+
 def test_resolve_named_missing():
     with pytest.raises(ConfigError):
         resolve_config_path("definitely-not-a-real-bridge-xyz")

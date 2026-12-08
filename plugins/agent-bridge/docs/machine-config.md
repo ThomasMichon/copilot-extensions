@@ -498,7 +498,9 @@ the remote agent process, where `<relay-port>` is the daemon's live relay port
 1. `{repo}/machines.yaml`
 2. `{repo}/.agent-worktrees/machines.yaml`
 3. `{repo}/config/machines.yaml`
-4. `{repo}/.github/machines.yaml`
+
+`config adopt` does not read `{repo}/.github/machines.yaml`. Move such a file
+to `{repo}/.agent-worktrees/machines.yaml`.
 
 ---
 

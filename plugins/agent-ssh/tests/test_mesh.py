@@ -184,7 +184,7 @@ def test_find_machines_file_walks_parents(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "relative",
-    ["machines.yaml", ".agent-worktrees/machines.yaml", "config/machines.yaml", ".github/machines.yaml"],
+    ["machines.yaml", ".agent-worktrees/machines.yaml", "config/machines.yaml"],
 )
 def test_find_conventional_source_in_git_repo(tmp_path: Path, relative: str) -> None:
     repo = tmp_path / "repo"
@@ -199,10 +199,21 @@ def test_find_conventional_source_in_git_repo(tmp_path: Path, relative: str) -> 
     assert mesh_mod.find_machines_file(sub) == source
 
 
+def test_github_directory_is_not_a_machines_source(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, **no_window_kwargs())
+    source = repo / ".github" / "machines.yaml"
+    source.parent.mkdir()
+    source.write_text(SAMPLE, encoding="utf-8")
+
+    assert mesh_mod.find_machines_file(repo) is None
+
+
 def test_conventional_source_priority_matches_bridge(tmp_path: Path) -> None:
     for relative in (
         "machines.yaml", ".agent-worktrees/machines.yaml",
-        "config/machines.yaml", ".github/machines.yaml",
+        "config/machines.yaml",
     ):
         source = tmp_path / relative
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -283,7 +294,7 @@ def test_regular_config_file_does_not_block_conventional_discovery(
 ) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, **no_window_kwargs())
     (tmp_path / "config").write_text("unrelated repository config\n", encoding="utf-8")
-    source = tmp_path / ".github" / "machines.yaml"
+    source = tmp_path / ".agent-worktrees" / "machines.yaml"
     if with_topology:
         source.parent.mkdir()
         source.write_text("machines: {}\n", encoding="utf-8")

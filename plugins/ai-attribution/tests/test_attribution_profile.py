@@ -253,7 +253,7 @@ def test_load_authority_order_invalid_layer_and_target_contained_dirs(tmp_path: 
     home = tmp_path / "home"
     repo = tmp_path / "repo"
     shared = tmp_path / "shared"
-    paths = [repo / ".github" / "ai-attribution.json",
+    paths = [repo / ".copilot-extensions" / "ai-attribution" / "config.json",
              shared / "ai-attribution.json", home / ".copilot" / "ai-attribution.json"]
     for path, text in zip(paths, ("AI target", "AI shared", "AI personal")):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,6 +267,64 @@ def test_load_authority_order_invalid_layer_and_target_contained_dirs(tmp_path: 
     data, errors = profile.load_profile(home, repo, env)
     assert errors == ["profile layer 3 rejected"]
     assert profile.resolve(data, CONTEXT)["header"] == "AI shared"
+
+
+LEGACY_PROFILE_NOTICE = (
+    "[ai-attribution] deprecated .github/ai-attribution.json; "
+    "move it to .copilot-extensions/ai-attribution/config.json"
+)
+
+
+def _write_profile(path: Path, header: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(parsed({"header": header})), encoding="utf-8")
+
+
+def test_repo_profile_prefers_canonical_path_over_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(profile, "_REPORTED_NOTICES", set())
+    repo = tmp_path / "repo"
+    canonical = repo / ".copilot-extensions" / "ai-attribution" / "config.json"
+    _write_profile(canonical, "AI canonical")
+    _write_profile(repo / ".github" / "ai-attribution.json", "AI legacy")
+    data, errors = profile.load_profile(tmp_path / "home", repo, {})
+    assert not errors
+    assert profile.resolve(data, CONTEXT)["header"] == "AI canonical"
+    assert [item["path"] for item in data["_inputs"]] == [str(canonical.resolve())]
+    assert "deprecated" not in capsys.readouterr().err
+
+
+def test_legacy_repo_profile_is_read_with_one_deprecation_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(profile, "_REPORTED_NOTICES", set())
+    repo = tmp_path / "repo"
+    legacy = repo / ".github" / "ai-attribution.json"
+    _write_profile(legacy, "AI legacy")
+    for _ in range(2):
+        data, errors = profile.load_profile(tmp_path / "home", repo, {})
+        assert not errors
+        assert profile.resolve(data, CONTEXT)["header"] == "AI legacy"
+    assert capsys.readouterr().err.splitlines() == [LEGACY_PROFILE_NOTICE]
+    canonical = repo / ".copilot-extensions" / "ai-attribution" / "config.json"
+    watched = [probe for probe in data["_probes"] if probe["path"] == str(canonical)]
+    assert watched == [{"path": str(canonical), "sha256": None}]
+
+
+def test_rejected_canonical_repo_profile_does_not_fall_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(profile, "_REPORTED_NOTICES", set())
+    repo = tmp_path / "repo"
+    _write_profile(repo / ".github" / "ai-attribution.json", "AI legacy")
+    canonical = repo / ".copilot-extensions" / "ai-attribution" / "config.json"
+    canonical.parent.mkdir(parents=True)
+    canonical.write_text('{"version": 1, "rules": [{"required": false}]}', encoding="utf-8")
+    data, errors = profile.load_profile(tmp_path / "home", repo, {})
+    assert errors == ["profile layer 1 rejected"]
+    assert not data["_inputs"]
+    assert "deprecated" not in capsys.readouterr().err
 
 
 def test_personal_profile_keeps_its_last_high_priority_occurrence(tmp_path: Path) -> None:

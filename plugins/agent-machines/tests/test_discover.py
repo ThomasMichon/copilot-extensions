@@ -253,28 +253,28 @@ def test_machine_directory_rejects_contradictory_explicit_gate(tmp_path):
         discover.discover(machine="box-1", registry=reg, projects=_projects("acme"))
 
 
-def test_legacy_layout_is_fallback_when_canonical_root_absent(tmp_path):
+def test_retired_github_layout_is_not_discovered(tmp_path):
     srcroot = tmp_path / "Src"
     repo = srcroot / "acme"
     write_package(
         repo,
         "legacy.yaml",
         base_package(name="acme/legacy", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     reg = _registry(srcroot, acme={"class": "worktree"})
     found = discover.discover(machine="box-1", registry=reg, projects=_projects("acme"))
-    assert [pkg.name for pkg in found[0].packages] == ["acme/legacy"]
+    assert all(not result.packages for result in found)
 
 
-def test_canonical_root_suppresses_legacy_layout(tmp_path):
+def test_canonical_root_ignores_retired_github_layout(tmp_path):
     srcroot = tmp_path / "Src"
     repo = srcroot / "acme"
     write_package(
         repo,
         "legacy.yaml",
         base_package(name="acme/legacy", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     write_package(repo, "current.yaml", base_package(name="acme/current", gate=["*"]))
     reg = _registry(srcroot, acme={"class": "worktree"})
@@ -347,21 +347,21 @@ def test_nested_package_under_all_fails_closed(tmp_path):
         discover.packages_in_repo(repo, "acme", "box-1")
 
 
-def test_legacy_duplicate_package_names_preserve_compatibility(tmp_path):
+def test_retired_github_layout_packages_are_not_loaded(tmp_path):
     repo = tmp_path / "acme"
     write_package(
         repo,
         "one.yaml",
         base_package(name="acme/duplicate", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     write_package(
         repo,
         "two.yaml",
         base_package(name="acme/duplicate", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
-    assert len(discover.packages_in_repo(repo, "acme", "box-1")) == 2
+    assert discover.packages_in_repo(repo, "acme", "box-1") == []
 
 
 def test_duplicate_package_names_across_scopes_fail(tmp_path):

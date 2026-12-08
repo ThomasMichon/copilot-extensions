@@ -57,7 +57,6 @@ def _topology_paths(repos: Iterable[Path]) -> list[Path]:
             root / ".agent-worktrees" / "machines.yaml",  # marketplace-isolation: allow registry
             root / "machines.yaml",
             root / "config" / "machines.yaml",
-            root / ".github" / "machines.yaml",
         ):
             if candidate in seen or not candidate.is_file():
                 continue

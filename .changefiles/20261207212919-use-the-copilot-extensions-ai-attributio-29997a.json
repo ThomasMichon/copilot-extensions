@@ -1,0 +1,9 @@
+{
+  "comment": "Use the .copilot-extensions/ai-attribution configuration path in tests",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

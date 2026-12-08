@@ -18,7 +18,7 @@ from maintainer_pr_completion_github import (
 from maintainer_pr_completion_policy import CompletionPolicy, CompletionSnapshot, decide
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / ".github" / "maintainer-pr-completion.json"
+CONFIG = ROOT / ".copilot-extensions" / "maintainer-pr-completion.json"
 CONFLICT_MARKER = "<!-- maintainer-pr-completion:conflict -->"
 _REBASE = """
 mutation($id:ID!,$head:GitObjectID!) {

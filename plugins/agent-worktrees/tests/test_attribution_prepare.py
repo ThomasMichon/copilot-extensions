@@ -369,8 +369,8 @@ def test_actual_comment_origin_composes_through_independent_profile_owner(
     assert cli.cmd_attribution_prepare(args) == 0
     origin = json.loads(capfd.readouterr().out)
     repo = tmp_path / "target"
-    (repo / ".github").mkdir(parents=True)
-    (repo / ".github" / "ai-attribution.json").write_text(json.dumps({
+    (repo / ".copilot-extensions" / "ai-attribution").mkdir(parents=True)
+    (repo / ".copilot-extensions" / "ai-attribution" / "config.json").write_text(json.dumps({
         "version": 1, "rules": [{"header": "[Selected profile] "}],
     }))
     payload = {

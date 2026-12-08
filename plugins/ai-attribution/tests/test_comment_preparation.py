@@ -304,8 +304,8 @@ def test_corrupt_previous_record_cannot_authorize_marker_replacement() -> None:
 
 def test_real_cli_uses_actual_profile_and_returns_value_free_errors(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    (repo / ".github").mkdir(parents=True)
-    (repo / ".github" / "ai-attribution.json").write_text(json.dumps({
+    (repo / ".copilot-extensions" / "ai-attribution").mkdir(parents=True)
+    (repo / ".copilot-extensions" / "ai-attribution" / "config.json").write_text(json.dumps({
         "version": 1, "rules": [{"header": "[Configured AI] "}],
     }))
     env = {**os.environ, "HOME": str(tmp_path / "home"), "USERPROFILE": str(tmp_path / "home"),

@@ -227,9 +227,14 @@ def test_repo_anchor_normalizes_relative_path(tmp_path, monkeypatch):
     assert pkg.repo_anchor() == expected
 
 
-def test_repo_root_resolves_legacy_path(tmp_path):
-    path = write_package(tmp_path, "legacy.yaml", base_package(), legacy=True)
+def test_repo_root_resolves_repo_legacy_path(tmp_path):
+    path = write_package(tmp_path, "legacy.yaml", base_package(), repo_legacy=True)
     assert load_package(path).repo_root() == tmp_path
+
+
+def test_repo_root_ignores_retired_github_path(tmp_path):
+    path = write_package(tmp_path, "legacy.yaml", base_package(), retired=True)
+    assert load_package(path).repo_root() is None
 
 
 def test_per_machine_layer_overrides_and_unsets(tmp_path):

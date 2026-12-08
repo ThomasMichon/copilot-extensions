@@ -24,7 +24,7 @@ def producer(
     from comment_producer import CommentProducer
 
     root = tmp_path / "source"
-    (root / ".github").mkdir(parents=True)
+    (root / ".copilot-extensions" / "ai-attribution").mkdir(parents=True)
     home = tmp_path / "home"
     home.mkdir()
     state = tmp_path / "project"
@@ -37,7 +37,7 @@ def producer(
     }
     record_path = state / "worktrees/selected-producer.yaml"
     record_path.write_text(json.dumps(record), encoding="utf-8")
-    profile = root / ".github/ai-attribution.json"
+    profile = root / ".copilot-extensions/ai-attribution/config.json"
     profile.write_text(json.dumps({
         "version": 1, "rules": [
             {"header": "[Selected profile] "},

@@ -23,7 +23,7 @@ skill before continuing.
 ## Bridge and agent-mcp wiring
 
 ```yaml
-# .github/agents/service.mcp.yaml
+# .copilot-extensions/agent-mcp/agents/service.mcp.yaml
 id: service
 server:
   type: stdio
@@ -47,7 +47,7 @@ mcp-servers:
   service-mcp:
     type: stdio
     command: agent-mcp # marketplace-isolation: allow mcp-server-startup
-    args: [bridge, --config, .github/agents/service.mcp.yaml]
+    args: [bridge, --config, .copilot-extensions/agent-mcp/agents/service.mcp.yaml]
     tools: ["*"]
 ```
 
@@ -95,7 +95,7 @@ POSIX:
 ```bash
 ROOT="$(git rev-parse --show-toplevel)"
 <agent-mcp catalog argv[0]> materialize \
-  "$ROOT/.github/agents/service.mcp.yaml" \
+  "$ROOT/.copilot-extensions/agent-mcp/agents/service.mcp.yaml" \
   --server-name service
 
 cd "$ROOT"
@@ -108,7 +108,7 @@ PowerShell:
 ```powershell
 $root = git rev-parse --show-toplevel
 & "<agent-mcp catalog argv[0]>" materialize `
-  "$root\.github\agents\service.mcp.yaml" `
+  "$root\.copilot-extensions\agent-mcp\agents\service.mcp.yaml" `
   --server-name service `
   --windows
 

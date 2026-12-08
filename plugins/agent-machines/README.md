@@ -1042,17 +1042,20 @@ for cross-machine ambiguity. Legacy and explicit logical declarations can
 therefore coexist without requiring identical transport configuration.
 
 The canonical root is `.copilot-extensions/agent-machines/`. Legacy
-`.agent-machines/` and `.github/machine-state/` remain bounded fallbacks only
-when the canonical root is absent. An explicit marketplace-specific overlay may
+`.agent-machines/` remains a bounded fallback only when the canonical root is
+absent. Discovery no longer reads the retired `.github/machine-state/`
+directory; `agent-machines doctor` reports it as an error until its packages
+move. An explicit marketplace-specific overlay may
 live under `.copilot-extensions/agent-machines/marketplaces/<marketplace-id>/`.
 Move a repo atomically: once the canonical root exists, legacy files in that
 repo are ignored.
 
-Use `agent-machines doctor` to find legacy, mixed, or malformed layouts across
-adopted repos. `agent-machines migrate --repo <name-or-path>` previews a
-behavior-preserving migration: legacy YAML files move byte-for-byte into
-`.copilot-extensions/agent-machines/all/`, preserving gates, and a legacy
-`README.md` moves to the canonical root. Re-run with `--apply` to perform it.
+Use `agent-machines doctor` to find legacy, retired, mixed, or malformed layouts
+across adopted repos. `agent-machines migrate --repo <name-or-path>` previews a
+behavior-preserving migration: legacy and retired YAML files move byte-for-byte
+into the canonical root (flat `.github/machine-state/` files go to `all/`),
+preserving gates, and a legacy `README.md` moves to the canonical root. Re-run
+with `--apply` to perform it.
 Migration refuses mixed
 layouts, destination collisions, nested content, and unknown legacy entries
 rather than guessing. Reorganizing a migrated package into `machines/<machine>/`

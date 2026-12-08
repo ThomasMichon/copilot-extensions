@@ -81,7 +81,6 @@ def _machines_file_at(root: Path) -> Path | None:
         Path("machines.yaml"),
         Path(".agent-worktrees/machines.yaml"),  # marketplace-isolation: allow registry
         Path("config/machines.yaml"),
-        Path(".github/machines.yaml"),
     ):
         candidate = root / relative
         try:

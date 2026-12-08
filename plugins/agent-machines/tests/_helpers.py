@@ -13,10 +13,10 @@ def write_package(
     data: dict,
     *,
     machine: str | None = None,
-    legacy: bool = False,
+    retired: bool = False,
     repo_legacy: bool = False,
 ) -> Path:
-    if legacy:
+    if retired:
         state = repo_root / ".github" / "machine-state"
     elif repo_legacy:
         state = (
