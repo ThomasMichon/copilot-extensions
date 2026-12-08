@@ -26,6 +26,7 @@ class _DetailedTestStore:
         self.fts_error = fts_error
         self.fts_hits = fts_hits
         self.fts_calls = 0
+        self.fts_limits: list[int] = []
         self.search_all_calls = 0
         self.search_all_fts_hits: list[tuple[str, float]] | None = None
         self.search_calls: list[str] = []
@@ -47,6 +48,9 @@ class _DetailedTestStore:
 
     def fts_search(self, *args: object, **kwargs: object) -> list[SearchResult]:
         self.fts_calls += 1
+        limit = kwargs.get("limit")
+        if isinstance(limit, int):
+            self.fts_limits.append(limit)
         if self.fts_error is not None:
             raise self.fts_error
         if self.fts_hits is not None:
@@ -174,6 +178,20 @@ def test_single_engine_hybrid_without_lexical_hits_reports_cosine() -> None:
     assert execution.score_type == "cosine"
     assert execution.degraded is False
     assert store.search_all_calls == 0
+
+
+def test_filtered_single_engine_hybrid_preserves_boosted_fts_budget() -> None:
+    store = _DetailedTestStore(fts_available=True)
+    engine = _engine({"prose": _QueryClient()}, store)
+
+    engine.search_detailed(
+        "needle",
+        mode="hybrid",
+        limit=1,
+        source="fixture:source",
+    )
+
+    assert store.fts_limits == [200]
 
 
 class _StaleFtsDomain:
