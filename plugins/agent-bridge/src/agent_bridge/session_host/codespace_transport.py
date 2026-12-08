@@ -36,6 +36,14 @@ from urllib.parse import quote
 from agent_procutil import no_window_flags
 from ssh_manager import CodespaceConfigSource, ConnectionManager, SSHConfig
 
+from .runtime_state import (
+    RuntimeState,
+    classify_codespace,
+    codespace_identity,
+    read_codespace,
+    valid_codespace_identity,
+)
+
 if TYPE_CHECKING:
     from .spawner import CodeSpaceSpawner, SpawnedHost
 
@@ -134,6 +142,19 @@ class CodeSpaceTransport:
     async def is_running(self) -> bool:
         """Read the exact target without SSH, scoped to an account that can see it."""
         return await asyncio.to_thread(self._read_state) == "Available"
+
+    async def runtime_identity(self) -> dict[str, Any]:
+        """The available CodeSpace's numeric id and owner to pin, or ``{}``."""
+        env = getattr(self._source, "_gh_env", None)
+        return codespace_identity(await asyncio.to_thread(read_codespace, self._name, env))
+
+    async def runtime_state(self, recorded: object) -> RuntimeState:
+        """Classify the pinned CodeSpace, read only through the pinned account."""
+        if not valid_codespace_identity(recorded):
+            return classify_codespace(None, recorded)
+        env = getattr(self._source, "_gh_env", None)
+        reply = await asyncio.to_thread(read_codespace, self._name, env)
+        return classify_codespace(reply, recorded)
 
     async def reconnect_allowed(self) -> bool:
         """Credential-relay reconnect gate: may an SSH reconnect run now?
