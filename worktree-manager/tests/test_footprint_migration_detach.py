@@ -38,12 +38,14 @@ class Table:
     def enumerate(self) -> list[ProcessInfo]:
         return list(self.processes)
 
-    def spawner(self, command: list[str], env: dict[str, str], cwd: Path, log: Path) -> int:
+    def spawner(
+        self, command: list[str], env: dict[str, str], cwd: Path, log: Path,
+    ) -> tuple[int, int | None]:
         self.spawned.append((command, env, cwd, log))
         self.next += 1
         self.processes.append(ProcessInfo(self.next, None, command[0], " ".join(command),
                                           started=20 + self.next))
-        return self.next
+        return self.next, 20 + self.next
 
     def exit(self, pid: int) -> None:
         self.processes = [process for process in self.processes if process.pid != pid]
@@ -145,7 +147,9 @@ def test_launch_refusals_and_spawn_failures_leave_no_live_runner(home: Path) -> 
     assert detaching.read_state(home) is None
     assert detaching.status(home, table.enumerate)["outcome"] == "no-runner"
 
-    def broken(command: list[str], env: dict[str, str], cwd: Path, log: Path) -> int:
+    def broken(
+        command: list[str], env: dict[str, str], cwd: Path, log: Path,
+    ) -> tuple[int, int | None]:
         raise OSError("launch blocked by policy")
 
     failed = detaching.launch(
@@ -159,6 +163,86 @@ def test_launch_refusals_and_spawn_failures_leave_no_live_runner(home: Path) -> 
     state = detaching.read_state(home)
     assert state is not None and (state["status"], state["outcome"]) == ("finished", "refused")
     assert launch(home, table)["outcome"] == "detached"
+
+
+def test_a_runner_that_dies_starting_never_lends_its_pid_to_a_later_process(home: Path) -> None:
+    table = Table()
+    launched = launch(home, table)
+    state = detaching.read_state(home)
+    assert state is not None and state["pidStarted"] == 20 + launched["pid"]
+
+    # The runner dies before recording itself, and an unrelated process reuses its PID.
+    table.exit(launched["pid"])
+    table.processes.append(
+        ProcessInfo(launched["pid"], None, "notepad.exe", "notepad", started=99999),
+    )
+
+    assert detaching.status(home, table.enumerate)["running"] is False
+    assert launch(home, table)["outcome"] == "detached"
+
+
+def uncertain_spawner(
+    table: Table, *, cleanup_confirmed: bool = False, survives: bool = True,
+) -> detaching.Spawner:
+    import agent_procutil
+
+    def spawn(
+        command: list[str], env: dict[str, str], cwd: Path, log: Path,
+    ) -> tuple[int, int | None]:
+        if survives:
+            table.processes.append(ProcessInfo(6001, None, command[0], " ".join(command),
+                                               started=61))
+        raise agent_procutil.DaemonSpawnError(
+            "daemon instance commit failed", cleanup_confirmed=cleanup_confirmed,
+            process_created=True, process_identity=(6001, "windows:1"),
+        )
+
+    return spawn
+
+
+def test_a_spawn_whose_child_may_survive_keeps_the_launch_reserved(home: Path) -> None:
+    table = Table()
+
+    result = detaching.launch(
+        home, mode="apply", arguments=["--apply"], refusals=[], report={},
+        spawner=uncertain_spawner(table), enumerator=table.enumerate,
+    )
+
+    assert result["outcome"] == "launch-uncertain", result
+    assert result["pid"] == 6001 and "daemon instance commit failed" in result["error"]
+    assert "--status" in " ".join(result["advice"])
+    assert migration._exit_code(result) != 0
+    state = detaching.read_state(home)
+    assert state is not None
+    assert (state["status"], state["pid"], state["pidStarted"]) == ("launch-uncertain", 6001, 61)
+    # The child may still start: its run stays the recorded one, so it may migrate.
+    assert detaching._owns(home, result["runId"])
+    assert detaching.status(home, table.enumerate)["running"] is True
+    assert launch(home, table)["refusals"] == [
+        {"step": "detach", "reason": "runner-active", "pid": 6001},
+    ]
+
+    table.exit(6001)
+
+    assert launch(home, table)["outcome"] == "detached"
+
+
+@pytest.mark.parametrize(("cleanup_confirmed", "survives"), [(True, True), (False, False)])
+def test_a_spawn_failure_whose_child_is_gone_is_a_plain_refusal(
+    home: Path, cleanup_confirmed: bool, survives: bool,
+) -> None:
+    table = Table()
+
+    result = detaching.launch(
+        home, mode="apply", arguments=["--apply"], refusals=[], report={},
+        spawner=uncertain_spawner(table, cleanup_confirmed=cleanup_confirmed, survives=survives),
+        enumerator=table.enumerate,
+    )
+
+    assert result["outcome"] == "refused", result
+    assert result["refusals"][0]["reason"] == "detach-refused"
+    state = detaching.read_state(home)
+    assert state is not None and (state["status"], state["outcome"]) == ("finished", "refused")
 
 
 def test_a_launch_in_progress_refuses_a_concurrent_one_without_spawning(home: Path) -> None:
@@ -291,6 +375,13 @@ RESUMED = {"step": "resume", "result": {"started": ["agent-dispatch"]}}
     # A kept rollback leaves the legacy footprint selected: only an apply returns.
     ({"outcome": "failed", "mode": "rollback", "resumeSkipped": "switch-committed"},
      "legacy", ["incoming footprint stays", "migrate --apply --detach"], ["--rollback"]),
+    # A drain that timed out, then a restart that failed: the services are still down.
+    ({"outcome": "stopped-before-copy", "mode": "apply",
+      "resumeError": "StepFailed: agent-dispatch _ensure-coordinator exited 4"},
+     "legacy", ["restarting the stopped services failed (StepFailed: agent-dispatch",
+                "they stay down", "end the listed holders"], []),
+    ({"outcome": "stopped-before-copy", "mode": "apply"},
+     "legacy", ["nothing was copied or switched: end the listed holders"], ["stay down"]),
 ])
 def test_receipt_advice_follows_what_actually_happened(
     result: dict[str, Any], selector: str | None, present: list[str], absent: list[str],
@@ -323,10 +414,14 @@ def test_the_runner_is_a_resident_durable_launch(
     # Neither recorder launches anything.
     monkeypatch.setattr(agent_procutil, "spawn_daemon", recorder("spawn_daemon"))
     monkeypatch.setattr(daemon_instances, "spawn_finite_worker", recorder("spawn_finite_worker"))
+    monkeypatch.setattr(detaching.processes, "start_ticks", lambda pid: 77 if pid == 4321 else None)
 
-    pid = detaching.spawn_runner(["python", "-c", "pass"], {}, tmp_path, tmp_path / "runner.log")
+    spawned = detaching.spawn_runner(
+        ["python", "-c", "pass"], {}, tmp_path, tmp_path / "runner.log",
+    )
 
-    assert pid == 4321
+    # The birth is read while the launch still pins the PID, so a reused PID never matches.
+    assert spawned == (4321, 77)
     assert [name for name, _kwargs in calls] == ["spawn_daemon"]
     kwargs = calls[0][1]
     assert kwargs["instance"].lifecycle == "resident"

@@ -9,10 +9,12 @@ applications (setup rewrites the launchers, and Manager activation retires the
 outgoing Manager daemon) and starts the stopped services through the incoming
 launchers. A rollback restores the launchers the applied migration recorded,
 ensures the legacy Manager daemon, retires the app-footprint one and starts the
-services. Undo after a failed switch stops what the switch started and puts the
-outgoing launchers and Manager daemon back while the incoming side is still
-selected, so a failure there keeps the incoming footprint whole; resume then only
-restarts services. Starting services always tries every one and reports every
+services, plus any a kept failure of that migration left stopped. Undo after a
+failed switch stops what the switch started and puts the outgoing launchers back
+while the incoming side is still selected, so a failure there keeps the incoming
+footprint whole; once the selector is back, the Manager daemon is handed back
+under that selection and resume restarts services. A failed stop reports the
+stops it confirmed. Starting services always tries every one and reports every
 failure together, so one failing service never leaves the others stopped.
 """
 
@@ -333,12 +335,17 @@ class ReceiverSteps:
         )
 
     def _stop(self, context: Context, apps: Sequence[str]) -> list[str]:
-        done = []
+        """Stop ``apps`` in reverse start order; a failure keeps the confirmed stops in its partial."""
+        done: list[str] = []
         order = [service.app for service in services.SERVICES]
         for app in sorted(set(apps), key=order.index, reverse=True):
-            code = self._verb(context, app, services.service(app).stop)
+            try:
+                code = self._verb(context, app, services.service(app).stop)
+            except Exception as error:  # noqa: BLE001 - the stops already confirmed must survive
+                failure = f"{app} stop failed: {_failure(error)}"
+                raise StepFailed([failure], {"stopped": list(done)}) from error
             if code not in (0, _NOT_RUNNING.get(app)):
-                raise RuntimeError(f"{app} stop exited {code}")
+                raise StepFailed([f"{app} stop exited {code}"], {"stopped": list(done)})
             done.append(app)
         return done
 
@@ -404,16 +411,22 @@ class ReceiverSteps:
         running = list(services.services(found.holders))
         # Recorded before each verb runs, so a failure still restarts what stopped.
         self.stopped = running
-        stopped = self._stop(context, running)
         waiting = [
             services.classify(process) for process in found.holders
             if services.service_for(process) is None
         ]
+        try:
+            stopped = self._stop(context, running)
+        except StepFailed as error:
+            done = error.partial["stopped"]
+            error.partial.update({"waitingFor": waiting, "notes": self._notes(done)})
+            raise
         return {"stopped": stopped, "waitingFor": waiting, "notes": self._notes(stopped)}
 
     def switch(self, context: Context) -> dict[str, Any]:
         home = context.home
         folder = self._snapshot_dir(home, context.migration_id)
+        starting = list(self.stopped)
         if context.direction == FORWARD:
             commands = sorted({command for app in self.apps for command in app.commands})
             services.snapshot(home, commands, folder)
@@ -438,7 +451,10 @@ class ReceiverSteps:
             self.activated = True
             result = {"launchers": services.restore(home, record, source),
                       "manager": self._hand_off(context, home / ".worktree-manager")}
-        result["started"], failures = self._attempt_start(context, self.stopped)
+            # A kept failure may have left services it stopped down; its journal names them.
+            known = {service.app for service in services.SERVICES}
+            starting += [app for app in applied.get("restart", ()) if app in known]
+        result["started"], failures = self._attempt_start(context, starting)
         result["notes"] = self._notes(result["started"])
         if failures:
             raise StepFailed(failures, result)
@@ -462,15 +478,20 @@ class ReceiverSteps:
         code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"))
         if code != 0:
             raise RuntimeError(f"worktree-manager mux-daemon ensure exited {code}")
-        return {"ensured": str(manager), "retired": self.retire(manager)}
+        retired = self.retire(manager)
+        if retired.get("outcome") == "not-selected":
+            # The retirement guard acts only for the selected footprint's daemon.
+            raise RuntimeError(f"Manager hand-off to {manager} ran while its footprint was "
+                               "not selected")
+        return {"ensured": str(manager), "retired": retired}
 
     def unswitch(self, context: Context) -> dict[str, Any]:
-        """Put the outgoing footprint back whole before the selector returns to it.
+        """Put the outgoing launchers back before the selector returns to it.
 
-        Stops the incoming services, then restores the outgoing launchers and hands
-        the Manager daemon back. Any failure raises while the incoming side is still
-        selected, so the caller keeps it rather than pairing the outgoing selector
-        with incoming launchers.
+        Stops the incoming services, then restores the outgoing launchers. Any failure
+        raises while the incoming side is still selected, so the caller keeps it rather
+        than pairing the outgoing selector with incoming launchers. The Manager daemon
+        is handed back by :meth:`restored`, once the selector names the outgoing side.
         """
         if not self.activated:
             return {"status": "nothing-switched"}
@@ -487,9 +508,20 @@ class ReceiverSteps:
         services.snapshot(home, record["commands"], incoming)
         self.incoming_snapshot = incoming
         result["launchers"] = services.restore(home, record, folder)
-        result["manager"] = self._hand_off(context, self._manager_root(context, outgoing=True))
         self.activated = False
         return result
+
+    def restored(self, context: Context) -> dict[str, Any]:
+        """Hand the Manager daemon back once the selector names the outgoing side again.
+
+        The outgoing daemon's retirement guard checks the selection, so handing off
+        while the incoming side was still selected could retire the wrong daemon.
+        """
+        try:
+            manager = self._hand_off(context, self._manager_root(context, outgoing=True))
+        except Exception as error:  # noqa: BLE001 - reported as this step's error
+            raise StepFailed([f"manager hand-off failed: {_failure(error)}"], {}) from error
+        return {"manager": manager}
 
     def _unqualified(self, context: Context) -> list[dict[str, Any]]:
         """Why the incoming footprint cannot run yet: incomplete or mixed with the outgoing.
@@ -515,8 +547,8 @@ class ReceiverSteps:
     def keep(self, context: Context) -> dict[str, Any]:
         """The incoming footprint stays selected after a failed switch: run its services.
 
-        A partial unswitch may have restored outgoing launchers or Manager first, so
-        those are put back on the incoming side before anything starts. Nothing starts,
+        A partial unswitch may have restored outgoing launchers first, so those are
+        put back on the incoming side before anything starts. Nothing starts,
         and the Manager is not handed off, unless the incoming footprint qualifies:
         an incomplete one leaves every service stopped with the recovery to run.
         """

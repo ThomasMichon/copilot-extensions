@@ -834,15 +834,21 @@ the Manager's own entry points.
   interpreter removed, and log to the journal's `services.log`.
 - **Unswitch** stops what the switch started, plus any incoming service found
   running, since activation can start services itself. When activation had
-  begun, it then restores the outgoing launchers and Manager daemon while the
-  incoming footprint is still selected, so a failed restore lands in the
-  compensation-failure path (the incoming selection is kept, its launchers
-  are put back and **Keep** starts its services) instead of leaving the
-  outgoing selection routed through incoming launchers. **Resume** then only
+  begun, it then restores the outgoing launchers while the incoming footprint
+  is still selected, so a failed restore lands in the compensation-failure
+  path (the incoming selection is kept, its launchers are put back and
+  **Keep** starts its services) instead of leaving the outgoing selection
+  routed through incoming launchers. After the selector switches back, the
+  Manager daemon is handed back under the outgoing selection, since
+  `retire_outgoing` acts only for the selected footprint; a failed hand-back
+  is journaled (`handoffError`) and named in the receipt. **Resume** then only
   restarts what quiesce stopped. **Keep** (switch committed, outgoing not
   resumed) starts the stopped services through the incoming launchers. Every
   start is attempted for every service; the failures are reported together.
-  A failed selector switch back also keeps the incoming selection.
+  A failed selector switch back also keeps the incoming selection. When keep
+  leaves services stopped, its journal records them (`restart`) and the
+  advised rollback starts them too. A stop that fails or raises keeps the
+  stops already confirmed in the receipt.
 - **Detached runner.** Quiesce and the drain end processes the invoking
   session depends on, and a hosting session's own host holds migrated state.
   `--apply --detach` (or `--rollback --detach`) runs the plan's checks in
@@ -859,8 +865,13 @@ the Manager's own entry points.
   for, notes such as the vault restarting locked, and the command that goes
   back. Its advice is derived from the recorded steps and that selector (an
   unreleased maintenance record, a failed restart and a completed migration
-  whose release failed are each reported as such). `--status` reads it. A
-  second `--detach` refuses while a runner is alive.
+  whose release failed are each reported as such; so is a drain timeout whose
+  restart failed, which leaves the services down). `--status` reads it. The
+  runner's PID is recorded with its start time at spawn, so a reused PID never
+  reads as a live runner. A second `--detach` refuses while a runner is alive.
+  A launch whose child may survive a failed spawn cleanup is reported as
+  `launch-uncertain`, keeping its run ID and PID, and blocks another launch
+  until that runner is gone.
 
 Runbook _(agent-recommended)_, one machine at a time:
 

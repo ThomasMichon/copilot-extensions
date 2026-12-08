@@ -24,6 +24,7 @@ from _footprint_migration_fixtures import (
 
 from worktree_manager import application_footprints as footprints
 from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_detach as detaching
 from worktree_manager import footprint_migration_processes as processes
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
@@ -188,10 +189,33 @@ def test_failed_verify_compensates_the_switch_before_resuming(home: Path) -> Non
     assert result["outcome"] == "failed", result
     assert "resumeSkipped" not in result
     assert steps.calls == [
-        "preflight", "stage", "quiesce", "switch", "verify", "unswitch", "resume",
+        "preflight", "stage", "quiesce", "switch", "verify", "unswitch", "restored", "resume",
     ]
     assert selector(home) == "legacy\n"
     assert journal(result)["state"] == "failed"
+    assert_completion_notice(home, result, "session-1")
+
+
+def test_a_failed_manager_hand_back_still_resumes_the_outgoing_services(home: Path) -> None:
+    legacy_profile(home)
+    steps = FakeSteps(
+        home, problems=({"reason": "launcher-missing"},),
+        restored_error=RuntimeError("mux-daemon ensure exited 1"),
+    )
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert "resumeSkipped" not in result
+    # The hand-back runs only after the selector names the outgoing side again.
+    assert steps.calls[-3:] == ["unswitch", "restored", "resume"]
+    assert selector(home) == "legacy\n"
+    recorded = journal(result)
+    assert recorded["state"] == "failed"
+    assert "mux-daemon ensure exited 1" in recorded["handoffError"]
+    advice = detaching.summarize(result, "legacy")["advice"]
+    assert any("Manager daemon back failed" in line and "mux-daemon ensure'" in line
+               for line in advice), advice
     assert_completion_notice(home, result, "session-1")
 
 

@@ -113,9 +113,13 @@ class Steps(Protocol):
     def unswitch(self, context: Context) -> dict[str, Any]:
         """Undo a partial or failed switch while the incoming side is still selected.
 
-        Stops the incoming services and restores the outgoing launchers and Manager
-        daemon; raise if the outgoing footprint cannot be made whole.
+        Stops the incoming services and restores the outgoing launchers; raise if
+        the outgoing footprint cannot be made whole.
         """
+
+    def restored(self, context: Context) -> dict[str, Any]:
+        """After ``unswitch``, once the selector names the outgoing side again: hand
+        the Manager daemon back, under the selection its retirement guard checks."""
 
     def keep(self, context: Context) -> dict[str, Any]:
         """Run the incoming services when a failed switch leaves the incoming side selected."""
@@ -423,12 +427,26 @@ def _settle(context: Context) -> dict[str, Any] | None:
     return {"outcome": "stopped-before-copy", "reason": "state-map-unstable"}
 
 
+def _quiesced(context: Context) -> list[str]:
+    """The services this migration's quiesce step reported stopping."""
+    return sorted({
+        app for step in context.steps
+        if step.get("step") == "quiesce" and isinstance(step.get("result"), dict)
+        for app in step["result"].get("stopped", ()) if isinstance(app, str)
+    })
+
+
 def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
-    """The incoming side stays selected: start its services, recording any failure."""
+    """The incoming side stays selected: start its services, recording any failure.
+
+    A failed keep can leave services quiesce stopped down; ``restart`` names them,
+    so a rollback of this migration starts them on the outgoing side.
+    """
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
         journal["keepError"] = f"{type(error).__name__}: {error}"
+        journal["restart"] = _quiesced(context)
 
 
 def _switch_and_verify(
@@ -490,6 +508,12 @@ def _switch_and_verify(
             states.write_journal(home, journal)
             raise
         context.switch_committed = False
+        try:
+            _run(context, "handoff", lambda: steps.restored(context))
+        except Exception as handoff:  # noqa: BLE001 - the outgoing services still resume
+            journal["handoffError"] = f"{type(handoff).__name__}: {handoff}"
+            if not isinstance(getattr(handoff, "partial", None), dict):
+                context.steps.append({"step": "handoff", "error": journal["handoffError"]})
         journal.update(state="failed", error=f"{type(error).__name__}: {error}")
         states.write_journal(home, journal)
         raise

@@ -38,8 +38,9 @@ INVOKER_WAIT_S = 60.0
 _TAIL = 20
 
 Progress = Callable[[str], None]
-# command, environment, working directory, log -> the runner's PID
-Spawner = Callable[[list[str], dict[str, str], Path, Path], int]
+# command, environment, working directory, log -> the runner's PID and its start
+# ticks in the census's units (``None`` when unreadable)
+Spawner = Callable[[list[str], dict[str, str], Path, Path], tuple[int, int | None]]
 
 
 def runner_dir(home: Path) -> Path:
@@ -139,12 +140,16 @@ def runner_command(arguments: Sequence[str]) -> tuple[list[str], dict[str, str]]
     return command, env
 
 
-def spawn_runner(command: list[str], env: dict[str, str], cwd: Path, log: Path) -> int:
+def spawn_runner(
+    command: list[str], env: dict[str, str], cwd: Path, log: Path,
+) -> tuple[int, int | None]:
     """Launch the runner as a resident durable daemon that outlives its invoker.
 
     Its purpose is to keep running after the operator ends the invoking session,
     so it takes the durable launch (WMI on Windows, ``setsid`` on POSIX) rather
-    than a finite worker that a caller's tree kill or outer Job would end.
+    than a finite worker that a caller's tree kill or outer Job would end. Its
+    birth is read while the launch still holds the process, so a runner that
+    dies starting never lends its PID to a later unrelated process.
     """
     from agent_procutil import spawn_daemon
     from agent_procutil.daemon_instances import DaemonInstanceSpec
@@ -154,7 +159,8 @@ def spawn_runner(command: list[str], env: dict[str, str], cwd: Path, log: Path) 
         breakaway=True, contained_fallback=False, display="footprint migrate runner",
         instance=DaemonInstanceSpec(RUNNER_SERVICE, cwd, Path(__file__).resolve()),
     )
-    return int(process.pid)
+    pid = int(process.pid)
+    return pid, processes.start_ticks(pid)
 
 
 def _archive(home: Path) -> None:
@@ -226,18 +232,71 @@ def _launch_held(
             invokerStarted=started, argv=list(arguments), startedAt=states.utc_now())
     try:
         command, env = runner_command([*arguments, "--runner-of", str(me), "--run-id", run_id])
-        pid = spawner(command, env, folder, folder / "runner.log")
+        pid, pid_started = spawner(command, env, folder, folder / "runner.log")
     except (OSError, RuntimeError, ValueError) as error:
+        detail = f"{type(error).__name__}: {error}"
+        survivor = _surviving_child(error, enumerator)
+        if survivor is not None:
+            return _launch_uncertain(home, base, run_id, detail, *survivor)
         _update(home, status="finished", outcome="refused", exitCode=2,
-                finishedAt=states.utc_now(), error=f"{type(error).__name__}: {error}")
+                finishedAt=states.utc_now(), error=detail)
         return {**base, "outcome": "refused", "refusals": [{
-            "step": "detach", "reason": "detach-refused",
-            "detail": f"{type(error).__name__}: {error}",
+            "step": "detach", "reason": "detach-refused", "detail": detail,
         }]}
-    _update(home, pid=pid)
+    if pid_started is None:
+        try:
+            pid_started = identity(pid, enumerator)
+        except OSError:
+            pid_started = None
+    _update(home, pid=pid, pidStarted=pid_started)
     return {
         **base, "outcome": "detached", "pid": pid, "runId": run_id, "runnerDir": str(folder),
         "status": "worktree-manager footprint migrate --status",
+    }
+
+
+def _surviving_child(
+    error: BaseException, enumerator: processes.Enumerator,
+) -> tuple[int | None, int | None] | None:
+    """The PID and start of a runner a failed launch may have left running.
+
+    ``spawn_daemon`` can fail after creating the child without confirming its
+    cleanup; that child may still migrate, so the launch is uncertain rather than
+    refused. ``None`` when no child was created, its cleanup was confirmed, or it
+    has already exited (it waits for this invoker before migrating anything).
+    """
+    if getattr(error, "process_created", False) is False:
+        return None
+    if getattr(error, "cleanup_confirmed", True) is True:
+        return None
+    created = getattr(error, "process_identity", None)
+    pid = created[0] if isinstance(created, tuple) and created else (
+        getattr(getattr(error, "process", None), "pid", None)
+    )
+    if not isinstance(pid, int) or isinstance(pid, bool):
+        return None, None
+    try:
+        started = identity(pid, enumerator)
+    except OSError:
+        return pid, None
+    return None if started is None else (pid, started)
+
+
+def _launch_uncertain(
+    home: Path, base: dict[str, Any], run_id: str, detail: str,
+    pid: int | None, started: int | None,
+) -> dict[str, Any]:
+    """Keep the run reserved for a runner whose launch neither succeeded nor ended."""
+    _update(home, status="launch-uncertain", pid=pid, pidStarted=started, error=detail)
+    return {
+        **base, "outcome": "launch-uncertain", "pid": pid, "runId": run_id,
+        "runnerDir": str(runner_dir(home)), "error": detail,
+        "status": "worktree-manager footprint migrate --status",
+        "advice": [
+            "the launch failed but its runner may still be running and may still "
+            "migrate once this command exits: check "
+            "'worktree-manager footprint migrate --status' before retrying",
+        ],
     }
 
 
@@ -295,17 +354,22 @@ def _failed_advice(result: dict[str, Any], selector: str | None) -> str:
     outgoing = "legacy" if mode == "apply" else "new"
     if selector != outgoing:
         return f"the migration failed and {named}, not the outgoing one: inspect the journal"
+    handoff = _step_error(result, "handoff")
+    manager = (
+        f"; handing its Manager daemon back failed ({handoff}): run "
+        "'worktree-manager mux-daemon ensure'" if handoff else ""
+    )
     if result.get("resumeError"):
         return (
             "the outgoing footprint stays selected but restarting its services failed: "
-            f"{result['resumeError']}"
+            f"{result['resumeError']}{manager}"
         )
     resumed = any(
         step.get("step") == "resume" and "error" not in step for step in result.get("steps", ())
     )
     if resumed:
-        return "the outgoing footprint stays selected and its services were restarted"
-    return "the outgoing footprint stays selected; no services were stopped"
+        return f"the outgoing footprint stays selected and its services were restarted{manager}"
+    return f"the outgoing footprint stays selected; no services were stopped{manager}"
 
 
 def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, Any]:
@@ -340,7 +404,14 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
     elif outcome == "rolled-back":
         advice.append(f"to migrate again: {_APPLY}")
     elif outcome == "stopped-before-copy":
-        advice.append("nothing was copied or switched: end the listed holders, then retry")
+        if result.get("resumeError"):
+            advice.append(
+                "nothing was copied or switched, but restarting the stopped services "
+                f"failed ({result['resumeError']}): they stay down until started with "
+                "their own commands; end the listed holders, then retry"
+            )
+        else:
+            advice.append("nothing was copied or switched: end the listed holders, then retry")
     elif outcome == "refused":
         advice.append("nothing changed: resolve the refusals, then retry")
     else:

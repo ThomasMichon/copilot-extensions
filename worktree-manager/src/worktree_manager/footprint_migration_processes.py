@@ -155,6 +155,19 @@ def enumerate_processes() -> list[ProcessInfo]:
     return _ps_processes()
 
 
+def start_ticks(pid: int) -> int | None:
+    """``pid``'s start time in the census's units, or ``None`` when unknowable."""
+    if os.name == "nt":
+        return _windows_started(pid)
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return int(text[text.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _normalize(text: str) -> str:
     if text.startswith("\\\\?\\UNC\\"):
         text = "\\\\" + text[8:]

@@ -32,6 +32,7 @@ from worktree_manager import footprint_migration_processes as processes
 from worktree_manager import footprint_migration_receivers as receivers
 from worktree_manager import footprint_migration_services as services
 from worktree_manager import footprint_migration_state as states
+from worktree_manager import mux_footprint_handoff
 from worktree_manager.footprint_migration_processes import ProcessInfo
 
 
@@ -116,6 +117,7 @@ class World:
         self.once: dict[tuple[str, str], int] = {}
         self.environments: list[Mapping[str, str]] = []
         self.retired: list[Path] = []
+        self.outcomes: list[str] = []
         self._next = 70000
         self.python = str(home.parent / "uv" / "python" / "python.exe")
 
@@ -177,8 +179,13 @@ class World:
         return self.codes.get(key, 0)
 
     def retire(self, root: Path) -> dict[str, Any]:
+        # The real guard: in this isolated profile no daemon routes, so a hand-off made
+        # under its footprint's selection finds no other daemon, and one made under the
+        # other footprint's selection is refused as not-selected.
         self.retired.append(root)
-        return {"retired": True}
+        outcome = mux_footprint_handoff.retire_outgoing(root)
+        self.outcomes.append(outcome["outcome"])
+        return outcome
 
     def steps(
         self, footprints: FakeFootprints, footprint: Path | None = None,
@@ -310,6 +317,60 @@ def test_a_failed_stop_restarts_what_quiesce_stopped_and_copies_nothing(home: Pa
     assert world.side("agent-dispatch") == "legacy"
     assert migration.read_selector(home) == "legacy"
     assert not (home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml").exists()
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["exits", "raises"])
+def test_a_failed_stop_reports_the_stops_it_confirmed(home: Path, raises: bool) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    world.failures[("agent-vault", "stop")] = 3
+
+    def runner(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        code = world.runner(argv, env, timeout, log)
+        if raises and world.verbs[-1][:2] == ("agent-vault", ("stop",)):
+            raise OSError(5, "launcher unreadable")
+        return code
+
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+    steps = receivers.ReceiverSteps(
+        footprint=None, footprints=footprints, runner=runner, retire=world.retire,
+    )
+
+    result = run(migration.apply, home, steps, enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    quiesce = next(step for step in result["steps"] if step["step"] == "quiesce")
+    assert ("launcher unreadable" if raises else "agent-vault stop exited 3") in quiesce["error"]
+    assert quiesce["result"]["stopped"] == ["agent-dispatch"]
+    assert quiesce["result"]["waitingFor"] == []
+    assert detaching.summarize(result, "legacy")["stopped"] == ["agent-dispatch"]
+    assert world.side("agent-dispatch") == "legacy"
+
+
+def test_a_timed_out_drain_whose_restart_fails_warns_the_services_stay_down(home: Path) -> None:
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    tool = home / ".agent-dispatch" / "tool.py"
+    world.running["holder"] = ProcessInfo(69999, None, world.python, f'"{world.python}" "{tool}"')
+    world.failures[("agent-dispatch", "_ensure-coordinator")] = 4
+
+    result = run(
+        migration.apply, home, world.steps(FakeFootprints(home, DISPATCH)),
+        enumerator=world.enumerate,
+    )
+
+    assert result["outcome"] == "stopped-before-copy", result
+    assert "agent-dispatch start exited 4" in result["resumeError"]
+    assert world.side("agent-dispatch") is None
+    summary = detaching.summarize(result, migration.read_selector(home))
+    assert summary["stopped"] == ["agent-dispatch"] and summary["started"] == []
+    advice = " | ".join(summary["advice"])
+    assert "agent-dispatch start exited 4" in advice and "they stay down" in advice
 
 
 def test_resume_starts_every_stopped_service_when_one_start_fails(home: Path) -> None:
@@ -449,13 +510,19 @@ def test_a_partial_activation_that_must_be_kept_leaves_its_services_stopped(
     }
     advice = " | ".join(detaching.summarize(result, "new")["advice"])
     assert "migrate --rollback --detach" in advice
+    assert journal(result)["restart"] == ["agent-dispatch"]
 
-    # The advised rollback returns the outgoing footprint whole.
+    # The advised rollback returns the outgoing footprint whole, services included.
+    world.verbs.clear()
     rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
 
     assert rolled["outcome"] == "rolled-back", rolled
     assert selector(home) == "legacy\n"
     assert tree(services.bin_dir(home)) == legacy_bin
+    assert world.side("agent-dispatch") == "legacy"
+    switched = next(step["result"] for step in rolled["steps"] if step["step"] == "switch")
+    assert switched["started"] == ["agent-dispatch"]
+    assert ("agent-dispatch", ("_ensure-coordinator",), "legacy") in world.verbs
 
 
 def test_a_failed_selector_revert_puts_the_incoming_launchers_back(
@@ -525,6 +592,10 @@ def test_a_failed_activation_restores_launchers_and_the_outgoing_manager(home: P
         ("agent-dispatch", ("_ensure-coordinator",), "legacy"),
     ]
     assert world.retired == [home / ".worktree-manager"]
+    # Handed back once the selector names legacy again, so the guard acts on it.
+    assert world.outcomes == ["no-other"]
+    handoff = next(step for step in result["steps"] if step["step"] == "handoff")
+    assert "error" not in handoff and "handoffError" not in journal(result)
     assert tree(services.bin_dir(home)) == legacy_bin
     assert selector(home) == "legacy\n"
     assert journal(result)["state"] == "failed"
