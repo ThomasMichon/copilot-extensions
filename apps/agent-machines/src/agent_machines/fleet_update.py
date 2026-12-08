@@ -14,14 +14,17 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 from typing import Any
 
 from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
+from zdd.cutover_lock import CutoverLockedError
 
 from . import fleet_update_tasks as _tasks
+from .automatic_update_ownership import read_update_ownership, suite_update_transaction
 from .manager_compatibility import run_compatible_manager_update
 from .fleet_update_lock import TierLock, _iso_utc, _utc_now
 from .fleet_update_state import (
@@ -174,14 +177,45 @@ def reconcile_scheduled_task(
     runner: Callable[..., CommandResult] | None = None,
     home: Path | None = None,
 ) -> ScheduledTaskReconcileResult:
-    return _reconcile_scheduled_task(
-        tier,
-        desired_present=desired_present,
-        runner=runner or default_command_runner,
-        resolve_binary=shutil_which,
-        record_task_config=record_task_config,
-        home=home,
-    )
+    def reconcile() -> ScheduledTaskReconcileResult:
+        return _reconcile_scheduled_task(
+            tier,
+            desired_present=desired_present,
+            runner=runner or default_command_runner,
+            resolve_binary=shutil_which,
+            record_task_config=record_task_config,
+            home=home,
+        )
+
+    if not desired_present:
+        return reconcile()
+
+    def refusal() -> ScheduledTaskReconcileResult | None:
+        ownership = read_update_ownership(home)
+        if ownership.blocks_legacy_schedule:
+            return ScheduledTaskReconcileResult(
+                tier, "present",
+                "error" if ownership.state == "refused" else "blocked",
+                False, ownership.detail + "; no legacy fleet registration",
+            )
+        return None
+
+    if blocked := refusal():
+        return blocked
+    with ExitStack() as stack:
+        try:
+            # Serialize registration admission with policy changes, not update execution.
+            stack.enter_context(suite_update_transaction(home))
+        except CutoverLockedError as exc:
+            return ScheduledTaskReconcileResult(
+                tier, "present", "deferred", False, str(exc),
+            )
+        except OSError as exc:
+            return ScheduledTaskReconcileResult(
+                tier, "present", "error", False,
+                f"fleet registration admission is unavailable: {exc}",
+            )
+        return refusal() or reconcile()
 
 
 def scheduled_task_status(
@@ -294,6 +328,16 @@ def run_tier(
             status="noop",
             opted_in=False,
             detail=f"tier {tier!r} is not opted in",
+        )
+    ownership = read_update_ownership(home)
+    if refusal := ownership.refusal(automatic=True):
+        refusal_status = "error" if ownership.state == "refused" else "deferred"
+        return RunResult(
+            tier=tier,
+            status=refusal_status,
+            opted_in=True,
+            detail=refusal,
+            steps=[StepResult("suite-update-ownership", refusal_status, refusal)],
         )
     deadline = monotonic() + 3600
 
