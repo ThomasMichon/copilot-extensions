@@ -110,6 +110,7 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     bridge_acquisition_launch.add_arguments(p, r)
     native_restart_launch.add_arguments(p, r)
     embody_resume.add_arguments(r)
+    embody_resume.add_expect_head(p)
     p.add_argument("--seed-ready-timeout", dest="seed_ready_timeout", type=float, default=180.0, metavar="SECONDS", help="Terminal fallback only: idle window before typing --seed (default 180); native startup does not scrape or wait for an input prompt")
     p.add_argument("--driver", default=None, help="Label of the agent steering this session; stamps the 'driven by <agent>' banner (AGENT_BRIDGE_DRIVEN_BY) so a human taking over in Neuron Forge sees who's at the wheel")
     p.add_argument("--verify-timeout", dest="verify_timeout", type=float, default=0.0, metavar="SECONDS", help="Wait up to N seconds for the mux session to come up before returning (default 0: don't wait)")
@@ -343,6 +344,8 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 return output._json_error(backend_error, exit_code=3)
             try:
                 profile_resume = embody_resume.resume_target(args, record, seed, make_new=make_new)
+                if head_refusal := embody_resume.expected_head_refusal(args, profile_resume):
+                    return output._json_error(head_refusal, exit_code=3)
                 selection = _launch_profile_selection(
                     config,
                     args,
@@ -497,7 +500,8 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 "Head changed after profile selection; refresh before resuming in a different context",
                 exit_code=3,
             )
-        head_refusal = embody_resume.live_head_refusal(resume_target, wt_id)
+        head_refusal = embody_resume.expected_head_refusal(
+            args, resume_target) or embody_resume.live_head_refusal(resume_target, wt_id)
         if head_refusal:
             return output._json_error(head_refusal, exit_code=3)
         try:

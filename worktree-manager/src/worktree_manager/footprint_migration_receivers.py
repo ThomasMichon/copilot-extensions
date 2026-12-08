@@ -427,30 +427,49 @@ class ReceiverSteps:
         home = context.home
         folder = states.migration_dir(home, context.migration_id)
         log = folder / "sessions.log"
-        found, errors = sessions.discover(
-            home, self._projects(context), context.owner_session, self.capture, log,
-        )
+        try:
+            found, errors = sessions.discover(
+                home, self._projects(context), context.owner_session, self.capture, log,
+            )
+        except sessions.ListUnsettled as error:
+            # The list may still write project state, and the drain skips this
+            # process's descendants: stop before any session or service is.
+            raise StepFailed([str(error)], {
+                "stopped": [], "waitingFor": [], "notes": [], "sessions": {
+                    "found": [], "stopped": [], "unsettled": [], "listUnsettled": True,
+                    "errors": [str(error)],
+                },
+            }) from error
+        sessions.write_record(folder, found, errors=errors)
         # Recorded before any stop, so a later failure still relaunches what stopped.
         self.sessions = found
-        sessions.write_record(folder, found, errors=errors)
         results, failures = sessions.stop(home, found, self.capture, log)
-        # A session restart found and ended relaunches only once a dry run shows its
-        # conversation is the head; the others resume their head, refused while live.
+        # Whether restart found and ended each session, for the receipt; every
+        # relaunch is checked against its recorded conversation either way.
         self.sessions_stopped = [
             str(entry["worktreeId"]) for entry in results if entry.get("confirmed")
         ]
-        sessions.write_record(folder, found, errors=errors, stopped=results)
         unsettled = [str(entry["worktreeId"]) for entry in results if entry.get("unsettled")]
         hosted = {
             "found": [session.record() for session in found], "stopped": self.sessions_stopped,
             "unsettled": unsettled, "errors": errors + failures,
         }
+        reasons = [str(entry["error"]) for entry in results if entry.get("unsettled")]
+        try:
+            sessions.write_record(folder, found, errors=errors, stopped=results)
+        except OSError as failure:
+            # The stops ran: their results still decide whether any session may be
+            # relaunched while a stop could yet end it.
+            raise StepFailed(
+                [f"recording the session stops failed: {failure}", *reasons],
+                {"stopped": [], "waitingFor": [], "notes": [], "sessions": hosted},
+            ) from failure
         if unsettled:
             # A stop still running could end the session once it is relaunched, and
             # the drain skips this process's descendants: stop before any service does.
-            raise StepFailed([
-                str(entry["error"]) for entry in results if entry.get("unsettled")
-            ], {"stopped": [], "waitingFor": [], "notes": [], "sessions": hosted})
+            raise StepFailed(reasons, {
+                "stopped": [], "waitingFor": [], "notes": [], "sessions": hosted,
+            })
         return hosted
 
     def quiesce(self, context: Context) -> dict[str, Any]:

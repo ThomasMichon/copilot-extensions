@@ -41,7 +41,8 @@ class Host:
         self.codes: dict[tuple[str, str], int] = {}
         self.replies: dict[tuple[str, str], Any] = {}
         self.durable: list[bool] = []
-        # The head each worktree's ``embody --dry-run`` reports.
+        # Each worktree's head when embody resolves it; embody refuses another
+        # ``--expect-head`` as agent-worktrees does.
         self.heads: dict[str, str | None] = {}
 
     def capture(
@@ -54,27 +55,35 @@ class Host:
         self.durable.append(durable)
         self.environments.append(dict(env))
         project, verb = arguments[1], arguments[2]
+        key = (verb, arguments[3] if verb == "restart" else (arguments[4] if verb != "list" else ""))
+        code = 0
         if verb == "list":
             reply: Any = self.rows.get(project, [])
         elif verb == "restart":
             reply = {"ok": True, "method": "graceful", "had_session": True}
-        elif "--dry-run" in arguments:
-            verb = "preview"
-            reply = {"ok": True, "dry_run": True, "would": "create",
-                     "resume_session": self.heads.get(arguments[4])}
         else:
+            head = self.heads.get(arguments[4])
+            expected = arguments[arguments.index("--expect-head") + 1]
             reply = {"ok": True, "created": True, "session": "wt-" + arguments[4],
-                     "resume_session": self.heads.get(arguments[4])}
-        key = (verb, arguments[3] if verb == "restart" else (arguments[4] if verb != "list" else ""))
+                     "resume_session": head}
+            if expected != head:
+                code, reply = 3, {"ok": False, "error": (
+                    f"embody would resume head session {head}, not the expected head "
+                    f"{expected}; nothing was started")}
         reply = self.replies.get(key, reply)
-        return self.codes.get(key, 0), json.dumps(reply)
+        return self.codes.get(key, code), json.dumps(reply)
 
 
 def row(worktree: str, **fields: Any) -> dict[str, Any]:
     return {"id": worktree, "path": f"/w/{worktree}", **fields}
 
 
-def test_discover_records_hosted_sessions_with_the_invoker_last(home: Path) -> None:
+def exact(worktree: str, session: str, **fields: Any) -> HostedSession:
+    """A session whose hosted conversation is its worktree's head."""
+    return HostedSession("demo", worktree, f"/w/{worktree}", session, head=session, **fields)
+
+
+def test_discover_records_the_hosted_conversation_with_the_invoker_last(home: Path) -> None:
     install_worktrees_launcher(home)
     host = Host({
         "demo": {"worktrees": [
@@ -83,23 +92,45 @@ def test_discover_records_hosted_sessions_with_the_invoker_last(home: Path) -> N
             row("c3", mux_session=None, last_session_id="idle"),
             row("d4", mux_session=None, mux_observation_unavailable=True,
                 mux_last_known={"present": True}, live_session_ids=["live-d4"]),
+            row("f6", mux_session="wt-f6", last_session_id="h6", live_session_ids=["x6", "y6"]),
         ]},
-        "other": [row("e5", mux_session="wt-e5", live_session_ids=["live-e5"])],
+        "other": [row("e5", mux_session="wt-e5", last_session_id="live-e5",
+                      live_session_ids=["live-e5"])],
     })
 
     found, errors = sessions.discover(home, ["demo", "other", "demo"], "mine", host.capture,
                                       home / "sessions.log")
 
     assert errors == []
-    assert [(s.worktree_id, s.session_id, s.invoker, s.observed) for s in found] == [
-        ("b2", "old", False, True), ("d4", "live-d4", False, False),
-        ("e5", "live-e5", False, True), ("a1", "mine", True, True),
+    # The running conversation is recorded, not the durable head: b2's head is one
+    # conversation while it hosts another, and f6 hosts more than one.
+    assert [(s.worktree_id, s.session_id, s.head, s.invoker, s.observed, s.exact)
+            for s in found] == [
+        ("b2", "live-b2", "old", False, True, False),
+        ("d4", "live-d4", None, False, False, False),
+        ("f6", None, "h6", False, True, False),
+        ("e5", "live-e5", "live-e5", False, True, True),
+        ("a1", "mine", "mine", True, True, True),
     ]
+    assert found[2].live == ("x6", "y6")
     assert [call[:3] for call in host.calls] == [
         ["--project", "demo", "list"], ["--project", "other", "list"],
     ]
     # The relaunch must not inherit this session's identity or pinned roots.
     assert all("COPILOT_AGENT_SESSION_ID" not in env for env in host.environments)
+
+
+def test_discover_stops_on_a_list_that_may_still_run(home: Path) -> None:
+    install_worktrees_launcher(home)
+    host = Host({"demo": [row("a1", mux_session="wt-a1")]})
+    # The list's process tree could not be confirmed ended: it may still write state.
+    host.codes[("list", "")] = 125
+    host.replies[("list", "")] = None
+
+    with pytest.raises(sessions.ListUnsettled, match="--project demo list' could not be"):
+        sessions.discover(home, ["demo", "other"], None, host.capture, home / "log")
+
+    assert len(host.calls) == 1
 
 
 def test_discover_reports_a_project_it_cannot_list(home: Path) -> None:
@@ -127,7 +158,7 @@ def test_stop_uses_the_pickers_graceful_stop_and_reports_failures(home: Path) ->
     host = Host()
     host.codes[("restart", "b2")] = 1
     host.replies[("restart", "b2")] = {"ok": False, "error": "pane would not quit"}
-    found = [HostedSession("demo", "a1", "/w/a1", "s1"), HostedSession("demo", "b2", "/w/b2", "s2")]
+    found = [exact("a1", "s1"), exact("b2", "s2")]
 
     results, failures = sessions.stop(home, found, host.capture, home / "log")
 
@@ -145,7 +176,7 @@ def test_a_stop_that_found_no_session_is_not_confirmed(home: Path) -> None:
     host = Host()
     # restart answers ok when there was nothing to stop, as when the multiplexer is gone.
     host.replies[("restart", "a1")] = {"ok": True, "method": "none", "had_session": False}
-    found = [HostedSession("demo", "a1", "/w/a1", "s1"), HostedSession("demo", "b2", "/w/b2", "s2")]
+    found = [exact("a1", "s1"), exact("b2", "s2")]
 
     results, failures = sessions.stop(home, found, host.capture, home / "log")
 
@@ -157,78 +188,107 @@ def test_a_stop_that_found_no_session_is_not_confirmed(home: Path) -> None:
     assert host.durable == [False, False]
 
 
-def test_relaunch_resumes_each_head_once_a_dry_run_shows_it_is_the_recorded_one(
+def test_relaunch_resumes_each_head_only_while_it_is_the_hosted_conversation(
     home: Path,
 ) -> None:
     install_worktrees_launcher(home)
     host = Host()
-    host.heads.update(a1="s1", c3="mine")
-    found = [
-        HostedSession("demo", "a1", "/w/a1", "s1"),
-        HostedSession("demo", "b2", "/w/b2", "s2"),
-        HostedSession("demo", "c3", "/w/c3", "mine", invoker=True),
-    ]
+    host.heads.update(a1="s1", b2="s2", c3="mine")
+    found = [exact("a1", "s1"), exact("b2", "s2"), exact("c3", "mine", invoker=True)]
 
     relaunched, failed = sessions.relaunch(
         home, found, host.capture, home / "log", stopped=["a1", "c3"], prompt="read status",
     )
 
     assert failed == []
-    preview = ["--resume-head", "--dry-run", "--json"]
+    launch = ["--verify-timeout", "30", "--json"]
+    # Embody checks the expected head under its launch admission, and refuses a
+    # head still running elsewhere, as b2's may after a stop that was not confirmed.
     assert [call[3:] for call in host.calls] == [
-        ["--worktree-id", "a1", *preview],
-        ["--worktree-id", "a1", "--resume-head", "--verify-timeout", "30", "--json"],
-        # Its stop was not confirmed, so the conversation may still run: embody refuses
-        # the head while it does, and no dry run is needed.
-        ["--worktree-id", "b2", "--resume-head", "--verify-timeout", "30", "--json"],
-        ["--worktree-id", "c3", *preview],
-        ["--worktree-id", "c3", "--resume-head", "--verify-timeout", "30", "--json",
+        ["--worktree-id", "a1", "--resume-head", "--expect-head", "s1", *launch],
+        ["--worktree-id", "b2", "--resume-head", "--expect-head", "s2", *launch],
+        ["--worktree-id", "c3", "--resume-head", "--expect-head", "mine", *launch,
          "--seed", "read status"],
     ]
-    assert [entry["resumed"] for entry in relaunched] == ["session", "head", "session"]
-    assert [entry["resumedSession"] for entry in relaunched] == ["s1", None, "mine"]
-    # A dry run is an owned call; a relaunch starts a multiplexer session that must
-    # outlive the call.
-    assert host.durable == [False, True, True, False, True]
+    assert [entry["stopConfirmed"] for entry in relaunched] == [True, False, True]
+    assert [entry["resumedSession"] for entry in relaunched] == ["s1", "s2", "mine"]
+    # A relaunch starts a multiplexer session that must outlive the call.
+    assert host.durable == [True, True, True]
 
 
-def test_a_head_that_is_not_the_recorded_session_is_not_relaunched(home: Path) -> None:
+def test_a_session_that_is_not_its_head_is_left_for_the_operator(home: Path) -> None:
     install_worktrees_launcher(home)
     host = Host()
-    # a1's head moved to another conversation, a2 has none, a3's dry run fails, and
-    # a4 is already live again, so embody would report it rather than launch.
-    host.heads.update(a1="newer", a2=None)
-    host.codes[("preview", "a3")] = 2
-    host.replies[("preview", "a3")] = {"ok": False, "error": "record not found"}
-    host.replies[("preview", "a4")] = {"ok": True, "dry_run": True, "would": "resume",
-                                       "resume_session": None}
-    found = [HostedSession("demo", name, f"/w/{name}", "s" + name[-1])
-             for name in ("a1", "a2", "a3", "a4")]
+    host.heads.update(a1="old", a2="h2", a3=None)
+    found = [
+        # a1 hosted s1 while its head was another conversation; a2 hosted several;
+        # a3's conversation was not named by any live session lock.
+        HostedSession("demo", "a1", "/w/a1", "s1", head="old", live=("s1",)),
+        HostedSession("demo", "a2", "/w/a2", None, head="h2", live=("x", "y")),
+        HostedSession("demo", "a3", "/w/a3", None),
+    ]
 
     relaunched, failed = sessions.relaunch(
-        home, found, host.capture, home / "log", stopped=["a1", "a2", "a3", "a4"], prompt=None,
+        home, found, host.capture, home / "log", stopped=["a1", "a2", "a3"], prompt=None,
     )
 
-    assert [call[4] for call in host.calls if "--dry-run" not in call] == ["a4"]
-    assert [entry["worktreeId"] for entry in relaunched] == ["a4"]
+    assert relaunched == [] and host.calls == []
     assert [(entry["worktreeId"], entry["manual"]) for entry in failed] == [
-        # Resuming that conversation by id skips the launch profile saved for it.
         ("a1", "agent-worktrees --project demo embody --worktree-id a1 --copilot-arg=--resume=s1"),
-        ("a2", "agent-worktrees --project demo embody --worktree-id a2 --copilot-arg=--resume=s2"),
+        ("a2", "agent-worktrees --project demo embody --worktree-id a2 --resume-head"),
         ("a3", "agent-worktrees --project demo embody --worktree-id a3 --resume-head"),
     ]
-    assert "would resume conversation newer, not the recorded s1" in failed[0]["error"]
-    assert "would resume a fresh conversation, not the recorded s2" in failed[1]["error"]
-    assert failed[2]["error"] == "embody --dry-run: record not found"
+    assert "the hosted conversation s1 is not the worktree's head (old)" in failed[0]["error"]
+    assert "several conversations held live session locks (x, y)" in failed[1]["error"]
+    assert "no live session lock named its conversation" in failed[2]["error"]
+
+
+def test_a_head_that_advanced_before_the_launch_resumes_by_id(home: Path) -> None:
+    install_worktrees_launcher(home)
+    host = Host()
+    # Maintenance was released: another session advanced a1's head before embody ran.
+    host.heads["a1"] = "newer"
+    found = [exact("a1", "s1", invoker=True)]
+
+    relaunched, failed = sessions.relaunch(
+        home, found, host.capture, home / "log", stopped=["a1"], prompt="read status",
+    )
+
+    assert relaunched == []
+    assert "not the expected head s1" in failed[0]["error"]
+    # Resuming that conversation by id skips the launch profile saved for it.
+    assert failed[0]["manual"] == (
+        "agent-worktrees --project demo embody --worktree-id a1 --copilot-arg=--resume=s1"
+    )
+
+
+def test_an_agent_worktrees_without_expect_head_resumes_by_id(home: Path) -> None:
+    install_worktrees_launcher(home)
+    host = Host()
+    host.heads["a1"] = "s1"
+    # An older agent-worktrees rejects the option as a usage error, printing no JSON.
+    host.codes[("embody", "a1")] = 2
+    host.replies[("embody", "a1")] = None
+    found = [exact("a1", "s1")]
+
+    relaunched, failed = sessions.relaunch(
+        home, found, host.capture, home / "log", stopped=["a1"], prompt=None,
+    )
+
+    assert relaunched == []
+    assert "may not support --expect-head, so the head was not resumed" in failed[0]["error"]
+    assert failed[0]["manual"] == (
+        "agent-worktrees --project demo embody --worktree-id a1 --copilot-arg=--resume=s1"
+    )
 
 
 def test_a_failed_relaunch_names_the_manual_resume(home: Path) -> None:
     install_worktrees_launcher(home)
     host = Host()
-    host.heads["a1"] = "s1"
+    host.heads.update(a1="s1", b2="s2")
     host.codes[("embody", "a1")] = 3
     host.codes[("embody", "b2")] = 3
-    found = [HostedSession("demo", "a1", "/w/a1", "s1"), HostedSession("demo", "b2", "/w/b2", "s2")]
+    found = [exact("a1", "s1"), exact("b2", "s2")]
 
     relaunched, failed = sessions.relaunch(
         home, found, host.capture, home / "log", stopped=["a1"], prompt=None,
@@ -236,8 +296,8 @@ def test_a_failed_relaunch_names_the_manual_resume(home: Path) -> None:
 
     assert relaunched == []
     assert [entry["manual"] for entry in failed] == [
-        "agent-worktrees --project demo embody --worktree-id a1 --resume-head",
-        "agent-worktrees --project demo embody --worktree-id b2 --resume-head",
+        "agent-worktrees --project demo embody --worktree-id a1 --resume-head --expect-head s1",
+        "agent-worktrees --project demo embody --worktree-id b2 --resume-head --expect-head s2",
     ]
 
 
@@ -246,7 +306,7 @@ def test_a_relaunch_that_times_out_is_reported_as_uncertain(home: Path) -> None:
     host = Host()
     host.heads["a1"] = "s1"
     host.codes[("embody", "a1")] = 124
-    found = [HostedSession("demo", "a1", "/w/a1", "s1")]
+    found = [exact("a1", "s1")]
 
     relaunched, failed = sessions.relaunch(
         home, found, host.capture, home / "log", stopped=["a1"], prompt=None,
@@ -349,7 +409,10 @@ def test_a_call_returns_its_output_and_logs_its_errors(tmp_path: Path, durable: 
 
 
 def test_the_record_round_trips(tmp_path: Path) -> None:
-    found = [HostedSession("demo", "a.1", "/w/a", None, invoker=True, observed=False)]
+    found = [
+        HostedSession("demo", "a.1", "/w/a", None, invoker=True, observed=False),
+        HostedSession("demo", "b2", "/w/b", "s2", head="h2", live=("s2",)),
+    ]
 
     sessions.write_record(tmp_path, found, errors=["x"], stopped=[{"worktreeId": "a.1"}])
 

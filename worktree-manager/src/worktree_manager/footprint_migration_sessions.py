@@ -6,22 +6,27 @@ state, and its environment pins the footprint it was launched from
 ``AGENT_CONFIGURATION_CONTEXT``). Quiesce lists them through ``agent-worktrees
 list``, records them in the migration folder, and stops each one through
 ``agent-worktrees restart`` (the Picker's own Stop: a graceful quit, then the
-multiplexer session ends). Once maintenance is released, each is launched again
-through ``agent-worktrees embody --resume-head``, the resume that replays the
-conversation's saved launch profile, once a dry run shows that head is the same
-Copilot session; it starts from whichever footprint the global launcher now
-selects. The session that started a detached migration is relaunched too, with
-a prompt to read the migration status.
+multiplexer session ends). The recorded conversation is the one the worktree
+hosted (the invoking session, or the single conversation a live session lock
+named), not merely its durable head. Once maintenance is released, each whose
+hosted conversation is its head is launched again through ``agent-worktrees
+embody --resume-head --expect-head``, the resume that replays the conversation's
+saved launch profile, refused unless the head is still that conversation; it
+starts from whichever footprint the global launcher now selects. Any other is
+left for the operator with the command that resumes it by id. The session that
+started a detached migration is relaunched too, with a prompt to read the
+migration status.
 
 Everything goes through the global ``agent-worktrees`` launcher with the
 footprint's pinned roots scrubbed, so the calls before the switch reach the
-outgoing footprint and the relaunch reaches the selected one. A list, stop or
-dry run runs as an owned process tree, so its timeout also ends the engine the
+outgoing footprint and the relaunch reaches the selected one. A list or stop
+runs as an owned process tree, so its timeout also ends the engine the
 launcher wrapped; a relaunch starts a multiplexer session that must outlive it,
 so its timeout leaves the launch uncertain instead. An owned tree whose end
 cannot be confirmed even after a bounded cleanup retry keeps its exact process
 custody for the life of this process and is reported unsettled: a stop still
-running may end the session after it is relaunched.
+running may end the session after it is relaunched, and a list still running may
+write project state, so discovery stops the migration before anything is copied.
 """
 
 from __future__ import annotations
@@ -45,6 +50,8 @@ VERIFY_TIMEOUT_S = 30
 RELAUNCH_TIMEOUT_S = VERIFY_TIMEOUT_S + 150.0
 CLEANUP_RETRY_S = 10.0
 _TIMED_OUT, _UNSETTLED, _UNLAUNCHABLE = 124, 125, 127
+# An argument agent-worktrees does not know (argparse's usage exit).
+_USAGE = 2
 _MAX_OUTPUT = 16 * 1024 * 1024
 # Owned calls whose process tree could not be confirmed ended: their exact native
 # custody, kept for the life of this process rather than dropped to collection.
@@ -69,7 +76,14 @@ class Capture(Protocol):
 
 @dataclass(frozen=True)
 class HostedSession:
-    """One worktree's hosted Copilot session, as quiesce found it."""
+    """One worktree's hosted Copilot session, as quiesce found it.
+
+    ``session_id`` is the conversation the worktree hosted: the invoking session's
+    own, or the one conversation a live session lock named; ``None`` when no
+    single conversation could be identified. ``head`` is the worktree's durable
+    head, the conversation ``embody --resume-head`` resumes. Only a session whose
+    conversation is its head relaunches without the operator.
+    """
 
     project: str
     worktree_id: str
@@ -78,47 +92,72 @@ class HostedSession:
     invoker: bool = False
     # False when the multiplexer could not be observed and its last known state was used.
     observed: bool = True
+    head: str | None = None
+    live: tuple[str, ...] = ()
 
     @property
     def mux(self) -> str:
         return "wt-" + self.worktree_id.replace(".", "_")
 
+    @property
+    def exact(self) -> bool:
+        """Whether resuming the head resumes this session's own conversation."""
+        return bool(self.session_id) and self.session_id == self.head
+
     def record(self) -> dict[str, Any]:
         return {
             "project": self.project, "worktreeId": self.worktree_id, "path": self.path,
             "sessionId": self.session_id, "mux": self.mux, "invoker": self.invoker,
-            "observed": self.observed,
+            "observed": self.observed, "head": self.head, "liveSessionIds": list(self.live),
         }
 
     @classmethod
     def from_record(cls, value: Mapping[str, Any]) -> HostedSession:
-        session = value.get("sessionId")
+        session, head = value.get("sessionId"), value.get("head")
         return cls(
             project=str(value["project"]), worktree_id=str(value["worktreeId"]),
             path=str(value.get("path") or ""),
             session_id=str(session) if session else None,
             invoker=bool(value.get("invoker")), observed=bool(value.get("observed", True)),
+            head=str(head) if head else None, live=tuple(_strings(value.get("liveSessionIds"))),
         )
 
+    def ambiguity(self) -> str | None:
+        """Why resuming the head might not resume this session's conversation, if so."""
+        if self.exact:
+            return None
+        if not self.session_id:
+            held = (f"several conversations held live session locks ({', '.join(self.live)})"
+                    if self.live else "no live session lock named its conversation")
+            return f"the hosted conversation could not be identified: {held}"
+        return (f"the hosted conversation {self.session_id} is not the worktree's head "
+                f"({self.head or 'none'}), so a head resume would resume another one")
+
     def manual(self) -> str:
-        """The command an operator runs to resume this session by hand: its head,
-        with the launch profile saved for that conversation."""
-        return self._embody("--resume-head")
+        """The command an operator runs to resume this session by hand.
+
+        Its head with the launch profile saved for it, refused unless that head is
+        still this conversation; by id when the head is another conversation.
+        """
+        if self.exact:
+            return self._embody("--resume-head", f"--expect-head {self.session_id}")
+        return self.by_id()
 
     def by_id(self) -> str:
         """Resume this session's own conversation once it is no longer the head.
 
         Embody replays a saved launch profile only for the head it resumes, so this
-        one starts under whichever profile the worktree's policy selects.
+        one starts under whichever profile the worktree's policy selects. With no
+        identified conversation, only the head can be named.
         """
         if not self.session_id:
-            return self.manual()
+            return self._embody("--resume-head")
         return self._embody(f"--copilot-arg=--resume={self.session_id}")
 
-    def _embody(self, resume: str) -> str:
+    def _embody(self, *resume: str) -> str:
         return " ".join([
             "agent-worktrees", "--project", self.project, "embody",
-            "--worktree-id", self.worktree_id, resume,
+            "--worktree-id", self.worktree_id, *resume,
         ])
 
 
@@ -251,12 +290,18 @@ def _session(project: str, row: Mapping[str, Any], owner: str | None) -> HostedS
     live = _strings(row.get("live_session_ids"))
     last = row.get("last_session_id")
     last = last if isinstance(last, str) and last else None
-    invoker = bool(owner) and (owner == last or owner in live)
-    session = owner if invoker else (last or (live[0] if live else None))
+    # The running conversation, not the durable head: a worktree whose head is one
+    # conversation can host another, and resuming the head would not bring it back.
+    invoker = bool(owner) and (owner in live or (owner == last and not live))
+    session = owner if invoker else (live[0] if len(live) == 1 else None)
     return HostedSession(
         project=project, worktree_id=worktree, path=str(row.get("path") or ""),
-        session_id=session, invoker=invoker, observed=observed,
+        session_id=session, invoker=invoker, observed=observed, head=last, live=tuple(live),
     )
+
+
+class ListUnsettled(RuntimeError):
+    """A list whose process tree could not be confirmed ended: it may still write state."""
 
 
 def discover(
@@ -265,7 +310,9 @@ def discover(
     """Every hosted session of ``projects``, and the projects that could not be listed.
 
     A project that cannot be listed is reported, not fatal: its sessions still
-    hold migrated state, so the drain waits for them.
+    hold migrated state, so the drain waits for them. A list that may still run
+    raises ``ListUnsettled``: it can write project state, and the drain does not
+    wait for this process's own descendants.
     """
     found: dict[str, HostedSession] = {}
     errors: list[str] = []
@@ -275,6 +322,11 @@ def discover(
             code, value = _call(home, arguments, capture, LIST_TIMEOUT_S, log)
         except RuntimeError as error:
             return [], [str(error)]
+        if code == _UNSETTLED:
+            raise ListUnsettled(
+                f"'agent-worktrees --project {project} list' could not be confirmed ended "
+                "and may still write project state"
+            )
         rows = value.get("worktrees") if isinstance(value, dict) else value
         if code != 0 or not isinstance(rows, list):
             errors.append(f"{project}: list exited {code}")
@@ -295,8 +347,7 @@ def stop(
     migration before anything is copied while it still runs. A stop is
     ``confirmed`` only when restart found the session and ended it; one that
     found nothing to stop is not a failure, but the recorded conversation may
-    still run elsewhere, so its relaunch resumes the head without checking it is
-    that conversation (embody refuses the head while it still runs).
+    still run elsewhere, and embody refuses to resume a head while it does.
     """
     results: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -346,63 +397,36 @@ def seed(migration_id: str, outcome: str) -> str:
     )
 
 
-def _preview(
-    home: Path, session: HostedSession, capture: Capture, log: Path,
-) -> tuple[str, str] | None:
-    """Whether embody's head resume would resume ``session``'s own conversation.
-
-    ``None`` when it would (or the worktree is already live again); otherwise why
-    not and the command that resumes it by hand. A dry run starts nothing and
-    allocates no launch profile.
-    """
-    arguments = [
-        "--project", session.project, "embody", "--worktree-id", session.worktree_id,
-        "--resume-head", "--dry-run", "--json",
-    ]
-    try:
-        code, value = _call(home, arguments, capture, LIST_TIMEOUT_S, log)
-    except RuntimeError as error:
-        return str(error), session.manual()
-    payload = value if isinstance(value, dict) else {}
-    if code != 0 or payload.get("ok") is not True:
-        return f"embody --dry-run: {payload.get('error') or f'exited {code}'}", session.manual()
-    head = payload.get("resume_session")
-    if payload.get("would") == "resume" or head == session.session_id:
-        return None
-    other = f"conversation {head}" if isinstance(head, str) and head else "a fresh conversation"
-    return (
-        f"embody would resume {other}, not the recorded {session.session_id}; resuming "
-        "that by id skips the launch profile saved for it", session.by_id(),
-    )
-
-
 def relaunch(
     home: Path, sessions: Sequence[HostedSession], capture: Capture, log: Path, *,
     stopped: Iterable[str], prompt: str | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Relaunch each session through the selected footprint: ``(relaunched, failed)``.
 
-    Each resumes its worktree's head, the resume that replays the launch profile
-    saved for that conversation. A session confirmed stopped is relaunched only
-    once a dry run shows that head is its recorded conversation; one whose stop
-    was not confirmed resumes its head, which embody refuses while that
-    conversation still runs elsewhere. ``prompt`` is the invoker's next turn.
+    Only a session whose hosted conversation was its worktree's head relaunches:
+    it resumes that head, the resume that replays the launch profile saved for the
+    conversation, with ``--expect-head`` so embody starts nothing unless the head
+    is still that conversation, checked again under its launch admission (the head
+    can advance once maintenance is released). Embody also refuses a head still
+    running elsewhere, as after a stop that was not confirmed. Any other session is
+    left for the operator with the command that resumes its own conversation.
+    ``prompt`` is the invoker's next turn.
     """
     confirmed = set(stopped)
     relaunched: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     for session in sessions:
-        exact = session.worktree_id in confirmed and bool(session.session_id)
         entry: dict[str, Any] = {"worktreeId": session.worktree_id, "sessionId": session.session_id,
-                                 "resumed": "session" if exact else "head"}
-        refused = _preview(home, session, capture, log) if exact else None
-        if refused is not None:
-            entry.update(error=refused[0], manual=refused[1])
+                                 "stopConfirmed": session.worktree_id in confirmed}
+        ambiguity = session.ambiguity()
+        if ambiguity is not None or not session.session_id:
+            entry.update(error=f"not relaunched: {ambiguity}", manual=session.manual())
             failed.append(entry)
             continue
         arguments = [
             "--project", session.project, "embody", "--worktree-id", session.worktree_id,
-            "--resume-head", "--verify-timeout", str(VERIFY_TIMEOUT_S), "--json",
+            "--resume-head", "--expect-head", session.session_id,
+            "--verify-timeout", str(VERIFY_TIMEOUT_S), "--json",
         ]
         if session.invoker and prompt:
             arguments += ["--seed", prompt]
@@ -417,6 +441,7 @@ def relaunch(
             relaunched.append(entry)
             continue
         reason = str(payload.get("error") or f"embody exited {code}")
+        manual = session.manual()
         if code == _TIMED_OUT:
             # The launch runs on past the launcher, so it may yet bring the session up.
             entry.update(uncertain=True, project=session.project)
@@ -425,7 +450,15 @@ def relaunch(
                 f"complete: check 'agent-worktrees --project {session.project} list' "
                 "before resuming by hand"
             )
-        entry.update({"error": reason, "manual": session.manual()})
+        elif "not the expected head" in reason:
+            # The head advanced: resuming it would resume another conversation.
+            manual = session.by_id()
+        elif code == _USAGE and value is None:
+            # An agent-worktrees without --expect-head cannot resume the head exactly.
+            reason = (f"{reason}: the selected agent-worktrees may not support --expect-head, "
+                      "so the head was not resumed")
+            manual = session.by_id()
+        entry.update({"error": reason, "manual": manual})
         failed.append(entry)
     return relaunched, failed
 

@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import sessions
 from .native_arguments import append_native_arguments
 from .session_liveness import session_liveness
 
+if TYPE_CHECKING:
+    from . import tracking
 
-def checked_launch_record(path: Path, previous, worktree_id: str, work_dir: str):
+
+def checked_launch_record(
+    path: Path, previous: object, worktree_id: str, work_dir: str,
+) -> tracking.WorktreeRecord:
     from . import tracking
 
     try:
@@ -46,8 +53,27 @@ def add_arguments(group: argparse._ActionsContainer) -> None:
     )
 
 
+def add_expect_head(parser: argparse._ActionsContainer) -> None:
+    parser.add_argument(
+        "--expect-head", dest="expect_head", default=None, metavar="SESSION_ID",
+        help="Launch only if the conversation embody resumes is exactly this session, "
+        "checked again under launch admission; an already-live mux is still reused",
+    )
+
+
+def expected_head_refusal(args: argparse.Namespace, target: str | None) -> str | None:
+    """Why a launch must not resume ``target``: ``--expect-head`` names another."""
+    expected = getattr(args, "expect_head", None)
+    if not expected or target == expected:
+        return None
+    found = f"head session {target}" if target else "a fresh conversation"
+    return (f"embody would resume {found}, not the expected head {expected}; nothing was "
+            f"started (resume it by id with --copilot-arg=--resume={expected})")
+
+
 def resume_target(
-    args: argparse.Namespace, record, seed: str | None, *, make_new: bool,
+    args: argparse.Namespace, record: tracking.WorktreeRecord | None, seed: str | None, *,
+    make_new: bool,
 ) -> str | None:
     """The conversation embody resumes, or None for a fresh start.
 
@@ -67,12 +93,12 @@ def resume_target(
     return sessions.resolve_resume_target(record)
 
 
-def with_resume(launch_cmd, target: str | None) -> list[str]:
+def with_resume(launch_cmd: Sequence[str], target: str | None) -> list[str]:
     """``launch_cmd`` resuming ``target`` (unchanged when there is none)."""
     return append_native_arguments(launch_cmd, [f"--resume={target}"]) if target else list(launch_cmd)
 
 
-def with_seed(launch_cmd, seed: str | None) -> list[str]:
+def with_seed(launch_cmd: Sequence[str], seed: str | None) -> list[str]:
     """``launch_cmd`` with ``seed`` delivered as its next interactive turn
     (unchanged when there is none).
 

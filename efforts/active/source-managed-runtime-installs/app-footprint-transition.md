@@ -880,33 +880,45 @@ the Manager's own entry points.
   keep writing roots the selected footprint no longer reads. Quiesce lists
   every registered project's worktrees through the global
   `agent-worktrees list --json --mux-details`, records each hosted session
-  (project, worktree, path, Copilot session id, multiplexer session, whether
-  it started the migration, and whether its multiplexer was observed) in
+  (project, worktree, path, the Copilot conversation it hosted, the
+  worktree's head, multiplexer session, whether it started the migration,
+  and whether its multiplexer was observed) in
   `sessions.json` beside the journal, and stops each through
   `agent-worktrees restart <worktree>`, the Picker's own Stop (a graceful
-  quit, then the multiplexer session ends). The session that started the
+  quit, then the multiplexer session ends). _(agent-recommended revision:)_
+  the hosted conversation is the invoking session's own or the single
+  conversation a live session lock names, never the worktree's head by
+  default, since the head can be another conversation; and a list call whose
+  process tree cannot be confirmed ended fails quiesce before any session
+  stops or state is copied, since that child may still write project state.
+  The session that started the
   migration is stopped last. A failed stop is reported, not fatal: the drain
   still waits for its processes. A stop counts as confirmed only when restart
-  found the session and ended it; a stop that found none resumes the
-  worktree's head without checking it is the recorded conversation, which may
-  still run elsewhere. List and stop calls run as owned process trees, so a
+  found the session and ended it. List and stop calls run as owned process
+  trees, so a
   timeout also ends the engine behind the launcher. _(agent-recommended
   revision:)_ when that tree's cleanup cannot be confirmed, even after one
   bounded retry, the migration retains its custody for the rest of the run,
   reports the stop as `unsettled` and fails quiesce before any service stops,
   since that restart could still end a relaunched session; no session is
   relaunched (`relaunchSkipped: stop-unsettled`) and the advice names the
-  worktrees to check first. Once maintenance is released (after apply,
-  rollback, or a run that stopped before copying), each recorded session is
-  launched again through `agent-worktrees embody --worktree-id <id>
-  --resume-head`, embody's head resume that replays the worktree's saved
+  worktrees to check first. A failure to record the stop results keeps them
+  in the failed quiesce step, so an unsettled stop still holds every session.
+  Once maintenance is released (after apply,
+  rollback, or a run that stopped before copying), each recorded session
+  whose hosted conversation is its head is launched again through
+  `agent-worktrees embody --worktree-id <id> --resume-head --expect-head
+  <session>`, embody's head resume that replays the worktree's saved
   launch profile, so the global launcher, now routed to the selected
-  footprint, refreshes its environment. _(agent-recommended revision:)_ a
-  by-id resume (`--copilot-arg=--resume=<id>`) skips that profile, so for a
-  confirmed stop a non-mutating `embody --dry-run` first checks that the head
-  it would resume is the recorded conversation; when it is not, the session
-  is not relaunched and the receipt gives the by-id command to run by hand.
-  The invoking session also receives a
+  footprint, refreshes its environment. _(agent-recommended revision:)_
+  maintenance is released before the relaunch, so the head can advance in
+  between; embody checks `--expect-head` under its launch admission and
+  starts nothing when the head is another conversation. That session, one
+  whose conversation could not be identified, and one whose conversation is
+  not its head are not relaunched; the receipt gives the by-id command
+  (`--copilot-arg=--resume=<id>`, which skips the saved profile) to run by
+  hand. An `agent-worktrees` that predates `--expect-head` fails closed the
+  same way. The invoking session also receives a
   prompt to read `migrate --status`. An `embody` that times out is reported
   as uncertain, since its multiplexer launch may still complete; the advice
   is to check `agent-worktrees --project <project> list` before resuming by
@@ -1034,9 +1046,12 @@ Known gaps _(agent-recommended)_:
   `AGENT_INDEX_RUN_DIR` is not followed.
 - An `uncertain` hold is recovered by hand from the printed steps.
 - Embody has no way to resume a chosen conversation with its saved launch
-  profile, so a recorded session that is no longer its worktree's head is
-  left stopped with a by-id resume command, which starts it without that
-  profile.
+  profile, so a recorded session whose conversation is not (or is no longer)
+  its worktree's head, or could not be identified, is left stopped with a
+  by-id resume command, which starts it without that profile. A rollback to
+  a legacy `agent-worktrees` that predates `--expect-head` leaves every
+  session for a by-id resume. A relaunch that finds the multiplexer session
+  already live counts as relaunched without the head check.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.
@@ -1071,8 +1086,10 @@ Known gaps _(agent-recommended)_:
   `new` after a completed migration. _(In review, stacked on the receivers:
   session discovery, graceful stop and resumed relaunch through the selected
   footprint in both directions, relaunch skipped while maintenance is held or
-  the kept footprint is not whole, unsettled stops kept in custody, the
-  dry-run head check, the receipt's resume commands, and the
+  the kept footprint is not whole, unsettled stops kept in custody (including
+  an unsettled list call and an unrecorded stop result), the hosted
+  conversation's identity, the `--expect-head` check under embody's launch
+  admission, the receipt's resume commands, and the
   Manager and agent-worktrees guards with their exemptions.)_
 - [ ] agent-dispatch-service shares agent-dispatch's legacy root; confirm the
   state split between the two apps before the dogfood apply.

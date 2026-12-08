@@ -883,6 +883,17 @@ owner won, it does not spawn or replay text. A prepared native seed is reported
 with its `seed_id` and `seed_unconfirmed: true`; inspect the existing receipts
 instead of assuming that joining an existing mux proves no preparation occurred.
 
+`--expect-head <session>` makes a cold head resume conditional: embody refuses
+with exit code 3 and starts nothing (dry run included) unless the conversation
+it would resume is that session. The check runs again with the revalidation
+under admission, so a head that advances between a caller's decision and the
+launch is refused rather than resumed with the caller's seed. An already-live
+mux is still reused (`created: false`) without the check. The refusal names the
+by-id resume (`--copilot-arg=--resume=<session>`), which skips the head's saved
+launch profile. Like other new flags, it fails as a usage error on providers
+that predate it; callers treat that as a refusal, not a reason to retry without
+it.
+
 The launch-default cutover is intentional: older `embody --seed` implicitly
 started fresh. Automated new-task callers must now send `--fresh`; continuation
 callers can send `--resume-head` to retain the same meaning on old/new providers

@@ -534,15 +534,18 @@ def test_receipt_advice_follows_what_actually_happened(
 HOSTED = {"step": "quiesce", "result": {"stopped": [], "waitingFor": [], "notes": [], "sessions": {
     "found": [
         {"project": "demo", "worktreeId": "abc", "path": "/w/abc", "sessionId": "s-1",
-         "mux": "wt-abc", "invoker": False, "observed": True},
+         "mux": "wt-abc", "invoker": False, "observed": True, "head": "s-1",
+         "liveSessionIds": ["s-1"]},
         {"project": "demo", "worktreeId": "def", "path": "/w/def", "sessionId": "s-2",
-         "mux": "wt-def", "invoker": True, "observed": True},
+         "mux": "wt-def", "invoker": True, "observed": True, "head": "s-2",
+         "liveSessionIds": ["s-2"]},
     ],
     "stopped": ["abc"], "errors": ["def: restart exited 2"],
 }}}
-RESUME_ABC = "agent-worktrees --project demo embody --worktree-id abc --resume-head"
-# Each manual resume follows the worktree's head, the resume that replays its saved profile.
-RESUME_DEF = "agent-worktrees --project demo embody --worktree-id def --resume-head"
+# Each manual resume follows the worktree's head, the resume that replays its saved
+# profile, refused unless that head is still the stopped conversation.
+RESUME_ABC = "agent-worktrees --project demo embody --worktree-id abc --resume-head --expect-head s-1"
+RESUME_DEF = "agent-worktrees --project demo embody --worktree-id def --resume-head --expect-head s-2"
 
 
 @pytest.mark.parametrize(("result", "present", "absent"), [

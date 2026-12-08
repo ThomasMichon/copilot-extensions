@@ -335,9 +335,14 @@ leaving it on the footprint it moves away from:
 
 - Quiesce lists every registered project's worktrees through the global
   `agent-worktrees list --json --mux-details` and records each hosted session
-  (project, worktree, path, Copilot session id, multiplexer session, and
-  whether it is the session that started the migration) in `sessions.json` in
-  the journal directory. It then stops each through
+  (project, worktree, path, the Copilot conversation it hosted, the worktree's
+  head, multiplexer session, and whether it is the session that started the
+  migration) in `sessions.json` in the journal directory. The hosted
+  conversation is the invoking session's own, or the one conversation a live
+  session lock names; it is not taken from the worktree's head, which can be
+  another conversation. When the list call's process tree cannot be confirmed
+  ended, it may still write project state, so the migration fails before
+  stopping any session or copying. It then stops each session through
   `agent-worktrees restart <worktree>`, the Picker's Stop: a graceful quit,
   then the multiplexer session ends. The invoking session is stopped last. A
   stop that fails is reported, not fatal: the drain still waits for its
@@ -347,15 +352,21 @@ leaving it on the footprint it moves away from:
   started too. When that tree's cleanup cannot be confirmed, even after one
   bounded retry, the migration keeps its custody, reports the stop as
   `unsettled` and fails before any service stops, since the restart could
-  still end a relaunched session.
+  still end a relaunched session. A failure to record the stops keeps their
+  results in the failed step, so an unsettled stop still holds every session.
 - Once maintenance is released, after an apply, a rollback, or a run that
-  stopped before copying, each recorded session is launched again through
-  `agent-worktrees embody --worktree-id <id> --resume-head`, which resumes the
-  worktree's head with its saved launch profile. For a confirmed stop, a
-  `--dry-run` first checks that the head is the recorded conversation; when it
-  is not, that session is not relaunched and the receipt gives
+  stopped before copying, each recorded session whose hosted conversation is
+  its worktree's head is launched again through
+  `agent-worktrees embody --worktree-id <id> --resume-head --expect-head <session>`,
+  which resumes the head with its saved launch profile. Embody checks the
+  expected head under its launch admission and starts nothing when the head
+  has moved; that session, and one whose conversation could not be identified
+  or is not the head, is not relaunched and the receipt gives
   `--copilot-arg=--resume=<session>` instead, which resumes it by id without
-  the saved profile. The global launcher resolves the selected footprint, so
+  the saved profile. An `agent-worktrees` without `--expect-head` (for example
+  an older legacy one after a rollback) is not trusted to resume the right
+  conversation, so the receipt gives the by-id command. The global launcher
+  resolves the selected footprint, so
   the relaunched session's environment names it. The invoking session also
   receives a prompt to read `migrate --status`. An `embody` that does not
   answer in time is reported as `uncertain`, because its launch may still

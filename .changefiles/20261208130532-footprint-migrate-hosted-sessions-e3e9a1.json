@@ -1,5 +1,5 @@
 {
-  "comment": "footprint migrate stops hosted Copilot sessions at quiesce and relaunches them resumed through the selected footprint (including the --detach invoker); Manager and agent-worktrees writers started from the footprint a completed migration left refuse with a restart message",
+  "comment": "footprint migrate stops hosted Copilot sessions at quiesce and relaunches them resumed through the selected footprint (including the --detach invoker), resuming a worktree's head only while it is the hosted conversation; agent-worktrees embody gains --expect-head, checked under launch admission; Manager and agent-worktrees writers started from the footprint a completed migration left refuse with a restart message",
   "changes": [
     { "plugin": "worktree-manager", "type": "patch" },
     { "plugin": "agent-worktrees", "type": "patch" }
