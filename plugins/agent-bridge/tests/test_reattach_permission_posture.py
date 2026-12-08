@@ -100,7 +100,7 @@ def _live_host(manager: SessionManager, monkeypatch: pytest.MonkeyPatch) -> list
     real = core.AcpClient
 
     def adopt(**kwargs: Any) -> Any:
-        client = real(**kwargs)
+        client: Any = real(**kwargs)
         client.start_streams = AsyncMock()
         client.load_session = AsyncMock(side_effect=AssertionError("must not reload a live child"))
         clients.append(client)
