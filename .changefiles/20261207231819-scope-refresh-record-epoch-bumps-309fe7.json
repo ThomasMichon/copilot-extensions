@@ -1,0 +1,9 @@
+{
+  "comment": "Scope refresh-record publication invalidation (another writer's save, or an unverified own change) to the record's project and its dependents, so unrelated projects' roster publication is no longer retried by a global epoch bump",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
