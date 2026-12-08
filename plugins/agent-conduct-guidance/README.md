@@ -12,10 +12,9 @@ enabling the plugin does not entangle one module's guidance with another's —
 but they share one README, one version, one install line, and one place to
 look for "is there ambient guidance for X."
 
-Periodic maintenance retains full offline fallbacks outside automatic instruction
-discovery, with thin recovery selectors rather than duplicate policy bodies.
-The [delivery pattern](../../docs/patterns/worktree-scoped-dynamic-guidance.md)
-owns publication, recovery and provider upgrade/rollback mechanics.
+Each module's standing policy ships as an always-applied plugin rule under
+`rules/`, which the host loads whenever this plugin is enabled. No module copies
+guidance into consuming repositories.
 
 ## Modules
 
@@ -60,7 +59,7 @@ patches or weakened update gates.
 |-------------|-----------------|--------------|
 | [`using-standing-authority`](skills/using-standing-authority/SKILL.md) skill | Pre-clearing scope, receiving upfront/one-time approval, or recovering it through continuity | Captures original evidence, qualifies current effects and reuses only the approved scope; no automatic tool approval or default deployment/data grant |
 | [`requesting-windows-elevation`](skills/requesting-windows-elevation/SKILL.md) skill | Windows UAC, run as administrator, or an approved headless operation that cannot reach the user's consent desktop | Uses Windows and PowerShell 7.2+ only; stages a limited interactive task, requests RunAs, streams both outputs, waits for the actual result and removes the confirmed owned task |
-| startup-generated instruction copies | Every prepared adopting repository | Loads each module's complete owner-marked reminder; an unavailable current copy uses its separately maintained offline fallback |
+| `rules/*.mdc` plugin rules | Every session with this plugin enabled | Loads each module's complete owner-marked reminder with the plugin |
 | [`using-multi-agent-rules-of-engagement`](skills/using-multi-agent-rules-of-engagement/SKILL.md) skill | peer work directives, repeated-approval questions, conflicting directives, leadership handoff or external-domain instructions | Resolves the existing domain/scope/custody evidence and applies bounded authority rules without adding an authorization service |
 | [`spawning-headless-processes`](skills/spawning-headless-processes/SKILL.md) skill | "run this in the background", authoring a script/service that shells out, "why does a window keep flashing", any CMD/PowerShell/Python/Node child-process spawn | Selects the correct windowless/headless mechanism for the target language and OS before the spawn happens |
 | [`delegating-work`](skills/delegating-work/SKILL.md) skill | "prepare a delegate assignment", "write a bounded sub-agent prompt" | Authors an explicitly requested assignment prompt/contract; ordinary delegation or task execution does not select it |

@@ -197,8 +197,8 @@ Do **not** add per-plugin `bootstrap-check`, `register-*`, or
 `agent-worktrees` owns the single marketplace `sessionStart` hook:
 
 - **Static command catalogs:** plugins whose session-start guidance is only
-  their command catalog declare `payload-invocation.json` and a static pointer
-  projection (`instruction-projections.json`). `agent-worktrees`'
+  their command catalog declare `payload-invocation.json` and a static
+  `rules/session-guidance.mdc` pointer rule. `agent-worktrees`'
   `session_catalog_consolidator.py` materializes `$SESSION_STATE/.local/bin`
   launchers and the static catalog guidance file in process with zero extra
   shell or Python spawns.

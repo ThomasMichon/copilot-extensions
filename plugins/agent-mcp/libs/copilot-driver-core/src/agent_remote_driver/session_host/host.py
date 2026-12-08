@@ -18,19 +18,26 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import admit_daemon_instance
 
 import asyncio
+import contextlib
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import secrets
+import socket
+import struct
+import sys
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ..session_preferences import MAX_RECEIPT_BYTES, validate_receipt
 
+from . import host_auth
 from . import osutil
 from . import protocol as proto
+from .host_custody import boot_id, process_start_ticks
 
 if TYPE_CHECKING:
     from agent_procutil.daemon_instances import DaemonInstanceGuard
@@ -96,9 +103,12 @@ class SessionHost:
                  active_reap_seconds: float = 0.0,
                  on_child_exit: Callable[[int], None] | None = None,
                  preference_receipt: dict[str, Any] | None = None,
-                 lifetime_policy: str = "legacy") -> None:
+                 lifetime_policy: str = "legacy",
+                 v2_auth: host_auth.HostAuth | None = None) -> None:
         if lifetime_policy not in {"legacy", "acp", "cli"}:
             raise ValueError("Unsupported Session Host lifetime policy")
+        if v2_auth is not None and (not isinstance(v2_auth, host_auth.HostAuth) or nonce):
+            raise ValueError("A v2 Session Host takes a HostAuth and no v1 connect nonce")
         if lifetime_policy == "cli" and not callable(getattr(child, "terminate", None)):
             raise ValueError("CLI lifetime requires its exact native termination owner")
         self._lifetime_policy = lifetime_policy
@@ -107,6 +117,13 @@ class SessionHost:
         self._last_child_frame_at: float | None = None
         self._preference_receipt = validate_receipt(preference_receipt, child.pid or 0)
         self._nonce = nonce or ""
+        # v2 connection authentication (host_auth). When set, every connection
+        # must complete the challenge-response; v1 PING/ATTACH and the private
+        # attachment are refused.
+        self._v2_auth = v2_auth
+        self._preauth = 0
+        self._v2_start_ticks = process_start_ticks(os.getpid()) if v2_auth else ""
+        self._v2_boot_id = boot_id() if v2_auth else ""
         self._frames: dict[int, bytes] = {}
         self._max_seq = 0
         self._ack_cursor = 0
@@ -322,6 +339,9 @@ class SessionHost:
 
     async def _handle_front(self, reader: asyncio.StreamReader,
                             writer: asyncio.StreamWriter) -> None:
+        if self._v2_auth is not None:
+            await self._handle_front_v2(reader, writer, self._v2_auth)
+            return
         if self._private_attachment is not None:
             from zdd.private_protocol import PrivateIPCError
 
@@ -347,15 +367,7 @@ class SessionHost:
             if inspection_nonce is not None:
                 await proto.write_message(writer, proto.MsgType.PONG, encode({
                     "contract": CONTRACT, "version": 1, "nonce": inspection_nonce,
-                    "host_pid": os.getpid(), "host_generation": self._inspection_generation,
-                    "child_pid": self._child.pid or 0, "child_alive": self.child_alive,
-                    "turn_in_flight": self._turn_in_flight,
-                    "max_seq": self._max_seq, "frontend_ack": self._ack_cursor,
-                    "last_child_frame_age_s": (
-                        max(0.0, time.monotonic() - self._last_child_frame_at)
-                        if self._last_child_frame_at is not None else None
-                    ),
-                    "buffer_depth": len(self._frames),
+                    **self._inspection_snapshot(),
                 }))
             return
         if first is None or first[0] != proto.MsgType.ATTACH:
@@ -375,6 +387,71 @@ class SessionHost:
             log.warning("frontend presented an invalid connect nonce; rejecting")
             writer.close()
             return
+        await self._admit_front(reader, writer, last_acked)
+
+    def _inspection_snapshot(self) -> dict[str, Any]:
+        return {
+            "host_pid": os.getpid(), "host_generation": self._inspection_generation,
+            "child_pid": self._child.pid or 0, "child_alive": self.child_alive,
+            "turn_in_flight": self._turn_in_flight,
+            "max_seq": self._max_seq, "frontend_ack": self._ack_cursor,
+            "last_child_frame_age_s": (
+                max(0.0, time.monotonic() - self._last_child_frame_at)
+                if self._last_child_frame_at is not None else None
+            ),
+            "buffer_depth": len(self._frames),
+        }
+
+    async def _handle_front_v2(self, reader: asyncio.StreamReader,
+                               writer: asyncio.StreamWriter,
+                               auth: host_auth.HostAuth) -> None:
+        sockname = writer.get_extra_info("sockname")
+        own_uid = os.getuid() if hasattr(os, "getuid") else None
+        peer_uid = _peer_uid(sockname, writer.get_extra_info("peername"))
+        if own_uid is not None and peer_uid is not None and peer_uid != own_uid:
+            log.warning("frontend connection owned by another user; rejecting")
+            writer.close()
+            return
+        if self._preauth >= host_auth.MAX_PREAUTH:
+            log.warning("too many unauthenticated frontend connections; rejecting")
+            writer.close()
+            return
+        self._preauth += 1
+        try:
+            ident = host_auth.HostIdentity(
+                port=sockname[1] if isinstance(sockname, tuple) else 0,
+                host_pid=os.getpid(), host_start_ticks=self._v2_start_ticks,
+                boot_id=self._v2_boot_id, host_generation=self._inspection_generation,
+            )
+            purpose, last_acked = await asyncio.wait_for(
+                host_auth.serve_handshake(reader, writer, auth, ident),
+                host_auth.PREAUTH_DEADLINE_S,
+            )
+        except (TimeoutError, asyncio.TimeoutError, host_auth.HandshakeError,
+                proto.ProtocolError, OSError, ConnectionError, ValueError, TypeError):
+            log.warning("frontend failed the v2 handshake; rejecting")
+            writer.close()
+            return
+        finally:
+            self._preauth -= 1
+        if purpose == "inspect":
+            from .inspection import CONTRACT, encode
+
+            with contextlib.suppress(OSError, ConnectionError):
+                await proto.write_message(writer, proto.MsgType.PONG, encode({
+                    "contract": CONTRACT, "version": host_auth.VERSION,
+                    "launch_id": auth.launch_id, **self._inspection_snapshot(),
+                    "host_start_ticks": ident.host_start_ticks,
+                    "boot_id": ident.boot_id, "port": ident.port,
+                }))
+            return
+        if purpose == "attach" and last_acked is not None:
+            await self._admit_front(reader, writer, last_acked)
+            return
+        writer.close()
+
+    async def _admit_front(self, reader: asyncio.StreamReader,
+                           writer: asyncio.StreamWriter, last_acked: int) -> None:
         # Only a validated attachment may displace the current front or change
         # child lifetime state. Keep this transition synchronous until publication.
         old = self._front
@@ -749,6 +826,71 @@ class SessionHost:
             if self._instance_guard is not None:
                 self._instance_guard.close()
                 self._instance_guard = None
+
+
+_NETLINK_SOCK_DIAG = 4
+_SOCK_DIAG_BY_FAMILY = 20
+_NLM_F_REQUEST = 1
+_INET_DIAG_NOCOOKIE = 0xFFFFFFFF
+_NLMSG_HEADER = struct.Struct("=IHHII")
+_DIAG_REQUEST = struct.Struct("=BBBxI")
+_DIAG_SOCKID = struct.Struct(">HH16s16s")
+# nlmsghdr, then inet_diag_msg: 4 one-byte fields, the 48-byte socket id
+# (36 address bytes, interface, 8-byte cookie), expires/rqueue/wqueue, uid.
+_DIAG_UID_OFFSET = _NLMSG_HEADER.size + 4 + 48 + 12
+
+
+def _diag_address(address: Any) -> tuple[int, bytes, int]:
+    ip = ipaddress.ip_address(str(address[0]).split("%", 1)[0])
+    port = int(address[1])
+    if not 0 < port < 65536:
+        raise ValueError("port")
+    if isinstance(ip, ipaddress.IPv4Address):
+        return socket.AF_INET, ip.packed + bytes(12), port
+    return socket.AF_INET6, ip.packed, port
+
+
+def _peer_uid(sockname: Any, peername: Any) -> int | None:
+    """Linux: the uid owning the peer end of a TCP connection, else ``None``.
+
+    One exact ``inet_diag`` lookup of the peer socket's 4-tuple. The kernel
+    answers inside ``sendto``, in constant time, so an unauthenticated flood
+    cannot make the Host walk the socket table. Any failure returns ``None``
+    and the connection keeps only the normal pre-authentication bounds.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        family, peer_ip, peer_port = _diag_address(peername)
+        own_family, own_ip, own_port = _diag_address(sockname)
+        if family != own_family:
+            return None
+        sockid = _DIAG_SOCKID.pack(peer_port, own_port, peer_ip, own_ip)
+        request = (
+            _DIAG_REQUEST.pack(family, socket.IPPROTO_TCP, 0, 0xFFFFFFFF)
+            + sockid
+            + struct.pack("=III", 0, _INET_DIAG_NOCOOKIE, _INET_DIAG_NOCOOKIE)
+        )
+        header = _NLMSG_HEADER.pack(
+            _NLMSG_HEADER.size + len(request), _SOCK_DIAG_BY_FAMILY, _NLM_F_REQUEST, 1, 0,
+        )
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_SOCK_DIAG) as diag:
+            diag.setblocking(False)
+            diag.sendto(header + request, (0, 0))
+            reply = diag.recv(512)
+        length, kind = struct.unpack_from("=IH", reply)
+        if (kind != _SOCK_DIAG_BY_FAMILY or length > len(reply)
+                or length < _DIAG_UID_OFFSET + 8):
+            return None
+        answered = reply[_NLMSG_HEADER.size + 4:_NLMSG_HEADER.size + 4 + _DIAG_SOCKID.size]
+        if reply[_NLMSG_HEADER.size] != family or answered != sockid:
+            return None
+        uid, inode = struct.unpack_from("=II", reply, _DIAG_UID_OFFSET)
+        # A peer that already closed is answered by a time-wait entry whose
+        # uid the kernel reports as 0 and whose inode is 0: no real owner.
+        return None if inode == 0 else int(uid)
+    except (AttributeError, OSError, TypeError, ValueError, IndexError, struct.error):
+        return None
 
 
 class _suppress_close:

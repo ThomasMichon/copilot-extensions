@@ -6140,7 +6140,7 @@ the sdist resource path. These layout primitives alone do not declare or qualify
 a complete preparation/install execution path.
 Manager's own `packaged-assets.json` declares the bounded toolkit file set,
 including the canonical construction/profile owners, fixed source-identity
-fragments, trusted build selectors and instruction-projection renderer. Its
+fragments and trusted build selectors. Its
 wheel preserves their repository-relative layout. The provider uses Manager's
 declared Python 3.11+ interpreter and runtime dependencies, including explicit
 `packaging`; it does not depend on checkout imports or provision a parallel

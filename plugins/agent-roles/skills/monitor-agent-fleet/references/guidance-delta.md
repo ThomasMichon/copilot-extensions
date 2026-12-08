@@ -19,8 +19,8 @@ Record four independent observations:
 | Layer | Useful evidence | Does not prove |
 |-------|-----------------|----------------|
 | Repository source | Actual checkout revision and relevant changed guidance against the resolved target branch | Installed plugin currency or model loading |
-| Installed payload | Selected plugin's available instruction/skill content | The worktree's managed copy or running context uses it |
-| Consumer copy | Applicable projected file, repository overlay and delivery availability | The running model loaded the file |
+| Installed payload | Selected plugin's available rule/skill content | The running context uses it |
+| Consumer repository | Applicable repository instructions, overlay and session-guidance availability | The running model loaded the file |
 | Context delivery | The current context's observed instruction delivery or actual read; otherwise unknown | A future context will inherit that observation |
 
 Git lag is not guidance lag. Many newer commits can be irrelevant, while one
@@ -66,6 +66,6 @@ beneath an in-flight exact-source test or publication.
 
 Only an authorized owner performs the repository's supported sync/update flow,
 then resolves actual conflicts and refreshes guidance through the host's
-documented context/restart mechanism. A pull or projection write alone is not
+documented context/restart mechanism. A pull or payload update alone is not
 proof of reload. An anchor, reference checkout or foreign worktree may require
 a different owner flow; never prescribe a forced pull or reset generically.

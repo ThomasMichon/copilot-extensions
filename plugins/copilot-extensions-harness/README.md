@@ -7,8 +7,8 @@ It identifies their owners and distinguishes authorized installer-equivalent
 repair from prohibited edits to installed package logic. During another
 product's task, treat this suite's source as frozen.
 
-Existing workspaces must explicitly retire previously projected maintenance
-guidance; updating this payload alone does not remove it. Follow the
+Existing workspaces must explicitly retire guidance that the former static
+projection committed; updating this payload alone does not remove it. Follow the
 [consumer migration guide](references/consumer-migration.md) with workspace
 configuration authority. No migration or rollout runs automatically.
 
@@ -18,7 +18,7 @@ configuration authority. No migration or rollout runs automatically.
 |---|---|
 | `diagnosing-copilot-extensions` | Diagnose a missing command, failed update, damaged generated binding or unhealthy service. |
 | `checking-copilot-extensions-release` | Check whether a source change has reached a release; this does not install it. |
-| `consumer-boundary` instruction | Keep diagnosis, local repair and source publication as separate authorities. |
+| `consumer-boundary` rule | Keep diagnosis, local repair and source publication as separate authorities. |
 
 For example, ask to diagnose a missing command. Use the supported repair owner
 within existing approval, then verify the original operation. If safe recovery

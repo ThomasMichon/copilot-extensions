@@ -10,6 +10,7 @@ from typing import Any
 from ..pr_checks import ChecksReport
 from ..pr_review_policy import KNOWN_REVIEW_STATES, normalized_review_time
 from ..pr_snapshot import PRSnapshot, Review
+from .github_batch_errors import member_errors
 from .github_batch_query import COLLECTIONS, MAX_RECORDS, PAGE_SIZE, PageRequest
 from .github_checks import checks_from_data
 
@@ -288,7 +289,7 @@ class Member:
         )
 
 
-def response(value: object, repository: str, count: int) -> tuple[dict[str, Any], set[int], Quota]:
+def response(value: object, repository: str, count: int) -> tuple[dict[str, Any], dict[int, str], Quota]:
     """Unscoped errors invalidate the envelope; scoped failures isolate one alias."""
     if not isinstance(value, dict) or not isinstance(value.get("data"), dict):
         raise ValueError("missing batch data")
@@ -300,16 +301,4 @@ def response(value: object, repository: str, count: int) -> tuple[dict[str, Any]
         or set(selected) != {"nameWithOwner", *(f"p{index}" for index in range(count))}
     ):
         raise ValueError("missing or foreign batch repository")
-    errors = value.get("errors", [])
-    if not isinstance(errors, list):
-        raise ValueError("invalid batch errors")
-    failed: set[int] = set()
-    for error in errors:
-        path = error.get("path") if isinstance(error, dict) else None
-        if (
-            not isinstance(path, list) or len(path) < 2 or path[0] != "repository"
-            or path[1] not in {f"p{index}" for index in range(count)}
-        ):
-            raise ValueError("unscoped batch error")
-        failed.add(int(path[1][1:]))
-    return selected, failed, quota
+    return selected, member_errors(value.get("errors", []), count), quota

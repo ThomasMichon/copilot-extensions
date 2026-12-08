@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from . import codename_tracking, local_cache_refresh, permissions
+from . import codename_tracking, permissions
 from .launch_progress import step
 
 if TYPE_CHECKING:
@@ -46,7 +46,6 @@ def complete_created_pair(
     if not composition_ready or composition and (
         composition.get("action") == "error" or composition.get("pair_error")
     ):
-        local_cache_refresh.mark_pair_pending(record.worktree_path)
         if record.receiving_allocation_present:
             raise RuntimeError("receiving allocation pairing remains incomplete; recover the original child")
         return False

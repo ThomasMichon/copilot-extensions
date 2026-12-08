@@ -48,6 +48,8 @@ class MsgType(bytes, enum.Enum):
                        # lets the host reap a reapable child promptly instead of
                        # after the unexpected-disconnect grace window
     PING = b"?"        # first-message-only, read-only inspection on a separate connection
+    CHALLENGE = b"C"   # v2 first message: version, purpose, c1 (see host_auth)
+    PROVE = b"V"       # v2 third message: purpose, op args, mac_c
 
     # Host -> Frontend
     HELLO = b"H"       # payload: u64 max_seq + u64 child_pid + optional versioned
@@ -55,6 +57,7 @@ class MsgType(bytes, enum.Enum):
     FRAME = b"F"       # payload: u64 seq + raw ACP frame bytes (verbatim)
     LIVENESS = b"L"    # payload: u8 alive(1/0) + u32 exit_code
     PONG = b"!"        # bounded versioned snapshot + echoed inspection nonce
+    RESPONSE = b"R"    # v2 second message: c2, launch id, generation, mac_h
 
 
 def pack_u64(n: int) -> bytes:

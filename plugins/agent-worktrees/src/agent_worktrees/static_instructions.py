@@ -1,39 +1,60 @@
-"""Copy declared instructions verbatim into one disposable worktree namespace."""
+"""Remove the copies left by the retired static instruction publisher.
+
+Earlier releases copied plugin instruction templates into one Git-ignored
+checkout namespace and added a single rule for it to ``info/exclude``. Plugins
+now deliver that policy as plugin rules, so this module only cleans up what the
+retired publisher left behind. It removes untracked regular files inside the
+namespace, prunes the directories it empties and removes the exact exclude rule
+once no worktree of the repository still has the namespace. Tracked files,
+the contents of submodules and other nested repositories, links and
+everything outside the namespace are left untouched. Just before each delete,
+cleanup checks again that every parent directory is still a plain directory
+inside the namespace. Cleanup is best-effort: it reports problems in its result
+and never raises them.
+"""
 
 from __future__ import annotations
 
-import hashlib
-import json
+from dataclasses import dataclass, field
 import os
-from contextlib import ExitStack
 from pathlib import Path
 import stat
 import subprocess
-import tempfile
 import time
 import unicodedata
 
-from plugin_resolve import (
-    RepoPluginSettings, SETTINGS_RELS, load_marketplace, marketplace_manifest_name,
-    plugin_dir, split_source,
-)
-from plugin_activation import validate_identity
-from plugin_activation._installed_root import _installed_root
-from plugin_activation.state import _reject_duplicates, _split_jsonc_header
-
-from . import static_preparation as preparation
-
 NAMESPACE = ".github/instructions/agent-worktrees-generated"
+EXCLUDE_RULE = f"/{NAMESPACE}/"
 _MAX_EXCLUDE_BYTES = 2 * 1024 * 1024
-_RESERVED_NAMES = {
-    "con", "prn", "aux", "nul",
-    *(f"com{index}" for index in range(1, 10)),
-    *(f"lpt{index}" for index in range(1, 10)),
-}
+_MAX_POINTER_BYTES = 4096
+_REPARSE_POINT = 0x400
+_GIT_CEILING_S = 15.0
+_EVIDENCE_ATTEMPTS = 3
 _PATHSPEC_ENV = {
     "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
 }
+_METADATA_DIRECTORY = "agent-worktrees-local-guidance"
+_RETIRED_METADATA = ("owners.json", "publication.json", "pair-pending")
+
+
+@dataclass
+class CleanupResult:
+    """Outcome of one cleanup.
+
+    ``failures`` lists operations that went wrong. ``skipped`` lists what
+    cleanup left alone on purpose because changing it could reach data that is
+    not a retired copy. Callers report both as warnings.
+    """
+
+    removed: int = 0
+    exclude_removed: bool = False
+    failures: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+
+class _UnsafeExclude(Exception):
+    """The shared exclude file would be reached through a link."""
 
 
 def _remaining(deadline: float | None, ceiling: float | None = None) -> float | None:
@@ -41,234 +62,110 @@ def _remaining(deadline: float | None, ceiling: float | None = None) -> float | 
         return ceiling
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError("instruction publication budget exhausted")
+        raise TimeoutError("retired instruction cleanup budget exhausted")
     return min(remaining, ceiling) if ceiling is not None else remaining
 
 
-def _read_regular_bytes(path: Path) -> bytes:
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise ValueError(f"instruction input is not a regular file: {path}")
-    return path.read_bytes()
-
-
-def _object(path: Path, *, jsonc_header: bool = False) -> dict:
-    raw = _read_regular_bytes(path).decode("utf-8-sig")
-    if jsonc_header:
-        _, raw = _split_jsonc_header(raw)
-    value = json.loads(raw, object_pairs_hook=_reject_duplicates)
-    if not isinstance(value, dict):
-        raise ValueError(f"expected JSON object: {path}")
-    return value
-
-
-def _optional_object(path: Path, *, jsonc_header: bool = False) -> dict | None:
+def _lstat(path: Path) -> os.stat_result | None:
     try:
-        return _object(path, jsonc_header=jsonc_header)
+        return path.lstat()
     except FileNotFoundError:
-        if path.is_symlink() or any(parent.is_symlink() and not parent.exists() for parent in path.parents):
-            raise ValueError(f"broken instruction input link: {path}")
         return None
 
 
-def _component(value: object) -> str:
-    if (
-        not isinstance(value, str) or not value or value in (".", "..")
-        or value.endswith((" ", "."))
-        or any(ord(character) < 32 or character in '<>:"/\\|?*' for character in value)
-        or value.split(".", 1)[0].casefold() in _RESERVED_NAMES
-    ):
-        raise ValueError(f"invalid instruction path component: {value!r}")
-    return value
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
 
 
-def _settings(root: Path, home: Path, *, deadline: float | None = None) -> tuple[dict, dict]:
-    enabled: dict[str, bool] = {}
-    markets: dict[str, tuple[dict, Path]] = {}
-    layers = [
-        (home / ".copilot" / name, home / ".copilot")
-        for name in ("settings.json", "settings.local.json")
-    ] + [(root.joinpath(*rel), root) for rel in SETTINGS_RELS]
-    for path, base in layers:
-        _remaining(deadline)
-        data = _optional_object(path, jsonc_header=True)
-        if data is None:
-            continue
-        for key, destination, expected in (
-            ("enabledPlugins", enabled, bool), ("extraKnownMarketplaces", markets, dict),
-        ):
-            values = data.get(key, {})
-            if not isinstance(values, dict):
-                raise ValueError(f"invalid {key}: {path}")
-            for name, value in values.items():
-                if key == "enabledPlugins":
-                    if "@" not in name:
-                        continue
-                    validate_identity(name)
-                if not isinstance(value, expected):
-                    raise ValueError(f"invalid {key} entry {name}: {path}")
-                destination[name] = (value, base) if key == "extraKnownMarketplaces" else value
-    return enabled, markets
+def _folded(relative: str) -> str:
+    return unicodedata.normalize("NFC", relative).casefold()
 
 
-def _plugin(identity: str, markets: dict, home: Path, *, deadline: float | None = None) -> Path:
-    _remaining(deadline)
-    name, market = split_source(identity)
-    _component(name)
-    _component(market)
-    definition, base = markets.get(market, ({}, home))
-    source = definition.get("source", {})
-    if not isinstance(source, dict):
-        raise ValueError(f"invalid marketplace source: {market}")
-    kind = source.get("source")
-    if market in markets and kind not in ("directory", "local", "agent-worktrees-repo", "github", "git", "git-subdir", "npm", "url"):
-        raise ValueError(f"invalid marketplace source kind: {market}")
-    if kind in ("directory", "local", "agent-worktrees-repo"):
-        if kind == "agent-worktrees-repo":
-            from .repos import resolve_registered_repo
-
-            repo = source.get("repo")
-            if not isinstance(repo, str) or not repo.strip():
-                raise ValueError(f"missing registered marketplace repo: {market}")
-            _, path = resolve_registered_repo(repo)
-            configured_path = source.get("path", ".ai")
-            if not isinstance(configured_path, str) or not configured_path.strip():
-                raise ValueError(f"missing registered marketplace path: {market}")
-            configured = Path(configured_path).expanduser()
-            path = configured if configured.is_absolute() else path / configured
-        else:
-            configured_path = source.get("path")
-            if not isinstance(configured_path, str) or not configured_path.strip():
-                raise ValueError(f"missing directory marketplace path: {market}")
-            path = Path(configured_path).expanduser()
-            if not path.is_absolute():
-                path = base / path
-        catalog = load_marketplace(path)
-        _remaining(deadline)
-        expected_name = (
-            market if kind == "agent-worktrees-repo"
-            else marketplace_manifest_name(market, RepoPluginSettings(marketplaces={market: definition}))
-        )
-        if catalog is not None and catalog.name != expected_name:
-            raise ValueError(f"marketplace identity mismatch: {market}")
-        resolved = plugin_dir(catalog, name) if catalog is not None else None
-        if resolved is None:
-            raise ValueError(f"cannot resolve enabled directory plugin: {identity}")
-        return resolved
-    candidate = _installed_root(home / ".copilot", identity)
-    if candidate.root is None:
-        detail = "; ".join(finding.detail or finding.reason for finding in candidate.findings)
-        raise ValueError(f"enabled plugin payload unavailable: {identity}: {detail or 'missing payload'}")
-    return candidate.root
+def _relative(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
 
 
-def _selection(root: Path, home: Path, *, deadline: float | None = None) -> tuple[dict, dict]:
-    enabled, markets = _settings(root, home, deadline=deadline)
-    plugins, failures = {}, {}
-    for identity in sorted(enabled):
-        _remaining(deadline)
-        if not enabled[identity]:
-            continue
+def _protected(relative: str, tracked: set[str]) -> bool:
+    """Return whether Git tracks *relative* or one of its parent directories.
+
+    The index lists a submodule only as one gitlink entry for its directory, so
+    the files inside a submodule are protected through that parent entry.
+    """
+    parts = _folded(relative).split("/")
+    return any("/".join(parts[:end]) in tracked for end in range(len(parts), 0, -1))
+
+
+def _nested_repository(directory: Path) -> bool:
+    """Return whether *directory* has a ``.git`` file or directory.
+
+    An entry that cannot be inspected counts as a repository, so cleanup never
+    guesses that a directory is safe to change.
+    """
+    try:
+        (directory / ".git").lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _nested_at_or_above(directory: Path, root: Path) -> bool:
+    """Return whether *directory* or a parent below *root* is a nested repository."""
+    for current in (directory, *directory.parents):
+        if current == root:
+            return False
+        if _nested_repository(current):
+            return True
+    return False
+
+
+def _redirection(path: Path, root: Path, anchor: str) -> str | None:
+    """Explain why changing *path* could reach outside the namespace, or return None.
+
+    A directory can be replaced by a link or junction after the walk, for
+    example while Git is queried. Each directory between *root* and *path* must
+    still be a plain directory, and *path* must still resolve inside *anchor*,
+    the namespace's resolved location when cleanup started. The caller checks
+    *path* itself first.
+    """
+    current = root
+    for part in path.relative_to(root).parts[:-1]:
+        current = current / part
         try:
-            plugin = _plugin(identity, markets, home, deadline=deadline).resolve(strict=True)
-            plugins[identity] = plugin
-        except (OSError, ValueError, RuntimeError) as exc:
-            failures[identity] = f"{identity}: {exc}"
-    return plugins, failures
+            info = _lstat(current)
+        except OSError:
+            info = None
+        if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            return (
+                f"left the contents of {_relative(current, root)} unchanged "
+                "because it is no longer a plain directory"
+            )
+    try:
+        resolved = os.path.normcase(os.path.realpath(path))
+        inside = os.path.commonpath([resolved, anchor]) == anchor
+    except (OSError, ValueError):
+        inside = False
+    if not inside:
+        return f"left {_relative(path, root)} unchanged because it resolves outside {NAMESPACE}"
+    return None
 
 
-class _Snapshot(dict):
-    def __init__(self, failures: dict):
-        super().__init__()
-        self.failures = list(failures.values())
-        self.failed_sources = set(failures)
-        self.owners: dict[str, str] = {}
+def _skip(result: CleanupResult, message: str) -> None:
+    if message not in result.skipped:
+        result.skipped.append(message)
 
 
-def _snapshot(root: Path, home: Path, *, deadline: float | None = None) -> _Snapshot:
-    plugins, failures = _selection(root, home, deadline=deadline)
-    result = _Snapshot(failures)
-    folded: set[str] = set()
-    for identity, plugin in plugins.items():
-        _remaining(deadline)
-        try:
-            entries = _plugin_snapshot(root, identity, plugin, deadline=deadline)
-        except TimeoutError:
-            raise
-        except (OSError, ValueError, RuntimeError) as exc:
-            result.failures.append(f"{identity}: {exc}")
-            result.failed_sources.add(identity)
-            continue
-        for relative, content in entries.items():
-            key = unicodedata.normalize("NFC", relative).casefold()
-            if any(key == previous or key.startswith(previous + "/") or previous.startswith(key + "/") for previous in folded):
-                raise ValueError(f"colliding instruction destination: {relative}")
-            folded.add(key)
-            result[relative] = content
-            result.owners[relative] = identity
-    _remaining(deadline)
-    return result
+def _git(root: Path, *args: str, deadline: float | None) -> bytes:
+    """Run one bounded Git query.
 
-
-def _plugin_snapshot(root: Path, identity: str, plugin: Path, *, deadline: float | None) -> dict:
-    source_key = unicodedata.normalize("NFC", plugin.as_posix()).casefold()
-    output_key = unicodedata.normalize("NFC", (root / NAMESPACE).as_posix()).casefold()
-    if source_key == output_key or source_key.startswith(output_key + "/"):
-        raise ValueError(f"instruction source overlaps the disposable output namespace: {identity}")
-    declaration = plugin / "instruction-projections.json"
-    data = _optional_object(declaration)
-    if data is None:
-        return {}
-    if (
-        data.get("schema") != "copilot-extensions.instruction-projections"
-        or type(data.get("version")) is not int or data["version"] != 1
-        or not isinstance(data.get("projections"), list)
-    ):
-        raise ValueError(f"invalid instruction declarations: {declaration}")
-    result, folded = {}, set()
-    for entry in data["projections"]:
-        _remaining(deadline)
-        if not isinstance(entry, dict):
-            raise ValueError(f"invalid instruction declaration: {declaration}")
-        if entry.get("customizationKind", "instructions") != "instructions":
-            raise ValueError(f"unsupported instruction customization kind: {declaration}")
-        source_id = entry.get("id")
-        if not isinstance(source_id, str) or not source_id:
-            raise ValueError(f"missing instruction identity: {identity}")
-        template = entry.get("template")
-        if not isinstance(template, str):
-            raise ValueError(f"missing instruction template: {identity}/{source_id}")
-        source = (plugin / template).resolve(strict=True)
-        if Path(template).is_absolute() or not source.is_relative_to(plugin):
-            raise ValueError(f"instruction template escapes plugin: {identity}/{source_id}")
-        source_key = unicodedata.normalize("NFC", source.as_posix()).casefold()
-        if source_key == output_key or source_key.startswith(output_key + "/"):
-            raise ValueError(f"instruction template overlaps disposable output: {identity}/{source_id}")
-        _, market = split_source(identity)
-        destination = entry.get("destination")
-        prefix = ".github/instructions/"
-        if (
-            not isinstance(destination, str) or not destination.startswith(prefix)
-            or not destination.endswith(".instructions.md") or "\\" in destination
-        ):
-            raise ValueError(f"invalid instruction destination: {identity}/{source_id}")
-        parts = destination[len(prefix):].split("/")
-        for part in parts:
-            _component(part)
-        local = "/".join(parts)[:-len(".instructions.md")] + ".local.instructions.md"
-        relative = f"{market}/{local}"
-        key = unicodedata.normalize("NFC", relative).casefold()
-        if any(key == previous or key.startswith(previous + "/") or previous.startswith(key + "/") for previous in folded):
-            raise ValueError(f"colliding instruction destination: {relative}")
-        folded.add(key)
-        result[relative] = _read_regular_bytes(source)
-    return result
-
-
-def _git(
-    root: Path, *args: str, input: bytes | None = None, deadline: float | None = None,
-) -> bytes:
-    from .push_timeout import run_bounded
+    When a launch owner runs foreground preparation inside a process group it
+    owns, Git stays in that group so cancelling the owner also stops Git. Only
+    that owner can safely stop the shared group, so a timeout exits instead of
+    returning to the caller.
+    """
     from .git_ops import repository_identity_env
+    from .push_timeout import run_bounded
 
     env = {
         key: value for key, value in repository_identity_env().items()
@@ -280,305 +177,344 @@ def _git(
     )
     try:
         result = run_bounded(
-            ["git", "-C", str(root), *args], cwd=None, input=input, binary=True,
-            timeout=_remaining(deadline, 15.0), env=env,
+            ["git", "-C", str(root), *args], cwd=None, binary=True,
+            timeout=_remaining(deadline, _GIT_CEILING_S), env=env,
             inherit_process_group=owned_group,
         )
     except subprocess.TimeoutExpired as exc:
         if owned_group:
-            # Only the outer owner can sweep this shared group safely.
             raise SystemExit(
-                "instruction Git preflight timed out; exiting Manager preparation "
-                "so its owner can reap remaining descendants"
+                "retired instruction cleanup: Git timed out; exiting so the "
+                "process-group owner can stop the remaining processes"
             ) from exc
         raise
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"instruction Git preflight {' '.join(args)} failed ({result.returncode}): {detail}")
+        raise ValueError(f"git {args[0]} failed ({result.returncode}): {detail}")
     return result.stdout
 
 
-def _walk_error(error: OSError) -> None:
-    raise error
+def _git_directories(root: Path) -> tuple[Path, Path] | None:
+    """Resolve the checkout's Git and common directories without spawning Git."""
+    marker = root / ".git"
+    info = _lstat(marker)
+    if info is None or _is_link(info):
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        git_dir = marker
+    elif stat.S_ISREG(info.st_mode):
+        with marker.open("rb") as handle:
+            text = handle.read(_MAX_POINTER_BYTES).decode("utf-8").strip()
+        if not text.startswith("gitdir:"):
+            return None
+        target = Path(text[len("gitdir:"):].strip())
+        git_dir = target if target.is_absolute() else root / target
+    else:
+        return None
+    common = git_dir
+    pointer = git_dir / "commondir"
+    pointer_info = _lstat(pointer)
+    if pointer_info is not None and stat.S_ISREG(pointer_info.st_mode):
+        with pointer.open("rb") as handle:
+            value = Path(handle.read(_MAX_POINTER_BYTES).decode("utf-8").strip())
+        common = value if value.is_absolute() else git_dir / value
+    return Path(os.path.abspath(git_dir)), Path(os.path.abspath(common))
 
 
-def _protect_partial_outputs(
-    root: Path, home: Path, desired: _Snapshot, existing: set[str], *, deadline: float | None,
-) -> dict:
-    previous = preparation.ownership_history(root, home, deadline=deadline)
-    folded = {path: unicodedata.normalize("NFC", path).casefold() for path in existing}
-    for relative in list(desired):
-        _remaining(deadline)
-        key = unicodedata.normalize("NFC", relative).casefold()
-        overlaps = [
-            path for path, value in folded.items()
-            if key == value or key.startswith(value + "/") or value.startswith(key + "/")
-        ]
-        if not overlaps:
-            continue
-        record = previous.get(relative)
-        proven = (
-            overlaps == [relative] and isinstance(record, dict)
-            and isinstance(record.get("source"), str)
+def _namespace_state(root: Path) -> str:
+    """Classify the namespace as ``absent``, ``directory`` or ``linked``."""
+    current = root
+    for part in NAMESPACE.split("/"):
+        current = current / part
+        info = _lstat(current)
+        if info is None:
+            return "absent"
+        if _is_link(info):
+            return "linked"
+        if not stat.S_ISDIR(info.st_mode):
+            return "absent"
+    return "directory"
+
+
+def _tracked(root: Path, *, deadline: float | None) -> set[str]:
+    # Include staged removals so an in-progress index change is never undone.
+    pathspec = f":(icase){NAMESPACE}"
+    output = (
+        _git(root, "ls-files", "-z", "--", pathspec, deadline=deadline)
+        + _git(
+            root, "diff", "--cached", "--name-only", "--relative", "--diff-filter=D",
+            "--no-renames", "-z", "--", pathspec, deadline=deadline,
         )
-        if proven:
-            try:
-                validate_identity(record["source"])
-                proven = record["source"] not in desired.failed_sources
-            except (OSError, ValueError, KeyError, TypeError):
-                proven = False
-        if not proven:
-            desired.failures.append(f"{desired.owners[relative]}: partial output ownership is unconfirmed: {relative}")
-            del desired[relative]
-            del desired.owners[relative]
-    return previous
+    )
+    return {_folded(os.fsdecode(raw)) for raw in output.split(b"\0") if raw}
 
 
-def pair_pending_path(root: Path) -> Path:
-    from .local_cache_worker import metadata_directory
-
-    directory = metadata_directory(root)
-    if directory is None:
-        raise ValueError("cannot resolve Git metadata for pending paired preparation")
-    return directory / "pair-pending"
-
-
-def publication_lock(root: Path, *, deadline: float | None = None):
-    from .tracking import _RecordLock
-
-    digest = hashlib.sha256(os.fsencode(unicodedata.normalize("NFC", str(root)).casefold())).hexdigest()
-    lock = Path(tempfile.gettempdir()) / "agent-worktrees" / "static-instructions" / digest
-    return _RecordLock(lock, timeout=_remaining(deadline, 30.0), require_sidecar=True)
+def _index_signature(git_dir: Path) -> tuple[int, int, int, int] | None:
+    """Identify the current index file; Git replaces it whenever it changes."""
+    info = _lstat(git_dir / "index")
+    if info is None:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _safe_path(root: Path, path: Path, *, removable_files: set[Path] | None = None) -> None:
-    path.relative_to(root)
-    for candidate in reversed((path, *path.parents)):
-        if candidate == root or not candidate.is_relative_to(root):
-            continue
+def _collect(
+    directory: Path, root: Path, files: list[Path], directories: list[Path], result: CleanupResult,
+    *, deadline: float | None,
+) -> None:
+    """List regular files and directories below *directory* without changing them.
+
+    Links are skipped, so the walk never leaves the namespace. A directory with
+    its own ``.git`` entry belongs to another repository, such as a submodule,
+    so the walk records it as skipped and does not enter it. Directories are
+    listed after their contents, which is the order in which they can be pruned.
+    """
+    try:
+        with os.scandir(directory) as iterator:
+            entries = list(iterator)
+    except OSError as exc:
+        result.failures.append(f"cannot list {_relative(directory, root)}: {exc.strerror or exc}")
+        return
+    for entry in entries:
+        _remaining(deadline)
+        path = Path(entry.path)
         try:
-            info = candidate.lstat()
+            info = entry.stat(follow_symlinks=False)
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise ValueError(f"instruction output redirects through a link: {candidate}")
-        if candidate != path and not stat.S_ISDIR(info.st_mode):
-            if removable_files and candidate in removable_files and stat.S_ISREG(info.st_mode):
-                return
-            raise ValueError(f"instruction output parent is not a directory: {candidate}")
+        except OSError as exc:
+            result.failures.append(f"cannot inspect {_relative(path, root)}: {exc.strerror or exc}")
+            continue
+        if _is_link(info):
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            if _nested_repository(path):
+                result.skipped.append(
+                    f"left {_relative(path, root)} unchanged because it contains a nested Git repository"
+                )
+                continue
+            _collect(path, root, files, directories, result, deadline=deadline)
+            directories.append(path)
+        elif stat.S_ISREG(info.st_mode):
+            files.append(path)
 
 
-def _read_exclude(exclude: Path) -> str:
-    _safe_path(Path(exclude.anchor), exclude)
-    if not exclude.exists():
-        return ""
-    info = exclude.stat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"instruction input is not a regular file: {exclude}")
+def _remove_untracked(
+    root: Path, git_dir: Path, candidates: list[Path], result: CleanupResult,
+    *, anchor: str, deadline: float | None,
+) -> set[str] | None:
+    """Delete the candidates that Git does not track; return the tracked paths.
+
+    The candidate list is fixed before Git is asked which files it tracks, so a
+    file created later is never deleted. A candidate is kept when Git tracks it
+    or one of its parent directories, which covers submodule contents. If the
+    index changes during the lookup or the deletions, the remaining candidates
+    are checked again with a new lookup. Each lookup can only remove candidates
+    from the list. Just before each delete, the candidate's path is checked
+    again so a directory replaced by a link cannot redirect the delete.
+    Returns None when the index did not stay still long enough.
+    """
+    pending = candidates
+    for _attempt in range(_EVIDENCE_ATTEMPTS):
+        before = _index_signature(git_dir)
+        tracked = _tracked(root, deadline=deadline)
+        pending = [path for path in pending if not _protected(_relative(path, root), tracked)]
+        if _index_signature(git_dir) != before:
+            continue
+        for position, path in enumerate(pending):
+            _remaining(deadline)
+            if _index_signature(git_dir) != before:
+                pending = pending[position:]
+                break
+            info = _lstat(path)
+            if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            # A repository can appear after the walk, for example a submodule update.
+            if _nested_at_or_above(path.parent, root):
+                result.skipped.append(
+                    f"left {_relative(path, root)} unchanged because it is inside a nested Git repository"
+                )
+                continue
+            redirected = _redirection(path, root, anchor)
+            if redirected is not None:
+                _skip(result, redirected)
+                continue
+            try:
+                path.unlink()
+                result.removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                result.failures.append(f"cannot remove {_relative(path, root)}: {exc.strerror or exc}")
+        else:
+            return tracked
+    result.failures.append(
+        f"the Git index kept changing; left {len(pending)} retired instruction "
+        "copies for a later cleanup"
+    )
+    return None
+
+
+def _prune(directories: list[Path], root: Path, anchor: str, result: CleanupResult) -> None:
+    for directory in directories:
+        info = _lstat(directory)
+        if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            continue
+        redirected = _redirection(directory, root, anchor)
+        if redirected is not None:
+            _skip(result, redirected)
+            continue
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def _without_rule(content: bytes) -> bytes:
+    rule = EXCLUDE_RULE.encode("utf-8")
+    return b"".join(
+        line for line in content.splitlines(keepends=True)
+        if line.rstrip(b"\r\n") != rule
+    )
+
+
+def _read_exclude(exclude: Path) -> bytes | None:
+    info = _lstat(exclude)
+    if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
+        return None
     if info.st_size > _MAX_EXCLUDE_BYTES:
-        raise ValueError("instruction exclude exceeds the 2 MiB limit")
+        return None
     with exclude.open("rb") as handle:
         content = handle.read(_MAX_EXCLUDE_BYTES + 1)
-    if len(content) > _MAX_EXCLUDE_BYTES:
-        raise ValueError("instruction exclude exceeds the 2 MiB limit")
-    return content.decode("utf-8")
+    return None if len(content) > _MAX_EXCLUDE_BYTES else content
 
 
-def _exclude_path(root: Path, *, deadline: float | None) -> Path:
-    exclude = Path(os.fsdecode(_git(root, "rev-parse", "--git-path", "info/exclude", deadline=deadline)).strip())
-    if not exclude.is_absolute():
-        exclude = root / exclude
-    exclude = Path(os.path.abspath(exclude))
-    _safe_path(Path(exclude.anchor), exclude)
+def _contained_exclude(common_dir: Path) -> Path | None:
+    """Return the shared exclude file when it lies inside the Git directory.
+
+    Returns None when the Git directory has no ``info`` directory. Raises
+    ``_UnsafeExclude`` when ``info`` is a link or junction, or when the exclude
+    path resolves outside the Git directory, so cleanup never reads or rewrites
+    a file elsewhere.
+    """
+    directory = common_dir / "info"
+    info = _lstat(directory)
+    if info is None:
+        return None
+    if _is_link(info):
+        raise _UnsafeExclude("left info/exclude unchanged because the Git info directory is a link")
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    exclude = directory / "exclude"
+    try:
+        relative = exclude.resolve().relative_to(common_dir.resolve())
+    except (OSError, RuntimeError, ValueError):
+        relative = None
+    if relative is None or tuple(_folded(part) for part in relative.parts) != ("info", "exclude"):
+        raise _UnsafeExclude("left info/exclude unchanged because it resolves outside the Git directory")
     return exclude
 
 
-def _exclude_lock(exclude: Path, *, deadline: float | None = None):
-    """Use the existing file-lock owner for the common Git exclude resource."""
-    return publication_lock(exclude.resolve(), deadline=deadline)
-
-
-def _namespace_preflight(root: Path, exclude: Path, *, deadline: float | None) -> dict:
-    _safe_path(root, root / NAMESPACE)
-    if _exclude_path(root, deadline=deadline) != exclude:
-        raise ValueError("Git exclude identity changed before preflight; retry preparation")
-    # Git's index queries may read ignore rules before our later append.
-    _read_exclude(exclude)
-    validated_git = preparation.git_state(root, deadline=deadline)
-    # Include staged removals, even when Git could classify one as a rename.
-    tracked = (
-        _git(root, "ls-files", "-z", "--", ":(icase).github", deadline=deadline)
-        + _git(root, "diff", "--cached", "--name-only", "--diff-filter=D", "--no-renames", "-z", "--", ":(icase).github", deadline=deadline)
-    ).split(b"\0")
-    # An independent append must not be lost while index evidence stays fixed.
-    for path in validated_git:
-        if Path(path).resolve() == exclude.resolve():
-            validated_git[path] = preparation.stamp(Path(path), deadline=deadline)
-    preparation.require_git_state(root, validated_git, deadline=deadline)
-    namespace = NAMESPACE.casefold()
-    for raw in tracked:
-        path = os.fsdecode(raw).casefold()
-        if path and (path == namespace or path.startswith(namespace + "/") or namespace.startswith(path + "/")):
-            raise ValueError(f"tracked instruction output is protected: {os.fsdecode(raw)}")
-    return validated_git
-
-
-def _ensure_output_ignored(
-    root: Path, exclude: Path, validated_git: dict, relatives, *, deadline: float | None,
-) -> None:
-    rule = f"/{NAMESPACE}/"
-    previous = _read_exclude(exclude)
-    if rule not in previous.splitlines():
-        addition = f"{os.linesep}{rule}{os.linesep}".encode("utf-8")
-        if len(previous.encode("utf-8")) + len(addition) > _MAX_EXCLUDE_BYTES:
-            raise ValueError("instruction exclude would exceed the 2 MiB limit")
-        _remaining(deadline)
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        with exclude.open("ab") as handle:
-            handle.write(addition)
-        for path in validated_git:
-            if Path(path).resolve() == exclude.resolve():
-                validated_git[path] = preparation.stamp(Path(path), deadline=deadline)
-    paths = {os.fsencode(f"{NAMESPACE}/")}
-    paths.update(os.fsencode(f"{NAMESPACE}/{relative}") for relative in relatives)
-    if paths:
-        ignored = _git(
-            root, "check-ignore", "--no-index", "-z", "-v", "--stdin",
-            input=b"\0".join(sorted(paths)) + b"\0", deadline=deadline,
-        )
-        fields = ignored.rstrip(b"\0").split(b"\0")
-        if len(fields) % 4:
-            raise ValueError("instruction Git ignore evidence is malformed")
-        # A negative or empty-pattern match is not directory exclusion.
-        covered = {
-            fields[index + 3] for index in range(0, len(fields), 4)
-            if fields[index + 2] and not fields[index + 2].startswith(b"!")
-        }
-        if paths - covered:
-            raise ValueError("instruction output namespace is not completely ignored by Git")
-    preparation.require_git_state(root, validated_git, deadline=deadline)
-
-
-def prepare_output_namespace(root: Path, *, deadline: float | None = None) -> None:
-    """Prepare a companion's disposable namespace without discovering its sources."""
-    root = root.resolve()
-    with publication_lock(root, deadline=deadline):
-        exclude = _exclude_path(root, deadline=deadline)
-        with _exclude_lock(exclude, deadline=deadline):
-            validated_git = _namespace_preflight(root, exclude, deadline=deadline)
-            _ensure_output_ignored(root, exclude, validated_git, (), deadline=deadline)
-
-
-def _replacement_changes_content(path: Path, content: bytes) -> bool:
-    """Observe restart relevance only; never gate the unconditional replacement."""
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
+def _other_worktree_has_namespace(root: Path, *, deadline: float | None) -> bool:
+    """Keep the shared exclude rule while another worktree still has copies."""
     try:
-        with os.fdopen(os.open(path, flags), "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return True
-            return handle.read(len(content) + 1) != content
-    except OSError:
+        # NUL-separated output keeps paths verbatim; plain porcelain may quote them.
+        listing = _git(root, "worktree", "list", "--porcelain", "-z", deadline=deadline)
+    except (OSError, ValueError):
         return True
+    own = os.path.normcase(os.path.abspath(root))
+    for raw in listing.split(b"\0"):
+        if not raw.startswith(b"worktree "):
+            continue
+        path = Path(os.fsdecode(raw[len(b"worktree "):]))
+        if os.path.normcase(os.path.abspath(path)) == own:
+            continue
+        if _namespace_state(path) != "absent":
+            return True
+    return False
 
 
-def publish(root: Path, home: Path, *, deadline: float | None = None) -> preparation.Publication:
-    """Resolve inside the publication lock; preflight the whole set before copying."""
-    with publication_lock(root, deadline=deadline), ExitStack() as locks:
-        try:
-            pair_pending_path(root).lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise ValueError("paired worktree preparation is incomplete; repair the pair before publishing instructions")
-        desired = _snapshot(root, home, deadline=deadline)
-        if desired.failures and not desired:
-            raise ValueError("; ".join(desired.failures))
-        output = root / NAMESPACE
-        _safe_path(root, output)
-        existing: set[str] = set()
-        existing_directories: set[Path] = set()
-        if output.exists():
-            for parent, directories, files in os.walk(output, followlinks=False, onerror=_walk_error):
-                _remaining(deadline)
-                for name in directories + files:
-                    path = Path(parent) / name
-                    _safe_path(root, path)
-                    if name in files:
-                        if not path.is_file():
-                            raise ValueError(f"instruction output is not a regular file: {path}")
-                        existing.add(path.relative_to(output).as_posix())
-                    else:
-                        existing_directories.add(path)
-        previous_owners = (
-            _protect_partial_outputs(root, home, desired, existing, deadline=deadline)
-            if desired.failures else {}
-        )
-        stale = set() if desired.failures else existing - desired.keys()
-        removable_files = {output / relative for relative in stale}
-        exclude = _exclude_path(root, deadline=deadline)
-        locks.enter_context(_exclude_lock(exclude, deadline=deadline))
-        validated_git = _namespace_preflight(root, exclude, deadline=deadline)
-        for relative in desired:
-            path = output / relative
-            _safe_path(root, path, removable_files=removable_files)
-            if path.exists() and not path.is_file() and not path.is_dir():
-                raise ValueError(f"instruction destination is not a regular file: {path}")
-        _ensure_output_ignored(root, exclude, validated_git, desired, deadline=deadline)
-        revision = preparation.publication_revision(root)
-        mutation_started = False
+def _remove_exclude_rule(common_dir: Path) -> bool:
+    exclude = _contained_exclude(common_dir)
+    if exclude is None:
+        return False
+    content = _read_exclude(exclude)
+    if content is None:
+        return False
+    updated = _without_rule(content)
+    if updated == content:
+        return False
+    temporary = exclude.with_name(f".{exclude.name}.{os.getpid()}.cleanup")
+    # Check the location again before each write in case info became a link.
+    if _contained_exclude(common_dir) != exclude:
+        return False
+    try:
+        temporary.write_bytes(updated)
+        # Leave a concurrently edited file alone rather than lose that edit.
+        if _contained_exclude(common_dir) != exclude or _read_exclude(exclude) != content:
+            return False
+        os.replace(temporary, exclude)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
 
-        def note_mutation() -> None:
-            nonlocal revision, mutation_started
-            if not mutation_started:
-                revision = preparation.record_publication(root, changed=True)
-                mutation_started = True
 
-        for relative in sorted(stale):
-            _remaining(deadline)
-            note_mutation()
-            _remaining(deadline)
-            (output / relative).unlink()
-        retained_parents = {
-            parent
-            for relative in existing & desired.keys()
-            for parent in (output / relative).parents
-        }
-        for directory in sorted(
-            () if desired.failures else existing_directories,
-            key=lambda path: len(path.parts), reverse=True,
-        ):
-            if directory not in retained_parents:
-                _remaining(deadline)
-                directory.rmdir()
-        changed = 0
-        for relative, content in desired.items():
-            _remaining(deadline)
-            path = output / relative
-            if path.exists():
-                if not stat.S_ISREG(path.stat().st_mode):
-                    raise ValueError(f"instruction destination is not a regular file: {path}")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-                    temporary = Path(handle.name)
-                    handle.write(content)
-                _remaining(deadline)
-                if _replacement_changes_content(path, content):
-                    note_mutation()
-                _remaining(deadline)
-                os.replace(temporary, path)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
-            changed += 1
-        _remaining(deadline)
-        preparation.require_git_state(root, validated_git, deadline=deadline)
-        preparation.save_owners(
-            root, home, desired.owners, previous_owners=previous_owners,
-        )
-        return preparation.Publication(
-            changed, removed=len(stale), failures=tuple(desired.failures),
-            publication_revision=revision, restart_required=mutation_started,
-        )
+def _remove_retired_metadata(git_dir: Path) -> None:
+    directory = git_dir / _METADATA_DIRECTORY
+    info = _lstat(directory)
+    if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
+        return
+    for name in _RETIRED_METADATA:
+        path = directory / name
+        entry = _lstat(path)
+        if entry is not None and stat.S_ISREG(entry.st_mode):
+            path.unlink(missing_ok=True)
+
+
+def cleanup(root: str | Path, *, deadline: float | None = None) -> CleanupResult:
+    """Remove retired instruction copies from one checkout. Never raises."""
+    result = CleanupResult()
+    try:
+        root = Path(os.path.abspath(root))
+        directories = _git_directories(root)
+        if directories is None:
+            return result
+        git_dir, common_dir = directories
+        _remove_retired_metadata(git_dir)
+        state = _namespace_state(root)
+        if state == "linked":
+            result.failures.append(f"{NAMESPACE} redirects through a link; left it unchanged")
+            return result
+        if state == "directory":
+            namespace = root / NAMESPACE
+            if _nested_at_or_above(namespace, root):
+                result.skipped.append(
+                    f"left {NAMESPACE} unchanged because it is inside a nested Git repository"
+                )
+                return result
+            anchor = os.path.normcase(os.path.realpath(namespace))
+            files: list[Path] = []
+            folders: list[Path] = []
+            _collect(namespace, root, files, folders, result, deadline=deadline)
+            tracked = _remove_untracked(root, git_dir, files, result, anchor=anchor, deadline=deadline)
+            if tracked is not None:
+                # Keep a directory Git tracks, such as an uninitialized submodule.
+                _prune([
+                    folder for folder in (*folders, namespace)
+                    if not _protected(_relative(folder, root), tracked)
+                ], root, anchor, result)
+            if _namespace_state(root) != "absent":
+                return result
+        exclude = _contained_exclude(common_dir)
+        if exclude is None:
+            return result
+        content = _read_exclude(exclude)
+        if content is None or _without_rule(content) == content:
+            return result
+        if _other_worktree_has_namespace(root, deadline=deadline):
+            return result
+        result.exclude_removed = _remove_exclude_rule(common_dir)
+    except _UnsafeExclude as exc:
+        result.skipped.append(str(exc))
+    except Exception as exc:  # noqa: BLE001 -- cleanup must stay non-fatal
+        result.failures.append(f"{type(exc).__name__}: {exc}")
+    return result

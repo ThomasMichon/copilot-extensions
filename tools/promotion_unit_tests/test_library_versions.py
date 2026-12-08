@@ -1,6 +1,7 @@
 """Changefiles share promotion's shipped-version allocation owner."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ import promote_release as promotion
 
 
 @pytest.fixture
-def library(tmp_path, monkeypatch):
+def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(acc, "REPO", tmp_path)
     monkeypatch.setattr(acc, "PLUGINS_DIR", tmp_path / "plugins")
     for relative in (
@@ -28,7 +29,7 @@ def library(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_library_changefile_advances_canonical_and_every_physical_copy(library):
+def test_library_changefile_advances_canonical_and_every_physical_copy(library: Path) -> None:
     computed = acc.compute({"libs/agent-procutil": ["dev"]})
     assert computed == {"libs/agent-procutil": ("0.1.0-dev7", "0.1.0-dev8")}
     assert acc.apply(computed) == ["libs/agent-procutil"]
@@ -41,12 +42,12 @@ def test_library_changefile_advances_canonical_and_every_physical_copy(library):
     "libs/../services/index", "libs/agent-procutil/..", "libs/missing",
     "agent-procutil",
 ])
-def test_library_identifiers_do_not_alias_other_projects(library, name):
+def test_library_identifiers_do_not_alias_other_projects(library: Path, name: str) -> None:
     assert acc.library_roots(name) == []
     assert acc.compute({name: ["dev"]}) == {}
 
 
-def test_library_seed_preserves_shipped_version_without_reapplying_old_change(library, monkeypatch):
+def test_library_seed_preserves_shipped_version_without_reapplying_old_change(library: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         promotion, "_main_version_inputs",
         lambda *args: {"libs/agent-procutil/pyproject.toml": '[project]\nversion="0.1.0-dev8"\n'},
@@ -59,7 +60,7 @@ def test_library_seed_preserves_shipped_version_without_reapplying_old_change(li
     }
 
 
-def _packaged_projects(root):
+def _packaged_projects(root: Path) -> None:
     for name, version in (("producer", "0.1.0-dev1"), ("receiver", "0.4.0-dev1")):
         directory = root / "plugins" / name
         directory.mkdir()
@@ -72,7 +73,7 @@ def _packaged_projects(root):
 
 
 @pytest.mark.parametrize("receiver_bump", [None, "dev"])
-def test_compute_bumps_packaged_manifest_receiver(library, receiver_bump):
+def test_compute_bumps_packaged_manifest_receiver(library: Path, receiver_bump: str | None) -> None:
     _packaged_projects(library)
     (library / "plugins/receiver/packaged-assets.json").write_text(json.dumps({
         "schema": "copilot-extensions.packaged-assets",
@@ -95,7 +96,7 @@ def test_compute_bumps_packaged_manifest_receiver(library, receiver_bump):
     }
 
 
-def test_packaged_manifest_bumps_close_cycles_and_reach_standalone(library):
+def test_packaged_manifest_bumps_close_cycles_and_reach_standalone(library: Path) -> None:
     _packaged_projects(library)
     manager = library / "worktree-manager"
     manager.mkdir()
@@ -123,7 +124,7 @@ def test_packaged_manifest_bumps_close_cycles_and_reach_standalone(library):
 
 
 @pytest.mark.parametrize("kind", ["root", "version", "assets"])
-def test_indirect_packaged_version_receiver_refuses(library, monkeypatch, kind):
+def test_indirect_packaged_version_receiver_refuses(library: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     _packaged_projects(library)
     receiver = library / "plugins/receiver"
     assets = receiver / "packaged-assets.json"
@@ -140,13 +141,13 @@ def test_indirect_packaged_version_receiver_refuses(library, monkeypatch, kind):
         acc.compute({"producer": ["patch"]})
 
 
-def test_library_apply_failure_is_not_accepted(library):
+def test_library_apply_failure_is_not_accepted(library: Path) -> None:
     copy = library / "plugins/example/libs/agent-procutil/pyproject.toml"
     copy.write_text("[project]\nname='agent-procutil'\n", encoding="utf-8")
     assert acc.apply({"libs/agent-procutil": ("0.1.0-dev7", "0.1.0-dev8")}) == []
 
 
-def test_shipped_version_seed_failure_refuses(monkeypatch, tmp_path):
+def test_shipped_version_seed_failure_refuses(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(promotion, "_main_version_inputs", lambda *args: {})
     fake = SimpleNamespace(
         iter_standalone_consumer_names=lambda: [],
@@ -162,9 +163,9 @@ def test_shipped_version_seed_failure_refuses(monkeypatch, tmp_path):
 @pytest.mark.parametrize("target", [
     "plugin.json", "pyproject.toml", "src", "src/package",
     "src/package/__init__.py", "src/package/_build_info.py",
-    "instruction-projections.json", "template.md", "marketplace.json",
+    "marketplace.json",
 ])
-def test_all_version_write_targets_are_admitted_before_any_change(library, monkeypatch, target):
+def test_all_version_write_targets_are_admitted_before_any_change(library: Path, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
     _packaged_projects(library)
     marketplace = library / ".github/plugin/marketplace.json"
     marketplace.parent.mkdir(parents=True)
@@ -178,10 +179,6 @@ def test_all_version_write_targets_are_admitted_before_any_change(library, monke
     (root / "src/package/__init__.py").write_text(
         '__version__ = "0.4.0-dev1"\n', encoding="utf-8",
     )
-    (root / "instruction-projections.json").write_text(json.dumps({
-        "projections": [{"template": "template.md"}],
-    }), encoding="utf-8")
-    (root / "template.md").write_text("[owner: receiver@0.4.0-dev1]\n", encoding="utf-8")
     linked = marketplace if target == "marketplace.json" else root / target
     before = {path.relative_to(library): path.read_bytes()
               for path in library.rglob("*") if path.is_file()}
@@ -199,7 +196,7 @@ def test_all_version_write_targets_are_admitted_before_any_change(library, monke
 
 
 @pytest.mark.parametrize("kind", ["manifest", "ancestor", "source-directory", "fallback"])
-def test_linked_library_targets_refuse_before_any_version_write(library, kind):
+def test_linked_library_targets_refuse_before_any_version_write(library: Path, kind: str) -> None:
     external = library.parent / (library.name + "-external")
     external.mkdir()
     manifest = external / "pyproject.toml"

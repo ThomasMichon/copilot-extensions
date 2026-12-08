@@ -676,11 +676,12 @@ it needs no hook, writer or consumer-repo copy. Rules without
 `alwaysApply: true` stay disabled until a user enables them, and invalid
 frontmatter skips the rule with only a warning.
 
-- Add an `instruction-projections.json` entry only when consuming repositories
-  need a checked-in copy, and a `sessionStart` writer only for computed facts.
-  State that reason in the PR description.
+- Static instruction projection into consumer repositories is retired. Do not
+  add instruction templates, projection declarations, checked-in selectors or
+  reviewed fallback copies. Add a `sessionStart` writer only for computed
+  facts, and state that reason in the PR description.
 - Never ship the same policy in a rule and another channel; a migration removes
-  the superseded projection, template, fallback or hook in the same change.
+  the superseded template or hook in the same change.
 - `tools/check-plugin-rules.py` validates every shipped rule in CI; run it when
   adding or changing a rule.
 

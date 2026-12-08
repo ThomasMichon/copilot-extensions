@@ -943,7 +943,7 @@ Managed authoring launch honors the target repository's
 [`expose_agent` hosting veto](../plugins/agent-worktrees/docs/repository-agent-policy.md).
 The Manager uses the engine's read-only policy API, never imports the plugin,
 and refuses engines without hosting admission instead of dropping the guard.
-Shell-delegated launch resolution defers instruction projection publication
+Shell-delegated launch resolution defers launch preparation
 using a call-scoped flag while retaining the selected engine provider and
 the caller's profile, PATH and installation-selection environment. Parent Python
 runtime overrides remain stripped; the flag does not alter later launches.
@@ -1884,14 +1884,13 @@ Captured preparation owns a kill-on-close Job on Windows and a dedicated
 process group on POSIX. A POSIX group owner stays unreaped until the engine's
 completion receipt has been read and the entire group has been cleaned up,
 including when an inner render failure degrades and the engine exits normally.
-Foreground projection inherits the latter rather than
+Foreground preparation inherits the latter rather than
 detaching from its launch owner, so an explicit timeout or cancellation also
 terminates renderer and Git descendants. The bounded asynchronous backup
 worker keeps its independent lifetime and containment.
 
-Instruction projection is shipped inside agent-worktrees itself. It does not
-require customizing-copilot to be installed or globally enabled: promotion
-vendors the shared canonical engine into the owning worktree payload.
+Static plugin guidance loads as plugin rules; launch preparation only removes
+copies left by the retired instruction publisher and needs no separate engine.
 
 ## Resume prompt
 
