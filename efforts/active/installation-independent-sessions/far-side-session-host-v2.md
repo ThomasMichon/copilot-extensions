@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 3.3, approved. Two design critiques have been folded in
+Status: revision 3.4, approved. Two design critiques have been folded in
 (Appendix A and A.2), followed by an author consistency pass (A.3). The
 open questions in section 18 are decided. Revision 3.1 records those
 decisions. Revision 3.2 changes how the Host looks up the peer's uid
@@ -10,8 +10,11 @@ decisions. Revision 3.2 changes how the Host looks up the peer's uid
 (Appendix A.4): it corrects what the handshake claims (sections 3 and 7),
 puts all of shutdown under one deadline (section 7.1), splits v1
 retirement into F7a and F7b (sections 12 and 14), and keeps the v1 launch
-path until F7b (section 13). The design is otherwise unchanged from
-revision 3.
+path until F7b (section 13). Revision 3.4 folds in the second review of
+the landed note (Appendix A.5): a v1 launch that never reached readiness
+is released by P3 only when P3 also excludes delayed execution, and a v1
+record must settle before a resume starts v2 (sections 12 and 14). The
+design is otherwise unchanged from revision 3.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
 SSH afterwards) and the driver-core Session Host they run.
 
@@ -878,23 +881,59 @@ far-side code path dispatches on the record, not on the selector.
   `dead` release still exists.
 - After F6, selector `1` remains a supported rollback. It still launches
   v1 Hosts, using the v1 launch and readiness code that section 13 keeps
-  until F7b. Such Hosts accept the legacy cost: they are released only by
-  pinned P3 or `forget`, and a v1 launch that fails before ready keeps its
-  reservation on the same terms. F6 adds a selector-1 launch test (launch,
+  until F7b. Such Hosts accept the legacy cost: they are released only
+  under the legacy rules below. F6 adds a selector-1 launch test (launch,
   readiness through the v1 state file, v1 ATTACH, and a stop that stays
-  pending until P3), which runs until F7b removes the fallback. The bundle
-  is shipped per launch by the launching bridge, so a bridge still on a
-  version before F6 also starts v1 Hosts.
+  pending until P3), plus a v1 container launch that fails before ready
+  and stays pending under `stopped`, `restarted` and `removed` until
+  `forget`. Both run until F7b removes the fallback. The bundle is shipped
+  per launch by the launching bridge, so a bridge still on a version
+  before F6 also starts v1 Hosts.
 - Legacy v1 records (from F6 on) are handled fail-closed:
   - reattach still works (v1 ATTACH with the stored nonce, unchanged);
+  - a pending v1 record keeps its session reserved and blocks every new
+    launch for that session, v1 or v2, with a value-free reason
+    (`legacy-launch-unsettled`), as for unknown launches (section 10.5).
+    A v1 Host does not hold v2's `host.lock`, so nothing on the far side
+    would stop a second Host;
   - release only on P3, and only for records that carry the pinned runtime
     identity recorded since F4a. There is no legacy P2: v1 is container and
-    CodeSpace only, and the v1 state file's `boot_id` is only a hint;
+    CodeSpace only, and the v1 state file's `boot_id` is only a hint.
+    Which P3 kinds release depends on whether the launch reached
+    readiness:
+    - A record that reached readiness (the bridge read the v1 state file
+      and the Host answered) has already run its launch command, so
+      `stopped`, `removed` and `restarted` release it, as for a v2 `live`
+      record (section 8).
+    - A record that never reached readiness is released by P3 only when
+      P3 also excludes delayed execution. The v1 launcher has no instance
+      check and no claim fence, so a launch command that arrives late
+      (T8), after the reservation is released, could start a second Host.
+      Only CodeSpace `Deleted` (pinned numeric id and owner, section 8.1)
+      excludes it: the codespace and its storage are gone and cannot start
+      again. This assumes the codespace service never gives a deleted
+      codespace's name, which is how v1 addresses it, to a later codespace
+      of the same owner; if that is not confirmed before F6, drop `Deleted`
+      here too. Container `stopped` and `restarted`, and CodeSpace
+      `Shutdown` and `Archived`, do not exclude it, because the same
+      runtime can run a command that arrives later. Container `removed`
+      does not either: v1 delivers the command over the container's SSH
+      endpoint (host alias and port), not by container id, so a
+      replacement container answering on that endpoint can receive it,
+      and if it mounts the same home volume (T7) its v1 Host writes the
+      same session state. Every other never-ready record stays pending
+      until the operator runs `forget`;
   - explicit stop sends v1 TERMINATE (no ack), then stays pending until P3
-    or an explicit operator `forget`;
+    under the rule above or an explicit operator `forget`. A lost
+    TERMINATE can leave the old Host running;
   - legacy records without a pinned runtime identity need operator
     `forget`. `doctor` reports how many there are, and F6 should wait
-    until that count is zero on the machines that matter.
+    until that count is zero on the machines that matter;
+  - F6 validates the lost-TERMINATE case: a stop whose v1 TERMINATE never
+    reaches the Host leaves the Host running and the record pending; a
+    resume is refused with `legacy-launch-unsettled` and no far-side
+    effect, and the session stays reserved; after P3 or `forget` the
+    resume launches v2.
 
   No bounded legacy negative-proof path is kept. Each one we built is what
   the review rounds kept breaking.
@@ -907,11 +946,14 @@ far-side code path dispatches on the record, not on the selector.
     Windows. Retained v1 records keep the legacy path above unchanged:
     reattach, v1 TERMINATE, pinned P3 and `forget`. `doctor` lists the
     retained v1 far-side records on each bridge with their settlement
-    route: settlement by P3 or `forget`, or migration by an explicit stop
-    followed by a resume, which starts a v2 launch from the session's
-    persisted state and leaves the v1 record to settle. F7a tests that a
-    retained v1 record still reattaches, stops and settles while new v1
-    launches are disabled.
+    route: settlement by P3 or `forget`, or migration. Migration is an
+    explicit stop, then settlement of the v1 record by P3 (under the rule
+    above) or `forget`, and only then a resume, which starts a v2 launch
+    from the session's persisted state. A resume while the v1 record is
+    pending is refused with `legacy-launch-unsettled`, and the session
+    stays reserved. F7a tests that a retained v1 record still reattaches,
+    stops and settles while new v1 launches are disabled, and repeats the
+    lost-TERMINATE case on the migration route.
   - F7b removes the v1 far-side client, the v1 launch and readiness code
     that section 13 keeps, and the far-side use of v1 PING and ATTACH auth
     in driver-core, only when all of these hold:
@@ -999,8 +1041,8 @@ Estimates are changed lines including tests.
 | F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended to `{engine_id, container_id, started_at, status, pid_mode}` with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation | ~600 |
 | F4b | bridge: `Decision` type, proofs P1 to P4, the settle flow (10.4), stop, abort and recovery v2 branches, `reap_far_side_host` v2 dispatch (same signature), tombstones, unknown-launch blocking (10.5) | per-proof release; a property test that injects every failure at every step and asserts no release without a proof; no registration plus an unreachable target stays pending; a weak-scope `launching` record needs P4; a record with `p3_eligible = false` is never released by P3; a `busy` launch is fenced and the session stays reserved and blocked | ~750 |
 | F5 | driver-core: `host_census.py` and `--census`; bridge: settle step 4 and the 10.5 census case | zombie Host, exited-but-unreaped member, start-tick mismatch, environment-marker member, `hidepid` or `EACCES` gives `unknown`, disagreeing scans, instance mismatch | ~400 |
-| F6 | selector default becomes v2; delete the section 13 F6 items (v1 negative-release decisions only); legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3; selector-1 launch test (launch, v1 readiness, v1 ATTACH, stop pending until P3) | deletion-heavy; added lines ~300 |
-| F7a | bridge: refuse new v1 far-side launches (selector `1` and the fallback for a far side without v2); `doctor` lists retained v1 records with their settlement route | a selector-1 launch is refused with no far-side effect; a far side without v2 is refused; a retained v1 record still reattaches, stops and settles by P3 or `forget` | ~200 |
+| F6 | selector default becomes v2; delete the section 13 F6 items (v1 negative-release decisions only); legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3, and a never-ready v1 record only on CodeSpace `Deleted` (a v1 container launch failing before ready stays pending under `stopped`, `restarted` and `removed`); a pending v1 record blocks new launches for its session; lost TERMINATE: resume refused until P3 or `forget`; selector-1 launch test (launch, v1 readiness, v1 ATTACH, stop pending until P3) | deletion-heavy; added lines ~300 |
+| F7a | bridge: refuse new v1 far-side launches (selector `1` and the fallback for a far side without v2); `doctor` lists retained v1 records with their settlement route | a selector-1 launch is refused with no far-side effect; a far side without v2 is refused; a retained v1 record still reattaches, stops and settles by P3 or `forget`; migration with a lost TERMINATE: resume refused while the v1 record is pending, v2 launch only after settlement | ~200 |
 | F7b | remove the v1 far-side client, the section 13 items kept until F7b, and far-side v1 auth; only under the three conditions in section 12 | retained-session compatibility: a leftover v1 record loads, is reported, stays reserved and blocks new launches until `forget` | deletion-heavy; small additions |
 
 Size rule (revision 3.1): authority and concurrency PRs over about 400
@@ -1174,3 +1216,10 @@ declined.
 | 4-2 | The 20 s drain deadline started only after copilot's unconditional `wait()`, so a copilot in uninterruptible sleep could keep shutdown from ever reaching the deadline or sending `X incomplete`. | Accepted. Termination, the bounded asyncio wait and the descendant drain run under one shutdown deadline; an unfinished copilot wait counts as remaining; the `X` write has its own bound; F1b tests a copilot wait that never completes. | 7.1, 14, 17 |
 | 4-3 | A fleet-wide v2 default does not retire running v1 Hosts: the selector affects only new launches, and F6 keeps legacy reattachment, so F7 could remove the only client able to reach a running v1 session. | Accepted. F7 is split. F7a disables new v1 launches and lists retained v1 records with their settlement route. F7b removes the v1 client only after the rollback window has closed, no retained v1 records remain in the fleet, and a retained-session compatibility test passes. | 2, 7, 12, 14 |
 | 4-4 | Section 13 deleted `_NONCE_ENV`, `_authority_path` and `_poll_state`'s authority read in F6. These are v1 launch and readiness dependencies, which contradicts section 12's promise that selector `1` still launches Hosts after F6. | Accepted: v1 launch is kept until F7b. F6 deletes only the negative-release decision paths, and adds a selector-1 launch test that runs until F7b. | 6.1, 12, 13, 14 |
+
+### A.5 Revision 3.4: second review of the landed note
+
+| # | Finding | Resolution | Sections |
+|---|---|---|---|
+| 5-1 | Pinned P3 cannot safely settle a v1 launch that never reached readiness. The v1 launcher has no instance check or claim fence, so a delayed launch command can arrive after the runtime restarts and the reservation is released, and start a second Host. | Accepted. A never-ready v1 record is released by P3 only when P3 also excludes delayed execution, which only CodeSpace `Deleted` does (under a stated name-reuse assumption). Container `stopped`, `restarted` and `removed`, and CodeSpace `Shutdown` and `Archived`, leave it pending until `forget`: v1 reaches a container through its SSH endpoint, which a replacement container can answer. F6 tests a v1 container launch that fails before ready. | 12, 14 |
+| 5-2 | Migration started v2 before the v1 launch had settled. v1 TERMINATE has no acknowledgement, so if it is lost the old Host keeps running, and it does not hold v2's `host.lock`. | Accepted. A pending v1 record keeps its session reserved and blocks every new launch for it (`legacy-launch-unsettled`). Migration resumes only after the v1 record settles by P3 or `forget`. F6 and F7a test a lost TERMINATE. | 12, 14 |
