@@ -30,6 +30,7 @@ class _DetailedTestStore:
         self.search_all_calls = 0
         self.search_all_fts_hits: list[tuple[str, float]] | None = None
         self.search_calls: list[str] = []
+        self.search_limits: dict[str, int] = {}
 
     def _result(self, chunk_id: str = "fixture") -> SearchResult:
         return SearchResult(
@@ -79,6 +80,9 @@ class _DetailedTestStore:
         **kwargs: object,
     ) -> list[SearchResult]:
         self.search_calls.append(model_id)
+        limit = kwargs.get("limit")
+        if isinstance(limit, int):
+            self.search_limits[model_id] = limit
         return [self._result(model_id)]
 
 
@@ -192,6 +196,36 @@ def test_filtered_single_engine_hybrid_preserves_boosted_fts_budget() -> None:
     )
 
     assert store.fts_limits == [200]
+
+
+def test_filtered_single_engine_hybrid_does_not_double_expand_vector_budget() -> None:
+    store = _DetailedTestStore(fts_available=True, fts_hits=[])
+    engine = _engine({"prose": _QueryClient()}, store)
+
+    engine.search_detailed(
+        "needle",
+        mode="hybrid",
+        limit=1,
+        source="fixture:source",
+    )
+
+    assert store.search_limits == {"prose": 1}
+
+
+def test_two_engine_hybrid_without_fts_hits_reports_multi_vector() -> None:
+    store = _DetailedTestStore(fts_available=True, fts_hits=[])
+    engine = _engine(
+        {"code": _QueryClient(), "prose": _QueryClient()},
+        store,
+    )
+
+    execution = engine.search_detailed("needle", mode="hybrid")
+
+    assert execution.mode == "multi_vector"
+    assert execution.score_type == "cosine"
+    assert execution.degraded is True
+    assert execution.degradation_reason == "fts_no_matches"
+    assert store.search_all_calls == 0
 
 
 class _StaleFtsDomain:
