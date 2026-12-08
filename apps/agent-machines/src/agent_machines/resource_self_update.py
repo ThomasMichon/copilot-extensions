@@ -175,7 +175,7 @@ class SelfUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                False,
+                reconcile.changed,
                 False,
                 "defer",
                 detail=reconcile.detail,
@@ -186,10 +186,11 @@ class SelfUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                False,
+                reconcile.changed,
                 False,
                 "error",
                 detail=reconcile.detail,
+                commands=reconcile.commands,
             )
         return ResourceResult(
             self.TYPE,
@@ -198,4 +199,5 @@ class SelfUpdateResourceHandler(ResourceHandler):
             False,
             ("install" if desired_present else "uninstall") if reconcile.changed else "none",
             detail=reconcile.detail,
+            commands=reconcile.commands,
         )
