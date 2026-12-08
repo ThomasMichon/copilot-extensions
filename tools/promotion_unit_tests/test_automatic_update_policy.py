@@ -46,7 +46,7 @@ def policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             node for node in tree.body
             if isinstance(node, ast.ImportFrom) and node.module == "__future__"
             or isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in declarations
-            or isinstance(node, ast.Assign) and any(
+            or filename == "automatic_updates.py" and isinstance(node, ast.Assign) and any(
                 isinstance(target, ast.Name) and target.id in {"SCHEMA", "POLICY_NAME", "Owner"}
                 for target in node.targets
             )
@@ -164,7 +164,13 @@ def test_raw_automatic_engine_honors_shared_ownership_reader(
         "{" if owner == "invalid" else json.dumps(vars(value)), encoding="utf-8",
     )
     refusal = policy.owner.automatic_update_refusal(spec("--auto", WORKTREE_MANAGER_ROOT=str(root)))
-    assert refusal is not None and "nothing ran" in refusal
+    expected = {
+        "manager": "automatic suite updates belong to the manager owner",
+        "external": "automatic suite updates belong to the external owner",
+        "disabled": "automatic suite updates are explicitly disabled",
+        "invalid": "automatic-update ownership unavailable",
+    }
+    assert refusal is not None and expected[owner] in refusal
     assert policy.owner.automatic_update_refusal(spec(WORKTREE_MANAGER_ROOT=str(root))) is None
 
 
