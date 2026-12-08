@@ -649,17 +649,21 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             raw = getattr(index, "index_type", None) or getattr(index, "type", None)
         return str(raw or "").upper()
 
-    def _durable_fts_index_exists(self, table: Any) -> bool:
-        """Best-effort check of LanceDB metadata for an existing content FTS index."""
+    def _durable_fts_index_exists(self, table: Any, *, strict: bool = False) -> bool:
+        """Check LanceDB metadata for an existing content FTS index."""
         try:
             list_indices = table.list_indices
         except AttributeError:
+            if strict:
+                raise
             logger.debug("LanceDB table does not expose list_indices()")
             return False
 
         try:
             indices = list_indices()
         except Exception:
+            if strict:
+                raise
             logger.debug("Failed to check for a durable FTS index", exc_info=True)
             return False
 
@@ -871,7 +875,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         """Check legacy durable metadata without creating or rebuilding an index."""
         if self._table_name not in self._db.list_tables().tables:
             return False
-        return self._durable_fts_index_exists(self._db.open_table(self._table_name))
+        return self._durable_fts_index_exists(self._db.open_table(self._table_name), strict=True)
 
     @source_fts_read
     def fts_search(
