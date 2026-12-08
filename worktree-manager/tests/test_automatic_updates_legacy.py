@@ -22,6 +22,11 @@ def _inventory() -> dict[str, Any]:
     return {
         "schema": "copilot-extensions.legacy-update-inventory", "version": 1,
         "ok": True, "adoption_ready": True,
+        "automatic_update_capabilities": [
+            "self-sweep-automatic-ownership/v1",
+            "runtime-repair-automatic-ownership/v1",
+            "fleet-registration-automatic-ownership/v1",
+        ],
         "legacy_artifacts": [
             {
                 "kind": kind, "present": False, "in_flight": False,
@@ -84,6 +89,7 @@ def test_incomplete_public_inventory_blocks_adoption(
     ("fleet", "present", True), ("fleet", "retirement_required", True),
     ("self", "in_flight", True), ("self", "in_flight", None),
     ("self", "blocks_adoption", True),
+    ("self", "inspection_complete", False), ("self", "inspection_complete", None),
 ])
 def test_ready_claim_cannot_override_artifact_evidence(
     installed: Path, monkeypatch: pytest.MonkeyPatch, kind: str, key: str, value: object,
@@ -96,6 +102,22 @@ def test_ready_claim_cannot_override_artifact_evidence(
         ),
     )
     with pytest.raises(PolicyError, match="handover is blocked"):
+        legacy.require_legacy_retired()
+
+
+@pytest.mark.parametrize("capabilities", [
+    None, [], ["self-sweep-automatic-ownership/v1"], "all",
+])
+def test_ready_inventory_from_older_machines_does_not_prove_guarded_maintenance(
+    installed: Path, monkeypatch: pytest.MonkeyPatch, capabilities: object,
+) -> None:
+    payload = {**_inventory(), "automatic_update_capabilities": capabilities}
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=json.dumps(payload), stderr="",
+        ),
+    )
+    with pytest.raises(PolicyError, match="guarded self-sweep, runtime repair or fleet"):
         legacy.require_legacy_retired()
 
 
@@ -268,6 +290,7 @@ def test_absent_units_allow_explicit_enrollment(
         reply.returncode = 1
     monkeypatch.setattr(cli, "require_legacy_root_binding", lambda root: None)
     monkeypatch.setattr(cli, "require_registered_project", lambda name: None)
+    monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "slot")
     activations = []
 
@@ -338,6 +361,7 @@ def test_unsettled_legacy_inventory_refuses_before_enrollment(
         replies[unit] = FileNotFoundError("systemctl")
     monkeypatch.setattr(cli, "require_legacy_root_binding", lambda root: None)
     monkeypatch.setattr(cli, "require_registered_project", lambda name: None)
+    monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "slot")
     monkeypatch.setattr(
         startup, "register_autostart", lambda root: pytest.fail("queued legacy job enrolled startup"),

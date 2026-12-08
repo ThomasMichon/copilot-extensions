@@ -30,6 +30,7 @@ def enrollment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("AGENT_HOME", raising=False)
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "selected")
     monkeypatch.setattr(legacy, "require_legacy_retired", lambda: None)
+    monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
     monkeypatch.setattr(process, "worker_status", lambda root: {"running": False})
     monkeypatch.setattr(cli, "require_registered_project", lambda name: None)
     return home / ".worktree-manager"
@@ -155,6 +156,46 @@ def test_enrollment_holds_inventory_and_consent_transaction(
     assert result["policy"]["provenance"] == "harness:example"
     assert result["startup"]["activation"] == "running"
     assert result["startup"]["worker_readiness"] == "verified"
+
+
+def test_engine_support_is_required_under_admission_before_policy_or_startup(
+    enrollment: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unsupported(project: str) -> None:
+        assert project == "example"
+        assert not (enrollment / policy.POLICY_NAME).exists()
+        with pytest.raises(CutoverLockedError):
+            with CutoverLock(policy.state_dir(enrollment) / "update-transaction"):
+                pytest.fail("enrollment released admission before capability observation")
+        raise policy.PolicyError("selected Engine lacks guarded execution")
+
+    register, ensure, inspect_legacy = Mock(), Mock(), Mock()
+    monkeypatch.setattr(legacy, "require_engine_admission", unsupported)
+    monkeypatch.setattr(legacy, "require_legacy_retired", inspect_legacy)
+    monkeypatch.setattr(startup, "register_autostart", register)
+    monkeypatch.setattr(process, "ensure_worker", ensure)
+    assert cli.main(_enable(enrollment)) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "blocked" and "guarded execution" in result["reason"]
+    assert not (enrollment / policy.POLICY_NAME).exists()
+    register.assert_not_called()
+    ensure.assert_not_called()
+    inspect_legacy.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["disable", "external"])
+def test_other_owner_choices_do_not_require_a_manager_engine(
+    enrollment: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    action: str,
+) -> None:
+    def forbidden(project: str) -> None:
+        pytest.fail("Engine support is required for Manager enrollment, not this choice")
+
+    monkeypatch.setattr(legacy, "require_engine_admission", forbidden)
+    flags = ["--controller", "example"] if action == "external" else []
+    assert cli.main([action, *flags, "--root", str(enrollment), "--apply", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["policy"]["owner"] == ("disabled" if action == "disable" else "external")
 
 
 def test_registration_block_is_not_hidden_by_an_existing_worker(

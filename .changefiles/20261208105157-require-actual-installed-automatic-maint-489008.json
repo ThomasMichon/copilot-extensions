@@ -1,0 +1,13 @@
+{
+  "comment": "Require actual installed automatic-maintenance support before Manager enrollment",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

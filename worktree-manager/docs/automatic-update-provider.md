@@ -17,7 +17,7 @@ separate integration work.
 | Module | Responsibility |
 |---|---|
 | `automatic_updates_policy` | Installation-local consent, strict version-1 policy validation and serialized owner transitions. Missing policy means disabled; malformed policy is an error. |
-| `automatic_updates_legacy` | Read-only observation of the existing fleet/self update paths before enrollment. Incomplete or unavailable evidence refuses handover. |
+| `automatic_updates_legacy` | Consume installed Machines inventory/support and selected Engine capabilities before enrollment; the older native fallback remains separately unqualified. Incomplete or unavailable evidence refuses handover. |
 | `automatic_updates_cli` | Callable enrollment/admission adapter for later dispatcher integration. Previews and ownership reads do not write state; mutations require explicit apply intent. |
 | `automatic_updates_observation_cli` | Public, strict read-only capability and policy projection; does not dispatch the enrollment adapter. |
 | `automatic_updates_startup` | Standard-library bootstrap that selects a completed installed Manager slot without importing its mutable source checkout. |
@@ -88,6 +88,52 @@ capability explicitly. A missing command, malformed declaration or unsupported
 version is unknown support: keep a documented equivalent legacy baseline or
 refuse before effects. This provider-only expansion changes no existing caller,
 removes no legacy form and introduces no effectful probe/fallback retry.
+
+## Installed support before enrollment
+
+The callable enrollment adapter now requires actual installed execution
+support before publishing a Manager owner. Under its existing dedicated
+admission transaction it selects the installed Engine's exact invocation and
+queries the existing `update --inventory --json` contract, version 1, for the
+chosen project. The response must name that installation in `execution_source`
+and declare both `queued-automatic-ownership/v1` and
+`borrowed-engine-automatic-ownership/v1`. A selection change during observation
+refuses enrollment. A newer Manager/Machines payload or package version is
+not evidence that this separately selected Engine enforces ownership.
+
+This one observation uses the existing Engine JSON client, a 60-second timeout
+and its 1 MiB JSON-size validator. It runs once per explicit Manager enrollment
+attempt, not on worker polling, launch, hooks or ordinary manual updates.
+Selection is resolved before and after the probe; no new cache, per-project
+fan-out, retry loop, executor or updater-lifetime lease is introduced. The
+dedicated admission transaction remains held during observation, so a competing
+admission defers rather than publishing an owner from stale evidence. Native
+cold/warm latency for this composition is not established by unit timings.
+
+When Machines is installed, its existing
+[`fleet-update inventory` contract](../../plugins/agent-machines/docs/resources.md#fleet-update)
+must additionally declare the guarded self-sweep, runtime repair and fleet
+registration capabilities. Every required scheduler observation must be
+explicitly complete; an `adoption_ready` summary cannot override unknown or
+incomplete artifact evidence. Older providers without those declarations name
+the missing support and canonical update path before consent is written.
+Additive response fields remain ignored; package-version equality is not used.
+
+The sequence is provider-first: Machines expands version-1 inventory with
+additive support names; this adapter consumes them conditionally when that
+provider is installed and separately checks the actual Engine for Manager
+enrollment. Older callers retain the original inventory fields. Rollback
+without required support refuses this new enrollment, not manual installation
+or update. Optional Machines absence still uses the separate legacy handover
+path rather than becoming an unconditional dependency. Disable and selecting
+an external owner do not require a Manager Engine; they retain their existing
+legacy handover checks.
+
+The older native inventory fallback still needs separate non-loading/permission-
+aware qualification. This support-consumption change does not qualify that
+fallback, expose enrollment/startup verbs, register schedules, start workers or
+establish installed/native acceptance. Public read-only observation and manual
+update admission remain unchanged.
 
 ## Update receiver contract
 
@@ -217,6 +263,11 @@ durable-request, targeted-inventory and Python completion suites.
 `test_automatic_updates_observation_cli.py` exercises the real public dispatcher,
 default-off and invalid policy observations, strict refusal of effectful verbs,
 and subprocess execution without creating an installation root.
+`test_automatic_updates_capabilities.py` exercises current/prior inventory
+providers through a real strict parser/process, unsupported metadata, wrong
+installation identity, selection changes and truthful pre-enrollment refusal.
+Enrollment tests retain transaction exclusion and prove support failures
+precede legacy inspection, policy publication and startup.
 Run it with the [repository test runner](../../docs/testing/the-turn-key-runner.md).
 It exercises actual policy files, lock contention, private liveness sockets and
 startup/handover control flow. Native service, registry and launcher effects use
