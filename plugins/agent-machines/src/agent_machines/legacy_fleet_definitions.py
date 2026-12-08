@@ -30,12 +30,23 @@ def historical_manager_parts(
     return parts
 
 
+def _historical_manager_commands(
+    tasks: Any, *, home: Path | None,
+) -> tuple[tuple[str, list[str]], ...]:
+    preflag = historical_manager_parts(tasks, home=home, marked=False)
+    return (
+        ("direct-manager-preflag", preflag),
+        ("direct-manager-marked", historical_manager_parts(tasks, home=home, marked=True)),
+        ("direct-manager-auto", [*preflag, "--auto"]),
+    )
+
+
 def historical_windows_arguments(tasks: Any, *, home: Path | None) -> tuple[str, ...]:
-    """Render the two supported direct-Manager Windows action argument forms."""
+    """Render supported direct-Manager Windows action argument forms."""
     return tuple(
         "--headless cmd.exe /c "
-        + subprocess.list2cmdline(historical_manager_parts(tasks, home=home, marked=marked))
-        for marked in (False, True)
+        + subprocess.list2cmdline(command)
+        for _, command in _historical_manager_commands(tasks, home=home)
     )
 
 
@@ -47,10 +58,9 @@ def historical_linux_bodies(tasks: Any, *, home: Path | None) -> set[str]:
         "/usr/sbin:/usr/bin:/sbin:/bin"
     )
     bodies: set[str] = set()
-    for marked in (False, True):
+    for _, parts in _historical_manager_commands(tasks, home=home):
         command = " ".join(
-            tasks._systemd_quote(part)
-            for part in historical_manager_parts(tasks, home=home, marked=marked)
+            tasks._systemd_quote(part) for part in parts
         )
         for with_path in (False, True):
             environment = f"Environment={tasks._systemd_quote(path)}\n" if with_path else ""
@@ -85,13 +95,13 @@ def classify_fleet_trigger(
         actual = windows_action_key(content)
         if actual == windows_action_key(tasks.task_action_arguments("sweep", home=home)):
             return "am-wrapper"
-        for marked, arguments in zip(
-            (False, True),
+        for (kind, _), arguments in zip(
+            _historical_manager_commands(tasks, home=home),
             historical_windows_arguments(tasks, home=home),
             strict=True,
         ):
             if actual == windows_action_key(arguments):
-                return "direct-manager-marked" if marked else "direct-manager-preflag"
+                return kind
         return None
     starts = [
         line.removeprefix("ExecStart=")
@@ -102,11 +112,10 @@ def classify_fleet_trigger(
         return None
     if starts[0] == tasks._linux_exec_start("sweep", home=home):
         return "am-wrapper"
-    for marked in (False, True):
+    for kind, parts in _historical_manager_commands(tasks, home=home):
         command = " ".join(
-            tasks._systemd_quote(part)
-            for part in historical_manager_parts(tasks, home=home, marked=marked)
+            tasks._systemd_quote(part) for part in parts
         )
         if starts[0] == command:
-            return "direct-manager-marked" if marked else "direct-manager-preflag"
+            return kind
     return None

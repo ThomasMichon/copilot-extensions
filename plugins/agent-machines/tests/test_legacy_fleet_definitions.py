@@ -64,6 +64,7 @@ def test_historical_windows_quotes_spaced_home_and_preserves_marker() -> None:
     assert arguments == (
         baseline,
         baseline + " --automatic-trigger legacy-agent-machines",
+        baseline + " --auto",
     )
 
 
@@ -86,7 +87,7 @@ def test_historical_linux_recognizes_each_complete_body(
         f'ExecStart="/home/example user/.local/bin/worktree-manager" update{marker}\n'
     )
     bodies = definitions.historical_linux_bodies(tasks, home=home)
-    assert len(bodies) == 4
+    assert len(bodies) == 6
     assert body in bodies
     assert definitions.classify_fleet_trigger(tasks, body, home=home, windows=False) == (
         "direct-manager-marked" if marked else "direct-manager-preflag"
@@ -111,6 +112,33 @@ def test_current_action_is_supplied_by_scheduler_owner(windows: bool) -> None:
         else "ExecStart=/prepared/agent-machines fleet-update run\n"
     )
     assert definitions.classify_fleet_trigger(tasks, action, home=None, windows=windows) == "am-wrapper"
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_direct_auto_action_survives_a_changed_current_renderer(windows: bool) -> None:
+    tasks = tasks_for("win32" if windows else "linux")
+    home = Path("C:/Users/Example User") if windows else linux_home("/home/example user")
+    action = (
+        r'--headless cmd.exe /c "C:\Users\Example User\.local\bin\worktree-manager.cmd" update --auto'
+        if windows else 'ExecStart="/home/example user/.local/bin/worktree-manager" update --auto\n'
+    )
+    assert definitions.classify_fleet_trigger(
+        tasks, action, home=home, windows=windows,
+    ) == "direct-manager-auto"
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("suffix", ["--AUTO", "--auto --auto", "--auto --unknown", "--auto-suffix"])
+def test_direct_auto_recognition_does_not_accept_other_invocations(
+    windows: bool, suffix: str,
+) -> None:
+    tasks = tasks_for("win32" if windows else "linux")
+    home = Path("C:/Users/Example") if windows else linux_home("/home/example")
+    action = (
+        rf"--headless cmd.exe /c C:\Users\Example\.local\bin\worktree-manager.cmd update {suffix}"
+        if windows else f"ExecStart=/home/example/.local/bin/worktree-manager update {suffix}\n"
+    )
+    assert definitions.classify_fleet_trigger(tasks, action, home=home, windows=windows) is None
 
 
 @pytest.mark.parametrize("windows", [False, True])
