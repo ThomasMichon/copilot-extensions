@@ -1,6 +1,6 @@
 """Shared result types and process-invocation helpers for unattended self-update.
 
-Kept as a dependency-free leaf module (stdlib + ``agent_procutil`` only) so
+Kept as an import-time leaf module (stdlib + ``agent_procutil`` only) so
 both ``self_update.py`` (tier orchestration) and ``self_update_dtssh.py``
 (dtssh host/mesh liveness) can depend on it without creating an import cycle
 between those two.
@@ -39,6 +39,7 @@ class CommandResult:
     returncode: int
     stdout: str = ""
     stderr: str = ""
+    dispatch_attempted: bool | None = None
 
     @property
     def output(self) -> str:
@@ -109,6 +110,17 @@ def default_command_runner(
     cwd: Path | None = None,
     timeout: int = 1800,
 ) -> CommandResult:
+    automatic_engine_update = (
+        len(argv) > 1 and argv[0] == "agent-worktrees" and "--auto" in argv
+        and (
+            argv[1] == "update"
+            or len(argv) > 3 and argv[1] in {"-p", "--project"} and argv[3] == "update"
+        )
+    )
+    if automatic_engine_update:
+        from .self_update_suite import run_selected_automatic_update
+
+        return run_selected_automatic_update(argv, cwd=cwd, timeout=timeout)
     # Resolve argv[0] through PATH/PATHEXT before invoking: Windows subprocess
     # creation (CreateProcess, used when shell=False) does not apply PATHEXT
     # resolution the way cmd.exe does, so a bare command name that is really a
