@@ -580,3 +580,346 @@ async def test_the_heartbeat_skips_an_adopted_host_inside_a_lifecycle_operation(
         assert await adopted_turn.inspect_due(manager, [session]) == []
 
     assert host.inspected == 0 and session.client.adopted_hosted_turn is True
+
+
+# -- review round 6: admission vs. teardown, dead adopted Hosts --------------
+
+
+def _record_prompts(mgr: SessionManager, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    ran: list[str] = []
+
+    async def run_prompt(_session: Session, _turn: int, prompt: str, **_kw: Any) -> None:
+        ran.append(prompt)
+
+    monkeypatch.setattr(mgr, "_run_prompt", run_prompt)
+    return ran
+
+
+async def _inspecting(host: _Host, asked: int) -> None:
+    while host.inspected == asked:
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
+async def test_a_stop_starting_during_admission_inspection_refuses_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool,
+) -> None:
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=False)
+    monkeypatch.setattr(type(client), "is_running", property(lambda _self: True))
+    ran = _record_prompts(mgr, monkeypatch)
+    host.delay = 0.05
+    submit = mgr.submit_or_queue_prompt if queued else mgr.submit_prompt
+    admission = asyncio.ensure_future(submit("s1", "follow-up"))
+    await _inspecting(host, 0)
+
+    # The stop holds only the lifecycle lock; admission holds the turn-start lock.
+    await mgr.stop_session("s1")
+
+    if queued:
+        result = await admission
+        assert result["queued"] is True and mgr._db.count_pending_prompts("s1") == 1
+    else:
+        with pytest.raises(ValueError, match="stopping, not idle"):
+            await admission
+    assert ran == [] and session._prompt_task is None and "cancel" not in host.order
+    assert session.status is SessionStatus.STOPPED and session.turn_count == 1
+    # The kick the teardown deferred never resumes the session it stopped.
+    await mgr.refresh_host_reapable()
+    assert session.status is SessionStatus.STOPPED and ran == []
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_completing_during_admission_inspection_is_not_undone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=False)
+    monkeypatch.setattr(type(client), "is_running", property(lambda _self: True))
+    resume = AsyncMock()
+    monkeypatch.setattr(mgr, "resume_session", resume)
+    ran = _record_prompts(mgr, monkeypatch)
+    host.delay = 0.2
+    admission = asyncio.ensure_future(mgr.submit_prompt("s1", "follow-up"))
+    await _inspecting(host, 0)
+    host.delay = 0.0
+
+    await mgr.stop_session("s1")  # finished: no teardown is active any more
+
+    with pytest.raises(ValueError, match="stopping, not idle"):
+        await admission
+    resume.assert_not_awaited()
+    assert ran == [] and session.status is SessionStatus.STOPPED
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_queue_drain_racing_a_stop_leaves_the_row_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=False)
+    monkeypatch.setattr(type(client), "is_running", property(lambda _self: True))
+    ran = _record_prompts(mgr, monkeypatch)
+    mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
+    host.delay = 0.05
+    drain = asyncio.ensure_future(mgr._drain_pending_prompts(session))
+    await _inspecting(host, 0)
+
+    await mgr.stop_session("s1")
+    await drain
+
+    assert ran == [] and session._prompt_task is None
+    assert mgr._db.count_pending_prompts("s1") == 1
+    assert session.status is SessionStatus.STOPPED and "cancel" not in host.order
+    mgr._db.close()
+
+
+def test_a_long_run_of_unanswered_inspections_stays_at_the_backoff_cap(clock: list[float]) -> None:
+    client = SimpleNamespace(adopted_hosted_turn=True)
+
+    for _ in range(2_000):
+        adopted_turn.record_turn_state(client, None)
+
+    backoff: Any = getattr(client, "adopted_turn_backoff")
+    assert backoff.failures == 2_000
+    assert backoff.until == clock[0] + adopted_turn.BACKOFF_CAP_S
+
+
+def _host_exited(mgr: SessionManager, monkeypatch: pytest.MonkeyPatch, client: Any) -> None:
+    """The reattached local Host and its child exit without a word."""
+    from agent_bridge import hosted_transport_launch
+
+    monkeypatch.setattr(type(client), "is_running", property(lambda _self: False))
+    monkeypatch.setattr(mgr, "_rec_host_alive", lambda _rec: False)
+    monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: False)
+    monkeypatch.setattr(hosted_transport_launch, "hosted_reap_authorized", lambda _rec: True)
+
+
+def _fenced_recovery(
+    mgr: SessionManager, session: Session, monkeypatch: pytest.MonkeyPatch,
+) -> list[str]:
+    """Stand-in for the resume that retires the dead launch and attaches a new one."""
+    resumed: list[str] = []
+
+    async def resume_session(session_id: str, *, drain: bool = True, **_kw: Any) -> Session:
+        resumed.append(session_id)
+        fresh = MagicMock()
+        fresh.is_running, fresh.adopted_hosted_turn = True, False
+        session.client, session.status = fresh, SessionStatus.IDLE
+        if drain:
+            await mgr._drain_pending_prompts(session)
+        return session
+
+    monkeypatch.setattr(mgr, "resume_session", resume_session)
+    return resumed
+
+
+@pytest.mark.asyncio
+async def test_a_reattached_local_host_exiting_abruptly_releases_its_queued_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=True)
+    monkeypatch.setattr(type(client), "is_running", property(lambda _self: True))
+    ran = _record_prompts(mgr, monkeypatch)
+    assert (await mgr.submit_or_queue_prompt("s1", "follow-up"))["queued"] is True
+
+    _host_exited(mgr, monkeypatch, client)
+    host.turn = None  # a dead Host answers nothing
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    await mgr.refresh_host_reapable()
+
+    assert resumed == ["s1"]
+    assert session._prompt_task is not None
+    await session._prompt_task
+    assert ran == ["follow-up"] and mgr._db.count_pending_prompts("s1") == 0
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exited", [True, False], ids=["host exited", "host unresolved"])
+async def test_a_prompt_to_a_dead_adopted_client_recovers_before_it_checks_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exited: bool,
+) -> None:
+    from agent_bridge import hosting_policy
+
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=None)
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
+    ran = _record_prompts(mgr, monkeypatch)
+    if exited:
+        _host_exited(mgr, monkeypatch, client)
+    # Otherwise only the connection dropped: the fenced resume decides
+    # whether to reattach the still-running Host or hold it pending.
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    asked = host.inspected
+
+    await mgr.submit_prompt("s1", "direct")
+
+    assert resumed == ["s1"] and host.inspected == asked
+    assert session._prompt_task is not None
+    await session._prompt_task
+    assert ran == ["direct"]
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("boundary", "host_alive", "reap_authorized", "gone"),
+    [
+        ("local", False, True, True),
+        ("local", False, False, False),  # no positive exit evidence: unresolved
+        ("local", True, False, False),
+        ("codespace", False, True, False),  # a remote launch is never resolved here
+    ],
+    ids=["local exited", "local unreadable", "local alive", "remote"],
+)
+async def test_only_a_resolved_launch_turns_a_dead_adopted_client_idle(
+    monkeypatch: pytest.MonkeyPatch, clock: list[float],
+    boundary: str, host_alive: bool, reap_authorized: bool, gone: bool,
+) -> None:
+    from agent_bridge import hosted_transport_launch
+
+    monkeypatch.setattr(
+        hosted_transport_launch, "hosted_reap_authorized", lambda _rec: reap_authorized,
+    )
+    rec = SimpleNamespace(
+        boundary=boundary, child_pid=_CHILD_PID, extra={"hosted_transport": "command"},
+    )
+    host = _Host([], turn=None)
+    client = SimpleNamespace(adopted_hosted_turn=True, is_running=False)
+    session: Any = SimpleNamespace(session_id="s1", client=client)
+    manager: Any = SimpleNamespace(
+        _host_index=SimpleNamespace(get=lambda _sid: rec),
+        _rec_host_alive=lambda _rec: host_alive, _rec_child_alive=lambda _rec: host_alive,
+        _session_host_client=lambda _session: host,
+    )
+
+    assert await adopted_turn.host_gone(manager, session) is gone
+    # Unresolved stays unknown, so live; resolved ended is not live.
+    assert await adopted_turn.turn_live(manager, session) is not gone
+
+
+@pytest.mark.asyncio
+async def test_a_failed_recovery_of_an_exited_host_backs_off_and_keeps_the_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
+    mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
+    _host_exited(mgr, monkeypatch, client)
+    resume = AsyncMock(side_effect=RuntimeError("spawn failed"))
+    monkeypatch.setattr(mgr, "resume_session", resume)
+
+    await mgr.refresh_host_reapable()
+    await mgr.refresh_host_reapable()  # inside the backoff: no second attempt
+
+    assert resume.await_count == 1
+    assert mgr._disconnected_reattach_failures["s1"] == 1
+    assert mgr._disconnected_reattach_retry_at["s1"] > time.time()
+    assert mgr._db.count_pending_prompts("s1") == 1 and session.client is client
+    mgr._db.close()
+
+
+def _resume_waits_for_a_stop(
+    mgr: SessionManager, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event, list[str]]:
+    """Hold a real resume before its lifecycle lock; record any relaunch it reaches."""
+    from agent_bridge import acquisition_gates, hosting_policy
+
+    entered, release, relaunched = asyncio.Event(), asyncio.Event(), []
+
+    async def require_session_hosting(*_a: Any, activate: bool = False, **_kw: Any) -> Any:
+        if activate:  # resume's admission, before it waits for the lifecycle lock
+            entered.set()
+            await release.wait()
+        return MagicMock()
+
+    def assert_resume_allowed(_db: Any, session: Session) -> None:
+        relaunched.append(session.session_id)
+        raise RuntimeError("relaunched a stopped session")
+
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", require_session_hosting)
+    monkeypatch.setattr(acquisition_gates, "assert_resume_allowed", assert_resume_allowed)
+    return entered, release, relaunched
+
+
+# An explicit stop renews the durable stop token, which recovery admission
+# already checks; a shutdown detach renews nothing, so only the resume pin
+# (checked under the lifecycle lock) keeps it from relaunching.
+_STOPS = pytest.mark.parametrize(
+    "detach", [False, True], ids=["explicit stop", "shutdown detach"],
+)
+
+
+async def _stop_while_resume_waits(
+    mgr: SessionManager, entered: asyncio.Event, release: asyncio.Event, *, detach: bool,
+) -> None:
+    await entered.wait()
+    await mgr.stop_session("s1", allow_background_recovery=True if detach else None)
+    release.set()
+
+
+@pytest.mark.asyncio
+@_STOPS
+async def test_a_stop_landing_before_a_pinned_recovery_resume_keeps_the_session_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detach: bool,
+) -> None:
+    mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
+    mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
+    _host_exited(mgr, monkeypatch, client)
+    entered, release, relaunched = _resume_waits_for_a_stop(mgr, monkeypatch)
+
+    await asyncio.gather(
+        mgr.refresh_host_reapable(),
+        _stop_while_resume_waits(mgr, entered, release, detach=detach),
+    )
+    await mgr.refresh_host_reapable()  # nor does a later heartbeat resume it
+
+    assert relaunched == [] and session.status is SessionStatus.STOPPED
+    assert mgr._db.count_pending_prompts("s1") == 1
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+@_STOPS
+@pytest.mark.parametrize("queued", [False, True], ids=["implicit resume", "queued kick"])
+async def test_a_stop_landing_before_a_prompts_resume_keeps_the_session_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, detach: bool,
+) -> None:
+    mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
+    _host_exited(mgr, monkeypatch, client)
+    if queued:  # a dormant session with a backlog: a new prompt queues; its kick resumes
+        await mgr.stop_session("s1")
+        mgr._db.enqueue_prompt("s1", "earlier follow-up", time.time())
+        assert session.status is SessionStatus.STOPPED
+    ran = _record_prompts(mgr, monkeypatch)
+    entered, release, relaunched = _resume_waits_for_a_stop(mgr, monkeypatch)
+    submit = mgr.submit_or_queue_prompt if queued else mgr.submit_prompt
+
+    admission = asyncio.ensure_future(submit("s1", "follow-up"))
+    await _stop_while_resume_waits(mgr, entered, release, detach=detach)
+
+    if queued:
+        assert (await admission)["queued"] is True
+        assert mgr._db.count_pending_prompts("s1") == 2
+    else:
+        with pytest.raises(ValueError, match="stopping, not idle|superseded"):
+            await admission
+    assert relaunched == [] and ran == [] and session.status is SessionStatus.STOPPED
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_resume_pin_binds_only_the_task_that_set_it() -> None:
+    from agent_bridge import turn_admission
+
+    session = SimpleNamespace(session_id="s1", _teardown_epoch=0, _teardowns=0)
+
+    async def resume_check() -> None:
+        turn_admission.require_resume_epoch(session)
+
+    with turn_admission.resume_epoch(session, 0):
+        session._teardown_epoch = 1  # a teardown began after the decision
+        with pytest.raises(turn_admission.TeardownRacedError):
+            await resume_check()
+        # A task created in the block copies the context, not the pin.
+        await asyncio.create_task(resume_check())
+    await resume_check()  # unpinned once the block exits

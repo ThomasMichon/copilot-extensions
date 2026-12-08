@@ -14,6 +14,7 @@ from .session_host_recovery_outcomes import capture_launch_handles
 from .session_launch_lock import deadline_scope, end_lock_scope
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
+from .turn_admission import teardown_fence
 from .session_manager import (
     RemoteHostRecoveryPendingError,
     Session,
@@ -442,6 +443,9 @@ class _SessionLifecycleMixin:
             try:
                 if exact:
                     await before_deadline(locks.enter_async_context(session._turn_start_lock))
+                # Fenced before the lifecycle wait: an admission holding only
+                # the turn-start lock re-checks after each await and refuses.
+                locks.enter_context(teardown_fence(session))
                 await before_deadline(locks.enter_async_context(session._lifecycle_lock))
             except (TimeoutError, asyncio.TimeoutError) as exc:
                 if exact:
@@ -606,7 +610,7 @@ class _SessionLifecycleMixin:
             return
         # The session launch lock is held for the whole end and taken before
         # CodeSpace ownership or the executor (the documented lock order).
-        async with end_lock_scope(session):
+        async with teardown_fence(session), end_lock_scope(session):
             if self._sessions.get(session_id) is not session:
                 return
             if (
@@ -680,7 +684,7 @@ class _SessionLifecycleMixin:
         # The whole end holds the session's launch lock (reusing an
         # end_session caller's hold), so no launch is indexed for it here
         # during any await below; the retirement commit is its one fence.
-        async with end_lock_scope(session):
+        async with teardown_fence(session), end_lock_scope(session):
             if self._sessions.get(session_id) is not session:
                 raise KeyError(f"Session {session_id} not found")
             await self._end_session_launch_locked(session)

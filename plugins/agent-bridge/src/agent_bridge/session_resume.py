@@ -23,6 +23,7 @@ from .owned_workspace import (
 )
 from .startup_progress import lifecycle_lock, observed, phase
 from .transport import SpawnTarget
+from .turn_admission import require_resume_epoch, teardown_fence
 from .privileged_plugins import CONTEXT_KEY, PrivilegedLaunchRefused, relay_agent, start_client
 from .session_manager import (
     _MAX_RESUME_ROUNDS,
@@ -255,6 +256,7 @@ class _SessionResumeMixin:
                     await self._drain_pending_prompts(resumed)
                 return resumed
             async with session._lifecycle_lock:
+                require_resume_epoch(session)
                 if session.status != SessionStatus.STOPPED or not session.acp_session_id:
                     raise ValueError("Remote resume requires a stopped durable session")
                 resumed = await connect_remote_session(
@@ -267,6 +269,7 @@ class _SessionResumeMixin:
             return resumed
 
         async with lifecycle_lock(session._lifecycle_lock):
+            require_resume_epoch(session)
             if recovery_operation is not None:
                 recovery_operation.require_current()
             await require_session_hosting(self, session, operation="resume", fence=hosting_fence)
@@ -891,7 +894,7 @@ class _SessionResumeMixin:
                 f"Session {session_id} has no ACP session ID -- cannot resync"
             )
 
-        async with session._lifecycle_lock:
+        async with session._lifecycle_lock, teardown_fence(session):
             from .hosting_policy import require_session_hosting
 
             await require_session_hosting(self, session, operation="resync", fence=hosting_fence)

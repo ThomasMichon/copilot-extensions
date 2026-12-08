@@ -3199,6 +3199,8 @@ def test_background_recovery_backoff_caps() -> None:
         _background_recovery_backoff_seconds(n)
         for n in range(1, 7)
     ] == [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+    # A float power overflows past 2**1023: a long failure run stays at the cap.
+    assert _background_recovery_backoff_seconds(5_000) == 300.0
 
 
 @pytest.mark.asyncio

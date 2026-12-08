@@ -38,7 +38,8 @@ def _background_recovery_backoff_seconds(failures: int) -> float:
         return 0.0
     return min(
         _BACKGROUND_RECOVERY_BACKOFF_MAX_S,
-        _BACKGROUND_RECOVERY_BACKOFF_BASE_S * (2 ** (failures - 1)),
+        # Capped before the power: the max is reached long before 2**16.
+        _BACKGROUND_RECOVERY_BACKOFF_BASE_S * (2 ** min(failures - 1, 16)),
     )
 
 
