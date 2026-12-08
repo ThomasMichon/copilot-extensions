@@ -20,6 +20,7 @@ from ._manager_capability_helpers import (
     Reply,
     default_policy,
     install,
+    ownership_reply,
 )
 
 
@@ -154,7 +155,7 @@ def test_failed_or_malformed_probe_never_falls_back(
 
 
 @pytest.mark.parametrize("case", [
-    "wrong-root", "relative-root", "invalid-policy", "unexpected-field",
+    "wrong-root", "relative-root", "invalid-policy", "missing-policy",
     "claimed-owner", "user-disabled", "provenance", "duplicate-policy",
 ])
 def test_guarded_ownership_reply_must_agree_with_absent_policy(
@@ -176,15 +177,69 @@ def test_guarded_ownership_reply_must_agree_with_absent_policy(
         policy["user_disabled"] = True
     elif case == "provenance":
         policy["provenance"] = "user"
-    text = json.dumps({"root": root, "policy": policy})
-    if case == "unexpected-field":
-        text = text[:-1] + ', "unexpected": true}'
-    elif case == "duplicate-policy":
+    reply = {**ownership_reply(selected.root), "root": root, "policy": policy}
+    if case == "missing-policy":
+        del reply["policy"]
+    text = json.dumps(reply)
+    if case == "duplicate-policy":
         text = text.replace('"version": 1', '"version": 1, "version": 1')
     runner = ProtocolRunner(selected, CURRENT_HELP)
     runner.replies[("automatic-updates", "ownership", "--json")] = Reply(stdout=text)
     with pytest.raises(capability.ManagerCapabilityRefused, match="ownership reply refused"):
         capability.negotiate_manager_capability(runner=runner, home=manager_home)
+    assert len(runner.calls) == 3
+
+
+@pytest.mark.parametrize("change", [
+    {"schema": "unknown"}, {"version": True}, {"version": "1"}, {"version": 2},
+    {"capabilities": None}, {"capabilities": "ownership-v1"},
+    {"capabilities": ["ownership-v1"]},
+    {"capabilities": ["automatic-trigger-receiver-v1"]},
+    {"capabilities": ["ownership-v1", "automatic-trigger-receiver-v1", False]},
+    {"capabilities": ["ownership-v1", "automatic-trigger-receiver-v1", ""]},
+    {"automatic_triggers": None}, {"automatic_triggers": "legacy-agent-machines"},
+    {"automatic_triggers": ["manager"]}, {"automatic_triggers": ["legacy-agent-machines", []]},
+])
+def test_guarded_protocol_requires_the_versioned_receiving_capability(
+    manager_home: Path, change: dict[str, object],
+) -> None:
+    install(manager_home, retained=True)
+    selected = manager_selection.read_manager_selection(manager_home)
+    runner = ProtocolRunner(selected, CURRENT_HELP)
+    runner.replies[("automatic-updates", "ownership", "--json")] = Reply(
+        stdout=json.dumps({**ownership_reply(selected.root), **change}),
+    )
+    with pytest.raises(capability.ManagerCapabilityRefused, match="ownership reply refused"):
+        capability.negotiate_manager_capability(runner=runner, home=manager_home)
+    assert runner.calls == [
+        ["--version"], ["--help"], ["automatic-updates", "ownership", "--json"],
+    ]
+
+
+def test_unversioned_ownership_is_not_positive_receiver_support(manager_home: Path) -> None:
+    install(manager_home, retained=True)
+    selected = manager_selection.read_manager_selection(manager_home)
+    runner = ProtocolRunner(selected, CURRENT_HELP)
+    runner.replies[("automatic-updates", "ownership", "--json")] = Reply(
+        stdout=json.dumps({"root": str(selected.root), "policy": default_policy()}),
+    )
+    with pytest.raises(capability.ManagerCapabilityRefused, match="ownership reply refused"):
+        capability.negotiate_manager_capability(runner=runner, home=manager_home)
+    assert len(runner.calls) == 3
+
+
+def test_additive_observation_fields_and_unknown_capabilities_are_compatible(
+    manager_home: Path,
+) -> None:
+    install(manager_home, retained=True)
+    selected = manager_selection.read_manager_selection(manager_home)
+    runner = ProtocolRunner(selected, CURRENT_HELP)
+    reply = ownership_reply(selected.root)
+    reply["future_property"] = {"ignored": True}
+    reply["capabilities"].append("future-observation-v2")
+    reply["automatic_triggers"].append("future-trigger")
+    runner.replies[("automatic-updates", "ownership", "--json")] = Reply(stdout=json.dumps(reply))
+    assert capability.negotiate_manager_capability(runner=runner, home=manager_home).mode == "guarded"
     assert len(runner.calls) == 3
 
 
@@ -262,4 +317,4 @@ def test_current_source_global_help_remains_a_known_protocol() -> None:
         value = ast.literal_eval(call.args[0]) if call.args else ""
         assert isinstance(value, str)
         lines.append(value)
-    assert capability._help_protocol("\n".join(lines) + "\n") == "legacy"
+    assert capability._help_protocol("\n".join(lines) + "\n") == "guarded"

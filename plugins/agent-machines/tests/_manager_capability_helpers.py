@@ -47,6 +47,17 @@ def default_policy() -> dict[str, Any]:
     }
 
 
+def ownership_reply(root: Path) -> dict[str, Any]:
+    return {
+        "schema": "copilot-extensions.automatic-update-observation",
+        "version": 1,
+        "capabilities": ["ownership-v1", "automatic-trigger-receiver-v1", "unattended-receiver-v1"],
+        "automatic_triggers": ["manager", "external", "legacy-agent-machines"],
+        "root": str(root),
+        "policy": default_policy(),
+    }
+
+
 def install(home: Path, *, retained: bool) -> Path:
     root = home / ".worktree-manager"
     slot = root / "versions/1.2.3"
@@ -127,6 +138,4 @@ class ProtocolRunner:
             return Reply(stdout=f"worktree-manager {self.selection.version}\n")
         if args == ["--help"]:
             return Reply(stdout=self.help_text)
-        return Reply(stdout=json.dumps({
-            "root": str(self.selection.root), "policy": default_policy(),
-        }))
+        return Reply(stdout=json.dumps(ownership_reply(self.selection.root)))

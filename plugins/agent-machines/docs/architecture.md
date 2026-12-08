@@ -682,9 +682,17 @@ Known legacy global help and the three-/four-row durable-update help are
 recognized independently of package-version ordering. Version output must
 agree with the selected installation. All relevant command headings are counted
 before shape validation, including bare or differently indented duplicates.
-Guarded support additionally requires
-a fixed retained invocation and a complete version-1 ownership reply naming
-that standard root and its default disabled policy. Any explicit local policy
+The automatic-update help row is a discovery hint, not proof of receiver
+semantics. Guarded support additionally requires a fixed retained invocation
+and a `copilot-extensions.automatic-update-observation`, version-1 reply declaring
+`ownership-v1`, `automatic-trigger-receiver-v1` and the `legacy-agent-machines`
+trigger, naming that standard root and its complete default disabled policy.
+Unknown additive observation fields, capability names and trigger names are
+tolerated; malformed required fields or an unsupported version are not.
+The older unversioned root/policy shape does not establish receiver support.
+The [Manager observation contract](../../../worktree-manager/docs/automatic-update-provider.md#public-read-only-observation)
+owns the provider's JSON and exit semantics.
+Any explicit local policy
 supersedes standalone observation. Failed, malformed, oversized or ambiguous
 replies are refusals, never evidence to retry an older command form.
 Selection and local policy are rechecked around each probe. Each runner call
@@ -696,6 +704,11 @@ it holds no generation lease and grants no update authority. Later integration
 still needs the existing effect owner's admission, concurrency and no-replay
 rules. Focused inert-file/fake-protocol tests qualify this observer, not native
 Manager execution, installed maintenance or the eventual update transaction.
+Known old providers without the discovery heading retain the legacy baseline;
+a provider rollback without needed receiver metadata refuses before effects,
+with no fallback from a failed probe. This consumer observation expansion adds
+no execution caller or process: its existing ownership probe carries both
+policy and capability evidence.
 
 ## Requirement-package schema
 
