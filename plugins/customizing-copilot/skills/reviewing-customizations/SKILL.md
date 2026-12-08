@@ -185,11 +185,12 @@ python3 <skill-dir>/scripts/scan-customizations.py <repo-root> \
 It counts Unicode characters, UTF-8 bytes, words, and estimated tokens using the
 fixed heuristic `ceil(Unicode characters / 4)`. It separates always-loaded repo
 instructions, nested/conditional `AGENTS.md`, standard personal Copilot
-instructions, `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` payloads, enabled skill/agent
-frontmatter metadata upper bounds, `additionalContext`-capable command-hook
-registrations, prompt-hook registrations, and other hook registrations. Dynamic
-payload size remains unknown by default; prompt-hook payloads are reported
-separately and are not counted as `additionalContext`.
+instructions, `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` payloads, the bodies of enabled
+plugins' always-applied rules (`rules/*.mdc` with `alwaysApply: true`), enabled
+skill/agent frontmatter metadata upper bounds, `additionalContext`-capable
+command-hook registrations, prompt-hook registrations, and other hook
+registrations. Dynamic payload size remains unknown by default; prompt-hook
+payloads are reported separately and are not counted as `additionalContext`.
 JSON output includes a stable `context_budget` object. These counts never assert
 model admission; selective reads and native/runtime admission remain unknown.
 

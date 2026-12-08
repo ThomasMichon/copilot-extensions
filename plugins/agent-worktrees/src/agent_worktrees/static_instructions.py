@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import stat
+import subprocess
 import time
 import unicodedata
 
@@ -25,6 +26,7 @@ _MAX_EXCLUDE_BYTES = 2 * 1024 * 1024
 _MAX_POINTER_BYTES = 4096
 _REPARSE_POINT = 0x400
 _GIT_CEILING_S = 15.0
+_EVIDENCE_ATTEMPTS = 3
 _PATHSPEC_ENV = {
     "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
@@ -65,6 +67,13 @@ def _folded(relative: str) -> str:
 
 
 def _git(root: Path, *args: str, deadline: float | None) -> bytes:
+    """Run one bounded Git query.
+
+    When a launch owner runs foreground preparation inside a process group it
+    owns, Git stays in that group so cancelling the owner also stops Git. Only
+    that owner can safely stop the shared group, so a timeout exits instead of
+    returning to the caller.
+    """
     from .git_ops import repository_identity_env
     from .push_timeout import run_bounded
 
@@ -72,10 +81,23 @@ def _git(root: Path, *args: str, deadline: float | None) -> bytes:
         key: value for key, value in repository_identity_env().items()
         if key.upper() not in _PATHSPEC_ENV
     }
-    result = run_bounded(
-        ["git", "-C", str(root), *args], cwd=None, binary=True,
-        timeout=_remaining(deadline, _GIT_CEILING_S), env=env,
+    owned_group = (
+        deadline is None and os.name != "nt"
+        and os.environ.get("WORKTREE_MANAGER_ENGINE_OWNS_PROCESS_GROUP") == "1"
     )
+    try:
+        result = run_bounded(
+            ["git", "-C", str(root), *args], cwd=None, binary=True,
+            timeout=_remaining(deadline, _GIT_CEILING_S), env=env,
+            inherit_process_group=owned_group,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if owned_group:
+            raise SystemExit(
+                "retired instruction cleanup: Git timed out; exiting so the "
+                "process-group owner can stop the remaining processes"
+            ) from exc
+        raise
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"git {args[0]} failed ({result.returncode}): {detail}")
@@ -137,55 +159,98 @@ def _tracked(root: Path, *, deadline: float | None) -> set[str]:
     return {_folded(os.fsdecode(raw)) for raw in output.split(b"\0") if raw}
 
 
-def _sweep(
-    directory: Path, root: Path, tracked: set[str], result: CleanupResult,
+def _index_signature(git_dir: Path) -> tuple[int, int, int, int] | None:
+    """Identify the current index file; Git replaces it whenever it changes."""
+    info = _lstat(git_dir / "index")
+    if info is None:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _collect(
+    directory: Path, root: Path, files: list[Path], directories: list[Path], result: CleanupResult,
     *, deadline: float | None,
-) -> bool:
-    """Remove untracked regular files below *directory*; report whether it emptied."""
-    empty = True
+) -> None:
+    """List regular files and directories below *directory* without changing them.
+
+    Links are skipped, so the walk never leaves the namespace. Directories are
+    listed after their contents, which is the order in which they can be pruned.
+    """
     try:
         with os.scandir(directory) as iterator:
             entries = list(iterator)
     except OSError as exc:
         result.failures.append(f"cannot list {directory.relative_to(root).as_posix()}: {exc.strerror or exc}")
-        return False
+        return
     for entry in entries:
         _remaining(deadline)
         path = Path(entry.path)
-        relative = path.relative_to(root).as_posix()
         try:
             info = entry.stat(follow_symlinks=False)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            result.failures.append(f"cannot inspect {relative}: {exc.strerror or exc}")
-            empty = False
+            result.failures.append(f"cannot inspect {path.relative_to(root).as_posix()}: {exc.strerror or exc}")
             continue
         if _is_link(info):
-            empty = False
             continue
         if stat.S_ISDIR(info.st_mode):
-            if _sweep(path, root, tracked, result, deadline=deadline):
-                try:
-                    path.rmdir()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    empty = False
-            else:
-                empty = False
-        elif stat.S_ISREG(info.st_mode) and _folded(relative) not in tracked:
+            _collect(path, root, files, directories, result, deadline=deadline)
+            directories.append(path)
+        elif stat.S_ISREG(info.st_mode):
+            files.append(path)
+
+
+def _remove_untracked(
+    root: Path, git_dir: Path, candidates: list[Path], result: CleanupResult,
+    *, deadline: float | None,
+) -> None:
+    """Delete the candidates that Git does not track.
+
+    The candidate list is fixed before Git is asked which files it tracks, so a
+    file created later is never deleted. If the index changes during the lookup
+    or the deletions, the remaining candidates are checked again with a new
+    lookup. Each lookup can only remove candidates from the list.
+    """
+    pending = candidates
+    for _attempt in range(_EVIDENCE_ATTEMPTS):
+        before = _index_signature(git_dir)
+        tracked = _tracked(root, deadline=deadline)
+        pending = [path for path in pending if _folded(path.relative_to(root).as_posix()) not in tracked]
+        if _index_signature(git_dir) != before:
+            continue
+        for position, path in enumerate(pending):
+            _remaining(deadline)
+            if _index_signature(git_dir) != before:
+                pending = pending[position:]
+                break
+            info = _lstat(path)
+            if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
+                continue
             try:
                 path.unlink()
                 result.removed += 1
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                result.failures.append(f"cannot remove {relative}: {exc.strerror or exc}")
-                empty = False
+                result.failures.append(f"cannot remove {path.relative_to(root).as_posix()}: {exc.strerror or exc}")
         else:
-            empty = False
-    return empty
+            return
+    result.failures.append(
+        f"the Git index kept changing; left {len(pending)} retired instruction "
+        "copies for a later cleanup"
+    )
+
+
+def _prune(directories: list[Path]) -> None:
+    for directory in directories:
+        info = _lstat(directory)
+        if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            continue
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
 
 
 def _without_rule(content: bytes) -> bytes:
@@ -210,14 +275,15 @@ def _read_exclude(exclude: Path) -> bytes | None:
 def _other_worktree_has_namespace(root: Path, *, deadline: float | None) -> bool:
     """Keep the shared exclude rule while another worktree still has copies."""
     try:
-        listing = _git(root, "worktree", "list", "--porcelain", deadline=deadline)
+        # NUL-separated output keeps paths verbatim; plain porcelain may quote them.
+        listing = _git(root, "worktree", "list", "--porcelain", "-z", deadline=deadline)
     except (OSError, ValueError):
         return True
     own = os.path.normcase(os.path.abspath(root))
-    for line in os.fsdecode(listing).splitlines():
-        if not line.startswith("worktree "):
+    for raw in listing.split(b"\0"):
+        if not raw.startswith(b"worktree "):
             continue
-        path = Path(line[len("worktree "):])
+        path = Path(os.fsdecode(raw[len(b"worktree "):]))
         if os.path.normcase(os.path.abspath(path)) == own:
             continue
         if _namespace_state(path) != "absent":
@@ -271,13 +337,13 @@ def cleanup(root: str | Path, *, deadline: float | None = None) -> CleanupResult
             result.failures.append(f"{NAMESPACE} redirects through a link; left it unchanged")
             return result
         if state == "directory":
-            tracked = _tracked(root, deadline=deadline)
             namespace = root / NAMESPACE
-            if _sweep(namespace, root, tracked, result, deadline=deadline):
-                try:
-                    namespace.rmdir()
-                except OSError:
-                    pass
+            files: list[Path] = []
+            folders: list[Path] = []
+            _collect(namespace, root, files, folders, result, deadline=deadline)
+            if files:
+                _remove_untracked(root, git_dir, files, result, deadline=deadline)
+            _prune([*folders, namespace])
             if _namespace_state(root) != "absent":
                 return result
         exclude = common_dir / "info" / "exclude"

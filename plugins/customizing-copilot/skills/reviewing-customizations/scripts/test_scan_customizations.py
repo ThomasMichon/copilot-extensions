@@ -3216,6 +3216,51 @@ def test_context_budget_counts_static_custom_and_metadata(
     }
 
 
+def test_context_budget_counts_always_applied_plugin_rule_bodies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    plugin = tmp_path / "plugin"
+    rules = plugin / "rules"
+    rules.mkdir(parents=True)
+    body = "Always follow this policy.\n"
+    (rules / "policy.mdc").write_text(
+        f"---\ndescription: 'Policy'\nalwaysApply: true\n---\n{body}",
+        encoding="utf-8", newline="",
+    )
+    (rules / "optional.mdc").write_text(
+        "---\ndescription: 'Optional'\nalwaysApply: false\n---\nOn request only.\n",
+        encoding="utf-8", newline="",
+    )
+    (rules / "notes.md").write_text(
+        "---\nalwaysApply: true\n---\nNot a rule file.\n", encoding="utf-8",
+    )
+    source = scan.PluginSource(skills_root=plugin / "skills", origin="market/x")
+
+    budget = scan.build_context_budget(repo, [source], home=tmp_path / "home")
+
+    static = budget["static_instruction_payloads"]
+    assert static["plugin_always_apply_rule_files"] == [
+        {
+            "path": "<plugin:market/x>/rules/policy.mdc",
+            "characters": len(body),
+            "bytes": len(body.encode("utf-8")),
+            "words": 4,
+            "estimated_tokens": (len(body) + 3) // 4,
+        },
+    ]
+    assert static["totals"]["characters"] == len(body)
+    assert budget["known_totals"]["characters"] == len(body)
+    scan._print_context_budget(budget)
+    row = next(
+        line for line in capsys.readouterr().out.splitlines()
+        if line.startswith("Plugin always-apply rules")
+    )
+    assert row.split()[3:5] == ["1", str(len(body))]
+
+
 def test_metadata_inventory_covers_supported_repo_surfaces(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -3608,6 +3653,7 @@ def test_json_context_budget_shape(tmp_path: Path, capsys: pytest.CaptureFixture
         "repository_conditional_instruction_files",
         "personal_copilot_files",
         "custom_instruction_dir_files",
+        "plugin_always_apply_rule_files",
     }
     totals = payload["context_budget"]["static_instruction_payloads"]["totals"]
     assert totals == {

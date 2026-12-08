@@ -15,6 +15,7 @@ from scan_agents import repo_owned_agent_files
 from scan_plugin_sources import PluginSource, _load_json, _plugin_hook_files
 from scan_skills import split_frontmatter
 from scan_text_files import PRUNE_DIRS
+from troubleshooting_index import always_apply_rules
 
 TOKEN_HEURISTIC_CHARS = 4
 ADDITIONAL_CONTEXT_EVENTS = {
@@ -445,6 +446,16 @@ def capture_dynamic_session_files(
     return file_entries, errors
 
 
+def _plugin_rule_entries(root: Path, plugin_sources: list[PluginSource]) -> list[dict[str, Any]]:
+    """Measure the bodies of always-applied plugin rules; Copilot loads only the body."""
+    entries: list[dict[str, Any]] = []
+    for source in plugin_sources:
+        aliases = ((source.payload_root, f"plugin:{source.origin}"),)
+        for path, body in always_apply_rules(source.payload_root):
+            entries.append({"path": _display_path(path, root, aliases), **_text_metrics(body)})
+    return sorted(entries, key=lambda entry: str(entry["path"]))
+
+
 def build_context_budget(
     root: Path,
     plugin_sources: list[PluginSource] | None = None,
@@ -474,7 +485,10 @@ def build_context_budget(
         aliases=plugin_aliases,
     )
     context_hooks, prompt_hooks, other_hooks = _hook_registrations(root, sources, home)
-    static_entries = repo_always_entries + repo_conditional_entries + personal_entries + custom_entries
+    rule_entries = _plugin_rule_entries(root, sources)
+    static_entries = (
+        repo_always_entries + repo_conditional_entries + personal_entries + custom_entries + rule_entries
+    )
     dynamic_entries: list[dict[str, Any]] = []
     dynamic_errors: list[dict[str, Any]] = []
     if capture_dynamic:
@@ -491,6 +505,7 @@ def build_context_budget(
             "repository_conditional_instruction_files": repo_conditional_entries,
             "personal_copilot_files": personal_entries,
             "custom_instruction_dir_files": custom_entries,
+            "plugin_always_apply_rule_files": rule_entries,
         },
         "metadata_upper_bounds": {
             "totals": _sum_metrics(metadata_entries),
@@ -536,6 +551,7 @@ def _print_context_budget(budget: dict[str, Any]) -> None:
         ("Nested repo instructions", len(static["repository_conditional_instruction_files"]), _sum_metrics(static["repository_conditional_instruction_files"])),
         ("Personal Copilot", len(static["personal_copilot_files"]), _sum_metrics(static["personal_copilot_files"])),
         ("Custom instruction dirs", len(static["custom_instruction_dir_files"]), _sum_metrics(static["custom_instruction_dir_files"])),
+        ("Plugin always-apply rules", len(static["plugin_always_apply_rule_files"]), _sum_metrics(static["plugin_always_apply_rule_files"])),
         ("Metadata upper bound", len(metadata["files"]), metadata["totals"]),
     ):
         print(

@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
+import time
 from typing import Callable, cast
 
 import pytest
@@ -150,7 +152,8 @@ def test_never_follows_links_out_of_the_namespace(tmp_path: Path) -> None:
 
 def test_shared_exclude_rule_waits_for_every_worktree(tmp_path: Path) -> None:
     root = _repo(tmp_path / "repo", commit=True)
-    sibling = tmp_path / "sibling"
+    # Spaces, non-ASCII and (where allowed) quotes make plain porcelain output quote the path.
+    sibling = tmp_path / ("sibling \u00e9 \u00fc" if os.name == "nt" else 'sibling "\u00e9"\t\u00fc')
     _git(root, "worktree", "add", "-q", "--detach", str(sibling))
     rule = f"{si.EXCLUDE_RULE}\n".encode("utf-8")
     _exclude(root).write_bytes(rule)
@@ -164,6 +167,138 @@ def test_shared_exclude_rule_waits_for_every_worktree(tmp_path: Path) -> None:
     second = si.cleanup(sibling)
     assert (second.removed, second.exclude_removed, second.failures) == (1, True, [])
     assert _exclude(root).read_bytes() == b""
+
+
+def test_worktree_listing_reads_nul_separated_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A line break inside a path can only be listed verbatim with -z.
+    sibling = tmp_path / "line\nbreak \u00e9"
+    calls: list[tuple[str, ...]] = []
+
+    def listing(root: Path, *args: str, deadline: float | None) -> bytes:
+        calls.append(args)
+        return (
+            b"worktree " + os.fsencode(str(tmp_path / "repo")) + b"\0HEAD 0\0detached\0\0"
+            + b"worktree " + os.fsencode(str(sibling)) + b"\0HEAD 0\0detached\0\0"
+        )
+
+    states: list[Path] = []
+
+    def namespace_state(path: Path) -> str:
+        states.append(path)
+        return "directory"
+
+    monkeypatch.setattr(si, "_git", listing)
+    monkeypatch.setattr(si, "_namespace_state", namespace_state)
+
+    assert si._other_worktree_has_namespace(tmp_path / "repo", deadline=None) is True
+    assert calls == [("worktree", "list", "--porcelain", "-z")]
+    assert states == [sibling]
+
+
+def test_files_tracked_after_the_listing_are_never_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _repo(tmp_path / "repo", commit=True)
+    namespace = root / si.NAMESPACE
+    stale = _write(namespace / "stale.md")
+    became = _write(namespace / "became.md")
+    late = namespace / "late.md"
+    original = si._tracked
+    lookups = 0
+
+    def tracked(root_path: Path, *, deadline: float | None) -> set[str]:
+        nonlocal lookups
+        lookups += 1
+        result = original(root_path, deadline=deadline)
+        if lookups == 1:
+            # Another process stages files after the first lookup but before deletion.
+            _write(late)
+            _git(root, "add", "-f", "--", str(became), str(late))
+        return result
+
+    monkeypatch.setattr(si, "_tracked", tracked)
+
+    result = si.cleanup(root)
+
+    assert (result.removed, result.failures) == (1, [])
+    assert not stale.exists()
+    assert became.is_file() and late.is_file()
+    assert lookups == 2
+
+
+def test_cleanup_stops_when_the_index_keeps_changing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _repo(tmp_path / "repo", commit=True)
+    copy = _write(root / si.NAMESPACE / "copy.md")
+    original = si._tracked
+
+    def tracked(root_path: Path, *, deadline: float | None) -> set[str]:
+        result = original(root_path, deadline=deadline)
+        readme = root / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "change\n", encoding="utf-8")
+        _git(root, "add", "README.md")
+        return result
+
+    monkeypatch.setattr(si, "_tracked", tracked)
+
+    result = si.cleanup(root)
+
+    assert result.removed == 0 and copy.is_file()
+    assert len(result.failures) == 1 and "index kept changing" in result.failures[0]
+
+
+@pytest.mark.parametrize(
+    ("platform", "owner", "deadline", "inherit"),
+    [
+        ("posix", "1", None, True),
+        ("posix", "1", 60.0, False),
+        ("posix", None, None, False),
+        ("nt", "1", None, False),
+    ],
+)
+def test_git_joins_an_owned_process_group_only_for_unbounded_posix_preparation(
+    monkeypatch: pytest.MonkeyPatch, platform: str, owner: str | None, deadline: float | None, inherit: bool,
+) -> None:
+    from agent_worktrees import git_ops, push_timeout
+
+    seen: list[object] = []
+
+    def run_bounded(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        seen.append(kwargs["inherit_process_group"])
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(push_timeout, "run_bounded", run_bounded)
+    monkeypatch.setattr(git_ops, "repository_identity_env", lambda: {})
+    monkeypatch.setattr(si, "os", SimpleNamespace(name=platform, environ=os.environ))
+    if owner is None:
+        monkeypatch.delenv("WORKTREE_MANAGER_ENGINE_OWNS_PROCESS_GROUP", raising=False)
+    else:
+        monkeypatch.setenv("WORKTREE_MANAGER_ENGINE_OWNS_PROCESS_GROUP", owner)
+    limit = None if deadline is None else time.monotonic() + deadline
+
+    si._git(Path("repo"), "status", deadline=limit)
+
+    assert seen == [inherit]
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_git_timeout_defers_to_the_process_group_owner(
+    monkeypatch: pytest.MonkeyPatch, owned: bool,
+) -> None:
+    from agent_worktrees import git_ops, push_timeout
+
+    def run_bounded(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired(argv, 1.0)
+
+    monkeypatch.setattr(push_timeout, "run_bounded", run_bounded)
+    monkeypatch.setattr(git_ops, "repository_identity_env", lambda: {})
+    monkeypatch.setattr(si, "os", SimpleNamespace(name="posix", environ=os.environ))
+    monkeypatch.setenv("WORKTREE_MANAGER_ENGINE_OWNS_PROCESS_GROUP", "1" if owned else "0")
+
+    expected: type[BaseException] = SystemExit if owned else subprocess.TimeoutExpired
+    with pytest.raises(expected):
+        si._git(Path("repo"), "status", deadline=None)
 
 
 def test_removes_only_retired_publisher_metadata(tmp_path: Path) -> None:

@@ -154,12 +154,12 @@ def _rule_dirs(plugin_root: Path) -> list[Path]:
     return [plugin_root / entry for entry in entries]
 
 
-def _always_apply_rule_bodies(plugin_root: Path) -> list[str]:
-    """Read the body of every always-on plugin rule (``rules/*.mdc`` whose
-    frontmatter sets ``alwaysApply: true``) the plugin ships. A
-    disabled-by-default rule is not ambient, and frontmatter such as the
-    description is not shown as guidance, so neither counts as coverage."""
-    bodies: list[str] = []
+def always_apply_rules(plugin_root: Path) -> list[tuple[Path, str]]:
+    """Return the path and body of every always-on plugin rule
+    (``rules/*.mdc`` whose frontmatter sets ``alwaysApply: true``) the plugin
+    ships. A disabled-by-default rule is not ambient, and frontmatter such as
+    the description is not shown as guidance, so neither is included."""
+    rules: list[tuple[Path, str]] = []
     plugin_root_resolved = plugin_root.resolve()
     for rule_dir in _rule_dirs(plugin_root):
         try:
@@ -180,8 +180,13 @@ def _always_apply_rule_bodies(plugin_root: Path) -> list[str]:
                 continue
             frontmatter, body = parsed
             if any(_ALWAYS_APPLY_TRUE.fullmatch(line) for line in frontmatter):
-                bodies.append(body)
-    return bodies
+                rules.append((rule, body))
+    return rules
+
+
+def _always_apply_rule_bodies(plugin_root: Path) -> list[str]:
+    """Bodies of the plugin's always-on rules; only bodies count as coverage."""
+    return [body for _path, body in always_apply_rules(plugin_root)]
 
 
 def uncovered_categories(plugin_root: Path) -> list[Category]:
