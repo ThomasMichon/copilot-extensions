@@ -567,7 +567,12 @@ runtime command. A competing transaction defers that phase, an owner/disable
 skips it, and invalid policy or unavailable admission reports an error, without
 preventing unrelated surface/resource/module work. Preview does not acquire or
 create a transaction. This closes the secondary installer path after a skipped
-suite update. Ordinary restore without `--maintenance-safe` is unchanged.
+suite update. A runtime-phase deferral makes restore incomplete: its JSON has
+`ok: false` and `deferred: true`, and both text and JSON CLI modes exit `5`.
+Independent resource/module failures retain exit `2` and take precedence over a
+deferral. The sweep propagates exit `5` as deferred without advancing its
+last-success timestamp, including contention arising after a successful suite
+update. Ordinary restore without `--maintenance-safe` is unchanged.
 This neither enrolls an automatic owner nor changes scheduling, manual-update
 admission or incoming installation readiness.
 

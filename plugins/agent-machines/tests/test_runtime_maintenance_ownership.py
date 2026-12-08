@@ -4,15 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import partial
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
 from agent_machines import automatic_update_ownership as ownership
-from agent_machines import reconcile, resources
+from agent_machines import __main__ as cli
+from agent_machines import reconcile, resources, self_update, self_update_state
 from agent_machines.manifest import RequirementPackage, load_package
+from agent_machines.self_update_types import CommandResult
 
 from ._helpers import base_package, write_package
 from .test_self_update_suite import write_policy
@@ -108,6 +112,7 @@ def test_contended_runtime_phase_preserves_other_restore_work(
     assert runtime.calls == [] and not runtime.healthy
     phase = next(item for item in result.resource_results if item.type == "runtime-spot-check")
     assert phase.status == "deferred" and not phase.changed
+    assert result.deferred and not result.ok
     assert (tmp_path / "preserved.txt").read_bytes() == b"preserved\n"
     assert any(item.changed for item in result.surface_results)
 
@@ -189,3 +194,77 @@ def test_unavailable_runtime_admission_preserves_unrelated_restore_work(
     phase = next(item for item in result.resource_results if item.type == "runtime-spot-check")
     assert phase.status == "error" and "admission failed" in phase.detail
     assert (tmp_path / "preserved.txt").read_bytes() == b"preserved\n"
+
+
+def install_cli_inputs(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    selected = package(home)
+    monkeypatch.setattr(cli, "_resolve_machine_identity", lambda args: SimpleNamespace(
+        canonical="box-1", raw="box-1", accepted=("box-1",), warnings=(),
+    ))
+    monkeypatch.setattr(
+        cli, "_collect_reconcile_packages", lambda *args: ([selected], "fixture"),
+    )
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_restore_cli_reports_incomplete_runtime_phase(
+    tmp_path: Path, runtime: RuntimeFixture, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], as_json: bool,
+) -> None:
+    install_cli_inputs(tmp_path, monkeypatch)
+    argv = ["restore", "--apply", "--maintenance-safe"]
+    if as_json:
+        argv.append("--json")
+    with ownership.suite_update_transaction(tmp_path):
+        assert cli.main(argv) == 5
+    output = capsys.readouterr().out
+    if as_json:
+        result = json.loads(output)
+        assert result["deferred"] and not result["ok"]
+    else:
+        assert "runtime-spot-check:suite: deferred" in output
+    assert (tmp_path / "preserved.txt").read_bytes() == b"preserved\n"
+
+
+def test_contention_after_successful_suite_does_not_advance_sweep_success(
+    tmp_path: Path, runtime: RuntimeFixture, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    install_cli_inputs(tmp_path, monkeypatch)
+    monkeypatch.setattr(self_update, "sweep_repo_paths", lambda *args, **kwargs: [])
+    previous = "2026-01-01T00:00:00+00:00"
+    self_update_state.write_status(tmp_path, "sweep", success=previous)
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        if argv[0] == "agent-worktrees":
+            return CommandResult(argv, 0, "suite updated")
+        assert argv[:2] == ["agent-machines", "restore"]
+        with ownership.suite_update_transaction(tmp_path):
+            code = cli.main(argv[1:])
+        output = capsys.readouterr()
+        return CommandResult(argv, code, output.out, output.err)
+
+    result = self_update.run_tier("sweep", opted_in=True, home=tmp_path, runner=runner)
+    assert calls[0][0] == "agent-worktrees" and calls[1][0] == "agent-machines"
+    assert result.status == result.steps[-1].status == "deferred"
+    assert result.success_at is None and runtime.calls == []
+    assert self_update_state.tier_status(tmp_path, "sweep").last_success == previous
+    assert (tmp_path / "preserved.txt").read_bytes() == b"preserved\n"
+
+
+def test_independent_restore_failure_takes_precedence_over_runtime_deferral(
+    tmp_path: Path, runtime: RuntimeFixture, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    install_cli_inputs(tmp_path, monkeypatch)
+    monkeypatch.setattr(resources, "apply_resources", lambda *args, **kwargs: [
+        resources.ResourceResult("file", "failed", False, False, "error", "fixture failure"),
+    ])
+    with ownership.suite_update_transaction(tmp_path):
+        assert cli.main(["restore", "--apply", "--maintenance-safe", "--json"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"] and not result["deferred"]
+    assert any(item["status"] == "deferred" for item in result["resources"])
+    assert runtime.calls == []

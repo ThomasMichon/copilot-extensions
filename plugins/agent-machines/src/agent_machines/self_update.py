@@ -591,7 +591,8 @@ def run_tier(
             steps.append(
                 StepResult(
                     "restore",
-                    "changed" if restore_result.returncode == 0 else "error",
+                    "changed" if restore_result.returncode == 0 else
+                    "deferred" if restore_result.returncode == 5 else "error",
                     restore_result.output or "restored machine state",
                     command=restore_result.argv,
                 )
@@ -599,7 +600,7 @@ def run_tier(
             if restore_result.returncode != 0:
                 return RunResult(
                     tier=tier,
-                    status="error",
+                    status="deferred" if restore_result.returncode == 5 else "error",
                     opted_in=True,
                     detail=restore_result.output or "agent-machines restore failed",
                     lock_reclaimed=lock.reclaimed,
