@@ -64,13 +64,14 @@ def _home(tmp_path: Path, selector: bytes | None = b"new\n", version: str = "1.0
         (suite / "install-footprint").write_bytes(selector)
     (suite / "apps" / "agent-example" / "current-version").write_text(version + "\n")
     (slot / "agent-example.ps1").write_text(
-        "'ROUTED'\n'payload=' + [string]$env:EXAMPLE_PAYLOAD_ROOT\n$args\nexit 31\n",
+        "'ROUTED'\n'payload=' + [string]$env:EXAMPLE_PAYLOAD_ROOT\n$args\n"
+        "'root=' + [string]$env:AGENT_EXAMPLE_HOME\nexit 31\n",
         encoding="utf-8",
     )
     shell = slot / "agent-example.sh"
     shell.write_text(
         '#!/bin/sh\necho ROUTED\necho "payload=${EXAMPLE_PAYLOAD_ROOT:-}"\n'
-        'for a in "$@"; do echo "$a"; done\nexit 31\n',
+        'for a in "$@"; do echo "$a"; done\necho "root=${AGENT_EXAMPLE_HOME:-}"\nexit 31\n',
         encoding="utf-8",
     )
     shell.chmod(0o755)
@@ -119,7 +120,34 @@ def test_selected_new_footprint_routes_to_slot(tmp_path: Path, host: str, select
     generator.process_manifest(manifest, check=False)
     result = _run(manifest, _home(tmp_path, selector), host)
     assert result.returncode == ROUTED_EXIT, result.stdout + result.stderr
-    assert result.stdout.splitlines() == ["ROUTED", "payload=", "first", "two words"]
+    lines = result.stdout.splitlines()
+    assert lines[:4] == ["ROUTED", "payload=", "first", "two words"]
+    assert lines[4].replace("\\", "/").endswith("/.copilot-extensions/apps/agent-example"), lines
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])
+def test_powershell_hand_off_restores_the_root_environment(tmp_path: Path, host: str) -> None:
+    command = _command(host)
+    if not command:
+        pytest.skip(f"{host} unavailable")
+    manifest = _manifest(tmp_path)
+    generator.process_manifest(manifest, check=False)
+    home = _home(tmp_path)
+    launcher = str(manifest.parent / "bin" / "agent-example.ps1").replace("'", "''")
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"AGENT_HOME", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_EXAMPLE_HOME"}
+    }
+    env.update({"HOME": str(home), "USERPROFILE": str(home), "EXAMPLE_NO_PROVISION": "1"})
+    result = subprocess.run(
+        [command, "-NoProfile", "-Command",
+         f"& '{launcher}'; 'exit=' + $LASTEXITCODE; 'after=' + [string]$env:AGENT_EXAMPLE_HOME"],
+        env=env, capture_output=True, text=True, timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    lines = result.stdout.splitlines()
+    assert lines[0] == "ROUTED", result.stdout + result.stderr
+    assert f"exit={ROUTED_EXIT}" in lines and lines[-1] == "after=", lines
 
 
 @pytest.mark.parametrize("host", _hosts())

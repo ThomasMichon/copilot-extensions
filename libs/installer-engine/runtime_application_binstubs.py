@@ -276,6 +276,8 @@ def global_binstubs(
         "echo 'Invalid current application version' >&2; exit 1;; esac\n"
         'case "$version" in ""|*[!0-9A-Za-z._+-]*) '
         "echo 'Invalid current application version' >&2; exit 1;; esac\n"
+        f'{root_environment}=$root\n'
+        f"export {root_environment}\n"
         f'exec "$root/versions/$version/{command}.sh" "$@"\n'
     )
     return {
@@ -288,7 +290,13 @@ def global_binstubs(
             "$version = [IO.File]::ReadAllText((Join-Path $root 'current-version')).Trim()\n"
             "if ($version -notmatch '^[0-9][0-9A-Za-z._+-]*$') { throw 'Invalid current application version' }\n"
             "$slot = Join-Path (Join-Path $root 'versions') $version\n"
-            f"& (Join-Path $slot '{windows_command}.ps1') @args\n"
+            f"$priorRoot = $env:{root_environment}\n"
+            f"$env:{root_environment} = $root\n"
+            "try {\n"
+            f"    & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "} finally {\n"
+            f"    $env:{root_environment} = $priorRoot\n"
+            "}\n"
             "exit $LASTEXITCODE\n"
         ),
         name + ".cmd": (

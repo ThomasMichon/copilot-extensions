@@ -82,7 +82,13 @@ if ($_appRoute) {
         )
     }
 <<CLEAR_PAYLOAD_ENV>>    $ErrorActionPreference = 'Continue'
-<<INVOKE>>    exit $LASTEXITCODE
+    $_appPriorRoot = $env:<<ROOT_ENV>>
+    $env:<<ROOT_ENV>> = $_appRoot
+    try {
+<<INVOKE>>    } finally {
+        $env:<<ROOT_ENV>> = $_appPriorRoot
+    }
+    exit $LASTEXITCODE
 }
 
 """
@@ -128,7 +134,9 @@ if [ -n "$_app_route" ]; then
         printf '::boot-trace:: plugin=%s phase=app-route t=%s path=%s\n' \
             "$_plugin" "$(_boot_trace_ms)" "$_app_route" >&2
     fi
-<<CLEAR_PAYLOAD_ENV>>    exec "$_app_route" "$@"
+<<CLEAR_PAYLOAD_ENV>>    <<ROOT_ENV>>="$_app_root"
+    export <<ROOT_ENV>>
+    exec "$_app_route" "$@"
 fi
 
 """
@@ -169,13 +177,13 @@ def _app_route(data: dict[str, Any], *, powershell: bool) -> str:
             if payload_env else ""
         )
         invoke = (
-            "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
-            "        (Get-Variable input -ValueOnly) | & $_appRoute @args\n"
-            "    } else {\n"
-            "        & $_appRoute @args\n"
-            "    }\n"
+            "        if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            "            (Get-Variable input -ValueOnly) | & $_appRoute @args\n"
+            "        } else {\n"
+            "            & $_appRoute @args\n"
+            "        }\n"
             if data.get("powershellPipelineInput")
-            else "    & $_appRoute @args\n"
+            else "        & $_appRoute @args\n"
         )
         block = _APP_ROUTE_POWERSHELL
     else:

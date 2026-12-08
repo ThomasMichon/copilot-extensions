@@ -2134,7 +2134,8 @@ def application(
             "        (root / 'started.json').write_text('started')\n"
             "    if '--unicode-output' in sys.argv:\n"
             "        print('\\u2192\\u03b1')\n"
-            "    print(json.dumps({'args': sys.argv[1:], 'cwd': os.getcwd(), 'prefix': sys.prefix}))\n"
+            "    print(json.dumps({'args': sys.argv[1:], 'cwd': os.getcwd(), 'prefix': sys.prefix,\n"
+            "                      'home': os.environ.get('FIXTURE_APP_HOME')}))\n"
             "    return 17 if '--fail' in sys.argv else 0\n"
             "if __name__ == '__main__':\n"
             "    raise SystemExit(cli())\n"
@@ -3224,7 +3225,9 @@ def test_global_uses_nested_home_relative_root(application: tuple[Path, Path, Pa
     environment["UV_PYTHON"] = sys.executable
     result = invoke(globals_root / ("fixture-app" + extension), ["--fail"], caller, environment)
     assert result.returncode == 17, result.stderr
-    assert Path(json.loads(result.stdout)["prefix"]).samefile(copied / ".venv")
+    facts = json.loads(result.stdout)
+    assert Path(facts["prefix"]).samefile(copied / ".venv")
+    assert facts["home"] and Path(facts["home"]).samefile(nested)
 
 
 @pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])

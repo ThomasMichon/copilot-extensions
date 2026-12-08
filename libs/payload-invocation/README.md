@@ -143,7 +143,9 @@ are unset or name the default home and app root; no
 under `apps/`; and the slot launcher exists. Any other state, including a
 read error, falls through to the unchanged legacy path, so removing the
 selector file rolls launchers back. The hand-off clears `payloadRootEnv`,
-preserves arguments and exit status, and forwards PowerShell object input
+binds the app's root variable to the app root (a PowerShell hand-off restores
+the caller's prior value afterwards), preserves arguments and exit status, and
+forwards PowerShell object input
 when `powershellPipelineInput` is set. `protectedConnectivity: true` opts a
 payload out of the hand-off; `agent-ssh` uses it so SSH access never depends
 on a footprint migration.
