@@ -101,6 +101,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, is_dataclass, replace
@@ -250,7 +251,9 @@ def _exited(pid: int, token: str | None) -> bool:
     return not lock_data_is_live(data)
 
 
-def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
+def _kill_pinned(
+    pins: list[tuple[int, str | None]], group: tuple[int, str] | None = None,
+) -> bool:
     """Force-kill each still-recorded process in order; whether all have exited.
 
     Blocking (a signal, then up to 0.5 s of exit polling), so a launch-bound
@@ -264,10 +267,23 @@ def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
     the signal; that window is the same one ``kill(2)`` always has. A signal
     that fails (a refused ``taskkill`` or ``EPERM``) is caught by the exit
     check, never trusted.
+
+    ``group`` -- the process group a pinned Host leads, as its pid and start
+    token -- is force-killed first, while its leader still proves it
+    (:func:`~agent_bridge.procgroup.kill_pinned_group`), and must then be seen
+    empty too: the child's tool and MCP descendants run there, and only Linux
+    finds them by parentage (Windows kills them with the Host's kill-on-close
+    job). Elsewhere a launch without a group is never confirmed gone.
     """
     from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
     from zdd.diagnostics import process_start_time
 
+    from .hosted_cleanup_pending import group_gone
+    from .hosted_transport_launch import _reap_original_host
+    from .procgroup import kill_pinned_group
+
+    if group is not None:
+        kill_pinned_group(*group)
     watched: list[tuple[int, str | None]] = []
     for pid, token in pins:
         if not pid:
@@ -282,8 +298,12 @@ def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
         # Clear the zombie a host we parented leaves behind.
         reap_zombie(pid)
     for _ in range(25):
-        if all(_exited(pid, token) for pid, token in watched):
-            return True
+        if group is not None:
+            _reap_original_host(*group)  # a zombie leader keeps its group alive
+        if all(_exited(pid, token) for pid, token in watched) and (
+            group is None or group_gone(*group)
+        ):
+            return group is not None or sys.platform == "win32" or sys.platform == "linux"
         time.sleep(0.02)
     return False
 
@@ -935,7 +955,7 @@ def _stop_local_launch(rec: Any) -> bool:
     """
     if is_hosted_transport(rec):
         return retire_hosted_record(rec, grace=0.0 if is_retiring(rec) else None).gone
-    return _kill_pinned(_pins(rec))
+    return _kill_pinned(_pins(rec), _group(rec))
 
 
 def _on_event_loop() -> bool:
@@ -955,3 +975,16 @@ def _pins(rec: Any) -> list[tuple[int, str | None]]:
         (rec.host_pid, extra.get("host_process_start")),
     ]
 
+
+def _group(rec: Any) -> tuple[int, str] | None:
+    """The process group ``rec``'s Host leads, by its pid and start token.
+
+    A record from before group leadership was recorded is taken as a leader:
+    a Session Host leads its own group outside contained tests, and the
+    group's identity is checked before it is signalled.
+    """
+    extra = getattr(rec, "extra", None) or {}
+    start = extra.get("host_process_start")
+    if sys.platform == "win32" or not start or extra.get("host_group_leader") is False:
+        return None
+    return int(rec.host_pid), str(start)

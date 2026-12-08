@@ -48,6 +48,27 @@ def safe_killpg(pid: int, sig: int) -> bool:
     return True
 
 
+def kill_pinned_group(pgid: int, leader_start: str) -> None:
+    """SIGKILL the process group a pinned Session Host leads, only while it is that Host.
+
+    The group is signalled only while ``pgid`` still names the process whose
+    start-time token is ``leader_start``; a pid that is gone, names another
+    process or cannot be identified is left alone, as is this process' own
+    group. Best effort: the caller confirms the group empty
+    (:func:`agent_bridge.hosted_cleanup_pending.group_gone`).
+    """
+    if sys.platform == "win32" or pgid <= 1 or pgid == os.getpgrp():
+        return
+    import signal
+
+    from zdd.diagnostics import process_start_time
+
+    if process_start_time(pgid) != leader_start:
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
 async def terminate_windows_tree(
     proc: Any, *, grace: float = 3.0, kill_timeout: float = 5.0,
 ) -> None:

@@ -12,18 +12,21 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
+from typing import NoReturn
 
 import pytest
 
-from agent_bridge.procgroup import safe_killpg
+from agent_bridge.procgroup import kill_pinned_group, safe_killpg
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(os, "getpgid") or not hasattr(os, "killpg"),
-    reason="POSIX process group APIs are not available on this platform",
-)
+if sys.platform == "win32":
+    pytest.skip(
+        "POSIX process group APIs are not available on this platform",
+        allow_module_level=True,
+    )
 
 
-def test_safe_killpg_refuses_own_group(monkeypatch):
+def test_safe_killpg_refuses_own_group(monkeypatch: pytest.MonkeyPatch) -> None:
     """If the child shares our process group, no group signal is sent."""
     own_pgid = os.getpgid(0)
     killed: list[tuple[int, int]] = []
@@ -38,7 +41,7 @@ def test_safe_killpg_refuses_own_group(monkeypatch):
     assert killed == []  # never signaled our own group
 
 
-def test_safe_killpg_signals_foreign_group(monkeypatch):
+def test_safe_killpg_signals_foreign_group(monkeypatch: pytest.MonkeyPatch) -> None:
     """A child in its own group is signaled normally."""
     own_pgid = os.getpgid(0)
     child_pgid = own_pgid + 4321  # any group that is not ours
@@ -56,9 +59,9 @@ def test_safe_killpg_signals_foreign_group(monkeypatch):
     assert killed == [(child_pgid, signal.SIGTERM)]
 
 
-def test_safe_killpg_handles_dead_pid(monkeypatch):
+def test_safe_killpg_handles_dead_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     """A vanished pid is reported as not-signaled rather than raising."""
-    def _boom(pid):
+    def _boom(pid: int) -> NoReturn:
         raise ProcessLookupError
 
     monkeypatch.setattr(os, "getpgid", _boom)
@@ -68,3 +71,25 @@ def test_safe_killpg_handles_dead_pid(monkeypatch):
     )
 
     assert safe_killpg(4242, signal.SIGTERM) is False
+
+
+@pytest.mark.parametrize(
+    ("pgid", "token", "signalled"),
+    [
+        (4242, "tok", True), (4242, "another-process", False),
+        (1, "tok", False), (None, "tok", False),
+    ],
+    ids=["pinned-leader", "reused-pid", "init", "own-group"],
+)
+def test_kill_pinned_group_signals_only_the_group_its_pinned_leader_leads(
+    monkeypatch: pytest.MonkeyPatch, pgid: int | None, token: str, signalled: bool,
+) -> None:
+    """4845486989: a group is force-killed only while its leader proves it."""
+    pgid = os.getpgrp() if pgid is None else pgid
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda group, sig: killed.append((group, sig)))
+    monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda _pid: "tok")
+
+    kill_pinned_group(pgid, token)
+
+    assert killed == ([(pgid, signal.SIGKILL)] if signalled else [])

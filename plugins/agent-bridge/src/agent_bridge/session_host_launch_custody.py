@@ -20,6 +20,7 @@ class _SessionHostLaunchCustodyMixin:
         self = cast("SessionManager", self)
         from . import __version__
         from .session_host.host_index import HostRecord
+        from .session_host.pinned_host import PinnedSpawnedHost
         from zdd.diagnostics import process_start_time
 
         if self._host_index is not None:
@@ -42,6 +43,9 @@ class _SessionHostLaunchCustodyMixin:
                     **({
                         "host_process_start": process_start_time(spawned.host_pid),
                         "child_process_start": process_start_time(spawned.child_pid),
+                        # Whether the Host leads the group its child tree runs in.
+                        **({"host_group_leader": spawned.host_group_leader}
+                           if isinstance(spawned, PinnedSpawnedHost) else {}),
                     } if spawned.boundary == "local" else {}),
                     # A hosted transport's pinned identities and stderr log.
                     **(extra or {}),
@@ -211,14 +215,16 @@ async def _reap_unindexed_local_launch(spawned: Any) -> tuple[bool, bool]:
 
     A ``TERMINATE`` over the socket reaps only the child: a Host outlives it
     and the closed front, and nothing indexed will ever reap it. Each process
-    is signalled only by its creation pin (:func:`_kill_pinned`); a launch
+    is signalled only by its creation pin (:func:`_kill_pinned`), as is the
+    process group a Host that leads one runs the child's tools in; a launch
     with no pins is left to that ``TERMINATE``, as before. The kill holds a
     cancellation until it returns, so the caller can finish and re-raise it.
     """
     from .session_host.pinned_host import pinned_identities
     from .session_host_launch_fence import _kill_pinned, off_loop_outcome
 
-    host_start, child_start, _ = pinned_identities(spawned)
+    host_start, child_start, group_leader = pinned_identities(spawned)
+    group = (int(spawned.host_pid), str(host_start)) if group_leader and host_start else None
     pins: list[tuple[int, str | None]] = [
         (int(pid), str(token))
         for pid, token in ((spawned.child_pid, child_start), (spawned.host_pid, host_start))
@@ -226,6 +232,6 @@ async def _reap_unindexed_local_launch(spawned: Any) -> tuple[bool, bool]:
     ]
     if not pins:
         return True, False
-    work, interrupted = await off_loop_outcome(functools.partial(_kill_pinned, pins))
+    work, interrupted = await off_loop_outcome(functools.partial(_kill_pinned, pins, group))
     gone = not work.cancelled() and work.exception() is None and bool(work.result())
     return gone, interrupted
