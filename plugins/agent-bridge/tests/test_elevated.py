@@ -141,6 +141,9 @@ def _stub_start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     """
     state = {"up": False}
     monkeypatch.setattr(elevated, "is_up", lambda *a, **k: state["up"])
+    monkeypatch.setattr(
+        elevated, "_health_state", lambda *a, **k: "up" if state["up"] else "down",
+    )
     monkeypatch.setattr(elevated, "discovered_port", lambda *a, **k: 55555)
     monkeypatch.setattr(elevated, "read_token", lambda: "subtok")
     monkeypatch.setattr(elevated, "_seed_config", lambda port: tmp_path)
@@ -234,6 +237,7 @@ def test_ensure_running_seeds_dynamic_port(monkeypatch: pytest.MonkeyPatch, tmp_
     seen: dict[str, Any] = {}
     state = {"up": False}
     monkeypatch.setattr(elevated, "is_up", lambda *a, **k: state["up"])
+    monkeypatch.setattr(elevated, "_health_state", lambda *a, **k: "down")
     monkeypatch.setattr(elevated, "discovered_port", lambda *a, **k: 55001)
     monkeypatch.setattr(elevated, "read_token", lambda: "subtok")
     monkeypatch.setattr(
@@ -283,6 +287,189 @@ def test_ensure_running_reregisters_stale_non_headless_task(monkeypatch: pytest.
     assert tok == "subtok"
     # Re-register (no bare /run of the stale task); stale instance ended first.
     assert order == ["end", "elevated"]
+
+
+def _flip_up_on_poll(state: dict[str, bool], after: int = 1) -> Any:
+    """is_up stub: down for the first ``after`` calls, then up."""
+    calls = {"n": 0}
+
+    def _is_up(*_a: Any, **_k: Any) -> bool:
+        calls["n"] += 1
+        if calls["n"] > after:
+            state["up"] = True
+        return state["up"]
+
+    return _is_up
+
+
+def test_ensure_running_never_ends_a_busy_daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # A daemon that accepts the connection but answers /health slowly is alive:
+    # ending it would restart a slow startup from zero (restart cascade).
+    state = _stub_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(elevated, "is_up", _flip_up_on_poll(state))
+    monkeypatch.setattr(elevated, "_health_state", lambda *a, **k: "busy")
+    monkeypatch.setattr(elevated, "_task_registered", lambda: True)
+    order: list[str] = []
+    monkeypatch.setattr(elevated, "_end_task", lambda: _record(order, "end"))
+    monkeypatch.setattr(elevated, "_run_task", lambda: _record(order, "run"))
+    monkeypatch.setattr(elevated, "_run_elevated", lambda s: _record(order, "elevated"))
+    assert elevated.ensure_running(wait=5.0) == "subtok"
+    assert order == []
+
+
+def test_ensure_running_waits_for_launch_still_starting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Nothing listens yet, but our last launch is inside its startup grace and
+    # the task is still running: wait for it instead of /end + /run.
+    state = _stub_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(elevated, "is_up", _flip_up_on_poll(state))
+    monkeypatch.setattr(elevated, "_task_registered", lambda: True)
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Running", None))
+    elevated._record_launch()
+    order: list[str] = []
+    monkeypatch.setattr(elevated, "_end_task", lambda: _record(order, "end"))
+    monkeypatch.setattr(elevated, "_run_task", lambda: _record(order, "run"))
+    assert elevated.ensure_running(wait=5.0) == "subtok"
+    assert order == []
+
+
+@pytest.mark.parametrize("reason", ["grace-expired", "task-not-running", "already-published"])
+def test_ensure_running_restarts_when_launch_is_not_starting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reason: str,
+) -> None:
+    import json as _json
+    import os as _os
+    import time as _time
+
+    state = _stub_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(elevated, "_task_registered", lambda: True)
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Running", None))
+    ed = elevated.elevated_dir()
+    now = _time.time()
+    launched = now - 10
+    if reason == "grace-expired":
+        launched = now - elevated._DEFAULT_STARTUP_GRACE_SECONDS - 10
+    elif reason == "task-not-running":
+        # The task ran after our stamp and has exited.
+        monkeypatch.setattr(elevated, "_task_state", lambda: ("Ready", now))
+    else:
+        (ed / "active.json").write_text("{}")
+        _os.utime(ed / "active.json", (now, now))
+    (ed / elevated._LAUNCH_STAMP).write_text(_json.dumps({"launched_at": launched}))
+    order: list[str] = []
+    monkeypatch.setattr(elevated, "_end_task", lambda: _record(order, "end"))
+
+    def _run() -> Any:
+        order.append("run")
+        state["up"] = True
+        return 0
+
+    monkeypatch.setattr(elevated, "_run_task", _run)
+    assert elevated.ensure_running(wait=2.0) == "subtok"
+    assert order == ["end", "run"]
+
+
+def test_startup_grace_grows_with_measured_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os as _os
+
+    monkeypatch.delenv(elevated._STARTUP_GRACE_ENV, raising=False)
+    ed = elevated.elevated_dir()
+    elevated._record_launch(now=1000.0)
+    elevated._note_ready(now=2000.0)  # startup took 1000s
+    elevated._note_ready(now=9000.0)  # later observations don't re-measure
+    # Normal shutdown rewrites active.json long after startup; that must not
+    # be mistaken for a startup measurement.
+    (ed / "active.json").write_text("{}")
+    _os.utime(ed / "active.json", (50000.0, 50000.0))
+    elevated._record_launch(now=60000.0)
+    stamp = elevated._read_launch_stamp()
+    assert stamp["longest_startup_seconds"] == pytest.approx(1000.0)
+    assert elevated._startup_grace(stamp) == pytest.approx(2000.0)
+    assert elevated._startup_grace({}) == elevated._DEFAULT_STARTUP_GRACE_SECONDS
+    monkeypatch.setenv(elevated._STARTUP_GRACE_ENV, "42")
+    assert elevated._startup_grace(stamp) == 42.0
+
+
+def test_launch_not_yet_picked_up_by_task_is_still_starting(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Right after `schtasks /run` the task can still report Ready with an
+    # older LastRunTime; that is not proof our launch already exited.
+    elevated._record_launch(now=10_000.0)
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Ready", 9_000.0))
+    assert elevated._startup_in_progress(now=10_005.0) is True
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Ready", 10_002.0))
+    assert elevated._startup_in_progress(now=10_005.0) is False
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_failed_dispatch_does_not_block_an_immediate_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, registered: bool,
+) -> None:
+    # A launch that never started must not leave a stamp that makes the next
+    # caller wait out the startup grace.
+    state = _stub_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(elevated, "_task_registered", lambda: registered)
+    monkeypatch.setattr(elevated, "_task_state", lambda: None)  # unknown
+    monkeypatch.setattr(
+        elevated, "_write_bootstrap", lambda ed, launcher, action: tmp_path / "bootstrap.cmd",
+    )
+    rc = {"value": 1}
+    launches: list[str] = []
+
+    def _launch(*_a: Any) -> int:
+        launches.append("launch")
+        if rc["value"] == 0:
+            state["up"] = True
+        return rc["value"]
+
+    monkeypatch.setattr(elevated, "_run_task", _launch)
+    monkeypatch.setattr(elevated, "_run_elevated", _launch)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        elevated.ensure_running(wait=2.0)
+    assert elevated._read_launch_stamp() == {}
+    rc["value"] = 0
+    assert elevated.ensure_running(wait=2.0) == "subtok"
+    assert launches == ["launch", "launch"]
+
+
+def test_concurrent_callers_start_the_daemon_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import threading
+
+    state = _stub_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(elevated, "_task_registered", lambda: True)
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Running", None))
+    order: list[str] = []
+    monkeypatch.setattr(elevated, "_end_task", lambda: _record(order, "end"))
+
+    def _run() -> Any:
+        order.append("run")
+        threading.Timer(1.5, lambda: state.__setitem__("up", True)).start()
+        return 0
+
+    monkeypatch.setattr(elevated, "_run_task", _run)
+    results: list[str] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(elevated.ensure_running(wait=10.0)))
+        for _ in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert results == ["subtok", "subtok"]
+    assert order == ["end", "run"]
+
+
+def test_health_state_reports_busy_for_silent_listener() -> None:
+    # A listener that accepts but never answers is "busy", not "down".
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        assert elevated._health_state(port, timeout=0.3) == "busy"
+    finally:
+        srv.close()
+    # Windows retries a refused loopback connect for ~2s; use the real timeout.
+    assert elevated._health_state(port, timeout=elevated._HEALTH_TIMEOUT) == "down"
 
 
 def test_bootstrap_start_action_is_headless(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -338,3 +525,26 @@ def test_seed_config_disables_credential_relay(monkeypatch: pytest.MonkeyPatch, 
     data = _yaml.safe_load((ed / "config.yaml").read_text())
     assert data["enable_credential_relay"] is False
     assert data["port"] == elevated.ELEVATED_PORT
+
+
+def test_health_state_reports_busy_when_listener_drops_the_connection() -> None:
+    # Accepted then closed before a status line: a live listener, not "down".
+    import threading
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _accept_and_drop() -> None:
+        conn, _ = srv.accept()
+        conn.recv(1024)
+        conn.close()
+
+    worker = threading.Thread(target=_accept_and_drop, daemon=True)
+    worker.start()
+    try:
+        assert elevated._health_state(port, timeout=elevated._HEALTH_TIMEOUT) == "busy"
+    finally:
+        worker.join(5)
+        srv.close()

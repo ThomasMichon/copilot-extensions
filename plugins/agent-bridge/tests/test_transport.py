@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1399,6 +1402,42 @@ class TestSpawnDispatchCommand:
 
 
 
+def _pid_birth(pid: int) -> float | None:
+    """Creation time of ``pid`` (an identity check against PID reuse)."""
+    import psutil
+
+    try:
+        return psutil.Process(pid).create_time()
+    except psutil.Error:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        waited, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        waited = 0
+    return waited == 0
+
+
 class TestLocalResolveBridgeFallback:
     """The local resolve marks new worktrees kind=bridge, retrying without
     --bridge when the local agent-worktrees runtime is too old for it."""
@@ -1465,6 +1504,188 @@ class TestLocalResolveBridgeFallback:
         _args, _cwd, env = await resolve_local_launch(target)
 
         assert env["COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"] == expected
+
+    @pytest.mark.asyncio
+    async def test_native_resume_without_worktree_reuses_explicit_cwd(self, tmp_path: Path) -> None:
+        # A session created in an explicit directory never had a worktree.
+        # Resuming it must relaunch in that directory, not `resolve --new`.
+        executable = tmp_path / "copilot.exe"
+        executable.touch()
+        target = SpawnTarget(
+            type="local", cwd=str(tmp_path), project="test-chamber",
+            explicit_cwd=True, native_resume_id="native-1",
+            copilot_path=str(executable),
+        )
+        with patch(
+            "agent_bridge.transport._resolve_worktree",
+            new=AsyncMock(side_effect=AssertionError("resume must not create a worktree")),
+        ):
+            args, cwd, _env = await resolve_local_launch(target)
+        assert args[0] == str(executable)
+        assert cwd == str(tmp_path)
+        assert target.worktree_id is None
+
+    @pytest.mark.asyncio
+    async def test_native_resume_of_bound_worktree_uses_owner(self, tmp_path: Path) -> None:
+        target = SpawnTarget(
+            type="local", cwd=str(tmp_path), project="test-chamber",
+            worktree_id="wt-bound", explicit_cwd=True, native_resume_id="native-1",
+        )
+        plan = {"launch": {"worktree_id": "wt-bound", "work_dir": str(tmp_path), "cmd": ["owner-copilot"]}}
+        resolver = AsyncMock(return_value=plan)
+        with patch("agent_bridge.transport._resolve_worktree", new=resolver):
+            await resolve_local_launch(target)
+        resolver.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job containment")
+    async def test_resolver_is_not_run_without_job_containment(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        import agent_procutil
+
+        marker = tmp_path / "ran"
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).touch()"],
+        )
+        monkeypatch.setattr(agent_procutil, "_assign_suspended_to_kill_on_close_job", lambda pid: None)
+        spawned: list[Any] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def capture(*argv: Any, **kw: Any) -> Any:
+            proc = await real_exec(*argv, **kw)
+            spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", capture)
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        with pytest.raises(RuntimeError, match="containment unavailable"):
+            await _resolve_worktree(target, dict(os.environ))
+        assert spawned[0].returncode is not None
+        await asyncio.sleep(0.5)
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_finished_resolve_leaves_its_descendants_running(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        # Cleanup containment only applies to an unfinished resolve.
+        pid_file = tmp_path / "descendant.pid"
+        plan = json.dumps({"launch": {"worktree_id": "wt-1", "work_dir": "/d"}})
+        script = (
+            "import pathlib, subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); print({plan!r})"
+        )
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", script],
+        )
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        out = await asyncio.wait_for(_resolve_worktree(target, dict(os.environ)), 60)
+        assert out["launch"]["worktree_id"] == "wt-1"
+        descendant = int(pid_file.read_text())
+        born = _pid_birth(descendant)
+        try:
+            await asyncio.sleep(0.5)
+            assert born is not None and _pid_alive(descendant)
+        finally:
+            # Only kill the exact process this test started (never a reused PID).
+            if born is not None and _pid_alive(descendant) and _pid_birth(descendant) == born:
+                import psutil
+
+                with contextlib.suppress(psutil.Error):
+                    psutil.Process(descendant).kill()
+
+    @pytest.mark.asyncio
+    async def test_cancel_after_resolver_exit_kills_surviving_descendant(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        # The resolver exits but a descendant keeps its output pipes open, so
+        # communicate() stays pending; cancelling must still kill it.
+        pid_file = tmp_path / "descendant.pid"
+        script = (
+            "import pathlib, subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+            "stdout=sys.stdout, stderr=sys.stderr, close_fds=False); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))"
+        )
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", script],
+        )
+        spawned: list[Any] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def capture(*argv: Any, **kw: Any) -> Any:
+            proc = await real_exec(*argv, **kw)
+            if argv and argv[0] == sys.executable:
+                spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", capture)
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        task = asyncio.ensure_future(_resolve_worktree(target, dict(os.environ)))
+        for _ in range(300):
+            if spawned and spawned[0].returncode is not None and pid_file.exists():
+                break
+            await asyncio.sleep(0.1)
+        descendant = int(pid_file.read_text())
+        assert spawned[0].returncode is not None and not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(50):
+            if not _pid_alive(descendant):
+                break
+            await asyncio.sleep(0.1)
+        assert not _pid_alive(descendant)
+
+    @pytest.mark.asyncio
+    async def test_timed_out_resolve_kills_resolver_tree(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        # A caller timeout cancels the resolve; the hung resolver and its
+        # descendants (e.g. git) must be killed so retries do not pile up.
+        pid_file = tmp_path / "grandchild.pid"
+        script = (
+            "import pathlib, subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); time.sleep(120)"
+        )
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", script],
+        )
+        spawned: list[Any] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def capture(*argv: Any, **kw: Any) -> Any:
+            proc = await real_exec(*argv, **kw)
+            if argv and argv[0] == sys.executable:
+                spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", capture)
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        task = asyncio.ensure_future(_resolve_worktree(target, dict(os.environ)))
+        for _ in range(300):
+            if pid_file.exists() and pid_file.read_text():
+                break
+            await asyncio.sleep(0.1)
+        grandchild = int(pid_file.read_text())
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(spawned) == 1
+        assert spawned[0].returncode is not None
+        for _ in range(50):
+            if not _pid_alive(grandchild):
+                break
+            await asyncio.sleep(0.1)
+        assert not _pid_alive(grandchild)
 
     @pytest.mark.asyncio
     async def test_local_new_sends_bridge(self) -> None:

@@ -1,0 +1,9 @@
+{
+  "comment": "Elevated sub-daemon: never end a daemon that is busy or still starting (measured startup grace, backoff polling); resume of an explicit-cwd session without a worktree relaunches in its recorded cwd instead of resolve --new; kill a timed-out worktree resolver; count in-flight creates/resumes as activity for idle shutdown.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

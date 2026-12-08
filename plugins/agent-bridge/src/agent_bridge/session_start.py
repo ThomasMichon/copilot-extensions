@@ -17,6 +17,7 @@ from .acp_call_log import acp_call, launch_stall_details
 from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
+from .launch_activity import tracked as _launch_tracked
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .owned_workspace import acquire_start, prepare_session
@@ -81,6 +82,7 @@ class _SessionStartMixin:
                 return s
         return None
 
+    @_launch_tracked
     async def start_session(
         self,
         target: SpawnTarget,
@@ -640,7 +642,7 @@ class _SessionStartMixin:
                 async with codespace_launch_ownership(
                     self, session_id, cs_target, claim_owner or "", core,
                     holder_ref=getattr(target, "caller_owner_ref", None),
-                    replace_session_id=replace_session_id, retain_on_error=parity_fault,
+                    replace_session_id=replace_session_id, retain_on_error=parity_fault is not None,
                     claim_metadata=target.venue[_REQUEST_OVERRIDES_KEY],
                     persist_claim_metadata=lambda: self._db.update_session_target(
                         session_id, target.to_json(), target.cwd,

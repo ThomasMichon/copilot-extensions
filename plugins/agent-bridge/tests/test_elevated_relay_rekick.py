@@ -117,7 +117,18 @@ class _FakeProc:
     pid = 4242
 
 
+@pytest.fixture
+def admitted_command_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These units use placeholder relay commands that the real hosting gate
+    # cannot recognize as a relay; model an admitted target (as test_transport
+    # does) so they exercise only the re-kick/re-resolve behavior.
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admitted_command_target")
 async def test_spawn_raw_rekicks_and_reresolves_elevated_relay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -147,6 +158,7 @@ async def test_spawn_raw_rekicks_and_reresolves_elevated_relay(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admitted_command_target")
 async def test_spawn_raw_elevated_relay_fail_soft(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(elevated, "relay_agent_for", lambda cmd: "SPO.Core")
 
@@ -161,6 +173,7 @@ async def test_spawn_raw_elevated_relay_fail_soft(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admitted_command_target")
 async def test_spawn_raw_non_relay_command_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(elevated, "relay_agent_for", lambda cmd: None)
     rekicked = {"called": False}
