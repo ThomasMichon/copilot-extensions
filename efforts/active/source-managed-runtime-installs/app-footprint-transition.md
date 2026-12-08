@@ -904,6 +904,10 @@ the Manager's own entry points.
   relaunched (`relaunchSkipped: stop-unsettled`) and the advice names the
   worktrees to check first. A failure to record the stop results keeps them
   in the failed quiesce step, so an unsettled stop still holds every session.
+  _(agent-recommended revision:)_ the per-call log (`sessions.log`) is
+  diagnostic only: a log that cannot be opened, written or closed is dropped
+  and never replaces a call's result or loses the custody of an unsettled
+  call.
   Once maintenance is released (after apply,
   rollback, or a run that stopped before copying), each recorded session
   whose hosted conversation is its head is launched again through
@@ -917,7 +921,12 @@ the Manager's own entry points.
   whose conversation could not be identified, and one whose conversation is
   not its head are not relaunched; the receipt gives the by-id command
   (`--copilot-arg=--resume=<id>`, which skips the saved profile) to run by
-  hand. An `agent-worktrees` that predates `--expect-head` fails closed the
+  hand. Every embody head-change refusal (including those after profile
+  selection and during startup preparation) carries the stable code
+  `head-changed`, which the migration keys on instead of message text; embody
+  rejects `--expect-head` with `--anchor`, `--new`, `--fresh` or an explicit
+  resume, which would start a conversation other than the head. An
+  `agent-worktrees` that predates `--expect-head` fails closed the
   same way. The invoking session also receives a
   prompt to read `migrate --status`. An `embody` that times out is reported
   as uncertain, since its multiplexer launch may still complete; the advice

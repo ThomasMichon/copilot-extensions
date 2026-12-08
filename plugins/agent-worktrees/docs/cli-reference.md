@@ -887,12 +887,17 @@ instead of assuming that joining an existing mux proves no preparation occurred.
 with exit code 3 and starts nothing (dry run included) unless the conversation
 it would resume is that session. The check runs again with the revalidation
 under admission, so a head that advances between a caller's decision and the
-launch is refused rather than resumed with the caller's seed. An already-live
-mux is still reused (`created: false`) without the check. The refusal names the
-by-id resume (`--copilot-arg=--resume=<session>`), which skips the head's saved
-launch profile. Like other new flags, it fails as a usage error on providers
-that predate it; callers treat that as a refusal, not a reason to retry without
-it.
+launch is refused rather than resumed with the caller's seed. Every refusal for
+a head that changed (this one, and the existing ones after profile selection or
+during startup preparation) carries `"code": "head-changed"` beside its
+`error`, so callers branch on the code rather than the message. An
+already-live mux is still reused (`created: false`) without the check. The
+refusal names the by-id resume (`--copilot-arg=--resume=<session>`), which
+skips the head's saved launch profile. `--expect-head` resumes an existing
+head only, so it is rejected (exit code 2, nothing started) with `--anchor`,
+`--new`, `--fresh` or an explicit `--copilot-arg=--resume`/`--continue`. Like
+other new flags, it fails as a usage error on providers that predate it;
+callers treat that as a refusal, not a reason to retry without it.
 
 The launch-default cutover is intentional: older `embody --seed` implicitly
 started fresh. Automated new-task callers must now send `--fresh`; continuation

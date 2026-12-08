@@ -31,13 +31,14 @@ write project state, so discovery stops the migration before anything is copied.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
 from . import footprint_migration_services as services
 from .footprint_migration_copy import write_json_private
@@ -52,6 +53,8 @@ CLEANUP_RETRY_S = 10.0
 _TIMED_OUT, _UNSETTLED, _UNLAUNCHABLE = 124, 125, 127
 # An argument agent-worktrees does not know (argparse's usage exit).
 _USAGE = 2
+# Embody's stable refusal code when the worktree's head is no longer the expected one.
+_HEAD_CHANGED = "head-changed"
 _MAX_OUTPUT = 16 * 1024 * 1024
 # Owned calls whose process tree could not be confirmed ended: their exact native
 # custody, kept for the life of this process rather than dropped to collection.
@@ -161,26 +164,66 @@ class HostedSession:
         ])
 
 
+def _open_log(path: Path) -> BinaryIO:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open("ab")
+
+
+class _Log:
+    """One call's diagnostic log, best effort.
+
+    A log that cannot be opened, written, flushed or closed is dropped: the log
+    never decides a call's result or whether its process custody is kept.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._stream: BinaryIO | None = None
+        with contextlib.suppress(OSError, ValueError):
+            self._stream = _open_log(path)
+
+    def write(self, text: str) -> None:
+        if self._stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                self._stream.write(text.encode("utf-8", errors="replace"))
+                self._stream.flush()
+
+    def sink(self) -> BinaryIO | int:
+        """Standard error for a child process: this log while it is usable, else nowhere."""
+        if self._stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                self._stream.flush()
+                self._stream.fileno()
+                return self._stream
+        return subprocess.DEVNULL
+
+    def close(self) -> None:
+        if self._stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                self._stream.close()
+
+
 def run_captured(
     argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
     durable: bool = False,
 ) -> tuple[int, str]:
     """Run one ``agent-worktrees`` call headless: its exit code and standard output.
 
-    The command line and its standard error are appended to ``log``. Unless
-    ``durable``, the call runs as an owned process tree that a timeout ends whole.
+    The command line and its standard error are appended to ``log`` when it can
+    be written. Unless ``durable``, the call runs as an owned process tree that a
+    timeout ends whole.
     """
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("ab") as stream:
-        stream.write(f"$ {' '.join(argv)}\n".encode())
-        stream.flush()
+    diagnostics = _Log(log)
+    try:
+        diagnostics.write(f"$ {' '.join(argv)}\n")
         if durable:
-            return _run_durable(argv, env, timeout, stream)
-        return _run_owned(argv, env, timeout, stream)
+            return _run_durable(argv, env, timeout, diagnostics)
+        return _run_owned(argv, env, timeout, diagnostics)
+    finally:
+        diagnostics.close()
 
 
 def _run_owned(
-    argv: Sequence[str], env: Mapping[str, str], timeout: float, stream: Any,
+    argv: Sequence[str], env: Mapping[str, str], timeout: float, log: _Log,
 ) -> tuple[int, str]:
     from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
 
@@ -190,54 +233,60 @@ def _run_owned(
             max_stderr_bytes=_MAX_OUTPUT, env=dict(env),
         )
     except OwnedCleanupError as error:
-        return _settle(error, stream)
+        return _settle(error, log)
     except subprocess.TimeoutExpired:
-        stream.write(f"timed out after {timeout:.0f}s; its process tree was ended\n".encode())
+        log.write(f"timed out after {timeout:.0f}s; its process tree was ended\n")
         return _TIMED_OUT, ""
     except (OSError, RuntimeError) as error:
-        stream.write(f"{type(error).__name__}: {error}\n".encode())
+        log.write(f"{type(error).__name__}: {error}\n")
         return _UNLAUNCHABLE, ""
     except (subprocess.SubprocessError, ValueError) as error:
-        stream.write(f"{type(error).__name__}: {error}\n".encode())
+        log.write(f"{type(error).__name__}: {error}\n")
         return 1, ""
-    stream.write(str(completed.stderr or "").encode())
+    log.write(str(completed.stderr or ""))
     return completed.returncode, str(completed.stdout or "")
 
 
-def _settle(error: Any, stream: Any) -> tuple[int, str]:
+def _settle(error: Any, log: _Log) -> tuple[int, str]:
     """An owned call whose process tree could not be confirmed ended: retry its cleanup.
 
     Its output is lost either way. Settled, the call failed with an unknown
     outcome. Unsettled, its tree may still act (a stop may yet end the session it
     was asked to), so its custody is kept and the call reports ``_UNSETTLED``.
     """
-    fields = json.dumps(error.diagnostics.public_fields(), sort_keys=True)
-    stream.write(f"its process tree could not be confirmed ended: {fields}\n".encode())
+    log.write(f"its process tree could not be confirmed ended: {_diagnostics(error)}\n")
     try:
         error.retry_cleanup(deadline=time.monotonic() + CLEANUP_RETRY_S)
     except Exception as failure:  # noqa: BLE001 - its custody is kept whatever the cause
         _held.append(error)
-        stream.write(f"retrying its cleanup failed: {type(failure).__name__}: {failure}\n".encode())
+        log.write(f"retrying its cleanup failed: {type(failure).__name__}: {failure}\n")
         return _UNSETTLED, ""
-    stream.write(b"its process tree ended on a cleanup retry; its outcome is unknown\n")
+    log.write("its process tree ended on a cleanup retry; its outcome is unknown\n")
     return 1, ""
 
 
+def _diagnostics(error: Any) -> str:
+    try:
+        return json.dumps(error.diagnostics.public_fields(), sort_keys=True, default=str)
+    except Exception:  # noqa: BLE001 - a diagnostic never decides the call's custody
+        return "unavailable"
+
+
 def _run_durable(
-    argv: Sequence[str], env: Mapping[str, str], timeout: float, stream: Any,
+    argv: Sequence[str], env: Mapping[str, str], timeout: float, log: _Log,
 ) -> tuple[int, str]:
     import agent_procutil
 
     try:
         completed = subprocess.run(
             list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=stream, timeout=timeout, check=False, **agent_procutil.no_window_kwargs(),
+            stderr=log.sink(), timeout=timeout, check=False, **agent_procutil.no_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
-        stream.write(f"timed out after {timeout:.0f}s; the launch may still complete\n".encode())
+        log.write(f"timed out after {timeout:.0f}s; the launch may still complete\n")
         return _TIMED_OUT, ""
     except OSError as error:
-        stream.write(f"{type(error).__name__}: {error}\n".encode())
+        log.write(f"{type(error).__name__}: {error}\n")
         return _UNLAUNCHABLE, ""
     return completed.returncode, completed.stdout.decode("utf-8", errors="replace")
 
@@ -450,7 +499,7 @@ def relaunch(
                 f"complete: check 'agent-worktrees --project {session.project} list' "
                 "before resuming by hand"
             )
-        elif "not the expected head" in reason:
+        elif payload.get("code") == _HEAD_CHANGED:
             # The head advanced: resuming it would resume another conversation.
             manual = session.by_id()
         elif code == _USAGE and value is None:

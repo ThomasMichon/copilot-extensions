@@ -7,12 +7,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import sessions
+from . import output, sessions
 from .native_arguments import append_native_arguments
 from .session_liveness import session_liveness
 
 if TYPE_CHECKING:
     from . import tracking
+
+# The stable ``code`` of every refusal whose head is not, or is no longer, the
+# conversation a caller expected: whatever the message says, nothing was started.
+HEAD_CHANGED = "head-changed"
 
 
 def checked_launch_record(
@@ -59,6 +63,25 @@ def add_expect_head(parser: argparse._ActionsContainer) -> None:
         help="Launch only if the conversation embody resumes is exactly this session, "
         "checked again under launch admission; an already-live mux is still reused",
     )
+
+
+def expect_head_conflict(args: argparse.Namespace) -> str | None:
+    """Why ``--expect-head`` cannot apply: this launch resumes no existing head."""
+    if not getattr(args, "expect_head", None):
+        return None
+    flags = [f"--{flag}" for flag in ("anchor", "new", "fresh") if getattr(args, flag, False)]
+    flags += [f"--copilot-arg={arg}" for arg in getattr(args, "copilot_args", None) or []
+              if str(arg).split("=", 1)[0] in ("--resume", "--continue")]
+    if not flags:
+        return None
+    return (f"--expect-head resumes an existing worktree's head and cannot be used with "
+            f"{flags[0]}; nothing was started")
+
+
+def head_changed(message: str) -> int:
+    """Refuse a launch whose head changed: ``message`` with the stable ``HEAD_CHANGED`` code."""
+    output._json_output({"error": message, "code": HEAD_CHANGED})
+    return 3
 
 
 def expected_head_refusal(args: argparse.Namespace, target: str | None) -> str | None:

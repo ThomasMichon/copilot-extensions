@@ -7,6 +7,7 @@ The mux, launch command and worktree side effects are stubbed as in
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,9 +17,12 @@ import pytest
 from agent_worktrees import __main__ as m
 from agent_worktrees import (
     agent_policy,
+    bridge_acquisition_launch,
     config,
     embody_completion,
     embody_resume,
+    handoff_cli,
+    launch_admission,
     launch_seed_exec,
     launch_seed_state,
     pending_seed,
@@ -114,31 +118,86 @@ def test_expected_head_admits_only_that_conversation(
         # Refused before a launch profile is selected for the other conversation.
         assert rc == 3 and selected == []
         assert "head session head-1, not the expected head head-0" in out["error"]
+        assert out["code"] == embody_resume.HEAD_CHANGED
 
 
 @pytest.mark.usefixtures("existing")
 def test_head_advancing_after_profile_selection_refuses_the_expected_head(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:
+    _advancing_head(monkeypatch, after_loads=_SELECTED)
+    assert m.cmd_embody(_ns(worktree_id=WT, seed="next turn", expect_head="head-1")) == 3
+    out = json.loads(capfd.readouterr().out)
+    assert "head session head-2, not the expected head head-1" in out["error"]
+    assert out["code"] == embody_resume.HEAD_CHANGED
+
+
+@pytest.mark.parametrize("conflict", [
+    {"anchor": True}, {"new": True}, {"worktree_id": WT, "fresh": True},
+    {"worktree_id": WT, "copilot_args": ["--resume=other"]},
+])
+def test_expect_head_refuses_a_launch_that_resumes_no_existing_head(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], conflict: dict[str, object],
+) -> None:
+    # A cold anchor (or new worktree) would otherwise start a fresh conversation
+    # and deliver --seed to it before any expected-head check runs.
+    monkeypatch.setattr(agent_policy, "require", lambda *a, **k: None)
+    monkeypatch.setattr(config, "load_config", lambda: _Config())
+    monkeypatch.setattr(handoff_cli, "_cmd_embody_anchor", lambda *a, **k: pytest.fail("no anchor"))
+    monkeypatch.setattr(m, "_create_worktree_core", lambda *a, **k: pytest.fail("no worktree"))
+    monkeypatch.setattr(sessions, "mux_new_session", lambda *a, **k: pytest.fail("no spawn"))
+    assert m.cmd_embody(_ns(seed="next turn", expect_head="head-1", **conflict)) == 2
+    assert "--expect-head" in json.loads(capfd.readouterr().out)["error"]
+
+
+# Record reads in a cold embody: 1 the receipt, 2 the work dir, 3 the record a
+# launch profile is selected for, 4 the launch record (under the lifecycle
+# fence), 5 the record admitted for process creation.
+_SELECTED, _LAUNCHED = 3, 4
+
+
+def _advancing_head(
+    monkeypatch: pytest.MonkeyPatch, *, after_loads: int, assignment: object = None,
+) -> None:
+    """The head is ``head-1`` for the first ``after_loads`` record reads, then ``head-2``."""
     loads = 0
 
     def load(path: Path) -> SimpleNamespace:
         nonlocal loads
         loads += 1
-        return SimpleNamespace(worktree_path=f"/w/{WT}", head="head-1" if loads <= 2 else "head-2")
+        head = "head-1" if loads <= after_loads else "head-2"
+        return SimpleNamespace(worktree_path=f"/w/{WT}", head=head)
 
     monkeypatch.setattr(tracking, "load_record", load)
     monkeypatch.setattr(sessions, "resolve_resume_target", lambda record: record.head)
     monkeypatch.setattr(
         m, "_launch_profile_selection",
-        lambda *a, **k: SimpleNamespace(profile=None, assignment=None),
+        lambda *a, **k: SimpleNamespace(profile=None, assignment=assignment),
     )
     monkeypatch.setattr(m, "_reflect_assignment", lambda *a: None)
     monkeypatch.setattr(m, "_apply_assignment_env", lambda env, selection: env)
     monkeypatch.setattr(embody_resume, "session_liveness", lambda _: "dead")
+    monkeypatch.setattr(agent_policy, "json_refusal", lambda work_dir: None)
+    monkeypatch.setattr(
+        bridge_acquisition_launch, "launch_fence", lambda *a, **k: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(launch_admission, "guard", lambda *a, **k: contextlib.nullcontext())
     monkeypatch.setattr(
         embody_completion, "prepare_startup_seed", lambda *a, **k: pytest.fail("no staging"),
     )
     monkeypatch.setattr(sessions, "mux_new_session", lambda *a, **k: pytest.fail("no spawn"))
-    assert m.cmd_embody(_ns(worktree_id=WT, seed="next turn", expect_head="head-1")) == 3
-    assert "head session head-2, not the expected head head-1" in capfd.readouterr().out
+
+
+@pytest.mark.usefixtures("existing")
+@pytest.mark.parametrize(("after_loads", "assignment", "refusal"), [
+    (_SELECTED, object(), "Head changed after profile selection"),  # a saved assignment
+    (_LAUNCHED, None, "Head changed during startup preparation"),
+])
+def test_every_head_change_refusal_carries_the_stable_code(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    after_loads: int, assignment: object, refusal: str,
+) -> None:
+    _advancing_head(monkeypatch, after_loads=after_loads, assignment=assignment)
+    assert m.cmd_embody(_ns(worktree_id=WT, expect_head="head-1")) == 3
+    out = json.loads(capfd.readouterr().out)
+    assert out["code"] == embody_resume.HEAD_CHANGED and refusal in out["error"]

@@ -231,7 +231,7 @@ class World:
                      "resume_session": head}
             expected = arguments[arguments.index("--expect-head") + 1]
             if code == 0 and expected != head:
-                code, reply = 3, {"ok": False, "error": (
+                code, reply = 3, {"ok": False, "code": "head-changed", "error": (
                     f"embody would resume head session {head}, not the expected head "
                     f"{expected}; nothing was started")}
         return code, json.dumps(self.replies.get(f"{verb} {worktree}", reply))

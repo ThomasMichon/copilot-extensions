@@ -354,6 +354,9 @@ leaving it on the footprint it moves away from:
   `unsettled` and fails before any service stops, since the restart could
   still end a relaunched session. A failure to record the stops keeps their
   results in the failed step, so an unsettled stop still holds every session.
+  Each call's command line and standard error go to `sessions.log` in the
+  journal directory, best effort: a log that cannot be opened, written or
+  closed is dropped and never changes a call's result or its custody.
 - Once maintenance is released, after an apply, a rollback, or a run that
   stopped before copying, each recorded session whose hosted conversation is
   its worktree's head is launched again through
@@ -363,7 +366,9 @@ leaving it on the footprint it moves away from:
   has moved; that session, and one whose conversation could not be identified
   or is not the head, is not relaunched and the receipt gives
   `--copilot-arg=--resume=<session>` instead, which resumes it by id without
-  the saved profile. An `agent-worktrees` without `--expect-head` (for example
+  the saved profile. Any embody refusal carrying `"code": "head-changed"`
+  (including one after profile selection or during startup preparation)
+  counts as a moved head. An `agent-worktrees` without `--expect-head` (for example
   an older legacy one after a rollback) is not trusted to resume the right
   conversation, so the receipt gives the by-id command. The global launcher
   resolves the selected footprint, so

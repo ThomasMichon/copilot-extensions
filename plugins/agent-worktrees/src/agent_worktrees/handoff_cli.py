@@ -240,6 +240,8 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             "--anchor is mutually exclusive with --worktree-id/--codename/--new",
             exit_code=2,
         )
+    if error := embody_resume.expect_head_conflict(args):
+        return output._json_error(error, exit_code=2)
     if getattr(args, "deliver_pending_seed", False) and (
         make_new or anchor_mode or getattr(args, "seed", None)
         or getattr(args, "fresh", False) or getattr(args, "bridge_seed_operation", None)
@@ -345,7 +347,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             try:
                 profile_resume = embody_resume.resume_target(args, record, seed, make_new=make_new)
                 if head_refusal := embody_resume.expected_head_refusal(args, profile_resume):
-                    return output._json_error(head_refusal, exit_code=3)
+                    return embody_resume.head_changed(head_refusal)
                 selection = _launch_profile_selection(
                     config,
                     args,
@@ -496,13 +498,12 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         if bool(resume_target) != bool(profile_resume) or (
             selection.assignment is not None and resume_target != profile_resume
         ):
-            return output._json_error(
+            return embody_resume.head_changed(
                 "Head changed after profile selection; refresh before resuming in a different context",
-                exit_code=3,
             )
-        head_refusal = embody_resume.expected_head_refusal(
-            args, resume_target) or embody_resume.live_head_refusal(resume_target, wt_id)
-        if head_refusal:
+        if head_refusal := embody_resume.expected_head_refusal(args, resume_target):
+            return embody_resume.head_changed(head_refusal)
+        if head_refusal := embody_resume.live_head_refusal(resume_target, wt_id):
             return output._json_error(head_refusal, exit_code=3)
         try:
             check_plugin_cancelled()
@@ -540,9 +541,8 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             return output._json_error(error, exit_code=3)
         admitted_resume = embody_resume.resume_target(args, admitted_record, seed, make_new=make_new)
         if admitted_resume != resume_target:
-            return output._json_error(
+            return embody_resume.head_changed(
                 "Head changed during startup preparation; inspect staged text before retrying",
-                exit_code=3,
             )
         if sessions.has_mux_session(wt_id):
             return embody_completion.existing_launch(

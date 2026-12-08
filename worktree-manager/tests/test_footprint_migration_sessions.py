@@ -5,6 +5,7 @@ answered by a recorded host, so no real session or multiplexer is touched.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -67,7 +68,7 @@ class Host:
             reply = {"ok": True, "created": True, "session": "wt-" + arguments[4],
                      "resume_session": head}
             if expected != head:
-                code, reply = 3, {"ok": False, "error": (
+                code, reply = 3, {"ok": False, "code": "head-changed", "error": (
                     f"embody would resume head session {head}, not the expected head "
                     f"{expected}; nothing was started")}
         reply = self.replies.get(key, reply)
@@ -262,6 +263,31 @@ def test_a_head_that_advanced_before_the_launch_resumes_by_id(home: Path) -> Non
     )
 
 
+@pytest.mark.parametrize("refusal", [
+    # A conversation with a saved launch profile: the head advanced after embody selected it.
+    "Head changed after profile selection; refresh before resuming in a different context",
+    "Head changed during startup preparation; inspect staged text before retrying",
+])
+def test_every_head_change_refusal_resumes_by_id(home: Path, refusal: str) -> None:
+    install_worktrees_launcher(home)
+    host = Host()
+    host.heads["a1"] = "s1"
+    host.codes[("embody", "a1")] = 3
+    host.replies[("embody", "a1")] = {"error": refusal, "code": "head-changed"}
+    found = [exact("a1", "s1")]
+
+    relaunched, failed = sessions.relaunch(
+        home, found, host.capture, home / "log", stopped=["a1"], prompt=None,
+    )
+
+    assert relaunched == []
+    assert failed[0]["error"] == refusal
+    # Repeating --expect-head s1 would keep refusing: the head is no longer s1.
+    assert failed[0]["manual"] == (
+        "agent-worktrees --project demo embody --worktree-id a1 --copilot-arg=--resume=s1"
+    )
+
+
 def test_an_agent_worktrees_without_expect_head_resumes_by_id(home: Path) -> None:
     install_worktrees_launcher(home)
     host = Host()
@@ -369,6 +395,77 @@ def test_an_owned_call_retries_cleanup_and_keeps_custody_it_cannot_settle(
         assert len(sessions._held) == 1
         assert isinstance(sessions._held[0], owned_process.OwnedCleanupError)
         assert "retrying its cleanup failed" in logged
+
+
+class FailingLog(io.BytesIO):
+    """A call log that fails as ``failure`` names once its command line is written."""
+
+    def __init__(self, failure: str) -> None:
+        super().__init__()
+        self.failure = failure
+        self.writes = 0
+
+    def write(self, data: Any, /) -> int:
+        self.writes += 1
+        if self.failure == "write" and self.writes > 1:
+            raise OSError("no space left on device")
+        return super().write(data)
+
+    def flush(self) -> None:
+        if self.failure == "write" and self.writes > 1:
+            raise OSError("no space left on device")
+
+    def close(self) -> None:
+        if self.failure == "close":
+            self.failure = ""
+            raise OSError("the log's volume went away")
+        super().close()
+
+
+@pytest.mark.parametrize("failure", ["open", "write", "close"])
+def test_a_failing_log_never_drops_the_custody_of_an_unsettled_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from agent_procutil import owned_process
+
+    def failing(*_args: Any, **_kwargs: Any) -> Any:
+        raise owned_process.OwnedCleanupError(None, cleanup_retry=None)
+
+    log = tmp_path / "calls.log"
+    original = Path.open
+
+    def opening(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path != log:
+            return original(path, *args, **kwargs)
+        if failure == "open":
+            raise OSError("permission denied")
+        return FailingLog(failure)
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", failing)
+    monkeypatch.setattr(sessions, "_held", [])
+    monkeypatch.setattr(Path, "open", opening)
+
+    code, output = sessions.run_captured(["agent-worktrees"], {}, 5.0, log)
+
+    # The call may still act, so it is reported unsettled and its custody kept.
+    assert (code, output) == (125, "")
+    assert len(sessions._held) == 1
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_a_call_with_an_unusable_log_still_returns_its_output(
+    tmp_path: Path, durable: bool,
+) -> None:
+    log = tmp_path / "calls.log"
+    log.mkdir()
+    script = "import sys; print('{\"ok\": true}'); sys.stderr.write('warned\\n'); sys.exit(3)"
+
+    code, output = sessions.run_captured(
+        [sys.executable, "-c", script], dict(os.environ), 60.0, log, durable=durable,
+    )
+
+    assert code == 3
+    assert json.loads(output) == {"ok": True}
 
 
 def test_a_timed_out_call_ends_its_whole_process_tree(tmp_path: Path) -> None:
