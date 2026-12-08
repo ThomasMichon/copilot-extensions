@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 from agent_remote_driver.session_preferences import client_preferences
 from .acp_call_log import launch_stall_details
 from .acp_diagnostics import capture_acp_parse_errors, describe_truncated_child
+from .committed_cleanup import finish_committed
 from .connect import ConnectError, ConnectStage
 from .hosted_transport_prepare import HostedLaunch, _HostedTransportMixin, child_exit_handler, spawner_stderr_tail
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
@@ -750,34 +751,41 @@ class _SessionHostConnectionMixin(
     async def _stop_relays(self, session_id: str) -> None:
         """Stop and forget a session's credential-relay supervisors."""
         self = cast("SessionManager", self)
-        relays = self._relays.pop(session_id, [])
-        for relay in relays:
-            with contextlib.suppress(Exception):
-                await relay.stop()
+        await self._stop_launch_handles(session_id, None, tuple(self._relays.get(session_id, ())))
 
     async def _drop_forward(self, session_id: str) -> None:
         """Cancel and forget a session's remote-boundary forwards (if any)."""
         self = cast("SessionManager", self)
-        await self._stop_relays(session_id)
-        fwd = self._forwards.pop(session_id, None)
-        if fwd is not None:
-            with contextlib.suppress(Exception):
-                await fwd.cancel()
+        await self._stop_launch_handles(
+            session_id, self._forwards.get(session_id), tuple(self._relays.get(session_id, ())),
+        )
         self._release_container_lock(session_id)
         self._release_unprotected_codespace_lock(session_id)
 
     async def _stop_launch_handles(
         self, session_id: str, fwd: Any, relays: tuple[Any, ...],
     ) -> None:
-        """Stop exactly these captured handles; forget a session entry only if still them."""
+        """Stop exactly these captured handles; forget a session entry only if still them.
+
+        Once detached nothing else owns them, so a cancellation during the
+        graceful stop kills them (:func:`finish_committed`) before it is
+        re-raised.
+        """
         self = cast("SessionManager", self)
         self._detach_launch_handles(session_id, fwd, relays)
-        for relay in relays:
-            with contextlib.suppress(Exception):
-                await relay.stop()
-        if fwd is not None:
-            with contextlib.suppress(Exception):
-                await fwd.cancel()
+
+        async def stop() -> None:
+            for relay in relays:
+                with contextlib.suppress(Exception):
+                    await relay.stop()
+            if fwd is not None:
+                with contextlib.suppress(Exception):
+                    await fwd.cancel()
+
+        await finish_committed(
+            stop, lambda: self._kill_launch_handles_sync(fwd, relays),
+            f"Session Host handle stop for {session_id}",
+        )
 
     def _detach_launch_handles(
         self, session_id: str, fwd: Any, relays: tuple[Any, ...],

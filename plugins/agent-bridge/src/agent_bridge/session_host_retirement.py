@@ -268,11 +268,17 @@ class _RemoteRetirementMixin:
                     # since may hold them now.
                     done = True
                     return
+                def retired() -> None:
+                    # Settled with the commit, so a cancellation re-raised
+                    # after it leaves no stale retry obligation.
+                    nonlocal done
+                    self._release_launch_targets(sid)
+                    done = True
+
                 try:
                     # ``False``: another launch is indexed and keeps its targets.
                     await self._retire_index_launch_off_loop(
-                        rec, apply=lambda: self._release_launch_targets(sid),
-                        confirmed_stop=True,
+                        rec, apply=retired, confirmed_stop=True,
                     )
                     done = True
                 except LaunchFencePendingError as exc:
@@ -373,9 +379,14 @@ class _RemoteRetirementMixin:
                 return False
             if not await self._remote_reap_far_side(rec, getattr(rec, "endpoint", None) or {}):
                 return False
+            def settle() -> None:
+                # With the commit, so a cancellation re-raised after it leaves
+                # no stale retry obligation.
+                self._release_launch_targets(rec.session_id)
+                self._retirement_book().forget(rec)
+
             retired = await self._retire_index_launch_off_loop(
-                rec, apply=lambda: self._release_launch_targets(rec.session_id),
-                confirmed_stop=True,
+                rec, apply=settle, confirmed_stop=True,
             )
         except Exception as exc:  # LaunchFencePendingError included
             log.warning("Remote Session Host retirement for %s did not complete (%s)",
@@ -387,7 +398,6 @@ class _RemoteRetirementMixin:
                 "indexed meanwhile; leaving the resume pending", rec.session_id,
             )
             return False
-        self._retirement_book().forget(rec)
         return True
 
     async def retry_remote_retirements(self) -> int:

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from agent_remote_driver.session_preferences import client_preferences
 
+from .committed_cleanup import CommitWatch, finish_committed
 from .session_host.host_index import launch_identity
 from .session_status import SessionStatus
 
@@ -308,12 +309,22 @@ class _SessionHostReattachMixin:
             self._release_unprotected_codespace_lock(sid)
             self._detach_launch_handles(sid, fwd, relays)
 
+        # Once retired, no map or indexed launch owns the detached handles, so
+        # their stop is finished even when a cancellation (a startup deadline)
+        # arrives during the transaction.
+        watch = CommitWatch(release_targets)
+        interrupted = False
         try:
-            retired = await self._retire_index_launch_off_loop(rec, apply=release_targets)
+            await self._retire_index_launch_off_loop(rec, apply=watch)
+        except asyncio.CancelledError:
+            interrupted = True
         except Exception as exc:
             log.warning("Could not prune Session Host record for %s (%s)", sid, type(exc).__name__)
-            return
-        if not retired:
-            return
-        with contextlib.suppress(Exception):
-            await self._stop_launch_handles(sid, fwd, relays)
+        if watch.committed:
+            await finish_committed(
+                lambda: self._stop_launch_handles(sid, fwd, relays),
+                lambda: self._kill_launch_handles_sync(fwd, relays),
+                f"Session Host handle stop for {sid}", interrupted=interrupted,
+            )
+        elif interrupted:
+            raise asyncio.CancelledError

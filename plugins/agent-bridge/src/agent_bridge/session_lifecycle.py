@@ -584,15 +584,20 @@ class _SessionLifecycleMixin:
 
                     self._retire_reaped_record(rec, free_connection)
             else:
-                await self._fence_launch_off_loop(
-                    session_id, rec, allow_absent=True, apply=commit_stopped,
-                    replacement=pending_stop.cleared(self, session_id, rec),
-                )
+                try:
+                    await self._fence_launch_off_loop(
+                        session_id, rec, allow_absent=True, apply=commit_stopped,
+                        replacement=pending_stop.cleared(self, session_id, rec),
+                    )
+                except BaseException:
+                    # Committed with its relays popped (a cancellation is
+                    # re-raised after the commit): no map owns them now.
+                    if relays:
+                        self._kill_launch_handles_sync(None, tuple(relays))
+                    raise
 
-            async def stop_detached() -> None:
-                for relay in relays:
-                    with contextlib.suppress(Exception):
-                        await relay.stop()
+            def stop_detached() -> Awaitable[None]:
+                return self._stop_launch_handles(session_id, None, tuple(relays))
 
             if exact:
                 try:
@@ -792,10 +797,7 @@ class _SessionLifecycleMixin:
         # left running, they reconnect via ``gh codespace ssh`` and re-wake a
         # stopped CodeSpace. Under the launch lock they are this launch's.
         _fwd, relays = capture_launch_handles(self, session_id)
-        self._detach_launch_handles(session_id, None, relays)
-        for relay in relays:
-            with contextlib.suppress(Exception):
-                await relay.stop()
+        await self._stop_launch_handles(session_id, None, relays)
 
         # Session-Host mode: an explicit end is a *sanctioned terminate*, so it
         # must REAP the child -- unlike stop, whose host-mode shutdown only

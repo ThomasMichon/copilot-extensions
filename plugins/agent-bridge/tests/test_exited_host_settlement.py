@@ -117,7 +117,7 @@ def test_exit_settles_turn_and_subscription_or_preserves_both(
         tmp_db.flush()
         assert not retire()
     elif case in {"flush-failed", "replacement"}:
-        def fail_flush(records: dict[str, HostRecord]) -> None:
+        def fail_flush(records: dict[str, HostRecord], **_kwargs: object) -> None:
             assert sid not in records
             raise OSError("index unavailable")
 

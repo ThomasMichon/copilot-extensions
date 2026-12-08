@@ -107,6 +107,7 @@ from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from .committed_cleanup import CommitWatch
 from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
 from .session_host.host_index import is_retiring
 from .session_host_recovery_outcomes import capture_launch_handles, reserve_retiring_target
@@ -772,24 +773,43 @@ class _SessionHostLaunchFenceMixin:
                 self._detach_launch_handles(sid, *handles)
                 self._release_launch_targets(sid)
 
-            await self._fence_launch_off_loop(
-                sid, rec, retire=True, allow_absent=True, apply=retire,
+            await self._commit_detach(
+                sid, rec, handles, apply=retire, retire=True, allow_absent=True,
             )
-            self._kill_launch_handles_sync(*handles)
             return
         marked = _marked_retiring(rec)
-        await self._fence_launch_off_loop(
-            sid, rec, replacement=None if marked is rec else marked, allow_absent=True,
+        await self._commit_detach(
+            sid, rec, handles, noted=marked,
+            replacement=None if marked is rec else marked, allow_absent=True,
             apply=lambda: self._detach_launch_handles(sid, *handles),
         )
-        self._kill_launch_handles_sync(*handles)
-        self._note_remote_retirement(marked)
         try:
             await self._finish_retirement(marked, reason)
         except LaunchFencePendingError:
             # This attempt counts: the heartbeat retries it with backoff.
             self._retirement_book().settle(marked, done=False, now=time.monotonic())
             raise
+
+    async def _commit_detach(
+        self, sid: str, rec: Any, handles: Any, *, apply: Apply,
+        noted: Any = None, **fence: Any,
+    ) -> None:
+        """Commit a fence whose ``apply`` detaches ``handles``, then kill them.
+
+        Once committed no map or indexed launch owns those handles, so they
+        are killed -- and a remote retirement in ``noted`` handed to the
+        heartbeat -- even when a cancellation (or an error) is re-raised from
+        the transaction right after its commit.
+        """
+        self = cast("SessionManager", self)
+        watch = CommitWatch(apply)
+        try:
+            await self._fence_launch_off_loop(sid, rec, apply=watch, **fence)
+        finally:
+            if watch.committed:
+                self._kill_launch_handles_sync(*handles)
+                if noted is not None:
+                    self._note_remote_retirement(noted)
 
     async def _reap_if_current(self, rec: Any, reason: str) -> bool:
         """:meth:`_reap_launch` for callers that settle on success only.
@@ -830,14 +850,13 @@ class _SessionHostLaunchFenceMixin:
         handles = capture_launch_handles(self, sid)
         endpoint = getattr(rec, "endpoint", None) or {}
         marked = _marked_retiring(rec) if endpoint else rec
-        await self._fence_launch_off_loop(
-            sid, rec, replacement=None if marked is rec else marked, allow_absent=True,
+        await self._commit_detach(
+            sid, rec, handles, noted=marked if endpoint else None,
+            replacement=None if marked is rec else marked, allow_absent=True,
             apply=lambda: self._detach_launch_handles(sid, *handles),
         )
-        self._kill_launch_handles_sync(*handles)
         if not endpoint:
             return
-        self._note_remote_retirement(marked)
         try:
             confirmed = await self._remote_reap(marked, endpoint)
         except Exception as exc:
