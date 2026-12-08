@@ -260,18 +260,29 @@ def _acknowledge_launch(root: Path, record: dict[str, Any], outcome: str) -> Non
     )
 
 
-def _reconcile_held_launch(root: Path) -> None:
+def _acknowledged_outcome(root: Path, record: dict[str, Any]) -> str | None:
+    acknowledgment = _launch_acknowledgment(root, record["attempt"])
+    if acknowledgment is None:
+        return None
+    if {key: value for key, value in acknowledgment.items() if key != "outcome"} != record:
+        raise PolicyError("maintenance launch acknowledgment does not match retained custody")
+    return cast(str, acknowledgment["outcome"])
+
+
+def _reconcile_held_launch(root: Path, record: dict[str, Any] | None) -> None:
     held = _launches.get(_launch_key(root))
     if held is not None and _launch_acknowledgment(root, held[0]) is not None:
+        if record is not None and record.get("attempt") == held[0]:
+            _acknowledged_outcome(root, record)
         _launches.pop(_launch_key(root), None)
 
 
 def _settle_launch_custody(
     root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None,
 ) -> bool:
-    _reconcile_held_launch(root)
     path = state_dir(root) / LAUNCH_CUSTODY_NAME
     record = read_snapshot(path)
+    _reconcile_held_launch(root, record)
     if record is None:
         return _launch_key(root) not in _launches and launch_custody_settled(root, pending, failure)
     attempt = _validate_launch_record(root, record)
@@ -281,9 +292,10 @@ def _settle_launch_custody(
         for key in ("instance_id", "registry_root", "pid", "birth")
     ):
         return False
-    if not launch_custody_settled(root, record, held if held is not None else failure):
-        return False
-    _acknowledge_launch(root, record, "settled")
+    if _acknowledged_outcome(root, record) is None:
+        if not launch_custody_settled(root, record, held if held is not None else failure):
+            return False
+        _acknowledge_launch(root, record, "settled")
     _remove_launch_custody(path, record)
     _launches.pop(_launch_key(root), None)
     return True
@@ -326,9 +338,9 @@ def confirm_launch_ready(
     """Transfer pending custody only to the same authenticated ready process."""
     try:
         with CutoverLock(state_dir(root) / "launch-transaction"):
-            _reconcile_held_launch(root)
             path = state_dir(root) / LAUNCH_CUSTODY_NAME
             record = read_snapshot(path)
+            _reconcile_held_launch(root, record)
             expected = getattr(child, "_maintenance_launch_attempt", None)
             if record is None:
                 if expected is not None:
@@ -342,14 +354,17 @@ def confirm_launch_ready(
                 return expected is None and _launch_key(root) not in _launches
             attempt = _validate_launch_record(root, record)
             _held_launch(root, attempt)
+            outcome = _acknowledged_outcome(root, record)
             if (
-                record["state"] != "pending" or expected is not None and expected != attempt
+                outcome == "settled" or record["state"] != "pending"
+                or expected is not None and expected != attempt
                 or readiness.get("pid") != record["pid"] or readiness.get("birth") != record["birth"]
                 or child is None and readiness.get("running") is not True
                 or child is not None and child.pid != record["pid"]
             ):
                 return False
-            _acknowledge_launch(root, record, "ready")
+            if outcome is None:
+                _acknowledge_launch(root, record, "ready")
             _remove_launch_custody(path, record)
             _launches.pop(_launch_key(root), None)
             return True
@@ -409,7 +424,8 @@ def spawn_worker(
                     getattr(exc, "process_created", None) is False
                     and getattr(exc, "cleanup_confirmed", None) is True
                 )
-                if refused or isinstance(exc, DaemonSpawnError) and exc.cleanup_confirmed:
+                if refused:
+                    _acknowledge_launch(root, reservation, "settled")
                     _remove_launch_custody(path, reservation)
                 elif isinstance(exc, DaemonSpawnError):
                     _retain_launch_failure(root, reservation, exc)

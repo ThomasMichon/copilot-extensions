@@ -192,6 +192,120 @@ def test_missing_shared_record_is_not_a_launch_acknowledgment(
     assert len(children) == 1
 
 
+@pytest.mark.parametrize("outcome", ["ready", "settled"])
+def test_acknowledged_reservation_unlink_failure_resumes_without_repeating_cleanup(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    root, children, status = pending_creation
+    process.ensure_worker(root, timeout=0)
+    child = children[0]
+    custody = policy.state_dir(root) / "launch-custody.json"
+    unlink = Path.unlink
+    cleanups = []
+
+    def remove(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == custody:
+            raise PermissionError("fixture custody unlink denied")
+        unlink(path, *args, **kwargs)
+
+    def cleanup(receipt: DaemonInstanceReceipt, **kwargs: Any) -> InstanceCleanupResult:
+        cleanups.append(receipt)
+        return InstanceCleanupResult(
+            receipt.instance_id, "settled" if len(cleanups) == 1 else "missing", "fixture",
+        )
+
+    monkeypatch.setattr(process, "cleanup_instance", cleanup)
+    with monkeypatch.context() as denied:
+        denied.setattr(Path, "unlink", remove)
+        if outcome == "ready":
+            status.update(running=True, pid=child.pid, birth=child.birth)
+            assert process.ensure_worker(root)["activation"] == "blocked"
+        else:
+            child.exited[0] = 0
+            monkeypatch.setattr(process, "identity_state", lambda pid, birth: "dead")
+            assert not process.settle_launch_custody(root, None, None)
+    assert custody.is_file()
+    assert process.pending_worker(root) == (False, None)
+    assert len(cleanups) == (1 if outcome == "settled" else 0)
+    assert not custody.exists()
+
+
+@pytest.mark.parametrize("process_created", [True, None])
+def test_confirmed_native_exit_does_not_discard_created_instance_custody(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+    process_created: bool | None,
+) -> None:
+    root = initial_launch_root
+    failure = _uncertain_initial_launch(root)
+    failure.cleanup_confirmed = True
+    failure.process_created = process_created
+    delattr(failure, "process")
+    calls = []
+    settlement: list[Literal["held", "missing", "settled"]] = ["held"]
+
+    def spawn(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        raise failure
+
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    monkeypatch.setattr(process, "identity_state", lambda pid, birth: "dead")
+    monkeypatch.setattr(
+        process, "cleanup_instance",
+        lambda receipt, **kwargs: InstanceCleanupResult(receipt.instance_id, settlement[0], "fixture"),
+    )
+    with pytest.raises(DaemonSpawnError):
+        process.ensure_worker(root, timeout=0)
+    for state in ("held", "missing"):
+        settlement[0] = state
+        with pytest.raises(policy.PolicyError, match="unsettled"):
+            process.pending_worker(root)
+        assert len(calls) == 1
+        assert (policy.state_dir(root) / "launch-custody.json").is_file()
+    settlement[0] = "settled"
+    assert process.pending_worker(root) == (False, None)
+
+
+def test_confirmed_noncreation_unlink_failure_resumes_from_its_acknowledgment(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = initial_launch_root
+    custody = policy.state_dir(root) / "launch-custody.json"
+    unlink = Path.unlink
+
+    def remove(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == custody:
+            raise PermissionError("fixture custody unlink denied")
+        unlink(path, *args, **kwargs)
+
+    def spawn(*args: object, **kwargs: object) -> None:
+        raise DaemonSpawnError("fixture refused", cleanup_confirmed=True, process_created=False)
+
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    with monkeypatch.context() as denied:
+        denied.setattr(Path, "unlink", remove)
+        with pytest.raises(PermissionError, match="unlink denied"):
+            process.ensure_worker(root, timeout=0)
+    assert custody.is_file()
+    assert process.pending_worker(root) == (False, None)
+    assert not custody.exists()
+
+
+def test_acknowledgment_cannot_settle_a_changed_reservation(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+) -> None:
+    root, _children, _status = pending_creation
+    process.ensure_worker(root, timeout=0)
+    path = policy.state_dir(root) / "launch-custody.json"
+    record = json.loads(path.read_text())
+    process._acknowledge_launch(root, record, "settled")
+    record["birth"] = "changed"
+    policy.atomic_json(path, record)
+    assert not process.settle_launch_custody(root, None, None)
+    assert path.is_file()
+    assert str(root.absolute()) in process._launches
+
+
 def test_pending_creation_requires_exit_and_settlement_before_retry(
     pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
@@ -270,7 +384,9 @@ def test_ready_worker_can_adopt_its_initial_launch_after_parent_exit(
         def spawn(*args: object, **kwargs: object) -> SimpleNamespace:
             calls.append(True)
             if len(calls) > 1:
-                raise DaemonSpawnError("fixture confirmed refusal", cleanup_confirmed=True)
+                raise DaemonSpawnError(
+                    "fixture confirmed refusal", cleanup_confirmed=True, process_created=False,
+                )
             return SimpleNamespace(
                 pid=worker.snapshot["pid"], birth=worker.snapshot["birth"], poll=lambda: None,
                 instance_receipt=DaemonInstanceReceipt("a" * 32, root / "registry"),
@@ -309,7 +425,9 @@ def test_factory_settlement_is_not_replayed_from_a_worker_snapshot(
             calls.append(True)
             if len(calls) == 1:
                 raise failure
-            raise DaemonSpawnError("fixture confirmed refusal", cleanup_confirmed=True)
+            raise DaemonSpawnError(
+                "fixture confirmed refusal", cleanup_confirmed=True, process_created=False,
+            )
 
         def settle(receipt: DaemonInstanceReceipt, **kwargs: object) -> InstanceCleanupResult:
             settlements.append(receipt)
@@ -383,7 +501,9 @@ def test_initial_ensure_resumption_requires_exact_settlement(
         calls.append(True)
         if len(calls) == 1:
             raise _uncertain_initial_launch(root)
-        raise DaemonSpawnError("fixture confirmed refusal", cleanup_confirmed=True)
+        raise DaemonSpawnError(
+            "fixture confirmed refusal", cleanup_confirmed=True, process_created=False,
+        )
 
     def settle(receipt: DaemonInstanceReceipt, **kwargs: object) -> InstanceCleanupResult:
         assert kwargs["terminate"] is False

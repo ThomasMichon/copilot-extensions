@@ -86,6 +86,10 @@ caller, reconcile their retained handles against that acknowledgment. A missing
 reservation alone never releases local custody. Acknowledgments remain in
 `launch-acknowledgments/<attempt>.json` so a delayed caller can reconcile even
 after a newer attempt begins; they are not expiry-based launch permission.
+If reservation removal fails, retries require an acknowledgment matching the
+entire retained reservation and finish that removal without repeating consumed
+cleanup. Native child exit alone does not confirm instance settlement, even
+when the launch provider reports its process cleanup complete.
 An ordinary provider error can release its reservation only when it explicitly
 confirms both non-creation and completed cleanup; exception class or error text
 alone is not that evidence.
