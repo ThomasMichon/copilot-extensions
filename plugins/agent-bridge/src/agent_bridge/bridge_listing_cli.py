@@ -75,7 +75,8 @@ def command(args: argparse.Namespace) -> None:
     if not result["bridges"] and not cross_project:
         print(
             f"[INFO] No bridges matched project {scope['project']!r} with these filters. "
-            "Use --all-projects (or --fleet) to see other projects and their names.",
+            "Drop --project and use --all-projects (or --fleet) to see other projects "
+            "and their names.",
             file=sys.stderr,
         )
     if not result["complete"]:
@@ -136,8 +137,8 @@ Scope: by default only the project that owns the current working directory.
   --project REPO      another project, without changing directories
                       (accepted before or after the verb)
   --all-projects      every project known to this Bridge host
-  --fleet             every declared machine and venue; spans all projects
-                      unless --project is also given
+  --fleet             (list only) every declared machine and venue; spans
+                      all projects unless --project is also given
 Discover names without prior knowledge: run 'list --all-projects --json' (or
 'list --fleet --json') and read each row's 'project', 'machine' and
 'namespace'. A namespace is the hosting venue kind, for example local,

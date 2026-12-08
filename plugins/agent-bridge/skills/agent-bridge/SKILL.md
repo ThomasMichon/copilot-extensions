@@ -285,7 +285,8 @@ to inspect one exact workspace/native/managed identity from that projection.
 after the verb. To discover project names, run `list --all-projects --json` and
 read each row's `project`, `machine` and `namespace` (the venue kind); text
 output adds `project=` in cross-project views. An empty project-scoped `list`
-prints a hint to retry with `--all-projects` or `--fleet`.
+prints a hint to drop `--project` and retry with `--all-projects` or `--fleet`
+(`--fleet` is `list`-only).
 Use `list --active --fleet --json` for active conversations across the declared
 fleet. It requires the serving daemon's `bridge_activity: 1` and `bridge_fleet: 1`
 capabilities. An explicit `--project` retains project scope; otherwise `--fleet`
