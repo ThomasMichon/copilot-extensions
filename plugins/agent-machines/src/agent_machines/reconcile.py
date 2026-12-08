@@ -194,7 +194,8 @@ def runtime_spot_check_results(
             check = runner(check_cmd, timeout=_RUNTIME_CHECK_TIMEOUT)
             healthy = check.returncode == 0
             check_error: Exception | None = None
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
             check = None
             healthy = False
             check_error = exc
@@ -215,6 +216,7 @@ def runtime_spot_check_results(
             selection = _runtime_repair.select_engine(home)
             repair_cmd = _runtime_repair.repair_command(selection, name, runner=runner)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
             detail = _runtime_detail(check, check_error)
             results.append(
                 _resources.ResourceResult(
@@ -253,7 +255,8 @@ def runtime_spot_check_results(
                 repair_cmd, timeout=_resources.DEFAULT_TIMEOUT,
                 environment=selection.environment,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
             results.append(_resources.ResourceResult(
                 "runtime-spot-check", name, True, False, "error",
                 detail=f"automatic runtime repair outcome unconfirmed: {exc}",
@@ -279,7 +282,8 @@ def runtime_spot_check_results(
         try:
             post = runner(check_cmd, timeout=_RUNTIME_CHECK_TIMEOUT)
             post_error: Exception | None = None
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+            _runtime_repair.settle_transport_cleanup(exc)
             post = None
             post_error = exc
         if post is None or post.returncode != 0:

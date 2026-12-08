@@ -764,14 +764,19 @@ Resources appear in every verb:
   remain visible as `skipped` results with a reason; plain restore behavior is
   otherwise unchanged.
   An unhealthy runtime's automatic repair uses the selected, retained Engine's
-  `update --target <plugin> --auto --no-manager` path, not a raw payload installer.
+  isolated runtime phase with `--plugin <plugin> --force-runtime <plugin> --auto
+  --no-manager`, not a raw payload installer or version-gated targeted refresh.
   Before dispatch, Machines checks that same Engine's read-only inventory for
-  both queued and borrowed automatic-ownership admission support. Older or
+  both queued and borrowed automatic-ownership admission support plus the
+  declared isolated runtime phase. This reconciles same-version failures such
+  as missing binstubs. Older or
   unqualified receivers report a repair error without trying installer fallback;
   healthy runtime checks need no Engine query. The executor rechecks current
   automatic-update policy before effects. Independent restore surfaces continue,
   but failed or unconfirmed repairs prevent successful convergence. This does
   not enroll an automatic owner or change explicit manual updates.
+  Retained process/Job/pipe cleanup errors receive a bounded settlement attempt;
+  unresolved custody propagates instead of starting more work.
 - `agent-machines restore --json` includes a `resources` list (each result has
   `status: ok|changed|deferred|skipped|error`), a `plan.resources` list, and
   stable `authority_decisions`. Any resource error makes the top-level `ok`

@@ -331,9 +331,14 @@ def test_runtime_spot_check_repairs_only_after_failed_readiness(
             return R.RunOutcome(0, json.dumps({
                 "contract": 1, "execution_source": str(selection.root),
                 "automatic_update_capabilities": sorted(runtime_repair.REQUIRED_CAPABILITIES),
+                "project_controller_delegation": {
+                    "schema": runtime_repair.DELEGATION_SCHEMA, "version": 1,
+                    "isolated_runtime_phase": True,
+                },
             }), "")
         if argv == [
-            "retained-engine", "update", "--target", "agent-machines", "--auto", "--no-manager",
+            "retained-engine", "update", "--phase", "runtimes", "--plugin", "agent-machines",
+            "--force-runtime", "agent-machines", "--auto", "--no-manager",
         ]:
             state["healthy"] = True
             return R.RunOutcome(0, "", "")
@@ -347,7 +352,8 @@ def test_runtime_spot_check_repairs_only_after_failed_readiness(
     assert calls == [
         ["agent-machines", "installer-readiness"],
         ["retained-engine", "update", "--inventory", "--json"],
-        ["retained-engine", "update", "--target", "agent-machines", "--auto", "--no-manager"],
+        ["retained-engine", "update", "--phase", "runtimes", "--plugin", "agent-machines",
+         "--force-runtime", "agent-machines", "--auto", "--no-manager"],
         ["agent-machines", "installer-readiness"],
     ]
 

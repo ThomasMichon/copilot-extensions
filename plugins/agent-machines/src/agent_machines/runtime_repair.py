@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from agent_procutil.owned_process import run_caller_owned
+from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from configuration_context.runtime import deployed_runtime_python
 
 from . import _peer_launch, resources
@@ -18,6 +19,7 @@ REQUIRED_CAPABILITIES = {
     "queued-automatic-ownership/v1",
     "borrowed-engine-automatic-ownership/v1",
 }
+DELEGATION_SCHEMA = "copilot-extensions.project-update-delegation"
 
 
 class CommandRunner(Protocol):
@@ -95,6 +97,28 @@ def _invalid_constant(value: str) -> object:
     raise ValueError(f"non-JSON inventory constant: {value}")
 
 
+def settle_transport_cleanup(error: Exception) -> None:
+    """Settle retained transport resources or propagate their exact custody."""
+    pending: list[BaseException] = [error]
+    visited: set[int] = set()
+    deadline = time.monotonic() + 5
+    while pending:
+        retained = pending.pop()
+        if id(retained) in visited:
+            continue
+        visited.add(id(retained))
+        if isinstance(retained, OwnedCleanupError):
+            try:
+                retained.retry_cleanup(deadline=deadline)
+            except Exception as cleanup_error:
+                raise retained from cleanup_error
+        else:
+            pending.extend(
+                nested for nested in (retained.__cause__, retained.__context__)
+                if nested is not None
+            )
+
+
 def repair_command(
     selection: EngineSelection, name: str, *, runner: CommandRunner,
 ) -> list[str]:
@@ -128,4 +152,14 @@ def repair_command(
         or not REQUIRED_CAPABILITIES.issubset(capabilities)
     ):
         raise ValueError("selected Engine lacks guarded automatic runtime repair support")
-    return [*selection.prefix, "update", "--target", name, "--auto", "--no-manager"]
+    delegation = data.get("project_controller_delegation")
+    if (
+        not isinstance(delegation, dict) or delegation.get("schema") != DELEGATION_SCHEMA
+        or type(delegation.get("version")) is not int or delegation["version"] != 1
+        or delegation.get("isolated_runtime_phase") is not True
+    ):
+        raise ValueError("selected Engine lacks isolated runtime repair support")
+    return [
+        *selection.prefix, "update", "--phase", "runtimes", "--plugin", name,
+        "--force-runtime", name, "--auto", "--no-manager",
+    ]

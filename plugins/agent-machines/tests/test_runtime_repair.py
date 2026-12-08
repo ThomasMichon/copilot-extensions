@@ -14,6 +14,7 @@ import pytest
 
 from agent_machines import _peer_launch, reconcile, resources, runtime_repair
 from agent_machines.manifest import load_package
+from agent_procutil.owned_process import OwnedCleanupError
 
 from ._helpers import base_package, write_package
 
@@ -38,12 +39,17 @@ def _inventory(selection: runtime_repair.EngineSelection) -> dict[str, Any]:
     return {
         "contract": 1, "execution_source": str(selection.root),
         "automatic_update_capabilities": sorted(runtime_repair.REQUIRED_CAPABILITIES),
+        "project_controller_delegation": {
+            "schema": runtime_repair.DELEGATION_SCHEMA, "version": 1,
+            "isolated_runtime_phase": True,
+        },
     }
 
 
 @pytest.mark.parametrize("defect", [
     "old", "missing-borrowed", "missing-queue", "foreign", "relative", "malformed",
     "duplicate", "boolean-contract", "non-list", "non-string", "oversize", "failed", "nonfinite",
+    "no-isolated-phase", "unqualified-phase",
 ])
 def test_unqualified_inventory_never_dispatches(
     tmp_path: Path, selection: runtime_repair.EngineSelection, defect: str,
@@ -65,6 +71,10 @@ def test_unqualified_inventory_never_dispatches(
         data["automatic_update_capabilities"] = "queued-automatic-ownership/v1"
     elif defect == "non-string":
         data["automatic_update_capabilities"].append({})
+    elif defect == "no-isolated-phase":
+        data.pop("project_controller_delegation")
+    elif defect == "unqualified-phase":
+        data["project_controller_delegation"]["isolated_runtime_phase"] = False
     text = json.dumps(data)
     if defect == "malformed":
         text = "{"
@@ -113,7 +123,8 @@ def test_repair_failure_and_unknown_outcome_never_retry(
             data["automatic_update_capabilities"].append("future-capability/v2")
             return resources.RunOutcome(0, json.dumps(data), "")
         assert argv == [
-            *selection.prefix, "update", "--target", "agent-example", "--auto", "--no-manager",
+            *selection.prefix, "update", "--phase", "runtimes", "--plugin", "agent-example",
+            "--force-runtime", "agent-example", "--auto", "--no-manager",
         ]
         if outcome == "timeout":
             raise subprocess.TimeoutExpired(argv, timeout)
@@ -313,6 +324,10 @@ def test_current_and_prior_receiver_process_boundary(
         "automatic_update_capabilities": (
             sorted(runtime_repair.REQUIRED_CAPABILITIES) if supported else []
         ),
+        "project_controller_delegation": {
+            "schema": runtime_repair.DELEGATION_SCHEMA, "version": 1,
+            "isolated_runtime_phase": True,
+        },
     }
     script = tmp_path / "receiver.py"
     script.write_text(
@@ -321,17 +336,20 @@ def test_current_and_prior_receiver_process_boundary(
         "parser.add_argument('verb', choices=['update'])\n"
         "parser.add_argument('--inventory', action='store_true')\n"
         "parser.add_argument('--json', action='store_true')\n"
-        "parser.add_argument('--target')\n"
+        "parser.add_argument('--phase', choices=['runtimes'])\n"
+        "parser.add_argument('--plugin')\n"
+        "parser.add_argument('--force-runtime')\n"
         "parser.add_argument('--auto', action='store_true')\n"
         "parser.add_argument('--no-manager', action='store_true')\n"
         "args = parser.parse_args()\n"
         "assert os.environ['SELECTED'] == 'receiver'\n"
         f"inventory = json.loads({json.dumps(inventory)!r})\n"
         "if args.inventory:\n"
-        "    assert args.json and not args.target\n"
+        "    assert args.json and not args.plugin\n"
         "    print(json.dumps(inventory))\n"
         "else:\n"
-        "    assert args.target == 'agent-example' and args.auto and args.no_manager\n"
+        "    assert args.phase == 'runtimes' and args.plugin == args.force_runtime == 'agent-example'\n"
+        "    assert args.auto and args.no_manager\n"
         "    print('automatic suite updates belong to the manager owner; nothing ran', file=sys.stderr)\n"
         "    raise SystemExit(3)\n",
         encoding="utf-8",
@@ -353,3 +371,101 @@ def test_current_and_prior_receiver_process_boundary(
     )
     assert result.returncode == 3
     assert "manager owner; nothing ran" in result.stderr
+
+
+class _RetainedCleanup(OwnedCleanupError):
+    def __init__(self, *, settles: bool) -> None:
+        super().__init__(None)
+        self.settles = settles
+        self.attempts = 0
+
+    def retry_cleanup(self, *, deadline: float) -> None:
+        self.attempts += 1
+        if not self.settles:
+            raise RuntimeError("fixture cleanup is unsettled")
+
+
+@pytest.mark.parametrize("phase", ["check", "selection", "inventory", "repair", "postcheck"])
+@pytest.mark.parametrize("settles", [False, True])
+def test_cleanup_custody_is_settled_or_propagated_before_further_work(
+    tmp_path: Path, selection: runtime_repair.EngineSelection, monkeypatch: pytest.MonkeyPatch,
+    phase: str, settles: bool,
+) -> None:
+    retained = _RetainedCleanup(settles=settles)
+    calls: list[str] = []
+    checks = 0
+    raised = False
+
+    def fail() -> None:
+        nonlocal raised
+        raised = True
+        if phase == "selection":
+            raise ValueError("translated resolver error") from retained
+        raise retained
+
+    def select(home: Path) -> runtime_repair.EngineSelection:
+        if phase == "selection":
+            fail()
+        return selection
+
+    monkeypatch.setattr(runtime_repair, "select_engine", select)
+
+    def runner(
+        argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
+    ) -> resources.RunOutcome:
+        nonlocal checks
+        if argv[0] == "agent-example":
+            checks += 1
+            current = "check" if checks == 1 else "postcheck"
+        else:
+            current = "inventory" if "--inventory" in argv else "repair"
+        if raised:
+            assert settles and retained.attempts == 1
+        calls.append(current)
+        if current == phase and not raised:
+            fail()
+        if current == "inventory":
+            return resources.RunOutcome(0, json.dumps(_inventory(selection)), "")
+        return resources.RunOutcome(1 if current == "check" else 0, "", "")
+
+    if settles:
+        reconcile.runtime_spot_check_results(
+            home=tmp_path, plat="linux", dry_run=False, runner=runner,
+        )
+    else:
+        with pytest.raises(OwnedCleanupError) as caught:
+            reconcile.runtime_spot_check_results(
+                home=tmp_path, plat="linux", dry_run=False, runner=runner,
+            )
+        assert caught.value is retained
+        assert calls[-1] == ("check" if phase == "selection" else phase)
+    assert retained.attempts == 1
+
+
+@pytest.mark.parametrize("phase", ["inventory", "repair", "postcheck"])
+@pytest.mark.parametrize("error", [UnicodeError, RuntimeError])
+def test_completed_transport_failures_are_error_results(
+    tmp_path: Path, selection: runtime_repair.EngineSelection,
+    phase: str, error: type[Exception],
+) -> None:
+    checks = 0
+
+    def runner(
+        argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
+    ) -> resources.RunOutcome:
+        nonlocal checks
+        if argv[0] == "agent-example":
+            checks += 1
+            current = "check" if checks == 1 else "postcheck"
+        else:
+            current = "inventory" if "--inventory" in argv else "repair"
+        if current == phase:
+            raise error("fixture transport failed")
+        if current == "inventory":
+            return resources.RunOutcome(0, json.dumps(_inventory(selection)), "")
+        return resources.RunOutcome(1 if current == "check" else 0, "", "")
+
+    result = reconcile.runtime_spot_check_results(
+        home=tmp_path, plat="linux", dry_run=False, runner=runner,
+    )[0]
+    assert result.status == "error" and "fixture transport failed" in result.detail
