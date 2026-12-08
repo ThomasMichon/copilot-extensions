@@ -872,6 +872,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_compact_finalized_args(p_compact)
     register_prune_subparser(sub)
 
+    from agent_logger.sync.events_rotate_cli import register_rotate_subparser
+
+    register_rotate_subparser(sub)
+
     p_logs = sub.add_parser(
         "compact-logs",
         help="create verified settled-log ZIP snapshots, retaining all originals",
@@ -972,6 +976,10 @@ def main(argv: list[str] | None = None) -> int:
             from agent_logger.sync.events_prune_cli import run_prune_command
 
             return run_prune_command(cfg, args)
+        if args.command == "rotate-events":
+            from agent_logger.sync.events_rotate_cli import run_rotate_command
+
+            return run_rotate_command(cfg, args)
         if args.command == "compact-hub":
             return do_compact_hub(
                 cfg, dry_run=args.dry_run, verbose=args.verbose

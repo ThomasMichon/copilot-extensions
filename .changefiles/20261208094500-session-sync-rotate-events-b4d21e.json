@@ -1,0 +1,6 @@
+{
+  "comment": "Add session-sync rotate-events to have Copilot rotate oversized events.jsonl logs of idle, unowned sessions through a headless ACP load (dry run unless --apply)",
+  "changes": [
+    { "plugin": "agent-logger", "type": "minor" }
+  ]
+}
