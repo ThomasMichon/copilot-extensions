@@ -2,11 +2,15 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 3.2, approved. Two design critiques have been folded in
+Status: revision 3.3, approved. Two design critiques have been folded in
 (Appendix A and A.2), followed by an author consistency pass (A.3). The
 open questions in section 18 are decided. Revision 3.1 records those
 decisions. Revision 3.2 changes how the Host looks up the peer's uid
-(section 7, from F1a's review); the design is otherwise unchanged from
+(section 7, from F1a's review). Revision 3.3 folds in the next reviews
+(Appendix A.4): it corrects what the handshake claims (sections 3 and 7),
+puts all of shutdown under one deadline (section 7.1), splits v1
+retirement into F7a and F7b (sections 12 and 14), and keeps the v1 launch
+path until F7b (section 13). The design is otherwise unchanged from
 revision 3.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
 SSH afterwards) and the driver-core Session Host they run.
@@ -62,7 +66,7 @@ Constraints:
   `--support-json` does today. No Python is shipped as strings.
 - The v2 far side requires Linux (`PR_SET_CHILD_SUBREAPER`, `/proc`).
   `--support-json` advertises v2 only on Linux; elsewhere the bridge uses
-  v1 until F7, then refuses. Windows far sides are a later tier.
+  v1 until F7a, then refuses. Windows far sides are a later tier.
 
 Non-goals:
 
@@ -114,9 +118,12 @@ findings away):
   bridge's local forward port after the forward has died and relays traffic
   to the real Host through its own far-side access. Mutual authentication
   and port binding (section 7) prevent credential theft and impersonation,
-  but a relay could observe the stream after the handshake. Unix-socket
-  local forwards would close this on POSIX bridges; they are out of this
-  series (Q2). This is no worse than today.
+  but a relay that passes the handshake frames through unchanged passes
+  verification, and could then observe or alter the stream after the
+  handshake, which is not authenticated. Integrity after the handshake
+  relies on the transport protecting the whole path to the Host.
+  Unix-socket local forwards would narrow this on POSIX bridges; they are
+  out of this series (Q2, follow-up #15836). This is no worse than today.
 - O4. Processes the Host's tree hands to another manager (`systemd-run`,
   `at`, a user service manager) or that gain other credentials (setuid).
   The drain and the census cannot see them.
@@ -402,8 +409,8 @@ consumes or corrupts the secret, and the launch fails closed with
 add a second interactive exchange to work around them. Tests cover both
 cases (F2b).
 
-This replaces v1's detached `setsid nohup` command string, the state-file
-polling loop (`_poll_state`) and its per-poll Python start (#15749 round
+For v2 launches this replaces v1's detached `setsid nohup` command string,
+the state-file polling loop (`_poll_state`) and its per-poll Python start (#15749 round
 16, finding 6). Time to readiness becomes one exec round trip plus one
 handshake.
 
@@ -453,9 +460,18 @@ mac_t = HMAC(K, "cdh/v2/term"   | 2 | c1 | c2 | sid | launch_id | port | status 
   Host computes `mac_h` from its own values: its bound port, PID, start
   ticks and boot id. The bridge computes it from the values it expects: the
   remote port it forwarded to, and the PID, start ticks and boot id from
-  the record, ready line or hint. A match proves both that the peer holds
-  the key and that it is the expected process on the expected port. A relay
-  on another port, a recycled PID or a different boot fails the MAC.
+  the record, ready line or hint. A match proves that the peer holds the
+  key and that its proof was computed for the expected launch, port, PID,
+  start ticks, boot and fresh nonces: a recycled PID, a different boot or
+  another launch's Host fails the MAC.
+- What the handshake does not prove: that nothing sits between the bridge
+  and the Host. An on-path relay can pass `C`, `R` and `V` through
+  unchanged and verification still succeeds. The frames after `V` are not
+  authenticated, so such a relay could observe or alter inspection results
+  and the attach stream. Integrity after the handshake relies on the
+  transport protecting the whole path to the Host: an ssh forward to the
+  far side's loopback, plus the peer filter below (T1). The bridge-side
+  exposure is O3.
 - `host_generation` is the Host's per-process random token (the existing
   `_inspection_generation`). On reattach it must equal the recorded value.
 - Both sides compare with `hmac.compare_digest`. Fresh c1 and c2 on every
@@ -463,7 +479,7 @@ mac_t = HMAC(K, "cdh/v2/term"   | 2 | c1 | c2 | sid | launch_id | port | status 
   side's MAC as the other's. The version is inside every MAC.
 - `sid` is bound in the MACs but never sent, so an unauthenticated client
   learns only a public launch id.
-- After `V` verifies, the connection is authenticated for the stated
+- After `V` verifies, the Host admits the connection for the stated
   purpose only:
   - `inspect` returns one snapshot (the v1 PONG fields, plus PID, start
     ticks, boot id and port for diagnostics) and closes;
@@ -488,7 +504,7 @@ mac_t = HMAC(K, "cdh/v2/term"   | 2 | c1 | c2 | sid | launch_id | port | status 
 - The bridge verifies `mac_h` before sending anything that depends on the
   Host's identity.
 - A Host launched with v2 refuses v1 PING and v1 ATTACH. The far-side
-  driver keeps v1 for v1 launches until F7.
+  driver keeps v1 for v1 launches until F7b.
 - `ATTACH_PRIVATE` (the native-control staging ticket) and the websocket
   front are local-only. The launcher rejects them together with
   `--launch-v2`.
@@ -505,14 +521,20 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 1. If a `terminate` connection is active, it owns shutdown: the
    child-exit close path is suppressed until `X` has been sent on that
    connection.
-2. Stop accepting connections.
+2. Stop accepting connections, and start one shutdown deadline of 20 s.
+   Steps 3 and 4 both run under it. Nothing in them waits without a bound,
+   so a copilot that never finishes exiting cannot keep shutdown from
+   reaching the deadline.
 3. Terminate copilot with the existing `_terminate_child`. Except under the
-   `cli` lifetime policy (which calls the child's own `terminate()`), that
+   `cli` lifetime policy (which awaits the child's own `terminate()`), that
    is an immediate SIGKILL tree walk with no SIGTERM grace period; adding
-   one is out of scope. Wait for copilot with
-   the asyncio process's `wait()`. The Host never calls `waitpid` on the
-   asyncio-owned PID.
-4. Drain, with a 20 s deadline. Repeatedly:
+   one is out of scope. Under the `cli` policy, `terminate()` is awaited
+   only for the remaining budget. Then wait for copilot through the asyncio
+   process's `wait()`, also bounded by the remaining budget (a timeout
+   abandons a shielded wait without disturbing the process's own
+   bookkeeping). The Host never calls `waitpid` on the asyncio-owned PID.
+4. Drain descendants concurrently with that wait. Repeatedly, until the
+   deadline:
    - list the Host's direct children from every task's
      `/proc/self/task/<tid>/children`, falling back to a `/proc` scan for
      `ppid == self` when that file is unavailable, and exclude the
@@ -520,22 +542,29 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
    - SIGKILL each listed child and reap it with `waitpid(pid, WNOHANG)`.
      The Host never calls `waitpid(-1)`;
    - a periodic reaper also reaps inherited zombie children by PID;
-   - after the last reap, list again. The drain is complete only when the
-     list is empty. A child still present at the deadline, for example one
-     in uninterruptible sleep (`D`), makes it `incomplete`.
+   - after the last reap, list again.
+
+   The drain is complete only when copilot's `wait()` has completed and the
+   list is empty. Anything still outstanding at the deadline makes it
+   `incomplete`. A copilot whose `wait()` has not completed, for example
+   one in uninterruptible sleep (`D`), counts as one remaining process, as
+   does each listed child.
 5. If the drain is complete, the drain-complete function removes the
    registration file and then the claim, relative to the held dir fd. This
    is the only code that removes either file.
 6. If a `terminate` connection is active, send `X` with `complete` or
-   `incomplete` and the remaining count.
-7. Exit.
+   `incomplete` and the remaining count. The write has its own 2 s bound;
+   if it does not complete, the connection is closed without `X`.
+7. Exit without waiting for an unfinished copilot wait. The kernel
+   re-parents a copilot that is still present, and because the drain was
+   `incomplete` the claim and registration stay in place.
 
-The drain deadline (20 s) stays below the existing owner-stop bound
-(`_OWNER_STOP_BOUND_S = 30.0` in `host_custody.py`, which arms
-`os._exit(143)`), leaving 10 s of margin. A test asserts
-`drain_deadline + margin <= owner-stop bound`. If the bound fires anyway,
-`os._exit` leaves the claim and registration in place, which is the safe
-outcome.
+The shutdown deadline (20 s) plus the `X` write bound (2 s) stays below the
+existing owner-stop bound (`_OWNER_STOP_BOUND_S = 30.0` in
+`host_custody.py`, which arms `os._exit(143)`), leaving 8 s of margin. A
+test asserts `shutdown_deadline + x_write_bound + margin <= owner-stop
+bound`. If the bound fires anyway, `os._exit` leaves the claim and
+registration in place, which is the safe outcome.
 
 Only a MAC-verified `X complete` is proof P1. If `X` is lost after step 5,
 recovery can reach the same conclusion through the fence (P4), because the
@@ -844,14 +873,18 @@ far-side code path dispatches on the record, not on the selector.
 - F4a also changes v1: `missing` becomes pending (section 8.2), and new v1
   launches start recording the pinned runtime identity (section 8.1).
 - F6 flips the default to `2` and, in the same PR, retires the v1
-  negative-proof machinery (section 13), after F5 has landed. Doing both
-  together leaves no window in which v2 is the default while the v1 `dead`
-  release still exists. v1 records keep working on the legacy path below.
-  The bundle is shipped per launch by the launching bridge, so after F6 new
-  v1 Hosts come only from a bridge still on an older version or with the
-  selector set to `1`. Setting `1` after F6 is a fallback that accepts the
-  legacy cost: such Hosts are released only by pinned P3 or `forget`. F7
-  therefore waits until every bridge in the fleet defaults to v2.
+  negative-release decision paths (section 13), after F5 has landed. Doing
+  both together leaves no window in which v2 is the default while the v1
+  `dead` release still exists.
+- After F6, selector `1` remains a supported rollback. It still launches
+  v1 Hosts, using the v1 launch and readiness code that section 13 keeps
+  until F7b. Such Hosts accept the legacy cost: they are released only by
+  pinned P3 or `forget`, and a v1 launch that fails before ready keeps its
+  reservation on the same terms. F6 adds a selector-1 launch test (launch,
+  readiness through the v1 state file, v1 ATTACH, and a stop that stays
+  pending until P3), which runs until F7b removes the fallback. The bundle
+  is shipped per launch by the launching bridge, so a bridge still on a
+  version before F6 also starts v1 Hosts.
 - Legacy v1 records (from F6 on) are handled fail-closed:
   - reattach still works (v1 ATTACH with the stored nonce, unchanged);
   - release only on P3, and only for records that carry the pinned runtime
@@ -865,13 +898,45 @@ far-side code path dispatches on the record, not on the selector.
 
   No bounded legacy negative-proof path is kept. Each one we built is what
   the review rounds kept breaking.
-- F7 removes the v1 far-side client and the far-side use of v1 PING and
-  ATTACH auth in driver-core. The local Host keeps v1 until it adopts v2
-  separately.
+- Retiring v1 takes two slices. The selector governs only new launches and
+  F6 keeps legacy reattachment, so removing the v1 client while a v1 Host
+  still runs would leave that session with no client able to reach it.
+  - F7a disables new v1 far-side launches. Selector `1` is refused for a
+    new launch with a value-free error, and the bridge no longer falls back
+    to v1 for a far side that does not advertise v2; it refuses, as for
+    Windows. Retained v1 records keep the legacy path above unchanged:
+    reattach, v1 TERMINATE, pinned P3 and `forget`. `doctor` lists the
+    retained v1 far-side records on each bridge with their settlement
+    route: settlement by P3 or `forget`, or migration by an explicit stop
+    followed by a resume, which starts a v2 launch from the session's
+    persisted state and leaves the v1 record to settle. F7a tests that a
+    retained v1 record still reattaches, stops and settles while new v1
+    launches are disabled.
+  - F7b removes the v1 far-side client, the v1 launch and readiness code
+    that section 13 keeps, and the far-side use of v1 PING and ATTACH auth
+    in driver-core, only when all of these hold:
+    1. The supported rollback window has closed. F7a's release has been
+       promoted to every channel the fleet uses, and no release before it
+       is still a supported rollback target, so no supported release or
+       setting can start a v1 far-side Host. The release notes for F7b
+       state that rolling back across it is not supported.
+    2. `doctor` reports zero retained v1 far-side records on every bridge
+       in the fleet: each has been settled or migrated.
+    3. A retained-session compatibility test passes. A bridge without the
+       v1 client, given a leftover v1 record, loads its index, reports the
+       record, keeps the session reserved and blocks new launches for it
+       until `forget`, and never releases the record or fails on it.
+
+  The local Host keeps v1 until it adopts v2 separately.
 
 ## 13. What gets deleted
 
-From dev (introduced by #15571, #15686 and #15677), in F6:
+From dev (introduced by #15571, #15686 and #15677). F6 deletes only the
+v1 negative-release decision paths. The v1 launch and readiness code stays
+until F7b, because selector `1` still launches v1 Hosts during the
+rollback window (section 12).
+
+Deleted in F6:
 
 - `session_host/remote_stop.py` (643 lines): the verdict, observe and load
   snippets and the stop-verdict parser;
@@ -880,17 +945,25 @@ From dev (introduced by #15571, #15686 and #15677), in F6:
   production caller on dev. `checked_remote_path` already lives in
   `ssh_destination.py`; `ssh_endpoint.py` switches to importing it from
   there;
-- the v1 branch of `session_host/remote_reap.py`. The function and its
-  signature stay, dispatching to v2;
+- the v1 negative-proof branch of `session_host/remote_reap.py`. The
+  function and its signature stay, dispatching v2 records to the v2 flow
+  and legacy v1 records to the fail-closed legacy path of section 12;
 - in `spawner.py`:
-  - the negative path of `_abort_remote_launch` (`remote_stop_command`);
+  - the negative path of `_abort_remote_launch` (`remote_stop_command`).
+    A v1 launch that fails before ready stays pending (section 12);
   - the shell `/proc` and boot-id probe and the stop verdict in
     `recover_record`;
-  - `_authority_path`;
-  - `_poll_state`'s authority read;
-  - `_NONCE_ENV` in `build_remote_launch`;
-- the matching tests (`test_hosted_remote_stop.py`, and the authority and
-  verdict parts of the remote retirement tests).
+- the matching tests (`test_hosted_remote_stop.py`, and the verdict parts
+  of the remote retirement tests).
+
+Kept until F7b (v1 launch and readiness, used by selector `1`), and
+covered by F6's selector-1 launch test:
+
+- `_NONCE_ENV` in `build_remote_launch`, which hands a v1 Host its nonce;
+- `_authority_path` and `_poll_state`'s authority read, which discover a
+  new v1 Host's port, and the authority-read parts of their tests.
+
+F7b deletes these together with the v1 far-side client.
 
 Kept: the retirement and reservation bookkeeping from #15686 (only its
 decision source changes); the endpoint descriptors, forward rebuild and
@@ -918,7 +991,7 @@ Estimates are changed lines including tests.
 | Slice | Content | Tests | Est. |
 |---|---|---|---|
 | F1a | driver-core: `host_auth.py` (canonical encoding, MACs, `C`/`R`/`V` frames); Host dispatch for v2 `inspect` and `attach`; pre-auth bounds; Linux peer-uid filter. The Host takes its key from an in-process argument; no launcher changes. | in-process Host over real loopback: good path, wrong key, replay, reflection, wrong port or PID in the bridge's expected values, truncated or oversized frames, wrong frame order, deadline, foreign-uid peer closed, v1 frames refused by a v2 Host, v2 frames refused by a v1 Host | ~550 |
-| F1b | driver-core: subreaper; the single shutdown routine (7.1); `terminate`, `X` ack; drain-complete callback; terminate owns shutdown until `X` is sent | Linux: child plus `setsid` grandchild drained; `incomplete` at the deadline; `X` delivered while copilot exits; drain-complete callback runs only on a complete drain; deadline below the owner-stop bound | ~450 |
+| F1b | driver-core: subreaper; the single shutdown routine under one deadline (7.1); `terminate`, `X` ack; drain-complete callback; terminate owns shutdown until `X` is sent | Linux: child plus `setsid` grandchild drained; `incomplete` at the deadline; a copilot whose `wait()` never completes (and, under the `cli` policy, a `terminate()` that never returns) still reaches the deadline and sends `X incomplete` counting it; an `X` write that never completes is closed at its bound; `X` delivered while copilot exits; drain-complete callback runs only on a complete drain; shutdown deadline plus `X` bound below the owner-stop bound | ~500 |
 | F2a | driver-core: `host_registration.py` (session dir, dir token via `link()`, `init_start` and `instance_check`, claim fence with body via `link()` decided by `st_nlink`, fence token, registration write and remove, reader); subcommands `--prepare-launch`, `--list-registrations`, `--fence-launch`, `--identity`; `strict_json.py`; bundle module list | fence race (two creators, one winner); fence retry with the same token answers `fenced`, a different token `claimed`; instance mismatch answers `unknown`; `init_start` `null` or the initial PID namespace yields weak scope inputs; malformed dir token is unreadable; malformed, oversized and symlinked entries skipped; no file is ever removed by these subcommands | ~600 |
 | F2b | driver-core: `--launch-v2` (instance check, bounded stdin secret, single fork and `setsid`, session lock, claim by the child, environment marker, registration, ready line); wires the drain-complete callback to file removal | survival after the launching process group and stdio close; `getsid(host_pid) == host_pid`; ready-line contract; a fenced launch never starts; a second launch while a Host holds `host.lock` reports `busy` without a claim; a delayed launch with a stale `init_start` or boot id refuses; a noisy startup file still yields the ready line; a stdin-consuming startup file fails with `bad-secret` | ~500 |
 | F3a | bridge: v2 client (`far_side_v2.py`: one strict parser per contract, handshake client); HostRecord v2 fields; selector; intent-before-effect launch in the spawner | end to end against the real bundle through a local subprocess transport (no ssh); the secret never in argv, environment, repr or logs; crash between intent and launch | ~750 |
@@ -926,8 +999,9 @@ Estimates are changed lines including tests.
 | F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended to `{engine_id, container_id, started_at, status, pid_mode}` with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation | ~600 |
 | F4b | bridge: `Decision` type, proofs P1 to P4, the settle flow (10.4), stop, abort and recovery v2 branches, `reap_far_side_host` v2 dispatch (same signature), tombstones, unknown-launch blocking (10.5) | per-proof release; a property test that injects every failure at every step and asserts no release without a proof; no registration plus an unreachable target stays pending; a weak-scope `launching` record needs P4; a record with `p3_eligible = false` is never released by P3; a `busy` launch is fenced and the session stays reserved and blocked | ~750 |
 | F5 | driver-core: `host_census.py` and `--census`; bridge: settle step 4 and the 10.5 census case | zombie Host, exited-but-unreaped member, start-tick mismatch, environment-marker member, `hidepid` or `EACCES` gives `unknown`, disagreeing scans, instance mismatch | ~400 |
-| F6 | selector default becomes v2; delete the section 13 items; legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3 | deletion-heavy; added lines ~300 |
-| F7 | remove the v1 far-side client and far-side v1 auth (after the fleet defaults to v2) | n/a | small |
+| F6 | selector default becomes v2; delete the section 13 F6 items (v1 negative-release decisions only); legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3; selector-1 launch test (launch, v1 readiness, v1 ATTACH, stop pending until P3) | deletion-heavy; added lines ~300 |
+| F7a | bridge: refuse new v1 far-side launches (selector `1` and the fallback for a far side without v2); `doctor` lists retained v1 records with their settlement route | a selector-1 launch is refused with no far-side effect; a far side without v2 is refused; a retained v1 record still reattaches, stops and settles by P3 or `forget` | ~200 |
+| F7b | remove the v1 far-side client, the section 13 items kept until F7b, and far-side v1 auth; only under the three conditions in section 12 | retained-session compatibility: a leftover v1 record loads, is reported, stays reserved and blocks new launches until `forget` | deletion-heavy; small additions |
 
 Size rule (revision 3.1): authority and concurrency PRs over about 400
 changed lines have historically taken 9 to 12 review rounds. F3a and F4b
@@ -951,7 +1025,9 @@ Dependencies:
 - F3a needs F2b and F4a (the launch records the pinned runtime identity
   and brackets it). F3b needs F3a.
 - F4b needs F3a and F4a. F5 needs F4b.
-- F6 needs F3b and F5. F7 needs F6 and the fleet rollout.
+- F6 needs F3b and F5. F7a needs F6. F7b needs F7a and the conditions in
+  section 12: the rollback window has closed and no retained v1 records
+  remain in the fleet.
 
 ## 15. Mesh SSH (pc-m) adoption
 
@@ -1006,8 +1082,8 @@ this series.
 - A lost bridge index blocks new launches for affected sessions whose
   claims cannot be fenced or censused (section 10.5) until the operator
   acts.
-- A descendant in uninterruptible sleep at the drain deadline makes the stop
-  `incomplete` and leaves the claim, so the reservation stays pending until
+- Copilot or a descendant in uninterruptible sleep at the shutdown deadline
+  makes the stop `incomplete` and leaves the claim, so the reservation stays pending until
   the census proves the session empty.
 
 ## 18. Open questions
@@ -1089,3 +1165,12 @@ declined.
 | 3-1 | A `busy` launch (section 6.1) is fenced by P4, which settles only that launch record. The session stays reserved and blocked, as in section 10.5. Before this pass, the text could be read as P4 releasing the session. |
 | 3-2 | The container runtime identity is read before and after `--prepare-launch`, so the `instance_check` it returns is tied to the recorded start, and again after the handshake on every move to `live`, including adoption in section 10.3. |
 | 3-3 | Section 8 now states why P3 alone may release a `live` record under weak scope: its launch command has already run, so no delayed launch (T8) remains. |
+
+### A.4 Revision 3.3: reviews of F1a and of the landed note
+
+| # | Finding | Resolution | Sections |
+|---|---|---|---|
+| 4-1 | The handshake text claimed that `mac_h` lets the bridge tell the expected process from a relay. A relay that passes `C`, `R` and `V` through unchanged still verifies, and the frames after the handshake are not authenticated. | Accepted. Sections 3 (O3) and 7 state what the handshake proves and what it does not; integrity after the handshake relies on the transport protecting the whole path to the Host. | 3, 7 |
+| 4-2 | The 20 s drain deadline started only after copilot's unconditional `wait()`, so a copilot in uninterruptible sleep could keep shutdown from ever reaching the deadline or sending `X incomplete`. | Accepted. Termination, the bounded asyncio wait and the descendant drain run under one shutdown deadline; an unfinished copilot wait counts as remaining; the `X` write has its own bound; F1b tests a copilot wait that never completes. | 7.1, 14, 17 |
+| 4-3 | A fleet-wide v2 default does not retire running v1 Hosts: the selector affects only new launches, and F6 keeps legacy reattachment, so F7 could remove the only client able to reach a running v1 session. | Accepted. F7 is split. F7a disables new v1 launches and lists retained v1 records with their settlement route. F7b removes the v1 client only after the rollback window has closed, no retained v1 records remain in the fleet, and a retained-session compatibility test passes. | 2, 7, 12, 14 |
+| 4-4 | Section 13 deleted `_NONCE_ENV`, `_authority_path` and `_poll_state`'s authority read in F6. These are v1 launch and readiness dependencies, which contradicts section 12's promise that selector `1` still launches Hosts after F6. | Accepted: v1 launch is kept until F7b. F6 deletes only the negative-release decision paths, and adds a selector-1 launch test that runs until F7b. | 6.1, 12, 13, 14 |

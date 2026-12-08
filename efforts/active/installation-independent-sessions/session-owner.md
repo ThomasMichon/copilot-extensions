@@ -2,10 +2,10 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 2, after an independent critique (section 9). Scope:
-`plugins/agent-bridge`. This is a prerequisite for the remaining Session Host
-slices: S6a-2 (hosted relaunch) and S6b (removal of the process-owned path). It
-lands after S6a-1 (#15750).
+Status: revision 3, after an independent critique and the first review of this
+note (section 9). Scope: `plugins/agent-bridge`. This is a prerequisite for the
+remaining Session Host slices: S6a-2 (hosted relaunch) and S6b (removal of the
+process-owned path). It lands after S6a-1 (#15750).
 
 ## 1. Why
 
@@ -210,7 +210,7 @@ The internal state is finer and closed:
 | `ADMITTED` | Prompt accepted; the send effect hasn't passed the write boundary | RUNNING |
 | `TURN` | Prompt written; turn running | RUNNING |
 | `ADOPTED_TURN` | A reattached Host may be running a turn that no local prompt owns. Unknown counts as live. | RUNNING |
-| `INTERRUPTING` | Cancel written; waiting for it to settle while the session stays attached | RUNNING |
+| `INTERRUPTING` | An Interrupt reached a prompt that was or may have been written. The session stays attached and waits for the cancel write and the interrupted turn to finish (3.8). | RUNNING |
 | `STOPPING` | Stop decided; cancel, settle, then detach or reap in flight | STOPPING |
 | `RELAUNCHING` | Resync, the resume ladder or recreate: retire the old launch, then launch | STARTING |
 | `HANDOFF_SOURCE` / `HANDOFF_TARGET` | One side of a session handoff (3.7) | RUNNING / STARTING |
@@ -287,9 +287,11 @@ they're enqueued. Any earlier-sequenced Start, Submit, Resync or Resume command
 that hasn't been dequeued yet is marked superseded. When it's dequeued, it's
 refused with reason "stopping", with no persist and no effects. This is a valid
 linearization, because none of those commands had been acknowledged. Interrupt
-does not sweep: it's decided in order, after the Submit it follows. Tests cover
-each overtaking pair: Submit then Interrupt, Start then Stop, Submit then Stop,
-Resync then Stop, and Resume then End.
+does not sweep the inbox: it's decided in order, after the Submit it follows.
+It does clear the durable prompt queue (3.8), and by then that queue holds every
+queued Submit sequenced before it. Tests cover each overtaking pair: Submit then
+Interrupt, Start then Stop, Submit then Stop, Resync then Stop, and Resume then
+End.
 
 **Reply futures:**
 
@@ -305,11 +307,40 @@ Resync then Stop, and Resume then End.
 - When an owner exits for any reason, it fails every pending future and every
   queued envelope with "owner ended" or "owner failed".
 
-**Re-entrancy.** A context variable marks code running inside an owner, and the
-owner refuses any command sent from inside its own task, so it can never
-deadlock on its own inbox. Effects started through `detached_context` clear that
-variable, so a legitimately detached effect can still send commands to other
-owners.
+**Re-entrancy: external entrypoints versus owner-local calls.** Operations
+reach a session in one of three ways:
+
+- **External entrypoints.** Each public per-session manager method (for example
+  `resume_session`, `stop_session`, `submit_prompt` or `interrupt_turn`) becomes
+  a thin wrapper. It builds an envelope, enqueues it on that session's owner,
+  and awaits the reply. Routes, the CLI, manager-level passes (heartbeat and
+  monitoring, startup reattach, dormancy, managed-message drain), detached
+  background tasks and other sessions' owners all use these.
+- **Owner-local calls.** The body of each operation moves to a `_handle_*`
+  method that runs inside an owner step. When a running step needs another
+  operation on its own session, it calls the `_handle_*` body directly, as part
+  of the same step. There is no envelope, no reply future and no second pass
+  through the inbox, and the step already has the session to itself. Implicit
+  resume and the handoff source's own resume and stop are this kind (4, R3b).
+- **Tasks spawned by an earlier step** (turn runners, ACP callbacks, the
+  auto-handoff task) are not inside the running step. They use external
+  entrypoints, so their command is sequenced after the current step.
+
+A context variable carries `(owner, step sequence)`. It is set for each step,
+and child tasks the step creates inherit it. That includes the task Python 3.11
+creates inside `asyncio.wait_for`. An enqueue on owner O fails loudly when the
+sender's variable names O's *currently running* step. That send could only
+deadlock, so it's an owner bug and never a way to compose operations. A sender
+whose variable names an earlier step of O is allowed: that step has finished.
+Effects started through `detached_context` clear the variable.
+
+One hazard is left: a step that waits on a task spawned by an earlier step.
+Today's interrupt and stop do this, with a wait bounded to 10 s on the turn
+task. If that task awaits a reply from the same owner, each side waits for the
+other until the bound expires. R0 records which same-session calls the turn
+runner and ACP callbacks make. R3b turns any that are awaited into posts
+(enqueue without awaiting the reply). The owner also logs a step that reaches
+its bound while the inbox holds a command from the task it's waiting on.
 
 ### 3.4 Generations and timers
 
@@ -328,7 +359,10 @@ examples:
   detach effect for that attachment, chosen by the launch record's reapability,
   and records `cleanup_owed` first.
 - A `TurnFinished` with a stale `turn_gen` updates nothing, but it still
-  releases the turn's transport.
+  releases the turn's transport. The one exception is the turn an Interrupt or
+  Stop is waiting for. `INTERRUPTING` and `STOPPING` record that turn's
+  generation, and its `TurnFinished` (and its cancel's `CancelWritten`) settle
+  them (3.8).
 
 Events that carry no resource are dropped when they're stale. A table test
 delivers every event kind with a stale generation in every state.
@@ -367,9 +401,13 @@ cancellation, so the synchronous currentness check stays, in this form:
 3. Stop or Interrupt decided in `ADMITTED` bumps `turn_gen` in `commit`. Then it
    reads `turn.write_started`:
    - If it's false, the prompt can no longer be written. The turn ends
-     cancelled, with nothing to cancel.
+     cancelled with nothing to cancel, and no cancel is written. A cancel with
+     no turn to stop could reach the agent after the next admission and cancel
+     that prompt.
    - If it's true, or if the state is unknown for any reason, the step writes
-     the cancel, as it would in `TURN`.
+     the cancel, as it would in `TURN`. It moves to `INTERRUPTING` (Interrupt)
+     or `STOPPING` (Stop), never straight to `IDLE`, so no new prompt is
+     admitted until that cancel and the interrupted turn have finished.
 
 `turn.write_started` is the only field an effect writes. It is write-once, and
 the owner reads it only in a later step. Single-threaded loop semantics make the
@@ -456,6 +494,34 @@ The table is data: a mapping from `(OwnerState, message type)` to a handler, in
 unsupported pair. A pair with no entry fails the build. It's never a silent
 no-op.
 
+**The queue rule.** The durable prompt queue (session database) is cleared by
+Interrupt and End and kept by Stop, as it is today. Today `interrupt_turn`
+clears it before writing the cancel, and `test_interrupt_clears_queue`,
+`test_end_clears_queue` and `test_stop_preserves_queue` cover these behaviours.
+In the owner, an Interrupt that cancels or drops a prompt clears the queue in
+its persist step, whether or not that prompt was written. The clear emits
+`queue_cleared` with reason `interrupted`, and it comes before any cancel is
+written. If that persist fails, the Interrupt is refused and nothing else
+changes (3.1). The clear is durable and happens in the step that decides the
+Interrupt. So the later settlement can deliver only prompts queued *after* the
+Interrupt was decided, never one it cleared.
+
+**Interrupt settlement.** A prompt that was or may have been written can only
+be stopped by a cancel. That cancel can reach the agent late, so the session
+admits nothing new until both of these have happened:
+
+- the cancel effect has finished (`CancelWritten`, or the write failed);
+- the interrupted turn has finished. For a local turn that's its
+  `TurnFinished`. For an adopted turn it's the Host reporting that the turn
+  ended.
+
+`INTERRUPTING` records the interrupted turn's generation and waits for both.
+Only a prompt that was definitely never written returns straight to `IDLE`.
+The send effect always reports how it ended, written or not, so `INTERRUPTING`
+never waits for a turn that didn't start. The cancel and any later prompt use
+the same ordered ACP stream, so once the cancel is written it can't arrive after
+a prompt admitted later.
+
 | State | Message | Next | Persist / effects / reply |
 |---|---|---|---|
 | NEW, DORMANT, FAILED | Start / Resume | LAUNCHING | `launch_gen`+1; launch effect |
@@ -467,13 +533,21 @@ no-op.
 | RECOVERING_CANCEL | CancelSettled | IDLE (serving a Resume) or STOPPING → DORMANT (startup pass) | persist: clear `pending_stop`; then publish the client (Resume) or detach as the stop would have. If the persist is refused, stay and retry. |
 | RECOVERING | ReattachUnreachable | RECOVERING | keep obligations; `TimerFired(reattach_retry)` with backoff |
 | RECOVERING | Stop | RECOVERING | persist `pending_stop`; reply unconfirmed unless a reattach completes within the bound |
+| RECOVERING | Interrupt | RECOVERING | refuse as unconfirmed ("the Session Host is not attached"), as today |
 | IDLE | Submit | ADMITTED | `turn_gen`+1; send effect |
-| ADMITTED | Stop / Interrupt | STOPPING / IDLE | `turn_gen`+1; write the cancel if `write_started` (or unknown); otherwise the turn ends cancelled |
+| IDLE, DORMANT, FAILED | Interrupt | same | reply "nothing to interrupt"; the queue is kept, as today |
+| LAUNCHING, RELAUNCHING | Interrupt | same | if the launch carries an implicit resume's prompt: `turn_gen`+1, persist: clear the queue, and that prompt ends cancelled, never written. Otherwise reply "nothing to interrupt". The launch continues. Today this path drops the unsent prompt but keeps the queue. R0 characterizes it, and R6b makes the alignment an explicit, tested change. |
+| ADMITTED | Stop | STOPPING | `turn_gen`+1; the queue is kept; write the cancel if `write_started` (or unknown); otherwise the turn ends cancelled |
+| ADMITTED, `write_started` false | Interrupt | IDLE | `turn_gen`+1; persist: clear the queue; the turn ends cancelled; no cancel is written and nothing is delivered; reply |
+| ADMITTED, `write_started` true or unknown | Interrupt | INTERRUPTING | `turn_gen`+1; persist: clear the queue; record the interrupted turn; write a forced cancel |
 | ADMITTED | PromptWritten | TURN | none |
-| TURN, ADOPTED_TURN | Interrupt | INTERRUPTING | `turn_gen`+1; write a forced cancel |
-| TURN, ADOPTED_TURN | Submit | same | refuse "busy" (direct) or enqueue (queued) |
-| INTERRUPTING | CancelSettled / TurnFinished | IDLE | deliver the next queued prompt, if any |
-| TURN, ADOPTED_TURN, INTERRUPTING | Stop | STOPPING | write the cancel; `TimerFired(stop_settle)`; then detach (reapable or non-reapable) |
+| TURN, ADOPTED_TURN | Interrupt | INTERRUPTING | `turn_gen`+1; persist: clear the queue; record the interrupted turn; write a forced cancel |
+| TURN | TurnFinished (current) | IDLE | deliver the next queued prompt, if any |
+| TURN, ADOPTED_TURN, INTERRUPTING | Submit | same | refuse "busy" (direct) or enqueue (queued) |
+| INTERRUPTING | Interrupt | INTERRUPTING | persist: clear the queue again; no second cancel, because the first is already written or being written |
+| INTERRUPTING | CancelWritten / TurnFinished for the interrupted turn | INTERRUPTING until both have arrived, then IDLE | on IDLE: reply to the Interrupt, then deliver the next queued prompt, if any. Only a prompt queued after the Interrupt can be there. |
+| INTERRUPTING | `TimerFired(interrupt_settle)` | INTERRUPTING | reply to the Interrupt (today's 10 s bound); admission stays closed, and the wedged-turn watchdog (Inspect) is the backstop |
+| TURN, ADOPTED_TURN, INTERRUPTING | Stop | STOPPING | the queue is kept; write the cancel, unless an Interrupt's cancel is already written or in flight; `TimerFired(stop_settle)`; then detach (reapable or non-reapable) |
 | any attached | HostExited | DORMANT | persist `queued_recovery` if prompts are queued |
 | IDLE, ADOPTED_TURN, TURN | Resync | RELAUNCHING, or refuse | refuse while a local turn is live, with nothing changed; otherwise persist `retirement_pending`, then retire, then launch |
 | RELAUNCHING | LaunchSucceeded / LaunchFailed | IDLE / FAILED | as for LAUNCHING |
@@ -496,9 +570,32 @@ side behind a selector was rejected as the default for these reasons:
 - The single-writer assertion couldn't be enabled until v1 was gone.
 - An off-by-default v2 gets no real use before the flip.
 
-**Step 1: serialize.** Route every existing per-session handler through the
-owner's FIFO inbox, so operations on one session stop overlapping. The handlers
-are unchanged; the owner just runs them one at a time.
+**Step 1: serialize.** Route every existing per-session operation through the
+owner's FIFO inbox, so operations on one session stop overlapping. The handler
+logic is unchanged and the owner just runs it one step at a time. What changes
+is the call structure (3.3):
+
+- Each public per-session method becomes an external entrypoint that enqueues
+  and awaits the reply. Its body moves, unchanged, to a `_handle_*` method.
+- A handler that today calls another public method on its own session calls the
+  matching `_handle_*` body instead, inside the same step. The known sites, all
+  of which R0 characterizes first:
+  - the implicit resume in the submit path;
+  - the queued-prompt drain kick and its resume, inside the locked submit or
+    queue step;
+  - the context-pressure handoff inside that same step;
+  - the handoff source's own resume, and its forced stop at the end;
+  - resync's nested resume;
+  - end-if-idle's end;
+  - the reattach "Resume" nudge, when reattach runs inside a resume.
+- A call to *another* session (the handoff successor, a parity end, a start that
+  ends an existing session) stays an external call to that session's owner. R0
+  checks that no two owners can wait on each other this way, and R9 later turns
+  those calls into event exchanges.
+- Background tasks (turn runners, ACP callbacks, the auto-handoff task) and
+  manager-level passes stay external callers.
+
+Then:
 
 - `Stop`, `End` and `Shutdown` sweep queued commands (3.3).
 - If a preemptible handler is in flight (start, resume, resync or the admission
@@ -515,11 +612,11 @@ handlers can't interleave, because the owner still runs one step at a time.
 
 | # | PR | Behaviour change | Notes |
 |---|---|---|---|
-| R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (a no-op in production) pause one operation while another runs. Every S6a-1 finding becomes a scenario, and the read-time status inputs (3.2) are characterized. The suite runs once, on the one code path. |
+| R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (a no-op in production) pause one operation while another runs. Every S6a-1 finding becomes a scenario, and the read-time status inputs (3.2) are characterized. Before R3b changes the call structure, it also characterizes each same-session nested call listed in step 1 (implicit resume and the handoff source's resume and stop above all), today's Interrupt, Stop and End queue behaviour, and which same-session calls turn runners and ACP callbacks make. The suite runs once, on the one code path. |
 | R1 | Writer thread for the Host index and cleanup ledger; `Txn` API; runtime loop assertion | none (latency only) | Replaces `run_off_loop`, `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers, plus the cleanup ledger's polling. |
 | R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules. Adds an assertion, in warn mode, that writes happen on the owner's task or one of its registered effects. |
 | R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures and effect registry | none (not wired) | Unit-tested on its own. |
-| R3b | Step 1: route the per-session operations through the owner, calling v1 handlers | operations on one session serialize | The risk PR. It runs the full R0 suite. Background turn tasks register with the owner. |
+| R3b | Step 1: split each per-session method into an external entrypoint and an owner-local `_handle_*` body, then route the entrypoints through the owner | operations on one session serialize | The risk PR. Same-session nested calls use the `_handle_*` bodies, and the self-send guard (3.3) fails loudly on any that were missed. It runs the full R0 suite. Background turn tasks register with the owner. |
 | R4 | State enum, `decide()` skeleton, transition table and exhaustive table tests | none | States are derived from the current fields. |
 | R5a/b/c | Teardown family: Stop and End; Interrupt; Shutdown, drain and cold drain | per family | Subsumes the teardown fence, the stop flags and `pending_stop.reach`. |
 | R6a/b | Prompt family: Submit and the write boundary; queued delivery and implicit resume | per family | Subsumes the admission epoch and `SendGate`. |
@@ -565,17 +662,12 @@ whole migration.
 - **S6b (no process-owned path)** deletes the process-owned launch branch and
   makes any unhostable target a declared `FAILED` with a reason. It depends on
   S6a-2 and R3b, not on the full rewrite.
-- **Recommendation for decision.** The current instruction is to publish nothing
-  from S6a-2 until the refactor lands. This note suggests a narrower hold, but
-  doesn't act on it:
-  - S6a-2's pure parts could be published now as a no-behaviour-change PR. That
-    would shrink the later integration PR, and it isn't exposed to the
-    interleaving class.
-  - The behavioural part would wait for R3b.
-
-  Until a decision, S6a-2 stays an unpublished local branch. It's restacked onto
-  each owner PR that touches the resume path, and its saved WIP is a patch
-  against the S6a-1 head.
+- **Decision on publication.** S6a-2's pure parts are published as their own
+  no-behaviour-change PR once S6a-1 (#15750) merges. They aren't exposed to the
+  interleaving class, and splitting them off shrinks the later integration PR.
+  The behavioural part waits for R3b, and S6b waits for S6a-2 and R3b. Until
+  then, the behavioural part stays an unpublished local branch, restacked onto
+  each owner PR that touches the resume path.
 
 ## 6. Test strategy
 
@@ -591,6 +683,28 @@ whole migration.
   then a Stop is processed first.
 - **Overtaking pairs.** Each pair from 3.3 is covered: Submit then Interrupt,
   Start then Stop, Submit then Stop, Resync then Stop, and Resume then End.
+- **Queue behaviour per command.** Separate cells check that Interrupt clears
+  the durable queue, Stop keeps it and End clears it. The Interrupt cells cover
+  `ADMITTED` with `write_started` false, true and unknown, plus `TURN`,
+  `ADOPTED_TURN`, `INTERRUPTING`, and `LAUNCHING` carrying an implicit resume's
+  prompt. Each one checks that, after the Interrupt settles, no cleared prompt
+  is delivered and a prompt queued after the Interrupt is.
+- **Interrupt settlement races.**
+  - `ADMITTED` with `write_started` true and its `PromptWritten` still queued:
+    an Interrupt arrives, then another Submit before the cancel settles. The
+    Submit is refused (direct) or queued (queued). The old cancel never cancels
+    the new prompt, and the late `PromptWritten` is treated as stale.
+  - The interrupted turn finishes before `CancelWritten` arrives. The session
+    stays `INTERRUPTING` until the cancel write has finished, and only then
+    admits the next prompt.
+  - `TimerFired(interrupt_settle)` replies to the Interrupt but keeps admission
+    closed until both settlement events have arrived.
+- **Same-session nested calls (R0, before R3b).** Implicit resume, the handoff
+  source's resume and stop, resync's nested resume, end-if-idle, the
+  queued-prompt drain kick, the context-pressure handoff and the reattach
+  "Resume" nudge are characterized as they run today. After R3b, each runs to
+  completion as one owner step. Any enqueue from inside the running step, direct
+  or from a child task the step awaits, fails loudly instead of deadlocking.
 - **The write boundary.** A Stop or Interrupt decided at each point around the
   send effect (before the check, between the check and the SDK enqueue, after
   the enqueue) leaves the prompt either unsent or cancelled, never sent after
@@ -633,10 +747,10 @@ whole migration.
 
 | Risk | Mitigation |
 |---|---|
-| R3b changes concurrency for every operation at once | R0 characterization first. The handlers are unchanged. Stop, End and Shutdown preempt through the existing hardened cancellation cleanup. The step-latency and stuck-owner signals catch a slow handler blocking its session. |
+| R3b changes concurrency for every operation at once | R0 characterization first. The handler logic is unchanged; only the call structure changes (entrypoints and `_handle_*` bodies). Stop, End and Shutdown preempt through the existing hardened cancellation cleanup. The step-latency and stuck-owner signals catch a slow handler blocking its session. |
 | Head-of-line delay behind a contended persist | Bounded by the writer's per-transaction deadline. Only that session waits; the loop and other sessions don't. Queue depth and step latency are observable. |
 | A long handler during step 1 blocks its session's queue | Only preemptible handlers run long, and Stop, End and Shutdown preempt them. Queued Submits on a busy session are refused or enqueued as they are today. |
-| Re-entrancy deadlock (the owner calling itself) | A context-variable guard refuses it. `detached_context` effects clear the variable. |
+| Re-entrancy deadlock (an operation on a session calling that same session) | Same-session nested calls use the `_handle_*` bodies inside the current step (3.3, 4). A self-send guard keyed on the running step fails loudly on a missed site, including from a child task the step created. A step waiting on an earlier step's task is bounded, and the owner logs it when that task is waiting for the owner. |
 | One owner's bug affects other sessions | One task per owner with no shared TaskGroup; the done-callback fails only that session. |
 | Cross-process races during a zero-downtime cutover | Unchanged: the index compare-and-set and the cutover claims stay authoritative, and R1 keeps the file format. |
 | Delay to Tier 1 (the remaining hosted slices) | S6a-2 integrates after R3b rather than R7. S6b depends only on S6a-2 and R3b. |
@@ -678,14 +792,42 @@ several of the S6a-1 failure classes inside the new owner. Revision 2 changes:
 - Observability, scale, the test-migration budget and Windows notes are added.
   (4, 7)
 
-## 10. Open questions
+The first review of revision 2 found three problems, all of them corrected in
+revision 3:
 
-1. Should `ADOPTED_TURN` stay a separate state, or become `TURN` with an
-   `adopted` attribute? Keeping it separate makes "unknown counts as live"
-   explicit in the table.
-2. Should `queued_recovery` and `pending_stop` move from the session and index
-   records into one owner obligation record? This is deferred until after R8, so
-   storage doesn't change during the migration.
-3. Should step 1 (R3b) preempt the admission wait, or let it finish and refuse
-   in the next step? Preempting is simpler. Letting it finish keeps today's
-   ordering for a Submit that is already past admission.
+- **Interrupt now clears the queue.** Revision 2's Interrupt rows didn't clear
+  the durable queue, but its settlement delivered the next queued prompt, so
+  interrupting one prompt could immediately run the next queued one. That
+  contradicts today's behaviour and `test_interrupt_clears_queue`. Every
+  Interrupt that cancels or drops a prompt, including in `ADMITTED`, now clears
+  the queue in its persist step, before any cancel is written. Stop still keeps
+  the queue. Each command's queue behaviour is tested separately. (3.3, 3.8, 6)
+- **A written or unknown prompt settles through `INTERRUPTING`.** An Interrupt
+  in `ADMITTED` with `write_started` true or unknown now goes to `INTERRUPTING`,
+  not `IDLE`. That state holds admission closed until both the cancel write and
+  the interrupted turn have finished, so a late cancel can't hit a newly
+  admitted prompt. Only a prompt that was definitely never written returns to
+  `IDLE`. This is the same class as S6a-1 round 19, where a cancellation that
+  skipped its fence during a transitional state let a cancelled prompt be sent.
+  (3.2, 3.4, 3.5, 3.8, 6)
+- **Separate entrypoints from owner-local calls.** Revision 2 said R3b leaves
+  the handlers unchanged while the owner refuses commands from its own task. But
+  implicit resume and the handoff source call `resume_session()` on their own
+  session, so those flows would have been refused, or would have deadlocked
+  without the guard. R3b now splits each per-session method into an external
+  entrypoint and an owner-local `_handle_*` body, and same-session nested calls
+  use the body inside the current step. The self-send guard is keyed on the
+  running step. R0 characterizes every nested call site before R3b wires
+  anything in. (3.3, 4, 6, 8)
+
+## 10. Decisions on the open questions
+
+1. **`ADOPTED_TURN` stays a separate state** rather than `TURN` with an
+   `adopted` attribute, so "unknown counts as live" stays explicit in the table.
+2. **Merging `queued_recovery` and `pending_stop` into one owner obligation
+   record is deferred** until after R8, so storage doesn't change during the
+   migration.
+3. **R3b preempts the admission wait**, the simpler option. If R0's
+   characterization shows that something depends on letting a Submit that is
+   already past admission finish first, that evidence is reported before the
+   choice is final.
