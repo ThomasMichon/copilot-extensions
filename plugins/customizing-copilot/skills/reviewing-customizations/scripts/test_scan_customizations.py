@@ -3289,13 +3289,17 @@ def test_context_budget_counts_a_plugin_rule_once_when_sources_overlap(
 
 
 @pytest.mark.parametrize(
-    ("manifest", "rule_dir"),
-    [(None, "rules"), ({"rules": "policies"}, "policies")],
-    ids=["default-rules-dir", "manifest-rules-dir"],
+    ("manifest_path", "manifest", "rule_dir"),
+    [
+        (None, None, "rules"),
+        ("plugin.json", {"rules": "policies"}, "policies"),
+        (".claude-plugin/plugin.json", {"rules": "policies"}, "policies"),
+    ],
+    ids=["default-rules-dir", "manifest-rules-dir", "claude-plugin-manifest-rules-dir"],
 )
 def test_raw_plugin_dir_keeps_a_rule_only_plugin_in_the_context_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    manifest: dict[str, str] | None, rule_dir: str,
+    manifest_path: str | None, manifest: dict[str, str] | None, rule_dir: str,
 ) -> None:
     monkeypatch.delenv("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", raising=False)
     home = tmp_path / "home"
@@ -3308,8 +3312,10 @@ def test_raw_plugin_dir_keeps_a_rule_only_plugin_in_the_context_budget(
     plugin = installed / "market" / "rules-only"
     rules = plugin / rule_dir
     rules.mkdir(parents=True)
-    if manifest is not None:
-        (plugin / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    if manifest_path is not None:
+        manifest_file = plugin / manifest_path
+        manifest_file.parent.mkdir(parents=True, exist_ok=True)
+        manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
     body = "Always follow this policy.\n"
     (rules / "policy.mdc").write_text(
         f"---\ndescription: 'Policy'\nalwaysApply: true\n---\n{body}",

@@ -132,7 +132,11 @@ def _split_frontmatter(text: str) -> tuple[list[str], str] | None:
 
 
 def _rule_dirs(plugin_root: Path) -> list[Path]:
-    manifest = plugin_root / "plugin.json"
+    root_manifest = plugin_root / "plugin.json"
+    manifest = (
+        root_manifest if root_manifest.is_file()
+        else plugin_root / ".claude-plugin" / "plugin.json"
+    )
     declared: object = None
     if manifest.is_file():
         try:
