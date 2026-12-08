@@ -12,11 +12,8 @@ hydrate-before-entry (Phase 4) live in :mod:`checkout_hydration_auto`; UI
 from __future__ import annotations
 
 import base64
-import contextlib
 import os
 import secrets
-import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -29,6 +26,7 @@ from typing import Any, Callable, NoReturn
 from machine_transport import detect_platform
 
 from . import checkout_hydration_catalog as catalog
+from . import checkout_trash
 from . import config as cfg
 
 SCHEMA = "agent-worktrees.checkout-hydration.v1"
@@ -460,123 +458,6 @@ def _read_for(worktree_id: str, entry_path: Path) -> dict[str, Any] | None:
                                report=_hold(worktree_id, None, str(exc))) from exc
 
 
-def _trash_root(checkout: Path) -> Path:
-    # A sibling of the checkout, so the move is a same-filesystem rename.
-    return checkout.parent / catalog.TRASH_DIRNAME
-
-
-def _trash_owner(trash: Path) -> Path:
-    return trash.with_name(trash.name + ".owner")
-
-
-def _long_path(path: Path) -> str:
-    text = str(path)
-    if os.name == "nt" and not text.startswith("\\\\?\\"):
-        return "\\\\?\\" + text if not text.startswith("\\\\") else "\\\\?\\UNC\\" + text[2:]
-    return text
-
-
-def _clear_readonly(func: Callable[..., Any], path: str, _exc: Any) -> None:
-    # Git writes pack and object files read-only, which Windows refuses to delete.
-    os.chmod(path, stat.S_IWRITE)
-    func(path)
-
-
-def _release_registration(trash: Path) -> bool:
-    """Delete the Git admin directory that still registers ``trash``, if any.
-
-    Only an admin directory whose ``gitdir`` points back at this exact trash
-    checkout is touched, so a crash between the move and unregistration never
-    leaves its branch checked out by a worktree nobody can see.
-    """
-    try:
-        pointer = (trash / ".git").read_text(encoding="utf-8").strip()
-    except OSError:
-        return True
-    if not pointer.startswith("gitdir:"):
-        return True
-    admin = Path(pointer[len("gitdir:"):].strip())
-    try:
-        back = (admin / "gitdir").read_text(encoding="utf-8").strip()
-    except OSError:
-        return True
-    if not catalog.same_path(back, trash / ".git") or admin.parent.name != "worktrees":
-        return True
-    try:
-        shutil.rmtree(_long_path(admin), onerror=_clear_readonly)
-    except OSError:
-        return False
-    return True
-
-
-def _purge_trash(trash: Path) -> None:
-    """Delete one unregistered checkout; best effort, a later sweep retries."""
-    _release_registration(trash)
-    try:
-        shutil.rmtree(_long_path(trash), onerror=_clear_readonly)
-    except OSError:
-        return
-    with contextlib.suppress(OSError):
-        _trash_owner(trash).unlink()
-
-
-def _sweep_trash(trash_root: Path, *, purge: bool = True) -> None:
-    """Finish deletions an earlier process left behind (crash, or a file it couldn't delete).
-
-    A trash entry whose owner is still alive is that owner's to delete. With
-    ``purge=False`` only stale Git registrations are released, which is fast.
-    """
-    from . import locks
-
-    try:
-        entries = sorted(trash_root.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        if not entry.is_dir():
-            if entry.name.endswith(".owner") and not entry.with_name(entry.name[:-6]).exists():
-                with contextlib.suppress(OSError):
-                    entry.unlink()
-            continue
-        owner = _trash_owner(entry)
-        if locks.lock_is_live(locks.read_lock(owner)):
-            continue
-        if not purge:
-            _release_registration(entry)
-            continue
-        locks.write_lock(owner)
-        _purge_trash(entry)
-
-
-def _unregister_to_trash(anchor: Path, checkout: Path) -> tuple[Path | None, str]:
-    """Move ``checkout`` out of the way and drop its Git registration.
-
-    ``git worktree move`` is one rename and keeps Git's own refusals (locked
-    worktree, initialized submodules); the slow file-by-file delete then runs
-    outside the finalize lock. Returns ``(trash, "")`` or ``(None, reason)``.
-    """
-    from . import locks
-
-    trash = _trash_root(checkout) / secrets.token_hex(4)
-    try:
-        trash.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return None, f"cannot create {trash.parent}: {exc}"
-    locks.write_lock(_trash_owner(trash))
-    moved = _git(anchor, "worktree", "move", str(checkout), str(trash), check=False)
-    if moved.returncode != 0:
-        with contextlib.suppress(OSError):
-            _trash_owner(trash).unlink()
-        return None, moved.stderr
-    if not _release_registration(trash):
-        back = _git(anchor, "worktree", "move", str(trash), str(checkout), check=False)
-        if back.returncode == 0:
-            with contextlib.suppress(OSError):
-                _trash_owner(trash).unlink()
-        return None, "could not remove the worktree's Git admin directory"
-    return trash, ""
-
-
 def dehydrate(
     worktree_id: str, config: Any, *, final_check: Callable[[], str | None] | None = None,
 ) -> dict[str, Any]:
@@ -651,7 +532,7 @@ def dehydrate(
                 if exc.code == "checkout-in-use":
                     catalog.delete_entry(entry_path)
                 raise
-            trash, failure = _unregister_to_trash(anchor, checkout)
+            trash, failure = checkout_trash.unregister(anchor, checkout)
             if trash is None:
                 _abandon_removal(worktree_id, record, anchor, entry_path, entry, failure, ledger=ledger)
             if checkout.exists() or _is_registered(anchor, checkout):
@@ -668,8 +549,8 @@ def dehydrate(
     # Deleting the files can take minutes under I/O pressure; other releases
     # on this host must not wait behind it for the finalize lock.
     if trash is not None:
-        _purge_trash(trash)
-        _sweep_trash(trash.parent)
+        checkout_trash.purge(trash)
+        checkout_trash.sweep(trash.parent)
     return result
 
 
@@ -721,7 +602,7 @@ def rehydrate(worktree_id: str, config: Any) -> dict[str, Any]:
         catalog.write_entry(entry_path, entry)
         # A crash between the trash move and unregistration leaves the branch
         # checked out by the trash copy; release that before adding.
-        _sweep_trash(_trash_root(checkout), purge=False)
+        checkout_trash.sweep(checkout_trash.trash_root(checkout), purge_files=False)
         added = _git(anchor, "worktree", "add", "--no-checkout", str(checkout), branch, check=False)
         if added.returncode != 0:
             entry["stage"] = catalog.STAGE_DEHYDRATED

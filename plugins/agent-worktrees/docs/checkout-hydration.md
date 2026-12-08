@@ -126,7 +126,10 @@ the trash deleted, so a slow delete never blocks other releases on the host.
 A trash entry carries a `<token>.owner` liveness lock; the next dehydration
 deletes entries whose owner is gone, and rehydration first releases any Git
 registration a crash left on a trash entry, so the branch is free. `gc`
-ignores the `.dehydrate-trash` directory. The catalog publication and the
+ignores the `.dehydrate-trash` directory. `finalize` retires a managed checkout
+the same way: after its existing checks it moves the checkout into
+`.dehydrate-trash` under the finalize lock and deletes it after releasing the
+lock; if the move fails it falls back to `git worktree remove --force`. The catalog publication and the
 removal run under a per-repository reservation lock in the Git common
 directory. Under that lock, after the final clean probe and immediately
 before removal, the retained-data hold is checked again, so an ignored

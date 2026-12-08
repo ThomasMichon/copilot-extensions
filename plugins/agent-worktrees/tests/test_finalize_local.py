@@ -496,3 +496,27 @@ def test_finalize_does_not_treat_remote_failure_as_local_only(local_repo: LocalR
     assert checkout.exists()
     assert _git("show-ref", cwd=checkout) == before
     assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status == "active"
+
+
+def test_finalize_deletes_the_checkout_after_releasing_the_finalize_lock(
+    local_repo: LocalRepo, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import checkout_trash
+    from agent_worktrees.finalize_lock import FinalizeLock
+
+    config, wid, checkout = local_repo
+    _ignore_test_roots(config, wid, checkout, monkeypatch)
+    real_purge = checkout_trash.purge
+    seen: list[bool] = []
+
+    def purge_while_another_release_takes_the_lock(trash: Path) -> None:
+        # Another release on the host can take the lock while this one deletes.
+        with FinalizeLock(Path(config.default_repo.worktree_root) / ".finalize.lock", timeout=1):
+            seen.append(not checkout.exists() and trash.exists())
+        real_purge(trash)
+
+    monkeypatch.setattr(checkout_trash, "purge", purge_while_another_release_takes_the_lock)
+    assert finalize.validate_and_finalize(wid, config)
+    assert seen == [True]
+    assert not checkout.exists()
+    assert not any(p.is_dir() for p in (checkout.parent / checkout_trash.TRASH_DIRNAME).iterdir())

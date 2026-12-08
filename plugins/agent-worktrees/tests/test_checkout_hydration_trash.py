@@ -10,6 +10,7 @@ import pytest
 
 from agent_worktrees import checkout_hydration as hydration
 from agent_worktrees import checkout_hydration_catalog as catalog
+from agent_worktrees import checkout_trash
 from agent_worktrees import locks, tracking
 from test_checkout_hydration import WT_ID, _git, env  # noqa: F401  (pytest fixture)
 
@@ -39,7 +40,7 @@ def test_second_release_is_not_blocked_while_the_first_is_deleting(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
 ) -> None:
     second = _second_worktree(env)
-    real_purge = hydration._purge_trash
+    real_purge = checkout_trash.purge
     deleting = threading.Event()
     finish = threading.Event()
 
@@ -49,7 +50,7 @@ def test_second_release_is_not_blocked_while_the_first_is_deleting(
             assert finish.wait(30)
         real_purge(trash)
 
-    monkeypatch.setattr(hydration, "_purge_trash", slow_purge)
+    monkeypatch.setattr(checkout_trash, "purge", slow_purge)
     first: list[object] = []
     worker = threading.Thread(target=lambda: first.append(hydration.dehydrate(WT_ID, env.config)))
     worker.start()
@@ -87,9 +88,9 @@ def test_trash_with_a_live_owner_is_left_to_it(env: SimpleNamespace) -> None:  #
     live = env.root / catalog.TRASH_DIRNAME / "cafef00d"
     live.mkdir(parents=True)
     (live / "file").write_text("x", encoding="utf-8")
-    assert locks.write_lock(hydration._trash_owner(live))
+    assert locks.write_lock(checkout_trash.owner_path(live))
 
-    hydration._sweep_trash(live.parent)
+    checkout_trash.sweep(live.parent)
 
     assert (live / "file").exists()
 

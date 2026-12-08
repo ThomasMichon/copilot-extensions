@@ -16,6 +16,7 @@ from machine_transport import detect_platform
 
 from agent_worktrees import checkout_hydration as hydration
 from agent_worktrees import checkout_hydration_catalog as catalog
+from agent_worktrees import checkout_trash
 from agent_worktrees import config as cfg
 from agent_worktrees import execution_spaces, git_ops, prune, procs, sessions, tracking
 
@@ -836,13 +837,23 @@ def _failing_remove(monkeypatch: pytest.MonkeyPatch, before: object = None) -> N
     real = hydration._git
 
     def fake(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        if args[:2] in {("worktree", "remove"), ("worktree", "move")}:
+        if args[:2] == ("worktree", "remove"):
             if callable(before):
                 before()
             return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated failure")
         return real(cwd, *args, check=check)
 
     monkeypatch.setattr(hydration, "_git", fake)
+    real_trash_git = checkout_trash._git
+
+    def fake_trash(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "move"):
+            if callable(before):
+                before()
+            return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated failure")
+        return real_trash_git(cwd, *args)
+
+    monkeypatch.setattr(checkout_trash, "_git", fake_trash)
 
 
 def test_failed_removal_with_partial_checkout_keeps_the_catalog(

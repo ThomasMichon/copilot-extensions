@@ -1583,6 +1583,7 @@ def validate_and_finalize(
         return False
 
     cleanup_records = ExitStack()
+    trash: Path | None = None
     try:
         from . import retired_owner_finalization, worktree_lifecycle
 
@@ -1720,7 +1721,13 @@ def validate_and_finalize(
             print("Removing worktree...")
             if venv_blocker := venv_reclaim.predelete_blocker(worktree_path):
                 raise ValueError(venv_blocker)
-            if not git_ops.remove_worktree(anchor, worktree_path):
+            # Only the rename and unregistration run under the host-wide lock;
+            # the slow delete runs after it is released.
+            from . import checkout_trash
+            if reason := preservation_reason(worktree_path):
+                raise ValueError(reason)
+            trash, _moved_failure = checkout_trash.unregister(Path(anchor), Path(worktree_path), force=True)
+            if trash is None and not git_ops.remove_worktree(anchor, worktree_path):
                 output.warn("Could not remove worktree via git -- forcing directory removal.")
             if reason := preservation_reason(worktree_path):
                 raise ValueError(reason)
@@ -1867,6 +1874,10 @@ def validate_and_finalize(
     finally:
         cleanup_records.close()
         lock.release()
+        if trash is not None:
+            from . import checkout_trash
+            checkout_trash.purge(trash)
+            checkout_trash.sweep(trash.parent)
 
 
 # Keep finalize() as a backward-compatible wrapper that runs both phases.
