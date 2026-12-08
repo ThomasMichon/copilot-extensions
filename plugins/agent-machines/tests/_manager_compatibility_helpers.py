@@ -120,10 +120,12 @@ class ManagerProtocol:
     replies: dict[tuple[str, ...], CommandResult] = field(default_factory=dict)
     before: Callable[[list[str]], None] | None = None
     update: Callable[[list[str]], CommandResult] | None = None
+    budgeted: bool = False
 
-    def __call__(self, argv: list[str], *, timeout: int) -> CommandResult:
+    def __call__(self, argv: list[str], *, timeout: float) -> CommandResult:
         args = self.installation.arguments(argv)
-        assert timeout == (3600 if args[0] == "update" else 60)
+        expected = 3600 if args[0] == "update" else 60
+        assert (0 < timeout <= expected) if self.budgeted else timeout == expected
         self.calls.append(list(argv))
         if self.before is not None:
             self.before(args)

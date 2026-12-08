@@ -685,11 +685,11 @@ or installation/update authorization. Later consumers still need their own
 custody, capability and effect admission. Inert-file tests qualify recognition
 only, not native execution or installed maintenance.
 
-## Unwired Manager capability observation
+## Manager capability observation
 
 `agent_machines.manager_capability.negotiate_manager_capability()` is an
-additive standalone compatibility observer. No existing update, scheduler or
-restore entrypoint calls it. Its caller supplies a bounded runner; the observer
+standalone compatibility observer used by the fleet execution path below.
+Its caller supplies a bounded runner; the observer
 only requests `--version`, global `--help` and, after positive guarded-protocol
 recognition, `automatic-updates ownership --json`. It never requests an update,
 imports Manager, acquires a transaction lock or changes policy.
@@ -726,13 +726,13 @@ with no fallback from a failed probe. This consumer observation expansion adds
 no execution caller or process: its existing ownership probe carries both
 policy and capability evidence.
 
-## Unwired compatible Manager update executor
+## Compatible Manager update executor
 
 `agent_machines.manager_compatibility.run_compatible_manager_update()` composes
 the selected-Manager observer above with one automatic update invocation. It is
-an explicit library API, not a new suite updater: existing fleet, scheduler,
-restore and setup entrypoints do not call it yet, and it does not enroll a
-controller or register startup.
+the execution API used by the existing opted-in fleet sweep, not a new suite
+updater. Restore and setup do not call it, and it does not enroll a controller
+or register startup.
 
 A proven legacy receiver runs its existing `update --auto` under the shared
 suite-update transaction, after selection/capability renegotiation inside that
@@ -756,11 +756,12 @@ The explicit compatibility packets cover fake old/new receivers, real
 cross-process transaction exclusion, and canonical retained-bootstrap leases
 around a synthetic CLI across selector rollback/removal. Existing selection
 and parser controls remain in their original packets. These are not installed
-Manager, native Windows, scheduler retirement or enrollment qualification;
-production caller integration and its retained native controls remain separate.
+Manager, native Windows, scheduler retirement or enrollment qualification.
+The [prepared Manager observation flow](../tests/README.md#prepared-manager-read-only-compatibility)
+separately exercises actual read-only Manager code, not an actual update.
 
-There is no current production invocation frequency: no production entrypoint
-calls this library yet. One guarded invocation makes three read-only runner
+The existing daily fleet sweep and explicit `fleet-update run` are callers.
+One guarded invocation makes three read-only runner
 calls and one update; a legacy invocation makes two probes before and two
 after transaction acquisition, followed by one update. Exact work-count tests
 reject additional probes or update replay. The synchronous stages belong to
@@ -770,17 +771,32 @@ or roster, and does no network or installation work. The observer's existing
 before/after checks detect a changed generation or policy during a probe;
 the executor adds final admission, not a second provenance framework.
 
+The fleet caller starts one monotonic 3,600-second command budget before tier
+lock admission. Each probe/update receives at most its existing timeout or
+the remaining aggregate budget, whichever is smaller; exhausted budget stops
+before another process dispatch. Probe allowances do not extend the update
+envelope. The runner retains its existing containment and up-to-thirty-second
+post-timeout drain, so this is not a hard 3,600-second total wall guarantee.
+Only a successful update advances last-success; no-work inhibition, explicit
+ownership, contention, malformed observations and uncertain outcomes preserve it.
+Absent or unrecognized selection never falls back to an ambient PATH command.
+An opted-out tier still returns before policy, selection or process observation.
+
 The legacy transaction intentionally spans the second observation and the
 old receiver's update, since that receiver cannot enforce Manager ownership
 itself. The guarded receiver has no caller-held transaction. This is exclusion,
-not a latency budget. Before production wiring, the integration owner under
-#7028 still needs actual selected-Manager latency/CPU and caller-budget evidence.
+not a latency budget. Actual private Linux Manager observations measured about
+0.44 seconds total wall time for the three read-only stages, with waited-child
+user/system CPU recorded. One uncontrolled-cache sample per stage establishes
+no latency distribution, update cost or Windows qualification. Deterministic
+caller controls cover shared-budget exhaustion and exact dispatch counts.
 For reproducible fixture-only native wall samples, run
 `PYTEST_ADDOPTS=-s tools/run-tests agent-machines --test-file tests/test_manager_compatibility_retained.py`.
-It prints each stage's direct-child wall time and actual exit, including
-expected removal failures. CPU, cache control, real Manager/update work and
-Windows measurements remain unmeasured; these small synthetic samples do not
-establish a production latency budget or tail qualification.
+It prints each synthetic stage's direct-child wall time and actual exit,
+including expected removal failures. Use the separate prepared observation
+flow with `PYTEST_ADDOPTS=-s` for actual read-only Manager wall/CPU samples.
+Actual updates, controlled-cache and Windows measurements remain unmeasured;
+neither fixture establishes a production tail-latency qualification.
 
 ## Requirement-package schema
 

@@ -243,7 +243,9 @@ so an inherited finite guardian is not unlocked by the caller's exit trap.
   scheduled `fleet-update` resource opts a machine into a daily Scheduled
   Task/`systemd --user` timer that runs `worktree-manager update` -- the
   fleet-wide plugin install/update orchestrator the Worktree Manager already
-  owns -- asynchronously, without waiting on an interactive session. Uses its
+  owns -- asynchronously, without waiting on an interactive session. The sweep
+  negotiates the selected Manager and respects explicit update ownership rather
+  than guessing an ambient command or retrying another protocol. Uses its
   own state directory, lock namespace, and scheduled-task family from
   self-update's, so a bug in one can never affect the other's already-
   deployed mechanism. See [`docs/resources.md`](docs/resources.md#fleet-update).

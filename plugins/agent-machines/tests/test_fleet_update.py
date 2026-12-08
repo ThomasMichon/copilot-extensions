@@ -35,6 +35,7 @@ from agent_machines.resources import ResourceContext, Runner, apply_resources, r
 from agent_machines.scheduler_retirement import SchedulerRunner
 
 from ._helpers import base_package, write_package
+from ._manager_compatibility_helpers import ManagerProtocol, installed_manager
 
 UTC = timezone.utc
 
@@ -177,31 +178,30 @@ def test_run_tier_rejects_unknown_tier() -> None:
         fleet_update.run_tier("nightly", opted_in=True)
 
 
-def test_run_tier_invokes_worktree_manager_update_and_records_success(tmp_path: Path) -> None:
-    calls: list[list[str]] = []
-
-    def runner(argv: list[str], timeout: float=3600) -> fleet_update.CommandResult:
-        calls.append(argv)
-        return fleet_update.CommandResult(argv, 0, "updated 12 plugins", "")
-
-    result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=tmp_path)
+def test_run_tier_invokes_worktree_manager_update_and_records_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    installation = installed_manager(tmp_path, monkeypatch)
+    runner = ManagerProtocol(installation, False, budgeted=True)
+    result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=installation.home)
     assert result.ok is True
     assert result.status == "ok"
-    assert calls == [["worktree-manager", "update", "--auto"]]
+    assert runner.updates == [[*installation.invocation, "update", "--auto"]]
     assert result.success_at is not None
-    status = fleet_update_state.tier_status(tmp_path, "sweep")
+    status = fleet_update_state.tier_status(installation.home, "sweep")
     assert status.last_success == result.success_at
 
 
-def test_run_tier_reports_error_when_worktree_manager_update_fails(tmp_path: Path) -> None:
-    def runner(argv: list[str], timeout: float=3600) -> fleet_update.CommandResult:
+def test_run_tier_reports_error_when_worktree_manager_update_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    installation = installed_manager(tmp_path, monkeypatch)
+
+    def update(argv: list[str]) -> fleet_update.CommandResult:
         return fleet_update.CommandResult(argv, 1, "", "network unreachable")
 
-    result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=tmp_path)
+    runner = ManagerProtocol(installation, False, update=update, budgeted=True)
+    result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=installation.home)
     assert result.ok is False
     assert result.status == "error"
     assert "network unreachable" in result.detail
-    status = fleet_update_state.tier_status(tmp_path, "sweep")
+    status = fleet_update_state.tier_status(installation.home, "sweep")
     assert status.last_success is None
 
 
@@ -210,22 +210,22 @@ def test_run_tier_reports_error_when_worktree_manager_update_fails(tmp_path: Pat
     (3, "engine configuration is unavailable", "error"),
     (1, "automatic-update KillSwitch active; nothing ran", "error"),
 ])
-def test_held_fleet_update_preserves_no_work_without_recording_success(tmp_path: Path, returncode: int, detail: str, expected: str) -> None:
+def test_held_fleet_update_preserves_no_work_without_recording_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int, detail: str, expected: str) -> None:
+    installation = installed_manager(tmp_path, monkeypatch)
     previous = "2026-09-14T09:05:00+00:00"
-    fleet_update_state.write_status(tmp_path, "sweep", success=previous)
-    calls: list[list[str]] = []
+    fleet_update_state.write_status(installation.home, "sweep", success=previous)
 
-    def runner(argv: list[str], timeout: float=3600) -> fleet_update.CommandResult:
-        calls.append(argv)
+    def update(argv: list[str]) -> fleet_update.CommandResult:
         return fleet_update.CommandResult(argv, returncode, "", detail)
 
-    result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=tmp_path)
-    assert calls == [["worktree-manager", "update", "--auto"]]
+    runner = ManagerProtocol(installation, False, update=update, budgeted=True)
+    result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=installation.home)
+    assert runner.updates == [[*installation.invocation, "update", "--auto"]]
     assert result.status == result.steps[0].status == expected
     assert result.ok is (expected == "noop")
     assert detail in result.detail
     assert result.success_at is None
-    status = fleet_update_state.tier_status(tmp_path, "sweep")
+    status = fleet_update_state.tier_status(installation.home, "sweep")
     assert status.last_attempt == result.attempted_at
     assert status.last_success == previous
 
@@ -235,7 +235,7 @@ def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_l
     exception from the runner must come back as a normal error `RunResult`
     (lock released, `last_attempt` recorded) instead of propagating past
     `run_tier` and crashing the whole `fleet-update run` CLI invocation."""
-    monkeypatch.setattr(sys, "platform", "win32")
+    installation = installed_manager(tmp_path, monkeypatch, retained=True)
     monkeypatch.setattr(sys, "platform", "win32")
     created_mutexes: list[_FakeMutex] = []
 
@@ -247,10 +247,11 @@ def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_l
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", _make_mutex)
     monkeypatch.setattr(fleet_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
 
-    def boom(argv: list[str], timeout: float=3600) -> NoReturn:
+    def boom(argv: list[str]) -> NoReturn:
         raise RuntimeError("boom")
 
-    result = fleet_update.run_tier("sweep", opted_in=True, runner=boom, home=tmp_path)
+    runner = ManagerProtocol(installation, True, update=boom, budgeted=True)
+    result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=installation.home)
 
     assert result.status == "error"
     assert "boom" in result.detail
@@ -258,7 +259,7 @@ def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_l
     assert len(created_mutexes) == 1
     assert created_mutexes[0].released is True
     assert created_mutexes[0].closed is True
-    assert not fleet_update_state.lock_path("sweep", tmp_path).exists()
+    assert not fleet_update_state.lock_path("sweep", installation.home).exists()
 
 
 def test_default_command_runner_tree_kills_job_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
