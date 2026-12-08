@@ -1,5 +1,5 @@
 {
-  "comment": "Retire the other footprint's Manager daemon after a legacy/new install-footprint switch so only the selected footprint keeps serving (#15681).",
+  "comment": "Retire the other footprint's Manager daemon after a legacy/new install-footprint switch so only the selected footprint keeps serving: once the incoming footprint serves, activation drains the outgoing daemon once within a bounded deadline, then force-stops it by verified identity (#15681).",
   "changes": [
     {
       "plugin": "worktree-manager",

@@ -5,24 +5,33 @@ The legacy Manager root (``~/.worktree-manager``) and the new-footprint app root
 table, so a daemon in one never sees a successor in the other as superseding
 it. The profile's install-footprint selector decides which footprint serves:
 
-* the selected footprint's resident daemon drains and shuts down a serving
-  daemon still routed in the other footprint;
+* the activation owner of the selected footprint (``bootstrap_activation``)
+  retires the other footprint's routed daemon with :func:`retire_outgoing`:
+  one bounded drain attempt, then a graceful shutdown, and otherwise an
+  identity-scoped force-stop of that exact mux-daemon process. This follows
+  the bounded outgoing cutoff in ``visions/installer/README.md`` (replacement
+  is kill by default, handoff only for one bounded attempt) and introduces no
+  periodic resident retirement reaper (``CONTRIBUTING.md``). Its result is
+  reported, never a veto on the incoming activation;
 * an unselected footprint's resident daemon retires itself once the selected
-  footprint's daemon is confirmed serving, so an older selected daemon that
-  predates this handoff still converges on one daemon.
+  footprint's daemon is confirmed serving, so a daemon whose footprint was
+  deselected without an activation still converges on one daemon. The
+  selected footprint's resident never drains or stops its peer.
 
-Both footprints' checks serialize on one lock in the legacy root's routing
-directory, beside a durable record of the drain in progress. The record is
-written before the drain request, so a lost response or a failed shutdown or
-undrain leaves the attempt owned: its owner, a restarted owner, or the drained
-daemon itself (once the owner is gone) finishes or undoes it. Selection and
-this daemon's own serving state are revalidated before drain, shutdown and
-self-retirement; a reversal restores only the drain its cancelled attempt owns.
+Both footprints serialize on one lock in the legacy root's routing directory,
+beside a durable record of the drain in progress. The record is written before
+the drain request, so an activation owner that exits mid-drain leaves the drain
+owned: once that owner is gone, either footprint's resident restores the
+drained daemon, which then retires itself only through self-retirement.
+Selection is revalidated after each blocking request and before every stop;
+a reversal restores only the drain its cancelled attempt owns.
 
-Neither side acts without a serving daemon in the selected footprint: a peer
+Nothing retires without a serving daemon in the selected footprint: a peer
 that reports itself passive or draining does not count. A custom
 ``WORKTREE_MANAGER_ROOT`` outside both footprints is never touched. The daemon
-is a request server, not the PTY host, so hosted sessions survive.
+is a request server, not the PTY host, so hosted sessions survive; the
+force-stop fallback verifies the mux-daemon command line, its ``--root`` and
+its process start time, so session hosts are never targets.
 """
 
 from __future__ import annotations
@@ -50,8 +59,12 @@ CHECK_INTERVAL_S = 5.0
 CONFIRMATIONS = 2
 LOCK_NAME = "footprint-handoff.lock"
 RECORD_NAME = "footprint-handoff.json"
-_DRAIN_TIMEOUT_S = 0.5
+#: Overall budget for the activation owner's retirement of the outgoing daemon.
+RETIRE_DEADLINE_S = 30.0
+#: How long the one drain attempt waits for in-flight requests to finish.
+RETIRE_DRAIN_S = 5.0
 _REQUEST_TIMEOUT_S = 3.0
+_POLL_S = 0.1
 
 
 @dataclass
@@ -117,18 +130,23 @@ def selected_footprint() -> str | None:
 
 
 @contextmanager
-def _coordinated() -> Iterator[bool]:
-    """Hold the cross-footprint handoff lock; ``False`` while the other footprint's check holds it."""
+def _coordinated(wait_s: float = 0.0) -> Iterator[bool]:
+    """Hold the cross-footprint handoff lock, waiting up to ``wait_s``; ``False`` if another check holds it."""
     try:
         handle = open(coordination_dir() / LOCK_NAME, "a+b")
     except OSError:
         yield False
         return
     try:
-        try:
-            held = _try_lock_file_once(handle)
-        except OSError:
-            held = False
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                held = _try_lock_file_once(handle)
+            except OSError:
+                held = False
+            if held or time.monotonic() >= deadline:
+                break
+            time.sleep(_POLL_S)
         try:
             yield held
         finally:
@@ -214,13 +232,15 @@ def _other_endpoint(root: Path) -> routing.Endpoint | None:
     return endpoint
 
 
-def _client(target: dict[str, Any], root: Path) -> mux_daemon_cutover.ControlClient:
+def _client(
+    target: dict[str, Any], root: Path, *, timeout: float = _REQUEST_TIMEOUT_S,
+) -> mux_daemon_cutover.ControlClient:
     from .mux_serving_observation import _existing_token
 
     token, _identity = _existing_token(root)
     return mux_daemon_cutover.ControlClient(
         f"http://{routing.format_authority(target['host'], target['port'])}",
-        root=root, token=token, timeout=_REQUEST_TIMEOUT_S,
+        root=root, token=token, timeout=timeout,
     )
 
 
@@ -245,13 +265,6 @@ def _serving(status: dict[str, Any] | None) -> bool:
     return status is not None and status.get("status") == "ready" and status.get("active") is not False
 
 
-def _still_serving(runtime: Any) -> bool:
-    return (
-        not runtime.passive and not runtime.shutdown_requested and not runtime.retire_requested
-        and runtime.accepting_requests()
-    )
-
-
 def _restore(client: mux_daemon_cutover.ControlClient, outcome: str) -> str:
     """Undo the drain this attempt owns; on failure the record keeps it owned for the next check."""
     try:
@@ -260,29 +273,6 @@ def _restore(client: mux_daemon_cutover.ControlClient, outcome: str) -> str:
         return "restore-failed"
     _clear_record()
     return outcome
-
-
-def _drive(runtime: Any, footprint: str, target: dict[str, Any], root: Path) -> str:
-    """Drain, revalidate and shut down the recorded target; restore it if retirement cannot proceed."""
-    try:
-        client = _client(target, root)
-        # Not ControlClient.drain(): that adopts a successor routed in the *same* root.
-        result = client._request(
-            mux_daemon_cutover.drain_kind(),
-            {"timeout": _DRAIN_TIMEOUT_S, "poll": 0.05, "force": False},
-        )
-    except Exception:  # noqa: BLE001 - the drain may have taken effect; the record keeps it owned.
-        return "retire-pending"
-    if selected_footprint() != footprint or not _still_serving(runtime):
-        return _restore(client, "restored-other")
-    if not result.get("drained"):
-        return _restore(client, "drain-deferred")
-    try:
-        client.shutdown()
-    except Exception:  # noqa: BLE001 - the next check retries the recorded retirement.
-        return "retire-pending"
-    _clear_record()
-    return "retired-other"
 
 
 def _reconcile(runtime: Any, footprint: str, other_root: Path, record: dict[str, Any]) -> str | None:
@@ -301,16 +291,13 @@ def _reconcile(runtime: Any, footprint: str, other_root: Path, record: dict[str,
             return "handoff-pending"
         _clear_record()
         return None
+    # The other footprint's daemon was drained by an owner that is gone: undo that drain.
     status = _health(target, other_root)
     if status is None:
         if _alive(target):
             return "retire-pending"
         _clear_record()
         return None
-    if selected_footprint() == footprint and _still_serving(runtime):
-        if not _is_me(owner) and not _write_record({"owner": _me(), "target": target}):
-            return "retire-failed"
-        return _drive(runtime, footprint, target, other_root)
     if status.get("status") != "draining":
         # The recorded drain never took effect: nothing to restore, and undrain would clear other intent.
         _clear_record()
@@ -336,28 +323,24 @@ def _self_retirement(runtime: Any, state: _State, footprint: str) -> str:
 
 def _converge(runtime: Any, state: _State, footprint: str, other_root: Path) -> str:
     selected = selected_footprint()
-    if selected is None:
+    if selected is None or selected == footprint:
+        # The selected footprint's activation owner retires its peer; the resident never does.
         state.confirms = 0
-        return "not-applicable"
+        return "not-applicable" if selected is None else "selected"
     endpoint = _other_endpoint(other_root)
     target = None if endpoint is None else {
         "footprint": LEGACY if footprint == NEW else NEW,
         "pid": endpoint.pid, "birth": None, "host": endpoint.client_host, "port": endpoint.port,
     }
-    status = None if target is None else _health(target, other_root)
-    if target is None or not _serving(status):
+    if target is None or not _serving(_health(target, other_root)):
         state.confirms = 0
         return "no-other"
-    if footprint == selected:
-        state.confirms = 0
-        target["birth"] = status.get("process_start_time") or process_start_time(target["pid"])
-        if not _write_record({"owner": _me(), "target": target}):
-            return "retire-failed"
-        return _drive(runtime, footprint, target, other_root)
     state.confirms += 1
     if state.confirms < CONFIRMATIONS:
         return "confirming"
-    if selected_footprint() != selected or not _serving(_health(target, other_root)):
+    # Read the selector only after the final health response, so a reversal during it cancels.
+    serving = _serving(_health(target, other_root))
+    if not serving or selected_footprint() != selected:
         state.confirms = 0
         return "selection-changed"
     state.confirms = 0
@@ -402,3 +385,119 @@ def sync(runtime: Any, *, resident: bool, now: float | None = None) -> str:
         if runtime.draining:
             return "inactive"
         return _converge(runtime, state, footprint, other_root)
+
+
+def _root_spellings(root: Path) -> list[Path]:
+    # A daemon may record its root with the Windows extended-length prefix.
+    spellings = [root]
+    if os.name == "nt" and not str(root).startswith("\\\\?\\"):
+        spellings.append(Path("\\\\?\\" + str(root)))
+    return spellings
+
+
+def _force_stop(target: dict[str, Any], root: Path) -> bool:
+    """Stop exactly the recorded mux-daemon process; never a session host or a reused pid."""
+    for spelling in _root_spellings(root):
+        try:
+            if mux_daemon_cutover._terminate_mux_daemon_pid(
+                target["pid"], root=spelling, expected_start_time=target["birth"],
+            ):
+                return True
+        except Exception:  # noqa: BLE001 - an unproven stop is reported, never raised.
+            pass
+        if not _alive(target):
+            return True
+    return not _alive(target)
+
+
+def _wait_exit(target: dict[str, Any], deadline: float) -> bool:
+    while _alive(target):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_POLL_S)
+    return True
+
+
+def _cancel(client: mux_daemon_cutover.ControlClient | None) -> str:
+    """The selection reversed mid-retirement: undo only the drain this attempt sent."""
+    if client is None:
+        _clear_record()
+        return "selection-changed"
+    return _restore(client, "selection-changed")
+
+
+def _retire(target: dict[str, Any], root: Path, footprint: str, deadline: float) -> str:
+    """One bounded drain, then shutdown, else an identity-scoped force-stop of the recorded target."""
+    client: mux_daemon_cutover.ControlClient | None = None
+    drained = False
+    drain_s = min(RETIRE_DRAIN_S, max(0.0, deadline - time.monotonic()) / 3)
+    try:
+        client = _client(target, root, timeout=drain_s + _REQUEST_TIMEOUT_S)
+        # Not ControlClient.drain(): that adopts a successor routed in the *same* root.
+        result = client._request(
+            mux_daemon_cutover.drain_kind(), {"timeout": drain_s, "poll": 0.05, "force": False},
+        )
+        drained = bool(result.get("drained"))
+    except Exception:  # noqa: BLE001 - a lost or refused drain falls through to the bounded stop.
+        pass
+    if selected_footprint() != footprint:
+        return _cancel(client)
+    if drained and client is not None:
+        try:
+            client.shutdown()
+        except Exception:  # noqa: BLE001 - the force-stop below bounds the cutoff.
+            pass
+        if _wait_exit(target, time.monotonic() + max(0.0, deadline - time.monotonic()) / 2):
+            _clear_record()
+            return "retired"
+        if selected_footprint() != footprint:
+            return _cancel(client)
+    if _force_stop(target, root) and _wait_exit(target, deadline):
+        _clear_record()
+        return "force-stopped"
+    # Reported, never a veto: leave the survivor serving so its own self-retirement can finish.
+    if client is None:
+        _clear_record()
+    else:
+        _restore(client, "cleanup-unproven")  # A failed undrain stays recorded for the residents.
+    return "cleanup-unproven"
+
+
+def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dict[str, Any]:
+    """Retire the other footprint's daemon after activating ``root``; the result never vetoes activation.
+
+    Called by the selected footprint's activation owner, which runs the incoming
+    slot's code, so an outgoing daemon that predates this handoff is still retired.
+    """
+    mine = classify(root)
+    if mine is None:
+        return {"outcome": "not-applicable"}
+    footprint, other_root = mine
+    if selected_footprint() != footprint:
+        return {"outcome": "not-selected"}
+    endpoint = _other_endpoint(other_root)
+    birth = None if endpoint is None else process_start_time(endpoint.pid)
+    if endpoint is None or birth is None:
+        return {"outcome": "no-other"}
+    other = LEGACY if footprint == NEW else NEW
+    target = {
+        "footprint": other, "pid": endpoint.pid, "birth": birth,
+        "host": endpoint.client_host, "port": endpoint.port,
+    }
+    report: dict[str, Any] = {"pid": endpoint.pid, "footprint": other}
+    status = _health(target, other_root)
+    if status is not None and status.get("active") is False:
+        # A passive peer is the other footprint's own successor mid-cutover; leave it to that owner.
+        return {**report, "outcome": "other-passive"}
+    deadline = time.monotonic() + deadline_s
+    if footprint == LEGACY:
+        try:
+            coordination_dir().mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    with _coordinated(wait_s=min(deadline_s / 3, 10.0)) as held:
+        if not held:
+            return {**report, "outcome": "busy"}
+        if not _write_record({"owner": _me(), "target": target}):
+            return {**report, "outcome": "retire-failed"}
+        return {**report, "outcome": _retire(target, other_root, footprint, deadline)}

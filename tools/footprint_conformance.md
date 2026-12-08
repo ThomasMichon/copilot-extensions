@@ -312,7 +312,8 @@ missing`), or any daemon other than the outgoing one, stays a failure. Remove
 an entry when its issue is fixed; the case must then pass. There are no
 current entries: the `legacy` case for `worktree-manager` (#15681, the legacy
 Manager daemon left running beside its routed successor) is fixed by the
-daemon's footprint handoff and must pass.
+incoming activation retiring the outgoing footprint's daemon (one bounded
+drain, then an identity-scoped force-stop) and must pass.
 
 Every case holds an authenticated subscriber on each serving daemon across
 staging and activation, so the Manager's idle linger cannot end a daemon and

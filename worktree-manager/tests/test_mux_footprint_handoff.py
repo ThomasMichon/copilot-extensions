@@ -1,4 +1,4 @@
-"""The resident mux daemon converges on one daemon across install footprints (#15681)."""
+"""The mux daemon converges on one daemon across install footprints (#15681)."""
 
 from __future__ import annotations
 
@@ -6,14 +6,20 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from test_mux_daemon_cutover_helper import _FakeMuxDaemon, _wait_for
+from test_mux_daemon_cutover_helper import _FakeMuxDaemon
 
 from worktree_manager import mux_daemon
 from worktree_manager import mux_daemon_cutover as mdc
 from worktree_manager import mux_footprint_handoff as handoff
 from worktree_manager.mux_file_lock import _try_lock_file_once, _unlock_file
+
+# Pids no real process holds; a fake peer's liveness comes only from the ``serving`` fixture.
+LEGACY_PID = 999_901
+NEW_PID = 999_902
+OTHER = {handoff.LEGACY: handoff.NEW, handoff.NEW: handoff.LEGACY}
 
 
 class _Peer(_FakeMuxDaemon):
@@ -47,6 +53,13 @@ def _record() -> dict | None:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
+def _write_record(owner: dict, peer: _Peer, footprint: str) -> None:
+    target = {"footprint": footprint, "pid": peer.pid, "birth": None, "host": "127.0.0.1", "port": peer.port}
+    (handoff.coordination_dir() / handoff.RECORD_NAME).write_text(
+        json.dumps({"owner": owner, "target": target}), encoding="utf-8",
+    )
+
+
 def _dead_owner() -> dict:
     return {"pid": os.getpid(), "birth": "not-this-process"}
 
@@ -73,193 +86,210 @@ def _select(value: str) -> None:
 
 
 @pytest.fixture
-def serving():
+def serving(monkeypatch):
     """Start a fake daemon routed as the active endpoint of a footprint root."""
-    started = []
+    peers: dict[int, _Peer] = {}
+    real_start_time = handoff.process_start_time
+
+    def start_time(pid: int) -> str | None:
+        if pid == os.getpid():
+            return real_start_time(pid)
+        peer = peers.get(pid)
+        return f"birth-{pid}" if peer is not None and peer.alive else None
+
+    monkeypatch.setattr(handoff, "process_start_time", start_time)
+    monkeypatch.setattr(handoff, "_MY_BIRTH", [])
 
     def start(root: Path, pid: int) -> _Peer:
         daemon = _Peer(pid, token=mdc.load_or_create_control_token(root))
         daemon.start(mdc.pick_free_port())
         mdc.publish_route(daemon.port, root=root, pid=pid, version=daemon.generation)
-        started.append(daemon)
+        peers[pid] = daemon
         return daemon
 
+    start.peers = peers
     yield start
-    for daemon in started:
+    for daemon in peers.values():
         daemon.force_terminate()
+
+
+@pytest.fixture
+def force(monkeypatch, serving):
+    """Record identity-scoped force-stops; ``proven=False`` models a stop that cannot be proven."""
+    state = SimpleNamespace(calls=[], proven=True)
+
+    def terminate(pid: int, *, root: Path, expected_start_time: str | None = None) -> bool:
+        state.calls.append((pid, expected_start_time))
+        peer = serving.peers.get(pid)
+        if not state.proven or peer is None or expected_start_time != f"birth-{pid}":
+            return False
+        peer.force_terminate()
+        return True
+
+    monkeypatch.setattr(mdc, "_terminate_mux_daemon_pid", terminate)
+    return state
 
 
 def _runtime(root: Path) -> mux_daemon.MuxDaemonRuntime:
     return mux_daemon.MuxDaemonRuntime(root / "registry.json", root=root)
 
 
-def test_selected_new_daemon_retires_the_legacy_daemon(profile, serving):
+def _untouched(peer: _Peer) -> bool:
+    return peer.alive and not peer.draining and not peer.shutdown_requested
+
+
+def test_the_selected_resident_never_retires_its_peer(profile, serving):
     _select("new")
-    legacy = serving(profile[handoff.LEGACY], 101)
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
     runtime = _runtime(profile[handoff.NEW])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "retired-other"
-    _wait_for(lambda: not legacy.alive, timeout=5.0, message="legacy daemon never shut down")
-    assert legacy.shutdown_requested
+    assert handoff.sync(runtime, resident=True, now=0.0) == "selected"
+    assert handoff.sync(runtime, resident=True, now=10.0) == "selected"
+    time.sleep(0.1)
+    assert _untouched(legacy) and _record() is None
     assert not runtime.retire_requested and runtime.accepting_requests()
+
+
+@pytest.mark.parametrize("selected", [handoff.NEW, handoff.LEGACY])
+def test_activation_retires_the_outgoing_daemon_gracefully(selected, profile, serving, force):
+    _select(selected)
+    outgoing = serving(profile[OTHER[selected]], LEGACY_PID)
+
+    result = handoff.retire_outgoing(profile[selected])
+
+    assert result == {"outcome": "retired", "pid": LEGACY_PID, "footprint": OTHER[selected]}
+    assert outgoing.shutdown_requested and not outgoing.alive
+    assert force.calls == [] and _record() is None
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows extended-length paths")
-def test_extended_length_root_is_classified_as_its_footprint(profile, serving):
-    # Installed new-footprint daemons run from a \\?\-prefixed root (#15681 conformance).
+def test_an_extended_length_root_is_classified_as_its_footprint(profile, serving, force):
+    # Installed new-footprint slots run from a \\?\-prefixed root (#15681 conformance).
     _select("new")
-    legacy = serving(profile[handoff.LEGACY], 101)
-    runtime = _runtime(Path("\\\\?\\" + str(profile[handoff.NEW])))
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    root = Path("\\\\?\\" + str(profile[handoff.NEW]))
 
-    assert handoff.classify(Path(runtime.root)) == (handoff.NEW, profile[handoff.LEGACY])
-    assert handoff.sync(runtime, resident=True, now=0.0) == "retired-other"
-    _wait_for(lambda: not legacy.alive, timeout=5.0, message="legacy daemon never shut down")
+    assert handoff.classify(root) == (handoff.NEW, profile[handoff.LEGACY])
+    assert handoff.retire_outgoing(root)["outcome"] == "retired"
+    assert not legacy.alive
 
 
-def test_busy_legacy_daemon_is_restored_and_retried(profile, serving):
+@pytest.mark.parametrize("fault", ["busy", "lost-drain", "failed-shutdown"])
+def test_an_outgoing_daemon_that_does_not_exit_is_force_stopped_by_identity(fault, profile, serving, force):
     _select("new")
-    legacy = serving(profile[handoff.LEGACY], 101)
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    if fault == "busy":
+        legacy.busy.set()
+    elif fault == "lost-drain":
+        legacy.faults[mdc.drain_kind()] = "lose"
+    else:
+        legacy.faults[mdc.shutdown_kind()] = "fail"
+
+    started = time.monotonic()
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)
+
+    assert result["outcome"] == "force-stopped"
+    assert time.monotonic() - started < 3.0
+    assert not legacy.alive
+    assert force.calls[0] == (LEGACY_PID, f"birth-{LEGACY_PID}")
+    assert _record() is None
+
+
+def test_an_unprovable_force_stop_is_reported_and_leaves_the_peer_serving(profile, serving, force):
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
     legacy.busy.set()
-    runtime = _runtime(profile[handoff.NEW])
+    force.proven = False
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "drain-deferred"
-    assert legacy.alive and not legacy.draining and not legacy.shutdown_requested
-    assert handoff.sync(runtime, resident=True, now=1.0) == "throttled"
-    legacy.busy.clear()
-    assert handoff.sync(runtime, resident=True, now=handoff.CHECK_INTERVAL_S) == "retired-other"
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)
 
-
-def test_unselected_new_daemon_retires_itself_after_confirmation(profile, serving, monkeypatch):
-    # Rollback: an older legacy daemon need not know about the new footprint.
-    _select("legacy")
-    legacy = serving(profile[handoff.LEGACY], 101)
-    runtime = _runtime(profile[handoff.NEW])
-    monkeypatch.setattr(handoff, "CHECK_INTERVAL_S", 0.0)
-
-    runtime.sync_self_retire(resident=True)
-    assert not runtime.retire_requested
-    runtime.sync_self_retire(resident=True)
-    assert runtime.retire_requested and runtime.draining
-    assert legacy.alive and not legacy.draining
+    assert result["outcome"] == "cleanup-unproven"
+    assert force.calls and legacy.alive and not legacy.draining
+    assert _record() is None
 
 
-def test_unselected_daemon_keeps_serving_without_a_healthy_selected_daemon(profile, serving):
-    _select("legacy")
-    legacy = serving(profile[handoff.LEGACY], 101)
-    legacy.draining = True
-    runtime = _runtime(profile[handoff.NEW])
-
-    assert handoff.sync(runtime, resident=True, now=0.0) == "no-other"
-    legacy.force_terminate()
-    assert handoff.sync(runtime, resident=True, now=10.0) == "no-other"
-    assert not runtime.retire_requested
-
-
-def test_unselected_legacy_daemon_retires_itself_for_the_new_footprint(profile, serving):
+def test_a_selector_reversal_during_the_drain_cancels_retirement(profile, serving, force):
     _select("new")
-    serving(profile[handoff.NEW], 202)
-    runtime = _runtime(profile[handoff.LEGACY])
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.hooks[mdc.drain_kind()] = lambda: _select("legacy")
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "confirming"
-    assert handoff.sync(runtime, resident=True, now=10.0) == "retiring-self"
-    assert runtime.retire_requested
+    assert handoff.retire_outgoing(profile[handoff.NEW])["outcome"] == "selection-changed"
+    time.sleep(0.3)
+    assert _untouched(legacy) and force.calls == [] and _record() is None
 
 
-@pytest.mark.parametrize("case", ["custom-root", "invalid-selector", "not-resident", "passive"])
-def test_handoff_is_inert_outside_its_scope(case, profile, serving, tmp_path):
-    _select("new")
-    legacy = serving(profile[handoff.LEGACY], 101)
+@pytest.mark.parametrize("case", ["not-selected", "invalid-selector", "custom-root", "no-other"])
+def test_activation_retirement_is_inert_outside_its_scope(case, profile, serving, force, tmp_path):
+    _select({"not-selected": "legacy", "invalid-selector": "both"}.get(case, "new"))
+    legacy = None if case == "no-other" else serving(profile[handoff.LEGACY], LEGACY_PID)
     root = tmp_path / "custom" if case == "custom-root" else profile[handoff.NEW]
     root.mkdir(exist_ok=True)
-    runtime = _runtime(root)
-    if case == "invalid-selector":
-        _select("both")
-    if case == "passive":
-        runtime.passive = True
 
-    action = handoff.sync(runtime, resident=case != "not-resident", now=0.0)
+    result = handoff.retire_outgoing(root)
 
-    assert action == ("inactive" if case in {"not-resident", "passive"} else "not-applicable")
+    expected = {"invalid-selector": "not-selected", "custom-root": "not-applicable"}.get(case, case)
+    assert result == {"outcome": expected}
     time.sleep(0.1)
-    assert legacy.alive and not legacy.draining
+    assert (legacy is None or _untouched(legacy)) and force.calls == []
 
 
-# Use pids that no real process holds, so a peer's liveness is decided only by reaching it.
-LEGACY_PID = 999_901
-NEW_PID = 999_902
-
-
-@pytest.mark.parametrize("selected", ["new", "legacy"])
-def test_a_routed_passive_peer_is_not_treated_as_serving(selected, profile, serving):
-    # A passive successor reports ready but rejects normal work: it neither retires nor is retired.
-    _select(selected)
-    peer_footprint = handoff.LEGACY if selected == "new" else handoff.NEW
-    peer = serving(profile[peer_footprint], LEGACY_PID)
-    peer.active = False
+def test_a_passive_peer_is_neither_retired_nor_trusted_as_serving(profile, serving, force):
+    # A passive successor reports ready but rejects normal work.
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.active = False
+    _select("new")
+    assert handoff.retire_outgoing(profile[handoff.NEW]) == {
+        "outcome": "other-passive", "pid": LEGACY_PID, "footprint": handoff.LEGACY,
+    }
+    _select("legacy")
     runtime = _runtime(profile[handoff.NEW])
 
     assert handoff.sync(runtime, resident=True, now=0.0) == "no-other"
     assert handoff.sync(runtime, resident=True, now=10.0) == "no-other"
-    assert peer.alive and not peer.draining and not peer.shutdown_requested
+    assert _untouched(legacy) and force.calls == [] and _record() is None
     assert not runtime.retire_requested and runtime.accepting_requests()
-    assert _record() is None
 
 
-def test_a_lost_drain_response_keeps_the_retirement_owned_and_retries(profile, serving):
+def test_checks_from_both_footprints_are_serialized(profile, serving, force):
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
-    legacy.faults[mdc.drain_kind()] = "lose"
-    runtime = _runtime(profile[handoff.NEW])
-
-    assert handoff.sync(runtime, resident=True, now=0.0) == "retire-pending"
-    assert legacy.draining and not legacy.shutdown_requested
-    assert _record()["target"]["pid"] == LEGACY_PID
-    # The drained peer reports draining; the recorded attempt is still reconciled.
-    assert handoff.sync(runtime, resident=True, now=10.0) == "retired-other"
-    _wait_for(lambda: not legacy.alive, timeout=5.0, message="legacy daemon never shut down")
-    assert _record() is None
-
-
-def test_a_failed_shutdown_is_retried_from_the_record(profile, serving):
-    _select("new")
-    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
-    legacy.faults[mdc.shutdown_kind()] = "fail"
-    runtime = _runtime(profile[handoff.NEW])
-
-    assert handoff.sync(runtime, resident=True, now=0.0) == "retire-pending"
-    assert legacy.draining and not legacy.shutdown_requested
-    assert handoff.sync(runtime, resident=True, now=10.0) == "retired-other"
-    _wait_for(lambda: not legacy.alive, timeout=5.0, message="legacy daemon never shut down")
+    runtime = _runtime(profile[handoff.LEGACY])
+    with open(handoff.coordination_dir() / handoff.LOCK_NAME, "a+b") as held:
+        assert _try_lock_file_once(held)  # Another check is in progress.
+        try:
+            assert handoff.retire_outgoing(profile[handoff.NEW], deadline_s=0.6)["outcome"] == "busy"
+            assert handoff.sync(runtime, resident=True, now=0.0) == "busy"
+        finally:
+            _unlock_file(held)
+    assert _untouched(legacy) and _record() is None
+    assert handoff.retire_outgoing(profile[handoff.NEW])["outcome"] == "retired"
 
 
-def test_a_failed_undrain_is_restored_once_selection_reverses(profile, serving):
-    _select("new")
-    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
-    legacy.busy.set()
-    legacy.faults[mdc.undrain_kind()] = "fail"
-    runtime = _runtime(profile[handoff.NEW])
-
-    assert handoff.sync(runtime, resident=True, now=0.0) == "restore-failed"
-    assert legacy.draining and _record() is not None
-    _select("legacy")
-    assert handoff.sync(runtime, resident=True, now=10.0) == "restored-other"
-    assert legacy.alive and not legacy.draining and not legacy.shutdown_requested
-    assert _record() is None
-
-
-def test_a_restarted_selected_daemon_adopts_an_orphaned_retirement(profile, serving):
+def test_a_drain_orphaned_by_a_vanished_owner_is_restored_by_a_resident(profile, serving):
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
     legacy.draining = True
-    target = {"footprint": handoff.LEGACY, "pid": LEGACY_PID, "birth": None, "host": "127.0.0.1", "port": legacy.port}
-    (handoff.coordination_dir() / handoff.RECORD_NAME).write_text(
-        json.dumps({"owner": _dead_owner(), "target": target}), encoding="utf-8",
-    )
+    _write_record(_dead_owner(), legacy, handoff.LEGACY)
     runtime = _runtime(profile[handoff.NEW])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "retired-other"
-    _wait_for(lambda: not legacy.alive, timeout=5.0, message="legacy daemon never shut down")
-    assert _record() is None
+    assert handoff.sync(runtime, resident=True, now=0.0) == "restored-other"
+    assert _untouched(legacy) and _record() is None
+
+
+def test_a_failed_restore_stays_recorded_until_a_resident_restores_it(profile, serving, force):
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.hooks[mdc.drain_kind()] = lambda: _select("legacy")
+    legacy.faults[mdc.undrain_kind()] = "fail"
+
+    assert handoff.retire_outgoing(profile[handoff.NEW])["outcome"] == "restore-failed"
+    assert legacy.draining and _record() is not None
+    record = _record()
+    _write_record(_dead_owner(), legacy, record["target"]["footprint"])  # The activation owner exits.
+    runtime = _runtime(profile[handoff.NEW])
+
+    assert handoff.sync(runtime, resident=True, now=0.0) == "restored-other"
+    assert _untouched(legacy) and force.calls == [] and _record() is None
 
 
 def test_a_daemon_drained_by_a_vanished_owner_restores_itself(profile, serving):
@@ -277,25 +307,74 @@ def test_a_daemon_drained_by_a_vanished_owner_restores_itself(profile, serving):
     assert _record() is None
 
 
-def test_a_selector_reversal_during_drain_restores_only_the_owned_drain(profile, serving):
-    _select("new")
+def test_an_unselected_new_daemon_retires_itself_after_confirmation(profile, serving, monkeypatch):
+    # Rollback: an older legacy daemon need not know about the new footprint.
+    _select("legacy")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
-    legacy.hooks[mdc.drain_kind()] = lambda: _select("legacy")
     runtime = _runtime(profile[handoff.NEW])
+    monkeypatch.setattr(handoff, "CHECK_INTERVAL_S", 0.0)
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "restored-other"
-    time.sleep(0.3)
-    assert legacy.alive and not legacy.draining and not legacy.shutdown_requested
-    assert not runtime.retire_requested and _record() is None
+    runtime.sync_self_retire(resident=True)
+    assert not runtime.retire_requested
+    runtime.sync_self_retire(resident=True)
+    assert runtime.retire_requested and runtime.draining
+    assert _untouched(legacy)
 
 
-def test_a_selector_reversal_during_confirmation_cancels_self_retirement(profile, serving):
+def test_an_unselected_legacy_daemon_retires_itself_for_the_new_footprint(profile, serving):
     _select("new")
-    new = serving(profile[handoff.NEW], NEW_PID)
+    serving(profile[handoff.NEW], NEW_PID)
     runtime = _runtime(profile[handoff.LEGACY])
 
     assert handoff.sync(runtime, resident=True, now=0.0) == "confirming"
-    new.hooks[mdc.health_kind()] = lambda: _select("legacy")
+    assert handoff.sync(runtime, resident=True, now=10.0) == "retiring-self"
+    assert runtime.retire_requested
+
+
+def test_an_unselected_daemon_keeps_serving_without_a_serving_selected_daemon(profile, serving):
+    _select("legacy")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.draining = True
+    runtime = _runtime(profile[handoff.NEW])
+
+    assert handoff.sync(runtime, resident=True, now=0.0) == "no-other"
+    legacy.force_terminate()
+    assert handoff.sync(runtime, resident=True, now=10.0) == "no-other"
+    assert not runtime.retire_requested
+
+
+@pytest.mark.parametrize("case", ["custom-root", "invalid-selector", "not-resident", "passive"])
+def test_resident_handoff_is_inert_outside_its_scope(case, profile, serving, tmp_path):
+    _select("legacy")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    root = tmp_path / "custom" if case == "custom-root" else profile[handoff.NEW]
+    root.mkdir(exist_ok=True)
+    runtime = _runtime(root)
+    if case == "invalid-selector":
+        _select("both")
+    if case == "passive":
+        runtime.passive = True
+
+    action = handoff.sync(runtime, resident=case != "not-resident", now=0.0)
+
+    assert action == ("inactive" if case in {"not-resident", "passive"} else "not-applicable")
+    time.sleep(0.1)
+    assert _untouched(legacy) and not runtime.retire_requested
+
+
+@pytest.mark.parametrize("during", ["first-health", "final-health"])
+def test_a_selector_reversal_during_confirmation_cancels_self_retirement(during, profile, serving):
+    _select("new")
+    new = serving(profile[handoff.NEW], NEW_PID)
+    runtime = _runtime(profile[handoff.LEGACY])
+    health = mdc.health_kind()
+
+    assert handoff.sync(runtime, resident=True, now=0.0) == "confirming"
+    if during == "first-health":
+        new.hooks[health] = lambda: _select("legacy")
+    else:
+        # The selector is read only after the final health response, so this reversal still cancels.
+        new.hooks[health] = lambda: new.hooks.__setitem__(health, lambda: _select("legacy"))
     assert handoff.sync(runtime, resident=True, now=10.0) == "selection-changed"
     assert not runtime.retire_requested and not runtime.draining
 
@@ -313,17 +392,3 @@ def test_a_selector_reversal_while_retiring_cancels_the_owned_retirement(profile
     _select("legacy")
     assert handoff.sync(runtime, resident=True, now=20.0) == "self-retire-cancelled"
     assert not runtime.retire_requested and runtime.accepting_requests()
-
-
-def test_checks_from_both_footprints_are_serialized(profile, serving):
-    _select("new")
-    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
-    runtime = _runtime(profile[handoff.NEW])
-    with open(handoff.coordination_dir() / handoff.LOCK_NAME, "a+b") as held:
-        assert _try_lock_file_once(held)  # The other footprint's check is in progress.
-        try:
-            assert handoff.sync(runtime, resident=True, now=0.0) == "busy"
-        finally:
-            _unlock_file(held)
-    assert legacy.alive and not legacy.draining
-    assert handoff.sync(runtime, resident=True, now=10.0) == "retired-other"
