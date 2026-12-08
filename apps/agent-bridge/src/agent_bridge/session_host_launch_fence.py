@@ -625,10 +625,16 @@ class _SessionHostLaunchFenceMixin:
         self._kill_launch_handles_sync(*handles)
         try:
             confirmed = await self._remote_reap(rec, getattr(rec, "endpoint", None) or {})
-        except Exception:
+        except Exception as exc:
             if not contain_errors:
                 raise
-            log.warning("Remote stop retirement failed for %s", sid, exc_info=True)
+            from .session_host.ssh_endpoint import is_mesh_ssh
+
+            # A mesh error can carry the SSH destination and raw stderr.
+            log.warning(
+                "Remote stop retirement failed for %s (%s)", sid, type(exc).__name__,
+                exc_info=not is_mesh_ssh(getattr(rec, "boundary", None), getattr(rec, "endpoint", None)),
+            )
             confirmed = False
         if not confirmed:
             self._fence_launch(

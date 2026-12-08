@@ -74,6 +74,19 @@ def _finite(number: float) -> bool:
         return False
 
 
+def mesh_markers_disagree(boundary: object, endpoint: object) -> bool:
+    """Whether exactly one of a row's two mesh SSH markers says ``ssh``.
+
+    A mesh Session Host launch records ``boundary == "ssh"`` and an ``ssh``
+    endpoint ``kind`` together, and no other launch carries either. Readers
+    choose how to reach or reap a Host from the boundary (a ``local`` one is
+    dialled and signalled on this machine), so a row with only one marker is
+    not a launch this build wrote and is never decoded as one.
+    """
+    kind = endpoint.get("kind") if type(endpoint) is dict else None
+    return (boundary == "ssh") != (kind == "ssh")
+
+
 def strict_index_hosts(wire: bytes) -> dict[str, object]:
     """The ``hosts`` map of ``wire`` read as an exact version-1 Host index envelope.
 
@@ -145,6 +158,7 @@ def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
             or any(type(row[key]) is not str or "\0" in row[key] for key in (
                 "session_id", "host_version", "state_file", "nonce", "boundary", "owner_generation",
             ))
+            or mesh_markers_disagree(row["boundary"], row["endpoint"])
         ):
             raise HostInventoryError("Incomplete, unsupported or inconsistent host record")
         records.append(HostRecord(**row))

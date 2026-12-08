@@ -38,6 +38,7 @@ from .host_inventory import (
     MAX_PID,
     HostInventory,
     HostInventoryError,
+    mesh_markers_disagree,
     strict_index_hosts,
 )
 
@@ -192,7 +193,10 @@ def _decode_record(sid: str, rec: object) -> HostRecord | None:
     Every supplied field must carry its annotated JSON type (a ``bool`` is
     not an ``int``), pids and ports must be in range (a zero port is a
     supported placeholder), ``created_at`` finite, and the fenced ``extra``
-    entries well typed; the embedded ``session_id`` must name ``sid``.
+    entries well typed; the embedded ``session_id`` must name ``sid``, and
+    the boundary and endpoint ``kind`` must agree on whether it is a mesh
+    SSH launch (:func:`.mesh_markers_disagree`), so no reader dials or
+    signals a far-side Host's ports and pids on this machine.
     Dataclass construction checks none of this, and a row that decodes
     with a wrong type only fails later, at a reattach that then looks like
     an ordinary failed attach. Total: a check that raises (an integer too
@@ -223,6 +227,7 @@ def _checked_record(sid: str, rec: object) -> HostRecord | None:
         rec["session_id"] != sid or rec["port"] > 65535
         or any(rec.get(key, 0) > MAX_PID for key in _PID_FIELDS)
         or not math.isfinite(rec.get("created_at", 0.0))
+        or mesh_markers_disagree(rec.get("boundary", "local"), rec.get("endpoint", {}))
     ):
         return None
     return HostRecord(**rec)
@@ -850,8 +855,9 @@ class HostIndex:
         Under the cross-process lock, re-read the durable records and return
         the session's indexed launch (``None``: provably none). A missing
         index in an existing root, an unexpected envelope or an undecodable
-        row for the session (including a key/ID mismatch naming it or a
-        field of the wrong type, see :func:`_decode_record`) raises
+        row for the session (including a key/ID mismatch naming it, a field
+        of the wrong type or mesh markers that disagree, see
+        :func:`_decode_record`) raises
         :class:`HostIndexFenceError` (``read``) instead of looking absent, so
         a relaunch never spawns beside -- and later overwrites -- a launch
         this build cannot read. An absent root

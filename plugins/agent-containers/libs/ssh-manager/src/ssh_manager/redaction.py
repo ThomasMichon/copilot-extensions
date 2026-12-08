@@ -46,8 +46,12 @@ class RedactedSSHConnectionError(ConnectionError):
 
     Names only the failing ``stage`` and the original exception's type
     (``error_type``) and chains no cause; ``detail`` replaces the default
-    message with caller-built text that is already value-free.
+    message with caller-built text that is already value-free. An exit that
+    withheld an exception records its class (no values) as ``original_type``,
+    so an outer exit can still pass that type through (see :func:`redacted_call`).
     """
+
+    original_type: type[Exception] | None = None
 
     def __init__(self, stage: str, error_type: str, *, detail: str | None = None) -> None:
         super().__init__(detail or f"SSH {stage} failed ({error_type}); diagnostics withheld")
@@ -74,6 +78,43 @@ class RedactedSSHLaunchError(RedactedSSHConnectionError):
 
     def __init__(self, error_type: str) -> None:
         super().__init__("launch", error_type)
+
+
+class LivePolicy:
+    """A redaction policy read for its truth each time it is used.
+
+    A per-host policy can turn on while an operation runs (another caller opts
+    the host in); passed where a ``bool`` policy is accepted, every later log
+    record, launch and exit follows it from then on.
+    """
+
+    __slots__ = ()
+
+    def __bool__(self) -> bool:
+        raise NotImplementedError
+
+
+Policy = bool | LivePolicy
+
+
+class _Either(LivePolicy):
+    """On while either of two live policies is."""
+
+    __slots__ = ("_first", "_second")
+
+    def __init__(self, first: LivePolicy, second: LivePolicy) -> None:
+        self._first, self._second = first, second
+
+    def __bool__(self) -> bool:
+        return bool(self._first) or bool(self._second)
+
+
+def _scope_policy(outer: Policy, inner: Policy) -> Policy:
+    """The third-party redactor's policy inside a call: on while the enclosing
+    call's policy or this call's is, so a nested call never turns it off."""
+    if not isinstance(inner, LivePolicy) or outer is True:
+        return True
+    return _Either(outer, inner) if isinstance(outer, LivePolicy) else inner
 
 
 def describe(exc: BaseException) -> str:
@@ -132,7 +173,7 @@ async def _called(factory: Callable[[], Awaitable[_T]]) -> _T:
 
 
 async def redacted_call(
-    enabled: bool,
+    enabled: Policy,
     stage: str,
     awaitable: Awaitable[_T],
     *,
@@ -146,7 +187,13 @@ async def redacted_call(
     error leaves as a fresh copy, or as ``redacted(<its error_type>)`` when a
     ``redacted`` factory fixes the exit's type. ``passthrough`` types carry
     control flow their callers match on, so they keep their type, but leave as
-    a fresh value-free instance (see :func:`_value_free_copy`) with no chain.
+    a fresh value-free instance (see :func:`_value_free_copy`) with no chain --
+    including one an inner exit already withheld, whose recorded
+    ``original_type`` is restored as a fresh, argument-free instance.
+
+    A :class:`LivePolicy` that is off at entry is read again when the call
+    fails, and by the third-party redactor while it runs, so a policy that
+    turns on mid-call still makes the failure leave value-free.
 
     A coroutine runs in the caller's task, with third-party records it logs
     made value-free (see :class:`_ThirdPartyChainRedactor`). A future or task
@@ -161,20 +208,22 @@ async def redacted_call(
     exception it is handling onto the error; a cancellation delivered in that
     step leaves as the cancellation.
     """
-    if not enabled:
+    if not enabled and not isinstance(enabled, LivePolicy):
         return await awaitable
     if isinstance(awaitable, asyncio.Future):
         await _settle(awaitable)
         failure = None if awaitable.cancelled() else awaitable.exception()
-        if not isinstance(failure, Exception):
+        if not isinstance(failure, Exception) or not enabled:
             return cast(_T, awaitable.result())
         error = _exit_error(failure, stage, passthrough, redacted)
     else:
         _install_third_party_redactor()
-        scope = _REDACTING.set(True)
+        scope = _REDACTING.set(_scope_policy(_REDACTING.get(), enabled))
         try:
             return await awaitable
         except Exception as exc:  # noqa: BLE001 - re-raised value-free below
+            if not enabled:
+                raise
             error = _exit_error(exc, stage, passthrough, redacted)
         finally:
             _REDACTING.reset(scope)
@@ -205,8 +254,8 @@ async def _settle(future: asyncio.Future[Any]) -> None:
 
 
 # Set while a redacted operation runs in the current task (and inherited by the
-# tasks and threads it starts).
-_REDACTING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+# tasks and threads it starts); a live policy is read when a record is logged.
+_REDACTING: contextvars.ContextVar[Policy] = contextvars.ContextVar(
     "ssh_manager_redacting", default=False,
 )
 _THIRD_PARTY_LOGGERS = ("agent-procutil",)
@@ -255,12 +304,23 @@ def _exit_error(
 ) -> Exception:
     """The value-free exception an exit raises in place of ``exc``."""
     if isinstance(exc, RedactedSSHConnectionError):
-        return exc._clone() if redacted is None else redacted(exc.error_type)
-    if passthrough and isinstance(exc, passthrough):
+        original = exc.original_type
+        if passthrough and original is not None and issubclass(original, passthrough):
+            # An inner exit withheld a type this exit passes through.
+            return _fresh_instance(original)
+        if redacted is None:
+            return exc._clone()
+        error = redacted(exc.error_type)
+    elif passthrough and isinstance(exc, passthrough):
         return _value_free_copy(exc)
-    if redacted is not None:
-        return redacted(type(exc).__name__)
-    return RedactedSSHConnectionError(stage, type(exc).__name__)
+    else:
+        original = type(exc)
+        error = (
+            RedactedSSHConnectionError(stage, original.__name__) if redacted is None
+            else redacted(original.__name__)
+        )
+    error.original_type = original
+    return error
 
 
 def _value_free_copy(exc: Exception) -> Exception:
@@ -272,11 +332,18 @@ def _value_free_copy(exc: Exception) -> Exception:
     """
     if isinstance(exc, asyncio.IncompleteReadError):
         return asyncio.IncompleteReadError(b"", exc.expected)
+    return _fresh_instance(type(exc))
+
+
+def _fresh_instance(cls: type[Exception]) -> Exception:
+    """An instance of ``cls`` built without arguments."""
+    if issubclass(cls, asyncio.IncompleteReadError):
+        return cls(b"", None)
     try:
-        return type(exc)()
+        return cls()
     except TypeError:
         # A type whose constructor needs arguments: an argument-free instance.
-        return type(exc).__new__(type(exc))
+        return cls.__new__(cls)
 
 
 def _raise_detached(error: Exception) -> NoReturn:

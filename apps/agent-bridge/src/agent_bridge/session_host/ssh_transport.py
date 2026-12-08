@@ -86,13 +86,14 @@ from .ssh_destination import (
     SshEndpointError,
     SshTransportError,
     checked_pin_options,
+    checked_profile_name,
     checked_remote_path,
     machine_id_of,
     parse_destination,
     pinned_config,
+    profile_alias,
     recorded_destination,
     remote_failure,
-    safe_token,
     strict_port,
 )
 
@@ -152,7 +153,12 @@ class _ConnectionLost(Exception):
 
 
 class MeshSshTransport:
-    """OpenSSH :class:`RemoteTransport` into one machine-mesh SSH alias."""
+    """OpenSSH :class:`RemoteTransport` into one machine-mesh SSH profile.
+
+    It takes only the profile name (``host_alias``), and every ``ssh`` it
+    starts targets that bare alias, as in ``ssh borealis``: the profile
+    decides the login user, port and config file.
+    """
 
     boundary = "ssh"
 
@@ -160,27 +166,21 @@ class MeshSshTransport:
         self,
         host_alias: str,
         *,
-        user: str | None = None,
-        port: int | None = None,
-        config_file: str | None = None,
         reverse_forwards: Iterable[str] | None = None,
         manager: ConnectionManager | None = None,
         source: Any | None = None,
         expected_destination: object = _LAUNCH,
     ) -> None:
-        if not ssh_token(host_alias):
-            raise ValueError("mesh SSH Session Host requires a valid host alias")
-        if user is not None and not ssh_token(user):
-            raise ValueError("mesh SSH Session Host user is not a valid user name")
-        self._config = SSHConfig(
-            host_alias=host_alias, user=user, port=port, config_file=config_file,
-        )
+        # Only an SSH profile name, as in ``ssh borealis``: the profile decides
+        # the login user, port and config, so none can be supplied here.
+        if not profile_alias(host_alias):
+            raise ValueError("a mesh SSH connection takes only an SSH profile name")
+        self._config = SSHConfig(host_alias=host_alias)
         rebuilt = expected_destination is not _LAUNCH
         self._expected = parse_destination(expected_destination) if rebuilt else None
         self._source = PinnedProfileSource(
             source or SSHProfileSource(
-                host_alias=host_alias, user=user, port=port, config_file=config_file,
-                resolve_timeout=_RESOLVE_TIMEOUT,
+                host_alias=host_alias, resolve_timeout=_RESOLVE_TIMEOUT,
             ),
             requested=self._config,
             expected=self._expected,
@@ -281,10 +281,15 @@ class MeshSshTransport:
             home, machine_id = self._identity
             command = f"{identity_guard(machine_id, home)}\n{command}"
         # ensure_connected is idempotent and replaces a dead master, so a
-        # long-lived recovery transport keeps working across master loss.
-        await self._manager.ensure_connected(self._key, self._source, [])
+        # long-lived recovery transport keeps working across master loss. The
+        # shared manager's own logs, launches and errors for this key stay
+        # value-free (its ``redact_diagnostics`` policy, sticky for the key).
+        await self._manager.ensure_connected(
+            self._key, self._source, [], redact_diagnostics=True,
+        )
         result = await self._manager.exec_command(
             self._key, command, timeout=_remaining(deadline), input_bytes=input_bytes,
+            redact_diagnostics=True,
         )
         if getattr(result, "timed_out", False):
             raise TimeoutError
@@ -494,15 +499,16 @@ class MeshSshTransport:
         return reply == VERIFY_MATCH
 
     def ssh_config(self) -> SSHConfig:
-        """Alias-level config, carrying the destination pins once connected.
+        """The bare profile alias, carrying the destination pins once connected.
 
         This is everything the control master was given: the profile source is
-        refused unless it returns exactly the requested alias, user, port and
-        config file (see :func:`~.ssh_destination.supported_profile`), so an
-        endpoint serialized from it rebuilds the same connection. Each
-        ``ssh -N`` forward still reads the profile itself (identity, proxy,
-        ...) through the alias and config file, and the pinned
-        ``HostName``/``Port``/``HostKeyAlias`` options win.
+        refused unless it returns exactly the requested alias (see
+        :func:`~.ssh_destination.supported_profile`), so an endpoint serialized
+        from it rebuilds the same connection. Its SSH target is the alias
+        alone (no login user, port or config file); each ``ssh -N`` forward
+        still reads the profile itself (identity, proxy, ...) through the
+        alias, and the pinned ``HostName``/``Port``/``User``/``HostKeyAlias``
+        options win.
         """
         return self._config
 
@@ -572,15 +578,6 @@ def _remaining(deadline: float) -> float:
     return max(deadline - asyncio.get_running_loop().time(), 0.0)
 
 
-def ssh_token(value: object) -> bool:
-    """An SSH alias or user name that cannot be read as an option.
-
-    Non-empty, without whitespace or control characters, and not starting
-    with ``-``.
-    """
-    return safe_token(value) and not str(value).startswith("-")
-
-
 def _shell(target: SpawnTarget) -> str:
     shell = getattr(target, "ssh_shell", None)
     return (shell if isinstance(shell, str) and shell else "bash").strip().lower()
@@ -589,14 +586,14 @@ def _shell(target: SpawnTarget) -> str:
 def far_side_ssh_supported(target: SpawnTarget) -> bool:
     """Whether ``target`` can run its Session Host on the far machine.
 
-    True only for an unelevated ``ssh`` target with a valid host alias whose
-    remote shell is a documented POSIX login shell, and
-    whose auth hooks are a list that can all ride credential-relay
-    supervisors (see :func:`plan_ssh_auth_hooks`). Windows shells, unknown or
+    True only for an unelevated ``ssh`` target whose host is an SSH profile
+    name (:func:`~.ssh_destination.profile_alias`), whose remote shell is a
+    documented POSIX login shell, and whose auth hooks are a list that can all
+    ride credential-relay supervisors (see :func:`plan_ssh_auth_hooks`). Windows shells, unknown or
     wrongly typed shells, malformed hooks, elevated targets and other target
     kinds keep a bridge-machine Host.
     """
-    if getattr(target, "type", None) != "ssh" or not ssh_token(getattr(target, "host", None)):
+    if getattr(target, "type", None) != "ssh" or not profile_alias(getattr(target, "host", None)):
         return False
     if getattr(target, "elevated", False):
         return False
@@ -771,29 +768,16 @@ def _transport_key(config: SSHConfig) -> str:
     return f"{_KEY_PREFIX}{config.ssh_target}:{ssh_connection_key(config)}"
 
 
-def _endpoint_text(value: object, field: str) -> str | None:
-    """An optional single-line string field; malformed is :class:`SshEndpointError`."""
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value or any(c in value for c in "\0\r\n"):
-        raise SshEndpointError(f"the mesh SSH endpoint field {field} is malformed")
-    return value
-
-
-#: Endpoint ``ssh`` fields outside the supported profile surface.
-_UNSUPPORTED_ENDPOINT_FIELDS = ("hostname", "identity_file", "proxy_command")
-
-
 def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     """The transport fields of a ``kind="ssh"`` endpoint, strictly validated.
 
     The recorded ``ssh_destination`` is the single source of the machine: it
-    is parsed here, ``ssh.user`` and an explicit ``ssh.port`` (which precede
-    the ``-o`` pins on the command line) must agree with it, and the
-    serialized pins must be exactly the ones it derives (see
-    :func:`.checked_pin_options`). Raises :class:`SshEndpointError`
-    (inconclusive, a ``ValueError`` too) naming the malformed field, never
-    its value.
+    is parsed here, the SSH target is only the recorded profile alias (a
+    legacy ``ssh.user``/``ssh.port`` must agree with the destination and is
+    then ignored, see :func:`.checked_profile_name`), and the serialized pins
+    must be exactly the ones it derives (see :func:`.checked_pin_options`).
+    Raises :class:`SshEndpointError` (inconclusive, a ``ValueError`` too)
+    naming the malformed field, never its value.
     """
     if not isinstance(endpoint, Mapping) or endpoint.get("kind") != "ssh":
         raise SshEndpointError("endpoint is not a mesh SSH Session Host endpoint")
@@ -801,16 +785,7 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     ssh = endpoint.get("ssh")
     if not isinstance(ssh, Mapping):
         raise SshEndpointError("the mesh SSH endpoint field ssh is malformed")
-    if not ssh_token(ssh.get("host_alias")):
-        raise SshEndpointError("the mesh SSH endpoint field ssh.host_alias is malformed")
-    user = ssh.get("user")
-    if not ssh_token(user) or user != destination["user"]:
-        raise SshEndpointError("the mesh SSH endpoint field ssh.user is malformed")
-    port = ssh.get("port")
-    if port is not None:
-        port = strict_port(port)
-        if port is None or str(port) != destination["port"]:
-            raise SshEndpointError("the mesh SSH endpoint field ssh.port is malformed")
+    alias = checked_profile_name(ssh, destination)
     forwards = endpoint.get("reverse_forwards")
     if forwards is None:
         forwards = []
@@ -819,17 +794,9 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     remote_dir = endpoint.get("remote_dir")
     if remote_dir not in (None, "") and not is_remote_path(remote_dir):
         raise SshEndpointError("the mesh SSH endpoint field remote_dir is malformed")
-    # The transport records only the supported profile surface (see
-    # supported_profile); anything else was not written by it.
-    for name in _UNSUPPORTED_ENDPOINT_FIELDS:
-        if ssh.get(name) is not None:
-            raise SshEndpointError(f"the mesh SSH endpoint field ssh.{name} is malformed")
     checked_pin_options(ssh.get("extra_options"), destination)
     return {
-        "host_alias": str(ssh["host_alias"]),
-        "user": user,
-        "port": port,
-        "config_file": _endpoint_text(ssh.get("config_file"), "ssh.config_file"),
+        "host_alias": alias,
         "reverse_forwards": list(forwards),
         "remote_dir": remote_dir or None,
         "expected_destination": destination,
@@ -841,11 +808,13 @@ def ssh_transport_from_endpoint(
 ) -> MeshSshTransport:
     """Rebuild the mesh transport recorded in a ``kind="ssh"`` endpoint.
 
-    Every connection field is validated here: a wrongly typed or out-of-range
-    alias, user, port (an ``int``, not ``bool``, or a canonical decimal string
-    in ``1..65535``), config file, relay spec or Host directory raises
+    Every connection field is validated here: an alias that is not an SSH
+    profile name, a legacy user or port (an ``int``, not ``bool``, or a
+    canonical decimal string in ``1..65535``) that disagrees with the recorded
+    destination, a config file, relay spec or Host directory raises
     :class:`SshEndpointError`, which is inconclusive, as does a missing or
     malformed destination record or serialized pins that disagree with it.
+    The rebuilt transport targets the bare alias.
     The transport only connects to the destination the endpoint recorded and
     derives its pins from that record; a missing Host directory or any drift
     surfaces as :class:`SshDestinationError` on first use, so recovery
@@ -854,9 +823,6 @@ def ssh_transport_from_endpoint(
     fields = _endpoint_fields(endpoint)
     transport = MeshSshTransport(
         fields["host_alias"],
-        user=fields["user"],
-        port=fields["port"],
-        config_file=fields["config_file"],
         reverse_forwards=fields["reverse_forwards"],
         manager=manager,
         expected_destination=fields["expected_destination"],

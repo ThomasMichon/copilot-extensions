@@ -42,15 +42,13 @@ from .config_sources import ConfigSource, SSHConfig, SSHProfileResolutionError, 
 from .forward import LocalForward, build_forward_ssh_args, build_remote_exec_args, pick_free_local_port
 from .health import HealthStatus, check_health, ensure_healthy
 from .locks import LockHolder, TargetBusyError, TargetLock, locks_dir, pid_alive
+from .command_retry import TRANSIENT_SSH_STDERR, exec_with_retry, is_transient_ssh_failure
 from .manager import (
     EXEC_COMMAND_CLEANUP_TIMEOUT,
-    TRANSIENT_SSH_STDERR,
     CommandResult,
     ConnectionInfo,
     ConnectionManager,
-    exec_with_retry,
     get_default_manager,
-    is_transient_ssh_failure,
 )
 from .platform import MultiplexMode, PlatformInfo, detect_platform
 from .relay_channel import SupervisedRelayForward

@@ -1637,6 +1637,86 @@ recovery declares such a Host dead only when that check reports `gone`.
 A process that leaves the launch session (`setsid` or daemonizing) is outside
 this custody.
 
+### Recorded mesh SSH Session Host endpoints
+
+A machine-mesh SSH Session Host is recorded in the host index with an endpoint
+of kind `ssh`, built from the effect-free blocks in
+`session_host/ssh_transport.py`, `ssh_destination.py` and `ssh_probe.py`.
+Session start does not launch one yet. This section covers how a restarted
+bridge treats such a record.
+
+- **Either marker makes it mesh.** A mesh launch records `ssh` as both the
+  record's boundary and its endpoint kind. Attach, stop, relay rebuild and
+  reattach logging all use one classifier, `is_mesh_ssh`: a record is mesh
+  when either marker is `ssh`. Classification comes before any shortcut, so a
+  `local` boundary or an empty endpoint never skips the mesh checks. A record
+  whose markers disagree is not one the bridge writes:
+  - The host index and inventory readers keep such a stored row as
+    undecodable storage. Admission for its session reports `read`, so resume
+    refuses rather than spawning, and no local path dials its port or signals
+    its pids.
+  - `checked_mesh_endpoint` refuses an in-memory record like it as
+    inconclusive, like a malformed endpoint.
+- **Checked before reuse.** The index stores endpoints unvalidated. Before
+  the bridge builds or refreshes a Host's `-L` forward or its credential
+  relays, or asks the Host to stop, from a mesh record, `validate_mesh_endpoint`
+  (`session_host/ssh_endpoint.py`) checks every field:
+  - ports are integers in range, and a `bool` is not an integer;
+  - the remote directory is an absolute, normalized POSIX path;
+  - the host alias is an SSH profile name: ASCII letters, digits, `.`, `_`
+    and `-`, starting with a letter or digit, so it has no `@`, `:`, `%`,
+    `/`, whitespace or leading `-`;
+  - each recorded relay spec has the `<port>:127.0.0.1:<port>` form.
+- **Profile names only.** Every ssh command the bridge runs for a far-side
+  Session Host targets only the profile alias, as in `ssh borealis`. That
+  covers its control master and multiplexed commands, the `-L`/`-R`
+  forwards, the relay supervisors and the remote stop. Each runs
+  `ssh ... <alias>`, never `user@alias` and never with `-l`, `-p` or `-F`. The
+  profile's own SSH config decides the user, port and host. The Session Host
+  itself runs no ssh.
+  `MeshSshTransport` takes only the alias, and its profile source must return
+  nothing beyond it (plus the `ssh -G` view). The checked copy of a record
+  carries no login user, port or config file. A record written before the
+  login user was pinned may carry `ssh.user` and `ssh.port`; each must equal
+  the recorded destination and is then ignored. A recorded config file is
+  refused.
+- **One source for the machine.** The recorded `ssh_destination` (host name,
+  port, login user and machine id) decides which machine is reached.
+  - The endpoint may not carry a host name, identity file or proxy command.
+  - `ssh.extra_options` must be exactly the pins derived from the destination
+    (`HostName`, `Port`, `User`, and `HostKeyAlias` when recorded), with no
+    second spelling of any keyword. A record written before the `User` pin
+    existed may omit it. OpenSSH matches keywords case-insensitively and
+    keeps the first value, so a second spelling could steer the forward
+    elsewhere. The `-o` pins precede the profile, so they win over it.
+  - Pinned values may not contain `%` or `$`, which OpenSSH could expand into
+    another value.
+  - The forward and relays are built from the checked copy, so they carry the
+    derived pins rather than a stored copy.
+- **Inconclusive, never dead.** A malformed endpoint, or one whose markers
+  disagree, raises `SshEndpointError`, which is both a `ValueError` and a `ConnectionError`. Its
+  message names the field, never the value. The attach fails, or the stop is
+  unconfirmed, before any `ssh` runs, and the record and its target ownership
+  stay. Startup recovery keeps a
+  remote record with version-2 authority after a failed attach; it prunes a
+  failed attach only for local or pre-version-2 records.
+- **Value-free diagnostics.** An ssh error can carry the destination and raw
+  stderr. Forwards, relays and relay serving probes rebuilt from an `ssh`
+  endpoint opt in to ssh-manager's `redact_diagnostics` policy (see
+  `libs/ssh-manager/README.md`). So do the ssh-manager `ConnectionManager`
+  calls behind a mesh record: the launch transport's `ensure_connected` and
+  `exec_command`, and the stop path's private manager, which is built with
+  the policy whenever either marker classifies the record as mesh. The
+  manager's own connect, retry, command and teardown records then show
+  `<redacted>` and skip the dial log. A mesh serving probe logs a cleanup
+  failure by its type only, and a strict probe fails with a value-free
+  `RedactedSSHConnectionError` that has no chained cause. The bridge's own
+  forward, relay-start, reattach and stop-retirement warnings for a mesh
+  record name the stage and exception type, without a traceback. The forward
+  warning names the boundary from a closed vocabulary (`local`, `codespace`,
+  `container`, `ssh` or `unrecognized`), never the recorded value. CodeSpace
+  and container endpoints keep their tracebacks.
+
 ## Ordinary native startup admission receipts
 
 HTTP protocol 45 adds an opt-in keyed native prompt endpoint and a receipt-only

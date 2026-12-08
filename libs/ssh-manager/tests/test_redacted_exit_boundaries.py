@@ -33,6 +33,7 @@ from ssh_manager.config_sources import SSHConfig
 from ssh_manager.forward import LocalForward
 from ssh_manager.process import register_process_cleanup, run_process_cleanup
 from ssh_manager.redaction import (
+    LivePolicy,
     RedactedSSHConnectionError,
     RedactedSSHLaunchError,
     redacted_body,
@@ -632,3 +633,58 @@ async def test_redacted_passthrough_keeps_its_type_not_its_values(original: Exce
     if isinstance(original, asyncio.IncompleteReadError):
         assert isinstance(raised.value, asyncio.IncompleteReadError)
         assert raised.value.expected == 64 and raised.value.partial == b""
+
+
+class _Switch(LivePolicy):
+    """A live policy the test turns on."""
+
+    __slots__ = ("on",)
+
+    def __init__(self) -> None:
+        self.on = False
+
+    def __bool__(self) -> bool:
+        return self.on
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "task"])
+@pytest.mark.parametrize("opted_in", [True, False], ids=["opted-in", "off"])
+async def test_a_live_policy_is_read_when_the_call_fails(kind: str, opted_in: bool) -> None:
+    policy = _Switch()
+
+    async def fail() -> None:
+        policy.on = opted_in
+        raise _boom("live")
+
+    awaitable = fail() if kind == "coroutine" else asyncio.ensure_future(fail())
+    with pytest.raises(Exception) as raised:
+        await redacted_call(policy, "live", awaitable)
+
+    if opted_in:
+        assert type(raised.value) is RedactedSSHConnectionError
+        assert raised.value.__cause__ is None and raised.value.__context__ is None
+        _assert_value_free(_exception_text(raised.value))
+    else:
+        assert type(raised.value) is RuntimeError
+        assert SECRET in str(raised.value)
+
+
+async def test_a_nested_live_policy_never_turns_an_enclosing_redaction_off(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    helper = logging.getLogger("agent-procutil")
+
+    async def inner() -> None:
+        try:
+            raise _boom("helper")
+        except RuntimeError:
+            helper.warning("helper failed", exc_info=True)
+
+    async def outer() -> None:
+        await redacted_call(_Switch(), "inner", inner())
+
+    await redacted_call(True, "outer", outer())
+
+    assert [r for r in caplog.records if r.name == helper.name and r.exc_info]
+    _assert_value_free(_rendered(caplog))
