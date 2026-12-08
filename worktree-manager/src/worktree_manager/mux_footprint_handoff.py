@@ -6,9 +6,12 @@ table, so a daemon in one never sees a successor in the other as superseding
 it. The profile's install-footprint selector decides which footprint serves:
 
 * the activation owner of the selected footprint (``bootstrap_activation``)
-  retires the other footprint's routed daemon with :func:`retire_outgoing`:
-  one bounded drain attempt, then a graceful shutdown, and otherwise an
-  identity-scoped force-stop of that exact mux-daemon process. This follows
+  retires the other footprint's routed daemon with :func:`retire_outgoing`,
+  but only after its own footprint's daemon reports ready, active service
+  within a bounded wait: one bounded drain attempt, then a graceful shutdown,
+  and otherwise an identity-scoped force-stop of that exact mux-daemon
+  process. One deadline set at entry bounds every request, native probe and
+  exit wait, keeping a small reserve to restore a cancelled drain. This follows
   the bounded outgoing cutoff in ``visions/installer/README.md`` (replacement
   is kill by default, handoff only for one bounded attempt) and introduces no
   periodic resident retirement reaper (``CONTRIBUTING.md``). Its result is
@@ -23,8 +26,8 @@ beside a durable record of the drain in progress. The record is written before
 the drain request, so an activation owner that exits mid-drain leaves the drain
 owned: once that owner is gone, either footprint's resident restores the
 drained daemon, which then retires itself only through self-retirement.
-Selection is revalidated after each blocking request and before every stop;
-a reversal restores only the drain its cancelled attempt owns.
+Selection is revalidated after each blocking request and probe, immediately
+before every stop; a reversal restores only the drain its cancelled attempt owns.
 
 Nothing retires without a serving daemon in the selected footprint: a peer
 that reports itself passive or draining does not count. A custom
@@ -38,6 +41,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import subprocess
 import time
 import weakref
 from contextlib import contextmanager
@@ -45,11 +50,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
+from agent_procutil import no_window_kwargs
 from zdd import routing
-from zdd.diagnostics import process_start_time
+from zdd.diagnostics import process_start_time, terminate_pid_if_identity
 
 from . import mux_daemon_cutover
 from .mux_file_lock import _try_lock_file_once, _unlock_file
+from .self_install import default_root
 
 LEGACY = "legacy"
 NEW = "new"
@@ -63,7 +70,12 @@ RECORD_NAME = "footprint-handoff.json"
 RETIRE_DEADLINE_S = 30.0
 #: How long the one drain attempt waits for in-flight requests to finish.
 RETIRE_DRAIN_S = 5.0
+#: How long the activation owner waits for its own daemon to serve (e.g. its resident lease).
+SERVING_WAIT_S = 10.0
 _REQUEST_TIMEOUT_S = 3.0
+#: Kept back from the retirement deadline so a cancelled or unproven attempt can restore its drain.
+_RESTORE_RESERVE_S = 1.0
+_MIN_BUDGET_S = 0.05
 _POLL_S = 0.1
 
 
@@ -220,7 +232,12 @@ def _clear_record() -> None:
         pass
 
 
-def _other_endpoint(root: Path) -> routing.Endpoint | None:
+def _remaining(deadline: float, cap: float | None = None) -> float:
+    left = deadline - time.monotonic()
+    return left if cap is None else min(cap, left)
+
+
+def _routed_endpoint(root: Path) -> routing.Endpoint | None:
     try:
         table = routing.read_table(mux_daemon_cutover.routing_dir(root))
     except (OSError, ValueError, TypeError):
@@ -235,19 +252,24 @@ def _other_endpoint(root: Path) -> routing.Endpoint | None:
 def _client(
     target: dict[str, Any], root: Path, *, timeout: float = _REQUEST_TIMEOUT_S,
 ) -> mux_daemon_cutover.ControlClient:
+    """A client whose request, response fragments and release share one ``timeout`` budget."""
+    if timeout < _MIN_BUDGET_S:
+        raise TimeoutError("footprint handoff budget exhausted")
     from .mux_serving_observation import _existing_token
 
     token, _identity = _existing_token(root)
     return mux_daemon_cutover.ControlClient(
         f"http://{routing.format_authority(target['host'], target['port'])}",
-        root=root, token=token, timeout=timeout,
+        root=root, token=token, timeout=timeout, completion_timeout_s=timeout,
     )
 
 
-def _health(target: dict[str, Any], root: Path) -> dict[str, Any] | None:
+def _health(
+    target: dict[str, Any], root: Path, *, timeout: float = _REQUEST_TIMEOUT_S,
+) -> dict[str, Any] | None:
     """The target's own health report, or ``None`` when it is unreachable or is another process."""
     try:
-        status = _client(target, root).health()
+        status = _client(target, root, timeout=timeout).health()
     except Exception:  # noqa: BLE001 - an unreachable peer is simply not serving.
         return None
     if not isinstance(status, dict):
@@ -265,10 +287,12 @@ def _serving(status: dict[str, Any] | None) -> bool:
     return status is not None and status.get("status") == "ready" and status.get("active") is not False
 
 
-def _restore(client: mux_daemon_cutover.ControlClient, outcome: str) -> str:
+def _restore(
+    target: dict[str, Any], root: Path, outcome: str, *, timeout: float = _REQUEST_TIMEOUT_S,
+) -> str:
     """Undo the drain this attempt owns; on failure the record keeps it owned for the next check."""
     try:
-        client.undrain()
+        _client(target, root, timeout=timeout).undrain()
     except Exception:  # noqa: BLE001 - the next check reconciles the recorded drain.
         return "restore-failed"
     _clear_record()
@@ -302,11 +326,7 @@ def _reconcile(runtime: Any, footprint: str, other_root: Path, record: dict[str,
         # The recorded drain never took effect: nothing to restore, and undrain would clear other intent.
         _clear_record()
         return None
-    try:
-        client = _client(target, other_root)
-    except Exception:  # noqa: BLE001 - the next check retries.
-        return "restore-failed"
-    return _restore(client, "restored-other")
+    return _restore(target, other_root, "restored-other")
 
 
 def _self_retirement(runtime: Any, state: _State, footprint: str) -> str:
@@ -327,7 +347,7 @@ def _converge(runtime: Any, state: _State, footprint: str, other_root: Path) -> 
         # The selected footprint's activation owner retires its peer; the resident never does.
         state.confirms = 0
         return "not-applicable" if selected is None else "selected"
-    endpoint = _other_endpoint(other_root)
+    endpoint = _routed_endpoint(other_root)
     target = None if endpoint is None else {
         "footprint": LEGACY if footprint == NEW else NEW,
         "pid": endpoint.pid, "birth": None, "host": endpoint.client_host, "port": endpoint.port,
@@ -387,31 +407,89 @@ def sync(runtime: Any, *, resident: bool, now: float | None = None) -> str:
         return _converge(runtime, state, footprint, other_root)
 
 
-def _root_spellings(root: Path) -> list[Path]:
-    # A daemon may record its root with the Windows extended-length prefix.
-    spellings = [root]
-    if os.name == "nt" and not str(root).startswith("\\\\?\\"):
-        spellings.append(Path("\\\\?\\" + str(root)))
-    return spellings
+def _selected_serving(root: Path, deadline: float) -> bool:
+    """Whether this footprint's own routed daemon reports ready, active service before ``deadline``.
 
-
-def _force_stop(target: dict[str, Any], root: Path) -> bool:
-    """Stop exactly the recorded mux-daemon process; never a session host or a reused pid.
-
-    Unlike the legacy-lock cutover, this reaches the identity-bound kill for a
-    protocol-aware daemon, but only after its one drain and shutdown request failed.
+    A published cutover or a same-version probe can still be passive while its
+    daemon waits for the resident lease; only explicit ``active: True`` counts.
     """
-    for spelling in _root_spellings(root):
-        try:
-            if mux_daemon_cutover._terminate_mux_daemon_pid(
-                target["pid"], root=spelling, expected_start_time=target["birth"],
-            ):
+    while True:
+        endpoint = _routed_endpoint(root)
+        if endpoint is not None and endpoint.pid is not None:
+            target = {"pid": endpoint.pid, "birth": None, "host": endpoint.client_host, "port": endpoint.port}
+            status = _health(target, root, timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
+            if status is not None and status.get("status") == "ready" and status.get("active") is True:
                 return True
-        except Exception:  # noqa: BLE001 - an unproven stop is reported, never raised.
-            pass
-        if not _alive(target):
-            return True
-    return not _alive(target)
+        if _remaining(deadline) <= _POLL_S:
+            return False
+        time.sleep(_POLL_S)
+
+
+def _command_line(pid: int, timeout: float) -> list[str]:
+    """``pid``'s command-line tokens from one native probe bounded by ``timeout``; empty when unknown."""
+    if os.name == "nt":
+        argv = [
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            f'(Get-CimInstance Win32_Process -Filter "ProcessId={pid}").CommandLine',
+        ]
+        out = subprocess.run(  # noqa: S603
+            argv, capture_output=True, text=True, timeout=timeout, check=False, **no_window_kwargs(),
+        )
+        text = (out.stdout or "").strip()
+        return shlex.split(text, posix=False) if text else []
+    proc = Path(f"/proc/{pid}/cmdline")
+    if proc.is_file():
+        return [part for part in proc.read_text("utf-8").split("\0") if part]
+    out = subprocess.run(  # noqa: S603
+        ["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=timeout,
+        check=False, env=mux_daemon_cutover._ps_env_without_width_override(), **no_window_kwargs(),
+    )
+    text = (out.stdout or "").strip()
+    return shlex.split(text) if text else []
+
+
+def _is_target_daemon(pid: int, root: Path, *, timeout: float) -> bool:
+    """Whether ``pid`` runs ``worktree_manager mux-daemon run`` bound to ``root``, in any root spelling."""
+    tokens = [token.strip("\"'") for token in _command_line(pid, timeout)]
+    if not mux_daemon_cutover._is_mux_daemon_cmdline(" ".join(tokens)):
+        return False
+    for token in tokens:
+        if token.startswith("--root="):
+            return _same(Path(token.split("=", 1)[1].strip("\"'")).expanduser(), root)
+    return _same(default_root(), root)
+
+
+def _force_stop(target: dict[str, Any], root: Path, footprint: str, deadline: float) -> str:
+    """Stop exactly the recorded mux-daemon process: ``stopped``, ``cancelled`` or ``unproven``.
+
+    Never a session host or a reused pid: one native probe bounded by the
+    remaining budget verifies the mux-daemon command line and ``--root``, the
+    selection is checked again after that blocking probe, and the kill goes
+    through an OS object bound to the recorded process start time. Unlike the
+    legacy-lock cutover, this reaches the identity-bound kill for a
+    protocol-aware daemon, but only after its one drain and shutdown failed.
+    """
+    if not _alive(target):
+        return "stopped"
+    budget = _remaining(deadline)
+    if budget < _MIN_BUDGET_S:
+        return "unproven"
+    try:
+        identified = _is_target_daemon(target["pid"], root, timeout=budget)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        identified = False
+    if selected_footprint() != footprint:
+        return "cancelled"
+    budget = _remaining(deadline)
+    if not identified or budget < _MIN_BUDGET_S:
+        return "unproven" if _alive(target) else "stopped"
+    try:
+        result = terminate_pid_if_identity(target["pid"], target["birth"], exit_timeout=budget)
+    except (OSError, ValueError):
+        result = {}
+    if all(result.get(key) is True for key in ("killed", "identity_verified", "exit_confirmed")):
+        return "stopped"
+    return "unproven" if _alive(target) else "stopped"
 
 
 def _wait_exit(target: dict[str, Any], deadline: float) -> bool:
@@ -422,21 +500,26 @@ def _wait_exit(target: dict[str, Any], deadline: float) -> bool:
     return True
 
 
-def _cancel(client: mux_daemon_cutover.ControlClient | None) -> str:
+def _cancel(target: dict[str, Any], root: Path, sent: bool, deadline: float) -> str:
     """The selection reversed mid-retirement: undo only the drain this attempt sent."""
-    if client is None:
+    if not sent:
         _clear_record()
         return "selection-changed"
-    return _restore(client, "selection-changed")
+    return _restore(target, root, "selection-changed", timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
 
 
 def _retire(target: dict[str, Any], root: Path, footprint: str, deadline: float) -> str:
-    """One bounded drain, then shutdown, else an identity-scoped force-stop of the recorded target."""
-    client: mux_daemon_cutover.ControlClient | None = None
-    drained = False
-    drain_s = min(RETIRE_DRAIN_S, max(0.0, deadline - time.monotonic()) / 3)
+    """One bounded drain, then shutdown, else an identity-scoped force-stop of the recorded target.
+
+    Every step runs on the budget left before ``deadline``, minus a reserve
+    that lets a cancelled or unproven attempt restore its drain in time.
+    """
+    work = deadline - _RESTORE_RESERVE_S
+    sent = drained = False
+    drain_s = min(RETIRE_DRAIN_S, max(0.0, _remaining(work)) / 3)
     try:
-        client = _client(target, root, timeout=drain_s + _REQUEST_TIMEOUT_S)
+        client = _client(target, root, timeout=_remaining(work, drain_s + _REQUEST_TIMEOUT_S))
+        sent = True
         # Not ControlClient.drain(): that adopts a successor routed in the *same* root.
         result = client._request(
             mux_daemon_cutover.drain_kind(), {"timeout": drain_s, "poll": 0.05, "force": False},
@@ -445,25 +528,29 @@ def _retire(target: dict[str, Any], root: Path, footprint: str, deadline: float)
     except Exception:  # noqa: BLE001 - a lost or refused drain falls through to the bounded stop.
         pass
     if selected_footprint() != footprint:
-        return _cancel(client)
-    if drained and client is not None:
+        return _cancel(target, root, sent, deadline)
+    if drained:
         try:
-            client.shutdown()
+            _client(target, root, timeout=_remaining(work, _REQUEST_TIMEOUT_S)).shutdown()
         except Exception:  # noqa: BLE001 - the force-stop below bounds the cutoff.
             pass
-        if _wait_exit(target, time.monotonic() + max(0.0, deadline - time.monotonic()) / 2):
+        if _wait_exit(target, time.monotonic() + max(0.0, _remaining(work)) / 2):
             _clear_record()
             return "retired"
         if selected_footprint() != footprint:
-            return _cancel(client)
-    if _force_stop(target, root) and _wait_exit(target, deadline):
+            return _cancel(target, root, sent, deadline)
+    stop = _force_stop(target, root, footprint, work)
+    if stop == "cancelled":
+        return _cancel(target, root, sent, deadline)
+    if stop == "stopped" and _wait_exit(target, work):
         _clear_record()
         return "force-stopped"
     # Reported, never a veto: leave the survivor serving so its own self-retirement can finish.
-    if client is None:
+    if not sent:
         _clear_record()
     else:
-        _restore(client, "cleanup-unproven")  # A failed undrain stays recorded for the residents.
+        # A failed undrain stays recorded for the residents.
+        _restore(target, root, "cleanup-unproven", timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
     return "cleanup-unproven"
 
 
@@ -472,14 +559,17 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
 
     Called by the selected footprint's activation owner, which runs the incoming
     slot's code, so an outgoing daemon that predates this handoff is still retired.
+    Nothing is touched until ``root``'s own daemon reports ready, active service
+    within :data:`SERVING_WAIT_S`; one ``deadline_s`` budget from entry bounds the rest.
     """
+    deadline = time.monotonic() + deadline_s
     mine = classify(root)
     if mine is None:
         return {"outcome": "not-applicable"}
     footprint, other_root = mine
     if selected_footprint() != footprint:
         return {"outcome": "not-selected"}
-    endpoint = _other_endpoint(other_root)
+    endpoint = _routed_endpoint(other_root)
     birth = None if endpoint is None or endpoint.pid is None else process_start_time(endpoint.pid)
     if endpoint is None or birth is None:
         return {"outcome": "no-other"}
@@ -489,17 +579,19 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
         "host": endpoint.client_host, "port": endpoint.port,
     }
     report: dict[str, Any] = {"pid": endpoint.pid, "footprint": other}
-    status = _health(target, other_root)
+    status = _health(target, other_root, timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
     if status is not None and status.get("active") is False:
         # A passive peer is the other footprint's own successor mid-cutover; leave it to that owner.
         return {**report, "outcome": "other-passive"}
-    deadline = time.monotonic() + deadline_s
+    if not _selected_serving(root, min(deadline, time.monotonic() + SERVING_WAIT_S)):
+        # The outgoing daemon may be the only one serving; its own self-retirement converges later.
+        return {**report, "outcome": "incoming-not-serving"}
     if footprint == LEGACY:
         try:
             coordination_dir().mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
-    with _coordinated(wait_s=min(deadline_s / 3, 10.0)) as held:
+    with _coordinated(wait_s=max(0.0, min(_remaining(deadline) / 3, 10.0))) as held:
         if not held:
             return {**report, "outcome": "busy"}
         if not _write_record({"owner": _me(), "target": target}):

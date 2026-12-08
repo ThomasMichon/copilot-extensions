@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 import pytest
+from agent_procutil import no_window_kwargs
 from test_mux_daemon_cutover_helper import _FakeMuxDaemon
 
 from worktree_manager import mux_daemon
@@ -21,6 +25,7 @@ from zdd.diagnostics import process_start_time
 # Pids no real process holds; a fake peer's liveness comes only from the ``serving`` fixture.
 LEGACY_PID = 999_901
 NEW_PID = 999_902
+INCOMING_PID = 999_903
 Roots = dict[str, Path]  # footprint -> root
 OTHER = {handoff.LEGACY: handoff.NEW, handoff.NEW: handoff.LEGACY}
 
@@ -123,19 +128,33 @@ def serving(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Serving]:
 
 @pytest.fixture
 def force(monkeypatch: pytest.MonkeyPatch, serving: _Serving) -> SimpleNamespace:
-    """Record identity-scoped force-stops; ``proven=False`` models a stop that cannot be proven."""
-    state = SimpleNamespace(calls=[], proven=True)
+    """Record identity probes and force-stops; ``proven=False`` models a stop that cannot be proven."""
+    state = SimpleNamespace(calls=[], probes=[], proven=True, probe=None)
 
-    def terminate(pid: int, *, root: Path, expected_start_time: str | None = None) -> bool:
+    def probe(pid: int, root: Path, *, timeout: float) -> bool:
+        state.probes.append(timeout)
+        if state.probe is not None:
+            return bool(state.probe(timeout))
+        return pid in serving.peers
+
+    def terminate(pid: int, expected_start_time: str | None, *, exit_timeout: float | None = None) -> dict[str, Any]:
         state.calls.append((pid, expected_start_time))
         peer = serving.peers.get(pid)
         if not state.proven or peer is None or expected_start_time != f"birth-{pid}":
-            return False
+            return {"killed": False, "identity_verified": True}
         peer.force_terminate()
-        return True
+        return {"killed": True, "identity_verified": True, "exit_confirmed": True}
 
-    monkeypatch.setattr(mdc, "_terminate_mux_daemon_pid", terminate)
+    monkeypatch.setattr(handoff, "_is_target_daemon", probe)
+    monkeypatch.setattr(handoff, "terminate_pid_if_identity", terminate)
     return state
+
+
+def _incoming(serving: _Serving, root: Path, *, active: bool | None = True) -> _Peer:
+    """The selected footprint's own daemon, which the activation owner requires to be serving."""
+    peer = serving(root, INCOMING_PID)
+    peer.active = active
+    return peer
 
 
 def _runtime(root: Path) -> mux_daemon.MuxDaemonRuntime:
@@ -164,6 +183,7 @@ def test_activation_retires_the_outgoing_daemon_gracefully(
 ) -> None:
     _select(selected)
     outgoing = serving(profile[OTHER[selected]], LEGACY_PID)
+    _incoming(serving, profile[selected])
 
     result = handoff.retire_outgoing(profile[selected])
 
@@ -179,6 +199,7 @@ def test_an_extended_length_root_is_classified_as_its_footprint(
     # Installed new-footprint slots run from a \\?\-prefixed root (#15681 conformance).
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
     root = Path("\\\\?\\" + str(profile[handoff.NEW]))
 
     assert handoff.classify(root) == (handoff.NEW, profile[handoff.LEGACY])
@@ -192,6 +213,7 @@ def test_an_outgoing_daemon_that_does_not_exit_is_force_stopped_by_identity(
 ) -> None:
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
     if fault == "busy":
         legacy.busy.set()
     elif fault == "lost-drain":
@@ -214,6 +236,7 @@ def test_an_unprovable_force_stop_is_reported_and_leaves_the_peer_serving(
 ) -> None:
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
     legacy.busy.set()
     force.proven = False
 
@@ -229,11 +252,99 @@ def test_a_selector_reversal_during_the_drain_cancels_retirement(
 ) -> None:
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
     legacy.hooks[mdc.drain_kind()] = lambda: _select("legacy")
 
     assert handoff.retire_outgoing(profile[handoff.NEW])["outcome"] == "selection-changed"
     time.sleep(0.3)
     assert _untouched(legacy) and force.calls == [] and _record() is None
+
+
+@pytest.mark.parametrize("incoming", ["delayed", "blocked", "absent", "omits-active"])
+def test_activation_waits_for_its_own_daemon_to_serve_before_retiring(
+    incoming: str, profile: Roots, serving: _Serving, force: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A published cutover stays passive until it holds the resident lease.
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    monkeypatch.setattr(handoff, "SERVING_WAIT_S", 1.0)
+    if incoming != "absent":
+        peer = _incoming(serving, profile[handoff.NEW], active=None if incoming == "omits-active" else False)
+        if incoming == "delayed":
+            timer = threading.Timer(0.3, lambda: setattr(peer, "active", True))
+            timer.daemon = True
+            timer.start()
+
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=5.0)
+
+    if incoming == "delayed":
+        assert result["outcome"] == "retired" and not legacy.alive
+    else:
+        assert result == {"outcome": "incoming-not-serving", "pid": LEGACY_PID, "footprint": handoff.LEGACY}
+        assert _untouched(legacy) and force.calls == [] and _record() is None
+
+
+def test_a_selector_reversal_during_the_identity_probe_cancels_the_force_stop(
+    profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
+    legacy.busy.set()
+
+    def reverse(timeout: float) -> bool:
+        _select("legacy")
+        return True
+
+    force.probe = reverse
+
+    assert handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)["outcome"] == "selection-changed"
+    legacy.busy.clear()
+    assert force.probes and force.calls == []
+    assert _untouched(legacy) and _record() is None
+
+
+def test_slow_steps_stay_within_the_one_retirement_deadline(
+    profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
+    legacy.faults[mdc.drain_kind()] = "fail"
+
+    def slow(timeout: float) -> bool:
+        time.sleep(timeout)  # A native probe that uses its whole budget.
+        return False
+
+    force.probe = slow
+    deadline_s = 2.0
+    started = time.monotonic()
+
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=deadline_s)
+
+    assert result["outcome"] == "cleanup-unproven"
+    assert time.monotonic() - started < deadline_s + 0.5
+    assert force.probes and max(force.probes) <= deadline_s - handoff._RESTORE_RESERVE_S
+    assert force.calls == [] and _untouched(legacy) and _record() is None
+
+
+def test_the_identity_probe_matches_only_a_mux_daemon_bound_to_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    child = subprocess.Popen([
+        sys.executable, "-c", "import time;time.sleep(60)",
+        "-m", "worktree_manager", "mux-daemon", "run", f"--root={root}",
+    ], **no_window_kwargs())
+    try:
+        deadline = time.monotonic() + 10.0
+        while not handoff._is_target_daemon(child.pid, root, timeout=15.0):
+            assert time.monotonic() < deadline, "the probe never saw the mux-daemon command line"
+            time.sleep(0.2)
+        assert not handoff._is_target_daemon(child.pid, tmp_path / "other", timeout=15.0)
+        assert not handoff._is_target_daemon(os.getpid(), root, timeout=15.0)
+    finally:
+        child.kill()
+        child.wait(timeout=10)
 
 
 @pytest.mark.parametrize("case", ["not-selected", "invalid-selector", "custom-root", "no-other"])
@@ -277,6 +388,7 @@ def test_checks_from_both_footprints_are_serialized(
 ) -> None:
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
     runtime = _runtime(profile[handoff.LEGACY])
     with open(handoff.coordination_dir() / handoff.LOCK_NAME, "a+b") as held:
         assert _try_lock_file_once(held)  # Another check is in progress.
@@ -307,6 +419,7 @@ def test_a_failed_restore_stays_recorded_until_a_resident_restores_it(
 ) -> None:
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
     legacy.hooks[mdc.drain_kind()] = lambda: _select("legacy")
     legacy.faults[mdc.undrain_kind()] = "fail"
 
