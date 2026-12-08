@@ -66,6 +66,10 @@ _EXCLUDED_NAMES = frozenset({
     # Generated per-session registries, rebuilt by their writers.
     "status-monitor.d", "status-monitor-handoffs.d", "status-monitor-roots.d",
     ".payload-provision.lock.d",
+    # Known rebuildable caches. Named exactly: durable files such as
+    # config.d/cache.yaml must still migrate.
+    "cache", "list-cache", "token-cache", "review-cache", "managed-mux-cache.json",
+    "plugin-reconcile-cache.json", "worktree-status-cache.sqlite3",
 })
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
@@ -92,7 +96,7 @@ def excluded(name: str) -> bool:
     """Whether one path component is runtime, installer or cache data, never state."""
     folded = name.casefold()
     return (
-        folded in _EXCLUDED_NAMES or "cache" in folded or ".bak" in folded
+        folded in _EXCLUDED_NAMES or ".bak" in folded
         or ".tmp-" in folded or folded.startswith("mux-daemon")
         or folded.endswith(_EXCLUDED_SUFFIXES)
     )
@@ -508,9 +512,15 @@ def copy_back(
     recorded = {_key(entry["target"]) for entry in applied.get("entries", [])}
     pairs: list[tuple[str, Path, Path, Path, Path, bool]] = []
     deleted: list[str] = []
+    skipped: list[str] = []
     for entry in applied.get("entries", []):
         target, legacy = Path(entry["target"]), Path(entry["source"])
-        if not target.is_file():
+        # A copied file, or a folder above it, that became a link during the
+        # soak is reported like any other link and never followed.
+        link = first_indirect(_root_of(entry, "target").parent, target)
+        if link is not None:
+            skipped.append(str(link))
+        elif not target.is_file():
             deleted.append(str(target))
         elif _changed(entry):
             # A legacy file changed since apply is kept in the journal, not overwritten.
@@ -519,7 +529,7 @@ def copy_back(
                 "changed", target, legacy, _root_of(entry, "target"), _root_of(entry, "source"),
                 moved,
             ))
-    skipped: list[str] = []
+    linked = len(skipped)
     for root, rel, path in _new_side(state, skipped):
         if _key(path) not in recorded:
             pairs.append(("created", path, root.legacy.joinpath(*rel), root.new, root.legacy, True))
@@ -541,7 +551,7 @@ def copy_back(
             source, target, source_root=source_root, target_root=target_root,
             aside=folder / "displaced" / str(index), displace_target=moved,
         ))
-    journal["unchanged"] = len(applied.get("entries", [])) - len(deleted) - sum(
+    journal["unchanged"] = len(applied.get("entries", [])) - len(deleted) - linked - sum(
         1 for pair in pairs if pair[0] == "changed"
     )
     journal["state"] = "copied"

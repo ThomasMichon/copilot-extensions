@@ -222,8 +222,10 @@ def _family(processes: list[ProcessInfo], pid: int) -> tuple[list[int], set[int]
     return ancestors, descendants
 
 
-_LAUNCHER = "worktree-manager-footprint"
-_LAUNCHER_MODULE = "worktree_manager.footprint_migration"
+_LAUNCHER = "worktree-manager"
+_SUBCOMMAND = "footprint"
+_LAUNCHER_MODULES = ("worktree_manager", "worktree_manager.__main__")
+_MIGRATION_MODULE = "worktree_manager.footprint_migration"
 _TOKEN = re.compile(r'"[^"]*"|\S+')
 
 
@@ -238,20 +240,23 @@ def _stem(token: str) -> str:
 def launches_migration(process: ProcessInfo) -> bool:
     """Whether the program this process runs is the migrate command itself.
 
-    Only the program position counts: ``agent-worktrees run -- worktree-manager-footprint``
-    names the command as an argument but is itself a state writer.
+    Only ``worktree-manager footprint ...`` (or ``python -m worktree_manager footprint``)
+    counts: the same Manager program runs daemons and Pickers that write state, and
+    ``agent-worktrees run -- worktree-manager footprint`` names the command only as an
+    argument while being a state writer itself.
     """
-    if process.exe and _stem(process.exe) == _LAUNCHER:
-        return True
     tokens = [token.strip("\"'") for token in _TOKEN.findall(process.cmdline or "")]
     if not tokens:
         return False
     if _stem(tokens[0]) == _LAUNCHER:
-        return True
+        return tokens[1:2] == [_SUBCOMMAND]
     rest = iter(tokens[1:])
     for token in rest:
         if token == "-m":
-            return next(rest, "") == _LAUNCHER_MODULE
+            module = next(rest, "")
+            if module == _MIGRATION_MODULE:
+                return True
+            return module in _LAUNCHER_MODULES and next(rest, "") == _SUBCOMMAND
         if token in ("-X", "-W"):
             next(rest, "")
             continue
@@ -259,7 +264,10 @@ def launches_migration(process: ProcessInfo) -> bool:
             return False
         if token.startswith("-"):
             continue
-        return _stem(token) in (_LAUNCHER, "footprint_migration")
+        stem = _stem(token)
+        if stem == "footprint_migration":
+            return True
+        return stem == _LAUNCHER and next(rest, "") == _SUBCOMMAND
     return False
 
 

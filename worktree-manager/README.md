@@ -234,7 +234,7 @@ application installation or its configuration to the legacy installer/root.
 
 ## Footprint migration
 
-`worktree-manager-footprint migrate --plan|--apply|--rollback` moves a user's
+`worktree-manager footprint migrate --plan|--apply|--rollback` moves a user's
 durable state between the legacy per-app roots (`~/.<app>`) and the app
 footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
 0 = planned, applied or rolled back; 2 = refused; 3 = stopped before copying;

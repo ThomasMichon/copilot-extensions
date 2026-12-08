@@ -140,30 +140,49 @@ def create_private_exclusive(path: Path, data: bytes) -> bool:
         staged.unlink(missing_ok=True)
 
 
+def private_directory(directory: Path) -> None:
+    """Create ``directory`` (and missing parents) and make it owner-only."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if _POSIX:
+        os.chmod(directory, 0o700)
+
+
 def move_aside(path: Path, destination: Path) -> dict[str, Any]:
-    """Move one file into the journal, recording its digest first."""
+    """Move one file into an owner-only journal directory, recording its digest first."""
     record = {"path": str(path), "movedTo": str(destination), "sha256": sha256(path)}
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    private_directory(destination.parent)
     shutil.move(str(path), str(destination))
     return record
 
 
+def _source_mode(source_dir: Path) -> int:
+    try:
+        return stat.S_IMODE(source_dir.stat().st_mode)
+    except FileNotFoundError:
+        return 0o700
+
+
 def _make_directories(source_root: Path, target_root: Path, target: Path) -> None:
-    """Create ``target`` below ``target_root``, mirroring the source directory modes."""
+    """Create ``target`` below ``target_root``, mirroring the source directory modes.
+
+    An existing destination directory is never left more open to group or other
+    users than its source directory, so a private legacy root stays private.
+    """
     target_root.parent.mkdir(parents=True, exist_ok=True)
     rel = [part for part in Path(os.path.relpath(target, target_root)).parts if part != os.curdir]
     pairs = [(source_root, target_root)]
     for part in rel:
         pairs.append((pairs[-1][0] / part, pairs[-1][1] / part))
     for source_dir, target_dir in pairs:
-        if target_dir.exists():
-            continue
-        target_dir.mkdir()
-        if _POSIX:
-            try:
-                os.chmod(target_dir, stat.S_IMODE(source_dir.stat().st_mode))
-            except FileNotFoundError:
-                os.chmod(target_dir, 0o700)
+        if not target_dir.exists():
+            target_dir.mkdir()
+            if _POSIX:
+                os.chmod(target_dir, _source_mode(source_dir))
+        elif _POSIX:
+            current = stat.S_IMODE(target_dir.stat().st_mode)
+            narrowed = current & (_source_mode(source_dir) | 0o700)
+            if narrowed != current:
+                os.chmod(target_dir, narrowed)
 
 
 def copy_file(

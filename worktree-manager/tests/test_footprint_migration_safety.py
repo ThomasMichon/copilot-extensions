@@ -22,6 +22,7 @@ from _footprint_migration_fixtures import (
     tree,
 )
 
+from worktree_manager import application_footprints as footprints
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_processes as processes
 
@@ -31,6 +32,28 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissio
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return isolate_home(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("value", [b"legacy\n\n", b"new\r", b"new\r\n\r\n", b"legacy\n\r"])
+def test_selector_values_the_installers_refuse_are_refused(home: Path, value: bytes) -> None:
+    path = home / ".copilot-extensions" / "install-footprint"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(value)
+
+    with pytest.raises(ValueError, match="install footprint selector"):
+        footprints.install_footprint(home)
+    with pytest.raises(ValueError, match="install footprint selector"):
+        migration.read_selector(home)
+
+
+def test_manager_cli_runs_footprint_migrate(
+    home: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager.__main__ import main as manager
+
+    assert manager(["footprint", "migrate", "--plan"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["mode"], report["direction"]) == ("plan", migration.FORWARD)
 
 
 @posix_only
@@ -180,7 +203,7 @@ def test_state_writing_ancestor_refuses_instead_of_escaping_the_drain(home: Path
     enumerator = _fake(
         processes.ProcessInfo(
             4242, None, str(host),
-            f'"{host}" run -- worktree-manager-footprint migrate --apply', started=1,
+            f'"{host}" run -- worktree-manager footprint migrate --apply', started=1,
         ),
         processes.ProcessInfo(os.getpid(), 4242, sys.executable, "python -m pytest", started=2),
     )
@@ -197,10 +220,10 @@ def test_state_writing_ancestor_refuses_instead_of_escaping_the_drain(home: Path
 
 def test_migrate_launcher_ancestor_is_exempt(home: Path) -> None:
     legacy_profile(home)
-    launcher = home / ".worktree-manager" / "bin" / "worktree-manager-footprint.exe"
+    launcher = home / ".worktree-manager" / "bin" / "worktree-manager.exe"
     enumerator = _fake(
-        processes.ProcessInfo(4242, None, str(launcher), f'"{launcher}" migrate --apply',
-                              started=1),
+        processes.ProcessInfo(4242, None, str(launcher),
+                              f'"{launcher}" footprint migrate --apply', started=1),
         processes.ProcessInfo(os.getpid(), 4242, sys.executable, "python", started=2),
     )
 
@@ -211,6 +234,22 @@ def test_migrate_launcher_ancestor_is_exempt(home: Path) -> None:
     assert [(entry["reason"], entry["pid"]) for entry in excluded] == [
         ("migration-launcher", 4242),
     ]
+
+
+def test_manager_ancestor_running_another_command_is_not_exempt(home: Path) -> None:
+    legacy_profile(home)
+    launcher = home / ".worktree-manager" / "bin" / "worktree-manager.exe"
+    enumerator = _fake(
+        processes.ProcessInfo(4242, None, str(launcher), f'"{launcher}" --project demo',
+                              started=1),
+        processes.ProcessInfo(os.getpid(), 4242, sys.executable, "python", started=2),
+    )
+
+    result = run(migration.apply, home, FakeSteps(home), enumerator=enumerator)
+
+    assert result["outcome"] == "refused", result
+    hosted = [r for r in result["refusals"] if r["reason"] == "hosted-by-state-writer"]
+    assert [entry["pid"] for entry in hosted[0]["processes"]] == [4242]
 
 
 @pytest.mark.parametrize("relation", ["reused-parent-pid", "reused-ancestor-pid"])

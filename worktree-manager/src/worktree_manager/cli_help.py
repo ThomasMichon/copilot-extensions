@@ -29,6 +29,7 @@ def print_help() -> None:
     print("  runtime-source show|set|reset|resolve  independent runtime source policy/acquisition; no install")
     print("  automatic-updates capabilities|ownership [--json]")
     print("                         read executing receiver support or local policy; never enroll/start")
+    print("  footprint migrate --plan|--apply|--rollback  move state between install footprints (JSON)")
     print("  plugins                list the plugins the installer knows about")
     print("  plugins <name>         show one plugin's prereqs / config / steps")
     print("  plugins --prereqs      the de-duplicated union of all prerequisites")

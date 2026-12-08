@@ -18,22 +18,23 @@ import importlib.util
 import json
 import os
 import secrets
-import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import application_footprints as footprints
 from . import footprint_migration_copy as copying
 from . import footprint_migration_processes as processes
 from . import footprint_migration_state as states
 
 FORWARD = "legacy-to-new"
 BACKWARD = "new-to-legacy"
-_SELECTOR = "install-footprint"
 _REFUSED, _STOPPED, _FAILED = 2, 3, 1
 _FOREIGN_SHOWN = 20
+# Drain-and-rebuild rounds before a still-changing state map stops the migration.
+_SETTLE_ROUNDS = 3
 
 
 @dataclass
@@ -189,22 +190,12 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
 
 
 def selector_path(home: Path) -> Path:
-    return states.suite_root(home) / _SELECTOR
+    return footprints._selector_path(home)
 
 
 def read_selector(home: Path) -> str:
-    """The selector, as ``application_footprints.install_footprint`` reads it."""
-    path = selector_path(home)
-    try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise ValueError(f"install footprint selector must be a regular file: {path}")
-        value = path.read_bytes()[:9]
-    except FileNotFoundError:
-        return "legacy"
-    text = value.decode("ascii", "replace").rstrip("\r\n")
-    if text in ("new", "legacy"):
-        return text
-    raise ValueError(f"invalid install footprint selector {path}: {value!r}")
+    """The selector exactly as the installers read it, so both agree on every value."""
+    return footprints.install_footprint(home)
 
 
 def write_selector(home: Path, value: str) -> None:
@@ -233,7 +224,7 @@ class Maintenance:
     def enter(self, expected_seconds: int) -> None:
         """Enter maintenance; ``token`` is set as soon as it is held, even if enrichment fails."""
         result = _installation_context().enter_maintenance(
-            scope="user", owner=f"worktree-manager-footprint:{self.owner_session}",
+            scope="user", owner=f"worktree-manager footprint migrate:{self.owner_session}",
             reason=self.summary, expected_duration_seconds=expected_seconds,
             os_profile=self.home,
         )
@@ -435,6 +426,37 @@ def _stopped(found: processes.Census) -> dict[str, Any]:
     }
 
 
+def _root_keys(state: states.StateMap) -> set[tuple[str, str, str]]:
+    return {
+        (root.kind, os.path.normcase(str(root.legacy)), os.path.normcase(str(root.new)))
+        for root in state.roots
+    }
+
+
+def _settle(context: Context) -> dict[str, Any] | None:
+    """Drain writers, then rebuild the state map from what they left behind.
+
+    A project registered during quiesce or the drain adds roots the plan's map
+    lacked. The map is rebuilt after the drain, and any new roots are drained
+    too, so a copied registry never points at project state that was not copied.
+    Returns a stop result, or ``None`` once the map is stable and writers are gone.
+    """
+    for _round in range(_SETTLE_ROUNDS):
+        found = _drain(context)
+        context.steps.append({"step": "drain", "result": found.report()})
+        if found.holders:
+            return _stopped(found)
+        rebuilt = states.build_map(context.home)
+        if rebuilt.refusals:
+            return {"outcome": "stopped-before-copy", "reason": "state-map-refused",
+                    "refusals": rebuilt.refusals}
+        stable = _root_keys(rebuilt) == _root_keys(context.state)
+        context.state = rebuilt
+        if stable:
+            return None
+    return {"outcome": "stopped-before-copy", "reason": "state-map-unstable"}
+
+
 def _switch_and_verify(
     context: Context, steps: Steps, journal: dict[str, Any], selector: str, previous: str,
 ) -> dict[str, Any]:
@@ -483,10 +505,9 @@ def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         _run(context, "stage", lambda: steps.stage(context))
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
-        found = _drain(context)
-        context.steps.append({"step": "drain", "result": found.report()})
-        if found.holders:
-            return _stopped(found)
+        stopped = _settle(context)
+        if stopped is not None:
+            return stopped
         journal = states.new_journal(home, FORWARD, context.migration_id)
         states.copy_forward(home, context.state, journal)
         context.steps.append({"step": "copy", "result": {"files": len(journal["entries"])}})
@@ -508,10 +529,9 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
             raise RuntimeError("no applied migration to roll back")
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
-        found = _drain(context)
-        context.steps.append({"step": "drain", "result": found.report()})
-        if found.holders:
-            return _stopped(found)
+        stopped = _settle(context)
+        if stopped is not None:
+            return stopped
         journal = states.new_journal(home, BACKWARD, context.migration_id)
         states.copy_back(home, context.state, applied, journal)
         context.steps.append({"step": "copy", "result": {
@@ -548,7 +568,7 @@ def _exit_code(result: dict[str, Any]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="worktree-manager-footprint", allow_abbrev=False,
+        prog="worktree-manager footprint", allow_abbrev=False,
         description="Move durable state between the legacy and app install footprints.",
     )
     commands = parser.add_subparsers(dest="command", required=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,9 @@ def test_durable_drop_in_directories_move_and_generated_registries_do_not(home: 
     write(home / ".agent-bridge" / "providers.d" / "relay.yaml", "relay: on\n")
     write(home / ".agent-logger" / "cold-store-providers.d" / "blob.yaml", "blob: on\n")
     write(home / ".agent-worktrees" / "config.d" / "local.yaml", "local: on\n")
+    write(home / ".agent-worktrees" / "config.d" / "cache.yaml", "ttl: 60\n")
+    write(home / ".agent-bridge" / "cache" / "entry.json", "{}\n")
+    write(home / ".agent-worktrees" / "worktree-status-cache.sqlite3", "rows\n")
     write(home / ".agent-worktrees" / "control-plane-providers.d" / "p.yaml", "p: on\n")
     write(home / ".agent-worktrees" / "status-monitor.d" / "s.json", "{}\n")
 
@@ -55,6 +59,10 @@ def test_durable_drop_in_directories_move_and_generated_registries_do_not(home: 
     assert (apps / "agent-logger" / "cold-store-providers.d" / "blob.yaml").is_file()
     registry = home / ".copilot-extensions" / "registry"
     assert (registry / "config.d" / "local.yaml").read_text(encoding="utf-8") == "local: on\n"
+    assert (registry / "config.d" / "cache.yaml").read_text(encoding="utf-8") == "ttl: 60\n"
+    assert not (apps / "agent-bridge" / "cache").exists()
+    assert not (registry / "worktree-status-cache.sqlite3").exists()
+    assert not (apps / "agent-worktrees" / "worktree-status-cache.sqlite3").exists()
     assert not (apps / "agent-worktrees" / "control-plane-providers.d").exists()
     assert not (apps / "agent-worktrees" / "status-monitor.d").exists()
 
@@ -242,3 +250,101 @@ def test_reapply_quarantines_files_deleted_on_legacy_since_rollback(home: Path) 
     assert [entry["path"] for entry in quarantined] == [str(stale)]
     moved = Path(quarantined[0]["movedTo"])
     assert moved.read_text(encoding="utf-8") == "mode: queue\n"
+
+def test_rollback_does_not_follow_a_copied_folder_that_became_a_link(
+    home: Path, tmp_path: Path,
+) -> None:
+    legacy_profile(home)
+    legacy = write(home / ".agent-dispatch" / "queues" / "q.json", '{"q": 1}\n')
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    queues = _apps(home) / "agent-dispatch" / "queues"
+    shutil.rmtree(queues)
+    write(tmp_path / "outside" / "q.json", '{"q": "external"}\n')
+    link_directory(queues, tmp_path / "outside")
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert legacy.read_text(encoding="utf-8") == '{"q": 1}\n'
+    recorded = journal(result)
+    assert str(queues) in recorded["skippedIndirect"]
+    assert str(legacy) not in [entry["target"] for entry in recorded["entries"]]
+
+
+@posix_only
+def test_private_legacy_root_stays_private_in_existing_destinations_and_journal(
+    home: Path,
+) -> None:
+    legacy_profile(home)
+    dispatch = home / ".agent-dispatch"
+    os.chmod(dispatch, 0o700)
+    prestaged = _apps(home) / "agent-dispatch"
+    prestaged.mkdir(parents=True)
+    os.chmod(prestaged, 0o755)
+    previous = os.umask(0o022)
+    try:
+        assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+        assert mode(prestaged) == 0o700
+        write(prestaged / "config.yaml", "mode: soak\n")
+        write(dispatch / "config.yaml", "mode: edited-on-legacy\n")
+        result = run(migration.rollback, home, FakeSteps(home))
+    finally:
+        os.umask(previous)
+
+    assert result["outcome"] == "rolled-back", result
+    moved = [
+        Path(item["movedTo"]) for entry in journal(result)["entries"]
+        for item in entry.get("displaced", [])
+    ]
+    assert [path.read_text(encoding="utf-8") for path in moved] == ["mode: edited-on-legacy\n"]
+    assert mode(moved[0].parent) == 0o700
+
+
+class _RegistersDuringQuiesce(FakeSteps):
+    """Finishes a project registration while services are being quiesced."""
+
+    def __init__(self, home: Path, register: Callable[[], object]) -> None:
+        super().__init__(home)
+        self.register = register
+
+    def quiesce(self, context: migration.Context) -> dict[str, Any]:
+        result = super().quiesce(context)
+        self.register()
+        return result
+
+
+def test_project_registered_during_quiesce_is_copied_with_the_registry(home: Path) -> None:
+    legacy_profile(home)
+    suite = home / ".copilot-extensions"
+
+    def register() -> None:
+        write(home / ".agent-worktrees" / "projects.yaml", (
+            "projects:\n  demo:\n    config_dir: ~/.demo\n  late:\n    config_dir: ~/.late\n"
+        ))
+        write(home / ".late" / "config.yaml", "project: late\n")
+
+    result = run(migration.apply, home, _RegistersDuringQuiesce(home, register))
+
+    assert result["outcome"] == "applied", result
+    assert "late:" in (suite / "registry" / "projects.yaml").read_text(encoding="utf-8")
+    assert (suite / "repos" / "late" / "config.yaml").read_text(encoding="utf-8") == (
+        "project: late\n"
+    )
+
+
+def test_project_registered_during_rollback_quiesce_is_carried_back(home: Path) -> None:
+    legacy_profile(home)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    suite = home / ".copilot-extensions"
+
+    def register() -> None:
+        write(suite / "registry" / "projects.yaml", (
+            "projects:\n  demo:\n    config_dir: ~/.demo\n"
+            f"  late:\n    config_dir: {(suite / 'repos' / 'late').as_posix()}\n"
+        ))
+        write(suite / "repos" / "late" / "config.yaml", "project: late\n")
+
+    result = run(migration.rollback, home, _RegistersDuringQuiesce(home, register))
+
+    assert result["outcome"] == "rolled-back", result
+    assert (home / ".late" / "config.yaml").read_text(encoding="utf-8") == "project: late\n"
