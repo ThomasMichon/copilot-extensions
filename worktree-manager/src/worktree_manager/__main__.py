@@ -1047,7 +1047,7 @@ def _run_production_picker(
         else:
             raise_current_process_priority()
             try:
-                decision = runner.run(project, front_door=front_door)
+                decision = runner.run(project, front_door=True) if front_door else runner.run(project)
             except runner.ProjectSelectionError as error:
                 print(f"error: {error}")
                 return 2

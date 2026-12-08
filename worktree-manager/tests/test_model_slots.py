@@ -194,3 +194,35 @@ def test_remote_terminal_launch_forwards_copilot_args(
         copilot_args=("--model", "gpt-6.2-astra", "--reasoning-effort", "high"),
     )
     assert "-- --model gpt-6.2-astra --reasoning-effort high" in plan["remote_command"]
+
+
+@pytest.mark.parametrize("mode", ["new", "base"])
+def test_relocated_mux_launch_preserves_model_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    import os
+    from types import SimpleNamespace
+
+    from worktree_manager import picker_app, relocated_launch
+
+    captured: list[list[str]] = []
+
+    def fake_execvp(_prog: str, argv: list[str]) -> None:
+        captured.append(list(argv))
+
+    monkeypatch.setattr(relocated_launch._core(), "_is_windows", lambda: False)
+    monkeypatch.setattr(os, "execvp", fake_execvp)
+    req = picker_app.LaunchRequest(
+        project="demo",
+        worktree_id=None,
+        mode=mode,
+        model_slot="gpt-astra-high",
+        copilot_args=("--model", "gpt-6.2-astra", "--reasoning-effort", "high", "--context", "long_context"),
+    )
+    plan = SimpleNamespace(worktree_id="wt-1234", raw={})
+    relocated_launch._run_relocated_mux_launch(req, plan, tmp_path / "launch-session.sh")
+    assert len(captured) == 1
+    assert captured[0][-7:] == [
+        "--", "--model", "gpt-6.2-astra", "--reasoning-effort", "high", "--context", "long_context",
+    ]
+
