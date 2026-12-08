@@ -9,6 +9,11 @@ hosted. An agent behind an explicit elevation wrapper (``sudo``, ``doas``,
 ``pkexec``, ``run0``, ``su``, ``gsudo`` or ``runas``, possibly behind ``env``)
 runs elevated, so it is never hosted under an unelevated Session Host.
 
+A CodeSpace client (``agent-codespaces`` or ``gh codespace``/``gh cs``,
+whatever its options or subcommand) always reaches a CodeSpace, so it is
+never hosted under a local Session Host either; a recognized CodeSpace agent
+runs under its far-side Host instead.
+
 This is a misconfiguration guard, not a sandbox: it does not look inside a
 shell's ``-c`` script or a ``cmd /c`` line. A wrapper option it does not know
 (any option outside GNU coreutils, BSD/macOS and busybox ``env`` or ``sudo``),
@@ -24,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
 _SSH_CLIENTS = frozenset({"ssh", "scp", "sftp"})
+_CODESPACE_CLIENTS = frozenset({"agent-codespaces", "agent_codespaces"})
+_GH_CODESPACE = frozenset({"codespace", "cs"})
 _ELEVATION_WRAPPERS = frozenset({"sudo", "doas", "pkexec", "run0", "su", "gsudo", "runas"})
 
 
@@ -175,15 +182,51 @@ def ssh_client_in(argv: list[str] | None) -> str | None:
     if not argv:
         return None
     tokens = [str(token) for token in argv]
-    for i, token in enumerate(tokens[:-1]):
-        if ("agent-codespaces" in token or "agent_codespaces" in token) and tokens[i + 1] == "ssh":
-            return "agent-codespaces ssh"
+    if _runs_agent_codespaces_ssh(tokens):
+        return "agent-codespaces ssh"
     for i, program in _command_chain(tokens):
         if program == "gh":
             rest = tokens[i + 1:i + 3]
             return "gh codespace ssh" if rest in (["codespace", "ssh"], ["cs", "ssh"]) else None
         if program in _SSH_CLIENTS:
             return program
+    return None
+
+
+def _runs_agent_codespaces_ssh(tokens: list[str]) -> bool:
+    """An ``agent-codespaces`` program (or launcher operand) with a later ``ssh``.
+
+    Options before the subcommand (``agent-codespaces --verbose ssh``) and
+    launchers (``python -m agent_codespaces``, ``uv run agent-codespaces``)
+    do not hide it.
+    """
+    for i, token in enumerate(tokens[:-1]):
+        if _program(token) in _CODESPACE_CLIENTS and "ssh" in tokens[i + 1:]:
+            return True
+    return False
+
+
+def codespace_client_in(argv: list[str] | None) -> str | None:
+    """Name the CodeSpace client ``argv`` runs, whatever its subcommand.
+
+    ``agent-codespaces`` (directly, through ``sudo``/``env``, or as ``python
+    -m agent_codespaces``) and ``gh`` with a ``codespace``/``cs`` command
+    always reach a CodeSpace. ``None`` when ``argv`` runs neither. Raises
+    :class:`UninspectableCommandError` for an option it cannot model.
+    """
+    tokens = [str(token) for token in argv or ()]
+    if _runs_agent_codespaces_ssh(tokens):
+        return "agent-codespaces"
+    for i, program in _command_chain(tokens):
+        rest = tokens[i + 1:]
+        if program in _CODESPACE_CLIENTS:
+            return "agent-codespaces"
+        if program == "gh" and _GH_CODESPACE.intersection(rest):
+            return "gh codespace"
+        if program.startswith("python") or program == "py":
+            module = rest[rest.index("-m") + 1:][:1] if "-m" in rest else []
+            if module and _program(module[0]) in _CODESPACE_CLIENTS:
+                return "agent-codespaces"
     return None
 
 

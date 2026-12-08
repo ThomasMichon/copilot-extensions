@@ -92,14 +92,19 @@ def far_side_venue(target: SpawnTarget) -> str | None:
 def _elevation_wrapper(target: SpawnTarget) -> str | None:
     """The explicit elevation wrapper (``sudo -A ...``) a command runs behind.
 
-    ``None`` for an SSH client or an uninspectable command (an unknown
-    wrapper option, ``env -S``), which :func:`prepare_hosted_launch` refuses
-    loudly instead.
+    ``None`` for an SSH or CodeSpace client or an uninspectable command (an
+    unknown wrapper option, ``env -S``), which :func:`prepare_hosted_launch`
+    refuses loudly instead.
     """
-    from .ssh_command_guard import UninspectableCommandError, elevation_wrapper_in, ssh_client_in
+    from .ssh_command_guard import (
+        UninspectableCommandError,
+        codespace_client_in,
+        elevation_wrapper_in,
+        ssh_client_in,
+    )
 
     try:
-        if ssh_client_in(target.spawn_command) is not None:
+        if ssh_client_in(target.spawn_command) or codespace_client_in(target.spawn_command):
             return None
         return elevation_wrapper_in(target.spawn_command)
     except UninspectableCommandError:
@@ -151,8 +156,8 @@ def hostable_locally(target: SpawnTarget) -> bool:
     """Whether session start runs ``target`` under a local Session Host.
 
     True for an unelevated command whose agent runs on this machine; an SSH
-    client command, or one whose program ``env -S`` hides, is still routed
-    here so that :func:`prepare_hosted_launch` refuses it loudly.
+    or CodeSpace client command, or one whose program ``env -S`` hides, is
+    still routed here so that :func:`prepare_hosted_launch` refuses it loudly.
     """
     return _local_host_refusal(target) is None
 
@@ -168,12 +173,13 @@ async def prepare_hosted_launch(
     ACP endpoint as ``ValueError``, everything else as ``RuntimeError``.
     """
     from .connect import ConnectError, ConnectStage
-    from .ssh_command_guard import UninspectableCommandError, ssh_client_in
+    from .ssh_command_guard import UninspectableCommandError, codespace_client_in, ssh_client_in
     from .transport import prepare_command_launch
 
     refusal = _local_host_refusal(target)
     try:
         client = ssh_client_in(target.spawn_command) if refusal is None else None
+        codespace = codespace_client_in(target.spawn_command) if refusal is None else None
     except UninspectableCommandError as exc:
         refusal = str(exc)
     else:
@@ -181,6 +187,11 @@ async def prepare_hosted_launch(
             refusal = (
                 f"The command runs an SSH client ({client!r}); an SSH agent must run under "
                 "a Session Host on its target machine, never under a local Session Host"
+            )
+        elif codespace is not None:
+            refusal = (
+                f"The command runs a CodeSpace client ({codespace!r}); a CodeSpace agent "
+                "must run under its far-side Session Host, never under a local Session Host"
             )
     if refusal is not None:
         if target.type == "ssh":

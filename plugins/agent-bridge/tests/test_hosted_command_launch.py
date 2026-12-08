@@ -250,6 +250,31 @@ async def test_ssh_client_command_is_refused_under_a_local_host(
     assert admitted == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv", [
+    ["agent-codespaces", "--verbose", "ssh", "--stdio", "cs-1", "--remote-cmd=copilot --acp"],
+    ["agent-codespaces", "-v", "ssh", "cs-1"],
+    ["agent-codespaces", "--config=x", "ssh", "cs-1"],
+    ["env", "X=1", "agent-codespaces", "--verbose", "ssh", "cs-1"],
+    ["sudo", "-A", "gh", "cs", "ssh", "-c", "cs-1"],
+    ["gh", "--repo", "owner/repo", "codespace", "ssh", "-c", "cs-1"],
+    ["agent-codespaces", "list"],
+    ["python", "-m", "agent_codespaces", "-v", "exec", "cs-1"],
+])
+async def test_codespace_client_command_is_never_hosted_locally(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
+) -> None:
+    """A CodeSpace client always reaches a CodeSpace, whatever its options."""
+    monkeypatch.setattr(
+        "agent_bridge.transport.prepare_command_launch", AsyncMock(side_effect=AssertionError),
+    )
+    target = SpawnTarget(type="command", spawn_command=list(argv))
+    assert hostable_locally(target)
+    with pytest.raises(RuntimeError, match="runs an? (SSH|CodeSpace) client"):
+        await prepare_hosted_launch(target)
+    assert admitted == []
+
+
 @pytest.mark.parametrize(("target", "hosted"), [
     (SpawnTarget(type="command", spawn_command=["provider", "exec"]), True),
     (SpawnTarget(type="command", spawn_command=["provider"], venue={"kind": "container"}), True),

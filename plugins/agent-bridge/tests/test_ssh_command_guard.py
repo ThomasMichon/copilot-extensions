@@ -15,6 +15,7 @@ import pytest
 
 from agent_bridge.ssh_command_guard import (
     UninspectableCommandError,
+    codespace_client_in,
     elevation_wrapper_in,
     refuse_ssh_client_command,
     refuse_unless_codespace,
@@ -53,6 +54,11 @@ _CODESPACE = [
     (["gh", "codespace", "ssh", "-c", "cs-1"], "gh codespace ssh"),
     (["sudo", "-A", "gh.exe", "cs", "ssh", "-c", "cs-1"], "gh codespace ssh"),
     (["python", "-m", "agent_codespaces", "ssh", "cs-1"], "agent-codespaces ssh"),
+    (["agent-codespaces", "--verbose", "ssh", "--stdio", "cs-1"], "agent-codespaces ssh"),
+    (["agent-codespaces", "-v", "ssh", "cs-1"], "agent-codespaces ssh"),
+    (["agent-codespaces", "--config=x", "ssh", "cs-1"], "agent-codespaces ssh"),
+    (["env", "X=1", "agent-codespaces", "--verbose", "ssh", "cs-1"], "agent-codespaces ssh"),
+    (["uv", "run", "agent-codespaces", "-v", "ssh", "cs-1"], "agent-codespaces ssh"),
 ])
 def test_an_ssh_client_is_found_through_its_wrappers(argv: list[str], client: str) -> None:
     assert ssh_client_in(argv) == client
@@ -158,3 +164,29 @@ def test_an_elevation_wrapper_is_found_through_env(argv: list[str], wrapper: str
 ])
 def test_commands_without_an_elevation_wrapper_pass(argv: list[str] | None) -> None:
     assert elevation_wrapper_in(argv) is None
+
+
+@pytest.mark.parametrize(("argv", "client"), [
+    (["agent-codespaces", "--verbose", "ssh", "cs-1"], "agent-codespaces"),
+    (["agent-codespaces", "list"], "agent-codespaces"),
+    (["/opt/bin/agent-codespaces.exe", "--config=x", "exec", "cs-1"], "agent-codespaces"),
+    (["env", "X=1", "sudo", "-A", "agent_codespaces", "-v", "exec"], "agent-codespaces"),
+    (["python3", "-m", "agent_codespaces", "-v", "exec", "cs-1"], "agent-codespaces"),
+    (["gh", "codespace", "list"], "gh codespace"),
+    (["gh", "--repo", "owner/repo", "cs", "ssh", "-c", "cs-1"], "gh codespace"),
+    (["sudo", "-A", "gh.exe", "codespace", "ports"], "gh codespace"),
+])
+def test_a_codespace_client_is_named_whatever_its_options(argv: list[str], client: str) -> None:
+    """Options or a subcommand cannot hide a CodeSpace client from the hosting check."""
+    assert codespace_client_in(argv) == client
+
+
+@pytest.mark.parametrize("argv", [
+    None,
+    ["provider", "--stdio"],
+    ["copilot", "--acp", "--add-dir", "/src/agent-codespaces"],
+    ["gh", "pr", "list"],
+    ["python", "-m", "provider"],
+])
+def test_commands_without_a_codespace_client_pass(argv: list[str] | None) -> None:
+    assert codespace_client_in(argv) is None
