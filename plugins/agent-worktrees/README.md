@@ -1440,15 +1440,17 @@ not activate it.
 
 `AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION=command` is the default. Exact
 `resident` selects the experimental SDK pre-tool implementation; command entries
-then return before policy work. The host and all extension/command children must
+yield only after a successful resident callback publishes a session-scoped,
+live-process handover proof. Without that proof they evaluate normally, including
+when the extension never loads or its process exits. The host and all extension/command children must
 inherit the same launch-time value. Setting only
 `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` does not register a second hook.
 Resident mode uses the owning installation's current or last-known-good slot
 interpreter unless that variable names one explicitly; unavailable policy
-construction returns
-bounded recovery context without a fabricated permission decision, not a second
-command-policy evaluation. Confirmed protected violations retain their deny/ask
-outcomes. No live settings are changed and automatic hot handback is not provided. Keep command mode until
+construction returns bounded recovery context without a fabricated permission
+decision and leaves the command path active. Confirmed protected violations
+retain their deny/ask outcomes. No live settings are changed. The proof is not
+an atomic per-event transfer or a check of the SDK transport; keep command mode until
 matched complete-path measurements demonstrate a gain and the host's lifecycle
 is qualified. See the [resident pre-tool contract](docs/architecture.md#opt-in-resident-pre-tool-pilot)
 for selection, conservative failure behavior and lifetime limitations.
@@ -1473,10 +1475,11 @@ gates, not inferred benefits of moving code into an extension.
 `AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION=command` is the default. Exact
 `resident` (with no `COPILOT_EXTENSIONS_CONTEXT`) makes the extension send each
 matched post-tool event straight to the running status monitor over its existing
-hook transport, and makes both command wrappers, the cached PowerShell entry and
-`hook_client.py postToolUse` exit before reading input. The host still starts
+hook transport. Both command wrappers, the cached PowerShell entry and
+`hook_client.py postToolUse` yield only with the same live-process handover proof,
+checked against the input's session. The host still starts
 the matched command entry's shell, because a hook file cannot skip an entry
-conditionally, but the entry exits before loading its script or Python. This
+conditionally, but a proven entry exits before loading its policy script or Python. This
 removes the post-tool script, interpreter and IPC client work from each matched
 write/shell call. Accounting, target invalidation,
 disposition and agenda nudges, and the binding reminder are computed by the same

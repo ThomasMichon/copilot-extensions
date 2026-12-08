@@ -229,6 +229,17 @@ if (name === "reads" || name === "bom") {
   if (name === "real-protected-write") {
     assert.equal(result.permissionDecision, "deny");
     assert.match(result.permissionDecisionReason, /stateless|personal/i);
+    // No extension handover exists: even resident selection must evaluate the
+    // real guard through the ordinary command entry used by hooks.json.
+    const raw = spawnSync(python, ["-X", "utf8", "-B", join(root, "hook_client.py"), "preToolUse"], {
+      windowsHide: true, cwd, encoding: "utf8", timeout: 28000,
+      env: { ...env, AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION: "resident", COPILOT_HOME: join(cwd, ".copilot") },
+      input: JSON.stringify({ ...input, cwd, toolName: "create",
+        toolArgs: { path: join(cwd, "efforts", "active", "fixture.md") } }),
+    });
+    assert.equal(raw.error, undefined);
+    assert.equal(raw.status, 0, raw.stderr);
+    assert.equal(JSON.parse(raw.stdout).permissionDecision, "deny");
   } else if (name === "real-invalid-context") {
     assert.deepEqual(result, {}, "unqualified installation cannot activate policy");
   } else {

@@ -80,7 +80,9 @@ def _pretool_recovery_fixture(tmp_path: Path, fault: str) -> tuple[Path, Path, P
             encoding="utf-8",
         )
         (scripts.parent / "repos.yaml").write_text(
-            "repos:\n  fixture:\n    class: worktree\n    windows: '" + str(cwd) + "'\n",
+            json.dumps({"repos": {"fixture": {
+                "class": "worktree", "windows" if os.name == "nt" else "linux": str(cwd),
+            }}}),
             encoding="utf-8",
         )
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), AGENT_HOME=str(home))

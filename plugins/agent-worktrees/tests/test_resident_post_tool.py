@@ -1,4 +1,4 @@
-"""The opt-in resident postToolUse path replaces, never duplicates, the command hook."""
+"""The opt-in resident postToolUse path proves handover before commands yield."""
 
 from __future__ import annotations
 
@@ -360,9 +360,11 @@ def _client() -> Any:
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("context", [False, True])
+@pytest.mark.parametrize("proven", [False, True])
 def test_cached_command_entry_defers_only_to_selected_resident(
     mode: str | None,
     context: bool,
+    proven: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -380,11 +382,13 @@ def test_cached_command_entry_defers_only_to_selected_resident(
         return {}
 
     monkeypatch.setattr(client, "_managed_session_admitted", lambda payload: True)
+    selection = client._load_sibling("hook_resident_selection.py")
+    monkeypatch.setattr(selection, "proven", lambda kind, raw: proven)
     monkeypatch.setattr(client, "decide", lambda kind, payload: record("decide"))
     monkeypatch.setattr(client, "_fallback_post", lambda payload, home: record("local"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
     assert client.main(["postToolUse"]) == 0
-    assert calls == ([] if mode == "resident" and not context else ["decide"])
+    assert calls == ([] if mode == "resident" and not context and proven else ["decide"])
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
     assert client.main(["postToolUse", "--local-fallback"]) == 0
     assert calls[-1] == "local", "the resident hook's own POSIX fallback always runs"
@@ -474,12 +478,14 @@ if (hooks?.onPostToolUse) assert.deepEqual(await hooks.onPostToolUse({
 
 @pytest.mark.parametrize("context", [False, True])
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
-def test_powershell_wrapper_skips_only_unprepared_resident(
+def test_powershell_wrapper_keeps_command_without_handover(
     context: bool,
     shell_name: str,
     tmp_path: Path,
     native_powershell: str,
 ) -> None:
+    if shell_name == "powershell.exe" and os.name != "nt":
+        pytest.skip("Windows PowerShell requires a native Windows process")
     shell = shutil.which(shell_name)
     if shell is None:
         pytest.skip(f"{shell_name} is unavailable")
@@ -494,7 +500,7 @@ def test_powershell_wrapper_skips_only_unprepared_resident(
     entry = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"][
         "postToolUse"
     ][0]
-    for mode, ran in (("command", True), ("resident", context)):
+    for mode in ("command", "resident"):
         marker.unlink(missing_ok=True)
         env = _environment(
             COPILOT_PLUGIN_ROOT=str(scripts.parent),
@@ -513,10 +519,10 @@ def test_powershell_wrapper_skips_only_unprepared_resident(
             **no_window_kwargs(),
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        assert marker.exists() == ran, mode
+        assert marker.exists(), mode
 
 
-def test_cached_powershell_entry_defers_to_resident(
+def test_cached_powershell_entry_does_not_claim_handover_without_proof(
     tmp_path: Path, native_powershell: str
 ) -> None:
     env = _environment(
@@ -536,11 +542,12 @@ def test_cached_powershell_entry_defers_to_resident(
         **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "" and result.stderr == ""
+    assert result.stdout == ""
+    assert "completion is unconfirmed" in result.stderr
 
 
 @pytest.mark.parametrize("context", [False, True])
-def test_posix_wrapper_skips_only_unprepared_resident(
+def test_posix_wrapper_keeps_command_without_handover(
     context: bool,
     tmp_path: Path,
     native_bash: str,
@@ -573,4 +580,4 @@ def test_posix_wrapper_skips_only_unprepared_resident(
         **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stderr
-    assert marker.exists() == context
+    assert marker.exists(), "selection alone cannot suppress the command hook"
