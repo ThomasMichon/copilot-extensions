@@ -480,12 +480,14 @@ def _plugin_hook_files(footprint: Path) -> set[Path]:
 
 
 def _has_reviewable_payload(footprint: Path) -> bool:
-    """Return whether a plugin contains skills, agents, or hook declarations."""
+    """Return whether a plugin contains skills, agents, rules, or hook declarations."""
     skills_root = footprint / "skills"
     agents_root = footprint / "agents"
+    rules_root = footprint / "rules"
     return (
         (skills_root.is_dir() and any(skills_root.glob("*/SKILL.md")))
         or (agents_root.is_dir() and any(agents_root.glob("*.agent.md")))
+        or (rules_root.is_dir() and any(rules_root.glob("*.mdc")))
         or bool(_plugin_hook_files(footprint))
     )
 

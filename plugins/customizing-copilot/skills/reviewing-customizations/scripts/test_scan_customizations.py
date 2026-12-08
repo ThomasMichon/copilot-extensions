@@ -3288,6 +3288,39 @@ def test_context_budget_counts_a_plugin_rule_once_when_sources_overlap(
     assert budget["known_totals"]["characters"] == len(body)
 
 
+def test_raw_plugin_dir_keeps_a_rule_only_plugin_in_the_context_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    installed = tmp_path / "installed-plugins"
+    rules = installed / "market" / "rules-only" / "rules"
+    rules.mkdir(parents=True)
+    body = "Always follow this policy.\n"
+    (rules / "policy.mdc").write_text(
+        f"---\ndescription: 'Policy'\nalwaysApply: true\n---\n{body}",
+        encoding="utf-8", newline="",
+    )
+
+    assert scan.main([
+        str(repo), "--include-plugins", str(installed), "--context-budget", "--json",
+    ]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    rule_files = payload["context_budget"]["static_instruction_payloads"][
+        "plugin_always_apply_rule_files"
+    ]
+    assert [entry["path"] for entry in rule_files] == [
+        "<plugin:market/rules-only>/rules/policy.mdc",
+    ]
+    assert rule_files[0]["characters"] == len(body)
+
+
 def test_metadata_inventory_covers_supported_repo_surfaces(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
