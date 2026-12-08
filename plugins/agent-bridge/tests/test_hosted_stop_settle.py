@@ -180,7 +180,9 @@ async def test_redeploy_detach_stays_first_and_never_settles(
 
 
 @pytest.mark.asyncio
-async def test_a_bridge_owned_turn_keeps_cancel_then_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_bridge_owned_turn_keeps_cancel_then_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     mgr, session, client, order, prompts = _hosted_turn(tmp_path, monkeypatch, settles=False)
     client.session_host_client = None
     await _started(prompts)
@@ -254,7 +256,8 @@ async def _adopted(
     )
     target = SpawnTarget(type="command", spawn_command=["provider", "--stdio"])
     session = Session("s1", "s1", target)
-    session.status, session.acp_session_id, session.turn_count = SessionStatus.STOPPED, "native-1", 1
+    session.status = SessionStatus.STOPPED
+    session.acp_session_id, session.turn_count = "native-1", 1
     mgr._sessions["s1"] = session
     mgr._db.create_session(
         session_id="s1", name="s1", agent_name=None, caller_id=None, target_dir=None,
@@ -264,7 +267,10 @@ async def _adopted(
     rec = HostRecord(
         session_id="s1", port=49_998, host_pid=_HOST_PID, child_pid=_CHILD_PID,
         host_version="test", state_file="host.json", created_at=time.time(), nonce="nonce",
-        extra={"hosted_transport": "command", "host_process_start": "h", "child_process_start": "c"},
+        extra={
+            "hosted_transport": "command", "host_process_start": "h",
+            "child_process_start": "c",
+        },
     )
     assert mgr._host_index is not None
     mgr._host_index.register(rec)
@@ -274,7 +280,9 @@ async def _adopted(
     monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
     monkeypatch.setattr(mgr, "_ensure_forward", AsyncMock())
     monkeypatch.setattr(SessionHostClient, "connect", AsyncMock(return_value=host))
-    streams = SimpleNamespace(reader=object(), writer=object(), child_exit_code=None, aclose=AsyncMock())
+    streams = SimpleNamespace(
+        reader=object(), writer=object(), child_exit_code=None, aclose=AsyncMock(),
+    )
     monkeypatch.setattr(
         "agent_bridge.session_host.acp_adapter.open_acp_streams", AsyncMock(return_value=streams),
     )
@@ -610,7 +618,7 @@ async def test_a_stop_starting_during_admission_inspection_refuses_the_turn(
     ran = _record_prompts(mgr, monkeypatch)
     host.delay = 0.05
     submit = mgr.submit_or_queue_prompt if queued else mgr.submit_prompt
-    admission = asyncio.ensure_future(submit("s1", "follow-up"))
+    admission: asyncio.Future[Any] = asyncio.ensure_future(submit("s1", "follow-up"))
     await _inspecting(host, 0)
 
     # The stop holds only the lifecycle lock; admission holds the turn-start lock.
@@ -894,7 +902,7 @@ async def test_a_stop_landing_before_a_prompts_resume_keeps_the_session_stopped(
     entered, release, relaunched = _resume_waits_for_a_stop(mgr, monkeypatch)
     submit = mgr.submit_or_queue_prompt if queued else mgr.submit_prompt
 
-    admission = asyncio.ensure_future(submit("s1", "follow-up"))
+    admission: asyncio.Future[Any] = asyncio.ensure_future(submit("s1", "follow-up"))
     await _stop_while_resume_waits(mgr, entered, release, detach=detach)
 
     if queued:
