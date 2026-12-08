@@ -183,6 +183,10 @@ stay out of this default view. Assignment, liveness and control remain separate:
 a running workspace can have `control: unavailable`, and an unavailable source
 does not become a complete empty result. Conflicting native identities make
 control unavailable rather than selecting a head by arrival order.
+Fleet observations with the same machine, registered project, namespace and
+normalized directory can share native identity even when one source omits the
+worktree ID. That native identity must map to a unique worktree in that scope.
+Conflicting worktree assignments remain separate and native selection is ambiguous.
 Title, disposition and creator/controller fields use cached owner metadata.
 Listing never reads each conversation's transcript or imports native history.
 An observed workspace supplies its owning project, even when the native
