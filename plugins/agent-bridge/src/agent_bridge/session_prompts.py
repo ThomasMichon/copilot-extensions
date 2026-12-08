@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .runtime_custody import RuntimeAdmission, RuntimeInstallation
     from .turn_custody import NativeTurnConsumer
 
+from . import queued_recovery
 from .adopted_turn import AdoptedTurnBusyError, host_gone, inspect_due, is_adopted
 from .db_events import PendingPromptRemovedError
 from .session_status import SessionStatus
@@ -31,6 +32,7 @@ from .turn_admission import (
     defer_kick,
     require_admissible,
     resume_epoch,
+    send_gate,
     take_deferred_kick,
     teardown_active,
 )
@@ -308,7 +310,8 @@ class _SessionPromptMixin:
             prompt_task = self._run_prompt(session, turn_index, prompt, content_source=content_source)
         else:
             prompt_task = self._run_prompt(session, turn_index, prompt)
-        session._prompt_task = asyncio.create_task(prompt_task)
+        with send_gate(session, epoch):  # its send re-checks the epoch
+            session._prompt_task = asyncio.create_task(prompt_task)
 
         # The child is now busy: tell its session host it is NOT reapable so a
         # front lost mid-turn never self-reaps a running turn (#51).
@@ -901,38 +904,52 @@ class _SessionPromptMixin:
         ends; a stopped session stays stopped. A reattached Host that died
         leaves a disconnected adopted client no inspection can reach: once
         its launch is resolved ended (:func:`adopted_turn.host_gone`), its
-        fenced recovery delivers what was queued behind it.
+        fenced recovery delivers what was queued behind it. A recovery that
+        fails stays owed (:mod:`queued_recovery`) whatever client it leaves.
         """
         self = cast("SessionManager", self)
         sid, client, epoch = session.session_id, session.client, admission_epoch(session)
         if session._lifecycle_lock.locked() or teardown_active(session):
             return
-        retry_at = self._disconnected_reattach_retry_at.get(sid)
+        owed = queued_recovery.owed(session)
+        if owed and self._client_running(session):
+            queued_recovery.settle(session)  # recovered by another route
+            return
+        idle, stopped = SessionStatus.IDLE, SessionStatus.STOPPED
+        recoverable = (idle, stopped) if owed else (idle,)
         resume = (
-            is_adopted(client) and not self._client_running(session)
-            and session.status == SessionStatus.IDLE and session.background_recovery_enabled
-            and (retry_at is None or time.time() >= retry_at)
-            and await host_gone(self, session)
+            not self._draining and not self._client_running(session)
+            and session.status in recoverable
+            and session.background_recovery_enabled
+            and (queued_recovery.due(session) if owed else (
+                is_adopted(client) and await host_gone(self, session)
+            ))
             # A stop, end or resync that began during the read keeps the queue.
             and admissible(session, epoch) and session.client is client
-            and session.status == SessionStatus.IDLE and session.background_recovery_enabled
+            and session.status in recoverable and session.background_recovery_enabled
         )
-        if not (take_deferred_kick(session) or resume) or not self._db.count_pending_prompts(sid):
+        if not (take_deferred_kick(session) or resume):
+            return
+        if not self._db.count_pending_prompts(sid):
+            if resume:
+                queued_recovery.settle(session)  # nothing is left to deliver
             return
         with resume_epoch(session, epoch):
             await self._kick_pending_drain(session, allow_resume=resume)
-        if not resume:
+        if not resume or self._sessions.get(sid) is not session:
             return
-        if session.client is not client:
-            self._clear_disconnected_reattach_retry_state(sid)
+        if self._client_running(session) or admission_epoch(session) != epoch:
+            # Recovered, or a stop, end or resync since took the session over.
+            queued_recovery.settle(session)
             return
-        from .session_recovery_dormancy import _background_recovery_backoff_seconds
-
-        # Backs off as a failed reattach does.
-        failures = self._disconnected_reattach_failures.get(sid, 0) + 1
-        self._disconnected_reattach_failures[sid] = failures
-        delay = _background_recovery_backoff_seconds(failures)
-        self._disconnected_reattach_retry_at[sid] = time.time() + delay
+        if not session.background_recovery_enabled:
+            return  # an explicit stop retired it
+        failures = queued_recovery.note_failure(session)
+        if self._can_background_dormant_after_failure(session, failures):
+            try:
+                await self.stop_session(sid, cancel_turn=False, allow_background_recovery=False)
+            except Exception as exc:  # the next heartbeat retries; others still run
+                log.warning("Dormant stop of session %s failed: %s", sid, exc)
 
     async def refresh_host_reapable(self) -> None:
         """Reconcile every host-backed session's reapable state to its host.

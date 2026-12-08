@@ -824,26 +824,26 @@ async def test_inflight_prompt_turn_held_through_silence_then_reaped_at_boundary
 @pytest.mark.asyncio
 async def test_observe_frame_is_tolerant_of_unclassifiable_bytes() -> None:
     """The turn-state observer never raises and only moves on real prompt
-    request/response frames -- notifications, unknown methods, non-JSON, and
-    partial bytes leave the state unchanged (fail-safe)."""
+    request/response frames -- notifications, unknown methods and non-JSON
+    lines leave the state unchanged (fail-safe)."""
     child = _FakeChild()
     host = SessionHost(_as_child(child))
     # Noise that must NOT start a turn.
     for junk in (
-        b"not json at all",
-        b'{"jsonrpc":"2.0","method":"session/update","params":{}}',   # notification
-        b'{"jsonrpc":"2.0","id":1,"method":"fs/read_text_file"}',      # other request
-        b'{"jsonrpc":"2.0","id":2,"result":{}}',                       # stray response
-        b'[1,2,3]',                                                    # batch/array
+        b"not json at all\n",
+        b'{"jsonrpc":"2.0","method":"session/update","params":{}}\n',   # notification
+        b'{"jsonrpc":"2.0","id":1,"method":"fs/read_text_file"}\n',      # other request
+        b'{"jsonrpc":"2.0","id":2,"result":{}}\n',                       # stray response
+        b'[1,2,3]\n',                                                    # batch/array
     ):
         host._observe_frame(junk, to_child=True)
         host._observe_frame(junk, to_child=False)
     assert host._turn_in_flight is False
     # A real prompt request opens a turn; its response closes it.
-    host._observe_frame(b'{"jsonrpc":"2.0","id":9,"method":"session/prompt"}', to_child=True)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":9,"method":"session/prompt"}\n', to_child=True)
     assert host._turn_in_flight is True
     boundary = host._observe_frame(
-        b'{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}', to_child=False)
+        b'{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}\n', to_child=False)
     assert boundary is True
     assert host._turn_in_flight is False
 
@@ -853,12 +853,12 @@ async def test_turnstate_multiple_concurrent_prompts_need_all_responses() -> Non
     """Two overlapping prompt turns stay in flight until BOTH are answered; only
     the response that empties the set reports a boundary."""
     host = SessionHost(_as_child(_FakeChild()))
-    host._observe_frame(b'{"jsonrpc":"2.0","id":1,"method":"session/prompt"}', to_child=True)
-    host._observe_frame(b'{"jsonrpc":"2.0","id":2,"method":"session/prompt"}', to_child=True)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":1,"method":"session/prompt"}\n', to_child=True)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":2,"method":"session/prompt"}\n', to_child=True)
     assert host._turn_in_flight is True
-    assert host._observe_frame(b'{"jsonrpc":"2.0","id":1,"result":{}}', to_child=False) is False
+    assert host._observe_frame(b'{"jsonrpc":"2.0","id":1,"result":{}}\n', to_child=False) is False
     assert host._turn_in_flight is True                     # id 2 still open
-    assert host._observe_frame(b'{"jsonrpc":"2.0","id":2,"result":{}}', to_child=False) is True
+    assert host._observe_frame(b'{"jsonrpc":"2.0","id":2,"result":{}}\n', to_child=False) is True
     assert host._turn_in_flight is False
 
 
@@ -867,10 +867,10 @@ async def test_turnstate_string_id_and_error_response_close_turn() -> None:
     """A string JSON-RPC id is tracked, and an ERROR response (not ``result``)
     still closes the turn."""
     host = SessionHost(_as_child(_FakeChild()))
-    host._observe_frame(b'{"jsonrpc":"2.0","id":"abc","method":"session/prompt"}', to_child=True)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":"abc","method":"session/prompt"}\n', to_child=True)
     assert host._turn_in_flight is True
     boundary = host._observe_frame(
-        b'{"jsonrpc":"2.0","id":"abc","error":{"code":-32000,"message":"x"}}', to_child=False)
+        b'{"jsonrpc":"2.0","id":"abc","error":{"code":-32000,"message":"x"}}\n', to_child=False)
     assert boundary is True
     assert host._turn_in_flight is False
 
@@ -898,11 +898,11 @@ async def test_turnstate_server_request_is_not_a_response() -> None:
     permission ask) must not be mistaken for the prompt response -- even if its
     id collides."""
     host = SessionHost(_as_child(_FakeChild()))
-    host._observe_frame(b'{"jsonrpc":"2.0","id":7,"method":"session/prompt"}', to_child=True)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":7,"method":"session/prompt"}\n', to_child=True)
     host._observe_frame(
-        b'{"jsonrpc":"2.0","id":7,"method":"session/request_permission"}', to_child=False)
+        b'{"jsonrpc":"2.0","id":7,"method":"session/request_permission"}\n', to_child=False)
     assert host._turn_in_flight is True                     # not closed by a request
-    host._observe_frame(b'{"jsonrpc":"2.0","id":7,"result":{}}', to_child=False)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":7,"result":{}}\n', to_child=False)
     assert host._turn_in_flight is False
 
 
@@ -911,8 +911,78 @@ async def test_turnstate_response_for_unknown_id_is_noop() -> None:
     """A response to an id we never saw as a prompt neither crashes nor reports a
     boundary."""
     host = SessionHost(_as_child(_FakeChild()))
-    assert host._observe_frame(b'{"jsonrpc":"2.0","id":99,"result":{}}', to_child=False) is False
+    assert host._observe_frame(b'{"jsonrpc":"2.0","id":99,"result":{}}\n', to_child=False) is False
     assert host._turn_in_flight is False
+
+
+@pytest.mark.asyncio
+async def test_turnstate_reassembles_a_prompt_split_across_relay_chunks() -> None:
+    """The bridge relays client->agent bytes in 64 KiB chunks, so a large
+    prompt arrives as partial JSON. The Host classifies it once its newline
+    lands and reports reliable tracking over inspection."""
+    child = _FakeChild()
+    host = SessionHost(_as_child(child), nonce="fixture")
+    port = await host.serve(port=0)
+    front = await SessionHostClient.connect(port=port)
+    try:
+        await front.attach(nonce=b"fixture")
+        text = "x" * (200 * 1024)
+        frame = (
+            b'{"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"prompt":'
+            b'[{"type":"text","text":"' + text.encode() + b'"}]}}\n'
+        )
+        chunk = 64 * 1024
+        for offset in range(0, len(frame), chunk):
+            piece = frame[offset:offset + chunk]
+            assert offset + chunk >= len(frame) or b"\n" not in piece
+            await front.write(piece)
+
+        async def opened() -> None:
+            while not host._turn_in_flight:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(opened(), 2)
+        snap = (await front.inspect())["snapshot"]
+        assert snap["turn_in_flight"] is True
+        assert snap["turn_tracking_reliable"] is True
+        child.feed_frame(b'{"jsonrpc":"2.0","id":11,"result":{"stopReason":"end_turn"}}')
+        await anext(front.frames())
+        snap = (await front.inspect())["snapshot"]
+        assert (snap["turn_in_flight"], snap["turn_tracking_reliable"]) == (False, True)
+    finally:
+        await front.close()
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_turnstate_partial_bytes_wait_for_their_newline() -> None:
+    """Partial JSON neither opens nor closes a turn until it completes, and
+    each direction keeps its own carry."""
+    host = SessionHost(_as_child(_FakeChild()))
+    host._observe_frame(b'{"jsonrpc":"2.0","id":3,"meth', to_child=True)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":3,"res', to_child=False)
+    assert host._turn_in_flight is False
+    host._observe_frame(b'od":"session/prompt"}\n', to_child=True)
+    assert host._turn_in_flight is True
+    assert host._observe_frame(b'ult":{}}\n', to_child=False) is True
+    assert host._turn_in_flight is False
+
+
+@pytest.mark.asyncio
+async def test_turnstate_overlong_line_fails_safe_and_reports_unreliable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A line beyond the framing bound cannot be classified: tracking latches
+    unreliable and the turn is held, never reported idle."""
+    monkeypatch.setattr(proto, "MAX_MESSAGE_BYTES", 64)
+    host = SessionHost(_as_child(_FakeChild()))
+    host._observe_frame(b'{"jsonrpc":"2.0","id":4,"method":"session/prompt",', to_child=True)
+    host._observe_frame(b'"params":{"prompt":"' + b"y" * 80, to_child=True)
+    assert host._turn_tracking_reliable is False
+    assert host._turn_in_flight is True
+    host._observe_frame(b'"}}\n', to_child=True)
+    host._observe_frame(b'{"jsonrpc":"2.0","id":4,"result":{}}\n', to_child=False)
+    assert host._turn_in_flight is True
 
 
 @pytest.mark.asyncio
@@ -2040,6 +2110,9 @@ async def test_reattach_cancellation_closes_partial_transport(
             pass
 
         def mark_host_child_exited(self, _exit_code: int | None) -> None:
+            pass
+
+        def adopt_session(self, _session_id: str) -> None:
             pass
 
         async def start_streams(self, *_args: Any, **_kwargs: Any) -> None:
@@ -4466,7 +4539,7 @@ async def test_graceful_cancel_for_redeploy(tmp_path: Path) -> None:
             def __init__(self, sess: Any) -> None:
                 self._sess = sess
 
-            async def cancel_prompt(self) -> None:
+            async def cancel_prompt(self, *, force: bool = False) -> None:
                 cancels.append(self._sess.session_id)
                 self._sess.status = SessionStatus.IDLE  # turn settles at once
 

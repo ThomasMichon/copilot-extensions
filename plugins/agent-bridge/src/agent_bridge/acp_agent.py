@@ -333,7 +333,10 @@ class BridgeAgent(Agent):
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         session = self._sm.get_session(session_id)
         if session and session.client:
-            await session.client.cancel_prompt()
+            from .turn_admission import drop_unsent_turn
+
+            drop_unsent_turn(session)
+            await session.client.cancel_prompt(force=True)
 
     async def list_sessions(
         self,

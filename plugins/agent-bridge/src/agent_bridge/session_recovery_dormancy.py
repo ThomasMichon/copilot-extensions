@@ -63,6 +63,9 @@ class _RecoveryDormancyMixin:
         )
         if not session.background_recovery_enabled:
             self._clear_disconnected_reattach_retry_state(session.session_id)
+            from . import queued_recovery
+
+            queued_recovery.settle(session)
 
     def _can_background_dormant_after_failure(
         self, session: "Session", failures: int

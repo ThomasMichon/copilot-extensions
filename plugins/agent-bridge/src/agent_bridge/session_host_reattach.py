@@ -133,6 +133,9 @@ class _SessionHostReattachMixin:
             # The Host may carry a turn with no local prompt task; it stays
             # non-reapable until the Host confirms no turn is in flight.
             setattr(client, "adopted_hosted_turn", True)
+            # Bind the conversation before any stream processing, so a callback
+            # arriving during initialization forwards the retained native id.
+            client.adopt_session(native)
             await asyncio.wait_for(
                 client.start_streams(
                     streams.reader, streams.writer, child_pid=rec.child_pid, closer=_closer,
@@ -146,7 +149,7 @@ class _SessionHostReattachMixin:
                 return False
             if retained_check is not None:
                 retained_check()
-            client.adopt_session(native)
+            client.adopt_session(native)  # initialization reset the request binding
             from .privileged_plugins import restore_host_launch
 
             restore_host_launch(session, rec, client)

@@ -12,6 +12,12 @@ A resume decided under an epoch (an implicit resume, a queued prompt's kick,
 or a heartbeat recovery of a Host that died) is pinned to it with
 :func:`resume_epoch`, and resume re-checks the pin under the lifecycle lock,
 so it never relaunches a session that a stop ended while the resume waited.
+
+A committed turn's prompt task still has awaits before its prompt reaches the
+agent. Its :class:`SendGate` is checked with no await before the prompt is
+enqueued (:func:`check_send_boundary`): a stop that advanced the epoch, or an
+interrupt that closed the gate (:func:`drop_unsent_turn`), before that point
+drops the prompt unsent, so the cancel that follows never precedes it.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from contextvars import ContextVar
 from typing import Any
 
 _resume_pin: ContextVar[tuple[str, int, object] | None] = ContextVar("resume_pin", default=None)
+_send_gate: ContextVar[SendGate | None] = ContextVar("send_gate", default=None)
 
 
 class TeardownRacedError(ValueError):
@@ -31,6 +38,29 @@ class TeardownRacedError(ValueError):
     A ``ValueError``, so the turns route answers 409 as for any session that
     is stopping; queued admission catches it and keeps the prompt queued.
     """
+
+
+class PromptSendDropped(TeardownRacedError):
+    """A stop or interrupt reached this turn before its prompt was sent."""
+
+
+class SendGate:
+    """The final check between a committed turn and its prompt leaving the bridge."""
+
+    def __init__(self, session: Any, epoch: int) -> None:
+        self.session = session
+        self.epoch = epoch
+        self.closed = False
+        self.spent = False
+
+    def check(self) -> None:
+        """Spend the gate on the turn's prompt: pass it, or raise :class:`PromptSendDropped`."""
+        self.spent = True
+        if self.closed or admission_epoch(self.session) != self.epoch:
+            self.closed = True
+            raise PromptSendDropped(
+                f"Session {self.session.session_id} turn was stopped before its prompt was sent"
+            )
 
 
 class teardown_fence:
@@ -119,3 +149,40 @@ def take_deferred_kick(session: Any) -> bool:
     deferred = bool(getattr(session, "_kick_after_teardown", False))
     session._kick_after_teardown = False
     return deferred
+
+
+@contextlib.contextmanager
+def send_gate(session: Any, epoch: int) -> Iterator[SendGate]:
+    """Give the prompt task created in the block a gate bound to ``epoch``.
+
+    The task copies the context, so its send checks this turn's gate; the
+    session keeps it for :func:`drop_unsent_turn`.
+    """
+    gate = SendGate(session, epoch)
+    session._send_gate = gate
+    token = _send_gate.set(gate)
+    try:
+        yield gate
+    finally:
+        _send_gate.reset(token)
+
+
+def drop_unsent_turn(session: Any) -> None:
+    """Close the current turn's gate, so a prompt not yet sent never is."""
+    gate = getattr(session, "_send_gate", None)
+    if gate is not None:
+        gate.closed = True
+
+
+def check_send_boundary() -> None:
+    """Check the current task's gate immediately before its prompt is enqueued.
+
+    The gate covers the turn's own prompt, the first send in the task's
+    context, whether that send passes or is dropped. A send with no gate (a
+    test sending directly), or a later send in the same context (a handoff
+    brief the settled turn scheduled, even after its prompt was dropped), is
+    unaffected.
+    """
+    gate = _send_gate.get()
+    if gate is not None and not gate.spent:
+        gate.check()

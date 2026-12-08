@@ -8,13 +8,14 @@ import time
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
+from . import queued_recovery
 from .adopted_turn import hosted_turn_state as _hosted_turn_state
-from .adopted_turn import record_turn_state, turn_live
+from .adopted_turn import is_adopted, record_turn_state, turn_live
 from .session_host_recovery_outcomes import capture_launch_handles
 from .session_launch_lock import deadline_scope, end_lock_scope
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
-from .turn_admission import teardown_fence
+from .turn_admission import drop_unsent_turn, teardown_fence
 from .session_manager import (
     RemoteHostRecoveryPendingError,
     Session,
@@ -75,9 +76,11 @@ class _SessionLifecycleMixin:
                     raise SessionBusyError(session.session_id, session.active_background_tasks)
 
         require_exact_client()
-        # A recoverable frontend detach must retain even an idle Host. An
-        # explicit stop first cancels a hosted turn through the still-attached
-        # relay and lets it settle, then detaches with the settled state.
+        # The caller's teardown fence already advanced the admission epoch, so
+        # a prompt not yet sent is never sent after this. A recoverable
+        # frontend detach must retain even an idle Host. An explicit stop
+        # first cancels a hosted turn through the still-attached relay and
+        # lets it settle, then detaches with the settled state.
         if expected_native_session_id is None:
             if cancel_turn and session._stop_settling:
                 await self._settle_stopped_turn(session)
@@ -96,7 +99,7 @@ class _SessionLifecycleMixin:
 
                         await cancel_and_settle(session.client)
                     else:
-                        await session.client.cancel_prompt()
+                        await session.client.cancel_prompt(force=True)
                 except Exception:
                     if expected_native_session_id is not None:
                         raise
@@ -186,7 +189,7 @@ class _SessionLifecycleMixin:
             # task; the Host's own turn state decides whether one is live.
             if await self._hosted_turn_live(session):
                 self._clear_pending_queue(session, reason="interrupted")
-                await self._cancel_adopted_turn(session, checked=True)
+                await self._cancel_adopted_turn(session)
                 log.info("Interrupted adopted Host turn for session %s", session_id)
             return session
         if session.status != SessionStatus.RUNNING:
@@ -201,10 +204,13 @@ class _SessionLifecycleMixin:
         # runs on settle finds nothing.
         self._clear_pending_queue(session, reason="interrupted")
 
-        # Ask the agent to cancel the active turn (ACP session/cancel).
+        # Ask the agent to cancel the active turn (ACP session/cancel). A
+        # prompt not yet sent is dropped instead; the cancel is sent even when
+        # the client saw no turn start, since it cannot precede a sent prompt.
+        drop_unsent_turn(session)
         if session.client is not None:
             with contextlib.suppress(Exception):
-                await session.client.cancel_prompt()
+                await session.client.cancel_prompt(force=True)
 
         # Give the runner a bounded moment to settle to a terminal state so the
         # caller sees idle promptly. `shield` so this wait never cancels the
@@ -265,32 +271,34 @@ class _SessionLifecycleMixin:
         return session.client.resolve_permission(request_id, option_id)
 
     async def _settle_stopped_turn(self, session: Session) -> None:
-        """Cancel a hosted in-flight turn and wait (bounded) for it to settle.
+        """Cancel a hosted session's turn and wait (bounded) for it to settle.
 
         A DETACH sent first would leave the child running its tools after the
         session reads STOPPED, since a Host keeps its child across a detach.
-        The cancel is written before the DETACH, so the child receives it. A
-        turn adopted across a bridge restart has no local task, so its settle
-        is confirmed from the Host's own turn state instead.
+        The cancel is written before the DETACH, so the child receives it. It
+        is always sent (it is idempotent): no local state decides there is
+        nothing to cancel. A prompt not yet sent is dropped instead (the stop
+        already advanced the admission epoch). A turn adopted across a bridge
+        restart has no local task, so its settle is confirmed from the Host's
+        own turn state instead.
         """
         self = cast("SessionManager", self)
         task, client = session._prompt_task, session.client
         if client is None or self._session_host_client(session) is None:
             return
-        if task is None or task.done():
-            await self._cancel_adopted_turn(session)
-            return
         with contextlib.suppress(Exception):
-            await client.cancel_prompt()
-        await asyncio.wait([task], timeout=_STOP_SETTLE_SECONDS)
-        if not task.done():
-            log.warning(
-                "Session %s turn did not settle %.0fs after its stop cancel",
-                session.session_id, _STOP_SETTLE_SECONDS,
-            )
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
+            await client.cancel_prompt(force=True)
+        if task is not None and not task.done():
+            await asyncio.wait([task], timeout=_STOP_SETTLE_SECONDS)
+            if not task.done():
+                log.warning(
+                    "Session %s turn did not settle %.0fs after its stop cancel",
+                    session.session_id, _STOP_SETTLE_SECONDS,
+                )
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+        await self._await_adopted_settle(session, client)
 
     async def _hosted_turn_live(self, session: Session) -> bool:
         """Whether an adopted Host may still run a turn this bridge did not start.
@@ -304,7 +312,7 @@ class _SessionLifecycleMixin:
         """
         return await turn_live(cast("SessionManager", self), session)
 
-    async def _cancel_adopted_turn(self, session: Session, *, checked: bool = False) -> None:
+    async def _cancel_adopted_turn(self, session: Session) -> None:
         """Cancel an adopted Host turn and wait (bounded) for the Host to confirm it.
 
         Unconfirmed (no settle in time, or a Host that cannot report its turn
@@ -313,10 +321,22 @@ class _SessionLifecycleMixin:
         """
         self = cast("SessionManager", self)
         client = session.client
-        if client is None or not (checked or await self._hosted_turn_live(session)):
+        if client is None:
             return
         with contextlib.suppress(Exception):
-            await client.cancel_prompt()
+            await client.cancel_prompt(force=True)
+        await self._await_adopted_settle(session, client)
+
+    async def _await_adopted_settle(self, session: Session, client: Any) -> None:
+        """While ``client`` is adopted, poll its Host (bounded) until the turn ends.
+
+        Only a Host with reliable turn tracking reporting no turn clears the
+        mark (:func:`adopted_turn.hosted_turn_state`); anything else leaves
+        the client adopted, and the Host non-reapable.
+        """
+        self = cast("SessionManager", self)
+        if not is_adopted(client) or session.client is not client:
+            return
         hc = self._session_host_client(session)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _STOP_SETTLE_SECONDS
@@ -517,6 +537,7 @@ class _SessionLifecycleMixin:
                 )
                 if not allow_background_recovery:
                     self._clear_disconnected_reattach_retry_state(session_id)
+                    queued_recovery.settle(session)
                 # Release the per-worktree ownership reservation (#2912): a
                 # stopped owned session no longer controls the worktree. It is
                 # committed with the stop, so a replacement launch keeps it.

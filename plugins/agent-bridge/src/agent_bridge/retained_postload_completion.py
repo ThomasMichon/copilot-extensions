@@ -128,6 +128,7 @@ async def complete(
             observed.get("state") != "responsive" or snapshot.get("host_pid") != host.host_pid
             or snapshot.get("child_pid") != host.child_pid or snapshot.get("child_alive") is not True
             or snapshot.get("turn_in_flight") is not False
+            or snapshot.get("turn_tracking_reliable") is not True
         ):
             raise recovery._refuse("Original Host did not authenticate an idle surviving child")
         return cast(dict[str, Any], snapshot)

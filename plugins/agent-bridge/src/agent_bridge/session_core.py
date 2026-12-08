@@ -30,6 +30,7 @@ from .session_manager import (
     log,
 )
 from .transport import SpawnTarget
+from .turn_admission import drop_unsent_turn
 from .session_drain_gate import _SessionDrainGateMixin
 
 if TYPE_CHECKING:
@@ -486,8 +487,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             session = self._sessions.get(sid)
             if session is None or session.client is None:
                 continue
+            drop_unsent_turn(session)
             with contextlib.suppress(Exception):
-                await session.client.cancel_prompt()
+                await session.client.cancel_prompt(force=True)
             if self._host_index is not None:
                 with contextlib.suppress(Exception):
                     self._host_index.set_resume_flag(sid, True)

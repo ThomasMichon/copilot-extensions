@@ -10,6 +10,7 @@ redeploy, drain or cutover stays detach-only and never cancels.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import pytest
 from agent_remote_driver.session_host.client import SessionHostClient
 
 import agent_bridge.adopted_turn as adopted_turn
+import agent_bridge.queued_recovery as queued_recovery
 import agent_bridge.session_lifecycle as lifecycle
 import agent_bridge.session_manager as sm
 from agent_bridge.db import Database
@@ -59,7 +61,7 @@ def _hosted_turn(
         order.append("settled")
         return {"response_text": "", "stop_reason": "cancelled"}
 
-    async def cancel_prompt() -> None:
+    async def cancel_prompt(*, force: bool = False) -> None:
         order.append("cancel")
         if settles:
             cancelled.set()
@@ -215,6 +217,7 @@ class _Host(SessionHostClient):
         super().__init__(MagicMock(), MagicMock())
         self.order, self.turn, self.settles, self.delay = order, turn, settles, delay
         self.inspected = 0
+        self.reliable: bool | None = True  # None: an older Host without the flag
 
     async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
         self.inspected += 1
@@ -222,7 +225,10 @@ class _Host(SessionHostClient):
             await asyncio.sleep(self.delay)
         if self.turn is None:
             return {"state": "unsupported", "reason": "no-inspection-response"}
-        return {"state": "responsive", "snapshot": {"turn_in_flight": self.turn}}
+        snapshot: dict[str, Any] = {"turn_in_flight": self.turn}
+        if self.reliable is not None:
+            snapshot["turn_tracking_reliable"] = self.reliable
+        return {"state": "responsive", "snapshot": snapshot}
 
     async def attach(self, last_acked: int = 0, *, nonce: bytes = b"") -> Any:
         return SimpleNamespace(max_seq=0, child_pid=_CHILD_PID, preference_receipt=None)
@@ -236,7 +242,7 @@ class _Host(SessionHostClient):
     async def close(self) -> None:
         return None
 
-    def cancelled(self) -> None:
+    def cancelled(self, *, force: bool = False) -> None:
         self.order.append("cancel")
         if self.settles and self.turn:
             self.turn = False
@@ -244,7 +250,7 @@ class _Host(SessionHostClient):
 
 async def _adopted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, turn: bool | None,
-    settles: bool = True, ttl: float = 0.0,
+    settles: bool = True, ttl: float = 0.0, on_start: Any = None,
 ) -> tuple[SessionManager, Session, Any, _Host]:
     """A command session a restarted bridge reattached while its Host runs a turn."""
     from agent_bridge.session_host.host_index import HostRecord
@@ -290,7 +296,12 @@ async def _adopted(
 
     def adopt(**kwargs: Any) -> Any:
         client: Any = real(**kwargs)
-        client.start_streams = AsyncMock()
+
+        async def start_streams(*_a: Any, **_kw: Any) -> None:
+            if on_start is not None:
+                await on_start(client)
+
+        client.start_streams = AsyncMock(side_effect=start_streams)
         return client
 
     monkeypatch.setattr(sm, "AcpClient", adopt)
@@ -340,14 +351,15 @@ async def test_an_unconfirmed_adopted_turn_keeps_the_host_non_reapable(
 
 
 @pytest.mark.asyncio
-async def test_a_host_reporting_no_turn_is_stopped_without_a_cancel(
+async def test_a_host_reporting_no_turn_still_gets_the_idempotent_stop_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr, session, _client, host = await _adopted(tmp_path, monkeypatch, turn=False)
 
     await mgr.stop_session("s1")
 
-    assert host.order == ["detach:True"]
+    # No local state decides there is nothing to cancel.
+    assert host.order == ["cancel", "detach:True"]
     assert session.status is SessionStatus.STOPPED
     mgr._db.close()
 
@@ -630,7 +642,8 @@ async def test_a_stop_starting_during_admission_inspection_refuses_the_turn(
     else:
         with pytest.raises(ValueError, match="stopping, not idle"):
             await admission
-    assert ran == [] and session._prompt_task is None and "cancel" not in host.order
+    # The stop's cancel (always sent) never precedes a prompt: none was sent.
+    assert ran == [] and session._prompt_task is None
     assert session.status is SessionStatus.STOPPED and session.turn_count == 1
     # The kick the teardown deferred never resumes the session it stopped.
     await mgr.refresh_host_reapable()
@@ -678,7 +691,7 @@ async def test_a_queue_drain_racing_a_stop_leaves_the_row_queued(
 
     assert ran == [] and session._prompt_task is None
     assert mgr._db.count_pending_prompts("s1") == 1
-    assert session.status is SessionStatus.STOPPED and "cancel" not in host.order
+    assert session.status is SessionStatus.STOPPED
     mgr._db.close()
 
 
@@ -820,8 +833,7 @@ async def test_a_failed_recovery_of_an_exited_host_backs_off_and_keeps_the_promp
     await mgr.refresh_host_reapable()  # inside the backoff: no second attempt
 
     assert resume.await_count == 1
-    assert mgr._disconnected_reattach_failures["s1"] == 1
-    assert mgr._disconnected_reattach_retry_at["s1"] > time.time()
+    assert queued_recovery.owed(session) and not queued_recovery.due(session)
     assert mgr._db.count_pending_prompts("s1") == 1 and session.client is client
     mgr._db.close()
 
@@ -931,3 +943,296 @@ async def test_a_resume_pin_binds_only_the_task_that_set_it() -> None:
         # A task created in the block copies the context, not the pin.
         await asyncio.create_task(resume_check())
     await resume_check()  # unpinned once the block exits
+
+
+# -- review round 7: the send boundary, idle evidence, init binding, retries --
+
+
+class _Conn:
+    """The ACP connection under a real client: records what reaches the agent."""
+
+    def __init__(self, order: list[str]) -> None:
+        self.order, self.cancelled = order, asyncio.Event()
+
+    async def prompt(self, **_kw: Any) -> Any:
+        self.order.append("prompt")
+        await self.cancelled.wait()
+        return SimpleNamespace(stop_reason="cancelled")
+
+    async def cancel(self, **_kw: Any) -> None:
+        self.order.append("cancel")
+        self.cancelled.set()
+
+
+async def _real_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[SessionManager, Session, Any, _Host]:
+    """A reattached session whose real client sends over a recording connection."""
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=False)
+    monkeypatch.setattr(type(client), "is_running", property(lambda _self: True))
+    del client.cancel_prompt  # the real, idempotent ACP cancel
+    client._connection = _Conn(host.order)
+    return mgr, session, client, host
+
+
+_TEARDOWNS = pytest.mark.parametrize(
+    "teardown", ["stop", "interrupt", "acp cancel", "redeploy cancel", "redeploy detach"],
+)
+# Unfenced cancels: they leave the session running, so the turn ends idle.
+_UNFENCED = ("interrupt", "acp cancel", "redeploy cancel")
+
+
+async def _tear_down(mgr: SessionManager, teardown: str) -> None:
+    from agent_bridge.acp_agent import BridgeAgent
+
+    if teardown == "stop":
+        await mgr.stop_session("s1")
+    elif teardown == "interrupt":
+        await mgr.interrupt_turn("s1")
+    elif teardown == "acp cancel":
+        await BridgeAgent(mgr).cancel("s1")
+    elif teardown == "redeploy cancel":
+        mgr._cancel_turns_on_redeploy = True
+        await mgr.graceful_cancel_for_redeploy(settle_timeout=0.1)
+    else:
+        await mgr.stop_session("s1", cancel_turn=False, allow_background_recovery=True)
+
+
+@pytest.mark.asyncio
+@_TEARDOWNS
+async def test_a_teardown_right_after_the_prompt_task_starts_drops_its_unsent_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, teardown: str,
+) -> None:
+    mgr, session, _client, host = await _real_send(tmp_path, monkeypatch)
+
+    await mgr.submit_prompt("s1", "follow-up")  # the task exists; it has not run
+    task = session._prompt_task
+    assert task is not None and "prompt" not in host.order
+    await _tear_down(mgr, teardown)
+    with contextlib.suppress(BaseException):
+        await task
+
+    # Never sent after (or without) the cancel: the turn ends cancelled.
+    assert "prompt" not in host.order
+    if teardown != "redeploy detach":
+        assert "cancel" in host.order
+        turn = mgr._db.get_turn("s1", 1)
+        assert turn is not None and turn["stop_reason"] == "cancelled"
+    assert session.status is (
+        SessionStatus.IDLE if teardown in _UNFENCED else SessionStatus.STOPPED
+    )
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_turn_does_not_close_the_next_turns_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, _client, host = await _real_send(tmp_path, monkeypatch)
+    await mgr.submit_prompt("s1", "dropped")
+    await mgr.interrupt_turn("s1")
+
+    await mgr.submit_prompt("s1", "next")
+    assert session._prompt_task is not None
+    await session._prompt_task
+
+    assert host.order.count("prompt") == 1 and session.status is SessionStatus.IDLE
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_after_the_prompt_was_sent_cancels_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, _client, host = await _real_send(tmp_path, monkeypatch)
+    await mgr.submit_prompt("s1", "follow-up")
+    while "prompt" not in host.order:
+        await asyncio.sleep(0)
+
+    await mgr.stop_session("s1")
+
+    sent = [step for step in host.order if not step.startswith("status:")]
+    assert sent == ["prompt", "cancel", "detach:True"]
+    assert session.status is SessionStatus.STOPPED
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_idle_hosted_stop_still_sends_the_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, client, host = await _real_send(tmp_path, monkeypatch)
+    client.adopted_hosted_turn = False  # no turn this bridge knows of
+    client._prompt_complete = True  # its last local turn completed
+
+    await mgr.stop_session("s1")
+
+    assert host.order == ["cancel", "detach:True"]
+    assert session.status is SessionStatus.STOPPED
+    mgr._db.close()
+
+
+def test_a_send_gate_covers_only_its_turns_own_prompt() -> None:
+    from agent_bridge import turn_admission as gates
+
+    session = SimpleNamespace(session_id="s1", _teardown_epoch=0, _teardowns=0)
+
+    async def turn_then_handoff_brief() -> None:
+        gates.check_send_boundary()  # the turn's own prompt is sent
+        session._teardown_epoch += 1  # a stop after it was sent
+        gates.drop_unsent_turn(session)
+        gates.check_send_boundary()  # a later send from the task is unaffected
+
+    async def handoff_brief() -> None:
+        gates.check_send_boundary()
+
+    async def dropped_turn_then_handoff_brief() -> None:
+        with pytest.raises(gates.PromptSendDropped):
+            gates.check_send_boundary()  # the dropped turn's own prompt
+        # The handoff its settle schedules inherits the context: it still sends.
+        await asyncio.create_task(handoff_brief())
+
+    async def run() -> None:
+        gates.check_send_boundary()  # no committed turn: no gate
+        with gates.send_gate(session, gates.admission_epoch(session)):
+            sent = asyncio.create_task(turn_then_handoff_brief())
+        await sent
+        with gates.send_gate(session, gates.admission_epoch(session)):
+            unsent = asyncio.create_task(turn_then_handoff_brief())
+        gates.drop_unsent_turn(session)
+        with pytest.raises(gates.PromptSendDropped):
+            await unsent
+        with gates.send_gate(session, gates.admission_epoch(session)):
+            dropped = asyncio.create_task(dropped_turn_then_handoff_brief())
+        gates.drop_unsent_turn(session)
+        await dropped
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("turn", "reliable", "state"),
+    [
+        (True, True, True),
+        (True, None, True),
+        (False, True, False),
+        (False, None, None),  # an older Host could have missed a split prompt
+        (False, False, None),  # this Host lost a frame it could not parse
+    ],
+    ids=["busy", "older busy", "idle", "older idle", "lost tracking"],
+)
+def test_only_reliable_turn_tracking_is_idle_evidence(
+    turn: bool, reliable: bool | None, state: bool | None,
+) -> None:
+    host = _Host([], turn=turn)
+    host.reliable = reliable
+
+    assert asyncio.run(adopted_turn.hosted_turn_state(host)) is state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reliable", [True, None], ids=["reliable", "older Host"])
+async def test_an_older_host_reporting_no_turn_keeps_the_adopted_turn_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reliable: bool | None,
+) -> None:
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=False)
+    host.reliable = reliable
+
+    await mgr.refresh_host_reapable()
+
+    assert client.adopted_hosted_turn is (reliable is None)
+    assert mgr._host_reapable(session) is (reliable is not None)
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_permission_during_reattach_initialization_carries_the_native_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    forwarded: list[str] = []
+
+    async def on_permission(session_id: str, *_a: Any) -> Any:
+        forwarded.append(session_id)
+        return MagicMock()
+
+    async def permission_during_init(client: Any) -> None:
+        client._on_permission = on_permission
+        await client._handle_permission_request([], SimpleNamespace(title="tool"))
+
+    await _adopted(tmp_path, monkeypatch, turn=True, on_start=permission_during_init)
+
+    assert forwarded == ["native-1"]
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_queue_recovery_stays_owed_until_it_delivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import hosting_policy
+
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=None)
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
+    _host_exited(mgr, monkeypatch, client)
+    launch = AsyncMock(side_effect=RuntimeError("spawn failed"))
+    monkeypatch.setattr(mgr, "_resume_via_new_remote_host", launch)
+    now = [time.time()]
+    monkeypatch.setattr(queued_recovery, "_now", lambda: now[0])
+
+    await mgr.refresh_host_reapable()  # the real resume ladder fails
+
+    # Exhausted: STOPPED with no client at all -- not mistaken for a recovery.
+    assert session.client is None and session.status is SessionStatus.STOPPED
+    assert queued_recovery.owed(session) and not queued_recovery.due(session)
+    assert mgr._db.count_pending_prompts("s1") == 1
+    owed_state = queued_recovery.state(session)
+    assert owed_state is not None
+    first, (_, retry_at) = launch.await_count, owed_state
+    first_backoff = retry_at - now[0]
+    assert first > 0  # the real ladder ran and failed
+    await mgr.refresh_host_reapable()  # inside the backoff: no new attempt
+    assert launch.await_count == first
+
+    now[0] = retry_at
+    await mgr.refresh_host_reapable()  # due: retried, failed again, backs off longer
+    assert launch.await_count == 2 * first and session.client is None
+    owed_state = queued_recovery.state(session)
+    assert owed_state is not None
+    failures, retry_at = owed_state
+    assert failures == 2 and retry_at - now[0] > first_backoff
+    assert mgr._db.count_pending_prompts("s1") == 1
+
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    ran = _record_prompts(mgr, monkeypatch)
+    owed_state = queued_recovery.state(session)
+    assert owed_state is not None
+    now[0] = owed_state[1]
+    await mgr.refresh_host_reapable()
+    assert session._prompt_task is not None
+    await session._prompt_task
+
+    assert resumed == ["s1"] and ran == ["queued follow-up"]
+    assert not queued_recovery.owed(session) and mgr._db.count_pending_prompts("s1") == 0
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_stop_retires_an_owed_queue_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
+    mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
+    _host_exited(mgr, monkeypatch, client)
+    monkeypatch.setattr(mgr, "resume_session", AsyncMock(side_effect=RuntimeError("down")))
+    await mgr.refresh_host_reapable()
+    assert queued_recovery.owed(session)
+
+    await mgr.stop_session("s1")
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    monkeypatch.setattr(queued_recovery, "_now", lambda: time.time() + 3_600)
+    await mgr.refresh_host_reapable()
+
+    assert not queued_recovery.owed(session) and resumed == []
+    assert session.status is SessionStatus.STOPPED
+    mgr._db.close()

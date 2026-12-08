@@ -1,0 +1,25 @@
+{
+  "comment": "Session Host turn tracking reassembles fragmented ACP frames and reports whether it is reliable; the bridge treats a Host without reliable tracking as busy, always sends the cancel on an explicit hosted stop, and drops a prompt that was not yet sent when a stop or cancel arrives.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

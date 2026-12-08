@@ -5124,7 +5124,7 @@ class TestReconcileWedged:
                 "stop_reason": "cancelled", "error": None,
             }
 
-        async def _cancel() -> None:
+        async def _cancel(*, force: bool = False) -> None:
             cancelled.set()
 
         cast(Any, session.client).send_prompt = AsyncMock(side_effect=_blocking_prompt)
@@ -5196,7 +5196,7 @@ class TestReconcileWedged:
 
         cast(Any, session.client).send_prompt = AsyncMock(side_effect=_blocking_prompt)
         cast(Any, session.client).cancel_prompt = AsyncMock(
-            side_effect=lambda: cancelled.set()
+            side_effect=lambda **_kw: cancelled.set()
         )
 
         # A completed prior turn left the stall clock ancient; then a long idle
@@ -5250,7 +5250,7 @@ class TestInterruptTurn:
                 "stop_reason": "cancelled", "error": None,
             }
 
-        async def _cancel() -> None:
+        async def _cancel(*, force: bool = False) -> None:
             cancelled.set()
 
         cast(Any, session.client).send_prompt = AsyncMock(side_effect=_blocking_prompt)

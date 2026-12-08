@@ -7,10 +7,12 @@ resume), queued delivery, resync, an explicit stop and the heartbeat -- goes
 through :func:`turn_live`, which counts a Host that cannot answer (no
 inspection support, unreachable, timed out, invalid) as still running: a
 prompt queues behind it, a resync refuses it and it stays non-reapable. Only
-a Host reporting no turn in flight clears the mark. A client whose transport
-dropped is not inspected by prompt admission at all: the prompt first drives
-the session's fenced recovery, then asks the recovered Host. Unknown stays
-live only while the launch is unresolved (:func:`host_gone`).
+a Host reporting no turn in flight, with reliable turn tracking, clears the
+mark; an older Host without that capability stays unknown, so live. A client
+whose transport dropped is not inspected by prompt admission at all: the
+prompt first drives the session's fenced recovery, then asks the recovered
+Host. Unknown stays live only while the launch is unresolved
+(:func:`host_gone`).
 
 A Host that could not answer is not asked again until its backoff expires
 (kept on the client, so per launch and endpoint), and the heartbeat inspects
@@ -91,8 +93,15 @@ async def hosted_turn_state(hc: Any) -> bool | None:
         return None
     if observed.get("state") != "responsive":
         return None
-    value = (observed.get("snapshot") or {}).get("turn_in_flight")
-    return value if isinstance(value, bool) else None
+    snapshot = observed.get("snapshot") or {}
+    value = snapshot.get("turn_in_flight")
+    if value is True:
+        return True
+    # "No turn" is evidence only from a Host whose tracking is reliable; an
+    # older Host could have missed a prompt split across relay chunks.
+    if value is False and snapshot.get("turn_tracking_reliable") is True:
+        return False
+    return None
 
 
 async def host_gone(manager: SessionManager, session: Session) -> bool:
