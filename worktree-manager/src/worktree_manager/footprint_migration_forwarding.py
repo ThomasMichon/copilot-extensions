@@ -29,6 +29,8 @@ from typing import Any
 
 from . import footprint_follow as follow
 from . import footprint_migration_copy as copying
+from . import footprint_migration_services as services
+from . import footprint_migration_state as states
 
 APP = "agent-worktrees"
 NAMES = ("resolve-runtime.ps1", "resolve-runtime.sh")
@@ -258,12 +260,86 @@ def problems(home: Path) -> list[dict[str, Any]]:
 # python that would write the outgoing roots while the copy runs). The .cmd
 # front door runs the .ps1 beside it.
 FRONT_DOORS = (("agent-worktrees", b"AW_FENCED"), ("agent-worktrees.ps1", b"AwFenced"))
+# A rollback also puts the recorded .cmd back: the app footprint's .cmd runs its
+# slot directly, while the legacy one runs the fence-aware .ps1 beside it.
+_PUBLISHED = {**{name: marker for name, marker in FRONT_DOORS}, "agent-worktrees.cmd": b""}
+# Every launcher an app-footprint activation writes; one the apply did not
+# record has no fence-aware legacy counterpart and is moved aside instead.
+_ACTIVATED = ("agent-worktrees", "agent-worktrees.sh", "agent-worktrees.ps1", "agent-worktrees.cmd")
+FRONT_DOOR_RECORD = "front-doors.json"
 
 
-def front_door_refusals(home: Path) -> list[dict[str, Any]]:
-    """Read-only: refuse while an installed front door would not honor the fence."""
+def _launchers(home: Path, migration_id: str) -> Path:
+    return states.migration_dir(home, migration_id) / "launchers"
+
+
+def _bin_sibling(home: Path, link: str) -> str | None:
+    """The ``~/.local/bin`` name a launcher symlink targets, if it stays in that directory."""
+    directory = services.bin_dir(home)
+    target = Path(link) if Path(link).is_absolute() else directory / link
+    same = os.path.normcase(os.path.abspath(target.parent)) == os.path.normcase(
+        os.path.abspath(directory))
+    return target.name.casefold() if same else None
+
+
+def _recorded_front_doors(home: Path, applied_id: str) -> list[tuple[dict[str, Any], bytes]] | None:
+    """The applied migration's recorded AW front doors, with the bytes each runs.
+
+    ``None`` when the apply recorded no launcher snapshot covering
+    agent-worktrees (activation then never replaced its doors, so the installed
+    ones stay authoritative); an empty list when the covering snapshot found no
+    AW front doors. A door symlinked to a recorded
+    sibling (``agent-worktrees -> agent-worktrees.sh``) runs that sibling's
+    recorded bytes, since activation replaced the installed one; the sibling
+    comes first so it is published before the link that needs it.
+    """
+    snapshot = _launchers(home, applied_id)
+    record = services.read_snapshot(snapshot)
+    if record is None:
+        return None
+    if "agent-worktrees" not in {str(name).casefold() for name in record.get("commands", [])}:
+        return None
+    rows = {str(row["name"]).casefold(): row for row in record["files"]}
+    needed: dict[str, dict[str, Any]] = {}
+
+    def content(row: dict[str, Any], hops: int = 0) -> bytes:
+        if "link" not in row:
+            return services._blob(snapshot, row)
+        sibling = _bin_sibling(home, str(row["link"]))
+        if sibling is not None and sibling in rows and hops < len(rows):
+            needed[sibling] = rows[sibling]
+            return content(rows[sibling], hops + 1)
+        # Any other link points into the legacy bin, which the migration never moves.
+        return (services.bin_dir(home) / str(row["link"])).read_bytes()
+
+    doors = [(row, content(row)) for name, row in rows.items() if name in _PUBLISHED]
+    siblings = [(row, content(row)) for name, row in needed.items() if name not in _PUBLISHED]
+    return siblings + doors
+
+
+def front_door_refusals(home: Path, applied_id: str | None = None) -> list[dict[str, Any]]:
+    """Read-only: refuse while a front door the copy window runs would not honor the fence.
+
+    A rollback (``applied_id``) first publishes that apply's recorded legacy doors
+    (the installed ones are the app footprint's, which never consult a resolver),
+    so those recorded doors are what it checks.
+    """
     stale: list[str] = []
-    for name, marker in FRONT_DOORS:
+    snapshot = False
+    if applied_id is not None:
+        try:
+            doors = _recorded_front_doors(home, applied_id)
+            snapshot = doors is not None
+            for row, data in doors or ():
+                name = str(row["name"])
+                if _PUBLISHED.get(name.casefold(), b"") not in data:
+                    stale.append(str(services.bin_dir(home) / name))
+        except (OSError, ValueError, KeyError) as error:
+            stale = [f"{_launchers(home, applied_id)}: {type(error).__name__}: {error}"]
+            snapshot = True
+    # With a snapshot covering agent-worktrees, even one that found no doors,
+    # every installed variant is replaced or moved aside before the fence.
+    for name, marker in [] if snapshot else FRONT_DOORS:
         path = home / ".local" / "bin" / name
         try:
             data = path.read_bytes()
@@ -280,3 +356,146 @@ def front_door_refusals(home: Path) -> list[dict[str, Any]]:
         "advice": "update agent-worktrees so its installed front doors honor the "
         "migration's write fence, then plan again",
     }]
+
+
+def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[str, Any]:
+    """Before a rollback's fence: put the applied migration's recorded AW front doors back.
+
+    The app footprint's front doors run its runtime directly and never wait at
+    the fence, so a CLI call during the copy back could write state the copy
+    has already passed. The legacy doors call the forwarded legacy resolvers,
+    which wait at the fence and otherwise run the selected footprint. The
+    replaced doors are kept in the rollback's folder; its switch installs the
+    same legacy launchers anyway, and a rollback that ends with the app
+    footprint still selected puts them back (``restore_front_doors``). A
+    launcher activation wrote that the apply never recorded (such as
+    ``agent-worktrees.sh``) has no fence-aware counterpart, so it is moved
+    aside with the same backup.
+    """
+    folder = states.migration_dir(home, migration_id)
+    entries: list[dict[str, Any]] = []
+    pending: list[tuple[Path, bytes, dict[str, Any]]] = []
+    removed: list[Path] = []
+
+    def keep(name: str) -> dict[str, Any]:
+        target = services.bin_dir(home) / name
+        entry: dict[str, Any] = {"name": name, "path": str(target)}
+        if target.is_symlink():
+            entry["link"] = os.readlink(target)
+        else:
+            try:
+                previous = target.read_bytes()
+            except FileNotFoundError:
+                return entry
+            backup = folder / "front-doors" / name
+            copying.write_private(backup, previous)
+            entry.update(previous=hashlib.sha256(previous).hexdigest(), backup=str(backup),
+                         mode=stat.S_IMODE(target.stat().st_mode))
+        entry["present"] = True
+        return entry
+
+    doors = _recorded_front_doors(home, applied_id)
+    if doors is None:
+        return {"published": [], "removed": []}
+    for row, data in doors:
+        if _PUBLISHED.get(str(row["name"]).casefold(), b"") not in data:
+            raise ForwardingError("front-door-not-fence-aware", str(row["name"]))
+    recorded = {str(row["name"]).casefold() for row, _data in doors}
+    for row, data in doors:
+        target = services.bin_dir(home) / str(row["name"])
+        entry = keep(str(row["name"]))
+        entries.append(entry)
+        previous = None if "backup" not in entry else Path(entry["backup"]).read_bytes()
+        if "link" in row:
+            if not (target.is_symlink() and os.readlink(target) == str(row["link"])):
+                pending.append((target, b"", row))
+        elif previous != data or target.is_symlink():
+            pending.append((target, data, row))
+    for name in _ACTIVATED:
+        target = services.bin_dir(home) / name
+        if name.casefold() in recorded or not (target.is_symlink() or target.exists()):
+            continue
+        entries.append({**keep(name), "removed": True})
+        removed.append(target)
+    if not entries:
+        return {"published": [], "removed": []}
+    # Journaled before anything is replaced.
+    record = {"schema": SCHEMA, "version": 1, "source": applied_id, "entries": entries}
+    copying.write_json_private(folder / FRONT_DOOR_RECORD, record)
+    for target, data, row in pending:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if "link" in row:
+            staged = target.with_name(f".{target.name}.{os.getpid()}.link")
+            staged.unlink(missing_ok=True)
+            os.symlink(str(row["link"]), staged)
+            os.replace(staged, target)
+            continue
+        if target.is_symlink():
+            target.unlink()
+        _replace(target, data)
+        if os.name != "nt" and "mode" in row:
+            os.chmod(target, int(row["mode"]))
+    for target in removed:
+        target.unlink()
+    return {
+        "published": [str(target.name) for target, _, _ in pending],
+        "removed": [target.name for target in removed],
+    }
+
+
+def restore_front_doors(home: Path, migration_id: str) -> dict[str, Any] | None:
+    """A rollback that ends with the app footprint selected puts its doors back.
+
+    ``publish_front_doors`` replaced or moved aside the app footprint's own doors;
+    left alone, a stop before the switch would leave the selected footprint
+    reachable only through the legacy doors, or through none when the applied
+    snapshot recorded no AW doors at all. ``None`` when nothing was published.
+    """
+    record_path = states.migration_dir(home, migration_id) / FRONT_DOOR_RECORD
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    restored: list[str] = []
+    for entry in record["entries"]:
+        target = Path(str(entry["path"]))
+        if "link" in entry:
+            if not (target.is_symlink() and os.readlink(target) == str(entry["link"])):
+                staged = target.with_name(f".{target.name}.{os.getpid()}.link")
+                staged.unlink(missing_ok=True)
+                os.symlink(str(entry["link"]), staged)
+                os.replace(staged, target)
+                restored.append(target.name)
+        elif "backup" in entry:
+            data = Path(str(entry["backup"])).read_bytes()
+            if target.is_symlink() or not target.is_file() or target.read_bytes() != data:
+                if target.is_symlink():
+                    target.unlink()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _replace(target, data)
+                if os.name != "nt" and "mode" in entry:
+                    os.chmod(target, int(entry["mode"]))
+                restored.append(target.name)
+        elif target.is_symlink() or target.exists():
+            # Absent before the rollback: only the legacy door published here.
+            target.unlink()
+            restored.append(target.name)
+    return {"restored": restored}
+
+
+def report_unforward(result: dict[str, Any], folders: list[Path]) -> None:
+    """Restore forwarded resolvers; a failure is reported and never undoes the outcome."""
+    try:
+        result["unforward"] = restore(folders)
+    except Exception as error:  # noqa: BLE001 - sessions keep the follow-aware resolver
+        result["unforwardError"] = f"{type(error).__name__}: {error}"
+
+
+def report_restored_doors(result: dict[str, Any], home: Path, migration_id: str) -> None:
+    """``restore_front_doors`` before services resume; a failure is reported, never raised."""
+    try:
+        doors = restore_front_doors(home, migration_id)
+        if doors is not None:
+            result["frontDoors"] = doors
+    except Exception as error:  # noqa: BLE001 - resume and release still follow
+        result["frontDoorsError"] = f"{type(error).__name__}: {error}"

@@ -358,26 +358,50 @@ def _legacy_worktrees_selection(
     return ([
         sys.executable, "-I", "-X", "utf8", "-m",
         "agent_bridge.worktree_owner_launch", str(own_root),
-    ], Path.home() / ".agent-worktrees", Path(runtime[0]))  # marketplace-isolation: allow legacy-compatibility
+    ], _legacy_worktrees_owner_root(own_root), Path(runtime[0]))
+
+
+def _native_worktrees_peer(own_root: Path) -> Path | None:
+    """The Worktrees owner beside a context-free legacy or application-footprint bridge."""
+    from .install_paths import uses_legacy_install_dir
+
+    if uses_legacy_install_dir(own_root):
+        return Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
+    # The application footprint keeps sibling roots: <suite>/apps/<application>.
+    if own_root.name == "agent-bridge" and own_root.parent.name == "apps":
+        return own_root.parent / "agent-worktrees"
+    return None
 
 
 def _legacy_worktrees_owner_root(own_root: Path) -> Path:
-    from .install_paths import uses_legacy_install_dir
-
-    if not uses_legacy_install_dir(own_root):
+    root = _native_worktrees_peer(own_root)
+    if root is None:
         raise _peer_launch.ContextRefused("non-legacy bridge requires an installation context")
-    root = Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
     tombstone = root / ".installation-ownership.json"
     if tombstone.exists() or tombstone.is_symlink():
         raise _peer_launch.ContextRefused("legacy worktree owner has installation-cell ownership")
     return root
 
 
+def _runtime_resolver(own_root: Path) -> Path | None:
+    """The installed resolver: payload scripts, else the slot's retained SDK."""
+    resolver = own_root / "scripts" / "versioned_runtime.py"
+    if resolver.is_file():
+        return resolver
+    slot = Path(sys.prefix)
+    if slot.name == ".venv":
+        slot = slot.parent
+    retained = slot / ".runtime-bootstrap" / "versioned_runtime.py"
+    if retained.is_file() and not retained.is_symlink() and own_root.parent.name == "apps":
+        return retained
+    return None
+
+
 def _legacy_worktrees_runtime_prefix(own_root: Path) -> list[str] | None:
     """Use the installed resolver, not an interactive shell's executable search."""
     root = _legacy_worktrees_owner_root(own_root)
-    resolver = own_root / "scripts" / "versioned_runtime.py"
-    if not resolver.is_file():
+    resolver = _runtime_resolver(own_root)
+    if resolver is None:
         return None
     with _legacy_runtime_lock:
         key = resolver.resolve()
