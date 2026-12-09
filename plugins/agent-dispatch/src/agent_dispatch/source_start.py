@@ -20,6 +20,8 @@ import uuid
 from . import __version__
 from .install_paths import install_dir
 
+DEFER_SUPERVISOR_ENV = "AGENT_DISPATCH_DEFER_SUPERVISOR"
+
 
 class MasterProfileBinding(Protocol):
     path: Path
@@ -836,12 +838,15 @@ def command(args: argparse.Namespace) -> int:
     prepare_scheduled_launchers(root, create=policy["windows_scheduled_task"] == "enabled")
     if policy["windows_scheduled_task"] in {"enabled", "absent"}:
         policy = windows_policy(root, reconcile=True, observe_supervisor=False, include_primary=True)
+    # A footprint switch defers supervisors until it commits: they start autonomous
+    # sessions that undoing a failed switch could not stop.
+    supervise = policy["start_supervisor"] and os.environ.get(DEFER_SUPERVISOR_ENV) != "1"
     captured = capture_service_environment(root)
     previous = dict(os.environ)
     try:
         os.environ.update(captured)
         plan = None
-        if policy["start_supervisor"]:
+        if supervise:
             primary_enabled = policy["primary_start_supervisor"]
             plan = supervisor_plan(root) if primary_enabled else supervisor_plan(root, profiles_only=True)
         result = 0
@@ -854,7 +859,7 @@ def command(args: argparse.Namespace) -> int:
             )
         if result != 0:
             return result
-        if policy["start_supervisor"]:
+        if supervise:
             ensure_supervisor(root, plan=plan, pending_on_timeout=True)
         return 0
     finally:

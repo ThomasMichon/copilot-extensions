@@ -7,9 +7,12 @@ launcher's declared stop verb; other holders are named operator steps that the
 drain waits for. Switch snapshots the launchers, activates the staged
 applications (setup rewrites the launchers, and Manager activation retires the
 outgoing Manager daemon) and starts the stopped services through the incoming
-launchers. A rollback restores the launchers the applied migration recorded,
-ensures the legacy Manager daemon, retires the app-footprint one and starts the
-services, plus any a kept failure of that migration left stopped. Undo after a
+launchers. Activation defers dispatch supervisors and the Bridge daemon, which
+undoing a failed switch could not stop, and stage refuses a footprint whose
+applications would not defer them. A rollback restores the launchers the
+applied migration recorded, ensures the legacy Manager daemon, retires the
+app-footprint one and starts the services, plus any a kept failure of that
+migration left stopped. Undo after a
 failed switch stops what the switch started and puts the outgoing launchers back
 while the incoming side is still selected, so a failure there keeps the incoming
 footprint whole; once the selector is back, the Manager daemon is handed back
@@ -46,6 +49,10 @@ STAGE_DEADLINE_S = 7000.0
 SERVICE_TIMEOUT_S = 300.0
 _NOT_RUNNING = {"agent-vault": 1}
 _TIMED_OUT, _UNLAUNCHABLE = 124, 127
+DEFERRED = (
+    "activation started no dispatch supervisor or Bridge daemon: start the supervisor again "
+    "after the migration; the Bridge daemon starts on its first use"
+)
 
 Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
 Retire = Callable[[Path], dict[str, Any]]
@@ -163,12 +170,30 @@ class RealFootprints:
         saved = dict(os.environ)
         os.environ.clear()
         os.environ.update(services.scrubbed_environment(saved))
+        if not stage:
+            os.environ.update(lifecycle.ACTIVATION_DEFERRALS)
         try:
             with _output_to(log):
                 application_footprints.install(applications, stage=stage, deadline=deadline)
         finally:
             os.environ.clear()
             os.environ.update(saved)
+
+
+def _staged_refusals(footprint: Path, apps: list[str]) -> list[dict[str, Any]]:
+    refusals: list[dict[str, Any]] = []
+    gated = lifecycle.staged_gaps(footprint, apps)
+    if gated:
+        refusals.append({"step": "stage", "reason": "maintenance-admission-unsupported",
+                         "apps": gated})
+    undeferred = lifecycle.deferral_gaps(footprint, apps)
+    if undeferred:
+        refusals.append({
+            "step": "stage", "reason": "activation-deferral-unsupported", "apps": undeferred,
+            "detail": "activating these would start writers that undoing a failed switch "
+            "cannot stop; stage a footprint whose applications defer them",
+        })
+    return refusals
 
 
 @contextlib.contextmanager
@@ -306,10 +331,7 @@ class ReceiverSteps:
                     planned, problems = [], [{"step": "stage", "reason": "stage-footprint-invalid",
                                               "detail": f"{type(error).__name__}: {error}"}]
                 refusals += problems
-                gated = lifecycle.staged_gaps(self.footprint, [app.name for app in planned])
-                if gated:
-                    refusals.append({"step": "stage", "reason": "maintenance-admission-unsupported",
-                                     "apps": gated})
+                refusals += _staged_refusals(self.footprint, [app.name for app in planned])
         else:
             applied = states.latest_applied(home)
             if applied is not None:
@@ -469,10 +491,7 @@ class ReceiverSteps:
             footprint = self.footprints.produce(home, output.absolute(), deadline)
             self.footprint = footprint
         planned, refusals = self._selection(home, footprint)
-        gated = lifecycle.staged_gaps(footprint, [app.name for app in planned])
-        if gated:
-            refusals.append({"step": "stage", "reason": "maintenance-admission-unsupported",
-                             "apps": gated})
+        refusals += _staged_refusals(footprint, [app.name for app in planned])
         if refusals:
             raise RuntimeError(f"stage refused: {json.dumps(refusals)}")
         self.apps = planned
@@ -555,7 +574,7 @@ class ReceiverSteps:
                 self.footprint, states.suite_root(home) / "apps", names, stage=False,
                 deadline=time.monotonic() + self.stage_deadline, log=self._setup_log(context),
             )
-            result: dict[str, Any] = {"activated": list(names)}
+            result: dict[str, Any] = {"activated": list(names), "deferred": DEFERRED}
         else:
             applied = states.latest_applied(home)
             if applied is None:

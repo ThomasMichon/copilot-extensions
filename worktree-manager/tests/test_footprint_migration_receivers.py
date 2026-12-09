@@ -1589,6 +1589,90 @@ def test_setup_runs_without_the_hosting_sessions_pinned_roots(
     assert os.environ["WORKTREE_MANAGER_ROOT"] == str(home / ".worktree-manager")
 
 
+def test_activation_defers_what_undoing_a_failed_switch_cannot_stop(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in lifecycle.ACTIVATION_DEFERRALS:
+        monkeypatch.delenv(variable, raising=False)
+    seen: dict[bool, dict[str, str | None]] = {}
+    monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_k: ["planned"])
+
+    def install(applications: list[str], *, stage: bool, deadline: float) -> None:
+        seen[stage] = {variable: os.environ.get(variable)
+                       for variable in lifecycle.ACTIVATION_DEFERRALS}
+
+    monkeypatch.setattr(application_footprints, "install", install)
+
+    for stage in (True, False):
+        receivers.RealFootprints().install(
+            home / "footprint", home / "apps", ("agent-dispatch",), stage=stage, deadline=1.0,
+        )
+
+    assert set(lifecycle.ACTIVATION_DEFERRALS) == {
+        "AGENT_DISPATCH_DEFER_SUPERVISOR", "AGENT_BRIDGE_NO_ENSURE",
+    }
+    assert seen[False] == dict.fromkeys(lifecycle.ACTIVATION_DEFERRALS, "1")
+    assert seen[True] == dict.fromkeys(lifecycle.ACTIVATION_DEFERRALS)
+    assert not set(lifecycle.ACTIVATION_DEFERRALS) & set(os.environ)
+
+
+def staged_start(source: Path, *, deferring: bool) -> str:
+    """Give a staged dispatch a wheel whose activation start does (or not) defer."""
+    wheel = source / "wheels" / "agent_dispatch-0.3.0-py3-none-any.whl"
+    wheel.parent.mkdir(parents=True, exist_ok=True)
+    body = 'os.environ.get("AGENT_DISPATCH_DEFER_SUPERVISOR")\n' if deferring else "start()\n"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("agent_dispatch/source_start.py", body)
+    return f"{wheel}!agent_dispatch/source_start.py"
+
+
+def test_stage_refuses_a_footprint_whose_activation_would_start_supervisors(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    undeferred: list[str] = []
+
+    class Producing(FakeFootprints):
+        def produce(self, home: Path, output: Path, deadline: float) -> Path:
+            undeferred.append(staged_start(output / "apps" / "agent-dispatch", deferring=False))
+            return super().produce(home, output, deadline)
+
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+
+    result = run(migration.apply, home, world.steps(Producing(home, DISPATCH)),
+                 enumerator=world.enumerate)
+
+    assert result["outcome"] != "applied", result
+    error = result["error"]
+    assert error.startswith("RuntimeError: stage refused")
+    assert "activation-deferral-unsupported" in error
+    assert json.dumps(undeferred[0])[1:-1] in error
+    assert world.verbs == [] and world.side("agent-dispatch") == "legacy"
+    assert migration.read_selector(home) == "legacy"
+
+
+def test_plan_refuses_a_prepared_footprint_whose_activation_would_start_supervisors(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    footprint = home.parent / "footprint"
+    member = staged_start(footprint / "apps" / "agent-dispatch", deferring=False)
+    world = World(home)
+    steps = world.steps(FakeFootprints(home, DISPATCH), footprint)
+
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+
+    refusal = next(
+        r for r in report["refusals"] if r["reason"] == "activation-deferral-unsupported"
+    )
+    assert refusal["apps"] == {"agent-dispatch": [member]}
+
+    staged_start(footprint / "apps" / "agent-dispatch", deferring=True)
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+    assert "activation-deferral-unsupported" not in reasons(report)
+
+
 def test_an_empty_install_request_never_plans_every_published_application(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
