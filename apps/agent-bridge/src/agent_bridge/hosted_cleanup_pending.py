@@ -24,6 +24,7 @@ settled), as does an unreadable entry.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -37,6 +38,14 @@ from typing import Any
 
 from single_instance_lease import AlreadyRunningError, SingleInstance
 
+from .session_host.index_writer import (
+    LedgerJob,
+    acquire_by,
+    critical_section,
+    lock_deadline,
+    run_index_job,
+    warn_if_on_loop,
+)
 from .session_host.spawner import RemoteSpawnCleanupPendingError
 
 _POLL_S = 0.05
@@ -105,16 +114,24 @@ def _read(path: Path) -> dict[str, Any] | None:
 def _exclusive() -> Iterator[None]:
     """Hold the ledger across this process's threads and every bridge process.
 
-    Raises :class:`HostedLedgerBusyError` when another process keeps the lock
-    past the bound; callers treat that as pending.
+    Raises :class:`HostedLedgerBusyError` when another thread or process
+    keeps the lock past the bound; callers treat that as pending. The
+    process gate and the lease share that one bound, which for an index
+    writer job starts at its submission
+    (:func:`~.session_host.index_writer.lock_deadline`), so a job queued past
+    it is refused before it creates anything. An async caller runs it on the
+    index writer (:func:`require_settled_async`).
     """
-    with _LOCK:
+    warn_if_on_loop("Hosted cleanup ledger")
+    deadline = lock_deadline(_LEASE_TIMEOUT_S)
+    if not acquire_by(_LOCK, deadline):
+        raise HostedLedgerBusyError()
+    try:
         directory = _directory()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lease = SingleInstance(
             directory, service="agent-bridge-hosted-cleanup-pending", lock_name=_LEASE_NAME,
         )
-        deadline = time.monotonic() + _LEASE_TIMEOUT_S
         while True:
             try:
                 lease.acquire()
@@ -124,9 +141,12 @@ def _exclusive() -> Iterator[None]:
                     raise HostedLedgerBusyError() from exc
                 time.sleep(_LEASE_POLL_S)
         try:
-            yield
+            with critical_section():
+                yield
         finally:
             lease.release()
+    finally:
+        _LOCK.release()
 
 
 def _write(path: Path, entry: dict[str, Any]) -> None:
@@ -326,8 +346,46 @@ def _sweep(session_id: str) -> None:
 def require_settled(session_id: str) -> None:
     """Refuse a launch while a previous one's processes may still be running.
 
-    Blocking (bounded by the exit grace); call it off the event loop.
+    Blocking (bounded by the exit grace); an async caller uses
+    :func:`require_settled_async`.
     """
     _sweep(session_id)
     if not settled(session_id):
         raise HostedCleanupPendingError()
+
+
+def settle_step(session_id: str) -> tuple[bool, bool]:
+    """One settle pass of the session's entries, for the index writer."""
+    return _settle_once(session_id)
+
+
+def sweep_step(session_id: str) -> None:
+    """One sweep of every other session's settled entries, for the index writer."""
+    _sweep(session_id)
+
+
+async def require_settled_async(session_id: str) -> None:
+    """:func:`require_settled` with each ledger step on the index writer.
+
+    The same sweep, grace and polling; only the waits between steps are
+    the event loop's, so neither the loop nor the writer is held for the
+    grace.
+    """
+    from .hosted_transport_launch import _REAP_GRACE_S, ELEVATED_EXIT_GRACE_S
+
+    what = f"Hosted cleanup ledger for {session_id}"
+    await run_index_job(LedgerJob("sweep", session_id), what)
+    deadline: float | None = None
+    while True:
+        try:
+            done, elevated = await run_index_job(LedgerJob("settle", session_id), what)
+        except (OSError, ValueError):
+            raise HostedCleanupPendingError() from None
+        if done:
+            return
+        if deadline is None:
+            grace = ELEVATED_EXIT_GRACE_S if elevated else _REAP_GRACE_S
+            deadline = time.monotonic() + grace
+        if time.monotonic() >= deadline:
+            raise HostedCleanupPendingError()
+        await asyncio.sleep(_POLL_S)
