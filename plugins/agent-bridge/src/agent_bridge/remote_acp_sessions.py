@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from .events import EventLog
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .remote_acp_config import REMOTE_ACP_VERSION, RemoteAcpTarget
 from .remote_acp_transport import RemoteTransportError
+from .session_state import publish
 from .transport import SpawnTarget
 from . import remote_relationships as relationships
 from .relationship_authority import canonical_owner, RelationshipRefused, RelationshipUnknown
 if TYPE_CHECKING:
-    from .models import StartSessionRequest
+    from .session_start_models import StartSessionRequest
     from .session_manager import Session, SessionManager
 
 
@@ -52,12 +53,13 @@ async def connect_remote_session(
     manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
     try:
         if caller_owner_ref is not None or session is not None and relationships.owned(session):
-            owner = canonical_owner(
-                caller_owner_ref if caller_owner_ref is not None else session.target.caller_owner_ref,
-            )
+            owner = canonical_owner(cast(str, (
+                caller_owner_ref if caller_owner_ref is not None
+                else cast("Session", session).target.caller_owner_ref
+            )))
             lock = getattr(manager, "_remote_relationship_lock", None)
             if lock is None:
-                lock = manager._remote_relationship_lock = asyncio.Lock()
+                lock = cast(Any, manager)._remote_relationship_lock = asyncio.Lock()
             async with lock:
                 return await _attach_remote_session(
                     manager, name, cwd=cwd, caller_id=caller_id, caller_session_id=caller_session_id,
@@ -202,8 +204,9 @@ async def _attach_remote_session(
         session.event_log = EventLog(db=manager._db, session_id=session.session_id)
         if relationships.owned(session):
             manager._db.create_relationship(
-                session.session_id, caller_owner_ref, relationships.binding(session), remote_session_id,
-                name=name, agent_name=session.agent_name, caller_id=caller_id,
+                session.session_id, cast(str, caller_owner_ref), relationships.binding(session),
+                remote_session_id, name=name, agent_name=cast(str, session.agent_name),
+                caller_id=caller_id,
                 caller_session_id=caller_session_id, target_json=target.to_json(),
             )
         else:
@@ -225,7 +228,15 @@ async def _attach_remote_session(
     return await _connect_remote_client(manager, session, spec, cwd, remote_session_id, auth_factory)
 
 
-async def _connect_remote_client(manager, session, spec, cwd, remote_session_id, auth_factory):
+def _event_log(session: Session) -> EventLog:
+    """Admission gives a remote session its log before any client can emit."""
+    return cast(EventLog, session.event_log)
+
+
+async def _connect_remote_client(
+    manager: SessionManager, session: Session, spec: RemoteAcpTarget, cwd: str,
+    remote_session_id: str | None, auth_factory: Any,
+) -> Session:
     manager._set_background_recovery_enabled(session, False)
     previous = session.client
     transport = getattr(previous, "_remote_transport", None)
@@ -240,15 +251,15 @@ async def _connect_remote_client(manager, session, spec, cwd, remote_session_id,
         if not relationships.client_quiescent(previous):
             raise RelationshipUnknown("Managed remote transport teardown remains pending")
         previous = None
-    def on_event(kind: str, data: dict) -> None:
+    def on_event(kind: str, data: dict[str, Any]) -> None:
         if session.client is not client or manager._sessions.get(session.session_id) is not session:
             return
         replay = client._loading_session
         if client.acp_session_id:
-            session.event_log.set_telemetry_identity(acp_session_id=client.acp_session_id)
+            _event_log(session).set_telemetry_identity(acp_session_id=client.acp_session_id)
         if replay:
             data = {**data, "history_replay": True}
-        session.event_log.append(kind, data)
+        _event_log(session).append(kind, data)
         if replay:
             return
         manager._capture_progress(session, kind, data)
@@ -258,8 +269,7 @@ async def _connect_remote_client(manager, session, spec, cwd, remote_session_id,
     from .acp_client import AcpClient
 
     client = AcpClient(on_event=on_event)
-    session.client = client
-    session.status = SessionStatus.STARTING
+    publish(session, client=client, status=SessionStatus.STARTING)
     session._remote_requested_session_id = remote_session_id
 
     def require_current() -> None:
@@ -338,7 +348,7 @@ async def _connect_remote_client(manager, session, spec, cwd, remote_session_id,
                 raise RelationshipUnknown("Managed relationship journal disappeared before confirmation")
             if row["phase"] != "bound" or row["native_id"] != sid:
                 await relationships.bind(manager, session, sid)
-        session.status = SessionStatus.IDLE
+        publish(session, status=SessionStatus.IDLE)
     except BaseException as exc:
         accepted_sid = client.acp_session_id
         if session.client is client and manager._sessions.get(session.session_id) is session:
@@ -350,12 +360,12 @@ async def _connect_remote_client(manager, session, spec, cwd, remote_session_id,
                     manager._db.save_relationship_native_id(session.session_id, accepted_sid)
         await client.shutdown()
         if session.client is client and manager._sessions.get(session.session_id) is session:
-            session.status = SessionStatus.STOPPED
+            publish(session, status=SessionStatus.STOPPED)
         if relationships.owned(session) and isinstance(exc, Exception):
             error = exc if isinstance(exc, RelationshipRefused) else RelationshipUnknown(
                 "Remote attachment was not confirmed; retained relationship requires reconciliation",
             )
-            error.detail = {
+            cast(Any, error).detail = {
                 "code": "relationship_outcome_unknown" if isinstance(error, RelationshipUnknown) else "relationship_refused",
                 "message": str(error), "session_id": session.session_id,
                 "relationship": relationships.inspection(manager, session),
@@ -365,11 +375,11 @@ async def _connect_remote_client(manager, session, spec, cwd, remote_session_id,
     finally:
         if session.client is client and manager._sessions.get(session.session_id) is session:
             if relationships.owned(session) and session.status == SessionStatus.STARTING:
-                session.status = SessionStatus.STOPPED
+                publish(session, status=SessionStatus.STOPPED)
             session._remote_requested_session_id = None
-            session.event_log.set_telemetry_identity(acp_session_id=session.acp_session_id)
+            _event_log(session).set_telemetry_identity(acp_session_id=session.acp_session_id)
             manager._db.update_session_status(
                 session.session_id, session.status.value, time.time(),
             )
-            session.event_log.append("session_state_changed", {"status": session.status.value})
+            _event_log(session).append("session_state_changed", {"status": session.status.value})
     return session

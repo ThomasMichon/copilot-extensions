@@ -18,6 +18,7 @@ from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
 from .launch_activity import tracked as _launch_tracked
+from .session_state import publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .owned_workspace import acquire_start, prepare_session
@@ -351,7 +352,7 @@ class _SessionStartMixin:
             background_recovery_enabled=session.background_recovery_enabled,
         )
 
-        session.status = SessionStatus.STARTING
+        publish(session, status=SessionStatus.STARTING)
         codespace_start = self._is_codespace_target(target)
         if codespace_start:
             await session._codespace_ownership_lock.acquire()
@@ -386,7 +387,7 @@ class _SessionStartMixin:
                     result = await hosted.reap(self, session_id, "session start failed")
                 except asyncio.CancelledError:  # re-raised once the reap's worker ended
                     result, cut = hosted.reaped, True
-                session.client = None
+                publish(session, client=None)
                 if result is not None:
                     assert session.event_log is not None
                     session.event_log.append("failed_launch_cleanup", {
@@ -406,7 +407,7 @@ class _SessionStartMixin:
                         agent_proc.kill, f"Failed launch kill for {session_id}",
                     )
                     cut = killed_cut or cut
-                session.client = None
+                publish(session, client=None)
                 assert session.event_log is not None
                 session.event_log.append("failed_launch_cleanup", {
                     "pid": pid, "reaped": not agent_proc.alive,
@@ -852,9 +853,9 @@ class _SessionStartMixin:
                         )
                         raise
 
-            session.client = client
+            publish(session, client=client)
             session.acp_session_id = acp_sid
-            session.status = SessionStatus.IDLE
+            publish(session, status=SessionStatus.IDLE)
             if session.event_log:
                 session.event_log.set_telemetry_identity(
                     acp_session_id=acp_sid,
@@ -900,7 +901,7 @@ class _SessionStartMixin:
             await _cleanup_failed_process_launch()
             raise
         except AgentHostingError as exc:
-            session.status = SessionStatus.STOPPED
+            publish(session, status=SessionStatus.STOPPED)
             self._db.update_session_status(session_id, SessionStatus.STOPPED.value, time.time())
             session.event_log.append("launch_refused", {"code": exc.code, "reason": str(exc)})
             session.event_log.append("session_state_changed", {

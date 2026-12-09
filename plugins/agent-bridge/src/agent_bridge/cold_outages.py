@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from single_instance_lease import OperationLock
 from zdd import diagnostics, process_exit
 
+from .session_state import publish
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
@@ -493,7 +494,7 @@ async def settle_partial_replacement(manager: SessionManager, session: Session) 
             pass
     if session.client is not None:
         await session.client.shutdown()
-        session.client = None
+        publish(session, client=None)
     from .session_cold_drain import retire_exited_child_host
 
     await retire_exited_child_host(manager, session, saved["execution"])
@@ -644,7 +645,7 @@ def guarded_resume(method: Any) -> Any:
                     if manual_resume_admitted(manager, session_id, _stop_token(manager, session_id)):
                         manager._set_background_recovery_enabled(session, True)
                 return session
-            session.status = SessionStatus.STOPPED
+            publish(session, status=SessionStatus.STOPPED)
             session.turn_count = len(manager.db.get_turns(session_id))
             from .events import EventLog
 

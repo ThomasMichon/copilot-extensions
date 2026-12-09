@@ -13,6 +13,7 @@ from .acquisition_executor import executor
 from .creation_worktree_writer import JOURNAL_KEY, _binding, _read, retained
 from .models import RetainedRecoveryRequest
 from .retained_metadata_lineage import adoption
+from .session_state import publish
 from .session_status import SessionStatus
 
 START_EVENT = "retained_recovery_started"
@@ -302,5 +303,5 @@ async def inspect(
                 (scope.worktree_id, expected_gate["delivery_id"]),
             )
         if client is not None:
-            session.client = None
+            publish(session, client=None)
     return recovery.inspect(manager, session_id, operation_id)

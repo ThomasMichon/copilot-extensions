@@ -20,6 +20,7 @@ from .models import (
     RetentionConfig,
 )
 from .passive_refresh import JUST_LOADED, InheritedRefresh, stored_target
+from .session_state import hydrating, publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .session_manager import (
@@ -223,13 +224,13 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             self.DRAIN_WARN_INTERVAL_S if drain_warn_interval_s is None
             else float(drain_warn_interval_s)
         )
-        self._private_session_snapshot = None
+        self._private_session_snapshot: SessionSnapshot | None = None
         if captured_sessions is not None:
             from .session_snapshot import hydrate_sessions
-
             hydrate_sessions(cast("SessionManager", self), captured_sessions)
         elif not defer_rehydrate:  # deferred: a passive cutover loads once it owns sessions
-            self._rehydrate(read_only=read_only_rehydrate)
+            with hydrating():
+                self._rehydrate(read_only=read_only_rehydrate)
 
     def set_resolver(self, resolver: Any) -> None:
         """Attach the live resolver used for safe provider target refresh."""
@@ -638,7 +639,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         ``stop_relays=False`` is for a caller that already detached exactly
         its launch's relays (any relays installed now belong to another one).
         """
-        session.status = SessionStatus.FAILED
+        publish(session, status=SessionStatus.FAILED)
         # A failed session no longer owns a live credential relay: stop its
         # reconnect supervisor so it cannot keep re-waking a stopped CodeSpace.
         # A later resume re-supervises the relay from the durable endpoint.
@@ -734,7 +735,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             if prepared is None and status == SessionStatus.ENDED.value and sid not in retained:
                 if read_only:
                     if existing is not None:
-                        existing.status = SessionStatus.ENDED
+                        publish(existing, status=SessionStatus.ENDED)
                     continue
                 # Defense-in-depth: a single session's cleanup must never brick
                 # daemon startup -- log and skip on failure rather than aborting
@@ -814,7 +815,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 SessionStatus.IDLE.value,
                 SessionStatus.STARTING.value,
             )
-            session.status = SessionStatus.STOPPED if restarting else SessionStatus(status)
+            publish(session, status=SessionStatus.STOPPED if restarting else SessionStatus(status))
 
             # Restore event log from DB
             if prepared is None:

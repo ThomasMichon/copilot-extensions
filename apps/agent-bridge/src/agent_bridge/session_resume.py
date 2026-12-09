@@ -16,6 +16,7 @@ from agent_remote_driver.session_preferences import client_preferences
 from .retained_metadata_import import MetadataImport
 from .cold_outages import admitted_recovery, guarded_resume, recovery_admission
 from .launch_activity import tracked as _launch_tracked
+from .session_state import hydrating, publish
 from .session_status import SessionStatus
 from .acquisition_worktree_writer import session_writer
 from .owned_workspace import (
@@ -122,7 +123,8 @@ class _SessionResumeMixin:
             caller_id=_metadata.caller_id if _metadata is not None else _NATIVE_OWNER_CALLER_PREFIX + worktree_id,
         )
         session.acp_session_id = native_session_id
-        session.status = SessionStatus.STOPPED
+        with hydrating():  # constructed here; nothing else can reach it yet
+            publish(session, status=SessionStatus.STOPPED)
         session.background_recovery_enabled = False
         session.mcp_servers = [dict(server) for server in config["mcp_servers"]]
         session.model_override = config.get("model_override")
@@ -435,7 +437,7 @@ class _SessionResumeMixin:
                     ENVIRONMENT_KEY: recovery_operation.environment(writer.request.worktree_writer),
                 })
 
-            session.status = SessionStatus.STARTING
+            publish(session, status=SessionStatus.STARTING)
             self._db.update_session_status(
                 session_id, SessionStatus.STARTING.value, time.time()
             )
@@ -558,9 +560,9 @@ class _SessionResumeMixin:
                             resumed_acp_id,
                         )
 
-                    session.client = client
+                    publish(session, client=client)
                     await register_retained_native()
-                    session.status = SessionStatus.IDLE
+                    publish(session, status=SessionStatus.IDLE)
                     self._db.update_session_status(
                         session_id, SessionStatus.IDLE.value, time.time(),
                         pid=session.pid,
@@ -579,7 +581,7 @@ class _SessionResumeMixin:
                     )
                     break  # success -- leave the ladder
                 except asyncio.CancelledError:
-                    session.status = SessionStatus.STOPPED
+                    publish(session, status=SessionStatus.STOPPED)
                     self._db.update_session_status(
                         session_id, SessionStatus.STOPPED.value, time.time(),
                     )
@@ -587,11 +589,11 @@ class _SessionResumeMixin:
                         with contextlib.suppress(Exception):
                             await client.shutdown()
                     if recovery_operation is None:
-                        session.client = None
+                        publish(session, client=None)
                     raise
                 except Exception as exc:
                     if isinstance(exc, AgentHostingError):
-                        session.status = SessionStatus.STOPPED
+                        publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
                             session_id, SessionStatus.STOPPED.value, time.time(),
                         )
@@ -604,14 +606,14 @@ class _SessionResumeMixin:
                     if isinstance(exc, LaunchRefusedError):
                         # The host's launch policy refused: a deliberate,
                         # terminal answer -- never retried or recreated around.
-                        session.status = SessionStatus.STOPPED
+                        publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
                             session_id, SessionStatus.STOPPED.value, time.time(),
                         )
                         _record_launch_refused(session, exc)
                         raise
                     if isinstance(exc, RemoteSpawnCleanupPendingError):
-                        session.status = SessionStatus.STOPPED
+                        publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
                             session_id,
                             SessionStatus.STOPPED.value,
@@ -637,19 +639,19 @@ class _SessionResumeMixin:
                         if client:
                             with contextlib.suppress(Exception):
                                 await client.shutdown()
-                        session.client = None
+                        publish(session, client=None)
                     if (
                         cold_outage is not None or acquisition_launch is not None
                         or recovery_operation is not None or allocation_recovery
                     ):
-                        session.status = SessionStatus.STOPPED
+                        publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
                             session_id, SessionStatus.STOPPED.value, time.time(),
                         )
                         log.error("Original native launch remains fenced for %s: %s", session_id, exc_desc)
                         raise
                     if isinstance(exc, PrivilegedLaunchRefused):
-                        session.status = SessionStatus.STOPPED
+                        publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
                             session_id, SessionStatus.STOPPED.value, time.time(),
                         )
@@ -679,7 +681,7 @@ class _SessionResumeMixin:
                     if not allow_recreate:
                         # No fresh-session fallback (e.g. an explicit `resume`):
                         # surface the failure rather than silently drop context.
-                        session.status = SessionStatus.STOPPED
+                        publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(
                             session_id, SessionStatus.STOPPED.value, time.time()
                         )
@@ -755,9 +757,9 @@ class _SessionResumeMixin:
                             timeout=self._timeouts.session_new,
                         )
                     old_acp = session.acp_session_id
-                    session.client = recreate_client
+                    publish(session, client=recreate_client)
                     session.acp_session_id = new_acp
-                    session.status = SessionStatus.IDLE
+                    publish(session, status=SessionStatus.IDLE)
                     if session.event_log:
                         session.event_log.set_telemetry_identity(
                             acp_session_id=new_acp,
@@ -798,11 +800,11 @@ class _SessionResumeMixin:
                         session_id, session.name, new_acp, old_acp,
                     )
                 except (Exception, asyncio.CancelledError) as exc:
-                    session.status = SessionStatus.STOPPED
+                    publish(session, status=SessionStatus.STOPPED)
                     self._db.update_session_status(
                         session_id, SessionStatus.STOPPED.value, time.time()
                     )
-                    session.client = None
+                    publish(session, client=None)
                     if recreate_client:
                         with contextlib.suppress(Exception):
                             await recreate_client.shutdown()
@@ -920,9 +922,9 @@ class _SessionResumeMixin:
                 if session.client:
                     with contextlib.suppress(Exception):
                         await session.client.shutdown()
-                    session.client = None
+                    publish(session, client=None)
 
-                session.status = SessionStatus.STARTING
+                publish(session, status=SessionStatus.STARTING)
                 self._db.update_session_status(
                     session_id, SessionStatus.STARTING.value, time.time()
                 )
@@ -969,8 +971,7 @@ class _SessionResumeMixin:
                             "acp_session_id": session.acp_session_id,
                         })
 
-                    session.client = client
-                    session.status = SessionStatus.IDLE
+                    publish(session, client=client, status=SessionStatus.IDLE)
                     self._db.update_session_status(
                         session_id, SessionStatus.IDLE.value, time.time(),
                         pid=session.pid,
@@ -983,8 +984,7 @@ class _SessionResumeMixin:
                     if client:
                         with contextlib.suppress(Exception):
                             await client.shutdown()
-                    session.client = None
-                    session.status = SessionStatus.STOPPED
+                    publish(session, client=None, status=SessionStatus.STOPPED)
                     self._db.update_session_status(
                         session_id, SessionStatus.STOPPED.value, time.time()
                     )

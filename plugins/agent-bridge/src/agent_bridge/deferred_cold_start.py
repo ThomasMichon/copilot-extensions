@@ -36,6 +36,7 @@ from . import consumer_telemetry
 from .passive_refresh import JUST_LOADED
 from .routes.acp_ws import reject_unauthenticated
 from .session_manager import DaemonDrainingError
+from .session_state import hydrating
 from .sessions_loading import RETRY_AFTER_S, SESSIONS_LOADING_CODE, SESSIONS_LOADING_WINDOW_S
 
 if TYPE_CHECKING:
@@ -231,7 +232,8 @@ class DeferredColdStart:
 def _load(mgr: SessionManager, first_seen: dict[str, tuple[str, float]]) -> dict[str, Session]:
     """The ordinary destructive rehydrate, restored into a private table."""
     staged: dict[str, Session] = {}
-    mgr._rehydrate(into=staged, first_seen=first_seen)
+    with hydrating():
+        mgr._rehydrate(into=staged, first_seen=first_seen)
     return staged
 
 
