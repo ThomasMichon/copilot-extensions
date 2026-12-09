@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
@@ -248,7 +249,10 @@ class ReceiverSteps:
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
+        # Every stop quiesce confirmed, plus the one whose outcome a failure left unknown.
         self.stopped: list[str] = []
+        # Global options a service's lifecycle verbs carry (the vault's configuration root).
+        self.service_options: dict[str, tuple[str, ...]] = {}
         self.retired: list[dict[str, Any]] = []
         # Services an earlier kept failure left down; a rollback's switch, and a keep
         # after it, start them beside the ones quiesce stopped.
@@ -297,11 +301,15 @@ class ReceiverSteps:
                                  "path": str(self.footprint)})
             elif self.footprint is not None:
                 try:
-                    _planned, problems = self._selection(home, self.footprint)
+                    planned, problems = self._selection(home, self.footprint)
                 except (OSError, ValueError) as error:
-                    problems = [{"step": "stage", "reason": "stage-footprint-invalid",
-                                 "detail": f"{type(error).__name__}: {error}"}]
+                    planned, problems = [], [{"step": "stage", "reason": "stage-footprint-invalid",
+                                              "detail": f"{type(error).__name__}: {error}"}]
                 refusals += problems
+                gated = lifecycle.staged_gaps(self.footprint, [app.name for app in planned])
+                if gated:
+                    refusals.append({"step": "stage", "reason": "maintenance-admission-unsupported",
+                                     "apps": gated})
         else:
             applied = states.latest_applied(home)
             if applied is not None:
@@ -317,6 +325,13 @@ class ReceiverSteps:
             if services.launcher(home, app) is None:
                 refusals.append({"step": "quiesce", "reason": "service-launcher-missing",
                                  "app": app})
+        gated = lifecycle.installed_gaps(home, [service.app for service in services.SERVICES])
+        if gated:
+            refusals.append({
+                "step": "quiesce", "reason": "maintenance-admission-unsupported", "apps": gated,
+                "detail": "these installed gates refuse the migration's own lifecycle verbs "
+                "during its maintenance; update the applications first",
+            })
         if context.manager_daemons and services.launcher(home, "worktree-manager") is None:
             refusals.append({"step": "switch", "reason": "manager-launcher-missing",
                              "detail": "the Manager daemon hand-off runs 'worktree-manager "
@@ -338,40 +353,63 @@ class ReceiverSteps:
         if path is None:
             raise RuntimeError(f"{app}: no global launcher for '{' '.join(verb)}'")
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
+        maintenance = getattr(context, "maintenance", None)
+        token = maintenance.token if maintenance is not None else None
+        # The token goes only into this child's environment: never argv, never the log.
         return self.runner(
-            services.launcher_argv(path, verb), services.scrubbed_environment(),
+            services.launcher_argv(path, verb),
+            lifecycle.admitted_environment(services.scrubbed_environment(), token),
             self.service_timeout, log,
         )
 
     def _stop(
         self, context: Context, apps: Sequence[str],
         holders: Mapping[str, Sequence[processes.ProcessInfo]],
+        attempted: list[str] | None = None,
     ) -> list[str]:
         """Stop ``apps`` in reverse start order; a failure keeps the confirmed stops in its partial.
 
         An application without a stop verb (the status monitor) is retired here
         through ``holders``; one the monitor could not identify is left for the drain.
+        Each app joins ``attempted`` just before its stop runs, so after a failure it
+        holds the confirmed stops plus the one whose outcome is unknown, and never an
+        app whose stop did not run.
         """
         done: list[str] = []
         order = [service.app for service in services.SERVICES]
         for app in sorted(set(apps), key=order.index, reverse=True):
             verb = services.service(app).stop
+            if attempted is not None:
+                attempted.append(app)
+            partial = {"stopped": list(done), "uncertain": [app]}
             try:
                 if not verb:
                     self._retire_holders(context, app, holders.get(app, ()))
                     done.append(app)
                     continue
-                code = self._verb(context, app, verb)
+                code = self._verb(context, app, (*self._options(app, holders), *verb))
             except StepFailed as error:
-                error.partial["stopped"] = list(done)
+                error.partial.update(partial)
                 raise
             except Exception as error:  # noqa: BLE001 - the stops already confirmed must survive
-                failure = f"{app} stop failed: {_failure(error)}"
-                raise StepFailed([failure], {"stopped": list(done)}) from error
+                raise StepFailed([f"{app} stop failed: {_failure(error)}"], partial) from error
             if code not in (0, _NOT_RUNNING.get(app)):
-                raise StepFailed([f"{app} stop exited {code}"], {"stopped": list(done)})
+                raise StepFailed([f"{app} stop exited {code}"], partial)
             done.append(app)
         return done
+
+    def _options(
+        self, app: str, holders: Mapping[str, Sequence[processes.ProcessInfo]],
+    ) -> tuple[str, ...]:
+        """The global options ``app``'s stop carries: what its running process names first.
+
+        The vault's runtime gate refuses ``stop`` outside its configuration root as
+        it does ``start``, so a stop carries the root the stopped process ran with,
+        or the one quiesce recorded when that process is no longer found.
+        """
+        if app == "agent-vault" and holders.get(app):
+            return lifecycle.configuration_prefix(holders[app])
+        return self.service_options.get(app, ())
 
     def _retire_holders(
         self, context: Context, app: str, holders: Sequence[processes.ProcessInfo],
@@ -393,8 +431,9 @@ class ReceiverSteps:
         order = [service.app for service in services.SERVICES]
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
+            verb = (*self.service_options.get(app, ()), *services.service(app).start)
             try:
-                code = self._verb(context, app, services.service(app).start)
+                code = self._verb(context, app, verb)
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
                 continue
@@ -430,6 +469,10 @@ class ReceiverSteps:
             footprint = self.footprints.produce(home, output.absolute(), deadline)
             self.footprint = footprint
         planned, refusals = self._selection(home, footprint)
+        gated = lifecycle.staged_gaps(footprint, [app.name for app in planned])
+        if gated:
+            refusals.append({"step": "stage", "reason": "maintenance-admission-unsupported",
+                             "apps": gated})
         if refusals:
             raise RuntimeError(f"stage refused: {json.dumps(refusals)}")
         self.apps = planned
@@ -447,15 +490,18 @@ class ReceiverSteps:
         found = processes.census(context.census_roots(), **context.census_options())
         holders = services.services(found.holders)
         running = list(holders)
-        # Recorded before each verb runs, so a failure still restarts what stopped.
-        self.stopped = running
+        # Filled as each stop runs, so a failure restarts only what may have stopped.
+        self.stopped = []
         self.retired = []
+        vault = lifecycle.configuration_prefix(holders.get("agent-vault", ()))
+        if vault:
+            self.service_options["agent-vault"] = vault
         waiting = [
             services.classify(process) for process in found.holders
             if services.service_for(process) is None
         ]
         try:
-            stopped = self._stop(context, running, holders)
+            stopped = self._stop(context, running, holders, self.stopped)
         except StepFailed as error:
             done = error.partial["stopped"]
             error.partial.update({
