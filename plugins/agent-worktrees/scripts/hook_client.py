@@ -56,7 +56,8 @@ def _lock_matches_context(lock: Payload, home: Path) -> bool:
     return _RUNTIME is not None and _RUNTIME.lock_matches_context(lock, _selected_registry_context(home))
 
 
-def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
+def _request(kind: str, payload: Payload, home: Path, *, native: bool = False) -> Payload | None:
+    """Ask the selected resident; native tool policy returns {"_refusal": reason} when refused."""
     runtime = _selected_runtime_root(home)
     if runtime is None:
         return None
@@ -66,6 +67,9 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
     if not _lock_matches_context(endpoint, home):
         return None
     if endpoint.get("hook_transport") != "tcp":
+        return None
+    generation = _RUNTIME.native_policy_generation(endpoint) if native else None
+    if native and generation is None:
         return None
     lifecycle = _load_sibling("hook_lifecycle_runtime.py") if kind in {"sessionStart", "sessionEnd"} else None
     if lifecycle is None and kind in {"sessionStart", "sessionEnd"}:
@@ -94,16 +98,19 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
         if kind == "sessionStart"
         else timeout
     )
-    request = json.dumps(
-        {
-            "version": 1,
-            "token": token,
-            "kind": kind,
-            "payload": payload,
-            "deadline": time.time() + decision_timeout,
-        },
-        separators=(",", ":"),
-    ).encode("utf-8") + b"\n"
+    envelope: Payload = {
+        "version": 1,
+        "token": token,
+        "kind": kind,
+        "payload": _RUNTIME.native_policy_payload(kind, payload) if native else payload,
+        "deadline": time.time() + decision_timeout,
+    }
+    if native:
+        envelope["hook_generation"] = generation
+    # Native caps count the UTF-8 bytes post-tool-hook.ps1 sends, not \uXXXX escapes.
+    request = json.dumps(envelope, ensure_ascii=not native, separators=(",", ":")).encode("utf-8") + b"\n"
+    if native and len(request) > _RUNTIME.NATIVE_POLICY_REQUEST_LIMIT[kind]:
+        return None
     try:
         with socket.create_connection(
             (host, int(port_text)), timeout=min(_CONNECT_TIMEOUT_S, timeout)
@@ -127,6 +134,9 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError, TypeError):
         return None
+    if native:
+        checked = _RUNTIME.native_policy_result(kind, value)
+        return {"_refusal": checked} if isinstance(checked, str) else checked
     if (
         not isinstance(value, dict)
         or value.get("version") != 1
@@ -197,9 +207,14 @@ _POST_TOOL_ENV_KEYS = ("AGENT_WORKTREES_NUDGE", "AGENT_WORKTREES_AGENDA_NUDGE",
 
 
 def _enrich_post_tool_payload(payload: Payload) -> Payload:
-    """Forward this session's nudge switches; the resident's env is not ours."""
+    """Forward this session's nudge switches; the resident's env is not ours.
+
+    Accounting consumes the invocation, never its output, so large tool output
+    is dropped before it can overflow the monitor request.
+    """
     env = {key: os.environ[key] for key in _POST_TOOL_ENV_KEYS if key in os.environ}
-    return {**payload, "_agentWorktrees": {"environment": env}}
+    invocation = {key: value for key, value in payload.items() if key not in ("toolResult", "tool_result")}
+    return {**invocation, "_agentWorktrees": {"environment": env}}
 
 
 def _enrich_session_end_payload(payload: Payload) -> Payload:
@@ -805,7 +820,7 @@ def decide(
         return _pre_unavailable("event payload is not an object")
     if kind == "preToolUse" and require_policy:
         return _fallback_pre(payload, home, require_policy=True)
-    if kind == "preToolUse" and (
+    if kind == "preToolUse" and local_fallback and (
         "toolCalls" in payload
         or (payload.get("toolName") or payload.get("tool_name")) in {"apply_patch", "multi_edit"}
     ):
@@ -818,13 +833,25 @@ def decide(
         payload = _enrich_session_payload(payload)
     if kind == "sessionEnd" and not isinstance(payload.get("_agentWorktrees"), dict):
         payload = _enrich_session_end_payload(payload)
-    if kind == "postToolUse" and not isinstance(payload.get("_agentWorktrees"), dict):
+    if kind == "postToolUse" and (not local_fallback or not isinstance(payload.get("_agentWorktrees"), dict)):
         payload = _enrich_post_tool_payload(payload)
-    if kind == "preToolUse" and (payload.get("toolName") or payload.get("tool_name")) in ("view", "rg", "glob", "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command", "execute", "exec", "terminal"):
+    if kind == "preToolUse" and "toolCalls" not in payload and (payload.get("toolName") or payload.get("tool_name")) in ("view", "rg", "glob", "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command", "execute", "exec", "terminal"):
         helper = _load_sibling("hook_pre_relevance.py")
         irrelevant = getattr(helper, "is_irrelevant", None)
         if callable(irrelevant) and irrelevant(payload, contextual, _load_sibling):
             return {}
+    if not local_fallback and kind in {"preToolUse", "postToolUse"}:
+        # Only the selected native policy resident decides; a timed-out request may still apply.
+        remote = _request(kind, payload, home, native=True)
+        if remote is not None and "_refusal" not in remote:
+            return remote
+        if kind == "postToolUse":
+            return {"_stderr": (
+                "agent-worktrees postToolUse: selected native resident unavailable; advisory/accounting "
+                "completion is unconfirmed; no local fallback or retry was run\n"
+            )}
+        boundary = "selected native policy resident" + (f" ({remote['_refusal']})" if remote else "")
+        return {**_pre_unavailable(boundary), "_stderr": f"agent-worktrees preToolUse: {boundary} unavailable\n"}
     remote = _request(kind, payload, home)
     if remote is not None:
         return remote
@@ -833,11 +860,7 @@ def decide(
     if kind == "preToolUse":
         return _fallback_pre(payload, home)
     if kind == "postToolUse":
-        # A timed-out request may still be applied by the monitor; never replay it locally.
-        return _fallback_post(payload, home) if local_fallback else {"_stderr": (
-            "agent-worktrees postToolUse: selected native resident unavailable; advisory/accounting "
-            "completion is unconfirmed; no local fallback or retry was run\n"
-        )}
+        return _fallback_post(payload, home)
     if kind == "sessionStart":
         return _fallback_session_start(payload, home)
     if kind == "sessionEnd":
@@ -929,14 +952,14 @@ def main(argv: list[str] | None = None) -> int:
                 if initial is not None else decide(kind, payload, require_policy=True)
             )
         else:
-            if kind == "preToolUse":
+            native = "--no-local-fallback" in argv[1:]
+            if kind == "preToolUse" and not native:
                 helper = _load_sibling("hook_pre_policy.py")
                 execute = getattr(helper, "execute_owned_observations", None)
                 handled = execute(payload, raw, _load_sibling, _merge_pre_decisions) if callable(execute) else None
                 if handled is not None:
                     return cast(int, handled)
-            result = (decide(kind, payload, local_fallback=False) if "--no-local-fallback" in argv[1:]
-                      else decide(kind, payload))
+            result = decide(kind, payload, local_fallback=not native)
         diagnostic = result.pop("_stderr", None)
         if diagnostic:
             sys.stderr.write(str(diagnostic))

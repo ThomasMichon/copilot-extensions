@@ -33,6 +33,81 @@ class _CatalogCommand(TypedDict):
     availability: str
 
 
+NATIVE_POLICY_CAPABILITY = "native-tool-policy-v1"
+# The event policy switches post-tool-hook.ps1 forwards to the selected resident.
+NATIVE_POLICY_ENV_KEYS = (
+    "AGENT_WORKTREES_NUDGE", "AGENT_WORKTREES_AGENDA_NUDGE", "AGENT_WORKTREES_NUDGE_CALLS",
+    "AGENT_WORKTREES_NUDGE_MINUTES", "AGENT_WORKTREES_STATELESS_GUARD", "CROSS_REPO_GUARD",
+    "CROSS_REPO_GUARD_MODE", "ANCHOR_WRITE_GUARD", "ANCHOR_WRITE_GUARD_MODE",
+    "PR_SUPERSEDE_GUARD", "PR_SUPERSEDE_GUARD_MODE",
+)
+NATIVE_POLICY_REQUEST_LIMIT = {"preToolUse": 2 * 1024 * 1024, "postToolUse": 65536}
+_NATIVE_POLICY_REFUSALS = frozenset({
+    "admission-closed", "deadline-expired", "lifecycle-priority", "state-lock-busy",
+    "lifecycle-runway", "governance-deferred", "invalid-native-policy-request", "superseded",
+})
+_PRE_RESULT_KEYS = frozenset({"permissionDecision", "permissionDecisionReason", "additionalContext"})
+
+
+def caller_elevated() -> bool:
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    except (ImportError, AttributeError, OSError):
+        return False
+
+
+def native_policy_generation(endpoint: dict[str, object]) -> str | None:
+    """Return the hook generation of an endpoint that serves native tool policy."""
+    generation = endpoint.get("hook_generation")
+    capabilities = endpoint.get("hook_capabilities")
+    if (isinstance(generation, str) and generation and isinstance(capabilities, list)
+            and NATIVE_POLICY_CAPABILITY in capabilities):
+        return generation
+    return None
+
+
+def native_policy_payload(kind: str, payload: dict[str, object]) -> dict[str, object]:
+    """Shape a tool event the way post-tool-hook.ps1 sends it to the selected resident."""
+    enriched = dict(payload)
+    enriched.setdefault("sessionId", os.environ.get("COPILOT_AGENT_SESSION_ID"))
+    if "cwd" not in enriched:
+        enriched["cwd"] = (payload["workingDirectory"] if "workingDirectory" in payload
+                           else os.environ.get("COPILOT_PROJECT_DIR"))
+    metadata: dict[str, object] = {
+        "nativePolicy": 1,
+        "environment": {key: os.environ.get(key) for key in NATIVE_POLICY_ENV_KEYS},
+    }
+    if kind == "preToolUse":
+        metadata["callerElevated"] = caller_elevated()
+    enriched["_agentWorktrees"] = metadata
+    return enriched
+
+
+def native_policy_result(kind: str, reply: object) -> dict[str, object] | str | None:
+    """Return a valid resident result, a named refusal reason, or None."""
+    if not isinstance(reply, dict) or reply.get("version") != 1:
+        return None
+    if reply.get("fallback") is True:
+        reason = reply.get("reason")
+        return reason if isinstance(reason, str) and reason in _NATIVE_POLICY_REFUSALS else None
+    capabilities = reply.get("capabilities")
+    result = reply.get("result")
+    if (not isinstance(capabilities, list) or NATIVE_POLICY_CAPABILITY not in capabilities
+            or not isinstance(result, dict)):
+        return None
+    if kind == "preToolUse" and (
+        not set(result) <= _PRE_RESULT_KEYS
+        or result.get("permissionDecision", "allow") not in ("allow", "ask", "deny")
+        or not all(isinstance(result.get(key, ""), str)
+                   for key in ("permissionDecisionReason", "additionalContext"))
+    ):
+        return None
+    if not isinstance(result.get("additionalContext", ""), str):
+        return None
+    return result
+
+
 def merge_pre_decisions(current: dict[str, object], new: dict[str, object]) -> dict[str, object]:
     result = dict(current)
     contexts = [

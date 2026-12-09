@@ -15,7 +15,8 @@ set "PS_FAILED=[agent-worktrees pre-tool] Boundary: native entry failed. Effect:
 set "PY_FAILED=[agent-worktrees pre-tool] Boundary: compatibility entry failed. Effect: output completeness is unknown; no replacement JSON was appended and no authorization is asserted. Next: inspect the selected installation pre-tool files and existing repairing-worktrees guidance. Retry: inspect the tool result before retrying; do not repeat it solely for this warning."
 set "RESIDENT=!AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION!"
 set "PS_SCRIPT=pre-tool-hook.ps1"
-set "CLIENT_ARGS="
+rem The selected resident owns policy; an unavailable one reports its boundary.
+set "CLIENT_ARGS=--no-local-fallback"
 set "PS_COMMAND=$r=$env:_AW_ROOT; $a=@{}; if ($env:AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION -ceq 'resident') { $i=[IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false, $true), $false); try { $a.Raw=$i.ReadToEnd() } finally { $i.Dispose() }; $h=[IO.Path]::Combine($r, 'resident-handover.ps1'); if ([IO.File]::Exists($h)) { try { . $h; if (Test-ResidentHandover 'pre' $a.Raw) { exit 0 } } catch {} } }; & ([IO.Path]::Combine($r, 'pre-tool-hook.ps1')) @a; exit $LASTEXITCODE"
 goto resolve
 
