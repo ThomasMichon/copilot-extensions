@@ -496,6 +496,7 @@ def _fake_proc(
     monkeypatch: pytest.MonkeyPatch, tasks: list[Any], files: dict[str, Any],
 ) -> None:
     """Serve ``/proc`` listings and reads to host_shutdown from fakes."""
+    files = {"/proc/self/mountinfo": _mountinfo(), **files}
     listings = iter(tasks)
     real_listdir = os.listdir
 
@@ -517,6 +518,14 @@ def _fake_proc(
 
     monkeypatch.setattr(os, "listdir", listdir)
     monkeypatch.setattr(host_shutdown, "open", fake_open, raising=False)
+
+
+def _mountinfo(proc_options: str = "", *, proc_type: str = "proc") -> bytes:
+    return (
+        "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+        "23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - "
+        f"{proc_type} proc rw{proc_options}\n"
+    ).encode()
 
 
 def _stat(pid: int, parent: int) -> bytes:
@@ -544,6 +553,33 @@ def test_an_unreadable_or_malformed_stat_makes_the_scan_incomplete(
         "/proc/11/stat": _stat(11, os.getpid()), "/proc/15/stat": unreadable,
     })
     assert host_shutdown._scan_children() is None
+
+
+@pytest.mark.parametrize(("mountinfo", "expected"), [
+    (_mountinfo(), {11}),
+    (_mountinfo(",hidepid=0"), {11}),
+    (_mountinfo(",hidepid=off"), {11}),
+    # Any hiding at all is refused; from 2 on, other users' entries are absent.
+    (_mountinfo(",hidepid=1"), None),
+    (_mountinfo(",hidepid=2"), None),
+    (_mountinfo(",hidepid=invisible"), None),
+    (_mountinfo(",hidepid=ptraceable"), None),
+    (_mountinfo(",hidepid=noaccess"), None),
+    (_mountinfo(",hidepid=2") + b"24 23 0:22 / /proc rw - proc proc rw\n", None),
+    (_mountinfo() + b"24 23 0:22 / /proc rw - tmpfs none rw\n", None),
+    (b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n", None),
+    (b"23 22 0:21 / /proc rw proc proc rw\n", None),
+    (b"\xff\n", None),
+    (PermissionError(), None),
+    (FileNotFoundError(), None),
+])
+def test_the_proc_scan_refuses_a_proc_that_may_hide_pids(
+    monkeypatch: pytest.MonkeyPatch, mountinfo: Any, expected: set[int] | None,
+) -> None:
+    _fake_proc(monkeypatch, [], {
+        "/proc/self/mountinfo": mountinfo, "/proc/11/stat": _stat(11, os.getpid()),
+    })
+    assert host_shutdown._scan_children() == expected
 
 
 @pytest.mark.parametrize(("tasks", "children", "expected"), [

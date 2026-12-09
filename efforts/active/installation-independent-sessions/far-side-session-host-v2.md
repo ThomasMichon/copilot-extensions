@@ -575,7 +575,10 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
      changed while it was read) falls back to a `/proc` scan for
      `ppid == self`. In the scan only an entry that has disappeared is
      skipped; an entry that cannot be read or parsed makes the listing
-     fail, which counts as described below;
+     fail, which counts as described below. The scan also fails when
+     `/proc/self/mountinfo` cannot be read or parsed, or shows a `/proc`
+     mount with any `hidepid` other than `0`/`off`, because hidden
+     entries would look absent;
    - SIGKILL each listed child and reap it with `waitpid(pid, WNOHANG)`.
      The Host never calls `waitpid(-1)`. A listed child is the Host's own
      and stays unreaped until the drain or the periodic reaper reaps it, so
@@ -1367,7 +1370,7 @@ declined.
 | 3.7 | Session dirs on network filesystems are refused. | A.8 |
 | 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |
 | 3.9 | F1b implementation notes. | A.11 |
-| 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error; a v2 Host never signals descendants from a `/proc` census. | A.12 |
+| 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error or a `/proc` that may hide PIDs; a v2 Host never signals descendants from a `/proc` census. | A.12 |
 
 ### A.11 Revision 3.9: F1b implementation
 
@@ -1386,5 +1389,6 @@ declined.
 |---|---|---|
 | 12-1 | An in-band `TERMINATE` from an attached v2 front starts the shutdown routine and keeps that front connected, under every lifetime policy, so it receives copilot's final frames and terminal liveness. The `legacy` policy's disconnect after an in-band `TERMINATE` applies only to v1 Hosts. | 7.1 |
 | 12-2 | The Host's close also waits for the reader to relay copilot's final output. A front that stops reading holds it only until the shutdown deadline, and the exit relay ends by the deadline plus the `X` bound, so the 8 s margin below the owner-stop bound is unchanged. Where the Host cannot verify a subreaper drain, a descendant that keeps copilot's stdout open can hold the close until the deadline; `--launch-v2` refuses to start a Host that cannot become a subreaper. | 7.1 |
-| 12-3 | A child listing never treats a read error as an absent process. A per-task `children` file that cannot be read or parsed, or a task set that changes while it is read, falls back to the `/proc` scan. In the scan only a disappeared entry is skipped, and any other read or parse failure fails the listing, which keeps the drain `incomplete`. Where `/proc` hides other users' processes (`hidepid`), the fallback scan therefore fails and the drain stays `incomplete`. The scan runs only when the per-task files are unusable. | 7.1 |
+| 12-3 | A child listing never treats a read error as an absent process. A per-task `children` file that cannot be read or parsed, or a task set that changes while it is read, falls back to the `/proc` scan. In the scan only a disappeared entry is skipped, and any other read or parse failure fails the listing, which keeps the drain `incomplete`. The scan runs only when the per-task files are unusable. | 7.1 |
 | 12-4 | A v2 Host's termination step kills copilot only through its retained process object and never takes the `/proc` descendant census that a v1 Host's tree kill signals, so a descendant PID reused after the census cannot receive SIGKILL. The subreaper drain kills descendants instead, by the PIDs of the Host's own unreaped children. The v1 tree kill is unchanged. | 7.1 |
+| 12-5 | The fallback scan reads `/proc/self/mountinfo` first and fails, keeping the drain `incomplete`, when it cannot be read or parsed or when a `/proc` mount has any `hidepid` other than `0`/`off`. From `hidepid=2` (and `invisible`, `ptraceable` or `noaccess`) other users' entries are absent rather than unreadable, so a re-parented setuid descendant could otherwise look gone. The per-task `children` files list every child regardless of its user and are unchanged. | 7.1 |

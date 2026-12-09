@@ -42,6 +42,7 @@ ORPHAN_REAP_INTERVAL_S = 5.0
 
 _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37
+_PROC_MOUNTINFO = "/proc/self/mountinfo"
 
 
 def _prctl() -> Callable[..., int] | None:
@@ -110,8 +111,40 @@ def list_children() -> set[int] | None:
     return found if readable else _scan_children()
 
 
+def _proc_shows_every_pid() -> bool:
+    """Whether ``/proc`` is a procfs mount that hides no other user's PIDs.
+
+    From ``hidepid=2`` on, other users' ``/proc/<pid>`` entries are absent, so
+    a scan could miss a re-parented setuid descendant. Any ``hidepid`` other
+    than 0/off on a ``/proc`` mount, or a mount table that cannot be read or
+    parsed, is False.
+    """
+    try:
+        with open(_PROC_MOUNTINFO, "rb") as handle:
+            lines = handle.read().decode("utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    mounts: list[tuple[str, list[str]]] = []
+    for line in lines:
+        head, separator, tail = line.partition(" - ")
+        fields, source = head.split(), tail.split()
+        if not separator or len(fields) < 6 or len(source) < 3:
+            return False
+        if fields[4] == "/proc":
+            mounts.append((source[0], fields[5].split(",") + source[2].split(",")))
+    if not mounts or mounts[-1][0] != "proc":
+        return False
+    return all(
+        option.partition("=")[2] in ("0", "off")
+        for _type, options in mounts for option in options
+        if option.partition("=")[0] == "hidepid"
+    )
+
+
 def _scan_children() -> set[int] | None:
     """Children by ``/proc/<pid>/stat`` parent; None unless every entry was read."""
+    if not _proc_shows_every_pid():
+        return None
     me = os.getpid()
     try:
         entries = [entry for entry in os.listdir("/proc") if entry.isdigit()]
