@@ -11,7 +11,9 @@ from ..pr_checks import ChecksReport
 from ..pr_review_policy import KNOWN_REVIEW_STATES, normalized_review_time
 from ..pr_snapshot import PRSnapshot, Review
 from .github_batch_errors import member_errors
-from .github_batch_query import COLLECTIONS, MAX_RECORDS, PAGE_SIZE, PageRequest
+from .github_batch_query import (
+    COLLECTIONS, MAX_RECORDS, PAGE_SIZE, RUN_PAGE_SIZE, SUITE_PAGE_SIZE, PageRequest,
+)
 from .github_checks import checks_from_data
 
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -163,48 +165,194 @@ def _reviews(nodes: list[dict[str, Any]]) -> tuple[Review, ...]:
     return tuple(result)
 
 
-def _latest_runs(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    selected: dict[tuple[str, str], tuple[float | None, dict[str, Any]]] = {}
-    for node in nodes:
-        suite = node.get("checkSuite")
-        app = suite.get("app") if isinstance(suite, dict) else None
-        if not isinstance(app, dict):
-            raise ValueError("missing batch check application")
-        key = _text(app.get("id")), _text(node.get("name"))
-        started = timestamp(node["startedAt"]) if node.get("startedAt") is not None else None
-        previous = selected.get(key)
-        if previous is not None:
-            if started is None or previous[0] is None or started == previous[0]:
-                raise ValueError("ambiguous batch check rerun ordering")
-            if started < previous[0]:
+def _connection(value: object, size: int) -> tuple[int, list[Any], bool, str | None]:
+    if not isinstance(value, dict):
+        raise ValueError("missing batch check collection")
+    total, page = value.get("totalCount"), value.get("pageInfo")
+    items = value.get("edges", value.get("nodes"))
+    if (
+        type(total) is not int or not 0 <= total <= MAX_RECORDS
+        or not isinstance(items, list) or len(items) > size
+        or not isinstance(page, dict) or type(page.get("hasNextPage")) is not bool
+        or any(not isinstance(item, dict) for item in items)
+    ):
+        raise ValueError("invalid or changing batch collection")
+    cursor = page.get("endCursor")
+    return total, items, page["hasNextPage"], None if cursor is None else _text(cursor)
+
+
+def _status(node: dict[str, Any]) -> dict[str, Any]:
+    timestamp(node.get("createdAt"))
+    return {
+        "context": _text(node.get("context")), "state": str(node.get("state")).lower(),
+        "description": node.get("description"), "target_url": node.get("targetUrl"),
+        "created_at": node["createdAt"],
+    }
+
+
+def _advance(cursor: str | None, more: bool, seen: set[str]) -> str:
+    if not more or cursor is None or cursor in seen:
+        raise ValueError("repeated batch collection cursor")
+    seen.add(cursor)
+    return cursor
+
+
+@dataclass
+class _Continuation:
+    before: str | None
+    suite: str
+    cursor: str
+    total: int
+    count: int
+
+
+@dataclass
+class CheckSuites:
+    """Head-commit check suites with provider-latest runs, plus legacy statuses.
+
+    Runs are not re-selected by App, name or time; the provider's ``LATEST``
+    filter matches the scalar REST read. Overflowing suites resume one at a time.
+    Statuses come from bounded rollup pages until ``statusContextCount`` is met.
+    Suite, per-suite run and status cursors belong to independent connections.
+    """
+
+    total: int | None = None
+    after: str | None | bool = None
+    pending: list[_Continuation] = field(default_factory=list)
+    runs: list[dict[str, Any]] = field(default_factory=list)
+    suites: set[str] = field(default_factory=set)
+    run_ids: set[str] = field(default_factory=set)
+    edge_cursors: set[str] = field(default_factory=set)
+    run_cursors: dict[str, set[str]] = field(default_factory=dict)
+    status_after: str | None | bool = None
+    status_shape: tuple[int, int] | None = None
+    status_seen: int = 0
+    statuses: list[dict[str, Any]] = field(default_factory=list)
+    status_ids: set[str] = field(default_factory=set)
+    status_cursors: set[str] = field(default_factory=set)
+
+    @property
+    def _reading_suites(self) -> bool:
+        return bool(self.pending) or self.after is not False
+
+    @property
+    def cursor(self) -> str | None | bool:
+        if not self._reading_suites and self.status_after is False:
+            return False
+        return "incomplete"
+
+    def request(self) -> tuple[str | None | bool, str | None, str | None | bool]:
+        if self.pending:
+            return self.pending[0].before, self.pending[0].cursor, self.status_after
+        return self.after, None, self.status_after
+
+    def _runs(self, suite: str, value: object, expected: int | None, count: int) -> tuple[int, int, str | None]:
+        total, nodes, more, cursor = _connection(value, RUN_PAGE_SIZE)
+        if expected is not None and total != expected:
+            raise ValueError("invalid or changing batch collection")
+        count += len(nodes)
+        if count > total or more != (count < total) or more and not nodes:
+            raise ValueError("incomplete batch collection")
+        for node in nodes:
+            identity = _text(node.get("id"))
+            if identity in self.run_ids:
+                raise ValueError("duplicate batch collection member")
+            _text(node.get("name"))
+            self.run_ids.add(identity)
+            self.runs.append(node)
+        if len(self.runs) > MAX_RECORDS:
+            raise ValueError("invalid or changing batch collection")
+        if not more:
+            return total, count, None
+        return total, count, _advance(cursor, more, self.run_cursors.setdefault(suite, set()))
+
+    def _status_page(self, value: object) -> None:
+        if value is None:
+            if self.status_shape is not None:
+                raise ValueError("batch check rollup changed")
+            self.status_after = False
+            return
+        contexts = value.get("contexts") if isinstance(value, dict) else None
+        total, nodes, more, cursor = _connection(contexts, PAGE_SIZE)
+        assert isinstance(contexts, dict)
+        expected = contexts.get("statusContextCount")
+        if type(expected) is not int or not 0 <= expected <= total or (
+            self.status_shape is not None and self.status_shape != (total, expected)
+        ):
+            raise ValueError("invalid or changing batch collection")
+        self.status_shape = total, expected
+        self.status_seen += len(nodes)
+        if self.status_seen > total or more != (self.status_seen < total):
+            raise ValueError("incomplete batch collection")
+        for node in nodes:
+            kind = node.get("__typename")
+            if kind == "CheckRun":
                 continue
-        selected[key] = started, node
-    return [node for _, node in selected.values()]
-
-
-def _checks(nodes: list[dict[str, Any]]) -> ChecksReport:
-    statuses, runs = [], []
-    check_nodes = []
-    for node in nodes:
-        if node.get("__typename") == "StatusContext":
-            timestamp(node.get("createdAt"))
-            statuses.append({
-                "context": _text(node.get("context")), "state": str(node.get("state")).lower(),
-                "description": node.get("description"), "target_url": node.get("targetUrl"),
-                "created_at": node["createdAt"],
-            })
-        elif node.get("__typename") == "CheckRun":
-            check_nodes.append(node)
+            if kind != "StatusContext" or _text(node.get("id")) in self.status_ids:
+                raise ValueError("duplicate batch status context")
+            self.status_ids.add(node["id"])
+            self.statuses.append(_status(node))
+        if len(self.statuses) == expected:
+            self.status_after = False
+        elif len(self.statuses) > expected or not more:
+            raise ValueError("incomplete batch collection")
         else:
-            raise ValueError("unknown batch check context")
-    statuses.sort(key=lambda row: row["created_at"], reverse=True)
-    for node in _latest_runs(check_nodes):
-        runs.append({
-            "name": node["name"], "status": str(node.get("status")).lower(),
-            "conclusion": str(node.get("conclusion")).lower(),
-            "details_url": node.get("detailsUrl"), "html_url": node.get("url"),
-            "output": {"summary": node.get("summary"), "title": node.get("title")},
-        })
+            self.status_after = _advance(cursor, more, self.status_cursors)
+
+    def append(self, suites: object = ..., rollup: object = ...) -> None:
+        if self.cursor is False:
+            raise ValueError("unexpected completed batch collection")
+        if (suites is not ...) != self._reading_suites or (rollup is not ...) != (self.status_after is not False):
+            raise ValueError("unexpected batch check collection")
+        if rollup is not ...:
+            self._status_page(rollup)
+        if suites is ...:
+            return
+        size = 1 if self.pending else SUITE_PAGE_SIZE
+        total, edges, more, end = _connection(suites, size)
+        if self.total is not None and total != self.total:
+            raise ValueError("invalid or changing batch collection")
+        self.total = total
+        nodes = []
+        for edge in edges:
+            node = edge.get("node")
+            if not isinstance(node, dict):
+                raise ValueError("redacted batch collection member")
+            nodes.append((_text(edge.get("cursor")), _text(node.get("id")), node.get("checkRuns")))
+        if self.pending:
+            pending = self.pending[0]
+            if len(nodes) != 1 or nodes[0][1] != pending.suite:
+                raise ValueError("batch check suite continuation changed")
+            _, pending.count, cursor = self._runs(pending.suite, nodes[0][2], pending.total, pending.count)
+            if cursor is None:
+                self.pending.pop(0)
+            else:
+                pending.cursor = cursor
+            return
+        before = self.after if isinstance(self.after, str) else None
+        count = len(self.suites) + len(nodes)
+        if count > total or more != (count < total) or more and (not nodes or end != nodes[-1][0]):
+            raise ValueError("incomplete batch collection")
+        for edge_cursor, suite, runs in nodes:
+            if suite in self.suites or edge_cursor in self.edge_cursors:
+                raise ValueError("duplicate batch collection member")
+            self.suites.add(suite)
+            self.edge_cursors.add(edge_cursor)
+            run_total, run_count, cursor = self._runs(suite, runs, None, 0)
+            if cursor is not None:
+                self.pending.append(_Continuation(before, suite, cursor, run_total, run_count))
+            before = edge_cursor
+        self.after = end if more else False
+
+
+def _checks(statuses: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> ChecksReport:
+    statuses = sorted(statuses, key=lambda row: row["created_at"], reverse=True)
+    runs = [{
+        "name": node["name"], "status": str(node.get("status")).lower(),
+        "conclusion": str(node.get("conclusion")).lower(),
+        "details_url": node.get("detailsUrl"), "html_url": node.get("url"),
+        "output": {"summary": node.get("summary"), "title": node.get("title")},
+    } for node in nodes]
     latest: dict[str, dict[str, Any]] = {}
     for row in statuses:
         latest.setdefault(row["context"].casefold(), row)
@@ -223,8 +371,8 @@ def _checks(nodes: list[dict[str, Any]]) -> ChecksReport:
 class Member:
     number: int
     candidate: dict[str, Any] | None = None
-    collections: dict[str, Collection] = field(default_factory=lambda: {
-        name: Collection() for name in COLLECTIONS
+    collections: dict[str, Collection | CheckSuites] = field(default_factory=lambda: {
+        name: CheckSuites() if name == "checks" else Collection() for name in COLLECTIONS
     })
     reason: str = ""
 
@@ -233,16 +381,35 @@ class Member:
         return not self.reason and all(item.cursor is False for item in self.collections.values())
 
     def request(self) -> PageRequest:
-        return PageRequest(self.number, **{
-            name: item.cursor for name, item in self.collections.items()
-        })
+        checks, runs, status = self._suites.request()
+        return PageRequest(
+            self.number, labels=self.collections["labels"].cursor,
+            reviews=self.collections["reviews"].cursor, checks=checks, runs=runs, status=status,
+        )
+
+    @property
+    def _suites(self) -> CheckSuites:
+        suites = self.collections["checks"]
+        assert isinstance(suites, CheckSuites)
+        return suites
+
+    def _nodes(self, name: str) -> list[dict[str, Any]]:
+        collection = self.collections[name]
+        assert isinstance(collection, Collection)
+        return collection.nodes
 
     def append(self, value: object) -> None:
         if not isinstance(value, dict):
             raise ValueError("missing batch candidate")
         candidate = _candidate(value, self.number)
-        if self.candidate is not None and candidate != self.candidate:
-            raise ValueError("batch candidate changed")
+        if self.candidate is not None:
+            # A moved base resets the provider's lazily computed mergeability;
+            # an unchanged head/base may resolve UNKNOWN between pages.
+            known = {item for item in (candidate["mergeable"], self.candidate["mergeable"])
+                     if item != "UNKNOWN"}
+            if len(known) > 1 or {**candidate, "mergeable": ""} != {**self.candidate, "mergeable": ""}:
+                raise ValueError("batch candidate changed")
+            candidate["mergeable"] = known.pop() if known else "UNKNOWN"
         self.candidate = candidate
         commits = value.get("commits")
         nodes = commits.get("nodes") if isinstance(commits, dict) else None
@@ -255,25 +422,16 @@ class Member:
             collection = self.collections[name]
             if collection.cursor is False:
                 continue
-            evidence: object
-            if name == "checks":
-                rollup = commit.get("statusCheckRollup", ...)
-                if rollup is None:
-                    evidence = {"totalCount": 0, "nodes": [],
-                                "pageInfo": {"hasNextPage": False, "endCursor": None}}
-                elif isinstance(rollup, dict):
-                    evidence = rollup.get("contexts")
-                else:
-                    raise ValueError("missing batch check rollup")
+            if isinstance(collection, CheckSuites):
+                collection.append(commit.get("checkSuites", ...), commit.get("statusCheckRollup", ...))
             else:
-                evidence = value.get(name)
-            collection.append(evidence)
+                collection.append(value.get(name))
 
     def snapshot(self) -> PRSnapshot:
         if not self.complete or self.candidate is None:
             raise ValueError("incomplete batch candidate")
         value = self.candidate
-        checks = _checks(self.collections["checks"].nodes)
+        checks = _checks(self._suites.statuses, self._suites.runs)
         if not checks.complete:
             raise ValueError("incomplete batch checks")
         return PRSnapshot(
@@ -282,8 +440,8 @@ class Member:
             base_ref=value["base_ref"], updated_at=value["updated_at"], endpoint="github.com",
             title=value["title"], draft=value["draft"], author=value["author"],
             mergeable={"MERGEABLE": True, "CONFLICTING": False, "UNKNOWN": None}[value["mergeable"]],
-            reviews=_reviews(self.collections["reviews"].nodes), reviews_complete=True,
-            labels=tuple(_text(node.get("name")) for node in self.collections["labels"].nodes),
+            reviews=_reviews(self._nodes("reviews")), reviews_complete=True,
+            labels=tuple(_text(node.get("name")) for node in self._nodes("labels")),
             checks_state=checks.state, checks_complete=checks.complete,
             check_failures=checks.failures, check_failures_omitted=checks.omitted,
         )

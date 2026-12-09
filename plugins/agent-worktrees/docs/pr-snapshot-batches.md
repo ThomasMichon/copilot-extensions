@@ -32,8 +32,10 @@ bounded by its expiry. No retry, redirect or scalar fallback occurs.
 
 Only a source-owned query template and typed repository, PR and cursor
 variables reach `https://api.github.com/graphql` through POST. Labels, reviews
-and check contexts use pages of at most 100; the ten-member template stays
-within 8,192 returned nodes and predicts primary cost one. It requests
+and status-rollup contexts use pages of at most 100; head-commit check suites use
+pages of eight (`suite_page_size`), each with at most 50 runs
+(`run_page_size`). The ten-member template stays within 8,192 returned nodes
+(7,090) and 130 connection requests, predicting primary cost one. It requests
 candidate metadata and bounded captured check diagnostics, not PR/review bodies,
 threads, diffs, source or log artifacts.
 
@@ -50,18 +52,32 @@ Every requested PR has one `results` entry with `pr`, `outcome`, `reason` and
 add labels and omitted-failure count, and report complete review/check
 collections. Reviews retain numeric 64-bit database IDs, timestamps, commit
 provenance and dismissed/pending states. Check normalization shares the REST
-owner's aggregation and bounded diagnostics. Native application identity and
-start times select the latest run for each application/check name; a rerun with
-missing or tied ordering evidence remains unavailable rather than selecting a
-stale failure or inventing a current pass. Observed green checks are not a
-required-policy verdict or permission to merge.
+owner's aggregation and bounded diagnostics. The `check_identity` value
+`commit-check-suites-latest/v1` declares the check source: every check suite on
+the head commit, each with the provider's `LATEST` check runs, plus the head
+commit's legacy status contexts (newest first per case-insensitive context).
+Status contexts come from paginated status-rollup pages that select only
+`StatusContext` fields and stop once the rollup's `statusContextCount` is met;
+a changed count or a traversal that ends short leaves the member unavailable.
+This matches the scalar REST commit check-runs read, including suites from
+manual dispatch and dynamic workflows that a PR status rollup omits. Runs are
+not re-selected by application, name or start time, so a same-named failure in
+another suite remains observed. The query requests no App, installation or
+organization field. A suite with more than one page of latest runs resumes
+through a one-suite continuation within the same operation budget; a changed
+suite, total or duplicate run leaves that member unavailable. Suite, per-suite
+run and status cursors are tracked as independent connections. Observed green
+checks are not a required-policy verdict or permission to merge.
 
 Missing/foreign members, redacted data, duplicate IDs/cursors, changing
 candidate identity or collection totals, unknown checks and incomplete pages
 produce per-member unavailability, never an empty successful population.
 Scoped GraphQL errors invalidate that member; unscoped errors invalidate the
 response. Head/base and PR mutation evidence must remain equal across pages,
-but this is not an atomic multi-page provider snapshot.
+but this is not an atomic multi-page provider snapshot. Provider-computed
+`UNKNOWN` mergeability may resolve between pages while head and base stay
+unchanged; the known value is reported, and two different known values leave
+the member unavailable.
 
 Scoped error reasons use `provider-member-error:<kind>:<area>`. Kind is one of
 `forbidden`, `not-found`, `internal`, `service-unavailable`, `unprocessable`,
