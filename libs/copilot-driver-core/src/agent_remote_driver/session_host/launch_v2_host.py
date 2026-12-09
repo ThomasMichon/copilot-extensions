@@ -29,7 +29,7 @@ from .child_io import finish_stderr_capture
 from .host import SessionHost
 from .host_auth import HostAuth
 from .host_custody import install_owner_stop, process_start_ticks, reap_child
-from .host_shutdown import set_child_subreaper
+from .host_shutdown import SHUTDOWN_DEADLINE_S, drain, set_child_subreaper
 from .launch_v2 import EXIT_FAILED, LAUNCH_ENV, LaunchRequest
 from .launcher import _ACQUISITION_ENV, _require_receiving_policy, _spawn_child
 from .startup_admission import CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient
@@ -208,6 +208,7 @@ async def run_v2_host(
         drain_complete=lambda: reg.remove_launch_files(dirfd, launch_id),
     )
     tasks: list[asyncio.Task[Any]] = []
+    finished = False
     uninstall_stop = install_owner_stop(host, child)
     try:
         port = await host.serve(port=0)
@@ -225,6 +226,11 @@ async def run_v2_host(
         done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             await task
+        finished = True
+    except BaseException as error:
+        # Answer now; the teardown below can take up to its own deadline.
+        reply.error(error.code if isinstance(error, reg.RegistrationError) else "host-failed")
+        raise
     finally:
         uninstall_stop()
         for task in tasks:
@@ -238,4 +244,30 @@ async def run_v2_host(
                 try:
                     await reap_child(child)
                 finally:
-                    await finish_stderr_capture(child)
+                    try:
+                        if not finished:
+                            await drain_failed_start(child)
+                    finally:
+                        await finish_stderr_capture(child)
+
+
+async def drain_failed_start(child: Any) -> int:
+    """Kill and reap what copilot left behind when shutdown never ran.
+
+    A failed start (the bind or the registration write failing after copilot
+    started) or a failure while serving closes the Host without its shutdown
+    routine, and killing copilot alone would leave the descendants this
+    subreaper inherited running. This drain is bounded by the shutdown
+    deadline. It never calls the drain-complete callback: the claim stays,
+    because the launch is spent (design A.13, rows 13-1 and 13-9). Returns
+    the number of processes still outstanding.
+    """
+    loop = asyncio.get_running_loop()
+    waiter = asyncio.ensure_future(child.wait())
+    try:
+        return await drain(waiter, child.pid, loop.time() + SHUTDOWN_DEADLINE_S, clock=loop.time)
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+        elif not waiter.cancelled():
+            waiter.exception()

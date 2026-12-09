@@ -3,7 +3,9 @@
 The far-side bridge runs the registration subcommands and ``--launch-v2``
 through one SSH exec each. They need only the standard library and
 ``host_registration``, so they are dispatched here instead of paying for
-``launcher``'s module-level imports. Everything else goes to ``launcher``.
+``launcher``'s module-level imports. Everything else goes to ``launcher``,
+marked as entered through this front door so that ``--support-json`` may
+advertise v2 (see ``support.v2_front_door``).
 """
 
 from __future__ import annotations
@@ -26,5 +28,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return launch_main(args[1:])
     from .launcher import main as launcher_main
+    from .support import v2_front_door
 
-    return launcher_main(args)
+    with v2_front_door():
+        return launcher_main(args)

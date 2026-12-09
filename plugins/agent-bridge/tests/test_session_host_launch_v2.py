@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import suppress
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,8 @@ pytestmark = [
 
 if sys.platform != "linux":
     pytest.skip("the v2 far side is Linux-only", allow_module_level=True)
+
+import fcntl  # POSIX-only: imported after the skip so Windows collection succeeds
 
 from agent_remote_driver.session_host import entry, launch_v2, launch_v2_host, launcher, support
 from agent_remote_driver.session_host import host_auth
@@ -170,13 +171,50 @@ def _session_members(sid: int) -> list[int]:
     return members
 
 
-def _kill_host(host_pid: int | None) -> None:
-    """SIGKILL the Host this test launched and every process in its session."""
-    if host_pid is None:
-        return
-    for pid in _session_members(host_pid):
+def _kill_pinned(
+    pid: int, ticks: str, sid: int, *,
+    sender: Callable[[int, int], None] = signal.pidfd_send_signal,
+) -> bool:
+    """SIGKILL ``pid`` only while it is still the process the census saw.
+
+    The pidfd pins one process; the start ticks and session read after
+    opening it prove the PID was not reused since the census.
+    """
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return False
+    try:
+        fields = _stat_fields(pid)
+        if fields is None or fields[19] != ticks or fields[3] != str(sid):
+            return False
         with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+            sender(pidfd, signal.SIGKILL)
+        return True
+    finally:
+        os.close(pidfd)
+
+
+def _kill_host(ready: dict[str, Any] | None) -> None:
+    """SIGKILL the Host this test launched and every process in its session.
+
+    Each process is signalled through a pidfd verified against its census
+    identity, and nothing is signalled when the Host's PID now leads an
+    unrelated session.
+    """
+    if ready is None:
+        return
+    host_pid, host_ticks = ready["host_pid"], str(ready["host_start_ticks"])
+    leader = _stat_fields(host_pid)
+    if leader is not None and leader[19] != host_ticks:
+        return
+    census = []
+    for pid in _session_members(host_pid):
+        fields = _stat_fields(pid)
+        if fields is not None and int(fields[19]) >= int(host_ticks):
+            census.append((pid, fields[19]))
+    for pid, ticks in census:
+        _kill_pinned(pid, ticks, host_pid)
 
 
 def _wait_gone(pid: int, timeout: float = 15.0) -> bool:
@@ -252,12 +290,12 @@ async def test_launch_v2_host_outlives_launch_registers_and_drains(
     workspace = _workspace(tmp_path)
     instance = _prepare(bundle, home)
     key, stdin = _secret()
-    host_pid = None
+    launched = None
     try:
         # run() returns only once every holder of the stdout pipe has closed
         # it, so neither the Host nor copilot kept the exec channel's stdio.
         done = _bundle_run(bundle, home, _launch_args(instance, workspace), stdin=stdin)
-        ready = _ready(done)
+        ready = launched = _ready(done)
         host_pid = ready["host_pid"]
         assert done.stdout.count("\n") == 1
         assert set(ready) == {
@@ -293,7 +331,7 @@ async def test_launch_v2_host_outlives_launch_registers_and_drains(
         assert _names(home) == {reg.DIR_TOKEN, reg.HOST_LOCK}
         assert _lock_free(_session(home) / reg.HOST_LOCK)
     finally:
-        _kill_host(host_pid)
+        _kill_host(launched)
 
 
 def test_launch_v2_fenced_launch_never_starts(
@@ -352,18 +390,17 @@ async def test_launch_v2_noisy_startup_file_keeps_last_ready_line(
     forged = launch_v2.READY_PREFIX + json.dumps({"port": 1, "host_pid": 1})
     rc.write_text(f"echo welcome\necho '{forged}'\n", encoding="utf-8")
     key, stdin = _secret()
-    host_pid = None
+    launched = None
     try:
         done = _bundle_run(
             bundle, home, _launch_args(instance, workspace), stdin=stdin, shell_rc=rc,
         )
         assert done.stdout.splitlines()[:2] == ["welcome", forged]
-        ready = _ready(done)
-        host_pid = ready["host_pid"]
+        ready = launched = _ready(done)
         assert ready["port"] != 1 and ready["launch_id"] == _LAUNCH
         assert (await _inspect_and_terminate(ready, key))[1] == ("complete", 0)
     finally:
-        _kill_host(host_pid)
+        _kill_host(launched)
 
 
 def test_launch_v2_stdin_consuming_startup_file_fails_bad_secret(
@@ -657,6 +694,136 @@ def test_reply_ignores_a_foreground_that_gave_up(pipe: _Pipe) -> None:
     pipe.closed(pipe.write_fd, by_test=False)
 
 
+def test_pinned_kill_refuses_an_identity_the_census_did_not_see() -> None:
+    sent: list[tuple[int, int]] = []
+
+    def sender(pidfd: int, signum: int) -> None:
+        sent.append((pidfd, signum))
+
+    me, fields = os.getpid(), _stat_fields(os.getpid())
+    assert fields is not None
+    ticks, sid = fields[19], int(fields[3])
+    # A reused PID shows other start ticks or another session: never signalled.
+    assert not _kill_pinned(me, str(int(ticks) + 1), sid, sender=sender)
+    assert not _kill_pinned(me, ticks, sid + 1, sender=sender)
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    assert not _kill_pinned(gone.pid, ticks, sid, sender=sender)
+    assert sent == []
+    # Only the exact census identity is signalled, through its pidfd.
+    assert _kill_pinned(me, ticks, sid, sender=sender)
+    assert len(sent) == 1 and sent[0][1] == signal.SIGKILL
+
+
+def test_kill_host_refuses_a_reused_host_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[int] = []
+
+    def record(pid: int, *_args: object, **_kwargs: object) -> bool:
+        killed.append(pid)
+        return True
+
+    monkeypatch.setattr(sys.modules[__name__], "_kill_pinned", record)
+    fields = _stat_fields(os.getpid())
+    assert fields is not None
+    # This PID now belongs to a process that started at other ticks.
+    _kill_host({"host_pid": os.getpid(), "host_start_ticks": int(fields[19]) + 1})
+    _kill_host(None)
+    assert killed == []
+
+
+_FAILED_START_SCRIPT = r"""
+import asyncio, json, os, sys, time
+from agent_remote_driver.session_host import host_registration as reg
+from agent_remote_driver.session_host import host_shutdown, launch_v2_host
+from agent_remote_driver.session_host.launch_v2 import LaunchRequest
+
+PIDFILE = sys.argv[1]
+# A copilot whose setsid grandchild holds none of its pipes, so only the
+# drain, not copilot's death, can end it.
+COPILOT = ("import os, subprocess, sys, time; "
+           "p = subprocess.Popen(['sleep', '60'], start_new_session=True, "
+           "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+           "open(sys.argv[1] + '.tmp', 'w').write(str(p.pid)); "
+           "os.replace(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(60)")
+read_fd, write_fd = os.pipe()
+os.set_blocking(read_fd, False)
+removed, observed = [], {}
+real_drain = launch_v2_host.drain
+
+
+async def fake_spawn(argv, cwd, env, **_policy):
+    return await asyncio.create_subprocess_exec(
+        sys.executable, "-c", COPILOT, PIDFILE,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+
+
+def failing_write(dirfd, **_facts):
+    deadline = time.monotonic() + 20
+    while not os.path.exists(PIDFILE) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    raise reg.RegistrationError("unsafe-directory")
+
+
+async def observed_drain(*args, **kwargs):
+    try:
+        observed["reply"] = os.read(read_fd, 200).decode()
+    except BlockingIOError:
+        observed["reply"] = None
+    observed["remaining"] = await real_drain(*args, **kwargs)
+    return observed["remaining"]
+
+
+async def main():
+    if not host_shutdown.set_child_subreaper():
+        print(json.dumps({"skip": "no child subreaper"}))
+        return
+    launch_v2_host._spawn_child = fake_spawn
+    launch_v2_host.drain = observed_drain
+    reg.write_registration = failing_write
+    reg.remove_launch_files = lambda *args: removed.append(args)
+    request = LaunchRequest("sid-1", "0" * 32, {"boot_id": "boot"}, None, None, ["copilot"])
+    held = launch_v2_host.Held(-1, os.getpid(), 1, os.getsid(0))
+    error = None
+    try:
+        await launch_v2_host.run_v2_host.__wrapped__(
+            -1, request, "ab" * 32, held, launch_v2_host._Reply(write_fd))
+    except reg.RegistrationError as exc:
+        error = exc.code
+    grandchild = int(open(PIDFILE).read())
+    try:
+        os.kill(grandchild, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    print(json.dumps({"error": error, "alive": alive, "removed": len(removed),
+                      "children": sorted(host_shutdown.list_children() or []), **observed}))
+
+asyncio.run(main())
+"""
+
+
+def test_failed_start_drains_descendants_and_keeps_the_claim(tmp_path: Path) -> None:
+    # Never in pytest's own process: becoming a subreaper is irreversible.
+    env = {
+        key: value for key, value in os.environ.items() if key not in _SCRUBBED
+    }
+    env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
+    result = subprocess.run(
+        [sys.executable, "-c", _FAILED_START_SCRIPT, str(tmp_path / "grandchild.pid")],
+        capture_output=True, text=True, timeout=120, env=env, check=True,
+    )
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    if "skip" in outcome:
+        pytest.skip(outcome["skip"])
+    # The registration write failed after copilot started: the foreground got
+    # its error before the drain began, the orphaned setsid grandchild was
+    # killed and reaped, and the spent claim's files were never removed.
+    assert outcome == {
+        "error": "unsafe-directory", "reply": '{"error":"unsafe-directory"}\n',
+        "remaining": 0, "alive": False, "removed": 0, "children": [],
+    }
+
+
 def test_entry_routes_before_the_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, list[str]]] = []
 
@@ -682,11 +849,31 @@ def test_entry_routes_before_the_launcher(monkeypatch: pytest.MonkeyPatch) -> No
     assert entry._REGISTRATION_COMMANDS == reg.COMMANDS == launcher._REGISTRATION_COMMANDS
 
 
-def test_support_advertises_v2_only_for_the_current_launcher() -> None:
-    current = support.support_info(legacy=False, headed_available=False, lifetime_policies=("acp",))
-    legacy = support.support_info(legacy=True, headed_available=False, lifetime_policies=("legacy",))
+def test_support_advertises_v2_only_through_the_front_door() -> None:
+    def declare(*, legacy: bool) -> dict[str, Any]:
+        policies = ("legacy",) if legacy else ("acp",)
+        return support.support_info(
+            legacy=legacy, headed_available=False, lifetime_policies=policies,
+        )
+
+    direct = declare(legacy=False)
+    with support.v2_front_door():
+        current, legacy = declare(legacy=False), declare(legacy=True)
+    after = declare(legacy=False)
     assert current["host_auth"] == [1, 2] and current["registration"] == 2
-    assert "host_auth" not in legacy and "registration" not in legacy
+    for declaration in (direct, legacy, after):
+        assert "host_auth" not in declaration and "registration" not in declaration
+
+
+def test_only_the_entry_front_door_declares_v2(capsys: pytest.CaptureFixture[str]) -> None:
+    # launcher.main alone cannot route --launch-v2, so its callers (the
+    # installed application and the headed bundle check) declare v1.
+    assert launcher.main(["--support-json"]) == 0
+    direct = json.loads(capsys.readouterr().out)
+    assert entry.main(["--support-json"]) == 0
+    routed = json.loads(capsys.readouterr().out)
+    assert "host_auth" not in direct and "registration" not in direct
+    assert routed["host_auth"] == [1, 2] and routed["registration"] == 2
 
 
 def test_foreground_imports_stay_light(bundle: Path) -> None:
