@@ -29,6 +29,8 @@ command and exits once its effects have finished. Whenever it exits, every
 command still queued, and a running step's unsettled reply, fail with
 :class:`~.messages.OwnerGone` ("owner ended", or "owner failed" when the owner
 raised, in which case ``on_failure`` is told first). Its effects keep running.
+A step still running at exit is cancelled, and ``on_exit`` (which takes the
+owner out of its registry) waits until that step has finished its cleanup.
 
 The owner task runs in an empty context: it inherits nothing from whichever
 caller created it -- no launch-lock hold, no step mark, no hydration
@@ -133,6 +135,7 @@ class SessionOwner:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[None] | None = None
         self._running: _Running | None = None
+        self._lingering: _Running | None = None
         self._crash: BaseException | None = None
         self._crashed: asyncio.Future[None] | None = None
         self._shutdown = False
@@ -435,6 +438,17 @@ class SessionOwner:
             if not running.task.done():
                 running.task.cancel()
                 running.task.add_done_callback(_retrieve)
+                # The replies have failed, but the owner leaves its registry only once
+                # the cancelled step has finished its cleanup: no replacement owner may
+                # run that session's steps beside it.
+                self._lingering = running
+                running.task.add_done_callback(
+                    lambda _task: self._notify_exit(), context=contextvars.Context(),
+                )
+                return
+        self._notify_exit()
+
+    def _notify_exit(self) -> None:
         if self._on_exit is not None:
             try:
                 self._on_exit(self)
@@ -449,9 +463,17 @@ class SessionOwner:
 
     # -- inspection ----------------------------------------------------------
 
+    @property
+    def lingering_step(self) -> asyncio.Task[Any] | None:
+        """The step this exited owner cancelled, while it is still cleaning up."""
+        lingering = self._lingering
+        return None if lingering is None or lingering.task.done() else lingering.task
+
     def snapshot(self) -> OwnerSnapshot:
         now = asyncio.get_running_loop().time()
         running = self._running
+        if running is None and self.lingering_step is not None:
+            running = self._lingering
         oldest = self._inbox.oldest_unsettled()
         if running is not None and running.envelope.reply is not None:
             if not running.envelope.settled:

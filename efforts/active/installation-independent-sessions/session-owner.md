@@ -927,6 +927,12 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   owner's cancellation: a converter or `at_rest` raising one fails the owner as
   any other error would, and the other three are logged like their other
   errors.
+- **No replacement beside a cancelled step.** An owner that exits while a step
+  runs (failed, or cancelled) fails that step's reply at once and cancels the
+  step, but leaves the registry only when the step has finished its cleanup.
+  Until then the registry refuses the session's commands and events with the
+  owner's exit reason, the snapshot still shows the step, and registry
+  shutdown joins it.
 - **Cancelled steps.** A cancelled command step settles its reply as
   cancelled, and the owner carries on. A cancelled event step fails the owner,
   because an event has no caller to report to.

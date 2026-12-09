@@ -18,8 +18,9 @@ from agent_bridge.session_owner.messages import (
     EventKind,
     Generations,
     Message,
+    OwnerGone,
 )
-from agent_bridge.session_owner.owner import SHUTTING_DOWN, SessionOwner
+from agent_bridge.session_owner.owner import OWNER_ENDED, OWNER_FAILED, SHUTTING_DOWN, SessionOwner
 from agent_bridge.session_owner.registry import OwnerRegistry
 from agent_bridge.session_owner.write_check import NO_OWNER, OUTSIDE_OWNER, owner_write_check
 from agent_bridge.session_state import WriteCheck, install_write_check, publish
@@ -175,6 +176,92 @@ async def test_shutdown_returns_stragglers_without_cancelling_them() -> None:
     slow_task = task_of(stragglers[0])
     assert slow_task is not None
     await slow_task
+
+
+@pytest.mark.asyncio
+async def test_no_replacement_runs_beside_a_failed_owners_step_cleanup() -> None:
+    effect_gate, cleanup_gate = asyncio.Event(), asyncio.Event()
+    entered, cleaning = asyncio.Event(), asyncio.Event()
+    trace: list[str] = []
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: Any) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), gens=Generations(), to_event=broken)
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await cleanup_gate.wait()
+            trace.append("cleaned")
+            raise
+
+    async def inspect(owner: SessionOwner, message: Message) -> Any:
+        trace.append("inspect")
+        return message.payload
+
+    registry = registry_of(
+        Script(start=launch, submit=submit, inspect=inspect), at_rest=never_at_rest,
+    )
+    await registry.call("a", Command(K.START))
+    failed = registry.peek("a")
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+    await entered.wait()
+    effect_gate.set()
+
+    with pytest.raises(OwnerGone) as gone:
+        await asyncio.wait_for(caller, 5)  # the reply fails before the cleanup ends
+    assert gone.value.reason == OWNER_FAILED
+    await cleaning.wait()
+    with pytest.raises(OwnerGone) as refused:
+        await registry.call("a", Command(K.INSPECT, 1))
+    assert refused.value.reason == OWNER_FAILED
+    assert registry.peek("a") is failed
+    assert failed is not None and failed.snapshot().step is not None
+
+    cleanup_gate.set()
+    await until(lambda: registry.peek("a") is None)
+    assert await registry.call("a", Command(K.INSPECT, 2)) == 2
+    assert trace == ["cleaned", "inspect"]
+    fresh = registry.peek("a")
+    assert fresh is not None and fresh is not failed
+    task_of(fresh).cancel()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_joins_a_cancelled_step_still_cleaning_up() -> None:
+    entered, cleanup_gate = asyncio.Event(), asyncio.Event()
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await cleanup_gate.wait()
+            raise
+
+    registry = registry_of(Script(submit=submit), at_rest=never_at_rest)
+    envelope = registry.post("a", Command(K.SUBMIT))
+    await entered.wait()
+    owner = registry.peek("a")
+    assert owner is not None
+    task_of(owner).cancel()
+    await asyncio.wait({task_of(owner)})
+    assert owner.exited == OWNER_ENDED and owner.lingering_step is not None
+    with pytest.raises(OwnerGone):
+        await reply_of(envelope)
+
+    assert await registry.shutdown(timeout=0.05) == [owner]
+    cleanup_gate.set()
+    await until(lambda: registry.peek("a") is None)
+    assert owner.lingering_step is None
 
 
 def test_the_registry_belongs_to_one_loop() -> None:

@@ -4,6 +4,10 @@ Owners are lazy. :meth:`OwnerRegistry.get_or_create` is a synchronous
 dictionary operation on the loop, so two callers can never create two owners
 for one session. An owner that retires or exits leaves the registry -- only if
 its entry is still that owner -- and the next command creates a fresh one.
+An owner that exited while a step ran leaves only once that cancelled step has
+finished its cleanup; until then the session's commands and events are refused
+with the owner's exit reason (:class:`~.messages.OwnerGone`), so no
+replacement runs beside the cleanup.
 
 A caller sends a command with :meth:`OwnerRegistry.call` and awaits its reply.
 Cancelled while the command is still queued, the caller withdraws it; once the
@@ -27,7 +31,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .inbox import Envelope
-from .messages import Command, CommandKind, CommandRefused, InboxClosed, Message
+from .messages import Command, CommandKind, CommandRefused, InboxClosed, Message, OwnerGone
 from .owner import SHUTTING_DOWN, SessionOwner
 
 OwnerFactory = Callable[[str], SessionOwner]
@@ -69,6 +73,9 @@ class OwnerRegistry:
         owner = self.get(session_id)
         if owner is not None:
             return owner
+        stale = self._owners.get(session_id)
+        if stale is not None and stale.exited is not None and stale.lingering_step is not None:
+            raise OwnerGone(stale.exited)
         if self._closing:
             raise CommandRefused(SHUTTING_DOWN)
         owner = self._factory(session_id)
@@ -112,17 +119,23 @@ class OwnerRegistry:
     async def shutdown(self, timeout: float) -> list[SessionOwner]:
         """Shut every owner down; return those still running after ``timeout`` seconds.
 
+        An exited owner whose cancelled step is still cleaning up counts as running.
+
         From then on the registry creates no owner.
         """
         self._check_loop()
         self._closing = True
         owners = [owner for owner in self._owners.values() if owner.exited is None]
+        # An exited owner's cancelled step may still be cleaning up; it is joined too.
+        cleaning = [owner for owner in self._owners.values() if owner.lingering_step is not None]
         for owner in owners:
             try:
                 owner.enqueue(Command(CommandKind.SHUTDOWN))
             except InboxClosed:
                 pass
-        tasks = {owner.task for owner in owners if owner.task is not None}
+        tasks: set[asyncio.Task[Any]] = {owner.task for owner in owners if owner.task is not None}
+        tasks.update(step for owner in cleaning if (step := owner.lingering_step) is not None)
         if tasks:
             await asyncio.wait(tasks, timeout=timeout)
-        return [owner for owner in owners if owner.task is not None and not owner.task.done()]
+        running = [owner for owner in owners if owner.task is not None and not owner.task.done()]
+        return running + [owner for owner in cleaning if owner.lingering_step is not None]
