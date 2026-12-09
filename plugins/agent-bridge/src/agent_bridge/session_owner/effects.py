@@ -124,6 +124,12 @@ class EffectRegistry:
         except Exception as exc:  # the outcome is lost: fail the owner
             self._crash(exc)
             return
+        except asyncio.CancelledError as exc:
+            # Not a cancellation of the owner: as one, _run would skip on_failure.
+            lost = RuntimeError(f"converting the {info.kind} effect's outcome was cancelled")
+            lost.__cause__ = exc
+            self._crash(lost)
+            return
         if event is None:
             self._wake()
             return

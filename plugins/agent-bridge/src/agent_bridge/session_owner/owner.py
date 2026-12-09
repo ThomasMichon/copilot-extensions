@@ -305,7 +305,16 @@ class SessionOwner:
     def _may_exit(self) -> bool:
         if len(self._effects) or len(self._inbox):
             return False
-        return self._shutdown or self._at_rest()
+        if self._shutdown:
+            return True
+        try:
+            return self._at_rest()
+        except asyncio.CancelledError as exc:
+            # Raised by the predicate itself (it is synchronous), not a cancellation of
+            # the owner: as one, _run would skip on_failure.
+            raise RuntimeError(
+                f"at_rest for session owner {self.session_id} raised CancelledError",
+            ) from exc
 
     async def _dispatch(self, envelope: Envelope) -> None:
         message = envelope.message
@@ -353,7 +362,7 @@ class SessionOwner:
     def _state(self) -> str:
         try:
             return self._describe()
-        except Exception:
+        except (Exception, asyncio.CancelledError):  # synchronous: never the owner's own
             logger.exception("describe for session owner %s raised", self.session_id)
             return "?"
 
@@ -404,7 +413,7 @@ class SessionOwner:
             return
         try:
             self._on_failure(self, error)
-        except Exception:
+        except (Exception, asyncio.CancelledError):  # synchronous: never the owner's own
             logger.exception("on_failure for session owner %s raised", self.session_id)
 
     def _close(self, reason: str) -> None:
@@ -429,7 +438,7 @@ class SessionOwner:
         if self._on_exit is not None:
             try:
                 self._on_exit(self)
-            except Exception:
+            except (Exception, asyncio.CancelledError):  # synchronous: never the owner's own
                 logger.exception("on_exit for session owner %s raised", self.session_id)
 
     def _task_done(self, task: asyncio.Task[None]) -> None:

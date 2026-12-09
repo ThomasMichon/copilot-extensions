@@ -544,11 +544,12 @@ async def test_the_snapshot_counts_the_running_steps_reply() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ValueError("no description"), asyncio.CancelledError()])
 async def test_a_failing_describe_does_not_strand_a_reply(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, error: BaseException,
 ) -> None:
     def broken() -> str:
-        raise ValueError("no description")
+        raise error
 
     caplog.set_level(logging.ERROR)
     owner = SessionOwner("s", step=Script(), describe=broken)
@@ -556,3 +557,46 @@ async def test_a_failing_describe_does_not_strand_a_reply(
 
     assert await reply_of(owner.enqueue(Command(K.SUBMIT, "ok"))) == "ok"
     assert any("describe for session owner" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_an_at_rest_check_raising_cancelled_error_fails_the_owner() -> None:
+    failures: list[BaseException] = []
+
+    def broken() -> bool:
+        raise asyncio.CancelledError
+
+    owner = SessionOwner(
+        "s", step=Script(), at_rest=broken, on_failure=lambda o, exc: failures.append(exc),
+    )
+    owner.start()
+    assert await reply_of(owner.enqueue(Command(K.SUBMIT, "ok"))) == "ok"
+
+    with pytest.raises(RuntimeError, match="at_rest") as raised:
+        await asyncio.wait_for(task_of(owner), 5)
+    assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+    assert owner.exited == OWNER_FAILED
+    assert failures == [raised.value]
+
+
+@pytest.mark.asyncio
+async def test_failure_and_exit_callbacks_raising_cancelled_error_keep_the_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def cancel(*args: Any) -> None:
+        raise asyncio.CancelledError
+
+    async def boom(owner: SessionOwner, message: Message) -> Any:
+        raise ValueError("lost outcome")
+
+    caplog.set_level(logging.ERROR)
+    owner = SessionOwner("s", step=Script(turn_finished=boom), on_failure=cancel)
+    owner.start(on_exit=cancel)
+    owner.enqueue(Event(EventKind.TURN_FINISHED))
+
+    with pytest.raises(ValueError, match="lost outcome"):
+        await asyncio.wait_for(task_of(owner), 5)
+    assert owner.exited == OWNER_FAILED
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("on_failure for session owner" in m for m in messages)
+    assert any("on_exit for session owner" in m for m in messages)

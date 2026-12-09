@@ -921,7 +921,12 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   first step is closed by its task's done-callback. An effect outcome that
   can't become an event fails a live owner at once, even while a step runs:
   that step's reply fails with "owner failed" and the step is cancelled. After
-  the owner has exited, or behind an earlier such failure, it is logged.
+  the owner has exited, or behind an earlier such failure, it is logged. A
+  `CancelledError` raised by a synchronous callback (the converter, `at_rest`,
+  `describe`, `on_failure`, `on_exit`) is that callback's own, never the
+  owner's cancellation: a converter or `at_rest` raising one fails the owner as
+  any other error would, and the other three are logged like their other
+  errors.
 - **Cancelled steps.** A cancelled command step settles its reply as
   cancelled, and the owner carries on. A cancelled event step fails the owner,
   because an event has no caller to report to.

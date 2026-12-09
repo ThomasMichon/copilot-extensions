@@ -213,6 +213,40 @@ async def test_an_outcome_that_cannot_become_an_event_fails_the_owner_during_a_s
 
 
 @pytest.mark.asyncio
+async def test_a_converter_raising_cancelled_error_fails_the_owner() -> None:
+    failures: list[BaseException] = []
+    effect_gate, step_gate, entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: EffectOutcome) -> Event:
+        raise asyncio.CancelledError
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), gens=GENS, to_event=broken)
+
+    owner = SessionOwner(
+        "s", step=Script(start=launch, submit=held(step_gate, entered)),
+        at_rest=never_at_rest, on_failure=lambda o, exc: failures.append(exc),
+    )
+    owner.start()
+    await reply_of(owner.enqueue(Command(K.START)))
+    running = owner.enqueue(Command(K.SUBMIT))
+    await entered.wait()
+    effect_gate.set()
+
+    with pytest.raises(RuntimeError, match="was cancelled") as raised:
+        await asyncio.wait_for(task_of(owner), 5)
+    assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+    assert owner.exited == OWNER_FAILED
+    assert failures == [raised.value]
+    with pytest.raises(OwnerGone) as gone:
+        await reply_of(running)
+    assert gone.value.reason == OWNER_FAILED
+
+
+@pytest.mark.asyncio
 async def test_an_outcome_that_cannot_become_an_event_after_exit_is_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
