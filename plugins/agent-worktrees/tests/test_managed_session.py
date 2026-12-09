@@ -2409,7 +2409,7 @@ def test_registered_file_local_write_reuses_original_guard_facts(
     native_entry = scripts / "pre-tool-hook.ps1"
     if case in {"literal-shell-prior-reader", "literal-batch-prior-reader"} or case.startswith("literal-shell-selection-prior-reader"):
         source = native_entry.read_text(encoding="utf-8")
-        boundary = "\ntry {\n    $reader = [IO.StreamReader]"
+        boundary = "\ntry {\n    if (-not $script:rawBound) {"
         assert source.count(boundary) == 1
         prior_reader = NATIVE_READ_V1 if case == "literal-shell-prior-reader" else NATIVE_SHELL_READ_V1
         native_entry.write_text(source.replace(boundary, "\n" + prior_reader + boundary, 1), encoding="utf-8")

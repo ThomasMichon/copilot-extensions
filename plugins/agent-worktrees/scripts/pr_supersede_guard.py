@@ -18,14 +18,7 @@ It is the fourth member of the write-routing guard family, complementing:
   * ``pr_supersede_guard`` (this one) -- requests permission before
     CLOSING another author's open pull request.
 
-Wiring: agent-worktrees' ``hooks.json`` declares a ``preToolUse`` command hook
-that runs ``hook_client.py``, which loads and runs this module's ``decide()``
-alongside its siblings. The hook payload arrives as JSON on **stdin**; the
-decision is written as JSON to **stdout**:
-
-    {"permissionDecision": "ask", "permissionDecisionReason": "<nudge>"}
-
-Anything else (empty / an allow) lets the tool proceed.
+``hook_client.py`` runs ``decide()`` alongside the other write-routing guards.
 
 **Scope, deliberately narrow.** Only ``gh pr close <n>`` (and the equivalent
 ``gh api .../pulls/<n>`` PATCH-to-closed) is guarded. Merging another
@@ -65,11 +58,6 @@ from typing import Any, TypedDict, cast
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
-
-from anchor_shell_parser import (
-    git_tokens, normalize_post_command, shell_command_substitutions, shell_segments,
-)
-
 
 class CloseAttempt(TypedDict):
     number: int
@@ -303,6 +291,8 @@ def _cmd_tokens(segment: str) -> list[str]:
 
 
 def _tokens(segment: str, tool: str) -> list[str]:
+    from anchor_shell_parser import git_tokens
+
     # The shared tokenizer reads apostrophes as quotes, which CMD does not.
     return _cmd_tokens(segment) if tool.lower() == "cmd" else git_tokens(segment, tool)
 
@@ -412,6 +402,8 @@ def _literal_invocation(
     segment: str, shell: str, scan_budget: list[int],
     assignments: dict[str, str] | None = None,
 ) -> list[str]:
+    from anchor_shell_parser import normalize_post_command
+
     effective, _ = normalize_post_command(
         segment, shell, normalize=lambda value: value, scan_budget=scan_budget,
     )
@@ -466,6 +458,8 @@ def _scan_close_attempts(
     pending: list[tuple[str, str, dict[str, str]]], attempts: list[CloseAttempt],
     scan_budget: list[int], substitutions: list[bool], overrides: set[str],
 ) -> None:
+    from anchor_shell_parser import shell_command_substitutions, shell_segments
+
     while pending:
         command, shell, inherited = pending.pop()
         # A GH_REPO/GH_HOST set elsewhere in the command can redirect later calls.

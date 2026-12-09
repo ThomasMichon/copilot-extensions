@@ -50,6 +50,26 @@ def test_observation_owner_uses_guard_tool_and_argument_aliases() -> None:
     })
 
 
+def test_ordinary_commands_do_not_import_shell_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    original = builtins.__import__
+
+    def reject_parser(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "anchor_shell_parser":
+            pytest.fail("ordinary command imported the closure parser")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_parser)
+    spec = importlib.util.spec_from_file_location("lazy_pr_guard", _GUARD_PATH)
+    assert spec and spec.loader
+    lazy_guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lazy_guard)
+    for command in ("echo ready", "git status --short", "Get-Date"):
+        assert not lazy_guard.needs_observations(_shell(command))
+        assert lazy_guard.decide(_shell(command), env={}) is None
+
+
 def test_cleanup_classifier_does_not_mask_ordinary_sdk_initialization_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
