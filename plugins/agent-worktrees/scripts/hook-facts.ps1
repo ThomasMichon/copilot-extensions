@@ -315,6 +315,31 @@ function Send-PostToolReadDemand {
     }
 }
 
+# Mirrors hook_runtime._follow_lease: leases this process as a writer of the
+# migrated roots (named in the migration census's units) before the fence is
+# read, so a migration that fences later still drains it. Held until exit.
+function Enter-FootprintWriterLease([string]$Suite) {
+    if ($null -ne $script:FootprintWriterLease) { return }
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    $start = '-'
+    try {
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            $start = [string]$process.StartTime.ToFileTimeUtc()
+        } elseif ([IO.File]::Exists('/proc/self/stat')) {
+            $stat = [IO.File]::ReadAllText('/proc/self/stat')
+            $start = [string][long]$stat.Substring($stat.LastIndexOf(')') + 2).Split(' ')[19]
+        }
+    } catch { $start = '-' }
+    $writers = [IO.Path]::Combine($Suite, 'footprint-writers')
+    try {
+        $null = [IO.Directory]::CreateDirectory($writers)
+        $script:FootprintWriterLease = [IO.FileStream]::new(
+            [IO.Path]::Combine($writers, "$($process.Id).$start"), [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1,
+            [IO.FileOptions]::DeleteOnClose)
+    } catch {}
+}
+
 # footprint-follow: 1 -- mirrors resolve-runtime.ps1: after `worktree-manager
 # footprint migrate` the resident and its state live under the selected
 # application root. While the migration copies, this reader writes nothing.
@@ -327,8 +352,21 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
     $mode = [StringComparison]::OrdinalIgnoreCase
     $isLegacy = [string]::Equals($Runtime.TrimEnd('\'), $legacy, $mode)
     $isApp = [string]::Equals($Runtime.TrimEnd('\'), $app, $mode)
-    if (-not ($isLegacy -or $isApp) -or -not [IO.Directory]::Exists($folder)) { return $Runtime }
-    try { $fence = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'fence')).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries) } catch { $fence = @() }
+    if (-not ($isLegacy -or $isApp)) { return $Runtime }
+    if ([IO.Directory]::Exists($suite)) { Enter-FootprintWriterLease $suite }
+    if (-not [IO.Directory]::Exists($folder)) { return $Runtime }
+    # A fence being replaced can be briefly unreadable; one that stays unreadable holds this reader.
+    $fence = $null
+    for ($attempt = 0; $attempt -lt 50 -and $null -eq $fence; $attempt++) {
+        try {
+            $fence = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'fence')).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            $fence = @()
+        } catch {
+            Start-Sleep -Milliseconds 10
+        }
+    }
+    if ($null -eq $fence) { throw "footprint migration ? is copying state" }
     if ($fence.Count -eq 3 -and $fence[0] -cmatch '^\d+$' -and $fence[1] -cmatch '^\d+$' -and
         [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt [long]$fence[1] -and
         $env:COPILOT_FOOTPRINT_FENCE_OWNER -cne $fence[2] -and

@@ -949,7 +949,21 @@ entry points they call:
   incarnation while that migration's fence is up, never a reused PID or a
   stale registration. A caller still fenced after its wait resolves nothing
   for that call rather than write a side the copy already read or a
-  selection still being verified. Manager commands, engine operations and
+  selection still being verified. _(Agent-recommended revisions from
+  review:)_ a fenced resolver returns a distinct result, so the CLI front
+  doors (`bin/agent-worktrees`, the payload launcher) exit 75 rather than
+  provision or fall back to a `PATH` interpreter, and managed-session
+  lookup finds no interpreter for that call. Hook processes run payload
+  scripts under a shared interpreter whose image and command line name no
+  migrated root, so each takes a writer lease
+  (`<suite>/footprint-writers/<pid>.<start>`, an empty file removed when the
+  process exits; the start uses the census's units) before its first
+  resolution reads the fence. The drain counts a live leased incarnation as
+  a holder unless it is a registered fence waiter, and the apply prunes
+  leases of exited processes only after the fence is up. Only the first
+  resolution in a process waits; a later one that finds the fence up
+  resolves nothing at once and the process stays a holder until it exits.
+  Manager commands, engine operations and
   `source set`/`reset` are admitted the same way (a command still fenced
   exits 75; an engine operation fails). Apply renews the fence at least
   every 30 seconds while it copies and checks it still holds before the
@@ -1026,7 +1040,11 @@ Known gaps _(agent-recommended)_:
   for that call, and the fence now also covers the switch and its
   verification. The resolver's 60-second wait can exceed a hook's own
   timeout. A waiter whose start time cannot be read (macOS) registers
-  without one and is counted by the drain. The Python nudge fallback does not find a worktree created after
+  without one and is counted by the drain; a lease without a start time
+  counts whichever live process holds its PID. Every hook process creates
+  and removes a lease even when no migration runs, and a hook killed on
+  POSIX leaves its lease until an apply prunes it. The Python nudge
+  fallback does not find a worktree created after
   the migration (it does nothing for it).
 - Late single-writer writes from a launch attempt that started before the
   migration are not swept into the new roots after its session exits.

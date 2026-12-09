@@ -20,13 +20,30 @@ selector is settled:
 
 ``<suite>/footprint-migration/fence``
     ``<pid> <expires-epoch-seconds> <migration-id>``; active while unexpired and
-    its owner runs.
+    its owner runs. On Windows a reader can briefly fail to open it while it is
+    replaced; readers retry, and one that still cannot read it treats the fence
+    as up (``?``) rather than absent.
 ``<suite>/footprint-migration/fence-waiters/<pid>``
     ``<migration-id> <start>``, registered by a writer while it waits for the
     fence, so the drain does not count it as a holder. ``<start>`` is the
     writer's start time in the census's units (``-`` when unknown); a
     registration counts only for that migration and that process incarnation,
     never for a later process that reuses the PID.
+
+A hook resolves its state root from a payload script under a shared
+interpreter, so neither its image nor its command line names a migrated root.
+Such a writer leases itself before it first reads the fence, and keeps the
+lease until it exits:
+
+``<suite>/footprint-writers/<pid>.<start>``
+    An empty file naming one process incarnation (``<start>`` as for a fence
+    waiter). The migration raises its fence before it reads leases, so a
+    writer either sees the fence or its lease is read; the drain counts a
+    leased process as a holder (unless it is parked at the fence) even after
+    it resolved a root before the fence rose. A process whose lease already
+    exists may have resolved a root, so while fenced it writes nothing
+    rather than waiting; only its first resolution may park at the fence.
+    On Windows the lease is deleted when its process ends, however it ends.
 
 The agent-worktrees resolvers and hooks implement the same contract; files
 that do carry ``MARKER``.
@@ -47,6 +64,9 @@ from typing import Any
 MARKER = "footprint-follow: 1"
 SCHEMA = "copilot-extensions.footprint-follow"
 FENCE_WAIT_SECONDS = 60.0
+# A fence being replaced can be briefly unreadable on Windows; reread before failing closed.
+_FENCE_READ_ATTEMPTS = 50
+_FENCE_READ_PAUSE = 0.01
 # Names the migration whose own processes its fence never holds (its lifecycle verbs).
 FENCE_OWNER_ENV = "COPILOT_FOOTPRINT_FENCE_OWNER"
 # Code, never state: a pin to one footprint's runtime keeps that runtime.
@@ -368,10 +388,22 @@ def lower_fence(home: Path, migration_id: str) -> bool:
 
 
 def read_fence(home: Path) -> dict[str, Any] | None:
-    try:
-        parts = (folder(home) / "fence").read_text("ascii").split()
-    except (OSError, UnicodeError):
-        return None
+    """The fence, or ``None`` when there is none (or it is malformed).
+
+    Raises :class:`OSError` when the fence exists but stays unreadable: callers
+    must not take a fence they could not read for no fence.
+    """
+    path = folder(home) / "fence"
+    for attempt in range(_FENCE_READ_ATTEMPTS):
+        try:
+            parts = path.read_text("ascii").split()
+            break
+        except (FileNotFoundError, NotADirectoryError, UnicodeError):
+            return None
+        except OSError:  # being replaced (a sharing violation on Windows)
+            if attempt + 1 >= _FENCE_READ_ATTEMPTS:
+                raise
+            time.sleep(_FENCE_READ_PAUSE)
     if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
         return None
     return {"pid": int(parts[0]), "expiresAt": int(parts[1]), "migrationId": parts[2]}
@@ -402,7 +434,11 @@ def _alive(pid: int) -> bool:
 
 
 def fence_active(home: Path, at: float | None = None) -> bool:
-    fence = read_fence(home)
+    """Whether a fence holds writers; one that cannot be read does."""
+    try:
+        fence = read_fence(home)
+    except OSError:
+        return True
     return (
         fence is not None and (now() if at is None else at) < fence["expiresAt"]
         and _alive(fence["pid"])
@@ -433,6 +469,40 @@ def waiters(home: Path, migration_id: str | None = None) -> dict[int, str]:
         registered, start = fields
         if migration_id is None or registered == migration_id:
             found[int(name)] = start
+    return found
+
+
+def writers_folder(home: Path) -> Path:
+    return home / ".copilot-extensions" / "footprint-writers"
+
+
+def writer_leases(home: Path, *, prune: bool = False) -> set[tuple[int, str]]:
+    """Leased state writers as ``(pid, start)`` process incarnations.
+
+    A start of ``-`` (unknowable on this platform) leases the PID itself, so the
+    drain errs toward waiting. ``prune`` removes leases whose incarnation has
+    exited; a lease names its incarnation, so pruning never removes a later
+    process's lease for a reused PID. Only a migration holding the maintenance
+    record prunes.
+    """
+    directory = writers_folder(home)
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return set()
+    found: set[tuple[int, str]] = set()
+    for name in names:
+        pid_text, _, start = name.partition(".")
+        if not pid_text.isdigit() or not (start == "-" or start.isdigit()):
+            continue
+        pid = int(pid_text)
+        if prune and (not _alive(pid) or start != "-" and started_token(pid) not in ("-", start)):
+            try:
+                (directory / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        found.add((pid, start))
     return found
 
 
@@ -482,7 +552,10 @@ def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
     """
     if not fence_active(home):
         return True
-    fence = read_fence(home)
+    try:
+        fence = read_fence(home)
+    except OSError:
+        fence = {"migrationId": "?"}
     if fence is None:
         return True
     if os.environ.get(FENCE_OWNER_ENV) == fence["migrationId"]:
@@ -518,7 +591,10 @@ def admit(home: Path | None = None, timeout: float | None = None) -> None:
     """
     target = default_home() if home is None else home
     if not wait_for_fence(target, FENCE_WAIT_SECONDS if timeout is None else timeout):
-        fence = read_fence(target) or {"migrationId": "?"}
+        try:
+            fence = read_fence(target) or {"migrationId": "?"}
+        except OSError:
+            fence = {"migrationId": "?"}
         raise FenceRefused(
             f"footprint migration {fence['migrationId']} is copying state; "
             "retry once it finishes")

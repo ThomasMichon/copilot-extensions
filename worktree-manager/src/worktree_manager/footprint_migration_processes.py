@@ -322,6 +322,14 @@ def _at(values: Iterable[str | None], patterns: Iterable[re.Pattern[str]]) -> bo
     return any(pattern.match(text) for pattern in patterns for text in texts)
 
 
+def _holds_lease(process: ProcessInfo, leases: Mapping[int, set[str]]) -> bool:
+    """Whether a writer lease names ``process``; an unknown start errs toward holding."""
+    starts = leases.get(process.pid)
+    return bool(starts) and (
+        "-" in starts or process.started is None or str(process.started) in starts
+    )
+
+
 def _manager_daemon(launch: _Launch | None) -> bool:
     return (
         launch is not None and launch.module == _MANAGER_MODULE
@@ -371,13 +379,17 @@ def census(
     self_pid: int | None = None, writers: Callable[[ProcessInfo], bool] | None = None,
     hosted: Callable[[ProcessInfo], bool] | None = None,
     waiting: Callable[[], Mapping[int, str]] | None = None,
+    leased: Callable[[], Iterable[tuple[int, str]]] | None = None,
 ) -> Census:
     """Processes whose image or command line is under ``roots``.
 
     ``writers`` names further state writers whose image and command line do not
     mention a root (a daemon launched from a shared interpreter, say); they are
-    judged by the same exclusions. This process and its descendants are
-    excluded, and so are ancestors that
+    judged by the same exclusions. ``leased`` names the process incarnations
+    (PID and start time, ``-`` for any) that leased themselves as writers
+    before reading the fence, such as hooks running payload scripts under a
+    shared interpreter; they are holders too. This process and its descendants
+    are excluded, and so are ancestors that
     only launch the migrate command. Other ancestors under a root, such as
     ``agent-worktrees run`` (which writes its owner record when its child
     exits), are holders reported in ``hosting``. Protected SSH carriers,
@@ -403,9 +415,13 @@ def census(
     hosting: list[ProcessInfo] = []
     excluded: list[tuple[str, ProcessInfo]] = []
     parked = waiting() if waiting is not None else {}
+    leases: dict[int, set[str]] = {}
+    for pid, start in leased() if leased is not None else ():
+        leases.setdefault(pid, set()).add(start)
     for process in processes:
         if not (
             _under(process.exe, patterns) or _under(process.cmdline, patterns)
+            or _holds_lease(process, leases)
             or (writers is not None and writers(process))
         ):
             continue
@@ -442,6 +458,7 @@ def drain(
     writers: Callable[[ProcessInfo], bool] | None = None,
     hosted: Callable[[ProcessInfo], bool] | None = None,
     waiting: Callable[[], Mapping[int, str]] | None = None,
+    leased: Callable[[], Iterable[tuple[int, str]]] | None = None,
 ) -> Census:
     """Wait up to ``timeout`` seconds for every holder of ``roots`` to exit."""
     roots, protected = tuple(roots), tuple(protected)
@@ -451,7 +468,7 @@ def drain(
         result = census(
             roots, protected=protected, session_hosts=session_hosts,
             manager_daemon_roots=manager_daemon_roots, enumerator=enumerator, writers=writers,
-            hosted=hosted, waiting=waiting,
+            hosted=hosted, waiting=waiting, leased=leased,
         )
         # An ancestor never exits while this process waits on it.
         if not result.holders or result.hosting or monotonic() >= deadline:

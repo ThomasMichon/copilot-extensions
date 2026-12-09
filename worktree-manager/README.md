@@ -387,7 +387,16 @@ makes those legacy entry points follow it instead:
   caller still fenced after its wait resolves nothing for that call (the
   resolver reports "copying state; retry shortly", a hook writes nothing)
   rather than write a side the copy already read or a selection still being
-  verified. Manager commands, engine operations and `source set`/`reset`
+  verified. A fenced resolver returns a distinct result, so the CLI front
+  doors and the payload launcher exit 75 instead of provisioning or falling
+  back to a `PATH` interpreter, and a managed session finds no interpreter
+  for that call. A hook process takes a writer lease
+  (`<suite>/footprint-writers/<pid>.<start>`, removed when it exits) before
+  its first resolution reads the fence, so the drain counts a hook that
+  resolved a root just before the fence rose until it exits, whatever
+  interpreter runs it. Only that first resolution waits at the fence; a
+  later one in the same process that finds it up writes nothing at once.
+  Manager commands, engine operations and `source set`/`reset`
   wait at the fence the same way (up to 60 seconds) and then follow the
   move; a command still fenced exits 75 and an engine operation fails, both
   with "copying state; retry once it finishes". The migration renews the

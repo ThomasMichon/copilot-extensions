@@ -1,5 +1,5 @@
 {
-  "comment": "agent-worktrees resolvers, hook runtime and the Python nudge fallback follow a worktree-manager footprint migration: while its follow record matches the install-footprint selector they use the selected footprint's runtime and state roots, and they wait briefly at the migration's write fence instead of writing the side being copied",
+  "comment": "agent-worktrees resolvers, hook runtime and the Python nudge fallback follow a worktree-manager footprint migration: while its follow record matches the install-footprint selector they use the selected footprint's runtime and state roots, and they wait briefly at the migration's write fence instead of writing the side being copied. A fenced resolver now reports a distinct result so the CLI front doors and payload launcher exit 75 rather than provisioning or using PATH Python, and hook processes hold a writer lease from their first resolution until they exit so the migration drain waits for a hook that resolved a root before the fence rose",
   "changes": [
     {
       "plugin": "agent-worktrees",

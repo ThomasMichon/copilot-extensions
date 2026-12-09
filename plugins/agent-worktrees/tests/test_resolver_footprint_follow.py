@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -90,28 +91,43 @@ def _fence(home: Path, pid: int, *, expires: float | None = None) -> Path:
     return path
 
 
+_UNISOLATED = {
+    "AGENT_RT_ROOT", "AGENT_RT_FOLLOW", "AGENT_RT_FENCE_WAIT", "COPILOT_FOOTPRINT_FENCE_OWNER",
+    "COPILOT_EXTENSIONS_BOOT_TRACE", "COPILOT_EXTENSIONS_CONTEXT",
+    "AGENT_WORKTREES_NO_SELFPROVISION", "AGENT_WORKTREES_INTERNAL_REQUIRE_RUNTIME",
+}
+
+
 def _launch(host: str, home: Path, *, root: Path | None = None,
-            env: dict[str, str] | None = None) -> subprocess.Popen[str]:
+            env: dict[str, str] | None = None, fenced: bool = False) -> subprocess.Popen[str]:
+    """Source the resolver; ``fenced`` prints ``<python>|<fenced migration>`` after
+    seeding a stale fenced value the resolver must clear."""
     executable = _executable(host)
-    environ = {key: value for key, value in os.environ.items() if key.upper() not in {
-        "AGENT_RT_ROOT", "AGENT_RT_FOLLOW", "COPILOT_FOOTPRINT_FENCE_OWNER",
-        "COPILOT_EXTENSIONS_BOOT_TRACE",
-    }}
+    environ = {key: value for key, value in os.environ.items()
+               if key.upper() not in _UNISOLATED}
     environ.update(env or {})
     if host == "bash":
         environ["HOME"] = _posix(home)
         script = "set -eu; "
         if root is not None:
             script += f"AGENT_RT_ROOT='{_posix(root)}'; "
+        if fenced:
+            script += "AW_FENCED=stale; "
         script += f". '{_posix(_SCRIPTS / 'resolve-runtime.sh')}'; printf '%s' \"$AW_PY\""
+        if fenced:
+            script += "; printf '|%s' \"$AW_FENCED\""
         argv = [executable, "-c", script]
     else:
         environ["USERPROFILE"] = str(home)
         script = ""
         if root is not None:
             script += "$env:AGENT_RT_ROOT='" + str(root).replace("'", "''") + "'; "
+        if fenced:
+            script += "$AwFenced = 'stale'; "
         resolver = str(_SCRIPTS / "resolve-runtime.ps1").replace("'", "''")
         script += f". '{resolver}'; [Console]::Out.Write($AwPy)"
+        if fenced:
+            script += "; [Console]::Out.Write('|' + $AwFenced)"
         argv = [executable, "-NoProfile", "-NonInteractive", "-Command", script]
     return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             env=environ, creationflags=_NO_WINDOW)
@@ -275,6 +291,166 @@ def test_a_live_fence_holds_callers_until_lowered_then_follows(host: str, home: 
     assert not any(waiters.iterdir())
 
 
+# -- a fence that outlasts the wait ---------------------------------------------------------
+# The resolver then names the migration (AW_FENCED / $AwFenced) instead of only
+# leaving the interpreter empty, so no caller mistakes the hold for a missing
+# install: front doors and dispatchers exit 75 rather than self-provision or
+# fall back to a PATH python that would write the legacy roots mid-copy.
+
+def _fenced_resolve(host: str, home: Path, **env: str) -> tuple[str, str, str, float]:
+    started = time.monotonic()
+    process = _launch(host, home, env=env, fenced=True)
+    out, err = process.communicate(timeout=120)
+    assert process.returncode == 0, err
+    python, _, fenced = out.strip().rpartition("|")
+    return python, fenced, err, time.monotonic() - started
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_a_fence_that_outlasts_the_wait_names_the_migration(host: str, home: Path) -> None:
+    python, fenced, _, _ = _fenced_resolve(host, home)
+    assert (_path(host, python), fenced) == (_python(_legacy(home), "1.0.0"), "")
+    _needs_native_pid_probe(host)
+    _publish(home, "new")
+    _fence(home, os.getpid())
+    python, fenced, err, elapsed = _fenced_resolve(host, home, AGENT_RT_FENCE_WAIT="1")
+    assert (python, fenced) == ("", "m-1")
+    assert "footprint migration m-1 is copying state; retry shortly" in err
+    assert elapsed < 30
+    # The override only shortens the hold; it is still a hold.
+    python, fenced, _, _ = _fenced_resolve(host, home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "m-1")
+
+
+def _fenced_front_door(host: str, home: Path, tmp_path: Path, *,
+                       provision: bool) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run a real CLI front door whose resolver is held past its wait."""
+    plugin = _SCRIPTS.parent
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    payload = tmp_path / "selected-payload" / "scripts"
+    payload.mkdir(parents=True)
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    bin_dir = _legacy(home) / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (_legacy(home) / "payload-dir").write_text(str(payload.parent), encoding="utf-8")
+    environ = {key: value for key, value in os.environ.items()
+               if key.upper() not in _UNISOLATED}
+    environ.update(AGENT_RT_FENCE_WAIT="1", FENCE_TEST_MARKERS=str(markers))
+    if not provision:
+        environ["AGENT_WORKTREES_NO_SELFPROVISION"] = "1"
+    if host == "pwsh":
+        shutil.copy2(_SCRIPTS / "resolve-runtime.ps1", bin_dir / "resolve-runtime.ps1")
+        for name in ("python.cmd", "python3.cmd"):
+            (tools / name).write_text(
+                '@echo off\r\necho %*>"%FENCE_TEST_MARKERS%\\python"\r\nexit /b 0\r\n',
+                encoding="ascii")
+        (payload / "install.ps1").write_text(
+            "# agent-worktrees:first-use-driver-nonblocking-v1\n"
+            "[IO.File]::WriteAllText((Join-Path $env:FENCE_TEST_MARKERS 'installer'), 'ran')\n"
+            "exit 0\n", encoding="utf-8")
+        environ.update(USERPROFILE=str(home),
+                       PATH=str(tools) + os.pathsep + environ.get("PATH", ""))
+        argv = [_executable("pwsh"), "-NoProfile", "-NonInteractive", "-File",
+                str(plugin / "bin" / "agent-worktrees.ps1"), "status"]
+    else:
+        shutil.copy2(_SCRIPTS / "resolve-runtime.sh", bin_dir / "resolve-runtime.sh")
+        for name in ("python", "python3"):
+            fake = tools / name
+            fake.write_text('#!/bin/sh\nprintf "%s" "$*" > "$FENCE_TEST_MARKERS/python"\n',
+                            encoding="utf-8")
+            fake.chmod(0o755)
+        (payload / "install.sh").write_text(
+            '#!/bin/sh\nprintf ran > "$FENCE_TEST_MARKERS/installer"\n', encoding="utf-8")
+        environ.update(HOME=str(home), PATH=str(tools) + os.pathsep + environ.get("PATH", ""))
+        argv = [_executable("sh"), str(plugin / "bin" / "agent-worktrees"), "status"]
+    result = subprocess.run(argv, capture_output=True, text=True, env=environ, timeout=120,
+                            stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+    return result, markers
+
+
+@pytest.mark.parametrize("provision", [True, False], ids=["self-provision", "no-self-provision"])
+@pytest.mark.parametrize("host", ["sh", "pwsh"])
+def test_a_fenced_front_door_exits_75_without_provisioning_or_path_python(
+        host: str, provision: bool, home: Path, tmp_path: Path) -> None:
+    if (host == "pwsh") != (os.name == "nt"):
+        pytest.skip("each front door is exercised on its native platform")
+    _publish(home, "new")
+    _fence(home, os.getpid())
+    result, markers = _fenced_front_door(host, home, tmp_path, provision=provision)
+    assert result.returncode == 75, result.stdout + result.stderr
+    assert "footprint migration m-1 is copying state" in result.stderr
+    assert sorted(path.name for path in markers.iterdir()) == []
+
+
+def _function(source: str, opener: str) -> str:
+    start = source.index(opener)
+    return source[start:source.index("\n}\n", start) + 3]
+
+
+def test_the_powershell_dispatcher_exits_75_while_fenced(home: Path) -> None:
+    source = (_SCRIPTS / "invoke-payload-runtime.ps1").read_text(encoding="utf-8")
+    function = _function(source.replace("\r\n", "\n"), "function Resolve-AgentWorktreesRuntime {")
+    quote = lambda value: "'" + str(value).replace("'", "''") + "'"  # noqa: E731
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "function Exit-WorktreesEntry([int]$Code, [string]$Cause) {\n"
+        "    [Console]::Out.Write(\"exit $Code $Cause\"); exit $Code }\n"
+        "function Get-AdmittedRuntimePython([string]$Interpreter) { return $Interpreter }\n"
+        f"$runtimeRoot = {quote(_legacy(home))}\n"
+        f"$runtimeResolver = {quote(_SCRIPTS / 'resolve-runtime.ps1')}\n"
+        f"{function}"
+        "[Console]::Out.Write('resolved ' + (Resolve-AgentWorktreesRuntime))\n"
+    )
+    environ = {key: value for key, value in os.environ.items() if key.upper() not in _UNISOLATED}
+    environ.update(USERPROFILE=str(home), AGENT_RT_FENCE_WAIT="1")
+
+    def dispatch() -> subprocess.CompletedProcess[str]:
+        return subprocess.run([_executable("pwsh"), "-NoProfile", "-NonInteractive", "-Command",
+                               script], capture_output=True, text=True, env=environ,
+                              timeout=120, creationflags=_NO_WINDOW)
+
+    _publish(home, "new")
+    result = dispatch()
+    assert (result.returncode, result.stdout) == (
+        0, f"resolved {_python(_app(home), '2.0.0')}"), result.stderr
+    _fence(home, os.getpid())
+    result = dispatch()
+    assert (result.returncode, result.stdout) == (75, "exit 75 runtime-selection-failed"), \
+        result.stderr
+
+
+def test_the_posix_dispatcher_exits_75_while_fenced(home: Path) -> None:
+    _needs_native_pid_probe("bash")
+    source = (_SCRIPTS / "invoke-payload-runtime.sh").read_text(encoding="utf-8")
+    function = _function(source, "resolve_runtime() {")
+    script = (
+        "set -euo pipefail\n"
+        "worktrees_entry_fail() { printf 'exit %s %s' \"$1\" \"${2:-}\"; exit \"$1\"; }\n"
+        "admit_runtime_python() { printf '%s' \"$1\"; }\n"
+        f"RUNTIME_ROOT='{_posix(_legacy(home))}'\n"
+        f"RUNTIME_RESOLVER='{_posix(_SCRIPTS / 'resolve-runtime.sh')}'\n"
+        f"{function}"
+        "resolve_runtime\nprintf 'resolved %s' \"$AGENT_RT_PY\"\n"
+    )
+    environ = {key: value for key, value in os.environ.items() if key.upper() not in _UNISOLATED}
+    environ.update(HOME=_posix(home), AGENT_RT_FENCE_WAIT="1")
+
+    def dispatch() -> subprocess.CompletedProcess[str]:
+        return subprocess.run([_executable("bash"), "-c", script], capture_output=True,
+                              text=True, env=environ, timeout=120, creationflags=_NO_WINDOW)
+
+    _publish(home, "new")
+    result = dispatch()
+    assert (result.returncode, result.stdout) == (
+        0, f"resolved {_python(_app(home), '2.0.0')}"), result.stderr
+    _fence(home, os.getpid())
+    result = dispatch()
+    assert (result.returncode, result.stdout) == (75, "exit 75 runtime-selection-failed"), \
+        result.stderr
+
+
 # -- hooks --------------------------------------------------------------------------------
 # hook_client (Python hooks) and hook-facts.ps1 (the native post-tool hook) find
 # the resident and the nudge state through the same followed runtime root.
@@ -367,6 +543,51 @@ def test_hook_runtime_ignores_an_expired_or_orphaned_fence(home: Path) -> None:
     assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
 
 
+# -- a fence being replaced -----------------------------------------------------------------
+# On Windows a reader can fail to open the fence while the migration replaces it
+# (a sharing violation). Readers reread it; one that stays unreadable holds the
+# caller rather than reading as no fence, which would let it write mid-copy.
+
+@pytest.mark.usefixtures("hook_env")
+def test_hook_runtime_rereads_a_fence_being_replaced_and_is_held_by_an_unreadable_one(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _load("hook_runtime")
+    monkeypatch.setattr(runtime, "_FOLLOW_FENCE_READ_PAUSE_S", 0.0, raising=False)
+    monkeypatch.setattr(runtime, "_FOLLOW_FENCE_BUDGET_S", 0.3)
+    _publish(home, "new")
+    fence = _fence(home, os.getpid())
+    failing = [3]
+    read_text = Path.read_text
+
+    def replacing(self: Path, *args: object, **kwargs: object) -> str:
+        if self == fence and failing[0]:
+            if failing[0] > 0:
+                failing[0] -= 1
+            raise PermissionError(13, "Permission denied", str(self))
+        return read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", replacing)
+    assert runtime._follow_fence(fence.parent) == "m-1"
+    failing[0] = -1
+    assert runtime._follow_fence(fence.parent) == "?"
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
+
+
+def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("a fence being replaced is unreadable only on Windows")
+    _publish(home, "new")
+    fence = _fence(home, os.getpid())
+    # A writer's handle denies the native readers' FileShare.Read open, as a
+    # replacement in progress does.
+    with open(fence, "r+b"):
+        python, fenced, err, _ = _fenced_resolve("pwsh", home, AGENT_RT_FENCE_WAIT="1")
+        assert (python, fenced) == ("", "?"), err
+        assert "footprint migration ? is copying state; retry shortly" in err
+        assert _native_runtime(home).stdout.startswith("fenced: footprint migration ? is copying state")
+    assert _native_runtime(home).stdout.startswith("fenced: footprint migration m-1")
+
+
 def _native_runtime(home: Path, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     executable = _executable("pwsh")
     environ = {key: value for key, value in os.environ.items() if key.upper() not in {
@@ -393,6 +614,121 @@ def test_native_post_tool_runtime_follows_and_is_fenced(home: Path) -> None:
     assert _native_runtime(home).stdout.startswith("fenced: footprint migration m-1")
     owner = _native_runtime(home, env={"COPILOT_FOOTPRINT_FENCE_OWNER": "m-1"})
     assert owner.stdout == str(_app(home))
+
+
+# -- writer leases -------------------------------------------------------------------------
+# A hook runs a payload script under a shared interpreter, so the migration's
+# census cannot tell from its image or command line that it writes a migrated
+# root. It leases itself before it reads the fence; the drain waits for leased
+# writers, including one that resolved the outgoing root just before the fence.
+
+def _leases(home: Path) -> list[str]:
+    folder = home / ".copilot-extensions" / "footprint-writers"
+    return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_a_hook_that_resolved_before_the_fence_stays_a_leased_writer(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _load("hook_runtime")
+    monkeypatch.setattr(runtime, "_FOLLOW_FENCE_BUDGET_S", 5.0)
+    # Resolved the outgoing root before the migration fenced: the lease names this
+    # process incarnation in the census's units, so the drain counts it as a writer.
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    assert _leases(home) == [lease]
+    _publish(home, "new")
+    fence = _fence(home, os.getpid())
+    waiters = fence.parent / "fence-waiters"
+    # It may already be writing the outgoing root: it never parks at the fence
+    # (a parked waiter is excused from the drain) and writes nothing, whichever
+    # module instance resolves next in this process.
+    started = time.monotonic()
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    assert _load("nudge_status")._hook_runtime().follow_runtime_root(home, _legacy(home)) is None
+    assert time.monotonic() - started < 1
+    assert not waiters.exists() or not any(waiters.iterdir())
+    assert _leases(home) == [lease]
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_a_hook_that_cannot_lease_writes_nothing_while_fenced(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _load("hook_runtime")
+    monkeypatch.setattr(runtime, "_FOLLOW_FENCE_BUDGET_S", 5.0)
+    (home / ".copilot-extensions" / "footprint-writers").write_text("", encoding="ascii")
+    _publish(home, "new")
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
+    _fence(home, os.getpid())
+    started = time.monotonic()
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    assert time.monotonic() - started < 1
+
+
+def test_a_python_hook_lease_ends_with_its_process(home: Path) -> None:
+    code = (
+        "import importlib.util, os, sys, time\nfrom pathlib import Path\n"
+        f"spec = importlib.util.spec_from_file_location('hook_runtime', {str(_SCRIPTS / 'hook_runtime.py')!r})\n"
+        "module = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\n"
+        "home = Path(sys.argv[1])\n"
+        "print(module.follow_runtime_root(home, home / '.agent-worktrees'))\n"
+        "print(f'{os.getpid()}.{module._follow_started()}', flush=True)\n"
+        "if sys.argv[2] == 'wait':\n    time.sleep(120)\n"
+    )
+    environ = {key: value for key, value in os.environ.items()
+               if key.upper() not in {"AGENT_RT_FOLLOW", "COPILOT_FOOTPRINT_FENCE_OWNER"}}
+    exited = subprocess.run([sys.executable, "-c", code, str(home), "exit"], capture_output=True,
+                            text=True, env=environ, timeout=60, creationflags=_NO_WINDOW, check=True)
+    resolved, lease = exited.stdout.splitlines()
+    assert resolved == str(_legacy(home))
+    assert lease.split(".")[1] != "-" or sys.platform == "darwin"
+    assert _leases(home) == []
+    if sys.platform != "win32":
+        return
+    # On Windows the lease goes with the process however it ends.
+    process = subprocess.Popen([sys.executable, "-c", code, str(home), "wait"], stdout=subprocess.PIPE,
+                               text=True, env=environ, creationflags=_NO_WINDOW)
+    try:
+        assert process.stdout is not None
+        process.stdout.readline()
+        lease = process.stdout.readline().strip()
+        # A venv interpreter may run behind a redirector: the lease names the real one.
+        pid = int(lease.split(".")[0])
+        assert lease == f"{pid}.{_started(pid)}"
+        assert _leases(home) == [lease]
+        os.kill(pid, signal.SIGTERM)
+    finally:
+        process.kill()
+        process.communicate(timeout=60)
+    assert _leases(home) == []
+
+
+def test_a_native_hook_leases_itself_until_it_exits(home: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("the native post-tool reader is Windows-only")
+    executable = _executable("pwsh")
+    environ = {key: value for key, value in os.environ.items() if key.upper() not in {
+        "AGENT_RT_FOLLOW", "COPILOT_FOOTPRINT_FENCE_OWNER", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_HOME",
+    }}
+    environ["USERPROFILE"] = str(home)
+    facts = str(_SCRIPTS / "hook-facts.ps1").replace("'", "''")
+    legacy = str(_legacy(home)).replace("'", "''")
+    writers = str(home / ".copilot-extensions" / "footprint-writers").replace("'", "''")
+    script = (
+        f". '{facts}'; $first = Get-FollowedWorktreesRuntime $env:USERPROFILE '{legacy}'; "
+        f"$null = Get-FollowedWorktreesRuntime $env:USERPROFILE '{legacy}'; "
+        f"$names = @([IO.Directory]::GetFiles('{writers}') | ForEach-Object {{ [IO.Path]::GetFileName($_) }}); "
+        "[Console]::Out.Write(\"$first|$PID|$($names -join ',')\")"
+    )
+    result = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, env=environ, timeout=120,
+                            creationflags=_NO_WINDOW)
+    resolved, pid, names = result.stdout.split("|")
+    assert resolved == str(_legacy(home)), result.stderr
+    # One lease per process, named as the census names the pwsh incarnation.
+    assert len(names.split(",")) == 1 and names.startswith(f"{pid}."), names
+    assert names.split(".")[1].isdigit()
+    assert _leases(home) == []
 
 
 # -- the Python post-tool fallback ---------------------------------------------------------

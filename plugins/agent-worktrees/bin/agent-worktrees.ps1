@@ -97,7 +97,11 @@ function Invoke-AwTerminalPython {
 function _resolve_aw_py {
     $resolver = Join-Path $_root 'bin\resolve-runtime.ps1'
     if (-not (Test-Path -LiteralPath $resolver -PathType Leaf)) { return $null }
+    $AwFenced = $null
     . $resolver
+    # A migration copy-window fence outlasted the resolver's wait: a missing $AwPy
+    # is not a missing install, so never provision or fall back to PATH python.
+    if ($AwFenced) { exit 75 }
     return $AwPy
 }
 function Get-AwPythonCache([string]$Python) {

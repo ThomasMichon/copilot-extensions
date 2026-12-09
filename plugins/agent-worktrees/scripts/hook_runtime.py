@@ -1,6 +1,7 @@
 """Runtime readiness, resident lifecycle receipts and hook decision helpers."""
 from __future__ import annotations
 
+import atexit
 import json
 import hashlib
 import importlib.util
@@ -572,7 +573,11 @@ def session_launch_key(payload: dict[str, object]) -> str:
 # hook runtime root: after `worktree-manager footprint migrate` switches
 # footprints, a live session's hooks follow its selected application root.
 _FOLLOW_FENCE_BUDGET_S = 5.0
+_FOLLOW_FENCE_READS = 50
+_FOLLOW_FENCE_READ_PAUSE_S = 0.01
 _follow_fence_deadline: list[float] = []
+_follow_lease_fd: list[int] = []
+_follow_lease_held: list[int] = []
 
 
 def _follow_selector(path: Path) -> str | None:
@@ -636,12 +641,64 @@ def _follow_started() -> str:
     return "-"
 
 
-def _follow_fence(folder: Path) -> str | None:
-    """The copying migration's id while its fence holds this caller."""
+def _follow_lease(suite: Path) -> bool | None:
+    """Lease this process as a writer of the migrated roots; read the fence after.
+
+    A hook runs under a shared interpreter, so the migration's census cannot
+    tell from its image or command line that it writes a migrated root. The
+    lease (``footprint-writers/<pid>.<start>`` in the census's units) makes it a
+    holder the drain waits for until this process exits. ``True`` when this
+    call took it, ``False`` when this process already holds it (it may be
+    writing the root it resolved earlier) and ``None`` when it cannot.
+    """
+    if os.getpid() in _follow_lease_held:
+        return False
+    path = suite / "footprint-writers" / f"{os.getpid()}.{_follow_started()}"
     try:
-        parts = (folder / "fence").read_text("ascii").split()
-    except (OSError, UnicodeError):
+        path.parent.mkdir(exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        if sys.platform == "win32":
+            # Held open for the process's life: deleted however it ends, never inherited.
+            _follow_lease_fd.append(os.open(path, flags | getattr(os, "O_TEMPORARY", 0), 0o600))
+        else:
+            os.close(os.open(path, flags, 0o600))
+    except FileExistsError:
+        return False if path.is_file() else None
+    except OSError:
         return None
+    owner = os.getpid()
+    _follow_lease_held.append(owner)
+    if sys.platform == "win32":
+        return True
+
+    def release() -> None:
+        # A forked child runs this too; only the leasing process removes it.
+        if os.getpid() == owner:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    atexit.register(release)
+    return True
+
+
+def _follow_fence(folder: Path) -> str | None:
+    """The copying migration's id while its fence holds this caller.
+
+    A fence being replaced can be briefly unreadable on Windows; one that stays
+    unreadable holds this caller (``?``) rather than reading as no fence.
+    """
+    for attempt in range(_FOLLOW_FENCE_READS):
+        try:
+            parts = (folder / "fence").read_text("ascii").split()
+            break
+        except (FileNotFoundError, NotADirectoryError, UnicodeError):
+            return None
+        except OSError:
+            if attempt + 1 >= _FOLLOW_FENCE_READS:
+                return "?"
+            time.sleep(_FOLLOW_FENCE_READ_PAUSE_S)
     if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
         return None
     if time.time() >= int(parts[1]) or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
@@ -666,10 +723,18 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     suite = home / ".copilot-extensions"
     folder = suite / "footprint-migration"
     legacy, app = home / ".agent-worktrees", suite / "apps" / "agent-worktrees"
-    if not (_follow_same(runtime, legacy) or _follow_same(runtime, app)) or not folder.is_dir():
+    if not (_follow_same(runtime, legacy) or _follow_same(runtime, app)):
+        return runtime
+    # Leased before the fence is read, so a migration that fences after this
+    # resolution still drains this writer (a bare profile needs no lease).
+    leased = _follow_lease(suite) if suite.is_dir() else True
+    if not folder.is_dir():
         return runtime
     fence = _follow_fence(folder)
     if fence is not None:
+        if not leased:
+            # Already a writer (or unleased): parking would excuse it from the drain.
+            return None
         if not _follow_fence_deadline:
             _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
         # Registered so the migration's drain does not count this caller as a writer;

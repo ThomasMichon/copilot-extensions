@@ -122,13 +122,21 @@ class Context:
             "writers": services.state_writers(roots),
             "hosted": services.hosted_session,
             "waiting": self.fence_waiters,
+            "leased": self.writer_leases,
         }
+
+    def writer_leases(self) -> set[tuple[int, str]]:
+        # Only a migration holding the maintenance record prunes; a plan reads.
+        return follow.writer_leases(self.home, prune=bool(self.migration_id))
 
     def fence_waiters(self) -> dict[int, str]:
         """Writers registered at this migration's fence, or (for a plan) the raised one's."""
         current = self.migration_id
         if not current and follow.fence_active(self.home):
-            current = (follow.read_fence(self.home) or {}).get("migrationId", "")
+            try:
+                current = (follow.read_fence(self.home) or {}).get("migrationId", "")
+            except OSError:  # unreadable: no waiter can be attributed to it
+                current = ""
         return follow.waiters(self.home, current) if current else {}
 
 

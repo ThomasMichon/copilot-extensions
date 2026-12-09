@@ -108,10 +108,16 @@ def test_suite_root_project_keeps_suite_owned_names(home: Path) -> None:
           "projects:\n  copilot-extensions:\n    config_dir: ~/.copilot-extensions\n")
     write(suite / "config.yaml", "project: copilot-extensions\n")
     write(suite / "worktrees" / "x.yaml", "id: x\n")
+    lease = suite / "footprint-writers" / "4400.7"
+    write(lease, "")
     _publish(home, "new")
     assert follow.follow_root(suite, home) == suite
     assert follow.follow_root(suite / "worktrees/x.yaml", home) == (
         suite / "repos/copilot-extensions/worktrees/x.yaml")
+    # Writer leases are the suite's own: never project state to copy.
+    assert follow.follow_root(lease, home) == lease
+    project = next(root for root in state.build_map(home).roots if root.legacy == suite)
+    assert not project.forward(("footprint-writers", "4400.7"))
     new_slot = suite / "apps/agent-worktrees/versions/0.2.0/python.exe"
     assert not follow.unselected(new_slot, home)
     assert follow.follow_root(new_slot, home) == new_slot
@@ -253,6 +259,50 @@ def test_a_fence_heartbeat_extends_until_stopped_and_reports_a_lost_fence(
     assert not any(thread.name == "footprint-fence" for thread in threading.enumerate())
     assert follow.read_fence(home)["migrationId"] == "m-2"  # type: ignore[index]
     assert errors and all("fence-lost" in error for error in errors), errors
+
+
+def _failing_reads(monkeypatch: pytest.MonkeyPatch, path: Path) -> list[int]:
+    """Make reads of ``path`` raise as Windows does while it is being replaced.
+
+    Returns the number of reads still to fail; ``-1`` fails every read.
+    """
+    left = [0]
+    read_text = Path.read_text
+
+    def failing(self: Path, *args: object, **kwargs: object) -> str:
+        if self == path and left[0]:
+            if left[0] > 0:
+                left[0] -= 1
+            raise PermissionError(13, "Permission denied", str(self))
+        return read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", failing)
+    return left
+
+
+def test_a_fence_being_replaced_is_reread_and_an_unreadable_one_holds_writers(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    monkeypatch.setattr(follow, "_FENCE_READ_PAUSE", 0.0, raising=False)
+    follow.raise_fence(home, "m-1", 60)
+    left = _failing_reads(monkeypatch, follow.folder(home) / "fence")
+    left[0] = 3
+    assert follow.read_fence(home)["migrationId"] == "m-1"  # type: ignore[index]
+    assert follow.fence_active(home)
+    # Still unreadable: never taken for no fence, and the heartbeat reports a
+    # transient error rather than a lost fence.
+    left[0] = -1
+    with pytest.raises(PermissionError):
+        follow.read_fence(home)
+    assert follow.fence_active(home)
+    with pytest.raises(follow.FenceRefused, match=r"migration \? is copying state"):
+        follow.admit(home, timeout=0)
+    heartbeat = follow.FenceHeartbeat(home, "m-1", seconds=30, interval=60)
+    heartbeat.beat()
+    assert heartbeat.errors and not any("fence-lost" in error for error in heartbeat.errors)
+    left[0] = 0
+    assert follow.lower_fence(home, "m-1")
 
 
 def test_admission_holds_writers_until_the_fence_lowers(

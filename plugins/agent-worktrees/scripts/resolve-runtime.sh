@@ -20,7 +20,13 @@
 #
 # Application slots contain a physical .venv; historical direct-slot
 # environments remain supported, including Windows slots under git-bash.
+#
+# AW_FENCED is empty unless a footprint migration's copy-window fence outlasted
+# the bounded wait below; it then names that migration and AW_PY is empty on
+# purpose. A caller that would treat an empty AW_PY as a missing install
+# (self-provisioning, a PATH-python fallback) must exit 75 instead.
 AW_PY=""
+AW_FENCED=""
 _aw_trace_buffer=""
 _awr="${AGENT_RT_ROOT:-$HOME/.agent-worktrees}"
 
@@ -92,7 +98,13 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
       { mkdir -p "$_aw_fdir/fence-waiters" &&
         printf '%s %s\n' "$_aw_fence_id" "$(_aw_process_started)" > "$_aw_fdir/fence-waiters/$$"
       } 2>/dev/null || true
-      _aw_fence_deadline=$(( $(date +%s 2>/dev/null || echo 0) + 60 ))
+      # AGENT_RT_FENCE_WAIT may only shorten the 60s hold (diagnostics, tests).
+      _aw_fence_wait=60
+      case "${AGENT_RT_FENCE_WAIT:-}" in
+        ''|*[!0-9]*) ;;
+        *) [ "$AGENT_RT_FENCE_WAIT" -lt 60 ] 2>/dev/null && _aw_fence_wait=$AGENT_RT_FENCE_WAIT ;;
+      esac
+      _aw_fence_deadline=$(( $(date +%s 2>/dev/null || echo 0) + _aw_fence_wait ))
       while [ -n "$_aw_fence_id" ] &&
             [ "$(date +%s 2>/dev/null || echo 0)" -lt "$_aw_fence_deadline" ]; do
         sleep 0.25 2>/dev/null || sleep 1
@@ -102,6 +114,7 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
       if [ -n "$_aw_fence_id" ]; then
         printf '%s\n' "footprint migration $_aw_fence_id is copying state; retry shortly" >&2
         _aw_follow_blocked=1
+        AW_FENCED="$_aw_fence_id"
       fi
     fi
     _aw_fsel=$(_aw_follow_selector)
@@ -362,7 +375,7 @@ if [ "${AGENT_RT_RESOLVE_TRACE_MODE:-}" = ready ] &&
 fi
 unset _awr _awv _awlkg _sub _slot _aw_environment _aw_source_present _aw_qualified_kind _aw_trace_source _aw_trace_version \
   _aw_trace_buffer _aw_follow_blocked _aw_home _aw_suite _aw_fdir _aw_side _aw_fence_id \
-  _aw_fence_deadline _aw_fsel _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
+  _aw_fence_wait _aw_fence_deadline _aw_fsel _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
   _aw_bt_raw _aw_bt_plugin _aw_bt_extra _aw_bt_log_path _aw_bt_log_dir \
   _aw_bt_line _aw_bt_iso _aw_phase _aw_now_ms _aw_emitter \
   _aw_resolution_source _aw_result _aw_version _aw_dispatch_path \

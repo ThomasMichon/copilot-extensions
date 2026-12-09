@@ -44,8 +44,9 @@ SSH_CARRIERS = ("agent-ssh", "agent-ssh-service")
 SHARED_ROOTS = {"agent-dispatch-service": "agent-dispatch"}
 
 SUITE_OWNED = frozenset({
-    "apps", "registry", "repos", "footprint-migration", "maintenance", "maintenance.json",
-    "install-footprint", "update", "update-driver", "installer-diagnostics", "bin", "logs",
+    "apps", "registry", "repos", "footprint-migration", "footprint-writers", "maintenance",
+    "maintenance.json", "install-footprint", "update", "update-driver", "installer-diagnostics",
+    "bin", "logs",
 })
 WORKTREES_REGISTRY = frozenset({
     "config.yaml", "config.d", "projects.yaml", "repos.yaml", "forks.yaml", "allow-edits.json",

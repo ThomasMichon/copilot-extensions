@@ -456,6 +456,64 @@ def test_without_a_raised_fence_no_registered_waiter_is_excused(home: Path) -> N
     assert [entry["pid"] for entry in result["processes"]["holders"]] == [4300]
 
 
+def test_a_leased_writer_under_a_shared_interpreter_is_a_holder(home: Path) -> None:
+    # A hook running a payload script under a PATH interpreter names no migrated
+    # root; the lease it took before reading the fence makes it a holder unless it
+    # parked at the fence. A lease names an incarnation: a reused PID is not held.
+    legacy_profile(home)
+    python = home / "tools" / "python.exe"
+    script = home / ".copilot" / "installed-plugins" / "aw" / "scripts" / "nudge_status.py"
+    leases = follow.writers_folder(home)
+    leases.mkdir(parents=True)
+    names = ["4400.7", "4401.-", "4402.99", "4404.11"]
+    for name in names:
+        (leases / name).touch()
+    follow.raise_fence(home, "m1", 60)
+    markers = home / ".copilot-extensions" / "footprint-migration" / "fence-waiters"
+    markers.mkdir(parents=True, exist_ok=True)
+    (markers / "4404").write_text("m1 11\n", encoding="ascii")
+    enumerator = _fake(*[
+        processes.ProcessInfo(pid, None, str(python), f'"{python}" "{script}"', started=pid - 4393)
+        for pid in (4400, 4401, 4402, 4403, 4404)
+    ])
+
+    result = run(migration.plan, home, FakeSteps(home), enumerator=enumerator)
+
+    assert sorted(entry["pid"] for entry in result["processes"]["holders"]) == [4400, 4401]
+    assert [(entry["reason"], entry["pid"]) for entry in result["processes"]["excluded"]] == [
+        ("fence-waiting", 4404),
+    ]
+    # A plan only reads.
+    assert sorted(os.listdir(leases)) == names
+
+
+def test_a_migration_drains_leased_writers_and_prunes_only_exited_leases(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    python = home / "tools" / "python.exe"
+    leases = follow.writers_folder(home)
+    leases.mkdir(parents=True)
+    for name in ("4400.7", "4401.5", "4402.-", "4403.8"):
+        (leases / name).touch()
+    # 4401's PID now runs a later process and 4403 exited.
+    live = {os.getpid(): follow.started_token(), 4400: "7", 4401: "6", 4402: "-"}
+    monkeypatch.setattr(follow, "_alive", lambda pid: pid in live)
+    monkeypatch.setattr(follow, "started_token", lambda pid=None: live.get(pid, "-"))
+    enumerator = _fake(*[
+        processes.ProcessInfo(pid, None, str(python), f'"{python}" hook.py', started=started)
+        for pid, started in ((4400, 7), (4401, 6), (4402, None))
+    ])
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps, enumerator=enumerator)
+
+    assert result["outcome"] == "stopped-before-copy", result
+    assert sorted(holder["pid"] for holder in result["holders"]) == [4400, 4402]
+    assert sorted(os.listdir(leases)) == ["4400.7", "4402.-"]
+    assert steps.calls == ["preflight", "stage", "quiesce", "resume"]
+
+
 @pytest.mark.parametrize("relation", ["reused-parent-pid", "reused-ancestor-pid"])
 def test_reused_pid_never_hides_a_live_writer(home: Path, relation: str) -> None:
     legacy_profile(home)

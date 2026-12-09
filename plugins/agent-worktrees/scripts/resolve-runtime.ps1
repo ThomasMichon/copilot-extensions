@@ -19,9 +19,15 @@
 #
 # Application slots contain a physical .venv; historical direct-slot
 # environments remain supported. Compatible with PowerShell 5.1+ and pwsh 7+.
+#
+# $AwFenced is $null unless a footprint migration's copy-window fence outlasted
+# the bounded wait below; it then names that migration and $AwPy is $null on
+# purpose. A caller that would treat an empty $AwPy as a missing install
+# (self-provisioning, a PATH-python fallback) must exit 75 instead.
 param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal')
 
 $AwPy = $null
+$AwFenced = $null
 $_awDeferredTrace = [System.Collections.Generic.List[string]]::new()
 $_awr = if ($env:AGENT_RT_ROOT) {
   $env:AGENT_RT_ROOT
@@ -82,9 +88,19 @@ function _Aw-ProcessStarted {
 }
 
 function _Aw-FenceActive([string]$path) {
-  try {
-    $parts = [IO.File]::ReadAllText($path).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
-  } catch { return '' }
+  # A fence being replaced can be briefly unreadable on Windows; one that stays
+  # unreadable holds this caller ('?') rather than reading as no fence.
+  $parts = $null
+  for ($i = 0; $i -lt 50 -and $null -eq $parts; $i++) {
+    try {
+      $parts = [IO.File]::ReadAllText($path).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+      return ''
+    } catch {
+      Start-Sleep -Milliseconds 10
+    }
+  }
+  if ($null -eq $parts) { return '?' }
   if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '^\d+$' -or $parts[1] -cnotmatch '^\d+$') { return '' }
   if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$parts[1]) { return '' }
   # The migration's own children (its lifecycle verbs) are never fenced.
@@ -112,7 +128,12 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
         [IO.Directory]::CreateDirectory((Split-Path -Parent $_awWaiter)) | Out-Null
         [IO.File]::WriteAllText($_awWaiter, "$_awFenceId $(_Aw-ProcessStarted)`n")
       } catch {}
-      $_awDeadline = [DateTime]::UtcNow.AddSeconds(60)
+      # AGENT_RT_FENCE_WAIT may only shorten the 60s hold (diagnostics, tests).
+      $_awFenceWait = 60
+      if ($env:AGENT_RT_FENCE_WAIT -cmatch '^\d{1,2}$' -and [int]$env:AGENT_RT_FENCE_WAIT -lt 60) {
+        $_awFenceWait = [int]$env:AGENT_RT_FENCE_WAIT
+      }
+      $_awDeadline = [DateTime]::UtcNow.AddSeconds($_awFenceWait)
       try {
         while ($_awFenceId -and [DateTime]::UtcNow -lt $_awDeadline) {
           Start-Sleep -Milliseconds 250
@@ -124,6 +145,7 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
       if ($_awFenceId) {
         [Console]::Error.WriteLine("footprint migration $_awFenceId is copying state; retry shortly")
         $_awFollowBlocked = $true
+        $AwFenced = $_awFenceId
       }
     }
     $_awSelected = _Aw-FollowSelector (Join-Path $_awSuite 'install-footprint')
