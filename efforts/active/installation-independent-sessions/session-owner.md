@@ -951,9 +951,10 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   owner.
 - **Preemption is a region.** A Start, Submit, Resync or Resume step marks the
   part that may be cancelled with `owner.preemptible()`. A Stop, End or
-  Shutdown queued while the region runs cancels it, once: a later one does
-  not cancel it again, so cleanup the first cancellation started inside the
-  region finishes before the next step. One queued before the region is
+  Shutdown queued while the region runs cancels it, once: a step is never
+  cancelled twice, by a later sweeping command, the owner's own cancellation
+  or the owner's exit, so cleanup the first cancellation started inside the
+  region finishes before the next step (or before a replacement owner). One queued before the region is
   entered makes it refuse to start. Either way the command is refused
   with "stopping". A step that outlives the cancellation (Python 3.11's
   `asyncio.wait_for` can absorb one) enters no further region, and its reply

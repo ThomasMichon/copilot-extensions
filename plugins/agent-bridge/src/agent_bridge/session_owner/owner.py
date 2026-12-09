@@ -29,8 +29,9 @@ command and exits once its effects have finished. Whenever it exits, every
 command still queued, and a running step's unsettled reply, fail with
 :class:`~.messages.OwnerGone` ("owner ended", or "owner failed" when the owner
 raised, in which case ``on_failure`` is told first). Its effects keep running.
-A step still running at exit is cancelled, and ``on_exit`` (which takes the
-owner out of its registry) waits until that step has finished its cleanup.
+A step still running at exit is cancelled, unless a preemption already did,
+and ``on_exit`` (which takes the owner out of its registry) waits until that
+step has finished its cleanup. A step is never cancelled twice.
 
 The owner task runs in an empty context: it inherits nothing from whichever
 caller created it -- no launch-lock hold, no step mark, no hydration
@@ -90,6 +91,18 @@ class _Running:
     regions: int = 0
     sweep_pending: bool = False
     preempted: bool = False
+    cancelled: bool = False
+
+    def cancel(self, msg: str | None = None) -> bool:
+        """Cancel the step at most once; whether this call cancelled it.
+
+        A second cancellation would interrupt the cleanup the first one started.
+        """
+        if self.cancelled or self.task.done():
+            return False
+        self.cancelled = True
+        self.task.cancel(msg)
+        return True
 
     @property
     def sweepable(self) -> bool:
@@ -229,6 +242,7 @@ class SessionOwner:
             raise RuntimeError(f"a {kind} step is not preemptible")
         if running.sweep_pending:
             running.preempted = True
+            running.cancelled = True  # this refusal is the step's one cancellation
             raise asyncio.CancelledError(STOPPING)
         running.regions += 1
         try:
@@ -243,11 +257,8 @@ class SessionOwner:
         # Also set when a region is cancelled: a step that outlives the cancellation
         # (asyncio.wait_for can absorb one) must not enter another region.
         running.sweep_pending = True
-        # Cancel once: a later sweeping command must not interrupt the cleanup the
-        # first cancellation started inside the region.
-        if running.regions and not running.preempted:
+        if running.regions and running.cancel(STOPPING):
             running.preempted = True
-            running.task.cancel(STOPPING)
 
     # -- effects -------------------------------------------------------------
 
@@ -345,7 +356,7 @@ class SessionOwner:
         try:
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
-            task.cancel()
+            running.cancel()
             raise
         if not task.done():
             # An effect's outcome could not become an event: the owner fails now
@@ -436,7 +447,7 @@ class SessionOwner:
             if running.envelope.reply is not None and not running.envelope.settled:
                 running.envelope.settle(error=OwnerGone(reason))
             if not running.task.done():
-                running.task.cancel()
+                running.cancel()  # a no-op if a preemption already cancelled it
                 running.task.add_done_callback(_retrieve)
                 # The replies have failed, but the owner leaves its registry only once
                 # the cancelled step has finished its cleanup: no replacement owner may

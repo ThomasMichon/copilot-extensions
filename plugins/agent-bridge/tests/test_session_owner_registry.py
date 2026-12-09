@@ -311,6 +311,56 @@ async def test_shutdown_joins_a_cleanup_that_starts_during_its_wait() -> None:
     assert owner.lingering_step is None
 
 
+@pytest.mark.asyncio
+async def test_an_owner_failure_does_not_cancel_a_preempted_steps_cleanup_again() -> None:
+    effect_gate, cleanup_gate = asyncio.Event(), asyncio.Event()
+    entered, cleaning = asyncio.Event(), asyncio.Event()
+    trace: list[str] = []
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: Any) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), gens=Generations(), to_event=broken)
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        with owner.preemptible():
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await cleanup_gate.wait()  # the preemption's cleanup, still in the region
+                trace.append("cleaned")
+                raise
+
+    registry = registry_of(Script(start=launch, submit=submit), at_rest=never_at_rest)
+    await registry.call("a", Command(K.START))
+    owner = registry.peek("a")
+    assert owner is not None
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+    await entered.wait()
+    stop = registry.post("a", Command(K.STOP))
+    await cleaning.wait()
+
+    effect_gate.set()  # the owner fails while the preempted step is cleaning up
+    with pytest.raises(OwnerGone):
+        await asyncio.wait_for(caller, 5)
+    with pytest.raises(OwnerGone):
+        await reply_of(stop)
+    await asyncio.wait({task_of(owner)})
+    assert owner.lingering_step is not None
+    with pytest.raises(OwnerGone):
+        await registry.call("a", Command(K.INSPECT, 1))
+
+    cleanup_gate.set()
+    await until(lambda: registry.peek("a") is None)
+    assert trace == ["cleaned"]
+
+
 def test_the_registry_belongs_to_one_loop() -> None:
     registry = registry_of(Script())
 
