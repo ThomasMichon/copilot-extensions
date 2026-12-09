@@ -8,6 +8,10 @@
     {
       "plugin": "agent-bridge",
       "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
     }
   ]
 }
