@@ -15,12 +15,17 @@ from before the spawn. Every exit of the connection settles that launch:
 A local spawn starts the Host in a worker thread no cancellation can stop --
 of the caller or of the launching task itself -- so the custody still
 receives the Host it started.
+
+A far-side v2 launch is journaled: its journal holds it ``live``, so a failed
+or cancelled start closes only this bridge's holders, never stops or retires
+it, and never retains it among the unsettled launches.
 """
 
 from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -33,6 +38,8 @@ from agent_bridge import hosted_transport_prepare, session_host_launch_custody
 from agent_bridge.connect import ConnectError, ConnectTracker
 from agent_bridge.db import Database
 from agent_bridge.hosted_cleanup_pending import HostedCleanupPendingError
+from agent_bridge.hosted_relaunch import LocalRetirement
+from agent_bridge.session_host.host_record import HostRecord
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.spawner import RemoteSpawnCleanupPendingError
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
@@ -672,3 +679,130 @@ async def test_a_container_start_keeps_its_lock_while_the_far_side_stop_is_pendi
         assert container["launch_pending_session_id"] == session.session_id
     finally:
         harness.db.close()
+
+
+_LAUNCH = "0123456789abcdef0123456789abcdef"
+
+
+def _v2_route(remote: int, local: int) -> dict[str, Any]:
+    return {
+        "kind": "container", "remote_port": remote, "local_port": local,
+        "reverse_forwards": [], "ssh": {"host_alias": "venue.example"}, "container": "abc",
+    }
+
+
+async def _journal_v2(harness: _Harness) -> HostRecord:
+    """Journal a live far-side v2 launch for the session; the harness spawns it."""
+    index = harness.manager._host_index
+    launching = HostRecord(
+        session_id=_SID, port=0, host_pid=0, child_pid=0, protocol_version=2,
+        boundary="container", launch_id=_LAUNCH, launch_secret="5e" * 32,
+        launch_state="launching", instance_scope="start", p3_eligible=True,
+        instance={
+            "boot_id": "00000000-0000-4000-8000-000000000001", "pidns": "pid:[4026532001]",
+            "init_start": 17, "dir_token": "b" * 32, "machine_id": "c" * 32,
+        },
+        runtime_identity={"kind": "container", "id": "abc"}, endpoint=_v2_route(0, 0),
+    )
+    await asyncio.to_thread(index.reserve_launch, launching)
+    live: HostRecord = await asyncio.to_thread(
+        index.advance_launch, _SID, _LAUNCH, launch_state="live", port=40000,
+        host_pid=4242, child_pid=4243, host_start_ticks=123456, host_sid=4242,
+        host_generation="d" * 32, endpoint=_v2_route(40000, 51000),
+    )
+    harness.spawned.v2 = live
+    harness.spawned.protocol_version = 2
+    return live
+
+
+async def _assert_left_journaled(harness: _Harness, live: HostRecord) -> None:
+    """Only this bridge's holders closed; the v2 Host and its live record untouched."""
+    harness.sock.terminate.assert_not_awaited()
+    harness.spawner.abort_spawned.assert_not_awaited()
+    harness.reap.assert_not_awaited()
+    harness.streams.aclose.assert_awaited_once()
+    harness.sock.close.assert_awaited_once()
+    harness.spawned.aclose.assert_awaited_once()
+    assert _SID not in harness.manager._forwards and _SID not in harness.manager._relays
+    assert harness.result["host_process_removed"] is False
+    assert harness.result["remote_authority_removed"] is False
+    assert _SID not in hosted_transport_prepare._UNSETTLED
+    launches = await asyncio.to_thread(harness.manager._host_index.v2_launches)
+    assert launches == {_SID: live}
+
+
+def _fence_retirements(harness: _Harness) -> AsyncMock:
+    return cast(AsyncMock, harness.manager._reap_launch)
+
+
+async def _assert_next_launch_admitted(harness: _Harness) -> None:
+    harness.client.start_streams.side_effect = None
+    await harness.connect_session()
+    assert harness.spawner.spawn.await_count == 2
+
+
+@pytest.fixture
+def v2_harness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, permitted_provider_hosting: Any,
+) -> Iterator[_Harness]:
+    world = _Harness(monkeypatch, tmp_path, boundary="container")
+    monkeypatch.setattr(world.manager, "_reap_launch", AsyncMock())
+    yield world
+    world.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_v2_acp_start_leaves_the_journaled_host_live(v2_harness: _Harness) -> None:
+    live = await _journal_v2(v2_harness)
+    v2_harness.client.start_streams.side_effect = OSError("handshake failed")
+
+    with pytest.raises(ConnectError) as raised:
+        await v2_harness.connect_session()
+
+    # Pending: the caller keeps the session's targets while the Host runs.
+    _assert_pending_connect_error(raised.value, OSError)
+    await _assert_left_journaled(v2_harness, live)
+    _fence_retirements(v2_harness).assert_not_awaited()
+    await _assert_next_launch_admitted(v2_harness)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["failed", "cancelled"])
+async def test_a_v2_start_ended_after_registration_leaves_the_journaled_host_live(
+    v2_harness: _Harness, how: str,
+) -> None:
+    live = await _journal_v2(v2_harness)
+    registered: list[Any] = []
+    ended = RuntimeError("caller bookkeeping failed") if how == "failed" else (
+        asyncio.CancelledError()
+    )
+
+    def end(record: Any) -> None:
+        registered.append(record)
+        raise ended
+
+    expected = RemoteSpawnCleanupPendingError if how == "failed" else asyncio.CancelledError
+    with pytest.raises(expected) as raised:
+        await v2_harness.connect_session(on_registered=end)
+
+    assert registered == [live]  # The journalled record, never registered again.
+    if how == "failed":
+        assert raised.value.__cause__ is ended
+    await _assert_left_journaled(v2_harness, live)
+    _fence_retirements(v2_harness).assert_not_awaited()  # Never through its record's v1 fence.
+    await _assert_next_launch_admitted(v2_harness)
+
+
+@pytest.mark.asyncio
+async def test_a_v2_record_is_settled_journaled_without_the_launch_fence(
+    v2_harness: _Harness,
+) -> None:
+    live = await _journal_v2(v2_harness)
+    retirement = LocalRetirement(live)
+
+    await retirement.reap(v2_harness.manager, _SID, "test")
+
+    assert retirement.reaped == {"retired": False, "journaled": True}
+    _fence_retirements(v2_harness).assert_not_awaited()
+    launches = await asyncio.to_thread(v2_harness.manager._host_index.v2_launches)
+    assert launches == {_SID: live}

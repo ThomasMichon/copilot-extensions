@@ -58,7 +58,7 @@ class _IndexCache:
         self._generation = 0
 
     def _load_or_raise(
-        self, *, require_file: bool = False,
+        self, *, require_file: bool = False, v2: bool = False,
     ) -> tuple[dict[str, HostRecord], dict[str, Any]]:
         raise NotImplementedError
 

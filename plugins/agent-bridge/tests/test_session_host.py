@@ -30,7 +30,7 @@ from agent_remote_driver.session_host import protocol as proto
 from agent_remote_driver.session_host.client import SessionHostClient
 from agent_remote_driver.session_host.host import ChildProcess, SessionHost
 
-from agent_bridge.session_host import launcher
+from agent_bridge.session_host import host_record_v2, launcher
 from agent_bridge.session_host.acp_adapter import open_acp_streams
 from agent_bridge.session_manager import SessionManager
 
@@ -40,6 +40,10 @@ if TYPE_CHECKING:
     from agent_bridge.transport import SpawnTarget
 
 _T = TypeVar("_T")
+
+# ``protocol_version`` 2 marks a far-side v2 launch, which only ``reserve_launch``
+# may write, so an incompatible local Host generation skips it.
+_INCOMPATIBLE_GENERATION = host_record_v2.V2_PROTOCOL + 1
 
 
 def _present(value: _T | None) -> _T:
@@ -4357,7 +4361,7 @@ async def test_reattach_strands_then_reaps_incompatible_host(
         assert rec.protocol_version == proto.PROTOCOL_VERSION  # recorded on launch
 
         # Rewrite the record as an incompatible future protocol generation.
-        rec.protocol_version = proto.PROTOCOL_VERSION + 1
+        rec.protocol_version = _INCOMPATIBLE_GENERATION
         mgr1._host_index.register(rec)
         await _present(session.client).shutdown()  # detach; host + child survive
         db1.close()
@@ -4460,7 +4464,7 @@ async def test_sweep_strands_then_force_reaps_over_bound(
         await _present(session.client).shutdown()  # detach; host + child survive
 
         # Make the host an incompatible generation with a live child.
-        rec.protocol_version = proto.PROTOCOL_VERSION + 1
+        rec.protocol_version = _INCOMPATIBLE_GENERATION
         mgr._host_index.register(rec)
 
         # Bound disabled -> a live-child stranded host is left alone (goal 1).

@@ -8,7 +8,7 @@ import math
 import os
 from pathlib import Path
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .host_index import HostRecord
@@ -113,7 +113,33 @@ def strict_index_hosts(wire: bytes) -> dict[str, object]:
     return raw["hosts"]
 
 
+def _fields_match(row: dict[str, Any], v2: bool, v1_fields: set[str], v2_fields: set[str]) -> bool:
+    """Whether ``row`` has exactly its protocol's fields.
+
+    A v1 row may also carry every v2 field at its default (what a v1
+    record holds), never a v2 value.
+    """
+    from . import host_record_v2
+
+    keys = set(row)
+    if v2:
+        return keys == v2_fields
+    return keys == v1_fields or (keys == v2_fields and all(
+        host_record_v2.is_default(name, row[name]) for name in host_record_v2.V2_DEFAULTS
+    ))
+
+
 def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
+    """Strictly read every record of the index at ``path``.
+
+    A v1 row carries exactly the v1 fields. A far-side v2 launch
+    (``protocol_version == 2``, :mod:`.host_record_v2`) carries the v1 and
+    v2 fields, may still have no port or PIDs while ``launching``, and is
+    accepted only for a ``storage_only`` read: no inventory that claims
+    process custody can account for a far-side Host yet, so one fails
+    closed while a v2 launch is indexed.
+    """
+    from . import host_record_v2
     from .host_index import HostRecord
 
     plain_parents(path)
@@ -140,14 +166,19 @@ def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
         ):
             raise HostInventoryError("Host inventory changed or exceeds its bound")
     hosts = strict_index_hosts(wire)
-    expected = {item.name for item in fields(HostRecord)}
+    v2_fields = {item.name for item in fields(HostRecord)}
+    v1_fields = v2_fields - set(host_record_v2.V2_FIELD_TYPES)
     records = []
     for sid, row in sorted(hosts.items()):
+        v2 = host_record_v2.is_v2_row(row)
+        floor = 0 if v2 else 1
         if (
-            not sid or "\0" in sid or type(row) is not dict or set(row) != expected
+            not sid or "\0" in sid or type(row) is not dict
+            or not _fields_match(row, v2, v1_fields, v2_fields)
             or row["session_id"] != sid
-            or any(type(row[key]) is not int or row[key] < 1
-                   for key in ("port", "host_pid", "child_pid", "protocol_version"))
+            or any(type(row[key]) is not int or row[key] < floor
+                   for key in ("port", "host_pid", "child_pid"))
+            or type(row["protocol_version"]) is not int or row["protocol_version"] < 1
             or row["port"] > 65535 or (not storage_only and row["protocol_version"] != 1)
             or type(row["owner_pid"]) is not int or row["owner_pid"] < 0
             or any(row[key] > MAX_PID for key in ("host_pid", "child_pid", "owner_pid"))
@@ -161,5 +192,13 @@ def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
             or mesh_markers_disagree(row["boundary"], row["endpoint"])
         ):
             raise HostInventoryError("Incomplete, unsupported or inconsistent host record")
-        records.append(HostRecord(**row))
+        record = HostRecord(**row)
+        if v2:
+            try:
+                host_record_v2.validate(record)
+            except ValueError:
+                raise HostInventoryError(
+                    "Incomplete, unsupported or inconsistent host record",
+                ) from None
+        records.append(record)
     return HostInventory(True, tuple(records), _identity(opened), wire)

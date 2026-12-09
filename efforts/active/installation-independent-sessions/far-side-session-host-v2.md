@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: approved, revision 3.11. The open questions in section 18 are
+Status: approved, revision 3.12. The open questions in section 18 are
 decided. Revision history and the design-review findings are in
 Appendix A.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
@@ -369,8 +369,11 @@ unreadable id as a foreign launch and an incomplete enumeration as a block.
 4. The bridge generates `launch_id` (16 random bytes) and `launch_secret`
    (32 random bytes). It writes a HostRecord with `protocol_version=2`,
    `launch_state="launching"`, the launch id and secret, the
-   `instance_check` and `instance_scope`, the pinned runtime identity and
-   `p3_eligible`. The write is atomic and durable before step 5 (I5).
+   `instance_check` and `instance_scope`, the pinned runtime identity,
+   `p3_eligible` and the route to the Host: the endpoint descriptor (SSH
+   target, transport extras and reverse forwards) with both ports 0, which
+   marks them unknown until step 7 fills them in. The write is atomic and
+   durable before step 5 (I5).
 5. Launch with the secret on stdin:
    `transport.run(launch_cmd, input_bytes=secret_hex + "\n")`. `launch_cmd`
    is `python3 -I -S <bundle> --launch-v2 --session <sid> --launch-id <id>
@@ -1018,7 +1021,13 @@ about 60 bytes. `doctor` reports the tombstone count per session.
 
 The index file is already written with mkstemp (0600) and `os.replace`. F3a
 adds tests that the secret never appears in `repr`, status JSON or log
-records, and that the index directory is 0700.
+records, and that the index directory is 0700. Every rewrite of an index
+that holds a v2 record, or a row the writer cannot decode (it may be one),
+fsyncs the file and its directory and keeps the root private, whichever
+operation rewrites it, so a v1 write never weakens a v2 journal (I5). A
+reservation that creates the root, or any of its ancestors, first fsyncs
+the parent of each directory it created, deepest first, so the journal's
+directory entries are as durable as the journal itself.
 
 Until F3a adds these fields, F4a carries a v1 launch's `runtime_identity`
 in `HostRecord.extra`. The index does not type-check that entry, so each
@@ -1219,7 +1228,10 @@ are therefore each delivered as two PRs, unless a split would leave a
 half-wired path:
 
 - F3a-1: strict parsers and the handshake client. F3a-2: HostRecord v2
-  fields, the selector and the intent-before-effect launch.
+  fields, the selector and the intent-before-effect launch. F3a-3: the
+  `far_side_protocol` setting and the session manager passing the Host
+  index to the spawner, so a new launch can select v2 (appendix A.14,
+  row 14-10).
 - F4b-1: the `Decision` type, proofs P1 to P4 and tombstones. F4b-2: the
   settle, stop, abort and recovery branches and the section 10.5 blocking.
 
@@ -1439,6 +1451,9 @@ declined.
 | 3.9 | F1b implementation notes. | A.11 |
 | 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error or a `/proc` that may hide PIDs; a v2 Host never signals descendants from a `/proc` census. | A.12 |
 | 3.11 | F2b implementation notes: launch order in the child, the accepted options, the error contract and the early dispatch; every failure after the claim, from spawn and attestation through serving and the shutdown routine, ends in one bounded failure teardown that drains descendants and keeps the claim; every spawned process stays held by its process object until its wait completes, and drain kills are pidfd-pinned; the registration is published only before a shutdown routine starts, and a `SIGTERM` before the ready reply ends in the failure teardown; v2 is advertised only where `--launch-v2` is routed. | A.13 |
+| 3.12 | F3a-2 implementation notes: the launch intent is durable (file and directory fsync) and the index root private; reservation, launch, forward, handshake and advance outcomes, where everything after the intent is pending; a foreign claim or hint refuses the launch until F4b; the launch runs in a login shell with the secret on stdin; v2 records are hidden from every v1 reader; a failed or cancelled start leaves a journalled v2 Host to its journal (no stop, no v1 fence, never unsettled); the selector is not wired to new launches until F3a-3. | A.14 |
+| 3.13 | F3a-2 review fixes: the `launching` record carries the route to the Host, with its ports marked unknown, so a lost launch can be found; every holder a failed launch keeps is stopped to its end, and a cancellation is raised once after all of them settle; every index rewrite that carries a v2 or undecodable row is durable and private. Rows 14-1, 14-4 and 14-8 are revised to match. | A.15 |
+| 3.14 | F3a-2 second review fixes: a reservation that creates the index root publishes every directory it created; a holder's stop that a loop shutdown cut short is started again, so it ends even when the cleanup and its caller are both cancelled, while a stop that raises `CancelledError` itself is a failed stop, not a cancellation; a launch's own teardown stops every relay and then the forward, each to its end, before the bridge forgets them. | A.16 |
 
 ### A.11 Revision 3.9: F1b implementation
 
@@ -1482,3 +1497,36 @@ declined.
 | 13-15 | Until the owner stop is installed, a `SIGTERM` cancels the launch into the failure teardown. From the start of the teardown, `SIGTERM` is ignored, since its default action would end the Host mid-drain. A v2 owner stop whose routine raises logs the failure instead of calling `os._exit`; the failure teardown drains the tree, and the existing 30 s owner-stop bound still ends the Host. | 7.1 |
 | 13-16 | Every process the launch spawns is held by its process object from the moment the spawn returns until its `wait()` has completed, before the attestation or any reap can raise. The drain excludes every held PID until then and counts it as remaining, and a reap that times out keeps the process held, so the teardown waits on its process object until the deadline instead of signalling a PID an asyncio watcher may reap and the system may reuse. Every drain kill is pinned through a pidfd and a parent check. A spawn that raised after its process may have started limits the teardown to pinned kills only. Previously an attestation reap that expired dropped the wrapper's process object, and the drain could signal its PID after the watcher had reaped it. | 7.1 |
 | 13-17 | The owner stop is installed only after the ready reply; until then a `SIGTERM` cancels the launch into the failure teardown. The registration write and the drain-complete step share one gate on the loop: the write is refused once a shutdown routine has started, and the step refuses to remove files the launch has not published. Previously the owner stop was installed before the bind, and a routine that ran to completion while the bind was pending (an owner stop, or the Host's own reader or drain watch) removed the claim, after which the launch wrote its registration and replied ready for a Host that had drained. Row 13-15's "until the owner stop is installed" now ends at the ready reply. | 6.1, 7.1 |
+
+### A.14 Revision 3.12: F3a-2 implementation
+
+| # | Change | Sections |
+|---|---|---|
+| 14-1 | The intent is written by `reserve_launch` on the index writer, under the cross-process index lock, and returns only after the index file and its directory are fsynced. Every rewrite of an index that holds a v2 record or an undecodable row is equally durable, whichever operation makes it (row 15-3); a rewrite of an index with only v1 rows keeps the existing atomic replace without fsync. A reservation creates a missing index root 0700 and tightens an existing root this user owns; a root with group or other access that another user owns is refused. | 6.1, 11 |
+| 14-2 | Reservation outcomes. Nothing was written, so the launch is refused with nothing to settle, when the index lock is unavailable (`reserve-lock`) or the record is invalid (`reserve-invalid`). Otherwise the session stays reserved and the launch is pending (`reserve-<reason>`): another launch, v1 or v2, holds the session (`reserved`), its launch is retiring, the index or the session's row cannot be read (`read`), or a flush failed and may have left the record (`flush`). A retried reservation of the same launch id returns the journalled record. | 6.1, 6.3 |
+| 14-3 | Until F4b, `--prepare-launch` output with any claim, hint or unreadable entry refuses the launch with `foreign-launch`, and an incomplete listing with `incomplete`, before the intent. The section 10.5 unknown-launch check (fencing a foreign launch with its own durable token) arrives with F4b. A `busy` or `fenced` launch stays `launching` and pending; its P4 fence also arrives with F4b. | 6.1, 10.5 |
+| 14-4 | After the intent, every outcome other than a proven Host keeps the `launching` record and is pending (a `RemoteSpawnCleanupPendingError`, so the caller retains the session): an exec failure (`launch-exec`), a launch error line or an unparseable ready line (`launch-<code>`), a forward failure (`forward`), a handshake that is not `responsive` (`inspect-<state>`, which separates a reply that does not parse, `invalid`, from a well-formed reply that fails verification, `rejected`; neither proves anything), and an advance refusal (`advance-<reason>`). An unexpected exception is pending `internal`. A cancellation is re-raised once, after the forward, if any, has been cancelled once and its ssh process has settled, and also keeps the record; a cancellation that lands while a failure's holders settle is raised the same way, chained to that failure (row 15-2). | 6.1, 6.3 |
+| 14-5 | The launch command runs in a login shell (`bash -lc`), as v1 does, so copilot resolves on the far-side user's `PATH`. The secret is passed only on stdin. `--prepare-launch` runs without a login shell: it needs only the bundle's standard library. | 6.1 |
+| 14-6 | The pinned runtime identity is read before and after `--prepare-launch` for any transport that has one (container and CodeSpace). It is recorded only when both reads agree and are nonempty, and `p3_eligible` is set only then. After the handshake it is read again; a different reading clears both `p3_eligible` and the recorded identity before the record goes `live`. `instance_scope` treats a container as a private PID namespace only when its pinned `PidMode` is empty. | 6.1, 8.1 |
+| 14-7 | The `live` record is committed by `advance_launch` before the spawner returns, so launch custody never registers a v2 Host again. `abort_spawned` returns false for a v2 Host and never stops it: the v1 rollback does not apply to a journalled launch. | 6.1, 10 |
+| 14-8 | A credential relay that must be ready and is not keeps the `live` record. The relays are stopped and the forward is cancelled once, each to its end, the Host runs on, and the launch is pending `relay`. An optional relay that fails to start is stopped to its end and the launch continues without it, unless a cancellation lands meanwhile (row 15-2). | 6.1 |
+| 14-9 | A v2 record decodes only for the v2 journal readers (`reserve_launch`, `advance_launch`, `v2_launches`). The cache, reattach, prune, recovery, abandon and every v1 fence keep it as an undecodable row, so each fails closed on that session (a read fence, or a hold) and none of them removes or overwrites it. A strict inventory that claims process custody refuses an index that holds one; a storage-only read accepts it. The secret is never in a `repr`, a log record or the exit-history settlement digest, and status and diagnostics output, which read the cache, never see a v2 record. | 10, 11 |
+| 14-10 | `resolve_far_side_protocol` chooses v2 only when the setting (or the test-only `AGENT_BRIDGE_FAR_SIDE_PROTOCOL` environment value) asks for it, the boundary is a container or CodeSpace, and the `--support-json` reply offers v2 auth and registration. The spawner launches v2 only when it is also given the Host index as its journal. No caller passes the journal yet, so production launches stay v1: F3a-3 adds the setting (default 1) and the session manager wiring. Before v2 is enabled outside tests, a pending v2 record needs F3b and F4b to be settled (every v1 path holds it, row 14-9), and the index cache's consumers (idle detection, liveness and reattach) need a view of `live` v2 records. A mesh ssh target launches v2 only with pc-m. | 11, 14, 15 |
+| 14-11 | A journalled v2 launch belongs to its journal, so launch custody only closes this bridge's holders when the start fails or is cancelled. This covers a failed ACP start, and a failure or cancellation after registration, in both owned and unowned launches. The bridge closes its streams, its socket, the forward and the relays. It never sends `TERMINATE`, calls `abort_spawned`, retires the launch through `LocalRetirement` or a v1 launch fence, or adds the session to the unsettled launches. `UnownedLaunch.register` returns the journal's `live` record. A failure or cancellation then settles the launch as `{"journaled": true}`: an exception is still reported as pending, so the caller keeps the session's targets, and the next launch for the session is not refused by the custody. An owned relaunch reaches the index through `_retire_before_owned_spawn`, which fails closed with a `read` launch fence on a v2 row (row 14-9). Settling or stopping the Host is left to F3b and F4b. | 6.1, 10 |
+
+### A.15 Revision 3.13: F3a-2 review fixes
+
+| # | Change | Sections |
+|---|---|---|
+| 15-1 | The `launching` record carries the route to the Host before any remote effect: the endpoint descriptor that a `live` record has, with the SSH target, transport extras and intended reverse forwards, and with `remote_port` and `local_port` both 0, which no forward connects to and which marks them unknown. `advance_launch` fills in both ports. Validation type-checks the route before any lookup: `kind` is the record's boundary, the SSH target has a nonempty host alias and well-typed fields, the reverse forwards are strings, and `remote_port` equals the record's port. A `launching` record must have both ports 0 and a `live` one both set. A descriptor that cannot be built refuses the launch (`route`) before anything runs; one that does not validate is `reserve-invalid`. So a bridge that loses a launch after its exec still knows how to reach the venue and where to look: F3b rebuilds the forward and reads the registration for the session and launch id. | 6.1, 10.3, 11 |
+| 15-2 | Every holder a failed or cancelled launch still has (the forward and each credential relay) is stopped by one routine: each stop runs to its end even if a cancellation lands, and every later stop still runs. A cancellation is raised once, after they all settle. An ordinary failure keeps its classification as the cancellation's cause; a cancelled launch raises its own cancellation, never a second one. This covers an optional relay's failed start, which used to suppress a cancellation and return success, and the cleanup after a relay or launch failure, which could abandon a stop part-way and report a cancellation as pending `relay`. The spawner's preparation relays use the same routine. | 6.1, 6.3 |
+| 15-3 | Every rewrite of an index that holds a v2 record or an undecodable row (which may be one) fsyncs the file and its directory and keeps the root private, as a v2 commit does. A v1 registration, removal or prune no longer replaces such an index without fsync, so a power loss cannot lose the journal or its secret. | 11 |
+| 15-4 | Not changed here: the v1 launch's own forward and relay cleanup in the spawner still suppresses a cancellation that lands during a stop. It is a separate follow-up; this revision changes the v2 launch and the spawner's shared preparation-relay cleanup only. | 6.1 |
+
+### A.16 Revision 3.14: F3a-2 second review fixes
+
+| # | Change | Sections |
+|---|---|---|
+| 16-1 | A reservation that creates the index root creates each missing ancestor too, and before the index is seeded it fsyncs the parent of every directory that was missing, deepest first, including one a concurrent provisioner created. A power loss after the far side runs therefore cannot drop the root's directory entry, and the journal and its secret with it. The root is still created 0700; an existing root is unchanged (row 14-1). | 11 |
+| 16-2 | Each holder's stop runs as its own task, and the caller holds a cancellation until that task ends. A loop shutdown cancels every task at once, the stop and its caller included. A stop it cuts short, or cancels before the stop began, is started again as a new task that this shutdown does not reach, at most three times in all. So the stop runs to its end, every later stop still runs, and only then is the cancellation raised (row 15-2). A cleanup that may not repeat once it has begun (`run_owned`) is still started again only if it had not begun. Only a cancellation that reached the caller counts. A shutdown cancels the caller as well, so a stop that ended cancelled while the caller was not cancelled raised `CancelledError` itself: that stop has failed. It is logged, is not started again, and is not reported as a cancellation, so the launch's own error (for example a pending identity cleanup) is kept. | 6.1, 6.3 |
+| 16-3 | A launch's own teardown (`SpawnedHost.aclose`) stops every relay and then the forward through the same routine, and raises a cancellation once, after they all settle. A rollback of a journalled v2 launch therefore stops every relay and the forward before it removes them from the bridge's maps and settles the launch as journaled. The same applies to every other caller: the abandon path of a registered launch, and the hosted launch's connection close. | 6.1, 10 |

@@ -5,8 +5,10 @@ kills the launch. A loop shutdown cancels every Task at once -- the waiter
 and the cleanup task it runs -- and a ``CancelledError`` landing in one of
 those graceful closes must end only that close: the rollback still reaches
 its kill and only then re-raises. A cleanup task cancelled before it began
-runs in its (still running) caller instead. Unpublished forward and relay
-supervisors whose graceful stop is cut short are killed.
+is started again by its (still running) caller, and so is an idempotent stop
+cut short; a step that raises ``CancelledError`` itself has failed, and is
+neither repeated nor reported as a cancellation. Unpublished forward and
+relay supervisors whose graceful stop is cut short are killed.
 """
 
 from __future__ import annotations
@@ -21,10 +23,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from test_hosted_session_routing import admitted as admitted
 
-from agent_bridge.committed_cleanup import run_held, run_owned
+from agent_bridge.committed_cleanup import run_held, run_owned, settle_held
 from agent_bridge.db import Database
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.session_host_launch_custody import UnownedLaunch
+from agent_bridge.session_host.spawner import SpawnedHost
 from agent_bridge.session_manager import SessionManager
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
@@ -49,6 +52,7 @@ class _Blocking:
     def __init__(self, blocks: bool = True) -> None:
         self.entered = asyncio.Event()
         self.calls = 0
+        self.finished = 0
         self._blocks = blocks
 
     async def __call__(self, *_args: Any) -> bool:
@@ -56,6 +60,7 @@ class _Blocking:
         self.entered.set()
         if self._blocks and self.calls == 1:
             await asyncio.Event().wait()
+        self.finished += 1
         return True
 
 
@@ -179,11 +184,11 @@ async def test_a_cancelled_far_side_stop_runs_again_and_confirms(
 
 
 @pytest.mark.asyncio
-async def test_a_cleanup_cancelled_before_it_began_runs_in_its_caller() -> None:
+async def test_a_cleanup_cancelled_before_it_began_is_started_again() -> None:
     """A Task cancelled before its first step runs none of its body.
 
     Shutdown cancels the cleanup task ``run_owned`` just created along with
-    its caller; the caller, still running, runs the cleanup itself.
+    its caller; the caller, still running, starts the cleanup again.
     """
     ran: list[str] = []
 
@@ -209,6 +214,100 @@ async def test_run_held_repeats_an_idempotent_step_a_shutdown_cut_short() -> Non
 
     assert await asyncio.wait_for(task, 5) == (True, True)
     assert step.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_settle_held_ends_every_stop_when_a_shutdown_cancels_it_and_its_caller() -> None:
+    """4854306698: a stop cut short by the shutdown is run again, and the next one still runs."""
+    first, second = _Blocking(), _Blocking(blocks=False)
+    before = asyncio.all_tasks()
+    caller = asyncio.ensure_future(settle_held([first, second], "test stops"))
+    await asyncio.wait_for(first.entered.wait(), 5)
+    _cancel_every_task(before)  # The caller and the stop task it waits on.
+
+    assert await asyncio.wait_for(caller, 5) is True
+    assert (first.calls, first.finished, second.calls, second.finished) == (2, 1, 1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_raising_cancelled_error_itself_is_a_failure_not_a_cancellation() -> None:
+    """No cancellation reached the caller, so none is reported and the stop is not repeated."""
+    calls: list[str] = []
+
+    async def raises() -> None:
+        calls.append("raises")
+        raise asyncio.CancelledError
+
+    after = _Blocking(blocks=False)
+
+    assert await settle_held([raises, after], "test stops") is False
+    assert await run_held(raises, "test step") == (None, False)
+    assert await run_owned(raises, "test cleanup") is False
+    assert calls == ["raises"] * 3
+    assert (after.calls, after.finished) == (1, 1)
+
+
+class _Holder:
+    """A relay or forward stop that records whether the bridge still maps it when it ends.
+
+    A blocking holder's first stop waits for ``release`` (or a cancellation).
+    """
+
+    def __init__(self, manager: SessionManager, blocks: bool = False) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+        self.finished = 0
+        self.mapped_at_end: list[bool] = []
+        self._blocks = blocks
+        self._manager = manager
+
+    async def __call__(self, *_args: Any) -> None:
+        self.calls += 1
+        self.entered.set()
+        if self._blocks and self.calls == 1:
+            await self.release.wait()
+        self.finished += 1
+        self.mapped_at_end.append(
+            "s1" in self._manager._forwards and "s1" in self._manager._relays,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["caller", "shutdown"])
+async def test_a_cancelled_v2_rollback_stops_every_relay_and_the_forward_before_forgetting_them(
+    manager: SessionManager, cancel: str,
+) -> None:
+    """4854306767: a cancellation in the first relay's stop skips no later stop or the pops."""
+    from agent_bridge import hosted_transport_prepare
+
+    first, second, forward = _Holder(manager, blocks=True), _Holder(manager), _Holder(manager)
+    relays = [SimpleNamespace(stop=first), SimpleNamespace(stop=second)]
+    spawned = SpawnedHost(
+        local_port=1, host_pid=0, child_pid=0, protocol_version=2, boundary="container",
+        forward=SimpleNamespace(cancel=forward), relay=relays, v2=object(),
+    )
+    manager._forwards["s1"], manager._relays["s1"] = spawned.forward, relays
+    custody = UnownedLaunch(manager, "s1", None)
+    custody.spawner, custody.spawned = object(), spawned
+
+    before = asyncio.all_tasks()
+    task = asyncio.ensure_future(custody.roll_back(RuntimeError("ACP start failed")))
+    await asyncio.wait_for(first.entered.wait(), 5)
+    if cancel == "caller":
+        task.cancel()  # The relay's stop is not cut short; it ends on its own.
+        await asyncio.sleep(0)
+        first.release.set()
+    else:
+        _cancel_every_task(before)  # The stop is cut short and started again.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+
+    assert [h.finished for h in (first, second, forward)] == [1, 1, 1]
+    assert first.mapped_at_end + second.mapped_at_end + forward.mapped_at_end == [True] * 3
+    assert "s1" not in manager._forwards and "s1" not in manager._relays
+    assert custody.reaped == {"journaled": True}
+    assert "s1" not in hosted_transport_prepare._UNSETTLED
 
 
 @pytest.mark.asyncio

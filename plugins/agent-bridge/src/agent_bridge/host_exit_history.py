@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import hashlib
 import json
 import sqlite3
@@ -20,7 +19,12 @@ if TYPE_CHECKING:
 def stopped_event(record: HostRecord, native: str, created: float) -> str:
     # Bind the retry to this session incarnation and the exact locked record.
     # Do not put its endpoint or attachment credentials in observable history.
-    identity = json.dumps([native, created, asdict(record)], sort_keys=True, separators=(",", ":"))
+    from .session_host.host_record_v2 import record_wire
+
+    # The v1 row (no v2 fields), so the settlement of a v1 launch is unchanged.
+    row = record_wire(record)
+    row.pop("launch_secret", None)
+    identity = json.dumps([native, created, row], sort_keys=True, separators=(",", ":"))
     return json.dumps({"status": "stopped", "trigger": "host_exit",
                        "settlement": hashlib.sha256(identity.encode()).hexdigest()}, sort_keys=True)
 
