@@ -61,6 +61,7 @@ class NativeObservationBinding:
     repository_identity: RepositoryIdentity | None = None
     inventory_config: str | None = None
     snapshot_batch: str | None = None
+    inventory_query: str | None = None
 
     def __post_init__(self) -> None:
         ConsumerScope("observer", self.account, self.repo)
@@ -85,6 +86,14 @@ class NativeObservationBinding:
                 or self.repository_identity.endpoint not in ("https://github.com", "https://api.github.com")
             ):
                 raise ValueError("snapshot batch selection requires the explicit GitHub.com binding")
+        if self.inventory_query is not None:
+            from .inventory_query_native import PROTOCOL as INVENTORY_PROTOCOL
+            if (
+                self.inventory_query != INVENTORY_PROTOCOL or self.repository_identity is None
+                or self.repository_identity.provider != "github"
+                or self.repository_identity.endpoint not in ("https://github.com", "https://api.github.com")
+            ):
+                raise ValueError("compact inventory requires the explicit GitHub.com binding")
         for argv in (self.prefix, self.credential_command):
             if argv is not None:
                 if (
@@ -125,8 +134,12 @@ class ReplayObserver:
         self.store = store
         if store.github_snapshot_batches and any(binding.repository_identity is None for binding in bindings):
             raise ValueError("snapshot batch metadata requires full identities for every native binding")
-        if any(binding.snapshot_batch is not None for binding in bindings) and not store.github_snapshot_batches:
-            raise ValueError("snapshot batch bindings require the selected persistent owner")
+        if any(
+            binding.snapshot_batch is not None or binding.inventory_query is not None for binding in bindings
+        ) and not store.github_snapshot_batches:
+            raise ValueError("query bindings require the selected persistent owner")
+        if store.repository_filtered and any(binding.inventory_query is not None for binding in bindings):
+            raise ValueError("compact inventory requires unfiltered repository observation")
         self.bindings = MappingProxyType(selected)
         identities = tuple(b.repository_identity for b in bindings if b.repository_identity is not None)
         self.repositories: FilteredProjection | RepositoryProjection | None
@@ -253,12 +266,16 @@ class ReplayObserver:
             if (binding.account, binding.repo) not in qualified:
                 continue
             try:
-                from .snapshot_batch_observer import allowed
-                if not allowed(self, binding, **authority):
-                    raise ValueError("provider backoff or unresolved query admission")
-                inventories[binding.account] = fetch_inventory(
-                    binding, checkpoint=check, _qualified=True,
-                )
+                if binding.inventory_query is not None:
+                    from .inventory_query_observer import inventory as query_inventory
+                    inventories[binding.account] = query_inventory(self, binding, **authority)
+                else:
+                    from .snapshot_batch_observer import allowed
+                    if not allowed(self, binding, **authority):
+                        raise ValueError("provider backoff or unresolved query admission")
+                    inventories[binding.account] = fetch_inventory(
+                        binding, checkpoint=check, _qualified=True,
+                    )
             except RepositoryNativeUnsupported:
                 raise
             except ValueError:

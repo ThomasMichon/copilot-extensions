@@ -1,0 +1,245 @@
+"""Compact membership crosses native decoding, durable admission and scalar reads."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import importlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+import pytest
+
+import test_snapshot_batch_observer as batch_fixtures
+from agent_pull_requests import repository_native, watch_observer
+from agent_pull_requests.inventory_query_native import PROTOCOL
+from agent_pull_requests.native_command import NativeCommandNotStarted, NativeCommandUnavailable
+from agent_pull_requests.repository_projection import RepositoryProjection
+from agent_pull_requests.snapshot_batch_state import BatchAdmission, scope
+from agent_pull_requests.watch_observer import ReplayObserver
+from agent_pull_requests.watch_provider import decode_snapshot
+from agent_pull_requests.watch_replay_store import ReplayStore
+
+Document = dict[str, Any]
+native = batch_fixtures.native
+
+
+def envelope(numbers: list[int]) -> Document:
+    return {
+        "schema": "agent-worktrees.pr-inventory-query", "version": 1, "profile": "compact-v1",
+        "provider": "github", "api_base": "https://api.github.com",
+        "endpoint": "https://api.github.com/graphql", "repo": "owner/repository",
+        "outcome": "complete", "numbers": numbers, "pages": 1, "error": "",
+        "total_count": len(numbers), "max_pages": 4, "max_pulls": 200, "page_size": 50,
+        "quota": {"cost": 1, "remaining": 99, "reset_at": "2099-01-01T00:00:00Z"},
+        "backoff": None, "credential_acquisitions": 1, "query_attempts": 1,
+        "validated_primary_points": 1,
+    }
+
+
+def store_at(root: Path) -> ReplayStore:
+    return ReplayStore(
+        root, "test", repository_cache=True, repository_continuing=True,
+        repository_activity=True, github_snapshot_batches=True,
+    )
+
+
+def setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> tuple[ReplayStore, ReplayObserver, RepositoryProjection, Document]:
+    selected = replace(batch_fixtures.binding(tmp_path), snapshot_batch=None, inventory_query=PROTOCOL)
+    identity = selected.repository_identity
+    assert identity
+    store = store_at(tmp_path)
+    store.provision()
+    owner = ReplayObserver(store, bindings=(selected,), native_read_concurrency=1)
+    assert isinstance(owner.repositories, RepositoryProjection)
+    contract = importlib.import_module("agent_worktrees.providers.github_inventory_query").contract()
+    control: Document = {"value": envelope([7, 8]), "queries": 0, "snapshots": [], "contract": contract}
+
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--contract" in argv:
+            value = {
+                "protocol": "agent-worktrees.pr-inventory/v1", "providers": ["github", "gitea"],
+                "credential": "observe/per-request", "effects": "none",
+                "snapshot_request_budget": 64, "snapshot_capture_bytes": 1_048_584,
+                "inventory_query": control["contract"],
+            }
+        else:
+            assert argv[1:4] == ["pr-watch", "inventory", identity.repo]
+            assert argv[argv.index("--query-profile") + 1] == "compact-v1"
+            for name, expected in (("--page-size", "50"), ("--max-pages", "4"), ("--max-pulls", "200")):
+                assert argv[argv.index(name) + 1] == expected
+            assert 10 <= int(argv[argv.index("--seconds") + 1]) <= 60
+            assert not BatchAdmission(store).allowed(
+                scope(identity), query=True, expires_at=int(time.time()) + 60,
+            )
+            control["queries"] += 1
+            if control.get("not_started"):
+                raise NativeCommandNotStarted("fixture refused before native launch")
+            if control.get("cleanup_delayed"):
+                raise NativeCommandUnavailable("native read cleanup was delayed")
+            value = control["value"]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    def scalar(_repo: str, number: int, *_args: Any, **_kwargs: Any) -> Any:
+        control["snapshots"].append(number)
+        return decode_snapshot(native[0](number), identity.repo, number)
+
+    monkeypatch.setattr(repository_native, "run_command", run)
+    monkeypatch.setattr(watch_observer, "fetch_snapshot", scalar)
+    monkeypatch.setattr(watch_observer, "fetch_inventory", lambda *_a, **_kw: pytest.fail("REST fallback"))
+    return store, owner, owner.repositories, control
+
+
+def test_compact_inventory_drives_scalar_snapshots_and_retains_partial_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, owner, projection, control = setup(tmp_path, monkeypatch, native)
+    expires = int(time.time()) + 60
+    assert owner.cycle(expires_at=expires)["observed"] == 2
+    assert control["queries"] == 1 and control["snapshots"] == [7, 8]
+    identity = next(iter(owner.bindings.values())).repository_identity
+    assert identity
+    assert BatchAdmission(store).allowed(scope(identity), query=True, expires_at=expires)
+    control["value"] = envelope([9]) | {"outcome": "partial", "total_count": 3, "error": "page-limit"}
+    owner.cycle(expires_at=expires)
+    pulls = projection.query(identity.key, expires_at=expires)["pulls"]
+    assert {row["number"] for row in pulls if row["member"]} == {7, 8, 9}
+    assert control["queries"] == 2
+
+
+@pytest.mark.parametrize("resource", ["graphql-primary", "shared-secondary"])
+def test_query_holds_survive_restart_without_blocking_eligible_scalar_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, resource: str,
+) -> None:
+    _store, owner, _projection, control = setup(tmp_path, monkeypatch, native)
+    control["value"]["backoff"] = {
+        "resource": resource, "not_before": time.time() + 3600, "reason": "limited",
+    }
+    expires = int(time.time()) + 60
+    assert owner.cycle(expires_at=expires)["observed"] == (2 if resource == "graphql-primary" else 0)
+    restarted = ReplayObserver(store_at(tmp_path), bindings=tuple(owner.bindings.values()))
+    assert restarted.cycle(expires_at=expires)["observed"] == (2 if resource == "graphql-primary" else 0)
+    assert control["queries"] == 1
+    assert control["snapshots"] == ([7, 8, 7, 8] if resource == "graphql-primary" else [])
+
+
+@pytest.mark.parametrize("defect", ["foreign", "quota", "missing-page", "unknown-send", "cleanup"])
+def test_unknown_query_preserves_original_pending_identity_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, defect: str,
+) -> None:
+    store, owner, _projection, control = setup(tmp_path, monkeypatch, native)
+    if defect == "foreign":
+        control["value"]["repo"] = "other/repository"
+    elif defect == "quota":
+        control["value"]["quota"] = None
+    elif defect == "missing-page":
+        control["value"]["pages"] = 0
+    elif defect == "unknown-send":
+        control["value"].update(
+            outcome="partial", error="transport-unavailable", total_count=3,
+            query_attempts=2, credential_acquisitions=2,
+        )
+    else:
+        control["cleanup_delayed"] = True
+    expires = int(time.time()) + 60
+    assert owner.cycle(expires_at=expires)["observed"] == 0
+    pending = json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"][0]["pending"]
+    assert pending
+    restarted_store = store_at(tmp_path)
+    restarted = ReplayObserver(restarted_store, bindings=tuple(owner.bindings.values()))
+    assert restarted.cycle(expires_at=expires)["observed"] == 0
+    assert control["queries"] == 1 and control["snapshots"] == []
+    assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"][0]["pending"] == pending
+
+
+@pytest.mark.parametrize("refusal", ["local", "prefix"])
+def test_known_prelaunch_refusal_releases_only_its_unsent_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, refusal: str,
+) -> None:
+    store, owner, _projection, control = setup(tmp_path, monkeypatch, native)
+    if refusal == "local":
+        control["not_started"] = True
+    else:
+        control["value"].update(
+            outcome="unavailable", error="owner-prelaunch-refused", numbers=[], pages=0,
+            total_count=None, quota=None, credential_acquisitions=0, query_attempts=0,
+            validated_primary_points=0,
+        )
+    expires = int(time.time()) + 60
+    assert owner.cycle(expires_at=expires)["observed"] == 0
+    identity = next(iter(owner.bindings.values())).repository_identity
+    assert identity
+    assert BatchAdmission(store).allowed(scope(identity), query=True, expires_at=expires)
+    assert control["queries"] == 1
+
+
+def test_old_provider_refuses_optional_syntax_before_query_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, owner, _projection, control = setup(tmp_path, monkeypatch, native)
+    control["contract"] = None
+    with pytest.raises(repository_native.RepositoryNativeUnsupported):
+        owner.cycle(expires_at=int(time.time()) + 60)
+    assert control["queries"] == 0 and control["snapshots"] == []
+    assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"] == []
+
+
+def test_compact_selection_requires_the_unfiltered_persistent_owner(tmp_path: Path) -> None:
+    selected = replace(batch_fixtures.binding(tmp_path), snapshot_batch=None, inventory_query=PROTOCOL)
+    with pytest.raises(ValueError, match="persistent owner"):
+        ReplayObserver(ReplayStore(tmp_path, "test", repository_cache=True), bindings=(selected,))
+    store = store_at(tmp_path)
+    store.repository_filtered = True
+    with pytest.raises(ValueError, match="unfiltered"):
+        ReplayObserver(store, bindings=(selected,))
+
+
+def test_short_cycle_refuses_before_creating_a_pending_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, owner, _projection, control = setup(tmp_path, monkeypatch, native)
+    assert owner.cycle(expires_at=int(time.time()) + 5)["observed"] == 0
+    assert control["queries"] == 0
+    assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"] == []
+
+
+def test_actual_native_child_observes_admission_and_fixed_compact_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    from agent_pull_requests.native_command import run_observation_command
+    store, owner, projection, control = setup(tmp_path, monkeypatch, native)
+    child = tmp_path / "inventory.py"
+    child.write_text(
+        'import json,sys\nfrom pathlib import Path\n'
+        'state, contract, value = sys.argv[1:4]\nargs=sys.argv[4:]\n'
+        'assert args[:2] == ["pr-watch", "inventory"]\n'
+        'if "--contract" in args:\n'
+        ' print(json.dumps({"protocol":"agent-worktrees.pr-inventory/v1",'
+        '"providers":["github"],"credential":"observe/per-request","effects":"none",'
+        '"snapshot_request_budget":64,"snapshot_capture_bytes":1048584,'
+        '"inventory_query":json.loads(contract)}))\n'
+        'else:\n'
+        ' assert args[2] == "owner/repository"\n'
+        ' assert args[args.index("--query-profile")+1] == "compact-v1"\n'
+        ' assert args[args.index("--page-size")+1] == "50"\n'
+        ' assert args[args.index("--max-pages")+1] == "4"\n'
+        ' assert args[args.index("--max-pulls")+1] == "200"\n'
+        ' assert json.loads(Path(state).read_bytes())["github_snapshot_batches"]["scopes"][0]["pending"]\n'
+        ' print(value)\n'
+    )
+    selected = replace(next(iter(owner.bindings.values())), prefix=(
+        sys.executable, str(child), str(store.path), json.dumps(control["contract"]),
+        json.dumps(control["value"]),
+    ))
+    monkeypatch.setattr(repository_native, "run_command", run_observation_command)
+    actual = ReplayObserver(store, bindings=(selected,))
+    expires = int(time.time()) + 60
+    assert actual.cycle(expires_at=expires)["observed"] == 2
+    assert projection.query(selected.account, expires_at=expires)["inventory"]["outcome"] == "complete"
+    assert control["snapshots"] == [7, 8]
+    assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"][0]["pending"] is None

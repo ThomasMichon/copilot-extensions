@@ -1,0 +1,9 @@
+{
+  "comment": "Select compact repository inventory independently of snapshot batching with shared durable query admission",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

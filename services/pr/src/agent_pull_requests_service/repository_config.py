@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+import inspect
 import sys
 
 from agent_pull_requests.repository_contract import MAX_TARGETS, RepositoryIdentity
@@ -68,11 +69,21 @@ class RepositoryConfig:
         observations: list[NativeObservationBinding] = []
         for raw in selected["repositories"]:
             names = {"target", "identity", "prefix", "credential_command", "source_config"}
-            entry = _fields(raw, names | (
-                {"snapshot_batch"} if isinstance(raw, dict) and "snapshot_batch" in raw else set()
-            ))
-            if "snapshot_batch" in entry and (filtered or entry["snapshot_batch"] is None):
-                raise ValueError("snapshot batches require explicit unfiltered protocol selection")
+            options = {name for name in ("snapshot_batch", "inventory_query") if (
+                isinstance(raw, dict) and name in raw
+            )}
+            entry = _fields(raw, names | options)
+            if options and (filtered or any(entry[name] is None for name in options)):
+                raise ValueError("query profiles require explicit unfiltered protocol selection")
+            if "inventory_query" in entry:
+                try:
+                    from agent_pull_requests.inventory_query_native import PROTOCOL as INVENTORY_PROTOCOL
+                    if entry["inventory_query"] != INVENTORY_PROTOCOL or (
+                        "inventory_query" not in inspect.signature(NativeObservationBinding).parameters
+                    ):
+                        raise ValueError
+                except (ImportError, TypeError, ValueError):
+                    raise ValueError("selected compact inventory core unsupported") from None
             target = identifier(entry["target"])
             identity = RepositoryIdentity.parse(entry["identity"])
             if not filtered and identity.provider not in ("github", "gitea"):
@@ -84,7 +95,7 @@ class RepositoryConfig:
             observations.append(NativeObservationBinding(
                 identity.key, identity.repo, prefix[0], prefix, credential,
                 identity, entry["source_config"],
-                **({"snapshot_batch": entry["snapshot_batch"]} if "snapshot_batch" in entry else {}),
+                **{name: entry[name] for name in options},
             ))
         if len({target for target, _ in identities}) != len(identities) or (
             len({identity.key for _, identity in identities}) != len(identities)

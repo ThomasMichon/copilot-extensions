@@ -1,10 +1,13 @@
-# Optional native GitHub observation batches
+# Optional native GitHub observation queries
 
 The existing unfiltered continuing repository observer can select
 [`agent-worktrees.pr-snapshot-batch/v1`](../../agent-worktrees/docs/pr-snapshot-batches.md).
 This changes acquisition only. The existing inventory/member/departure
 selection, per-PR projection/replay, writer lease and joined drain remain the
 owners. No other poller, credential issuer or quota service is introduced.
+The same observer can independently select
+[compact repository inventory](../../agent-worktrees/docs/compact-github-inventory.md)
+without selecting batch snapshots.
 
 ## Explicit selection
 
@@ -40,6 +43,42 @@ Python embeddings select `ReplayStore(..., repository_cache=True,
 repository_continuing=True, github_snapshot_batches=True)` and the corresponding
 `NativeObservationBinding(..., snapshot_batch=...)`. They retain their
 existing lifecycle and authority callbacks.
+
+### Compact inventory with independent snapshot selection
+
+Set `"inventory_query": "agent-worktrees.pr-inventory-query/v1"` on an
+unfiltered GitHub.com repository entry, or select the same keyword on
+`NativeObservationBinding`. The top-level `github_snapshot_batches: true`
+metadata owner is required even when `snapshot_batch` is omitted and all
+snapshots remain scalar. The existing passive inventory declaration must
+advertise `compact-v1` with its fixed query, endpoint and bounds; an older Core
+or provider refuses the selected option before provider acquisition.
+Omitting `inventory_query` preserves the REST inventory invocation and envelope.
+
+The reader requests at most four pages of 50 open PR numbers, 200 members,
+60 seconds and 1 MiB per response, without changing the existing cycle deadline.
+It validates repository identity, membership, completion and query-accounting
+evidence before applying the existing inventory projection. Partial inventory
+retains earlier members; complete inventory is not evidence that every member's
+snapshot is fresh.
+
+Inventory queries use the same account/API admission row as snapshot queries.
+The pending marker commits before native acquisition, and validated backoff
+commits before it clears. A malformed result, uncertain later send or delayed
+native cleanup retains the original unresolved identity, even when earlier
+pages supplied valid membership. A primary-only hold still permits eligible
+scalar snapshots; shared-secondary holds and unresolved admissions do not.
+There is no speculative query or automatic REST fallback.
+
+A trusted prefix may emit a known-unsent result only after qualifying
+`inventory_query_native.PREFIX_REFUSAL_PROTOCOL =
+"agent-worktrees.pr-inventory-query-refusal/v1"`. It uses the compact envelope
+with `outcome: unavailable`, `error: owner-prelaunch-refused`, empty numbers,
+zero pages/acquisition/attempt/point counters and absent total/quota/backoff.
+This clears only its current reservation, not accounting charges or prior
+provider holds. All other failures retain normal uncertainty rules.
+
+### Snapshot packing
 
 Only already-selected targets of the exact same immutable native
 binding share a batch, at most ten PRs. Unwatched active cache members may pack
@@ -177,6 +216,7 @@ migrated.
 
 For scalar rollback on a compatible new reader, omit each repository's
 `snapshot_batch` field while retaining `github_snapshot_batches: true`.
+For REST inventory as well, omit `inventory_query`; keep the same metadata owner.
 The same ledger then still fences shared-secondary and unresolved admissions,
 while REST may operate through a primary-only hold. Removing the metadata
 selection or using an older reader refuses the adopted envelope without

@@ -111,21 +111,25 @@ def test_optional_batch_owner_fresh_adoption_and_scalar_rollback_retain_state(tm
     assert not log.exists()
 
 
-def test_batch_binding_requires_selected_persistence_and_executing_core_support(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("field,protocol", [
+    ("snapshot_batch", "agent-worktrees.pr-snapshot-batch/v1"),
+    ("inventory_query", "agent-worktrees.pr-inventory-query/v1"),
+])
+def test_query_binding_requires_selected_persistence_and_executing_core_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, protocol: str,
 ) -> None:
     import inspect
     path, value, _state, log = configuration(tmp_path)
     entry = value["repository_cache"]["repositories"][0]
     entry["identity"]["endpoint"] = "https://api.github.com"
-    entry["snapshot_batch"] = "agent-worktrees.pr-snapshot-batch/v1"
+    entry[field] = protocol
     path.write_text(json.dumps(value))
     with pytest.raises(ValueError, match="durable owner"):
         load_service_config(path)
     value["github_snapshot_batches"] = True
     path.write_text(json.dumps(value))
     config = load_service_config(path)
-    assert isinstance(config, LocalHostConfig) and config.observations[0].snapshot_batch
+    assert isinstance(config, LocalHostConfig) and getattr(config.observations[0], field) == protocol
     original = inspect.signature
     def old_signature(factory: Any) -> inspect.Signature:
         signature = original(factory)
@@ -147,15 +151,17 @@ def test_omitted_batch_selection_accepts_the_prior_core_binding_shape(
     from agent_pull_requests.watch_observer import NativeObservationBinding
     path, _value, _state, log = configuration(tmp_path)
     def legacy_binding(*args: Any, **kwargs: Any) -> Any:
-        assert "snapshot_batch" not in kwargs
+        assert not {"snapshot_batch", "inventory_query"}.intersection(kwargs)
         current = NativeObservationBinding(*args, **kwargs)
         return SimpleNamespace(**{
-            name: value for name, value in vars(current).items() if name != "snapshot_batch"
+            name: value for name, value in vars(current).items()
+            if name not in ("snapshot_batch", "inventory_query")
         })
     monkeypatch.setattr(repository_config, "NativeObservationBinding", legacy_binding)
     config = load_service_config(path)
     assert isinstance(config, LocalHostConfig) and not config.github_snapshot_batches
-    assert all(not hasattr(binding, "snapshot_batch") for binding in config.observations)
+    assert all(not hasattr(binding, name) for binding in config.observations
+               for name in ("snapshot_batch", "inventory_query"))
     assert not log.exists() and not config.root.exists()
 
 
