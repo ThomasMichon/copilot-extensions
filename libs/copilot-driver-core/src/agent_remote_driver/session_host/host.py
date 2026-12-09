@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent-bridge.session-host")
 
-# Indirection seam for the in-host child reap's tree-kill (dotfiles #911). Bound
+# Indirection seam for a v1 Host's in-host child reap tree-kill (dotfiles #911). Bound
 # to osutil.kill_pid; kept as a module attribute so tests can stub *only* the
 # in-host reap without touching the session-manager's own osutil.kill_pid reap.
 _tree_kill = osutil.kill_pid
@@ -704,20 +704,25 @@ class SessionHost:
         if self._lifetime_policy == "cli" and callable(terminate):
             await terminate()
             return
-        # Tree-kill, not just the copilot pid: copilot spawns MCP-bridge
+        # v1: tree-kill, not just the copilot pid: copilot spawns MCP-bridge
         # (agent_mcp) and sub-agent processes as descendants, and a bare
         # proc.kill() reaps only copilot and leaves that subtree orphaned to
         # accumulate as stale daemons (dotfiles #911). osutil.kill_pid collects
         # the whole tree (taskkill /T on Windows, /proc walk on POSIX). Called
         # via the module attribute so tests can stub it.
+        # v2 never takes that census: a descendant reaped after it is listed
+        # can have its PID reused before the signal. The subreaper drain
+        # kills the descendants instead, by the PIDs of the Host's own
+        # unreaped children, which cannot be reassigned.
         pid = self._child.pid
-        if pid:
+        if pid and self._shutdown is None:
             try:
                 _tree_kill(int(pid), force=True)
             except Exception:  # noqa: S110 -- reaping is best-effort
                 pass
-        # Also drive the asyncio transport so its returncode/bookkeeping settle
-        # (a no-op when the tree-kill above already reaped the child).
+        # Kill copilot through its retained process object, which polls the
+        # PID and skips the signal once copilot has exited or been reaped.
+        # This also settles the asyncio transport's returncode/bookkeeping.
         killer = getattr(proc, "kill", None)
         if callable(killer):
             try:

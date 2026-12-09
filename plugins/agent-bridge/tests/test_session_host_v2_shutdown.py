@@ -16,7 +16,8 @@ from typing import Any
 
 import agent_remote_driver
 import pytest
-from agent_remote_driver.session_host import host_auth, host_custody, host_shutdown
+from agent_remote_driver.session_host import host as host_module
+from agent_remote_driver.session_host import host_auth, host_custody, host_shutdown, osutil
 from agent_remote_driver.session_host import protocol as proto
 from agent_remote_driver.session_host.host import SessionHost
 
@@ -590,6 +591,68 @@ async def test_owner_stop_runs_a_v2_hosts_shutdown_instead_of_signalling(
     child = _FakeChild()
     await host_custody._owner_stop(_Host(), child)
     assert calls == ["shutdown", "wait_child", "close"] and not child.killed
+
+
+def _inherited(monkeypatch: pytest.MonkeyPatch, children: set[int]) -> list[int]:
+    """Pretend to be a subreaper whose listed children exit once killed."""
+    killed: list[int] = []
+
+    def kill(pid: int) -> None:
+        killed.append(pid)
+        children.discard(pid)
+
+    monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: True)
+    monkeypatch.setattr(host_shutdown, "list_children", lambda: set(children))
+    monkeypatch.setattr(host_shutdown, "kill_child", kill)
+    monkeypatch.setattr(host_shutdown, "reap_child", lambda _pid: None)
+    return killed
+
+
+async def _stop(path: str, host: SessionHost, port: int, child: _FakeChild) -> None:
+    if path == "terminate":
+        assert await _terminate(port) == ("complete", 0)
+    elif path == "in-band":
+        _reader, writer = await _attach(port)
+        await proto.write_message(writer, proto.MsgType.TERMINATE)
+        await asyncio.wait_for(host.wait_child(), 5)
+        writer.close()
+    elif path == "owner stop":
+        await host_custody._owner_stop(host, child)
+    else:
+        await host._self_reap("idle")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["terminate", "in-band", "owner stop", "self-reap"])
+async def test_a_v2_stop_never_signals_a_census_pid_that_may_have_been_reused(
+    monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    # A descendant census would list a grandchild that has since been reaped,
+    # and whose PID now belongs to an unrelated process.
+    reused = 5555
+    signalled: list[int] = []
+
+    def census(pid: int, *, force: bool = False) -> None:
+        signalled.extend((reused, pid))
+
+    def descendants(pid: int) -> list[int]:
+        signalled.append(pid)
+        return [reused]
+
+    monkeypatch.setattr(host_module, "_tree_kill", census)
+    monkeypatch.setattr(osutil, "kill_pid", census)
+    monkeypatch.setattr(osutil, "_posix_descendant_pids", descendants)
+    monkeypatch.setattr(host_custody, "_arm_exit_deadline", lambda _bound: None)
+    monkeypatch.setattr(os, "killpg", lambda *_a: signalled.append(-1), raising=False)
+    killed = _inherited(monkeypatch, {6001})
+    child = _FakeChild()
+    async with _host(child) as (host, port):
+        await _stop(path, host, port, child)
+        await asyncio.wait_for(host.wait_child(), 5)
+    # Copilot dies through its retained process object, and the orphan the
+    # Host inherited is killed by its own unreaped PID.
+    assert signalled == [] and reused not in killed
+    assert child.killed and killed == [6001]
 
 
 _DRAIN_SCRIPT = r"""
