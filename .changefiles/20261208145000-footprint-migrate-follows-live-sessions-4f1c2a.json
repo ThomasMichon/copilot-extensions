@@ -1,0 +1,9 @@
+{
+  "comment": "worktree-manager footprint migrate no longer needs hosted sessions to exit: apply forwards the legacy agent-worktrees resolvers to the staged footprint's follow-aware copies (journaled and restored, hash-guarded, on rollback or a failed apply), fences hook and CLI writers during the copy, publishes a follow record with the selector, and the Manager follows an inherited root and engine argv to the selected footprint. Hosted sessions and fence waiters no longer count as holders, and quiesce retires the status monitor through its control surface (terminating by process identity after a grace)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

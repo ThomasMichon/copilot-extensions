@@ -1522,7 +1522,10 @@ function Invoke-VersionedActivateInner {
     $prev = $null
     try {
         $savedRtRoot = $env:AGENT_RT_ROOT
+        $savedRtFollow = $env:AGENT_RT_FOLLOW
         $env:AGENT_RT_ROOT = $InstallDir
+        # Probe this root's own slot, never a migrated footprint it follows.
+        $env:AGENT_RT_FOLLOW = '0'
         $resolverSrc = Join-Path $ScriptDir 'resolve-runtime.ps1'
         if (Test-Path -LiteralPath $resolverSrc) {
             . $resolverSrc
@@ -1536,6 +1539,7 @@ function Invoke-VersionedActivateInner {
         Write-ServiceWarn "Could not resolve pre-activation runtime slot: $($_.Exception.Message)"
     } finally {
         $env:AGENT_RT_ROOT = $savedRtRoot
+        $env:AGENT_RT_FOLLOW = $savedRtFollow
     }
     if (-not (Invoke-VersionedMarkComplete)) { return $false }
     # Touch the just-superseded slot's mtime IMMEDIATELY after resolving it,

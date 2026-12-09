@@ -87,6 +87,28 @@ def _engine_override() -> list[str] | None:
     return shlex.split(raw, posix=os.name != "nt")
 
 
+def _follow_engine(argv: list[str]) -> list[str] | str:
+    """``argv``, or the selected footprint's engine when ``argv`` runs the unselected one.
+
+    A command of the footprint ``footprint migrate`` left unselected would write
+    the moved state through its own roots, so the selected root's runtime serves
+    instead. Returns a reason when that runtime is unavailable.
+    """
+    from .footprint_follow import selected_root
+
+    root = selected_root(Path(argv[0]))
+    if root is None:
+        return list(argv)
+    command = agent_plugin_runtime.resolve_root_command(root, ENGINE_BIN.replace("-", "_"))
+    if command is None:
+        return (f"{ENGINE_ARGV_ENV} runs a footprint that is no longer selected and {root} "
+                "has no complete runtime; restart this session")
+    module = command[-2:]
+    tail = next((argv[index + 2:] for index in range(len(argv) - 1)
+                 if argv[index:index + 2] == module), [])
+    return [*command, *tail]
+
+
 def _engine_argv_override() -> list[str] | None:
     """Return the provider-owned exact argv inherited from the launch seam."""
     raw = os.environ.get(ENGINE_ARGV_ENV)
@@ -102,7 +124,10 @@ def _engine_argv_override() -> list[str] | None:
         or any(not isinstance(part, str) or not part for part in parsed)
     ):
         raise EngineError(f"{ENGINE_ARGV_ENV} must be a non-empty JSON string array")
-    return list(parsed)
+    followed = _follow_engine(parsed)
+    if isinstance(followed, str):
+        raise EngineError(followed)
+    return followed
 
 
 _INHERITED_ENGINE_COMMAND: list[str] | None = None
@@ -136,8 +161,9 @@ def accept_inherited_engine_command() -> str | None:
     ):
         _INHERITED_ENGINE_COMMAND = None
         return f"{ENGINE_ARGV_ENV} must be a non-empty JSON string array"
-    _INHERITED_ENGINE_COMMAND = list(parsed)
-    return None
+    followed = _follow_engine(parsed)
+    _INHERITED_ENGINE_COMMAND = None if isinstance(followed, str) else followed
+    return followed if isinstance(followed, str) else None
 
 
 def installed_engine_command(environment: dict[str, str] | None = None) -> list[str] | None:

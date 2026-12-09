@@ -78,19 +78,56 @@ SERVICES = (
         "agent-dispatch", ("_stop-coordinator",), ("_ensure-coordinator",),
         _pattern(r"\bagent[_-]dispatch[\"']?\s+(?:--local\s+)?serve\b"),
     ),
+    # The status monitor has no stop verb: the Manager retires it through its own
+    # control surface (footprint_migration_monitor); its restart verb starts the
+    # selected footprint's monitor. Its restart, cleanup and reap helpers are not it.
+    Service(
+        "agent-worktrees", (), ("status-monitor-restart",),
+        _pattern(r"\bagent_worktrees[\"']?\s+status-monitor(?=$|[\s\"'])"),
+    ),
 )
+RETIRE_ADVICE = (
+    "retired through its control surface's shutdown (terminated by process identity after "
+    "the grace); without a process identity, end it before the drain timeout"
+)
+
+_HOSTED = re.compile(
+    r"session-host-[0-9a-f]+\.pyz|(?:pane-launch|launch-command)\.(?:ps1|sh)\b"
+    r"|[\\/]psmux(?:\.exe)?\b|[\\/]@github[\\/]copilot[\\/]",
+    re.IGNORECASE,
+)
+# A self-updated Copilot CLI keeps running from its renamed image.
+_COPILOT = re.compile(r"copilot(?:\.exe)?(?:\.old-\d+-\d+)?", re.IGNORECASE)
+_FIRST = re.compile(r'\s*(?:"([^"]*)"|(\S+))')
+HOSTED_ADVICE = (
+    "a hosted Copilot session and its launch chain follow the move: the selected "
+    "footprint's entry points serve its next hook or command, so it keeps running"
+)
+
+
+def hosted_session(process: ProcessInfo) -> bool:
+    """Whether ``process`` belongs to a hosted Copilot session's launch chain.
+
+    The multiplexer server, the pane and launch-command shells, the session-host
+    archive and the Copilot CLI (by the program its command line names, since a
+    self-updated CLI runs from a renamed image) end only with the session. The
+    session's hooks and commands resolve the selected footprint per call, so the
+    migration follows them rather than waiting for them.
+    """
+    text = process.cmdline or ""
+    if _HOSTED.search(text):
+        return True
+    first = _FIRST.match(text)
+    names = [first.group(1) or first.group(2)] if first else []
+    names.append(process.exe or "")
+    return any(
+        _COPILOT.fullmatch(name.replace("\\", "/").rsplit("/", 1)[-1]) is not None
+        for name in names if name
+    )
+
 
 # Holders with no stop verb: the drain waits for each, so the plan says how it ends.
 OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
-    (
-        "hosted-session",
-        _pattern(
-            r"session-host-[0-9a-f]+\.pyz|pane-launch\.ps1|[\\/]psmux(?:\.exe)?\b"
-            r"|\bcopilot(?:\.exe)?[\"']?\s.*--resume\b"
-        ),
-        "exit the hosted Copilot session; resume it after the migration so it reads the "
-        "selected footprint",
-    ),
     (
         "dispatch-supervisor", _pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b"),
         "stop the agent-dispatch supervisor (its scheduled task or service) before the drain: "
@@ -104,11 +141,6 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
     (
         "picker-streamer", _pattern(r"agent_worktrees.*\slist\b.*--follow"),
         "ends with its Picker window",
-    ),
-    (
-        "status-monitor", _pattern(r"agent_worktrees[\"']?\s+status-monitor"),
-        "retires itself about 90 seconds after the last hosted session exits; allow "
-        "--drain-timeout 300 or more",
     ),
     (
         "bridge-carrier", _pattern(r"agent[_-]bridge.*\scarrier\b"),
@@ -207,12 +239,17 @@ def classify(process: ProcessInfo) -> dict[str, Any]:
     service = service_for(process)
     if service is not None:
         record.update({
-            "class": "service", "app": service.app,
-            "stop": [service.app, *service.stop], "start": [service.app, *service.start],
+            "class": "service", "app": service.app, "start": [service.app, *service.start],
         })
+        if service.stop:
+            record["stop"] = [service.app, *service.stop]
+        else:
+            record["retire"] = RETIRE_ADVICE
         if service.note:
             record["note"] = service.note
         return record
+    if hosted_session(process):
+        return {**record, "class": "hosted-session", "advice": HOSTED_ADVICE}
     text = _text(process)
     for name, matches, advice in OPERATOR_STEPS:
         if matches(text):

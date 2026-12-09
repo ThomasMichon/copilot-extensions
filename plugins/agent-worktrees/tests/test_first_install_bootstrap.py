@@ -720,7 +720,7 @@ def test_posix_context_stage_reaps_child_group_before_exit() -> None:
     assert 'kill -- -"$__aw_child"' in context
     assert 'wait "$__aw_child"' in context
     assert "trap '__aw_stop_context_child 143' TERM" in context
-    assert 'exec bash -c "$__aw_watchdog"' in context
+    assert 'exec "$BASH" -c "$__aw_watchdog"' in context
     assert 'cd "$__aw_staged_payload"' not in context
     assert '${COPILOT_PLUGIN_INSTALL_STAGED:-}" != context-install' in context
 

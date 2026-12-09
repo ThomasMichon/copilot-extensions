@@ -565,3 +565,159 @@ def session_launch_key(payload: dict[str, object]) -> str:
         ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(identity).hexdigest()
+
+
+# footprint-follow: 1
+# Mirrors worktree_manager.footprint_follow and resolve-runtime.{ps1,sh} for the
+# hook runtime root: after `worktree-manager footprint migrate` switches
+# footprints, a live session's hooks follow its selected application root.
+_FOLLOW_FENCE_BUDGET_S = 5.0
+_follow_fence_deadline: list[float] = []
+
+
+def _follow_selector(path: Path) -> str | None:
+    try:
+        raw = path.read_bytes()[:9]
+    except FileNotFoundError:
+        return "legacy"
+    except OSError:
+        return None
+    return next((word for word in ("new", "legacy")
+                 if raw in (word.encode(), f"{word}\n".encode(), f"{word}\r\n".encode())), None)
+
+
+def _follow_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return bool(ctypes.get_last_error() == 5)
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _follow_fence(folder: Path) -> str | None:
+    """The copying migration's id while its fence holds this caller."""
+    try:
+        parts = (folder / "fence").read_text("ascii").split()
+    except (OSError, UnicodeError):
+        return None
+    if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    if time.time() >= int(parts[1]) or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
+        return None
+    return parts[2] if _follow_alive(int(parts[0])) else None
+
+
+def _follow_same(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.normpath(str(left))) == os.path.normcase(os.path.normpath(str(right)))
+
+
+def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
+    """The selected footprint's runtime root, or ``None`` while a migration copies.
+
+    Only the legacy root (selector ``new``) or the application root (selector
+    ``legacy``, after a rollback) moves. The copy window's fence holds a hook
+    for at most a few seconds per process, well inside its own timeout; a
+    caller that cannot wait writes nothing rather than a side the copy read.
+    """
+    if os.environ.get("AGENT_RT_FOLLOW") == "0":
+        return runtime
+    suite = home / ".copilot-extensions"
+    folder = suite / "footprint-migration"
+    legacy, app = home / ".agent-worktrees", suite / "apps" / "agent-worktrees"
+    if not (_follow_same(runtime, legacy) or _follow_same(runtime, app)) or not folder.is_dir():
+        return runtime
+    if _follow_fence(folder) is not None:
+        if not _follow_fence_deadline:
+            _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
+        # Registered so the migration's drain does not count this caller as a writer.
+        waiter = folder / "fence-waiters" / str(os.getpid())
+        try:
+            waiter.parent.mkdir(parents=True, exist_ok=True)
+            waiter.touch()
+        except OSError:
+            pass
+        try:
+            while _follow_fence(folder) is not None:
+                if time.monotonic() >= _follow_fence_deadline[0]:
+                    return None
+                time.sleep(0.25)
+        finally:
+            try:
+                waiter.unlink()
+            except OSError:
+                pass
+    selected = _follow_record(suite)
+    if selected is None:
+        return runtime
+    if selected[0] == "new" and _follow_same(runtime, legacy):
+        return app
+    if selected[0] == "legacy" and _follow_same(runtime, app):
+        return legacy
+    return runtime
+
+
+def _follow_record(suite: Path) -> tuple[str, dict[str, object]] | None:
+    """The selector and its published follow record, when the two agree."""
+    folder = suite / "footprint-migration"
+    selector = _follow_selector(suite / "install-footprint")
+    try:
+        word = (folder / "follow").read_bytes()[:16].strip().decode("ascii")
+        record = json.loads((folder / "selected.json").read_text("utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if (selector is None or word != selector or not isinstance(record, dict)
+            or record.get("schema") != "copilot-extensions.footprint-follow"
+            or record.get("selector") != selector):
+        return None
+    return selector, record
+
+
+def follow_project_path(home: Path, path: Path) -> Path | None:
+    """``path`` under a migrated project state root, on the selected footprint.
+
+    Project state roots (``~/.<project>``) move whole, so a tracking record
+    found under the outgoing root is read and stamped on the selected side.
+    ``None`` while a migration copies: the caller writes nothing.
+    """
+    suite = home / ".copilot-extensions"
+    if os.environ.get("AGENT_RT_FOLLOW") == "0" or not (suite / "footprint-migration").is_dir():
+        return path
+    if follow_runtime_root(home, home / ".agent-worktrees") is None:
+        return None
+    selected = _follow_record(suite)
+    roots = selected[1].get("roots") if selected else None
+    if selected is None or not isinstance(roots, list):
+        return path
+    parts = Path(os.path.normpath(str(path))).parts
+    for root in roots:
+        if not isinstance(root, dict) or root.get("kind") != "project":
+            continue
+        legacy, new = root.get("legacy"), root.get("new")
+        if not isinstance(legacy, str) or not isinstance(new, str):
+            continue
+        source, moved = (legacy, new) if selected[0] == "new" else (new, legacy)
+        base = Path(os.path.normpath(source)).parts
+        if len(parts) <= len(base) or not _follow_same(Path(*parts[:len(base)]), Path(*base)):
+            continue
+        # A project root that is the suite root keeps the suite's own entries.
+        skip = root.get("skip") if selected[0] == "new" else None
+        if isinstance(skip, list) and parts[len(base)].casefold() in {str(n).casefold() for n in skip}:
+            continue
+        return Path(moved).joinpath(*parts[len(base):])
+    return path

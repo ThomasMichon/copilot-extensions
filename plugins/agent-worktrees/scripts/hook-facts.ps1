@@ -315,6 +315,43 @@ function Send-PostToolReadDemand {
     }
 }
 
+# footprint-follow: 1 -- mirrors resolve-runtime.ps1: after `worktree-manager
+# footprint migrate` the resident and its state live under the selected
+# application root. While the migration copies, this reader writes nothing.
+function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
+    if ($env:AGENT_RT_FOLLOW -eq '0') { return $Runtime }
+    $suite = [IO.Path]::Combine($HomeRoot, '.copilot-extensions')
+    $folder = [IO.Path]::Combine($suite, 'footprint-migration')
+    $legacy = [IO.Path]::Combine($HomeRoot, '.agent-worktrees')
+    $app = [IO.Path]::Combine($suite, 'apps', 'agent-worktrees')
+    $mode = [StringComparison]::OrdinalIgnoreCase
+    $isLegacy = [string]::Equals($Runtime.TrimEnd('\'), $legacy, $mode)
+    $isApp = [string]::Equals($Runtime.TrimEnd('\'), $app, $mode)
+    if (-not ($isLegacy -or $isApp) -or -not [IO.Directory]::Exists($folder)) { return $Runtime }
+    try { $fence = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'fence')).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries) } catch { $fence = @() }
+    if ($fence.Count -eq 3 -and $fence[0] -cmatch '^\d+$' -and $fence[1] -cmatch '^\d+$' -and
+        [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt [long]$fence[1] -and
+        $env:COPILOT_FOOTPRINT_FENCE_OWNER -cne $fence[2] -and
+        (Get-Process -Id ([int]$fence[0]) -ErrorAction SilentlyContinue)) {
+        throw "footprint migration $($fence[2]) is copying state"
+    }
+    $selectorPath = [IO.Path]::Combine($suite, 'install-footprint')
+    $selected = 'legacy'
+    if ([IO.File]::Exists($selectorPath)) {
+        try { $raw = [IO.File]::ReadAllText($selectorPath) } catch { return $Runtime }
+        $selected = @('new', 'legacy') | Where-Object { $raw -ceq $_ -or $raw -ceq "$_`n" -or $raw -ceq "$_`r`n" } | Select-Object -First 1
+    }
+    try {
+        $word = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'follow')).Trim()
+        $record = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'selected.json')) | ConvertFrom-Json -ErrorAction Stop
+    } catch { return $Runtime }
+    if (-not $selected -or $word -cne $selected -or [string]$record.selector -cne $selected -or
+        [string]$record.schema -cne 'copilot-extensions.footprint-follow') { return $Runtime }
+    if ($selected -ceq 'new' -and $isLegacy) { return $app }
+    if ($selected -ceq 'legacy' -and $isApp) { return $legacy }
+    return $Runtime
+}
+
 function Get-PostToolRuntimeRoot {
     if ($env:COPILOT_EXTENSIONS_CONTEXT) {
         $pointer = $env:COPILOT_EXTENSIONS_CONTEXT
@@ -338,7 +375,7 @@ function Get-PostToolRuntimeRoot {
         $registryHome = if ($env:AGENT_HOME -and $env:AGENT_HOME.Trim()) {
             $env:AGENT_HOME.Trim()
         } else { $env:USERPROFILE }
-        $runtime = [IO.Path]::Combine($registryHome, '.agent-worktrees')
+        $runtime = Get-FollowedWorktreesRuntime $registryHome ([IO.Path]::Combine($registryHome, '.agent-worktrees'))
     }
     $null = Get-PreparedWorktreesPath $runtime
     return $runtime
@@ -566,7 +603,7 @@ function Invoke-PreparedPostToolReminders {
         $facts = $view['facts']
         $worktree = $binding['worktreeId']
         $stateRuntime = if ($env:COPILOT_EXTENSIONS_CONTEXT) { $runtime } else {
-            [IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees')
+            Get-FollowedWorktreesRuntime $env:USERPROFILE ([IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees'))
         }
         $stateHome = [IO.Path]::Combine($stateRuntime, 'nudge-state')
         $sidecar = [IO.Path]::Combine($stateHome, $worktree + '.json')

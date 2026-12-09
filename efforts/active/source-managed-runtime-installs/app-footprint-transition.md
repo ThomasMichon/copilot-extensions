@@ -696,6 +696,13 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    `maintenance.json` after release does not count), launchers should refuse
    to start state-changing commands (read-only commands still run), so no new
    writer starts during the wait.
+   _(agent-recommended revision:)_ Hosted Copilot sessions and their launch
+   chain (multiplexer server, pane and launch-command shells, session host,
+   the Copilot CLI, matched by the program its command line names, since a
+   self-updated CLI runs from a renamed image) are not holders: they follow
+   the move (below). Before the drain, apply raises a write fence that
+   holds live hook and CLI writers until the selector is written; a writer
+   parked at the fence registers itself and is not counted.
 6. **Copy** durable state legacy to new: an online backup for each database
    and a hash for each file, with every pair recorded in a journal under the
    suite root. Legacy files stay in place, unchanged. Details
@@ -808,17 +815,29 @@ the Manager's own entry points.
 - **Quiesce** stops each running service holder through its global launcher's
   lifecycle verb, in reverse start order: `agent-dispatch _stop-coordinator`,
   `agent-index stop`, `agent-vault stop` (exit 1, already stopped, is
-  accepted). Nothing is force-killed. Every other holder is an operator step
-  the drain waits for, named in the plan and the receipt:
+  accepted). _(agent-recommended revision: the status monitor is retired, not
+  waited for.)_ The Worktrees status monitor has no stop verb, so quiesce asks
+  a monitor whose `status-monitor-routing` record names its exact process
+  identity to shut down through its token-authenticated control surface. One
+  still running after a 150-second grace, or one no record names, is
+  terminated through a handle bound to that recorded identity, never by PID
+  alone; without an identity (macOS) nothing is signalled and the drain
+  waits. The switch starts the selected footprint's monitor
+  (`status-monitor-restart`). Nothing else is force-killed. Every other
+  holder is an operator step the drain waits for, named in the plan and the
+  receipt:
 
   | Holder | What ends it |
   | --- | --- |
-  | `hosted-session` (psmux server, pane launch, session host, `copilot --resume`) | the operator exits the session and resumes it afterward |
   | `picker` and its `picker-streamer` | close the Picker window |
-  | `status-monitor` | retires about 90 seconds after the last hosted session exits |
   | `bridge-daemon` | end the bridge sessions, then `agent-bridge service stop`; migrate does not run it, because it ends every hosted bridge session |
   | `bridge-carrier` | ends with its bridge session |
   | `dispatch-supervisor` | stop its scheduled task or service, start it afterward |
+
+  _(agent-recommended revision, operator steer "don't stop active
+  sessions":)_ Hosted sessions are no longer holders, so the plan no longer
+  asks the operator to exit them; the plan lists them (`hosted-session`) and
+  any parked at the fence (`fence-waiting`) for information.
 
   The bridge daemon names no root on its command line, so it is attributed
   to a footprint through the pid and port-lock records in its root. On
@@ -870,8 +889,9 @@ the Manager's own entry points.
   footprint in turn, the roster stays in its keep start list and its own
   journal, and the advised re-apply starts what it still owes. A stop that
   fails or raises keeps the stops already confirmed in the receipt.
-- **Detached runner.** Quiesce and the drain end processes the invoking
-  session depends on, and a hosting session's own host holds migrated state.
+- **Detached runner.** Quiesce restarts services the invoking session may be
+  using, and a state-writing host of the invoker (such as `agent-worktrees
+  run`) holds migrated state until it exits.
   `--apply --detach` (or `--rollback --detach`) runs the plan's checks in
   the invoker, ignoring only its own `hosted-by-state-writer` refusal, then
   starts the same command as a durable detached runner (a resident
@@ -900,18 +920,60 @@ the Manager's own entry points.
   which refuses while a process carrying the run ID or the recorded runner
   still runs and withdraws the run ID, so a late child migrates nothing.
 
+Live sessions follow the move _(agent-recommended revision, operator steer
+"don't stop active sessions"; supersedes stopping and relaunching hosted
+sessions)_. A hosted session keeps the environment it launched with: its
+hooks call `~/.agent-worktrees/bin/resolve-runtime.{ps1,sh}` by path, and it
+inherits roots (`AGENT_RT_ROOT`, `WORKTREE_MANAGER_ROOT`) and the Manager
+engine argv. Version slots are excluded from the copy and legacy is only
+read, so pinned code can stay where it is; what has to move is which state
+roots that code writes. Instead of ending sessions, the migration moves the
+entry points they call:
+
+- **Forward.** After quiesce, apply replaces the legacy agent-worktrees
+  resolvers (`bin/resolve-runtime.ps1` and `.sh`) with the staged
+  footprint's follow-aware copies and journals the originals and both hashes
+  (`forwarding.json`). The forwarded resolvers stay after the apply.
+  Rollback, and an apply that ends before its switch, restore the
+  originals, refusing to overwrite a file whose hash changed after it was
+  forwarded; a problem is reported by verify.
+- **Fence.** Before the drain, apply writes
+  `<suite>/footprint-migration/fence` (owner PID, expiry, migration ID).
+  While the owner lives and the fence has not expired, a follow-aware
+  resolver waits up to 60 seconds and a hook up to 5, each registered under
+  `fence-waiters/` so the drain does not count it. A caller still fenced
+  after its wait resolves nothing for that call rather than write a side the
+  copy already read. The migration's own lifecycle verbs carry its ID
+  (`COPILOT_FOOTPRINT_FENCE_OWNER`) and are not fenced.
+- **Publish.** With the selector, apply writes `follow` (the selector it
+  applies to) and `selected.json` (schema
+  `copilot-extensions.footprint-follow`: the migration, direction and each
+  state-root pair) and lowers the fence. Rollback writes them for `legacy`.
+- **Follow.** While `follow`, `selected.json` and the selector agree, the
+  forwarded resolvers, the hook runtime, the Python nudge fallback and the
+  Manager map an inherited path under an unselected root to its selected
+  root: the runtime root (so the resolver picks the selected footprint's
+  slot), project state paths, `WORKTREE_MANAGER_ROOT` and the engine argv,
+  which then runs the selected root's engine or refuses with "restart this
+  session" when that root has no complete runtime. Runtime code paths
+  (version slots) never map, and `AGENT_RT_FOLLOW=0` opts out.
+
+Long-lived processes that are not sessions (Picker, the status monitor,
+daemons and services) keep their receivers or operator steps as above.
+
 Runbook _(agent-recommended)_, one machine at a time:
 
 1. `worktree-manager footprint migrate --plan`: review the state map, the
-   operator steps and the refusals. Resolve every refusal except this
-   session's own `hosted-by-state-writer`.
+   forwarding report, the operator steps and the refusals. Resolve every
+   refusal except a `hosted-by-state-writer` for the host of this session.
 2. `worktree-manager footprint migrate --apply --detach --drain-timeout 600`,
-   then exit every hosted session, close Picker and end bridge sessions as
-   listed. The drain gives up after the timeout with nothing copied.
-3. From a fresh shell: `worktree-manager footprint migrate --status` until
-   the outcome is `applied`; then `agent-vault unlock` and resume sessions.
+   then close Picker and end bridge sessions as listed. Hosted sessions keep
+   running. The drain gives up after the timeout with nothing copied.
+3. `worktree-manager footprint migrate --status` until the outcome is
+   `applied`; then `agent-vault unlock`.
 4. Verify: `--plan` now proposes the rollback with no foreign state, each
-   app's status works, and sessions resumed under the new roots.
+   app's status works, and a live session's next hook writes land under the
+   new roots.
 5. Rollback drill: `--rollback --detach`, check `--status` and the legacy
    footprint, then `--apply --detach` again.
 6. Soak on the new footprint. Remove the legacy roots only after the soak.
@@ -925,10 +987,30 @@ performs it.
 
 Known gaps _(agent-recommended)_:
 
-- Hosted sessions are operator steps: they are not yet journaled, stopped or
-  relaunched by the runner, and a session that survives the switch keeps its
-  legacy environment. A stale-environment guard for legacy-root writers is
-  not there yet.
+- Following covers agent-worktrees' resolvers, hooks and Python nudge
+  fallback and the Manager's root and engine. Other applications' vendored
+  resolvers, the legacy bin's copies of hook scripts, the native hook-facts
+  reads of a worktree's bind-nudge time and project root, the sessionStart
+  step that reads `current-version` inline, and code already loaded in a
+  running process (including resident extension modules) do not follow
+  until the session restarts. Inherited peer pins
+  (`AGENT_CONFIGURATION_CONTEXT`, `AGENT_WORKTREES_CONFIG_ROOT`,
+  `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`) keep naming legacy roots until then; a
+  root pinned by `AGENT_RT_ROOT` to the new root does not follow back after
+  a rollback.
+- The follow-aware scripts must reach sessions in the plugin payload before
+  a migration; forwarding covers only the legacy resolvers. An installer
+  update after the apply may rewrite a forwarded resolver; the restore then
+  refuses rather than overwrite it.
+- The fence fails closed: a caller still fenced after its wait does nothing
+  for that call. The resolver's 60-second wait can exceed a hook's own
+  timeout. The Python nudge fallback does not find a worktree created after
+  the migration (it does nothing for it).
+- Late single-writer writes from a launch attempt that started before the
+  migration are not swept into the new roots after its session exits.
+- A sessionStart can start a legacy status monitor after quiesce; the drain
+  waits for it. A monitor that ignores its shutdown request is terminated
+  after the grace, and on macOS it is an operator step.
 - Staging bypasses update's driver custody and generation selection, and
   automatic maintenance is not blocked from running concurrently. Activation
   stages again before it activates.
@@ -975,10 +1057,15 @@ Known gaps _(agent-recommended)_:
   on the command: isolated round trip through the receivers with launcher
   restore, quiesce order, failed-stop and failed-activation recovery, plan
   refusals, and the detached runner's launch, receipt and status.)_
-- [ ] Hosted sessions: the runner journals, stops and relaunches them through
-  the selected footprint's Manager with the same Copilot session, and
-  legacy-root writers refuse with a restart message once the selector is
-  `new` after a completed migration.
+- [ ] Live sessions follow the move _(agent-recommended revision, operator
+  steer "don't stop active sessions"; replaces journaling, stopping and
+  relaunching hosted sessions)_: forwarded legacy resolvers, the write
+  fence, the published follow record, and follow-aware resolvers, hooks and
+  Manager, proven in isolated roots with real resolver and hook invocations
+  across apply and rollback. _(In review.)_
+- [ ] Follow-ups: other applications' resolvers and the remaining legacy
+  hook entry points follow; inherited peer pins map; a launch-attempt sweep
+  reconciles late writes after a pre-migration session exits.
 - [ ] agent-dispatch-service shares agent-dispatch's legacy root; confirm the
   state split between the two apps before the dogfood apply.
 - [ ] Dogfood: apply, use, rollback drill, re-apply, soak.

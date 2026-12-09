@@ -31,6 +31,7 @@ import re
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import agent_procutil
 
@@ -73,7 +74,7 @@ def legacy_plugin_root(
     return _state_home(environment) / f".{plugin_id}"
 
 
-def _version_key(version: str):
+def _version_key(version: str) -> tuple[Any, ...]:
     supported = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-dev(\d+))?", version)
     if supported:
         major, minor, patch, dev = supported.groups()
@@ -155,7 +156,7 @@ class _MissingType:
 
 
 _NOT_LOADED = _MissingType()
-_LOADED_INSTALLATION_CONTEXT: "ModuleType | _MissingType" = _NOT_LOADED
+_LOADED_INSTALLATION_CONTEXT: "ModuleType | _MissingType | None" = _NOT_LOADED
 
 
 def _load_installation_context() -> ModuleType | None:
@@ -172,8 +173,8 @@ def _load_installation_context() -> ModuleType | None:
     if no policy existed, which is the resolver's own stated default.
     """
     global _LOADED_INSTALLATION_CONTEXT
-    if _LOADED_INSTALLATION_CONTEXT is not _NOT_LOADED:
-        return _LOADED_INSTALLATION_CONTEXT  # type: ignore[return-value]
+    if not isinstance(_LOADED_INSTALLATION_CONTEXT, _MissingType):
+        return _LOADED_INSTALLATION_CONTEXT
     path = Path(__file__).with_name("_installation_context.py")
     module: ModuleType | None
     if not path.is_file():
@@ -266,7 +267,7 @@ def _durable_home(ic: ModuleType, environment: dict[str, str]) -> Path | None:
         )
     except Exception:
         return None
-    return profile / ".copilot-extensions"
+    return Path(profile) / ".copilot-extensions"
 
 
 def _paths_equal(left: object, right: object) -> bool:
@@ -279,7 +280,7 @@ def _paths_equal(left: object, right: object) -> bool:
 
 def _namespaced_resolution(
     plugin_id: str, *, environment: dict[str, str] | None = None,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """The raw ``resolve_installation_mode`` result for an explicit
     ``COPILOT_EXTENSIONS_CONTEXT`` naming ``plugin_id``, after validating the
     receipt via ``validate_context_receipt`` -- or ``None`` when there is no
@@ -373,7 +374,7 @@ def _namespaced_plugin_root(
         or not _paths_equal(resolution.get("runtimeRoot"), plugin_root)
     ):
         return None
-    return Path(plugin_root)
+    return Path(str(plugin_root))
 
 
 def _namespaced_transition_blocks_legacy(
@@ -426,7 +427,8 @@ def _validated_legacy_root(root: Path, plugin_id: str) -> Path | None:
 def _slot_python(slot: Path) -> Path | None:
     from .self_install import _runtime_installer
 
-    return _runtime_installer().runtime.slot_python(slot.parent.parent, slot.name)
+    python: Path | None = _runtime_installer().runtime.slot_python(slot.parent.parent, slot.name)
+    return python
 
 
 def _select_complete_slot(root: Path) -> Path | None:
@@ -513,6 +515,13 @@ def resolve_installed_plugin_slot(
     return None
 
 
+def _slot_command(slot: Path, module: str) -> list[str] | None:
+    python = _slot_python(slot)
+    if python is None:
+        return None
+    return [str(python), *python_cache_args(slot.parent.parent, runtime=slot), "-m", module]
+
+
 def resolve_installed_plugin_invocation(
     plugin_id: str, module: str | None = None, *, environment: dict[str, str] | None = None,
 ) -> tuple[list[str], Path] | None:
@@ -520,13 +529,14 @@ def resolve_installed_plugin_invocation(
     slot = resolve_installed_plugin_slot(plugin_id, environment=environment)
     if slot is None:
         return None
-    python = _slot_python(slot)
-    if python is None:
-        return None
-    root = slot.parent.parent
-    return [
-        str(python), *python_cache_args(root, runtime=slot), "-m", module or plugin_id.replace("-", "_"),
-    ], root
+    command = _slot_command(slot, module or plugin_id.replace("-", "_"))
+    return None if command is None else (command, slot.parent.parent)
+
+
+def resolve_root_command(root: Path, module: str) -> list[str] | None:
+    """The complete runtime command of one explicit application root, without provisioning."""
+    slot = _select_complete_slot(root)
+    return None if slot is None else _slot_command(slot, module)
 
 
 def resolve_installed_plugin_command(

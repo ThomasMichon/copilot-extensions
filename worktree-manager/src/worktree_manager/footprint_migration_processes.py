@@ -369,6 +369,8 @@ def census(
     roots: Iterable[Path], *, protected: Iterable[Path] = (), session_hosts: Iterable[Path] = (),
     manager_daemon_roots: Iterable[Path] = (), enumerator: Enumerator = enumerate_processes,
     self_pid: int | None = None, writers: Callable[[ProcessInfo], bool] | None = None,
+    hosted: Callable[[ProcessInfo], bool] | None = None,
+    waiting: Callable[[], set[int]] | None = None,
 ) -> Census:
     """Processes whose image or command line is under ``roots``.
 
@@ -382,7 +384,10 @@ def census(
     terminal-multiplexer session hosts (they host sessions and write no
     migrated state) and the Manager's own mux daemon, which the switch step
     retires, are excluded too, judged by the program each process runs rather
-    than paths its arguments mention. Each exclusion is reported.
+    than paths its arguments mention. ``hosted`` names the launch chain of a
+    hosted Copilot session, which follows the move instead of draining, and
+    ``waiting`` the PIDs currently parked at the migration's write fence. Each
+    exclusion is reported.
     """
     patterns = [_root_pattern(root) for root in roots]
     carrier = [_root_pattern(root) for root in protected]
@@ -395,6 +400,7 @@ def census(
     holders: list[ProcessInfo] = []
     hosting: list[ProcessInfo] = []
     excluded: list[tuple[str, ProcessInfo]] = []
+    parked = waiting() if waiting is not None else set()
     for process in processes:
         if not (
             _under(process.exe, patterns) or _under(process.cmdline, patterns)
@@ -409,6 +415,10 @@ def census(
             reason = "migration-launcher"
         elif _at(program, carrier):
             reason = "protected-ssh-carrier"
+        elif hosted is not None and hosted(process):
+            reason = "hosted-session"
+        elif process.pid in parked:
+            reason = "fence-waiting"
         elif _at((process.exe,), hosts):
             reason = "session-host"
         elif _manager_daemon(launch) and _at(program, managers):
@@ -428,6 +438,8 @@ def drain(
     enumerator: Enumerator = enumerate_processes, interval: float = 0.5,
     sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
     writers: Callable[[ProcessInfo], bool] | None = None,
+    hosted: Callable[[ProcessInfo], bool] | None = None,
+    waiting: Callable[[], set[int]] | None = None,
 ) -> Census:
     """Wait up to ``timeout`` seconds for every holder of ``roots`` to exit."""
     roots, protected = tuple(roots), tuple(protected)
@@ -437,6 +449,7 @@ def drain(
         result = census(
             roots, protected=protected, session_hosts=session_hosts,
             manager_daemon_roots=manager_daemon_roots, enumerator=enumerator, writers=writers,
+            hosted=hosted, waiting=waiting,
         )
         # An ancestor never exits while this process waits on it.
         if not result.holders or result.hosting or monotonic() >= deadline:

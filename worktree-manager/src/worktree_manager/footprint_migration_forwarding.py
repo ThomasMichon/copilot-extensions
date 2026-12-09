@@ -1,0 +1,253 @@
+"""Forward the outgoing footprint's resolver entry points to the selected one.
+
+Live sessions keep the hook commands they were launched with, and those call
+the legacy installation's resolvers by path
+(``~/.agent-worktrees/bin/resolve-runtime.{ps1,sh}``). A resolver that predates
+``footprint_follow`` neither honors the write fence nor follows a completed
+migration, so it would keep running the legacy runtime against legacy state.
+
+Before the fence goes up, ``forward`` replaces those resolvers with the incoming
+footprint's follow-aware copies; the originals are kept in the migration folder
+with their hashes. The replacement is the same self-contained file the
+installer publishes, so a resolver that already carries ``MARKER`` is left
+alone. Forwarding stays after an apply: the hooks keep calling that path.
+``restore`` puts the originals back once a rollback has reselected the legacy
+footprint, and when an apply ends before its switch; a file changed since it
+was forwarded (an installer update, say) is never overwritten.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import time
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from . import footprint_follow as follow
+from . import footprint_migration_copy as copying
+
+APP = "agent-worktrees"
+NAMES = ("resolve-runtime.ps1", "resolve-runtime.sh")
+RECORD = "forwarding.json"
+SCHEMA = "copilot-extensions.footprint-forwarding"
+_PACKAGE_SCRIPTS = ("agent_worktrees", "_runtime_assets", "scripts")
+_SITE_PACKAGES = (
+    "Lib/site-packages", ".venv/Lib/site-packages",
+    "lib/python3*/site-packages", ".venv/lib/python3*/site-packages",
+)
+# A resolver can be open in a live hook at the moment it is replaced (Windows).
+_REPLACE_ATTEMPTS = 40
+_REPLACE_PAUSE_SECONDS = 0.05
+
+
+class ForwardingError(RuntimeError):
+    """Forwarding could not complete; ``reason`` names why for the receipt."""
+
+    def __init__(self, reason: str, detail: str, record: dict[str, Any] | None = None) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.partial = record
+
+
+def legacy_bin(home: Path) -> Path:
+    return home / f".{APP}" / "bin"
+
+
+def _follow_aware(data: bytes) -> bool:
+    return follow.MARKER.encode("ascii") in data
+
+
+def report(home: Path) -> list[dict[str, Any]]:
+    """Read-only: each legacy resolver and whether it already follows a migration."""
+    entries: list[dict[str, Any]] = []
+    for name in NAMES:
+        path = legacy_bin(home) / name
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            entries.append({"name": name, "path": str(path), "present": False})
+            continue
+        except OSError as error:
+            entries.append({"name": name, "path": str(path), "present": True,
+                            "error": f"{type(error).__name__}: {error}"})
+            continue
+        entries.append({"name": name, "path": str(path), "present": True,
+                        "followAware": _follow_aware(data)})
+    return entries
+
+
+def _slots(root: Path, version: str | None) -> list[Path]:
+    """Candidate incoming slots: the named version, else current, else newest first."""
+    versions = root / "versions"
+    named: list[Path] = []
+    if version:
+        named.append(versions / version)
+    try:
+        current = (root / "current-version").read_text(encoding="utf-8").strip()
+    except OSError:
+        current = ""
+    if current and "/" not in current and "\\" not in current and current not in (".", ".."):
+        named.append(versions / current)
+    try:
+        others = sorted((entry for entry in versions.iterdir() if entry.is_dir()),
+                        key=lambda entry: entry.stat().st_mtime, reverse=True)
+    except OSError:
+        others = []
+    return list(dict.fromkeys([*named, *others]))
+
+
+def _scripts_dirs(slot: Path) -> Iterable[Path]:
+    for pattern in _SITE_PACKAGES:
+        for site in sorted(slot.glob(pattern)):
+            yield site.joinpath(*_PACKAGE_SCRIPTS)
+    yield slot / "scripts"
+
+
+def source(home: Path, version: str | None = None) -> Path | None:
+    """The incoming agent-worktrees runtime's follow-aware resolver directory."""
+    root = follow.folder(home).parent / "apps" / APP
+    for slot in _slots(root, version):
+        for scripts in _scripts_dirs(slot):
+            try:
+                if all(_follow_aware((scripts / name).read_bytes()) for name in NAMES):
+                    return scripts
+            except OSError:
+                continue
+    return None
+
+
+def _replace(path: Path, data: bytes) -> None:
+    """Atomically replace ``path`` with ``data``, keeping its permission bits."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o755 if path.suffix == ".sh" else 0o644
+    staged = copying._write_staged(path, data)
+    try:
+        os.chmod(staged, mode)
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(staged, path)
+                break
+            except PermissionError:
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(_REPLACE_PAUSE_SECONDS)
+        copying._sync_directory(path.parent)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _record_path(folder: Path) -> Path:
+    return folder / RECORD
+
+
+def read_record(folder: Path) -> dict[str, Any] | None:
+    try:
+        record = json.loads(_record_path(folder).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(record, dict) or record.get("schema") != SCHEMA:
+        raise ValueError(f"not a forwarding record: {_record_path(folder)}")
+    return record
+
+
+def forward(home: Path, folder: Path, version: str | None = None) -> dict[str, Any]:
+    """Forward the legacy resolvers; the record is written before any file changes."""
+    bin_dir = legacy_bin(home)
+    record: dict[str, Any] = {"schema": SCHEMA, "version": 1, "bin": str(bin_dir), "entries": []}
+    pending: list[tuple[Path, bytes]] = []
+    scripts: Path | None = None
+    for name in NAMES:
+        target = bin_dir / name
+        try:
+            data = target.read_bytes()
+        except FileNotFoundError:
+            record["entries"].append({"name": name, "status": "absent"})
+            continue
+        if _follow_aware(data):
+            record["entries"].append({"name": name, "status": "already-follow-aware",
+                                      "sha256": copying.sha256(target)})
+            continue
+        scripts = scripts or source(home, version)
+        if scripts is None:
+            raise ForwardingError(
+                "forwarding-source-missing",
+                f"{target} predates follow-the-move and the staged {APP} runtime has no "
+                "follow-aware resolver to forward it to; live sessions would keep writing "
+                "the legacy state",
+            )
+        replacement = (scripts / name).read_bytes()
+        backup = folder / "forwarding" / name
+        copying.write_private(backup, data)
+        record["entries"].append({
+            "name": name, "status": "forwarded", "path": str(target), "backup": str(backup),
+            "original": copying.sha256(backup), "forwarded": copying.sha256(scripts / name),
+            "source": str(scripts / name),
+        })
+        pending.append((target, replacement))
+    if not pending:
+        # Nothing to put back later: leave the migration folder untouched.
+        return {"forwarded": [], "entries": record["entries"]}
+    record["source"] = str(scripts)
+    copying.write_json_private(_record_path(folder), record)
+    for target, replacement in pending:
+        try:
+            _replace(target, replacement)
+        except OSError as error:
+            raise ForwardingError(
+                "forwarding-write-failed", f"{target}: {type(error).__name__}: {error}", record,
+            ) from error
+    return {"forwarded": [entry["name"] for entry in record["entries"]
+                          if entry["status"] == "forwarded"],
+            "entries": record["entries"], "record": str(_record_path(folder))}
+
+
+def restore(folders: Iterable[Path]) -> list[dict[str, Any]]:
+    """Put back each forwarded original still exactly as forwarded; never anything else."""
+    results: list[dict[str, Any]] = []
+    for folder in folders:
+        record = read_record(folder)
+        if record is None:
+            continue
+        for entry in record.get("entries", ()):
+            if entry.get("status") != "forwarded":
+                continue
+            target = Path(str(entry["path"]))
+            result = {"name": entry["name"], "path": str(target), "record": str(folder)}
+            try:
+                results.append({**result, "status": _restore_entry(target, entry)})
+            except (OSError, KeyError, TypeError) as error:
+                results.append({**result, "status": "error",
+                                "error": f"{type(error).__name__}: {error}"})
+    return results
+
+
+def _restore_entry(target: Path, entry: dict[str, Any]) -> str:
+    try:
+        current: str | None = copying.sha256(target)
+    except FileNotFoundError:
+        return "absent"
+    if current == entry["original"]:
+        return "original"
+    if current != entry["forwarded"]:
+        return "changed-since-forwarded"
+    backup = Path(str(entry["backup"]))
+    original = backup.read_bytes()
+    if hashlib.sha256(original).hexdigest() != entry["original"]:
+        return "backup-changed"
+    _replace(target, original)
+    return "restored"
+
+
+def problems(home: Path) -> list[dict[str, Any]]:
+    """Verification after an apply: no legacy resolver may still ignore the move."""
+    return [
+        {"reason": "legacy-entry-not-forwarded", "path": entry["path"]}
+        for entry in report(home)
+        if entry["present"] and not entry.get("followAware", False)
+    ]

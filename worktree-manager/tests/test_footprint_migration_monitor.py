@@ -1,0 +1,220 @@
+"""footprint migrate's status-monitor retirement: control-surface shutdown, then identity.
+
+Each test uses a temporary runtime root and a loopback control server thread or
+recorded fakes; no real monitor process is signalled.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from worktree_manager import footprint_migration_monitor as monitor
+from worktree_manager import footprint_migration_processes as processes
+from worktree_manager.footprint_migration_processes import ProcessInfo
+
+PID = 4242
+STARTED = 134412266812581255
+TOKEN = str(STARTED)
+
+
+class ControlServer:
+    """A loopback control surface that records requests and answers ``shutdown``."""
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self.answer = answer
+        self.requests: list[dict[str, Any]] = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        connection, _ = self.sock.accept()
+        with connection:
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            self.requests.append(json.loads(data))
+            connection.sendall(json.dumps(self.answer).encode("utf-8") + b"\n")
+
+    def close(self) -> None:
+        self.sock.close()
+        self.thread.join(timeout=5)
+
+
+@pytest.fixture
+def server() -> Iterator[ControlServer]:
+    control = ControlServer({"result": {"shutdown": True, "already": False}})
+    yield control
+    control.close()
+
+
+def routed(root: Path, port: int, *, pid: int = PID, started: str = TOKEN) -> Path:
+    endpoint = {"bind": "127.0.0.1", "port": port, "pid": pid, "generation": 2,
+                "process_start_time": started}
+    table = root / monitor.ROUTING_DIR / "active.json"
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text(json.dumps({"active": endpoint}), encoding="utf-8")
+    (root / monitor.TOKEN_FILE).write_text("secret\n", encoding="utf-8")
+    return root
+
+
+class Process:
+    """The holder's start ticks; ``exit_after`` reads later it reports a new process."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, exit_after: int | None) -> None:
+        self.reads = 0
+        self.exit_after = exit_after
+        monkeypatch.setattr(processes, "start_ticks", self.ticks)
+        monkeypatch.setattr(monitor, "_POLL_S", 0.0)
+
+    def ticks(self, pid: int) -> int | None:
+        self.reads += 1
+        if self.exit_after is not None and self.reads > self.exit_after:
+            return None
+        return STARTED
+
+
+class Terminations:
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, str]] = []
+
+    def __call__(self, pid: int, token: str, *, exit_timeout: float) -> dict[str, Any]:
+        self.calls.append((pid, token))
+        return {"killed": True, "identity_verified": True, "exit_confirmed": True}
+
+
+def holder() -> ProcessInfo:
+    return ProcessInfo(PID, None, "python.exe", "python -m agent_worktrees status-monitor",
+                       started=STARTED)
+
+
+def test_a_routed_monitor_retires_through_its_control_surface(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: ControlServer,
+) -> None:
+    root = routed(tmp_path / "legacy", server.port)
+    Process(monkeypatch, exit_after=2)
+    terminate = Terminations()
+
+    records = monitor.retire(
+        [tmp_path / "missing", root], [holder()], grace=5,
+        identity=lambda pid: TOKEN, terminate=terminate,
+    )
+
+    assert records == [{"pid": PID, "method": "shutdown", "exited": True}]
+    assert server.requests == [
+        {"version": 1, "token": "secret", "action": "shutdown", "payload": {}},
+    ]
+    assert terminate.calls == []
+
+
+def test_a_monitor_that_outlives_its_grace_is_terminated_by_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: ControlServer,
+) -> None:
+    root = routed(tmp_path / "legacy", server.port)
+    Process(monkeypatch, exit_after=None)
+    terminate = Terminations()
+
+    records = monitor.retire(
+        [root], [holder()], grace=0, identity=lambda pid: TOKEN, terminate=terminate,
+    )
+
+    assert records == [{
+        "pid": PID, "method": "terminated", "exited": True, "identityVerified": True,
+        "shutdownAccepted": True,
+    }]
+    assert terminate.calls == [(PID, TOKEN)]
+
+
+@pytest.mark.parametrize("record", ["other-pid", "other-start"])
+def test_a_route_for_another_process_is_never_asked_to_shut_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: str,
+) -> None:
+    # Nothing listens on this port: a request to it would fail rather than be recorded.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    if record == "other-pid":
+        root = routed(tmp_path / "legacy", port, pid=PID + 1)
+    else:
+        root = routed(tmp_path / "legacy", port, started="1")
+    Process(monkeypatch, exit_after=None)
+    terminate = Terminations()
+    requests: list[tuple[str, int, str]] = []
+
+    def request(host: str, port: int, token: str) -> dict[str, Any]:
+        requests.append((host, port, token))
+        return {"shutdown": True}
+
+    records = monitor.retire(
+        [root], [holder()], grace=0, identity=lambda pid: TOKEN, terminate=terminate,
+        request=request,
+    )
+
+    assert requests == []
+    assert records[0]["method"] == "terminated"
+    assert terminate.calls == [(PID, TOKEN)]
+
+
+def test_an_unreachable_control_surface_falls_back_to_identity_termination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = routed(tmp_path / "legacy", 1)
+    Process(monkeypatch, exit_after=None)
+    terminate = Terminations()
+
+    def refused(host: str, port: int, token: str) -> dict[str, Any]:
+        raise ConnectionRefusedError("refused")
+
+    records = monitor.retire(
+        [root], [holder()], grace=0, identity=lambda pid: TOKEN, terminate=terminate,
+        request=refused,
+    )
+
+    assert records[0]["method"] == "terminated"
+    assert records[0]["shutdownAccepted"] is False
+    assert "ConnectionRefusedError" in records[0]["shutdownError"]
+
+
+def test_without_a_process_identity_nothing_is_signalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Process(monkeypatch, exit_after=None)
+    terminate = Terminations()
+    unknown = ProcessInfo(PID, None, "python", "python -m agent_worktrees status-monitor")
+
+    records = monitor.retire(
+        [tmp_path], [unknown, holder()], grace=0, identity=lambda pid: None,
+        terminate=terminate,
+    )
+
+    assert records == [
+        {"pid": PID, "method": "identity-unavailable", "exited": False},
+        {"pid": PID, "method": "identity-unavailable", "exited": False},
+    ]
+    assert terminate.calls == []
+
+
+def test_a_monitor_that_already_exited_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Process(monkeypatch, exit_after=0)
+    terminate = Terminations()
+
+    records = monitor.retire(
+        [tmp_path], [holder()], grace=0, identity=lambda pid: TOKEN, terminate=terminate,
+    )
+
+    assert records == [{"pid": PID, "method": "already-exited", "exited": True}]
+    assert terminate.calls == []

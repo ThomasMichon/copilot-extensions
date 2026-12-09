@@ -28,6 +28,99 @@ $_awr = if ($env:AGENT_RT_ROOT) {
 } else {
   Join-Path $env:USERPROFILE '.agent-worktrees'
 }
+
+# footprint-follow: 1
+# After `worktree-manager footprint migrate` switches footprints, live sessions
+# keep calling this resolver with the outgoing root. While the migration's
+# follow record (suite footprint-migration\follow and selected.json) matches the
+# install-footprint selector, resolve the selected footprint's slot instead; its
+# code reads and writes the selected state roots, so sessions need no restart.
+# During the copy window the migration's fence holds callers for up to 60s; if
+# it is still up, nothing resolves (callers no-op) rather than write a side the
+# copy already read. AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
+function _Aw-FollowSame([string]$left, [string]$right) {
+  try {
+    $a = [IO.Path]::GetFullPath($left).TrimEnd('\', '/')
+    $b = [IO.Path]::GetFullPath($right).TrimEnd('\', '/')
+  } catch { return $false }
+  $mode = [StringComparison]::OrdinalIgnoreCase
+  if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $mode = [StringComparison]::Ordinal }
+  return [string]::Equals($a, $b, $mode)
+}
+
+function _Aw-FollowSelector([string]$path) {
+  if (-not [IO.File]::Exists($path)) { return 'legacy' }
+  try { $raw = [IO.File]::ReadAllText($path) } catch { return '' }
+  foreach ($word in @('new', 'legacy')) {
+    if ($raw -ceq $word -or $raw -ceq "$word`n" -or $raw -ceq "$word`r`n") { return $word }
+  }
+  return ''
+}
+
+function _Aw-FollowRecord([string]$directory) {
+  try {
+    $word = [IO.File]::ReadAllText((Join-Path $directory 'follow')).Trim()
+    $record = [IO.File]::ReadAllText((Join-Path $directory 'selected.json')) | ConvertFrom-Json -ErrorAction Stop
+  } catch { return '' }
+  if ($record -isnot [pscustomobject] -or [string]$record.schema -cne 'copilot-extensions.footprint-follow') { return '' }
+  if ([string]$record.selector -cne $word) { return '' }
+  return $word
+}
+
+function _Aw-FenceActive([string]$path) {
+  try {
+    $parts = [IO.File]::ReadAllText($path).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+  } catch { return '' }
+  if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '^\d+$' -or $parts[1] -cnotmatch '^\d+$') { return '' }
+  if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$parts[1]) { return '' }
+  # The migration's own children (its lifecycle verbs) are never fenced.
+  if ($env:COPILOT_FOOTPRINT_FENCE_OWNER -ceq $parts[2]) { return '' }
+  if (-not (Get-Process -Id ([int]$parts[0]) -ErrorAction SilentlyContinue)) { return '' }
+  return $parts[2]
+}
+
+$_awFollowBlocked = $false
+if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
+  $_awSuite = Join-Path $env:USERPROFILE '.copilot-extensions'
+  $_awFollowDir = Join-Path $_awSuite 'footprint-migration'
+  $_awLegacyRoot = Join-Path $env:USERPROFILE '.agent-worktrees'
+  $_awAppRoot = Join-Path $_awSuite 'apps\agent-worktrees'
+  $_awIsLegacy = _Aw-FollowSame $_awr $_awLegacyRoot
+  $_awIsApp = (-not $_awIsLegacy) -and (_Aw-FollowSame $_awr $_awAppRoot)
+  if (($_awIsLegacy -or $_awIsApp) -and [IO.Directory]::Exists($_awFollowDir)) {
+    $_awFence = Join-Path $_awFollowDir 'fence'
+    $_awFenceId = _Aw-FenceActive $_awFence
+    if ($_awFenceId) {
+      # Registered so the migration's drain does not count this caller as a writer.
+      $_awWaiter = Join-Path $_awFollowDir "fence-waiters\$PID"
+      try {
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $_awWaiter)) | Out-Null
+        [IO.File]::WriteAllText($_awWaiter, '')
+      } catch {}
+      $_awDeadline = [DateTime]::UtcNow.AddSeconds(60)
+      try {
+        while ($_awFenceId -and [DateTime]::UtcNow -lt $_awDeadline) {
+          Start-Sleep -Milliseconds 250
+          $_awFenceId = _Aw-FenceActive $_awFence
+        }
+      } finally {
+        try { [IO.File]::Delete($_awWaiter) } catch {}
+      }
+      if ($_awFenceId) {
+        [Console]::Error.WriteLine("footprint migration $_awFenceId is copying state; retry shortly")
+        $_awFollowBlocked = $true
+      }
+    }
+    $_awSelected = _Aw-FollowSelector (Join-Path $_awSuite 'install-footprint')
+    if ($_awSelected -and (_Aw-FollowRecord $_awFollowDir) -ceq $_awSelected) {
+      if ($_awSelected -ceq 'new' -and $_awIsLegacy) {
+        $_awr = $_awAppRoot
+      } elseif ($_awSelected -ceq 'legacy' -and $_awIsApp) {
+        $_awr = $_awLegacyRoot
+      }
+    }
+  }
+}
 $_awTraceSource = ''
 $_awTraceVersion = ''
 $_awBootTracePlugin = if ($env:COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN) {
@@ -197,7 +290,7 @@ function _Aw-VersionKey([string]$ver) {
 # Tier 1: the `current-version` marker (source of truth; atomically written).
 _Aw-WriteBootTrace 'resolver-marker-start' 'resolver' 'current-version'
 $_awv = _Aw-ReadSelector (Join-Path $_awr 'current-version')
-if ($_awv) { $AwPy = _Aw-TrySlot $_awv }
+if ($_awv -and -not $_awFollowBlocked) { $AwPy = _Aw-TrySlot $_awv }
 if ($AwPy) {
   $_awTraceSource = 'current-version'
   $_awTraceVersion = $_awv
@@ -208,7 +301,7 @@ if ($AwPy) {
 
 # Tier 2: marker absent/stale -> the last version the installer activated
 # (`last-known-good`), preferred over a newest-slot guess. Read only here.
-if (-not $AwPy) {
+if (-not $AwPy -and -not $_awFollowBlocked) {
   _Aw-WriteBootTrace 'resolver-marker-start' 'resolver' 'last-known-good'
   $_awlkg = _Aw-ReadSelector (Join-Path $_awr 'last-known-good')
   if ($_awlkg) { $AwPy = _Aw-TrySlot $_awlkg }
@@ -222,7 +315,7 @@ if (-not $AwPy) {
 }
 
 # Tier 3: true first-run -> newest complete installed slot.
-if (-not $AwPy) {
+if (-not $AwPy -and -not $_awFollowBlocked) {
   $_awSlots = @(Get-ChildItem (Join-Path $_awr 'versions') -Directory -ErrorAction SilentlyContinue)
   if (@($_awSlots | Where-Object { $_.Name -cmatch '[+.]source\.|\.profile\.[0-9a-f]{16}(?:[.+]repair\.[0-9a-f]{32})?$' }).Count) {
     $_awKind = if (@($_awSlots | Where-Object { $_.Name -cmatch '[+.]source\.' }).Count) { 'source' } else { 'profile' }

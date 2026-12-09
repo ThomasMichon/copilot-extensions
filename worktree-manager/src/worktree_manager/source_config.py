@@ -42,11 +42,26 @@ CONFIG_NAME = "config.toml"
 SOURCE_ANCHOR_ENV = "WORKTREE_MANAGER_SOURCE_ANCHOR"
 
 
-def default_root() -> Path:
-    """Manager installation/configuration root, without importing its installer."""
+def _follow(path: Path, follow: bool = True) -> Path:
+    if not follow:
+        return path
+    try:
+        from .footprint_follow import follow_root
+    except ImportError:  # loaded standalone, without its package
+        return path
+    return follow_root(path)
+
+
+def default_root(*, follow: bool = True) -> Path:
+    """Manager installation/configuration root, without importing its installer.
+
+    A root of the footprint a completed ``footprint migrate`` left unselected,
+    including one inherited through ``WORKTREE_MANAGER_ROOT``, follows the move
+    unless ``follow`` is false (the root a process started on, as recorded).
+    """
     env = os.environ.get("WORKTREE_MANAGER_ROOT")
     if env:
-        return Path(env).expanduser()
+        return _follow(Path(env).expanduser(), follow)
     if __package__:
         import worktree_manager
         from .runtime_identity import running_application_slot
@@ -55,9 +70,9 @@ def default_root() -> Path:
         if slot is not None and Path(worktree_manager.__file__).resolve().is_relative_to(
             Path(sys.prefix).resolve(),
         ):
-            return slot.parent.parent
+            return _follow(slot.parent.parent, follow)
     home = Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
-    return home / ".worktree-manager"
+    return _follow(home / ".worktree-manager", follow)
 
 
 def config_path(root: Path | None = None) -> Path:

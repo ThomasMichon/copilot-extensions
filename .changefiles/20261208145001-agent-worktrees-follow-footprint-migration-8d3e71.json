@@ -1,0 +1,9 @@
+{
+  "comment": "agent-worktrees resolvers, hook runtime and the Python nudge fallback follow a worktree-manager footprint migration: while its follow record matches the install-footprint selector they use the selected footprint's runtime and state roots, and they wait briefly at the migration's write fence instead of writing the side being copied",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
