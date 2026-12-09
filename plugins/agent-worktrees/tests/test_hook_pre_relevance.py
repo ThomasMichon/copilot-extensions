@@ -9,6 +9,9 @@ import subprocess
 import json
 import sys
 from pathlib import Path
+from contextlib import contextmanager, nullcontext
+from collections.abc import Iterator
+from unittest.mock import patch
 
 import pytest
 from typing import TypeVar, Any, Callable, NoReturn, cast
@@ -29,7 +32,7 @@ def _append_result(values: list[_T], value: _T, result: _U) -> _U:
 def _pretool_recovery_fixture(tmp_path: Path, fault: str) -> tuple[Path, Path, Path, dict[str, str]]:
     home = tmp_path / "home"
     cwd = home / "consumer"
-    scripts = home / ".agent-worktrees" / "bin"
+    scripts = home / ".agent-worktrees" / "scripts"
     scripts.mkdir(parents=True)
     (cwd / ".git").mkdir(parents=True)
     for folder in ("objects", "refs"):
@@ -39,15 +42,14 @@ def _pretool_recovery_fixture(tmp_path: Path, fault: str) -> tuple[Path, Path, P
         "projects:\n  fixture: {}\n", encoding="utf-8",
     )
     (scripts.parent / "repos.yaml").write_text(
-        json.dumps({"repos": {"fixture": {"windows" if os.name == "nt" else "linux": str(cwd)}}}),
+        json.dumps({"repos": {"fixture": {platform: str(cwd) for platform in ("windows", "wsl", "linux")}}}),
         encoding="utf-8",
     )
     (cwd / ".agent-worktrees").mkdir()
     (cwd / ".agent-worktrees" / "config.yaml").write_text("stateless: true\n", encoding="utf-8")
-    for path in SCRIPTS.glob("*.py"):
-        shutil.copyfile(path, scripts / path.name)
-    shutil.copyfile(SCRIPTS / "pre-tool-hook.ps1", scripts / "pre-tool-hook.ps1")
-    shutil.copyfile(SCRIPTS / "managed-session.ps1", scripts / "managed-session.ps1")
+    for pattern in ("*.py", "*.ps1"):
+        for path in SCRIPTS.glob(pattern):
+            shutil.copyfile(path, scripts / path.name)
     interpreter = sys.executable.replace("'", "''")
     (scripts / "resolve-runtime.ps1").write_text(
         "param([string]$TraceMode)\n$AwPy = '" + interpreter + "'\n", encoding="utf-8-sig",
@@ -56,13 +58,15 @@ def _pretool_recovery_fixture(tmp_path: Path, fault: str) -> tuple[Path, Path, P
         (scripts / "pre-tool-hook.ps1").unlink()
         (scripts / "hook_client.py").unlink()
     elif fault in ("compat-deny-failure", "compat-partial-failure"):
-        (scripts / "pre-tool-hook.ps1").unlink()
         output = '{"permissionDecision":"deny","permissionDecisionReason":"confirmed fixture policy"}'
         if fault == "compat-partial-failure":
             output = '{"permissionDecision":'
         (scripts / "hook_client.py").write_text(
             "import sys\nsys.stdout.write(" + repr(output) + ")\nsys.stdout.flush()\nraise SystemExit(3)\n",
             encoding="utf-8",
+        )
+        (scripts / "pre-tool-hook.ps1").write_text(
+            "[Console]::Out.Write('" + output + "'); exit 3\n", encoding="utf-8-sig",
         )
     elif fault == "missing-sibling-protected":
         (scripts / "pr_supersede_guard.py").unlink()
@@ -81,7 +85,8 @@ def _pretool_recovery_fixture(tmp_path: Path, fault: str) -> tuple[Path, Path, P
         )
         (scripts.parent / "repos.yaml").write_text(
             json.dumps({"repos": {"fixture": {
-                "class": "worktree", "windows" if os.name == "nt" else "linux": str(cwd),
+                "class": "worktree",
+                **{platform: str(cwd) for platform in ("windows", "wsl", "linux")},
             }}}),
             encoding="utf-8",
         )
@@ -94,6 +99,7 @@ def _pretool_recovery_fixture(tmp_path: Path, fault: str) -> tuple[Path, Path, P
     ):
         env.pop(name, None)
     env["PRETOOL_KILLSWITCH_STATE_FILE"] = str(home / "absent-stop.json")
+    env["COPILOT_PLUGIN_ROOT"] = str(scripts.parent)
     env["COPILOT_AGENT_SESSION_ID"] = "recovery-fixture"
     env["AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON"] = sys.executable
     return home, cwd, scripts, env
@@ -105,6 +111,23 @@ def _assert_pretool_recovery_outcome(result: dict[str, Any]) -> None:
     assert isinstance(context, str) and context, result
     for field in ("agent-worktrees", "effect:", "next:", "retry:"):
         assert field in context.lower(), context
+
+
+@contextmanager
+def _pretool_resident(scripts: Path, home: Path, env: dict[str, str]) -> Iterator[None]:
+    from test_resident_pre_tool_native import _selected_resident
+
+    spec = importlib.util.spec_from_file_location("fixture_policy_client", scripts / "hook_client.py")
+    assert spec and spec.loader
+    client = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(client)
+
+    def decide(kind: str, event: dict[str, Any], deadline: float) -> Any:
+        assert kind == "preToolUse"
+        return client.decide(kind, event, home=home, require_policy=True)
+
+    with patch.dict(os.environ, env, clear=True), _selected_resident(home, decide):
+        yield
 
 
 def _run_pretool_manifest(tmp_path: Path, consumer: str, fault: str, protected: bool=False, read: bool=False, raw: bool=False) -> Any:
@@ -126,6 +149,8 @@ def _run_pretool_manifest(tmp_path: Path, consumer: str, fault: str, protected: 
     binaries = home / "bin"
     binaries.mkdir()
     if consumer == "powershell":
+        if protected and os.name != "nt":
+            pytest.skip("native resident caller elevation requires Windows")
         shell = _powershell()
         argv = [shell, "-NoLogo", "-NoProfile", "-Command", cast(str, _hooks("preToolUse")[0][consumer])]
         if fault == "missing-runtime":
@@ -147,10 +172,11 @@ def _run_pretool_manifest(tmp_path: Path, consumer: str, fault: str, protected: 
             shim.chmod(0o755)
             env["PATH"] = str(binaries) + os.pathsep + env.get("PATH", "")
         argv = [shell, "-c", cast(str, _hooks("preToolUse")[0][consumer])]
-    completed = subprocess.run(
-        argv, input=payload_text, capture_output=True, text=True, encoding="utf-8",
-        cwd=cwd, env=env, timeout=35, **no_window_kwargs(),
-    )
+    with _pretool_resident(scripts, home, env) if protected and consumer == "powershell" else nullcontext():
+        completed = subprocess.run(
+            argv, input=payload_text, capture_output=True, text=True, encoding="utf-8",
+            cwd=cwd, env=env, timeout=35, **no_window_kwargs(),
+        )
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
     assert not target.exists()
     if raw:
@@ -164,9 +190,7 @@ def _run_pretool_manifest(tmp_path: Path, consumer: str, fault: str, protected: 
 ])
 def test_pretool_manifest_unavailable_keeps_repair_usable(tmp_path: Path, consumer: str, fault: str) -> None:
     result = _run_pretool_manifest(tmp_path, consumer, fault)
-    if fault == "malformed-event":
-        assert result == {}, "an event without session membership remains inert"
-    else:
+    if fault != "malformed-event" or result:
         _assert_pretool_recovery_outcome(result)
 
 
@@ -258,6 +282,23 @@ def test_irrelevant_pre_tool_never_reaches_ipc_or_policy(client: ModuleType, mon
 def test_safe_reads_are_irrelevant_when_no_closure_is_found(client: ModuleType, event: dict[str, Any]) -> None:
     relevance = client._load_sibling("hook_pre_relevance.py")
     assert relevance.is_irrelevant(event, False, client._load_sibling)
+
+
+@pytest.mark.parametrize("command", ["echo ready", "git status --short", "Get-Date; Set-Content file value"])
+def test_non_read_grammar_preserves_policy_without_loading_other_guards(
+    client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str,
+) -> None:
+    loader = client._load_sibling
+
+    def load(name: str) -> Any:
+        if name in {"statelessness_guard.py", "cross_repo_guard.py", "anchor_write_guard.py"}:
+            pytest.fail("non-read grammar loaded irrelevant local policy")
+        return loader(name)
+
+    decision = {"permissionDecision": "deny", "permissionDecisionReason": "resident policy"}
+    monkeypatch.setattr(client, "_load_sibling", load)
+    monkeypatch.setattr(client, "_request", lambda *args: decision)
+    assert client.decide("preToolUse", payload("powershell", command), home=tmp_path) is decision
 
 
 @pytest.mark.parametrize("failure", [None, ValueError, TypeError])

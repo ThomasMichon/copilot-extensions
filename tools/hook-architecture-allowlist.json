@@ -1,5 +1,9 @@
 {
   "entries": {
+    "plugins/agent-worktrees/scripts/tool-hook.cmd": {
+      "status": "exec-client",
+      "reason": "Windows shell-tool exec entry starts one stdlib-only hook_client.py with -S instead of PowerShell. It retains managed-session admission, bounded resident IPC and canonical policy fallback; a missing interpreter selects the native fallback before stdin is consumed."
+    },
     "plugins/agent-worktrees/hooks.json#postToolUse[0].bash": {
       "status": "pending-conversion",
       "reason": "Inline hook calls the Python hook client; redirect to the installed hook binstub that uses the resident daemon."

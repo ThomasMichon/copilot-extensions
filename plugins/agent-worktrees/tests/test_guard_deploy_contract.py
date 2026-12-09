@@ -59,8 +59,16 @@ def test_py_hooks_are_nonempty_and_exist() -> None:
 def test_native_tool_hook_runners_recover_from_invalid_windows_cwd(event: str) -> None:
     data = json.loads(_HOOKS.read_text("utf-8"))
     hooks = data["hooks"][event]
-    assert len(hooks) == 1
-    command = hooks[0]["powershell"]
+    shells = [hook for hook in hooks if "powershell" in hook]
+    execs = [hook for hook in hooks if "exec" in hook]
+    assert len(shells) == 1 and len(hooks) == len(shells) + len(execs)
+    launch = "cd /d !COPILOT_PLUGIN_ROOT! && scripts\\tool-hook.cmd "
+    assert all(hook["args"][-1].startswith(launch) for hook in execs)
+    if execs:
+        entry = (_SCRIPTS / "tool-hook.cmd").read_text("utf-8")
+        assert 'cd /d "%USERPROFILE%" 2>nul || cd /d "%SystemDrive%\\" 2>nul' in entry
+        assert entry.index("cd /d \"%USERPROFILE%\"") < entry.index('"%PY%" %PYARGS%')
+    command = shells[0]["powershell"]
     if event == "preToolUse":
         assert "pre-tool-hook.ps1" in command
         command = (_SCRIPTS / "pre-tool-hook.ps1").read_text("utf-8")
@@ -95,6 +103,7 @@ def test_all_installers_deploy_every_py_hook() -> None:
         "hook_resident_selection.py",
         "hook_pre_relevance.py", "hook_pre_policy.py", "hook_policy_process.py",
         "hook_lifecycle_runtime.py",
+        "hook_native_tool.py",
         "hook_telemetry.py",
         "native_source_context.py",
         "terminal_probe.py",

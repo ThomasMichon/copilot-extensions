@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -26,6 +27,7 @@ def test_legacy_session_never_enters_installation_components(
     spec.loader.exec_module(client)
     scripts = tmp_path / "scripts"
     scripts.mkdir()
+    shutil.copyfile(PLUGIN / "scripts/hook_lifecycle_runtime.py", scripts / "hook_lifecycle_runtime.py")
     monkeypatch.setattr(client, "__file__", str(scripts / "hook_client.py"))
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     suffix = "ps1" if os.name == "nt" else "sh"
@@ -54,12 +56,14 @@ def test_legacy_session_never_enters_installation_components(
     # concurrency, refusal handling and response folding execute unchanged.
     popen = subprocess.Popen
 
-    def contained_popen(*args, **kwargs):
+    def contained_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
         if os.name == "nt":
-            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         return popen(*args, **kwargs)
 
-    monkeypatch.setattr(client, "subprocess", SimpleNamespace(
+    lifecycle = client._load_sibling("hook_lifecycle_runtime.py")
+    assert lifecycle is not None
+    monkeypatch.setattr(lifecycle, "subprocess", SimpleNamespace(
         Popen=contained_popen, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired,
         CREATE_NEW_PROCESS_GROUP=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     ))
@@ -73,8 +77,8 @@ def test_legacy_session_never_enters_installation_components(
 @pytest.mark.parametrize("runtime_state", ["missing", "stale"])
 @pytest.mark.parametrize("status_state", ["absent", "failed", "unreadable"])
 def test_native_fallback_preserves_guidance_without_installing(
-    tmp_path, held, runtime_state, status_state,
-):
+    tmp_path: Path, held: bool, runtime_state: str, status_state: str,
+) -> None:
     if os.name != "nt":
         pytest.skip("native Windows fallback and legacy hook consumers")
     home = tmp_path / "home"
@@ -155,7 +159,7 @@ print(json.dumps(result))
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", code, str(scripts), str(home)],
         env=environment, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
-        timeout=25, creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
     response = json.loads(result.stdout)
@@ -183,12 +187,14 @@ print(json.dumps(result))
     assert ("anchor-hygiene-check" in text) is (runtime_state == "stale")
 
 
-def test_report_path_never_runs_legacy_provisioning(tmp_path, monkeypatch):
+def test_report_path_never_runs_legacy_provisioning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     spec = importlib.util.spec_from_file_location("report_hook_client", PLUGIN / "scripts/hook_client.py")
+    assert spec and spec.loader
     client = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(client)
     scripts = tmp_path / "scripts"
     scripts.mkdir()
+    shutil.copyfile(PLUGIN / "scripts/hook_lifecycle_runtime.py", scripts / "hook_lifecycle_runtime.py")
     monkeypatch.setattr(client, "__file__", str(scripts / "hook_client.py"))
     monkeypatch.setattr(client.shutil, "which", lambda name: "fixture-shell")
     suffix = "ps1" if os.name == "nt" else "sh"

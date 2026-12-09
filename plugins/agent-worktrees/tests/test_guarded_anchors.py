@@ -784,21 +784,30 @@ def producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
     )
 
 
-def test_original_anchor_inventory_uses_original_files_and_managed_project_refresh(producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("json_registry", [False, True], ids=["yaml", "json"])
+def test_original_anchor_inventory_uses_original_files_and_managed_project_refresh(
+    producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, json_registry: bool,
+) -> None:
     from agent_worktrees.repos_registry_transaction import revision
 
     p = producer
     p.root.mkdir()
     source = p.root / "repos.yaml"
-    source.write_text(
-        'repos:\n  target:\n    class: worktree\n'
-        '    windows: "C:\\\\Source\\\\target"\n    linux: /source/\U0001f4c4\n'
-        '  knowledge:\n    class: knowledge\n    linux: /source/knowledge\n',
-        encoding="utf-8",
-    )
+    if json_registry:
+        source.write_text(json.dumps({"repos": {
+            "target": {"class": "worktree", "windows": "C:\\Source\\target", "linux": "/source/\U0001f4c4"},
+            "knowledge": {"class": "knowledge", "linux": "/source/knowledge"},
+        }}, ensure_ascii=False), encoding="utf-8")
+    else:
+        source.write_text(
+            'repos:\n  target:\n    class: worktree\n'
+            '    windows: "C:\\\\Source\\\\target"\n    linux: /source/\U0001f4c4\n'
+            '  knowledge:\n    class: knowledge\n    linux: /source/knowledge\n',
+            encoding="utf-8",
+        )
     p.registry._baseline = (str(source.resolve()), revision(source.read_bytes()))
     projects = p.root / "projects.yaml"
-    projects.write_text("projects: {}\n", encoding="utf-8")
+    projects.write_text('{"projects": {}}\n' if json_registry else "projects: {}\n", encoding="utf-8")
     p.module.refresh(p.callers, registry_root=p.root)
     before = p.reader.read_map(p.callers[0], p.root)
     assert before.anchor_inventory["status"] == "observed"

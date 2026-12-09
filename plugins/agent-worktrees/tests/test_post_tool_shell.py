@@ -191,6 +191,22 @@ def test_post_fallback_shares_lookup_but_not_across_callbacks(
     assert not (tmp_path / ".agent-worktrees" / "nudge-state" / "worktree-a.json").exists()
 
 
+def test_contextual_post_fallback_never_updates_legacy_tracking(
+    post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    legacy, selected = tmp_path / "legacy", tmp_path / "selected"
+    legacy_root, legacy_record = _post_record(legacy, "same-name")
+    _, selected_record = _post_record(selected, "same-name")
+    before = [path.read_bytes() for path in (legacy_record, selected_record)]
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(selected / "installation.json"))
+    result = post_client._fallback_post({"cwd": str(legacy_root), "toolName": "view"}, legacy)
+    assert "no legacy fallback" in result["_stderr"]
+    assert "additionalContext" not in result
+    assert [path.read_bytes() for path in (legacy_record, selected_record)] == before
+    assert not (legacy / ".agent-worktrees").exists()
+    assert not (selected / ".agent-worktrees").exists()
+
+
 @pytest.mark.parametrize("distinct_cwd", [False, True])
 def test_post_fallback_empty_result_is_fresh_and_cwd_scoped(
     post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, distinct_cwd: bool,

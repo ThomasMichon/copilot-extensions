@@ -156,8 +156,10 @@ def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
         with _selected_resident(home, decide, **lock):
             output = _native_hook(env, **config)
 
-    matcher = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"]["preToolUse"][0]["matcher"]
-    assert sorted(output["tools"]) == sorted(matcher.split("|"))
+    entries = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"]["preToolUse"]
+    matched = [tool for entry in entries for tool in entry["matcher"].split("|")]
+    assert len(matched) == len(set(matched))
+    assert sorted(output["tools"]) == sorted(matched)
     assert output["reports"] == []
     if case == "unmatched":
         assert output["results"] == [{}] * len(inputs)

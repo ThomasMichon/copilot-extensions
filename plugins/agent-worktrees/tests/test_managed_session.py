@@ -1208,7 +1208,9 @@ def test_namespaced_anchor_override_uses_canonical_repository_identity(tmp_path:
     }))
     fixtures._select(monkeypatch, context, payload_root)
     identity = project_state._identity("example", remote=remote)
-    generated = module.project_identity("example", remote, module.resolve_registry_context())
+    generated = importlib.import_module("managed_project_identity").project_identity(
+        "example", remote, module.resolve_registry_context(),
+    )
     assert generated.state_root == identity.state_root
     identity.state_root.mkdir(parents=True)
     receipt = identity.repository_root / "identity.json"
@@ -2407,7 +2409,7 @@ def test_registered_file_local_write_reuses_original_guard_facts(
     native_entry = scripts / "pre-tool-hook.ps1"
     if case in {"literal-shell-prior-reader", "literal-batch-prior-reader"} or case.startswith("literal-shell-selection-prior-reader"):
         source = native_entry.read_text(encoding="utf-8")
-        boundary = "\ntry {\n    $reader = [IO.StreamReader]"
+        boundary = "\ntry {\n    if (-not $script:rawBound) {"
         assert source.count(boundary) == 1
         prior_reader = NATIVE_READ_V1 if case == "literal-shell-prior-reader" else NATIVE_SHELL_READ_V1
         native_entry.write_text(source.replace(boundary, "\n" + prior_reader + boundary, 1), encoding="utf-8")

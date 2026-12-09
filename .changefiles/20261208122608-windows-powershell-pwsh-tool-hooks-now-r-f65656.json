@@ -1,0 +1,17 @@
+{
+  "comment": "Windows powershell/pwsh tool hooks now run through a direct cmd exec entry that starts the Python hook client without PowerShell startup. When no interpreter or client is present it falls back to the existing PowerShell scripts; once the client starts, failures are reported without replaying input. Other tool names keep the existing shell entries. The shared pre-tool killswitch copies defer imports the ordinary tool path never uses. The direct entry keeps the existing resident contract: it forwards the caller's guard and nudge settings, requires the resident's native-policy capability and generation, and reports an unconfirmed postToolUse reply instead of repeating it locally. Without the optional supersede SDK, pre-tool guards still return their deterministic decisions.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    },
+    {
+      "plugin": "copilot-extensions-maintainer",
+      "type": "patch"
+    }
+  ]
+}
