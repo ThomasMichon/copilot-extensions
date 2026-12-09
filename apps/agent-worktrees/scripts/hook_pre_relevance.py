@@ -17,8 +17,8 @@ _SAFE_READ_SHELL = re.compile(
     re.IGNORECASE,
 )
 _GUARDS = (
-    "statelessness_guard.py", "cross_repo_guard.py",
-    "anchor_write_guard.py", "pr_supersede_guard.py",
+    "pr_supersede_guard.py", "statelessness_guard.py",
+    "cross_repo_guard.py", "anchor_write_guard.py",
 )
 
 
@@ -44,7 +44,8 @@ def is_irrelevant(payload: dict[str, Any], contextual: bool, load_guard: Callabl
         args = guard._as_args(payload.get("toolArgs") if "toolArgs" in payload
                               else payload.get("tool_input"))
         command = guard._pick(args, guard.CMD_ARG_KEYS)
-        if not command:
+        # Reject non-read grammar before importing the remaining policy modules.
+        if not command or not _SAFE_READ_SHELL.fullmatch(command):
             return False
         write_verbs = getattr(guard, "_WRITE_VERBS", None)
         if write_verbs is not None and write_verbs.search(command):

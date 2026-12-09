@@ -16,8 +16,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ALLOWLIST = REPO / "tools" / "hook-architecture-allowlist.json"
-STATUSES = frozenset({"pending-conversion", "binstub-runtime"})
-SHELL_KEYS = ("bash", "powershell")
+STATUSES = frozenset({"pending-conversion", "binstub-runtime", "exec-client"})
+SHELL_KEYS = ("bash", "powershell", "command", "windows", "linux", "osx", "exec")
 SCRIPT_REF = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:sh|ps1|cmd)\b")
 # A command name sits at the start of a line, after a separator or call
 # operator, or after a keyword that runs its argument as a command.
@@ -37,6 +37,7 @@ SIGNALS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?im)(?:(?:^|[\s;|({])&|-FilePath)\s+['\"]?\$\{?\w*py\w*\}?"
         r"|\"\$\{?\w*py\w*\}?\"\s+\S"
         r"|" + _COMMAND_POSITION + r"\$\{?\w*py\w*\}?\s+(?![-+*/.]?=)\S"
+        r'|(?im:"%[A-Z_]*PY[A-Z_]*%"\s+(?:%[A-Z_]+%\s+)?-)'
     )),
     ("uv launch", re.compile(r"(?i)(?:^|[\s;|&(`{'\"])uv(?:\.exe)?['\"]?\s+run\b|\buvx\b")),
     ("Python selector helper", re.compile(
@@ -147,7 +148,11 @@ def scan(repo: Path) -> list[Finding]:
                     if not isinstance(command, str):
                         continue
                     key = f"{_relative(hooks_json, repo)}#{event}[{index}].{shell}"
-                    signals = python_starts(command, shell == "powershell")
+                    if shell == "exec":
+                        arguments = entry.get("args", [])
+                        if isinstance(arguments, list):
+                            command = " ".join([command, *(arg for arg in arguments if isinstance(arg, str))])
+                    signals = python_starts(command, shell in {"powershell", "windows"})
                     if signals:
                         findings[key] = Finding(key, ", ".join(signals))
                     for name in sorted(set(SCRIPT_REF.findall(command))):
@@ -224,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {problem}")
         print(
             "\nHooks run native shell and read published files. A hook may start "
-            "Python only as a listed, fire-and-forget exception."
+            "Python only through a documented, listed exception."
         )
         return 1
     print(f"[OK] Hook architecture: {len(load_allowlist(ALLOWLIST))} listed exceptions, no new Python starts")

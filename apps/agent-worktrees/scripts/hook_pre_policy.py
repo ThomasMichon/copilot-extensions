@@ -35,6 +35,14 @@ def valid_decision(value: object) -> bool:
     )
 
 
+class _ObservationUnavailable(RuntimeError):
+    """Live PR state cannot be observed without the supersede SDK."""
+
+
+def _unobservable(*_args: object, **_kwargs: object) -> str | None:
+    raise _ObservationUnavailable
+
+
 def unavailable(boundary: str) -> Payload:
     return {"additionalContext": (
         f"[agent-worktrees pre-tool] Boundary: {boundary}. "
@@ -91,7 +99,12 @@ def execute_owned_observations(
     except Exception:
         import sys
 
-        sys.stdout.write(json.dumps(merge_decisions(initial, unavailable("supersede SDK unavailable"))))
+        # Deterministic closure decisions need no live observation dependency.
+        sys.stdout.write(json.dumps(decide(
+            payload, home=Path.home(), load_sibling=load_sibling, merge_decisions=merge_decisions,
+            budget_seconds=25, only_observations=True, initial_decision=initial,
+            settlement_deadline=deadline,
+        )))
         return 0
     worker = load_sibling("hook_policy_process.py")
     if worker is not None and callable(getattr(worker, "execute", None)):
@@ -196,9 +209,12 @@ def decide(
                 try:
                     from agent_procutil.owned_budget import OwnedExecutionBudget
                 except Exception:
-                    combined = merge_decisions(combined, unavailable("supersede SDK unavailable"))
-                    continue
-                kwargs = {"deadline": execution_deadline, "budget": OwnedExecutionBudget(deadline, 3.0)}
+                    kwargs = {
+                        "deadline": execution_deadline,
+                        "current_login": _unobservable, "pr_lookup": _unobservable,
+                    }
+                else:
+                    kwargs = {"deadline": execution_deadline, "budget": OwnedExecutionBudget(deadline, 3.0)}
                 if observation_events is not None:
                     kwargs["events"] = observation_events
             decision = module.decide(payload, home=home, **kwargs)
@@ -214,7 +230,10 @@ def decide(
                 raise
             if not isinstance(error, Exception):
                 raise
-            combined = merge_decisions(combined, unavailable(f"{name} evaluation failed"))
+            combined = merge_decisions(combined, unavailable(
+                "supersede SDK unavailable" if isinstance(error, _ObservationUnavailable)
+                else f"{name} evaluation failed"
+            ))
             continue
         if not valid_decision(decision):
             combined = merge_decisions(combined, unavailable(f"{name} response invalid"))
