@@ -1,0 +1,9 @@
+{
+  "comment": "Add the unwired hosted relaunch step (prepare a local Session Host relaunch before retiring the session's launch, then retire and connect), with the command preparation's refusal split out and reusable by the connector; no behaviour change until resume, recreate and resync call it.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}

@@ -772,22 +772,27 @@ class _SessionHostLaunchFenceMixin:
         if not await self._finish_remote_retirement(rec):
             raise LaunchFencePendingError(rec.session_id, "exit")
 
-    async def _retire_before_owned_spawn(self, session: Any, spawn_target: Any = None) -> None:
-        """Retire ``session``'s still-indexed launch before a bridge-owned relaunch.
+    async def _retire_before_owned_spawn(
+        self, session: Any, spawn_target: Any = None, *,
+        reason: str = "replaced by a bridge-owned relaunch",
+    ) -> None:
+        """Retire ``session``'s still-indexed launch before a relaunch.
 
-        ``spawn_target`` (default ``session.target``) is what ``core.spawn``
+        ``spawn_target`` (default ``session.target``) is what the relaunch
         will launch. Callers decide hosting under the lifecycle lock first; the
         CodeSpace launch policy :func:`~.transport.spawn` also asks is asked
         here before anything is retired, so a refused relaunch leaves the
         launch in place. A spawn failing after the retirement is a failed
         relaunch, not a refusal: nothing may spawn beside the old Host.
 
-        A resume, recreate or resync that falls back to a bridge-owned child
-        (``core.spawn``) runs only once no Session Host launch for the session
-        remains: a client shutdown merely detaches from a Host, and a failed
-        reattach keeps a live one indexed. Under the caller's launch lock the
-        record is admitted (:meth:`_admit_relaunch`), then stopped and retired
-        -- a local launch through :meth:`_reap_launch`. A remote one follows
+        A resume, recreate or resync that launches a new agent -- under a
+        local Session Host (:mod:`~agent_bridge.hosted_relaunch`) or as a
+        bridge-owned child (``core.spawn``) -- runs only once no Session Host
+        launch for the session remains: a client shutdown merely detaches
+        from a Host, and a failed reattach keeps a live one indexed. Under the
+        caller's launch lock the record is admitted (:meth:`_admit_relaunch`),
+        then stopped and retired -- a local launch through
+        :meth:`_reap_launch`. A remote one follows
         the same durable-intent order: its ``retiring`` marker is committed
         (with this daemon's forward and relays detached under that fence and
         then killed) and its retirement noted for the heartbeat
@@ -806,7 +811,6 @@ class _SessionHostLaunchFenceMixin:
         from .venue_launch_policy import gate_raw_codespace_spawn
 
         await gate_raw_codespace_spawn(spawn_target or session.target)
-        reason = "replaced by a bridge-owned relaunch"
         if getattr(rec, "boundary", "local") == "local":
             await self._reap_launch(rec, reason)
             return

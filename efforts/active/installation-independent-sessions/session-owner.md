@@ -697,9 +697,12 @@ whole migration.
 ## 5. How S6a-2 and S6b rebase
 
 - **S6a-2 (hosted relaunch for resume, resync and recreate).** Its pure parts
-  need no owner changes: `RelaunchRound`, the prepare step, `refuse_unhostable`,
-  and `hosted_relaunch.relaunch_hosted` as a function that retires and then
-  launches, given a `PreparedLaunch`.
+  need no owner changes: `RelaunchRound`, the prepare step
+  (`hosted_relaunch.prepare_relaunch`), `refuse_unhostable`, and
+  `hosted_relaunch.relaunch_hosted` as a function that retires and then
+  launches, given a `PreparedLaunch`. Preparation runs before the retirement
+  and changes nothing the running launch depends on, so a refused preparation
+  leaves the session's launch in place.
   - The behavioural part (Resume, Resync and recreate starting the hosted
     relaunch instead of the process path) integrates after R3b, on the
     serialized v1 handlers. Serialization removes the interleavings that would

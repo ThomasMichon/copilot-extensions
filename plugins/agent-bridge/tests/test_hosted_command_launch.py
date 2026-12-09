@@ -527,6 +527,28 @@ async def test_command_transport_runs_as_a_reattachable_host_child(
 
 
 @pytest.mark.asyncio
+async def test_an_already_prepared_child_is_launched_without_preparing_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relaunch prepares before it retires; the connector reuses that preparation."""
+    async with _hosted(tmp_path, monkeypatch, "serve") as hosted:
+        prepared = await prepare_hosted_launch(hosted.session.target, session_id="sid-serve")
+        again = AsyncMock(side_effect=AssertionError)
+        monkeypatch.setattr(hosted_transport_prepare, "prepare_hosted_launch", again)
+        client, acp_sid = await asyncio.wait_for(hosted.manager._connect_owned_host(
+            hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+            custody=hosted.custody, hosted=prepared,
+        ), timeout=30)
+        try:
+            assert acp_sid == "hosted-command-sess"
+            again.assert_not_awaited()
+            assert hosted.checks == [hosted.session.target]
+        finally:
+            with contextlib.suppress(Exception):
+                await client.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_relative_command_starts_in_the_bridge_working_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
