@@ -2,13 +2,13 @@
 
 Back to the [canonical effort](README.md).
 
-Status: accepted. R0, the interleaving harness and characterization suite;
-R1, the index writer (3.6); and R2, the single write point for `status`,
-`client` and `_prompt_task`, are implemented; the owner slices are not. Scope:
-`plugins/agent-bridge`. This is a prerequisite for the remaining Session Host
-slices: S6a-2 (hosted relaunch) and S6b (removal of the process-owned path),
-and builds on S6a-1 (#15750), which has landed. Section 9 records how the
-design changed in review and implementation.
+Status: accepted. R0 (the interleaving harness and characterization suite),
+R1 (the index writer, 3.6), R2 (the single write point for `status`, `client`
+and `_prompt_task`) and R3a (the owner package, not yet wired in) are
+implemented; section 4 lists the rest. Scope: `plugins/agent-bridge`. A
+prerequisite for the remaining Session Host slices, S6a-2 (hosted relaunch) and
+S6b (removal of the process-owned path); builds on S6a-1 (#15750), which has
+landed. Section 9 records how the design changed in review and implementation.
 
 ## 1. Why
 
@@ -663,8 +663,8 @@ handlers can't interleave, because the owner still runs one step at a time.
 |---|---|---|---|
 | R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (`interleave_points`, a no-op in production) pause one operation while another runs; R0 places `interrupt.fenced` and `stop.fenced`, and later slices add checkpoints where a scenario needs one. A pinned inventory classifies every call one per-session method makes to another through `self` (same session, other session, or a background task or manager pass), so a new call fails until it is classified. Recorded flows show which same-session calls run nested in the caller's task. Scenarios cover Interrupt and Stop queue behaviour and a Stop during an implicit resume, and the read-time status inputs (3.2) are characterized. S6a-1's findings keep the regressions that landed with each fix. The suite runs once, on the one code path. |
 | R1 | Writer thread per event loop for the Host index and cleanup ledger; data-only jobs; on-loop lock-wait check (warns in production, strict in tests) | none (latency only) | `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers run their transactions as writer jobs, and the cleanup ledger's settle wait polls on the loop between writer steps. `run_off_loop` remains only for blocking reaps. Existing on-loop call sites are listed in `LEGACY_ON_LOOP`. |
-| R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules; a source scan test keeps direct writes out. Until R3a installs the owner check through `install_write_check`, the check only requires a write to run on an event-loop thread. Hydration from the database (`session_state.hydrating`) is exempt, because it runs before anything else can reach the sessions and may run from a CLI or a worker thread. A failed check warns once per call site, or raises under `AGENT_BRIDGE_STRICT_SESSION_WRITES=1`, which the agent-bridge tests set. |
-| R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures and effect registry | none (not wired) | Unit-tested on its own. |
+| R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules; a source scan test keeps direct writes out. Until R3b installs R3a's owner check through `install_write_check`, the check only requires a write to run on an event-loop thread. Hydration from the database (`session_state.hydrating`) is exempt, because it runs before anything else can reach the sessions and may run from a CLI or a worker thread. A failed check warns once per call site, or raises under `AGENT_BRIDGE_STRICT_SESSION_WRITES=1`, which the agent-bridge tests set. |
+| R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures, effect registry, the preemptible region and the owner write check | none (not wired) | Unit-tested on its own. It provides the write check; R3b installs it. |
 | R3b | Step 1: split each per-session method into an external entrypoint and an owner-local `_handle_*` body, then route the entrypoints through the owner | operations on one session serialize | The risk PR. Same-session nested calls use the `_handle_*` bodies, and the self-send guard (3.3) fails loudly on any that were missed. It runs the full R0 suite. Background turn tasks register with the owner. |
 | R4 | State enum, `decide()` skeleton, transition table and exhaustive table tests | none | States are derived from the current fields. |
 | R5a/b/c | Teardown family: Stop and End; Interrupt; Shutdown, drain and cold drain | per family | Subsumes the teardown fence, the stop flags and `pending_stop.reach`. |
@@ -907,6 +907,75 @@ Implementing R1 changed 3.6 in four ways:
   deadline from bounding it. A job now carries its submission time: it is
   refused once its bound has passed, waits only for what remains, and is
   withdrawn if its caller is cancelled before it starts.
+
+Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
+
+- **Steps are pluggable.** The owner runs a step function for each message,
+  with hooks for "at rest" and for describing its state, and a message is a
+  kind plus an opaque payload. R3b's step runs the existing `_handle_*` body.
+  `decide()`, the persist and commit stages, the state enum and typed payloads
+  arrive with R4 and the family slices.
+- **Failure is a callback.** An owner that exits through an exception calls
+  `on_failure` inside its own task, then closes. Marking the session `FAILED`
+  is the callback's job, which R3b supplies. An owner cancelled before its
+  first step is closed by its task's done-callback. An effect outcome that
+  can't become an event fails a live owner at once, even while a step runs:
+  that step's reply fails with "owner failed" and the step is cancelled. After
+  the owner has exited, or behind an earlier such failure, it is logged. A
+  `CancelledError` raised by a synchronous callback (the converter, `at_rest`,
+  `describe`, `on_failure`, `on_exit`) is that callback's own, never the
+  owner's cancellation: a converter or `at_rest` raising one fails the owner as
+  any other error would, and the other three are logged like their other
+  errors.
+- **No replacement beside a cancelled step.** An owner that exits while a step
+  runs (failed, or cancelled) fails that step's reply at once and cancels the
+  step, but leaves the registry only when the step has finished its cleanup.
+  Until then the registry refuses the session's commands and events with the
+  owner's exit reason, the snapshot still shows the step, and registry
+  shutdown joins it within its one bound, including a cleanup that starts
+  while shutdown waits (it rechecks after each completion).
+- **Cancelled steps.** A cancelled command step settles its reply as
+  cancelled, and the owner carries on. A cancelled event step fails the owner,
+  because an event has no caller to report to.
+- **Context.** Each owner runs in an empty context, so it inherits nothing from
+  the caller that created it (a held launch lock, hydration). Each step runs in
+  a copy carrying the step mark. `detached_context` clears that mark, so
+  effects and detached tasks are outside the running step.
+- **The self-send guard covers commands only.** A step may post an event to its
+  own owner, because nothing waits for an event's reply.
+- **A sweeping command can't be withdrawn.** Once Stop, End or Shutdown has
+  swept the queue, cancelling its caller doesn't undo the sweep, so the command
+  still runs.
+- **After Shutdown** the owner refuses every later command with "shutting
+  down" and exits once its effects have finished. The registry creates no new
+  owner.
+- **Preemption is a region.** A Start, Submit, Resync or Resume step marks the
+  part that may be cancelled with `owner.preemptible()`. A Stop, End or
+  Shutdown queued while the region runs cancels it, once: a step is never
+  cancelled twice, by a later sweeping command, the owner's own cancellation
+  or the owner's exit, so cleanup the first cancellation started inside the
+  region finishes before the next step (or before a replacement owner). A
+  cancellation already underway in the step's own task, such as its own
+  `asyncio.timeout()` or `deadline_scope()` expiring, counts as that one
+  cancellation: the owner issues none, and the step is treated as preempted. One queued before the region is
+  entered makes it refuse to start. Either way the command is refused
+  with "stopping". A step that outlives the cancellation (Python 3.11's
+  `asyncio.wait_for` can absorb one) enters no further region, and its reply
+  is still "stopping" if it then returns normally. Other command
+  kinds, and code outside a region, are never cancelled.
+- **The write check** (`owner_write_check`) admits a write from the running
+  step, a task the step created, or the owner's effects. After the owner
+  exits, it still admits the step the owner cancelled and that step's tasks
+  until the step ends, so the step's cleanup can write and then release its
+  resources; the registry starts no replacement owner until then. An exited
+  owner's effects are refused, because nothing fences a replacement owner
+  from them. Such a step also enters no further preemptible region. R3a
+  provides the check, and R3b installs it in place of R2's loop-thread check.
+- **The oldest unsettled reply** includes the running step's command, so a
+  step wedged with nothing queued behind it still shows its age. (7)
+- **Deferred to R3b:** logging a step that reaches its bound while the inbox
+  holds a command from the task it's waiting on (3.3). The bounds live in the
+  handlers R3b routes through the owner.
 
 ## 10. Decisions on the open questions
 
