@@ -88,6 +88,38 @@ async def _wrong_frame(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     await reader.read()
 
 
+_GENERATION = "e" * 32
+
+
+def _answer_then_close(
+    fault: str,
+) -> Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]:
+    """A far end that sends one RESPONSE and then closes without answering.
+
+    ``fault`` is what is wrong with the RESPONSE: ``launch``, ``generation``
+    or ``mac``. With ``none`` it is correct, and the close follows the proof.
+    """
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        message = await proto.read_message(reader)
+        assert message is not None
+        purpose, c1 = host_auth.parse_challenge(message[1])
+        c2 = bytes(host_auth.NONCE_BYTES)
+        generation = "d" * 32 if fault == "generation" else _GENERATION
+        ident = _expected(writer.get_extra_info("sockname")[1], host_generation=generation)
+        mac = host_auth.host_mac(_auth(), c1, c2, ident, purpose)
+        if fault == "mac":
+            mac = bytes(byte ^ 0xFF for byte in mac)
+        launch_id = "f" * 32 if fault == "launch" else _LAUNCH
+        await proto.write_message(writer, proto.MsgType.RESPONSE, host_auth.pack_response(
+            c2, launch_id, generation, mac,
+        ))
+        if fault == "none":
+            await proto.read_message(reader)
+        writer.close()
+
+    return handle
+
+
 def test_make_auth_matches_the_host_key_binding() -> None:
     auth = _auth()
     assert (auth.key, auth.sid, auth.launch_id) == (bytes(range(32)), "sid-1", _LAUNCH)
@@ -295,6 +327,39 @@ async def test_terminate_closed_without_an_ack_is_unavailable() -> None:
         with pytest.raises(fs.FarSideError) as error:
             await client.terminate(_LOOPBACK, port, _auth(), _expected(port), timeout=2)
     assert error.value.code == "unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["launch", "generation", "mac"])
+async def test_a_bad_response_stays_rejected_when_the_peer_closes_straight_after(
+    fault: str,
+) -> None:
+    async with _server(_answer_then_close(fault)) as port:
+        expected = _expected(port, host_generation=_GENERATION)
+        result = await client.inspect(_LOOPBACK, port, _auth(), expected, timeout=2)
+        with pytest.raises(fs.FarSideError) as attach:
+            await client.open_attach(
+                _LOOPBACK, port, _auth(), expected, last_acked=0, timeout=2,
+            )
+        with pytest.raises(fs.FarSideError) as terminate:
+            await client.terminate(_LOOPBACK, port, _auth(), expected, timeout=2)
+    assert result == {"state": "rejected", "reason": "host-inspection-rejected"}
+    assert attach.value.code == terminate.value.code == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_a_close_after_a_verified_response_is_not_a_rejection() -> None:
+    async with _server(_answer_then_close("none")) as port:
+        expected = _expected(port, host_generation=_GENERATION)
+        result = await client.inspect(_LOOPBACK, port, _auth(), expected, timeout=2)
+        with pytest.raises(fs.FarSideError) as attach:
+            await client.open_attach(
+                _LOOPBACK, port, _auth(), expected, last_acked=0, timeout=2,
+            )
+        with pytest.raises(fs.FarSideError) as terminate:
+            await client.terminate(_LOOPBACK, port, _auth(), expected, timeout=2)
+    assert result == {"state": "unavailable", "reason": "host-inspection-unavailable"}
+    assert (attach.value.code, terminate.value.code) == ("refused", "unavailable")
 
 
 def test_terminate_waits_past_the_shutdown_deadline_and_ack_bound() -> None:

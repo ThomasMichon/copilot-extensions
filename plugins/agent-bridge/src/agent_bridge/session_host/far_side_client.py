@@ -99,6 +99,24 @@ _EXCHANGE_ERRORS = (
 )
 
 
+class _EofTrackingReader(asyncio.StreamReader):
+    """A reader that records whether a framed read ran into the peer's EOF.
+
+    A handshake that fails because its read reached EOF is a close; one that
+    fails on a frame it did receive is a verification failure, even if the
+    peer closes straight after sending it.
+    """
+
+    read_hit_eof = False
+
+    async def readexactly(self, n: int) -> bytes:
+        try:
+            return await super().readexactly(n)
+        except asyncio.IncompleteReadError:
+            self.read_hit_eof = True
+            raise
+
+
 async def _close(writer: asyncio.StreamWriter) -> None:
     writer.close()
     try:
@@ -113,13 +131,20 @@ async def _exchange(
     *, keep_open: Callable[[_T], bool] = lambda _result: False,
 ) -> _T:
     """Run ``body`` on a new connection under one deadline; close it unless kept."""
-    reader: asyncio.StreamReader | None = None
+    reader: _EofTrackingReader | None = None
     writer: asyncio.StreamWriter | None = None
     kept = False
 
     async def run() -> _T:
         nonlocal reader, writer
-        reader, writer = await asyncio.open_connection(connect_host, connect_port, limit=limit)
+        # asyncio.open_connection, with a reader that records an EOF read.
+        loop = asyncio.get_running_loop()
+        reader = _EofTrackingReader(limit=limit)
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await loop.create_connection(
+            lambda: protocol, connect_host, connect_port,
+        )
+        writer = asyncio.StreamWriter(transport, protocol, reader, loop)
         return await body(reader, writer)
 
     try:
@@ -128,9 +153,11 @@ async def _exchange(
         return result
     except _EXCHANGE_ERRORS as error:
         # A forward accepts locally and then closes when nothing answers at
-        # the far port, so a close mid-handshake reads as unavailable.
+        # the far port, so a handshake read that reaches EOF reads as
+        # unavailable. A frame that arrived and failed verification stays
+        # rejected, even when the peer closes straight after sending it.
         closed = isinstance(error, host_auth.HandshakeError) and (
-            reader is not None and reader.at_eof()
+            reader is not None and reader.read_hit_eof
         )
         raise FarSideError("unavailable" if closed else _failure(error)) from None
     finally:
