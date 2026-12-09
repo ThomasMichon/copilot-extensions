@@ -41,6 +41,7 @@ from .host_inventory import HostInventory, HostInventoryError, strict_index_host
 from .host_record import (
     HostIndexFenceError,
     HostRecord,
+    _create_root,
     _decode_record,
     _launch_posture_kept,
     _private_root,
@@ -109,13 +110,11 @@ class HostIndex(_IndexCache):
         """Only the creator of the host directory may seed an empty index.
 
         The directory is private to its owner (0700 on POSIX): a far-side v2
-        launch journals its launch secret in the index.
+        launch journals its launch secret in the index. Every directory
+        created here is durably published (:func:`.host_record._create_root`)
+        before the index is seeded.
         """
-        try:
-            directory.mkdir(mode=0o700, parents=True)
-        except FileExistsError:
-            if not directory.is_dir():
-                raise
+        if not _create_root(directory):
             return  # A missing index in an existing root is not known to be empty.
         index = cls(directory / "index.json", load=False)
         with index._locked_index(create_parent=False):

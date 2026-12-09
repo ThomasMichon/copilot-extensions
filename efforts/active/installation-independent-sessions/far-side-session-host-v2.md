@@ -1024,7 +1024,10 @@ adds tests that the secret never appears in `repr`, status JSON or log
 records, and that the index directory is 0700. Every rewrite of an index
 that holds a v2 record, or a row the writer cannot decode (it may be one),
 fsyncs the file and its directory and keeps the root private, whichever
-operation rewrites it, so a v1 write never weakens a v2 journal (I5).
+operation rewrites it, so a v1 write never weakens a v2 journal (I5). A
+reservation that creates the root, or any of its ancestors, first fsyncs
+the parent of each directory it created, deepest first, so the journal's
+directory entries are as durable as the journal itself.
 
 Until F3a adds these fields, F4a carries a v1 launch's `runtime_identity`
 in `HostRecord.extra`. The index does not type-check that entry, so each
@@ -1450,6 +1453,7 @@ declined.
 | 3.11 | F2b implementation notes: launch order in the child, the accepted options, the error contract and the early dispatch; every failure after the claim, from spawn and attestation through serving and the shutdown routine, ends in one bounded failure teardown that drains descendants and keeps the claim; every spawned process stays held by its process object until its wait completes, and drain kills are pidfd-pinned; the registration is published only before a shutdown routine starts, and a `SIGTERM` before the ready reply ends in the failure teardown; v2 is advertised only where `--launch-v2` is routed. | A.13 |
 | 3.12 | F3a-2 implementation notes: the launch intent is durable (file and directory fsync) and the index root private; reservation, launch, forward, handshake and advance outcomes, where everything after the intent is pending; a foreign claim or hint refuses the launch until F4b; the launch runs in a login shell with the secret on stdin; v2 records are hidden from every v1 reader; a failed or cancelled start leaves a journalled v2 Host to its journal (no stop, no v1 fence, never unsettled); the selector is not wired to new launches until F3a-3. | A.14 |
 | 3.13 | F3a-2 review fixes: the `launching` record carries the route to the Host, with its ports marked unknown, so a lost launch can be found; every holder a failed launch keeps is stopped to its end, and a cancellation is raised once after all of them settle; every index rewrite that carries a v2 or undecodable row is durable and private. Rows 14-1, 14-4 and 14-8 are revised to match. | A.15 |
+| 3.14 | F3a-2 second review fixes: a reservation that creates the index root publishes every directory it created; a holder's stop that a loop shutdown cut short is started again, so it ends even when the cleanup and its caller are both cancelled, while a stop that raises `CancelledError` itself is a failed stop, not a cancellation; a launch's own teardown stops every relay and then the forward, each to its end, before the bridge forgets them. | A.16 |
 
 ### A.11 Revision 3.9: F1b implementation
 
@@ -1518,3 +1522,11 @@ declined.
 | 15-2 | Every holder a failed or cancelled launch still has (the forward and each credential relay) is stopped by one routine: each stop runs to its end even if a cancellation lands, and every later stop still runs. A cancellation is raised once, after they all settle. An ordinary failure keeps its classification as the cancellation's cause; a cancelled launch raises its own cancellation, never a second one. This covers an optional relay's failed start, which used to suppress a cancellation and return success, and the cleanup after a relay or launch failure, which could abandon a stop part-way and report a cancellation as pending `relay`. The spawner's preparation relays use the same routine. | 6.1, 6.3 |
 | 15-3 | Every rewrite of an index that holds a v2 record or an undecodable row (which may be one) fsyncs the file and its directory and keeps the root private, as a v2 commit does. A v1 registration, removal or prune no longer replaces such an index without fsync, so a power loss cannot lose the journal or its secret. | 11 |
 | 15-4 | Not changed here: the v1 launch's own forward and relay cleanup in the spawner still suppresses a cancellation that lands during a stop. It is a separate follow-up; this revision changes the v2 launch and the spawner's shared preparation-relay cleanup only. | 6.1 |
+
+### A.16 Revision 3.14: F3a-2 second review fixes
+
+| # | Change | Sections |
+|---|---|---|
+| 16-1 | A reservation that creates the index root creates each missing ancestor too, and before the index is seeded it fsyncs the parent of every directory that was missing, deepest first, including one a concurrent provisioner created. A power loss after the far side runs therefore cannot drop the root's directory entry, and the journal and its secret with it. The root is still created 0700; an existing root is unchanged (row 14-1). | 11 |
+| 16-2 | Each holder's stop runs as its own task, and the caller holds a cancellation until that task ends. A loop shutdown cancels every task at once, the stop and its caller included. A stop it cuts short, or cancels before the stop began, is started again as a new task that this shutdown does not reach, at most three times in all. So the stop runs to its end, every later stop still runs, and only then is the cancellation raised (row 15-2). A cleanup that may not repeat once it has begun (`run_owned`) is still started again only if it had not begun. Only a cancellation that reached the caller counts. A shutdown cancels the caller as well, so a stop that ended cancelled while the caller was not cancelled raised `CancelledError` itself: that stop has failed. It is logged, is not started again, and is not reported as a cancellation, so the launch's own error (for example a pending identity cleanup) is kept. | 6.1, 6.3 |
+| 16-3 | A launch's own teardown (`SpawnedHost.aclose`) stops every relay and then the forward through the same routine, and raises a cancellation once, after they all settle. A rollback of a journalled v2 launch therefore stops every relay and the forward before it removes them from the bridge's maps and settles the launch as journaled. The same applies to every other caller: the abandon path of a registered launch, and the hosted launch's connection close. | 6.1, 10 |

@@ -14,7 +14,9 @@ A rollback's irreversible step (the pinned kill, a far-side stop) is the one
 that must not be skipped. Each graceful step before it (closing a socket or
 stream) is awaited with :func:`step_held`, so a cancellation landing there --
 including the one a loop shutdown delivers to every Task -- ends that step
-only, never the rollback. A step that must finish runs with :func:`run_held`.
+only, never the rollback. A step that must finish runs with :func:`run_held`;
+the stops of a launch's local holders (its relays and forward) run with
+:func:`settle_held`.
 """
 
 from __future__ import annotations
@@ -112,60 +114,79 @@ async def step_held(step: Callable[[], Awaitable[object]]) -> bool:
     return False
 
 
+# How many times a cancelled cleanup task is started again. Each new task is
+# cancelled only by another cancellation of every Task (a loop shutdown
+# cancels each Task it found once), so one more run is the norm.
+_ATTEMPTS = 3
+
+
 async def _held(
     step: Callable[[], Awaitable[_T]], *, rerun_begun: bool,
 ) -> tuple[asyncio.Future[_T], bool]:
     """Run ``step`` as its own task, holding a cancellation of the caller until it ends.
 
-    Returns ``step``'s settled outcome and whether a cancellation landed
-    meanwhile. A loop shutdown cancels every Task, this one too, and a Task
-    cancelled before its first step runs none of ``step``; the caller --
-    still running -- runs it then. With ``rerun_begun`` (an idempotent
-    ``step``) it also runs again a ``step`` the cancellation cut short.
+    Returns ``step``'s settled outcome and whether a cancellation reached the
+    caller meanwhile. A loop shutdown cancels every Task, this one too, and a
+    Task cancelled before its first step runs none of ``step``; the caller --
+    still running -- starts it again as a new task, which a cancellation of
+    the caller never reaches. With ``rerun_begun`` (an idempotent ``step``)
+    it also starts again a ``step`` the cancellation cut short. A new task
+    is started at most :data:`_ATTEMPTS` times in all. A ``step`` that ends
+    cancelled while no cancellation reached the caller raised
+    ``CancelledError`` itself (a shutdown cancels the caller as well), so
+    it is not started again.
     """
-    began = False
-
-    async def tracked() -> _T:
-        nonlocal began
-        began = True
-        return await step()
-
-    task = asyncio.ensure_future(tracked())
     interrupted = False
-    while not task.done():
-        try:
-            await asyncio.wait({task})
-        except asyncio.CancelledError:
-            interrupted = True
-    if not task.cancelled() or (began and not rerun_begun):
-        return task, interrupted
-    log.warning("Cleanup cancelled before it could finish; running it in its caller")
-    rerun: asyncio.Future[_T] = asyncio.get_running_loop().create_future()
-    try:
-        rerun.set_result(await step())
-    except asyncio.CancelledError:
-        interrupted = True
-        rerun.cancel()
-    except Exception as exc:
-        rerun.set_exception(exc)
-    return rerun, interrupted
+    for attempt in range(_ATTEMPTS):
+        began = False
+
+        async def tracked() -> _T:
+            nonlocal began
+            began = True
+            return await step()
+
+        task = asyncio.ensure_future(tracked())
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                interrupted = True
+        if not (task.cancelled() and interrupted) or (began and not rerun_begun):
+            break
+        if attempt + 1 < _ATTEMPTS:
+            log.warning("Cleanup cancelled before it could finish; starting it again")
+    else:
+        log.warning("Cleanup cancelled %d times; giving it up", _ATTEMPTS)
+    return task, interrupted
+
+
+def _settled(outcome: asyncio.Future[_T], interrupted: bool, what: str) -> tuple[_T | None, bool]:
+    """``outcome``'s result (``None`` when it failed) and whether the caller was cancelled.
+
+    Only a cancellation that reached the caller is reported. A step that
+    ended cancelled without one raised ``CancelledError`` itself: it failed,
+    and is logged like any other failure.
+    """
+    if outcome.cancelled():
+        if not interrupted:
+            log.warning("%s failed: it raised CancelledError itself", what)
+        return None, interrupted
+    if outcome.exception() is not None:
+        log.warning("%s failed: %s", what, outcome.exception())
+        return None, interrupted
+    return outcome.result(), interrupted
 
 
 async def run_held(step: Callable[[], Awaitable[_T]], what: str) -> tuple[_T | None, bool]:
     """Run an idempotent irreversible ``step`` to its end; (its result, cancelled).
 
     A cancellation of the caller is held until ``step`` ends; a ``step`` a
-    loop shutdown cancelled as well runs again in the caller (:func:`_held`),
-    where a repeat only re-proves its outcome. A failure yields ``None`` and
-    is logged.
+    loop shutdown cancelled as well is started again (:func:`_held`), where
+    a repeat only re-proves its outcome. A failure yields ``None`` and is
+    logged (:func:`_settled`).
     """
     outcome, interrupted = await _held(step, rerun_begun=True)
-    if outcome.cancelled():
-        return None, True
-    if outcome.exception() is not None:
-        log.warning("%s failed: %s", what, outcome.exception())
-        return None, interrupted
-    return outcome.result(), interrupted
+    return _settled(outcome, interrupted, what)
 
 
 async def run_owned(cleanup: Callable[[], Awaitable[object]], what: str) -> bool:
@@ -175,28 +196,28 @@ async def run_owned(cleanup: Callable[[], Awaitable[object]], what: str) -> bool
     cleanup midway: it is held until the cleanup ends (each of its steps
     bounds itself and holds a cancellation landing in it, :func:`step_held`)
     and reported for the caller to re-raise. A cleanup task a loop shutdown
-    cancelled before it began runs in this caller instead (:func:`_held`).
-    A failure is logged.
+    cancelled before it began is started again (:func:`_held`). A failure
+    is logged (:func:`_settled`).
     """
     outcome, interrupted = await _held(cleanup, rerun_begun=False)
-    if outcome.cancelled():
-        return True
-    if outcome.exception() is not None:
-        log.warning("%s failed: %s", what, outcome.exception())
-    return interrupted
+    return _settled(outcome, interrupted, what)[1]
 
 
 async def settle_held(stops: Iterable[Callable[[], Awaitable[object]]], what: str) -> bool:
     """Run each holder's ``stop`` to its end, in order; whether a cancellation landed.
 
     For a launch that fails while it holds several handles (a forward, its
-    relays). Each ``stop`` runs with :func:`run_owned`: a cancellation is
-    held until that stop ends, and every later stop still runs. The caller
-    re-raises a cancellation once, after all of them have settled.
+    relays). Each ``stop`` is idempotent and runs as :func:`run_held` does:
+    a cancellation of the caller is held until that stop ends, a stop a loop
+    shutdown cut short is started again, and every later stop still runs.
+    The caller re-raises a cancellation once, after all of them have
+    settled. A failed stop is logged, one that raised ``CancelledError``
+    itself included: that is not a cancellation of the caller.
     """
     interrupted = False
     for stop in stops:
-        interrupted = await run_owned(stop, what) or interrupted
+        outcome, cut = await _held(stop, rerun_begun=True)
+        interrupted = _settled(outcome, cut, what)[1] or interrupted
     return interrupted
 
 

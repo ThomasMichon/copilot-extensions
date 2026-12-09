@@ -165,13 +165,15 @@ class SpawnedHost:
             await self._refresh()
 
     async def aclose(self) -> None:
-        """Best-effort teardown of owned forwards."""
-        for relay in _as_list(self.relay):
-            with contextlib.suppress(Exception):
-                await relay.stop()
+        """Stop every relay, then the forward, each to its end.
+
+        A cancellation is re-raised once, after every stop settles.
+        """
+        stops = [relay.stop for relay in _as_list(self.relay)]
         if self.forward is not None:
-            with contextlib.suppress(Exception):
-                await self.forward.cancel()
+            stops.append(self.forward.cancel)
+        if await settle_held(stops, "Session Host forward cleanup"):
+            raise asyncio.CancelledError
 
 
 @runtime_checkable

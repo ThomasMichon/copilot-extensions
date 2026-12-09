@@ -307,3 +307,37 @@ def _private_root(directory: Path) -> None:
         if info.st_uid != os.geteuid():
             raise PermissionError("Session Host index root is not private")
         os.chmod(directory, stat.S_IMODE(info.st_mode) & 0o700)
+
+
+def _create_root(directory: Path) -> bool:
+    """Create the index root (0700) and its missing ancestors; whether this call made the root.
+
+    Each directory that was missing is published before this returns -- its
+    parent fsynced, deepest first, one a concurrent provisioner made too --
+    so a power loss cannot drop the root, and a launch journalled in it,
+    after the far side ran (design I5). An existing root is left as it is.
+    """
+    missing: list[Path] = []
+    path = directory
+    while not path.is_dir():
+        if os.path.lexists(path) or path.parent == path:
+            raise NotADirectoryError("Session Host index root is not a directory")
+        missing.append(path)
+        path = path.parent
+    created = False
+    for path in reversed(missing):
+        try:
+            os.mkdir(path, 0o700 if path == directory else 0o777)
+        except FileExistsError:
+            if not path.is_dir():
+                raise
+        else:
+            created = created or path == directory
+    if os.name == "posix":
+        for path in missing:
+            parent_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    return created

@@ -182,6 +182,38 @@ def test_reserve_provisions_a_private_root_and_journals_durably(
     assert _rows(index)["s1"]["launch_secret"] == _SECRET
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory sync")
+def test_a_first_reservation_publishes_every_directory_it_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4854306582: each new directory's entry is synced, deepest first, before the journal."""
+    root = tmp_path / "a" / "b" / "hosts"
+    index = HostIndex(root / "index.json")
+    synced: list[tuple[int, int]] = []
+    fsync = os.fsync
+
+    def spy(fd: int) -> None:
+        info = os.fstat(fd)
+        synced.append((info.st_dev, info.st_ino))
+        fsync(fd)
+
+    def ident(path: Path) -> tuple[int, int]:
+        info = path.stat()
+        return info.st_dev, info.st_ino
+
+    monkeypatch.setattr(os, "fsync", spy)
+    index.reserve_launch(_launching())
+    parents = [ident(root.parent), ident(tmp_path / "a"), ident(tmp_path)]
+    assert synced[:3] == parents  # Before the lock, the seed or the journal.
+    assert synced[-2:] == [ident(index._path), ident(root)]
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+
+    synced.clear()  # The root exists now: no directory above it is synced again.
+    index.reserve_launch(_launching("s2"))
+    assert not set(parents) & set(synced)
+    assert synced[-2:] == [ident(index._path), ident(root)]
+
+
 def test_a_reservation_tightens_an_existing_root(tmp_path: Path) -> None:
     if os.name != "posix":
         pytest.skip("POSIX permissions")
