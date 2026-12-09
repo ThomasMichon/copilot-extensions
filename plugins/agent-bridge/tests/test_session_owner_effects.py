@@ -17,6 +17,7 @@ from agent_bridge.session_owner.messages import (
     EventKind,
     Generations,
     Message,
+    OwnerGone,
 )
 from agent_bridge.session_owner.owner import OWNER_FAILED, STOPPING, SessionOwner
 
@@ -167,6 +168,51 @@ async def test_an_outcome_that_cannot_become_an_event_fails_the_owner() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_outcome_that_cannot_become_an_event_fails_the_owner_during_a_step() -> None:
+    failures: list[BaseException] = []
+    effect_gate, step_gate, entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cancelled: list[bool] = []
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: EffectOutcome) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), gens=GENS, to_event=broken)
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await step_gate.wait()  # never set: only the owner's failure ends this step
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    owner = SessionOwner(
+        "s", step=Script(start=launch, submit=submit), at_rest=never_at_rest,
+        on_failure=lambda o, exc: failures.append(exc),
+    )
+    owner.start()
+    await reply_of(owner.enqueue(Command(K.START)))
+    running = owner.enqueue(Command(K.SUBMIT))
+    queued = owner.enqueue(Command(K.INSPECT))
+    await entered.wait()
+    effect_gate.set()
+
+    with pytest.raises(KeyError):
+        await asyncio.wait_for(task_of(owner), 5)
+    assert owner.exited == OWNER_FAILED
+    assert len(failures) == 1
+    for envelope in (running, queued):
+        with pytest.raises(OwnerGone) as gone:
+            await reply_of(envelope)
+        assert gone.value.reason == OWNER_FAILED
+    await until(lambda: cancelled == [True])
+
+
+@pytest.mark.asyncio
 async def test_an_outcome_that_cannot_become_an_event_after_exit_is_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -279,6 +325,30 @@ async def test_a_step_that_outlives_its_preemption_enters_no_further_region() ->
         await reply_of(running)
     await reply_of(stop)
     assert "second region" not in trace
+
+
+@pytest.mark.asyncio
+async def test_a_preempted_step_that_absorbs_the_cancellation_is_still_stopping() -> None:
+    entered = asyncio.Event()
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        try:
+            with owner.preemptible():
+                entered.set()
+                await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # The single region's cancellation is absorbed; the step returns normally.
+            return "carried on"
+
+    owner = SessionOwner("s", step=Script(submit=submit))
+    owner.start()
+    running = owner.enqueue(Command(K.SUBMIT))
+    await entered.wait()
+    stop = owner.enqueue(Command(K.STOP))
+
+    with pytest.raises(CommandRefused, match=STOPPING):
+        await reply_of(running)
+    await reply_of(stop)
 
 
 @pytest.mark.asyncio

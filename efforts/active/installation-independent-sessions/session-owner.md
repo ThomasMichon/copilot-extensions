@@ -919,8 +919,9 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   `on_failure` inside its own task, then closes. Marking the session `FAILED`
   is the callback's job, which R3b supplies. An owner cancelled before its
   first step is closed by its task's done-callback. An effect outcome that
-  can't become an event fails a live owner; after the owner has exited, or
-  behind an earlier such failure, it is logged.
+  can't become an event fails a live owner at once, even while a step runs:
+  that step's reply fails with "owner failed" and the step is cancelled. After
+  the owner has exited, or behind an earlier such failure, it is logged.
 - **Cancelled steps.** A cancelled command step settles its reply as
   cancelled, and the owner carries on. A cancelled event step fails the owner,
   because an event has no caller to report to.
@@ -941,7 +942,8 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   Shutdown queued while the region runs cancels it; one queued before the
   region is entered makes it refuse to start. Either way the command is refused
   with "stopping". A step that outlives the cancellation (Python 3.11's
-  `asyncio.wait_for` can absorb one) enters no further region. Other command
+  `asyncio.wait_for` can absorb one) enters no further region, and its reply
+  is still "stopping" if it then returns normally. Other command
   kinds, and code outside a region, are never cancelled.
 - **The write check** (`owner_write_check`) admits a write from the running
   step, a task the step created, or the owner's effects. R3a provides it, and

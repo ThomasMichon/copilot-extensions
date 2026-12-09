@@ -11,13 +11,16 @@ directly; a command it sends its own owner fails loudly with
 Replies. A command's step result, or its exception, settles its reply. A
 command a sweep superseded (:mod:`.inbox`) is refused with "stopping" and no
 step runs. An event has no reply, and an event step that raises fails the
-owner: the owner has lost an outcome, so it can no longer trust its state.
+owner: the owner has lost an outcome, so it can no longer trust its state. So
+does an effect outcome that cannot become an event, at once, even while a step
+runs; that step is cancelled.
 
 Preemption. A sweeping command enqueued while a Start, Submit, Resync or
 Resume step runs cancels that step if it is inside a :meth:`preemptible`
 region, the parts of a handler whose cancellation cleanup is safe; otherwise
 the step's next region refuses to start. Either way its caller gets
-"stopping". Interrupt never preempts.
+"stopping", also when a cancelled step absorbs the cancellation and returns.
+Interrupt never preempts.
 
 Exit. An owner at rest -- no running step, an empty inbox, no effects, and a
 session the ``at_rest`` predicate calls settled -- retires: it closes its
@@ -131,6 +134,7 @@ class SessionOwner:
         self._task: asyncio.Task[None] | None = None
         self._running: _Running | None = None
         self._crash: BaseException | None = None
+        self._crashed: asyncio.Future[None] | None = None
         self._shutdown = False
         self._exited: str | None = None
         self._last_latency: float | None = None
@@ -155,6 +159,7 @@ class SessionOwner:
         if self._task is not None:
             raise RuntimeError(f"owner for {self.session_id} already started")
         self._loop = asyncio.get_running_loop()
+        self._crashed = self._loop.create_future()
         self._on_exit = on_exit
         self._task = contextvars.Context().run(
             self._loop.create_task, self._run(), name=f"session-owner:{self.session_id}",
@@ -259,6 +264,8 @@ class SessionOwner:
         if self._exited is None and self._crash is None:
             self._crash = error  # _run raises and reports it
             self._inbox.poke()
+            if self._crashed is not None and not self._crashed.done():
+                self._crashed.set_result(None)  # wakes a _dispatch held by a running step
             return
         # The owner has exited, or is already failing on an earlier crash.
         logger.error(
@@ -318,11 +325,19 @@ class SessionOwner:
             name=f"session-step:{self.session_id}:{message.kind.value}",
         )
         self._running = running = _Running(envelope, task, started)
+        waiters: set[asyncio.Future[Any]] = {task}
+        if self._crashed is not None:
+            waiters.add(self._crashed)
         try:
-            await asyncio.wait({task})
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             task.cancel()
             raise
+        if not task.done():
+            # An effect's outcome could not become an event: the owner fails now
+            # rather than when the step ends. _close settles the step's reply and
+            # cancels the step.
+            raise self._crash or RuntimeError(f"owner for {self.session_id} woke without a crash")
         self._running = None
         if isinstance(message, Command) and message.kind is CommandKind.SHUTDOWN:
             self._shutdown = True
@@ -361,6 +376,10 @@ class SessionOwner:
             if not isinstance(error, Exception):
                 raise error
             return f"error: {type(error).__name__}"
+        if running.preempted:
+            # The step absorbed its preemption (asyncio.wait_for can) and returned.
+            envelope.settle(error=CommandRefused(STOPPING))
+            return "preempted"
         envelope.settle(task.result())
         return "done"
 
