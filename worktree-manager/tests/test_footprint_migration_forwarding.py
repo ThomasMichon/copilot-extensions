@@ -193,6 +193,10 @@ class ActivatingSteps(StagingSteps):
                               states.migration_dir(self.home, context.migration_id) / "launchers")
             for door in services.launcher_files(self.home, ["agent-worktrees"]):
                 door.write_bytes(GENERIC)
+            # Activation writes every launcher variant, recorded or not.
+            for name in ("agent-worktrees", "agent-worktrees.sh", "agent-worktrees.ps1",
+                         "agent-worktrees.cmd"):
+                (services.bin_dir(self.home) / name).write_bytes(GENERIC)
         return result
 
 
@@ -215,6 +219,8 @@ def test_an_applied_footprint_stays_rollbackable_through_its_front_doors(home: P
     assert applied["outcome"] == "applied", applied
     installed = {name: (services.bin_dir(home) / name).read_bytes() for name in legacy}
     assert set(installed.values()) == {GENERIC}
+    activated = services.bin_dir(home) / "agent-worktrees.sh"
+    assert activated.read_bytes() == GENERIC
 
     plan = migration.plan(home, ActivatingSteps(home))
     assert not [r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware"], plan
@@ -224,6 +230,8 @@ def test_an_applied_footprint_stays_rollbackable_through_its_front_doors(home: P
     def enumerate_processes() -> list[processes.ProcessInfo]:
         if follow.fence_active(home):
             fenced.append({name: (services.bin_dir(home) / name).read_bytes() for name in legacy})
+            # An activation-only variant would bypass the fence; it is moved aside.
+            assert not activated.exists()
         return []
 
     result = run(migration.rollback, home, ActivatingSteps(home), enumerator=enumerate_processes)
@@ -232,6 +240,7 @@ def test_an_applied_footprint_stays_rollbackable_through_its_front_doors(home: P
     # Every CLI call during the copy back goes through a door that waits at the fence.
     assert fenced and all(doors == legacy for doors in fenced)
     assert sorted(_step(result, "front-doors")["result"]["published"]) == sorted(legacy)
+    assert _step(result, "front-doors")["result"]["removed"] == ["agent-worktrees.sh"]
     folder = home / ".copilot-extensions" / "footprint-migration" / result["migrationId"]
     record = json.loads((folder / forwarding.FRONT_DOOR_RECORD).read_text(encoding="utf-8"))
     assert {Path(entry["backup"]).read_bytes() for entry in record["entries"]} == {GENERIC}

@@ -263,6 +263,9 @@ FRONT_DOORS = (("agent-worktrees", b"AW_FENCED"), ("agent-worktrees.ps1", b"AwFe
 # A rollback also puts the recorded .cmd back: the app footprint's .cmd runs its
 # slot directly, while the legacy one runs the fence-aware .ps1 beside it.
 _PUBLISHED = {**{name: marker for name, marker in FRONT_DOORS}, "agent-worktrees.cmd": b""}
+# Every launcher an app-footprint activation writes; one the apply did not
+# record has no fence-aware legacy counterpart and is moved aside instead.
+_ACTIVATED = ("agent-worktrees", "agent-worktrees.sh", "agent-worktrees.ps1", "agent-worktrees.cmd")
 FRONT_DOOR_RECORD = "front-doors.json"
 
 
@@ -306,9 +309,8 @@ def front_door_refusals(home: Path, applied_id: str | None = None) -> list[dict[
                     stale.append(str(services.bin_dir(home) / name))
         except (OSError, ValueError, KeyError) as error:
             stale = [f"{_launchers(home, applied_id)}: {type(error).__name__}: {error}"]
-    for name, marker in FRONT_DOORS:
-        if name.casefold() in published:
-            continue
+    # With recorded doors, every installed variant is replaced or moved aside.
+    for name, marker in [] if published else FRONT_DOORS:
         path = home / ".local" / "bin" / name
         try:
             data = path.read_bytes()
@@ -336,25 +338,41 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
     which wait at the fence and otherwise run the selected footprint. The
     replaced doors are kept in the rollback's folder; its switch installs the
     same legacy launchers anyway, and a stopped rollback leaves doors that
-    still forward to the selected footprint.
+    still forward to the selected footprint. A launcher activation wrote that
+    the apply never recorded (such as ``agent-worktrees.sh``) has no fence-aware
+    counterpart, so it is moved aside with the same backup.
     """
     folder = states.migration_dir(home, migration_id)
     entries: list[dict[str, Any]] = []
     pending: list[tuple[Path, bytes, dict[str, Any]]] = []
-    for row, data in _recorded_front_doors(home, applied_id):
-        if _PUBLISHED[str(row["name"]).casefold()] not in data:
-            raise ForwardingError("front-door-not-fence-aware", str(row["name"]))
-        target = services.bin_dir(home) / str(row["name"])
-        entry: dict[str, Any] = {"name": row["name"], "path": str(target)}
-        try:
-            previous = target.read_bytes()
-        except FileNotFoundError:
-            previous = None
-        if previous is not None:
-            backup = folder / "front-doors" / str(row["name"])
+    removed: list[Path] = []
+
+    def keep(name: str) -> dict[str, Any]:
+        target = services.bin_dir(home) / name
+        entry: dict[str, Any] = {"name": name, "path": str(target)}
+        if target.is_symlink():
+            entry["link"] = os.readlink(target)
+        else:
+            try:
+                previous = target.read_bytes()
+            except FileNotFoundError:
+                return entry
+            backup = folder / "front-doors" / name
             copying.write_private(backup, previous)
             entry.update(previous=hashlib.sha256(previous).hexdigest(), backup=str(backup))
+        entry["present"] = True
+        return entry
+
+    doors = _recorded_front_doors(home, applied_id)
+    for row, data in doors:
+        if _PUBLISHED[str(row["name"]).casefold()] not in data:
+            raise ForwardingError("front-door-not-fence-aware", str(row["name"]))
+    recorded = {str(row["name"]).casefold() for row, _data in doors}
+    for row, data in doors:
+        target = services.bin_dir(home) / str(row["name"])
+        entry = keep(str(row["name"]))
         entries.append(entry)
+        previous = None if "backup" not in entry else Path(entry["backup"]).read_bytes()
         if "link" in row:
             if not (target.is_symlink() and os.readlink(target) == str(row["link"])):
                 pending.append((target, b"", row))
@@ -362,6 +380,12 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
             pending.append((target, data, row))
     if not entries:
         return {"published": []}
+    for name in _ACTIVATED:
+        target = services.bin_dir(home) / name
+        if name.casefold() in recorded or not (target.is_symlink() or target.exists()):
+            continue
+        entries.append({**keep(name), "removed": True})
+        removed.append(target)
     # Journaled before anything is replaced.
     record = {"schema": SCHEMA, "version": 1, "source": applied_id, "entries": entries}
     copying.write_json_private(folder / FRONT_DOOR_RECORD, record)
@@ -378,4 +402,9 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
         _replace(target, data)
         if os.name != "nt" and "mode" in row:
             os.chmod(target, int(row["mode"]))
-    return {"published": [str(target.name) for target, _, _ in pending]}
+    for target in removed:
+        target.unlink()
+    return {
+        "published": [str(target.name) for target, _, _ in pending],
+        "removed": [target.name for target in removed],
+    }

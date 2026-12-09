@@ -1,6 +1,7 @@
 """footprint migrate: what the state map covers, and how files are copied and reconciled."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -78,6 +79,9 @@ def test_service_runtime_markers_stay_with_the_footprint_that_wrote_them(home: P
         write(bridge / name, "7004\n")
     write(home / ".agent-mcp" / "serve.sock.endpoint", "pipe\n")
     write(home / ".demo" / "active.json", '{"project": 1}\n')
+    # Only an application root's entries are runtime; nested and project files move.
+    write(bridge / "config.d" / ".ensure-policy.yaml", "nested: 1\n")
+    write(home / ".demo" / ".ensure-settings.json", '{"project": 2}\n')
 
     result = run(migration.apply, home, FakeSteps(home))
 
@@ -89,6 +93,35 @@ def test_service_runtime_markers_stay_with_the_footprint_that_wrote_them(home: P
     assert not (apps / "agent-mcp" / "serve.sock.endpoint").exists()
     project = home / ".copilot-extensions" / "repos" / "demo" / "active.json"
     assert project.read_text(encoding="utf-8") == '{"project": 1}\n'
+    nested = apps / "agent-bridge" / "config.d" / ".ensure-policy.yaml"
+    assert nested.read_text(encoding="utf-8") == "nested: 1\n"
+    assert (project.parent / ".ensure-settings.json").read_text(encoding="utf-8") == '{"project": 2}\n'
+
+
+def test_rollback_never_copies_back_a_runtime_marker_an_earlier_apply_recorded(
+    home: Path,
+) -> None:
+    legacy_profile(home)
+    write(home / ".agent-bridge" / "relay-port", "50227\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    # An apply journaled before the marker was excluded recorded it as copied.
+    marker = _apps(home) / "agent-bridge" / "relay-port"
+    write(marker, "50227\n")
+    journal = states.migration_dir(home, applied["migrationId"]) / "journal.json"
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    record["entries"].append({
+        "source": str(home / ".agent-bridge" / "relay-port"), "target": str(marker),
+        "kind": "file", "sha256Before": copying.sha256(marker), "sha256After": copying.sha256(marker),
+    })
+    journal.write_text(json.dumps(record), encoding="utf-8")
+    # The incoming bridge rewrote its own port during the soak.
+    write(marker, "51095\n")
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert (home / ".agent-bridge" / "relay-port").read_text(encoding="utf-8") == "50227\n"
 
 
 def test_rollback_carries_back_a_project_registered_during_the_soak(home: Path) -> None:
