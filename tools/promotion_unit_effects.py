@@ -117,64 +117,52 @@ class UnitRun(CoveragePlugin):
         self.call_node: str | None = None
         self._os_open = os.open
         self._open_state = _OpenPaths()
-        self._is_win = sys.platform == "win32"
+        # Byte-exact POSIX path semantics allow lexical temp fast paths only on Linux;
+        # Windows and macOS retain full canonical resolution on every audited path.
         self._temp_disjoint = (
-            not self.temporary.is_relative_to(self.root)
+            sys.platform == "linux"
+            and not self.temporary.is_relative_to(self.root)
             and not self.root.is_relative_to(self.temporary)
         )
         temp_str = str(self.temporary)
-        temp_norm = os.path.normcase(temp_str)
-        self._temp_raw_prefix = temp_str if temp_str.endswith(os.sep) else temp_str + os.sep
-        self._temp_norm_prefix = temp_norm if temp_norm.endswith(os.sep) else temp_norm + os.sep
-        self._pytest_norm_prefix = self._temp_norm_prefix + "pytest" + os.sep
+        self._temp_raw_prefix = temp_str if temp_str.endswith("/") else temp_str + "/"
+        self._pytest_prefix = self._temp_raw_prefix + "pytest/"
         self._global_temp_symlink = False
         self._symlink_buckets: set[str] = set()
         self._verified_root_reads: set[str] = set()
 
-    def _temp_bucket(self, norm: str) -> str | None:
-        if norm.startswith(self._pytest_norm_prefix):
-            rest = norm[len(self._pytest_norm_prefix):]
+    def _temp_bucket(self, path_str: str) -> str | None:
+        if path_str.startswith(self._pytest_prefix):
+            rest = path_str[len(self._pytest_prefix):]
             if not rest:
                 return None
-            sep_index = rest.find(os.sep)
+            sep_index = rest.find("/")
             bucket = rest[:sep_index] if sep_index != -1 else rest
             return f"pytest:{bucket}" if bucket else None
-        if norm.startswith(self._temp_norm_prefix):
-            rest = norm[len(self._temp_norm_prefix):]
-            sep_index = rest.find(os.sep)
+        if path_str.startswith(self._temp_raw_prefix):
+            rest = path_str[len(self._temp_raw_prefix):]
+            sep_index = rest.find("/")
             if sep_index > 0:
                 return "sub:" + rest[:sep_index]
         return None
 
     def _fast_in_temp(self, name: str) -> bool:
-        if not self._temp_disjoint or self._global_temp_symlink:
-            return False
-        candidate = name.replace("/", "\\") if self._is_win else name
-        sep = os.sep
         if (
-            ".." in candidate
-            or (sep + sep) in candidate
-            or (sep + "." + sep) in candidate
-            or candidate.endswith(sep + ".")
+            not self._temp_disjoint or self._global_temp_symlink
+            or not name.startswith(self._temp_raw_prefix)
+            or ".." in name or "//" in name or "/./" in name or name.endswith("/.")
+            or "\x00" in name
         ):
             return False
-        if candidate.startswith(self._temp_raw_prefix):
-            if not self._symlink_buckets:
-                return True
-            norm = os.path.normcase(candidate) if self._is_win else candidate
-            bucket = self._temp_bucket(norm)
-            return bucket is not None and bucket not in self._symlink_buckets
-        if self._is_win:
-            norm = os.path.normcase(candidate)
-            if norm.startswith(self._temp_norm_prefix):
-                if not self._symlink_buckets:
-                    return True
-                bucket = self._temp_bucket(norm)
-                return bucket is not None and bucket not in self._symlink_buckets
-        return False
+        if not self._symlink_buckets:
+            return True
+        bucket = self._temp_bucket(name)
+        return bucket is not None and bucket not in self._symlink_buckets
 
     def _mark_temp_symlink(self, destination: Path) -> None:
-        bucket = self._temp_bucket(os.path.normcase(str(destination)))
+        if not self._temp_disjoint:
+            return
+        bucket = self._temp_bucket(str(destination))
         if bucket:
             self._symlink_buckets.add(bucket)
         else:

@@ -338,7 +338,29 @@ def test_dynamic_context_disables_switching_once_call_starts_and_on_makereport(t
     assert asking.should_start_context is None
 
 
-def test_disjoint_temporary_fast_path_preserves_symlink_rename_git_and_read_boundaries(tmp_path: Path) -> None:
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_non_linux_platforms_disable_lexical_audit_fast_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    root = tmp_path / "repo"
+    temporary = tmp_path / "temp"
+    root.mkdir()
+    temporary.mkdir()
+    admitted = root / "module.py"
+    admitted.write_text("VALUE = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "platform", platform)
+    run = UnitRun(Mock(), root, {"module.py": "a" * 64}, temporary)
+    run.active = True
+    assert run._temp_disjoint is False
+    assert run._fast_in_temp(str(temporary / "pytest" / "test_a0" / "data.txt")) is False
+    run.audit("open", (str(admitted.resolve()), "r", 0))
+    assert run._verified_root_reads == set()
+
+
+def test_disjoint_temporary_fast_path_preserves_symlink_rename_git_and_read_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = tmp_path / "repo"
     temporary = tmp_path / "temp"
     root.mkdir()
@@ -348,67 +370,68 @@ def test_disjoint_temporary_fast_path_preserves_symlink_rename_git_and_read_boun
     unadmitted = root / "other.py"
     unadmitted.write_text("VALUE = 2\n", encoding="utf-8")
 
+    monkeypatch.setattr(sys, "platform", "linux")
     run = UnitRun(Mock(), root, {"module.py": "a" * 64}, temporary)
     run.active = True
     assert run._temp_disjoint is True
 
-    bucket_a = temporary / "pytest" / "test_a0"
-    bucket_b = temporary / "pytest" / "test_b0"
-    sub_a = temporary / "tmp_sub_a"
-    run.audit("os.mkdir", (str(bucket_a), 0o777, -1))
-    run.audit("open", (str(bucket_a / "data.txt"), "w", 0))
+    temp_prefix = run._temp_raw_prefix
+    bucket_a = f"{temp_prefix}pytest/test_a0"
+    bucket_b = f"{temp_prefix}pytest/test_b0"
+    sub_a = f"{temp_prefix}tmp_sub_a"
+    run.audit("os.mkdir", (bucket_a, 0o777, -1))
+    run.audit("open", (f"{bucket_a}/data.txt", "w", 0))
 
     with pytest.raises(UnitEvidenceError, match="Git storage"):
-        run.audit("open", (str(bucket_a / ".git" / "config"), "r", 0))
+        run.audit("open", (f"{bucket_a}/.git/config", "r", 0))
     with pytest.raises(UnitEvidenceError, match="write outside"):
-        run.audit("open", (str(bucket_a / ".." / ".." / ".." / "escape.txt"), "w", 0))
+        run.audit("open", (f"{bucket_a}/../../../escape.txt", "w", 0))
     with pytest.raises(UnitEvidenceError, match="unattributable Python bytecode"):
-        run.audit("open", (str(bucket_a / "bad.pyc"), "r", 0))
+        run.audit("open", (f"{bucket_a}/bad.pyc", "r", 0))
 
     # Symlink in bucket_a or sub_a taints only that bucket, not unrelated buckets or global state.
-    run.audit("os.symlink", ("target", str(bucket_a / "link"), -1))
-    assert "pytest:test_a0" in run._symlink_buckets
-    assert "pytest:test_b0" not in run._symlink_buckets
-    assert run._global_temp_symlink is False
+    run.audit("os.symlink", ("target", f"{bucket_a}/link", -1))
+    if os.name == "posix":
+        assert "pytest:test_a0" in run._symlink_buckets
+        assert "pytest:test_b0" not in run._symlink_buckets
+        assert run._global_temp_symlink is False
 
-    run.audit("os.symlink", ("target", str(sub_a / "link"), -1))
-    assert "sub:tmp_sub_a" in run._symlink_buckets
-    assert run._global_temp_symlink is False
+        run.audit("os.symlink", ("target", f"{sub_a}/link", -1))
+        assert "sub:tmp_sub_a" in run._symlink_buckets
+        assert run._global_temp_symlink is False
 
-    # Renaming from a clean bucket does not taint destination or global state.
-    run.audit("os.rename", (str(bucket_b / "clean_src"), str(temporary / "pytest" / "test_c0" / "dst"), -1, -1))
-    assert "pytest:test_c0" not in run._symlink_buckets
-    assert run._global_temp_symlink is False
+        # Renaming from a clean bucket does not taint destination or global state.
+        run.audit("os.rename", (f"{bucket_b}/clean_src", f"{temp_prefix}pytest/test_c0/dst", -1, -1))
+        assert "pytest:test_c0" not in run._symlink_buckets
+        assert run._global_temp_symlink is False
 
-    # Renaming from a symlinked bucket taints the destination bucket without flipping global state.
-    run.audit("os.rename", (str(bucket_a / "dir"), str(bucket_b / "moved"), -1, -1))
-    assert "pytest:test_b0" in run._symlink_buckets
-    assert run._global_temp_symlink is False
+        # Renaming from a symlinked bucket taints the destination bucket without flipping global state.
+        run.audit("os.rename", (f"{bucket_a}/dir", f"{bucket_b}/moved", -1, -1))
+        assert "pytest:test_b0" in run._symlink_buckets
+        assert run._global_temp_symlink is False
 
-    # Hard-linking into another bucket conservatively taints the destination bucket as well.
-    bucket_d = temporary / "pytest" / "test_d0"
-    run.audit("os.link", (str(bucket_a / "link"), str(bucket_d / "copied_link"), -1, -1))
-    assert "pytest:test_d0" in run._symlink_buckets
-    assert run._global_temp_symlink is False
+        # Hard-linking into another bucket conservatively taints the destination bucket as well.
+        run.audit("os.link", (f"{bucket_a}/link", f"{temp_prefix}pytest/test_d0/copied_link", -1, -1))
+        assert "pytest:test_d0" in run._symlink_buckets
+        assert run._global_temp_symlink is False
+    else:
+        run._global_temp_symlink = False
+        run._symlink_buckets.add("pytest:test_a0")
 
-    # Dot segments and repeated/mixed separators must fall back to canonical resolution.
-    sep = os.sep
-    assert run._temp_bucket(os.path.normcase(f"{temporary}{sep}pytest{sep}")) is None
-    assert run._fast_in_temp(f"{temporary}{sep}pytest{sep}.{sep}test_a0{sep}link{sep}config") is False
-    assert run._fast_in_temp(f"{temporary}{sep}pytest{sep}{sep}test_a0{sep}link{sep}config") is False
-    assert run._fast_in_temp(f"{temporary}/pytest/./test_a0/link/config") is False
-    assert run._fast_in_temp(f"{temporary}/pytest//test_a0/link/config") is False
-    if sys.platform == "win32":
-        assert run._fast_in_temp(f"{temporary}\\pytest\\/test_a0\\link\\config") is False
-        assert run._fast_in_temp(f"{temporary}\\pytest/\\test_a0\\link\\config") is False
+    # Dot segments, repeated separators, and empty parent remainders must fall back to canonical resolution.
+    assert run._temp_bucket(f"{temp_prefix}pytest/") is None
+    assert run._fast_in_temp(f"{temp_prefix}pytest/./test_a0/link/config") is False
+    assert run._fast_in_temp(f"{temp_prefix}pytest//test_a0/link/config") is False
+    assert run._fast_in_temp(f"{temp_prefix}pytest/test_a0/.") is False
+    assert run._fast_in_temp(f"{temp_prefix}pytest/test_b0/data.txt") is (os.name != "posix")
 
     # Renaming the parent pytest/ directory propagates descendant symlink taint conservatively.
-    run.audit("os.rename", (f"{temporary}{sep}pytest{sep}", str(temporary / "moved"), -1, -1))
+    run.audit("os.rename", (f"{temp_prefix}pytest/", f"{temp_prefix}moved", -1, -1))
     assert run._global_temp_symlink is True
-    assert run._fast_in_temp(str(temporary / "moved" / "test_a0" / "file.txt")) is False
+    assert run._fast_in_temp(f"{temp_prefix}moved/test_a0/file.txt") is False
 
     # Non-canonical spelling traversing temporary storage must never enter _verified_root_reads.
-    noncanonical_admitted = str(bucket_a / ".." / ".." / ".." / "repo" / "module.py")
+    noncanonical_admitted = str(temporary / "pytest" / "test_a0" / ".." / ".." / ".." / "repo" / "module.py")
     run.audit("open", (noncanonical_admitted, "r", 0))
     assert "module.py" in run.opened_files and "module.py" in run.opened_sources
     assert noncanonical_admitted not in run._verified_root_reads
