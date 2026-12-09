@@ -827,7 +827,7 @@ class Session:
         self._prompt_task: asyncio.Task[None] | None = None
         self._lifecycle_lock = SessionLaunchLock()
         self._codespace_ownership_lock = asyncio.Lock()
-        self._turn_start_lock = asyncio.Lock()
+        self._turn_start_lock = SessionLaunchLock()  # its hold marks the context (session_routing)
         # Set when a context-pressure handoff is owed but the session is not yet
         # idle (usage crosses critical mid-turn). The turn-settle path fires the
         # deferred handoff once the session is idle. In-memory only.
@@ -948,6 +948,7 @@ from .session_monitoring import _SessionMonitoringMixin
 from .session_parity import _SessionParityMixin
 from .session_prompts import _SessionPromptMixin
 from .session_resume import _SessionResumeMixin
+from .session_routing import _SessionRoutingMixin
 from .session_runtime import _SessionRuntimePolicyMixin, session_manager_from_config
 from .session_start import _SessionStartMixin
 
@@ -994,5 +995,6 @@ class SessionManager(
     _SessionPromptMixin,
     _SessionLifecycleMixin,
     _SessionHandoffMixin,
+    _SessionRoutingMixin,
 ):
     """Manages all agent-bridge sessions with SQLite persistence."""

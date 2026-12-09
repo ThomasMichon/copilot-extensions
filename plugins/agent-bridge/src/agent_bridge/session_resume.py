@@ -26,13 +26,8 @@ from .startup_progress import lifecycle_lock, observed, phase
 from .transport import SpawnTarget
 from .turn_admission import require_resume_epoch, teardown_fence
 from .privileged_plugins import CONTEXT_KEY, PrivilegedLaunchRefused, relay_agent, start_client
-from .session_manager import (
-    _MAX_RESUME_ROUNDS,
-    _default_cwd,
-    _venue_workspace_cwd,
-    Session,
-    log,
-)
+from .session_manager import _MAX_RESUME_ROUNDS, _default_cwd, _venue_workspace_cwd, Session, log
+from .session_routing import CommandKind, bounded, preempting, routed
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
@@ -154,6 +149,7 @@ class _SessionResumeMixin:
         return session
 
     @_launch_tracked
+    @routed(CommandKind.RESUME)
     @session_writer
     async def resume_session(
         self,
@@ -212,7 +208,8 @@ class _SessionResumeMixin:
         from .hosting_policy import require_session_hosting
 
         with recovery_admission(self, session_id):
-            hosting_fence = await require_session_hosting(self, session, operation="resume", activate=True)
+            hosting_fence = await preempting(
+                require_session_hosting(self, session, operation="resume", activate=True))
             return cast(Session, await self._resume_session_admitted(
                 session_id, permission_callback, drain=drain, allow_recreate=allow_recreate,
                 owner_native_resume=owner_native_resume, hosting_fence=hosting_fence,
@@ -274,7 +271,7 @@ class _SessionResumeMixin:
             require_resume_epoch(session)
             if recovery_operation is not None:
                 recovery_operation.require_current()
-            await require_session_hosting(self, session, operation="resume", fence=hosting_fence)
+            await preempting(require_session_hosting(self, session, operation="resume", fence=hosting_fence))
             from .acquisition_launch_owner import require_resume_owner
             require_resume_owner(self, session, acquisition_launch, drain=drain, allow_recreate=allow_recreate)
             from .cold_outages import resume_policy
@@ -408,10 +405,10 @@ class _SessionResumeMixin:
 
             with phase("provider-target"):
                 if recovery_operation is None:
-                    await self._refresh_provider_target(session)
+                    await preempting(self._refresh_provider_target(session))
                 else:
                     recovery_operation.require_current()
-            await require_target_hosting(session.target, operation="resume")
+            await preempting(require_target_hosting(session.target, operation="resume"))
             from .acp_permission_posture import preapproved_target
             from .retained_session_recovery import permission_held as _permission_held
 
@@ -473,7 +470,7 @@ class _SessionResumeMixin:
                                 host_options["acquisition_launch"] = acquisition_launch
                             if recovery_operation is not None:
                                 host_options["recovery_operation"] = recovery_operation
-                            host_result = await self._connect_via_session_host(
+                            host_result = await preempting(self._connect_via_session_host(
                                 session.target, tracker=ConnectTracker(),
                                 session_id=session.session_id, on_acp_event=on_acp_event,
                                 permission_callback=permission_callback,
@@ -481,14 +478,14 @@ class _SessionResumeMixin:
                                 load_session_id=session.acp_session_id,
                                 model=session.model_override, effort=session.effort_override,
                                 **host_options,
-                            )
+                            ))
                         else:
-                            host_result = await self._resume_via_new_remote_host(
+                            host_result = await preempting(self._resume_via_new_remote_host(
                                 session,
                                 on_acp_event=on_acp_event,
                                 permission_callback=permission_callback,
                                 load_existing=load_existing,
-                            )
+                            ))
                     resumed_acp_id = (
                         host_result[1] if host_result is not None else None
                     )
@@ -513,13 +510,13 @@ class _SessionResumeMixin:
                         # "Resuming…"/extension-reload race, #1468) fails fast and
                         # we re-roll, rather than hanging in STARTING.
                         with phase("acp-initialize"):
-                            await asyncio.wait_for(
+                            await bounded(
                                 start_client(client, agent_proc.proc, session),
                                 timeout=self._timeouts.session_start,
                             )
                         if session.acp_session_id:
                             with phase("native-session-load"):
-                                await asyncio.wait_for(
+                                await bounded(
                                     client.load_session(
                                         cwd=(
                                             _venue_workspace_cwd(session.target)
@@ -533,7 +530,7 @@ class _SessionResumeMixin:
                                 )
                             resumed_acp_id = session.acp_session_id
                         else:
-                            resumed_acp_id = await asyncio.wait_for(
+                            resumed_acp_id = await bounded(
                                 client.new_session(
                                     cwd=(
                                         _venue_workspace_cwd(session.target)
@@ -741,11 +738,11 @@ class _SessionResumeMixin:
 
                         if permission_callback or permission_held(self._db, session.target):
                             recreate_client.auto_approve = False
-                        await asyncio.wait_for(
+                        await bounded(
                             start_client(recreate_client, agent_proc.proc, session),
                             timeout=self._timeouts.session_start,
                         )
-                        new_acp = await asyncio.wait_for(
+                        new_acp = await bounded(
                             recreate_client.new_session(
                                 cwd=(
                                     _venue_workspace_cwd(session.target)
@@ -835,6 +832,7 @@ class _SessionResumeMixin:
             await self._drain_pending_prompts(session)
         return session
 
+    @routed(CommandKind.RESYNC)
     async def resync_session(self, session_id: str) -> int:
         """Rebuild a session's event log from the agent's authoritative replay.
 
@@ -872,7 +870,7 @@ class _SessionResumeMixin:
         from .hosting_policy import require_session_hosting
 
         require_unassociated_session(self, session, operation="resync")
-        hosting_fence = await require_session_hosting(self, session, operation="resync")
+        hosting_fence = await preempting(require_session_hosting(self, session, operation="resync"))
         return cast(int, await self._resync_session_admitted(session_id, hosting_fence=hosting_fence))
 
     @admitted_recovery
@@ -899,12 +897,12 @@ class _SessionResumeMixin:
         async with session._lifecycle_lock:
             from .hosting_policy import require_session_hosting
 
-            await require_session_hosting(self, session, operation="resync", fence=hosting_fence)
+            await preempting(require_session_hosting(self, session, operation="resync", fence=hosting_fence))
             require_unassociated_session(self, session, operation="resync")
             # A reattached Host's own turn is live too, though no local task owns
             # it. Decided before the fence, with no await between the local check
             # and it: a refusal leaves an admitted turn's unsent prompt sendable.
-            if await self._hosted_turn_live(session) or (
+            if await preempting(self._hosted_turn_live(session)) or (
                 session.status == SessionStatus.RUNNING
                 and session._prompt_task is not None and not session._prompt_task.done()
             ):

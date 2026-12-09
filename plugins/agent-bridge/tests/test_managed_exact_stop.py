@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from agent_bridge import managed_exact_stop as exact
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
+from agent_bridge.session_launch_lock import SessionLaunchLock
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.session_manager import Session, SessionBusyError, SessionManager
 from agent_bridge.transport import SpawnTarget
@@ -1240,7 +1241,7 @@ async def test_exact_stop_does_not_deadlock_reattach_resume_prompt(
     manager, session, client = held
     entered, submit, turn_acquired = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    class ObservedLock(asyncio.Lock):
+    class ObservedLock(SessionLaunchLock):
         async def acquire(self) -> Literal[True]:
             await super().acquire()
             turn_acquired.set()
@@ -1284,6 +1285,37 @@ async def test_exact_stop_does_not_deadlock_reattach_resume_prompt(
             if not task.done():
                 task.cancel()
         await asyncio.gather(stop, recovery, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_exact_stop_waiting_past_its_deadline_for_an_earlier_step_is_busy(
+    held: tuple[SessionManager, Session, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_routing import CommandKind, route
+
+    manager, session, client = held
+    monkeypatch.setattr("agent_bridge.session_lifecycle._EXACT_STOP_SECONDS", 0.2)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def earlier() -> str:
+        entered.set()
+        await release.wait()
+        return "done"
+
+    step = asyncio.create_task(route(manager, session.session_id, CommandKind.RESYNC, earlier))
+    try:
+        await entered.wait()
+        before = _row(manager, session)
+        with pytest.raises(ValueError, match="native_stop_lifecycle_busy"):
+            await manager.stop_session(session.session_id, expected_native_session_id="native-original")
+        assert not step.done()  # the refused stop never ran, so it preempted nothing
+        release.set()
+        assert await step == "done"
+        assert _row(manager, session) == before and session.client is client
+        client.shutdown.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(step, return_exceptions=True)
 
 
 @pytest.mark.parametrize("status", [SessionStatus.IDLE, SessionStatus.RUNNING])

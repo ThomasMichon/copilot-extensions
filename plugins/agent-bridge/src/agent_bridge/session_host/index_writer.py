@@ -378,6 +378,12 @@ def shutdown_index_writer(loop: asyncio.AbstractEventLoop) -> None:
 
 _SKIP = ("host_index", "host_index_cache", "hosted_cleanup_pending", "index_writer", "contextlib")
 _PACKAGE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Await wrappers that take no lock themselves. A lock taken in the awaited
+# operation belongs to the wrapper's caller (``_PASS_THROUGH``), or, for one
+# that replaced ``asyncio.wait_for`` (whose child task began a fresh stack), to
+# nothing above the wrapper (``_STACK_ROOT``).
+_PASS_THROUGH = frozenset({"session_routing:preempting"})
+_STACK_ROOT = frozenset({"session_launch_lock:bounded"})
 
 # Every bridge function (``module:qualname``) that took a store lock
 # synchronously before the writer existed, whether or not it runs on a loop.
@@ -450,7 +456,11 @@ def _bridge_caller() -> str | None:
         name = os.path.splitext(os.path.basename(path))[0]
         if name not in _SKIP and path.startswith(_PACKAGE + os.sep):
             module = os.path.splitext(os.path.relpath(path, _PACKAGE))[0].replace(os.sep, ".")
-            return f"{module}:{getattr(frame.f_code, 'co_qualname', frame.f_code.co_name)}"
+            caller = f"{module}:{getattr(frame.f_code, 'co_qualname', frame.f_code.co_name)}"
+            if caller in _STACK_ROOT:
+                return None
+            if caller not in _PASS_THROUGH:
+                return caller
         frame = frame.f_back
     return None
 

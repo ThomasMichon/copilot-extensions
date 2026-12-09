@@ -8,11 +8,14 @@ leaving another live session's relays alone.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
-from agent_bridge.models import SessionStatus
+from agent_bridge.db import Database
 from agent_bridge.session_host import endpoints as endpoints_mod
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 
@@ -35,7 +38,10 @@ class _Relay:
         return (self.stopped + self.stopped_nowait) > 0
 
 
-def _codespace_session(manager: SessionManager, db, session_id: str) -> Session:
+_Rig = tuple[SessionManager, Session, _Relay, _Relay]
+
+
+def _codespace_session(manager: SessionManager, db: Database, session_id: str) -> Session:
     target = SpawnTarget(type="codespace")
     session = Session(session_id, "codespace", target)
     session.status = SessionStatus.IDLE
@@ -55,7 +61,7 @@ def _codespace_session(manager: SessionManager, db, session_id: str) -> Session:
 
 
 @pytest.fixture
-def manager_with_two_sessions(tmp_db):
+def manager_with_two_sessions(tmp_db: Database) -> _Rig:
     manager = SessionManager(tmp_db)
     failing = _codespace_session(manager, tmp_db, "failing")
     _codespace_session(manager, tmp_db, "other")
@@ -65,7 +71,10 @@ def manager_with_two_sessions(tmp_db):
     return manager, failing, failing_relay, other_relay
 
 
-def test_failed_session_retires_its_relay_only(manager_with_two_sessions):
+@pytest.mark.asyncio
+async def test_failed_session_retires_its_relay_only(manager_with_two_sessions: _Rig) -> None:
+    # Async: the failed transition publishes session state, which must happen
+    # on the event loop thread.
     manager, failing, failing_relay, other_relay = manager_with_two_sessions
 
     manager._mark_session_failed(failing, trigger="connect_failed")
@@ -79,8 +88,8 @@ def test_failed_session_retires_its_relay_only(manager_with_two_sessions):
 
 @pytest.mark.asyncio
 async def test_end_failed_session_without_host_record_stops_relay(
-    manager_with_two_sessions,
-):
+    manager_with_two_sessions: _Rig,
+) -> None:
     manager, failing, failing_relay, other_relay = manager_with_two_sessions
     failing.status = SessionStatus.FAILED
     assert manager._host_index.get("failing") is None
@@ -95,7 +104,7 @@ async def test_end_failed_session_without_host_record_stops_relay(
 
 
 @pytest.mark.asyncio
-async def test_explicit_stop_stops_relay(manager_with_two_sessions):
+async def test_explicit_stop_stops_relay(manager_with_two_sessions: _Rig) -> None:
     manager, failing, failing_relay, other_relay = manager_with_two_sessions
 
     await manager.stop_session("failing", force=True)
@@ -108,8 +117,8 @@ async def test_explicit_stop_stops_relay(manager_with_two_sessions):
 
 @pytest.mark.asyncio
 async def test_redeploy_detach_keeps_relay_for_surviving_turn(
-    manager_with_two_sessions,
-):
+    manager_with_two_sessions: _Rig,
+) -> None:
     manager, failing, failing_relay, _other = manager_with_two_sessions
 
     await manager.stop_session("failing", force=True, cancel_turn=False)
@@ -118,7 +127,7 @@ async def test_redeploy_detach_keeps_relay_for_surviving_turn(
     assert manager._relays["failing"] == [failing_relay]
 
 
-def test_kill_relays_sync_uses_supervisor_stop_nowait(tmp_db):
+def test_kill_relays_sync_uses_supervisor_stop_nowait(tmp_db: Database) -> None:
     manager = SessionManager(tmp_db)
     relay = _Relay()
     manager._relays["s1"] = [relay]
@@ -129,7 +138,7 @@ def test_kill_relays_sync_uses_supervisor_stop_nowait(tmp_db):
     assert "s1" not in manager._relays
 
 
-def _codespace_endpoint(**extra):
+def _codespace_endpoint(**extra: Any) -> dict[str, Any]:
     return {
         "kind": "codespace",
         "remote_port": 51000,
@@ -140,11 +149,11 @@ def _codespace_endpoint(**extra):
     }
 
 
-def test_codespace_relay_gets_no_wake_reconnect_gate(monkeypatch):
-    captured = []
+def test_codespace_relay_gets_no_wake_reconnect_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, Any]] = []
 
     class _Supervisor:
-        def __init__(self, config, relay_port, **kw):
+        def __init__(self, config: Any, relay_port: Any, **kw: Any) -> None:
             captured.append(kw)
 
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _Supervisor)
@@ -159,11 +168,11 @@ def test_codespace_relay_gets_no_wake_reconnect_gate(monkeypatch):
     assert gate.__name__ == "reconnect_allowed"
 
 
-def test_non_codespace_relay_has_no_reconnect_gate(monkeypatch):
-    captured = []
+def test_non_codespace_relay_has_no_reconnect_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, Any]] = []
 
     class _Supervisor:
-        def __init__(self, config, relay_port, **kw):
+        def __init__(self, config: Any, relay_port: Any, **kw: Any) -> None:
             captured.append(kw)
 
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _Supervisor)

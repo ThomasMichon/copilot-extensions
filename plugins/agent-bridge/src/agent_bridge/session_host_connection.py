@@ -20,6 +20,7 @@ from .session_host_launch_custody import UnownedLaunch, _SessionHostLaunchCustod
 from .session_host_launch_fence import LaunchFencePendingError, _SessionHostLaunchFenceMixin
 from .session_host_reattach import _SessionHostReattachMixin
 from .session_host_retirement import _RemoteRetirementMixin
+from .session_launch_lock import bounded
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -402,7 +403,7 @@ class _SessionHostConnectionMixin(
                         args, getattr(hello, "preference_receipt", None), expected_instance,
                     )
                     step_started = time.monotonic()
-                    await step("acp-initialize", asyncio.wait_for(
+                    await step("acp-initialize", bounded(
                         client.start_streams(
                             streams.reader, streams.writer,
                             child_pid=spawned.child_pid, closer=_closer,
@@ -428,7 +429,7 @@ class _SessionHostConnectionMixin(
                         step_started = time.monotonic()
                         if recovery_operation is not None:
                             recovery_operation.require_current()
-                        await step("native-session-load", asyncio.wait_for(
+                        await step("native-session-load", bounded(
                             client.load_session(
                                 cwd=session_cwd,
                                 session_id=load_session_id,
@@ -444,7 +445,7 @@ class _SessionHostConnectionMixin(
                         acp_sid = load_session_id
                     else:
                         step_started = time.monotonic()
-                        acp_sid = await step("native-session-new", asyncio.wait_for(
+                        acp_sid = await step("native-session-new", bounded(
                             client.new_session(
                                 cwd=session_cwd,
                                 mcp_servers=mcp_servers,

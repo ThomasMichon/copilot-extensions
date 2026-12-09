@@ -1,0 +1,9 @@
+{
+  "comment": "Route each per-session operation (start, submit, interrupt, stop, end, resync, resume, handoff) through its session owner, so operations on one session no longer interleave; Stop, End and shutdown preempt launch regions",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

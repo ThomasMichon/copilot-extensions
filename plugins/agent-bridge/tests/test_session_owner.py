@@ -17,7 +17,7 @@ from agent_bridge.session_launch_lock import (
     launch_lock_held,
     launch_lock_scope,
 )
-from agent_bridge.session_owner.context import current_step, mark_step
+from agent_bridge.session_owner.context import acting_task, current_step, mark_step
 from agent_bridge.session_owner.inbox import Envelope, EnvelopeState, Inbox
 from agent_bridge.session_owner.messages import (
     Command,
@@ -187,6 +187,7 @@ async def test_a_reply_settles_exactly_once() -> None:
     (K.SUBMIT, K.STOP),
     (K.RESYNC, K.STOP),
     (K.RESUME, K.END),
+    (K.HANDOFF, K.STOP),
     (K.SUBMIT, K.SHUTDOWN),
 ])
 async def test_a_command_that_ends_the_session_sweeps_queued_ones(
@@ -207,6 +208,27 @@ async def test_a_command_that_ends_the_session_sweeps_queued_ones(
     assert refused.value.reason == STOPPING
     await asyncio.gather(reply_of(busy), reply_of(ending))
     assert script.kinds() == ["inspect", sweeper.value]
+
+
+@pytest.mark.asyncio
+async def test_ending_reports_a_queued_or_running_command_that_ends_the_session() -> None:
+    gate, entered = asyncio.Event(), asyncio.Event()
+    stop_gate, stopping = asyncio.Event(), asyncio.Event()
+    script = Script(inspect=held(gate, entered), stop=held(stop_gate, stopping))
+    owner = SessionOwner("s", step=script)
+    owner.start()
+    owner.enqueue(Command(K.INSPECT))
+    await entered.wait()
+    owner.enqueue(Command(K.INTERRUPT))
+    assert not owner.ending()
+    stop = owner.enqueue(Command(K.STOP))
+    assert owner.ending()
+    gate.set()
+    await stopping.wait()
+    assert owner.ending()
+    stop_gate.set()
+    await reply_of(stop)
+    assert not owner.ending()
 
 
 @pytest.mark.asyncio
@@ -505,6 +527,49 @@ def test_detached_context_clears_the_step_mark() -> None:
 
     assert context.run(current_step) is not None
     assert context.run(lambda: detached_context().run(current_step)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_command_step_runs_in_a_copy_of_its_callers_context() -> None:
+    seen: list[tuple[bool, bool, object]] = []
+    session = SimpleNamespace(_lifecycle_lock=SessionLaunchLock())
+
+    async def look(owner: SessionOwner, message: Message) -> Any:
+        seen.append((launch_lock_held(session), _hydrating.get(), acting_task()))
+        return current_step()
+
+    owner = SessionOwner("s", step=Script(inspect=look))
+    owner.start()
+    async with launch_lock_scope(session):
+        with hydrating():
+            command = Command(
+                K.INSPECT, context=contextvars.copy_context(), origin=asyncio.current_task(),
+            )
+            envelope = owner.enqueue(command)
+            mark = await reply_of(envelope)
+
+    assert seen == [(True, True, asyncio.current_task())]
+    assert mark == (owner, envelope.seq)
+    assert current_step() is None
+    assert acting_task() is asyncio.current_task()
+
+
+@pytest.mark.asyncio
+async def test_a_step_another_step_waits_on_cannot_send_back_to_it() -> None:
+    async def relay(owner: SessionOwner, message: Message) -> Any:
+        command = Command(K.INSPECT, a, context=contextvars.copy_context())
+        return await reply_of(b.enqueue(command))
+
+    async def send_back(owner: SessionOwner, message: Message) -> Any:
+        message.payload.enqueue(Command(K.RESYNC))
+
+    a = SessionOwner("a", step=Script(submit=relay), at_rest=never_at_rest)
+    b = SessionOwner("b", step=Script(inspect=send_back), at_rest=never_at_rest)
+    a.start()
+    b.start()
+
+    with pytest.raises(SelfSendError, match="session a"):
+        await reply_of(a.enqueue(Command(K.SUBMIT)))
 
 
 # -- snapshot -------------------------------------------------------------------

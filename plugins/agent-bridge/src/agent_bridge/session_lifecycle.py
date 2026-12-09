@@ -14,6 +14,7 @@ from .adopted_turn import is_adopted, record_turn_state, turn_live
 from .interleave_points import checkpoint
 from .session_host_recovery_outcomes import capture_launch_handles
 from .session_launch_lock import deadline_scope, end_lock_scope
+from .session_routing import CommandKind, route, routed
 from .session_state import publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
@@ -42,6 +43,8 @@ def _core() -> Any:
 # detaching anyway (non-reapable: the turn did not confirm it ended).
 _STOP_SETTLE_SECONDS = 10.0
 _STOP_SETTLE_POLL_SECONDS = 0.2
+# How long an exact (managed) stop waits for the session before refusing as busy.
+_EXACT_STOP_SECONDS = 10.0
 
 
 class _SessionLifecycleMixin:
@@ -165,6 +168,7 @@ class _SessionLifecycleMixin:
                 session.session_id, exc_info=True,
             )
 
+    @routed(CommandKind.INTERRUPT)
     async def interrupt_turn(self, session_id: str) -> "Session":
         """Interrupt the in-flight turn, leaving the session alive and idle.
 
@@ -241,12 +245,12 @@ class _SessionLifecycleMixin:
                     await session.client.cancel_prompt(force=True)
 
         # Give the runner a bounded moment to settle to a terminal state so the
-        # caller sees idle promptly. `shield` so this wait never cancels the
-        # runner itself; if it does not settle in time the terminal still flows
-        # over the event stream (and the wedged-session watchdog is the backstop).
+        # caller sees idle promptly. `asyncio.wait` never cancels the runner
+        # itself; if it does not settle in time the terminal still flows over
+        # the event stream (and the wedged-session watchdog is the backstop).
         # Never force-kill the task here -- that would end the session.
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
+        await asyncio.wait([task], timeout=10.0)
+        self._note_wait_expired(session, task, "interrupt")
 
         log.info("Interrupted in-flight turn for session %s", session_id)
         return session
@@ -318,6 +322,7 @@ class _SessionLifecycleMixin:
             await client.cancel_prompt(force=True)
         if task is not None and not task.done():
             await asyncio.wait([task], timeout=_STOP_SETTLE_SECONDS)
+            self._note_wait_expired(session, task, "stop")
             if not task.done():
                 log.warning(
                     "Session %s turn did not settle %.0fs after its stop cancel",
@@ -416,10 +421,15 @@ class _SessionLifecycleMixin:
         cancel its turn; when it cannot, it raises
         :class:`~.pending_stop.StopUnconfirmedError` with nothing committed and
         the stop owed to the launch (``_pending_retry`` finishes it).
+
+        The refusals before the teardown and the durable stop request run in
+        the caller as soon as the stop is sent, so a stop waiting for an
+        earlier step is already recorded and refuses recovery admission. The
+        teardown is a step of the session's owner (:func:`~.session_routing.route`).
         """
         self = cast("SessionManager", self)
         exact = expected_native_session_id is not None
-        deadline = asyncio.get_running_loop().time() + 10.0 if exact else None
+        deadline = asyncio.get_running_loop().time() + _EXACT_STOP_SECONDS if exact else None
 
         async def before_deadline(operation: Awaitable[object]) -> object:
             if deadline is None:
@@ -480,150 +490,172 @@ class _SessionLifecycleMixin:
             self._db.request_cold_recovery_stop(session_id)
             session.background_recovery_enabled = False
 
-        # Resume takes lifecycle before Codespace ownership. Fresh Codespace
-        # admission takes only ownership; owned SSH startup is a disjoint path.
-        async with contextlib.AsyncExitStack() as locks:
-            try:
-                if exact:
-                    await before_deadline(locks.enter_async_context(session._turn_start_lock))
-                # Fenced before the lifecycle wait: an admission holding only
-                # the turn-start lock re-checks after each await and refuses.
-                # An admitted prompt is dropped only once the stop commits.
-                fence = locks.enter_context(teardown_fence(session, defer_send=True))
-                await checkpoint("stop.fenced", session_id=session_id)
-                await before_deadline(locks.enter_async_context(session._lifecycle_lock))
-            except (TimeoutError, asyncio.TimeoutError) as exc:
-                if exact:
-                    raise ValueError("native_stop_lifecycle_busy") from exc
-                raise
-            require_exact_stop(before_teardown=True)
-            if exact:
-                if session.has_active_background_tasks:
-                    raise SessionBusyError(session_id, session.active_background_tasks)
-                self._db.request_cold_recovery_stop(session_id, exact_stop=True)
-                session.background_recovery_enabled = False
-                session._stop_requested = True
-            if self._is_codespace_target(session.target):
-                await locks.enter_async_context(session._codespace_ownership_lock)
-                if self._sessions.get(session_id) is not session:
-                    return
-            require_automatic_reap()
-            rec = self._host_index.get(session_id) if self._host_index is not None else None
-            if reap_host and rec is None and (
-                session_id in self._codespace_lock_sessions
-                or session_id in self._container_lock_sessions
-                or session_id in self._remote_recovery_inconclusive
-            ):
-                raise RemoteHostRecoveryPendingError(
-                    "Remote Session Host retirement has no verifiable Host record; "
-                    f"retained session {session_id} and target ownership"
-                )
-            if _pending_retry and not pending_stop.still_due(session, rec):
-                return  # a resume or retirement discharged it meanwhile
-            # No refusal remains: drop unsent prompts before the first cancel.
-            fence.commit()
-            if (
-                cancel_turn and not allow_background_recovery and not exact and not reap_host
-                and rec is not None and not pending_stop.attached(session)
-                and (may_run_turn or pending_stop.is_pending(rec))
-            ):
-                rec = await pending_stop.reach(self, session, rec)
-            try:
-                if exact:
-                    await before_deadline(self._quiesce_session(
-                        session, preserve_workspace=True,
-                        expected_native_session_id=expected_native_session_id,
-                    ))
-                else:
-                    if cancel_turn and not allow_background_recovery:
-                        # Fenced until the stop commits: the settled turn must
-                        # not start, drain or hand off another (#15752).
-                        session._stop_settling = True
-                        locks.callback(setattr, session, "_stop_settling", False)
-                    await self._quiesce_session(
-                        session, cancel_turn=cancel_turn,
-                        preserve_host=allow_background_recovery and not reap_host,
-                    )
-            except Exception as exc:
-                if exact:
-                    raise RuntimeError("native_stop_unconfirmed") from exc
-                raise
-            if exact:
+        waiting: list[Any] = []
+
+        async def teardown() -> None:
+            for scope in waiting:
+                if scope.expired():
+                    raise ValueError("native_stop_lifecycle_busy")
+                scope.reschedule(None)  # the lock waits below keep their own bound
+            # Resume takes lifecycle before Codespace ownership. Fresh Codespace
+            # admission takes only ownership; owned SSH startup is a disjoint path.
+            async with contextlib.AsyncExitStack() as locks:
                 try:
-                    require_exact_stop()
-                except ValueError as exc:
-                    raise RuntimeError("native_stop_unconfirmed") from exc
-            # The launch lock is held, so ``rec`` stays this session's launch in
-            # this process; the single commit below compares it with durable
-            # state, so a launch another bridge indexed is never marked stopped.
-            relays: list[Any] = []
-
-            def commit_stopped() -> None:
-                # An explicit (dormant) stop has no turn left that needs the
-                # credential relay; retire its supervisor so it cannot re-wake a
-                # stopped CodeSpace. A resume re-supervises it from the
-                # endpoint. Redeploy detaches keep it: their turn survives.
-                if not allow_background_recovery:
-                    relays.extend(self._relays.pop(session_id, []))
-                publish(session, status=SessionStatus.STOPPED)
-                session._stop_requested = False  # the stop a notice announced has happened
-                session.background_recovery_enabled = self._db.update_session_stopped(
-                    session_id, time.time(), allow_background_recovery,
-                )
-                if not allow_background_recovery:
-                    self._clear_disconnected_reattach_retry_state(session_id)
-                    queued_recovery.settle(session)
-                # Release the per-worktree ownership reservation (#2912): a
-                # stopped owned session no longer controls the worktree. It is
-                # committed with the stop, so a replacement launch keeps it.
-                self._db.release_worktree_ownership(session_id=session_id)
-
-            if reap_host and rec is not None:
-                require_automatic_reap()
-                if rec.boundary == "local":
-                    await self._reap_launch(rec, "idle reap (#1826)")
-                    commit_stopped()
-                else:
-                    await self._reap_remote_launch(session, rec, contain_errors=True)
-
-                    def free_connection() -> None:
-                        # The conversation and provider claim remain reserved;
-                        # only its confirmed-retired connection is now free.
-                        self._release_codespace_lock(session_id)
-                        self._remote_recovery_inconclusive.discard(session_id)
-                        commit_stopped()
-
-                    self._retire_reaped_record(rec, free_connection)
-            else:
-                try:
-                    await self._fence_launch_off_loop(
-                        session_id, rec, allow_absent=True, apply=commit_stopped,
-                        replacement=pending_stop.cleared(self, session_id, rec),
-                    )
-                except BaseException:
-                    # Committed with its relays popped (a cancellation is
-                    # re-raised after the commit): no map owns them now.
-                    if relays:
-                        self._kill_launch_handles_sync(None, tuple(relays))
+                    if exact:
+                        await before_deadline(locks.enter_async_context(session._turn_start_lock))
+                    # Fenced before the lifecycle wait: an admission holding only
+                    # the turn-start lock re-checks after each await and refuses.
+                    # An admitted prompt is dropped only once the stop commits.
+                    fence = locks.enter_context(teardown_fence(session, defer_send=True))
+                    await checkpoint("stop.fenced", session_id=session_id)
+                    await before_deadline(locks.enter_async_context(session._lifecycle_lock))
+                except (TimeoutError, asyncio.TimeoutError) as exc:
+                    if exact:
+                        raise ValueError("native_stop_lifecycle_busy") from exc
                     raise
-
-            def stop_detached() -> Awaitable[None]:
-                return self._stop_launch_handles(session_id, None, tuple(relays))
-
-            if exact:
+                require_exact_stop(before_teardown=True)
+                if exact:
+                    if session.has_active_background_tasks:
+                        raise SessionBusyError(session_id, session.active_background_tasks)
+                    self._db.request_cold_recovery_stop(session_id, exact_stop=True)
+                    session.background_recovery_enabled = False
+                    session._stop_requested = True
+                if self._is_codespace_target(session.target):
+                    await locks.enter_async_context(session._codespace_ownership_lock)
+                    if self._sessions.get(session_id) is not session:
+                        return
+                require_automatic_reap()
+                rec = self._host_index.get(session_id) if self._host_index is not None else None
+                if reap_host and rec is None and (
+                    session_id in self._codespace_lock_sessions
+                    or session_id in self._container_lock_sessions
+                    or session_id in self._remote_recovery_inconclusive
+                ):
+                    raise RemoteHostRecoveryPendingError(
+                        "Remote Session Host retirement has no verifiable Host record; "
+                        f"retained session {session_id} and target ownership"
+                    )
+                if _pending_retry and not pending_stop.still_due(session, rec):
+                    return  # a resume or retirement discharged it meanwhile
+                # No refusal remains: drop unsent prompts before the first cancel.
+                fence.commit()
+                if (
+                    cancel_turn and not allow_background_recovery and not exact and not reap_host
+                    and rec is not None and not pending_stop.attached(session)
+                    and (may_run_turn or pending_stop.is_pending(rec))
+                ):
+                    rec = await pending_stop.reach(self, session, rec)
                 try:
-                    await before_deadline(stop_detached())
+                    if exact:
+                        await before_deadline(self._quiesce_session(
+                            session, preserve_workspace=True,
+                            expected_native_session_id=expected_native_session_id,
+                        ))
+                    else:
+                        if cancel_turn and not allow_background_recovery:
+                            # Fenced until the stop commits: the settled turn must
+                            # not start, drain or hand off another (#15752).
+                            session._stop_settling = True
+                            locks.callback(setattr, session, "_stop_settling", False)
+                        await self._quiesce_session(
+                            session, cancel_turn=cancel_turn,
+                            preserve_host=allow_background_recovery and not reap_host,
+                        )
                 except Exception as exc:
-                    raise RuntimeError("native_stop_unconfirmed") from exc
-            else:
-                await stop_detached()
-        if session.event_log:
-            session.event_log.append("session_state_changed", {
-                "status": SessionStatus.STOPPED.value,
-            })
-        session.touch()
-        log.info("Session %s (%s) stopped", session_id, session.name)
+                    if exact:
+                        raise RuntimeError("native_stop_unconfirmed") from exc
+                    raise
+                if exact:
+                    try:
+                        require_exact_stop()
+                    except ValueError as exc:
+                        raise RuntimeError("native_stop_unconfirmed") from exc
+                # The launch lock is held, so ``rec`` stays this session's launch in
+                # this process; the single commit below compares it with durable
+                # state, so a launch another bridge indexed is never marked stopped.
+                relays: list[Any] = []
 
+                def commit_stopped() -> None:
+                    # An explicit (dormant) stop has no turn left that needs the
+                    # credential relay; retire its supervisor so it cannot re-wake a
+                    # stopped CodeSpace. A resume re-supervises it from the
+                    # endpoint. Redeploy detaches keep it: their turn survives.
+                    if not allow_background_recovery:
+                        relays.extend(self._relays.pop(session_id, []))
+                    publish(session, status=SessionStatus.STOPPED)
+                    session._stop_requested = False  # the stop a notice announced has happened
+                    session.background_recovery_enabled = self._db.update_session_stopped(
+                        session_id, time.time(), allow_background_recovery,
+                    )
+                    if not allow_background_recovery:
+                        self._clear_disconnected_reattach_retry_state(session_id)
+                        queued_recovery.settle(session)
+                    # Release the per-worktree ownership reservation (#2912): a
+                    # stopped owned session no longer controls the worktree. It is
+                    # committed with the stop, so a replacement launch keeps it.
+                    self._db.release_worktree_ownership(session_id=session_id)
+
+                if reap_host and rec is not None:
+                    require_automatic_reap()
+                    if rec.boundary == "local":
+                        await self._reap_launch(rec, "idle reap (#1826)")
+                        commit_stopped()
+                    else:
+                        await self._reap_remote_launch(session, rec, contain_errors=True)
+
+                        def free_connection() -> None:
+                            # The conversation and provider claim remain reserved;
+                            # only its confirmed-retired connection is now free.
+                            self._release_codespace_lock(session_id)
+                            self._remote_recovery_inconclusive.discard(session_id)
+                            commit_stopped()
+
+                        self._retire_reaped_record(rec, free_connection)
+                else:
+                    try:
+                        await self._fence_launch_off_loop(
+                            session_id, rec, allow_absent=True, apply=commit_stopped,
+                            replacement=pending_stop.cleared(self, session_id, rec),
+                        )
+                    except BaseException:
+                        # Committed with its relays popped (a cancellation is
+                        # re-raised after the commit): no map owns them now.
+                        if relays:
+                            self._kill_launch_handles_sync(None, tuple(relays))
+                        raise
+
+                def stop_detached() -> Awaitable[None]:
+                    return self._stop_launch_handles(session_id, None, tuple(relays))
+
+                if exact:
+                    try:
+                        await before_deadline(stop_detached())
+                    except Exception as exc:
+                        raise RuntimeError("native_stop_unconfirmed") from exc
+                else:
+                    await stop_detached()
+            if session.event_log:
+                session.event_log.append("session_state_changed", {
+                    "status": SessionStatus.STOPPED.value,
+                })
+            session.touch()
+            log.info("Session %s (%s) stopped", session_id, session.name)
+
+        if deadline is None:
+            await route(self, session_id, CommandKind.STOP, teardown, entry=session)
+            return
+        # The deadline also bounds the wait for an earlier step, as it bounded
+        # the wait for that step's locks before routing; the step lifts it.
+        try:
+            async with deadline_scope(deadline) as queued:
+                waiting.append(queued)
+                await route(self, session_id, CommandKind.STOP, teardown, entry=session)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            if waiting[0].expired():
+                raise ValueError("native_stop_lifecycle_busy") from exc
+            raise
+
+    @routed(CommandKind.END_IF_IDLE)
     async def end_session_if_idle(
         self,
         session_id: str,
@@ -654,6 +686,7 @@ class _SessionLifecycleMixin:
                 return
             await self.end_session(session_id, force=force)
 
+    @routed(CommandKind.END)
     async def end_session(self, session_id: str, *, force: bool = False) -> None:
         """Serialize deletion with native recovery and Codespace admission/release."""
         self = cast("SessionManager", self)

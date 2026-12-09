@@ -31,10 +31,10 @@ import pytest
 from interleave import PER_SESSION_METHODS, CallRecorder, Interleaver
 
 import agent_bridge
-from agent_bridge.cold_outages import ColdRecoveryStoppedError
 from agent_bridge.db import Database
 from agent_bridge.models import AutoHandoffPolicy
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_routing import OperationStopped
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
@@ -372,8 +372,8 @@ async def test_turn_settle_hands_off_from_a_spawned_task(
 async def test_interrupt_clears_the_queue_before_its_fence(
     session_manager: SessionManager, spawn_target: SpawnTarget, agent: Agent,
 ) -> None:
-    """A prompt queued before the interrupt is cleared; one queued while the
-    interrupt waits at its fence survives and runs after the cancelled turn."""
+    """A prompt queued before the interrupt is cleared; one submitted while the
+    interrupt waits at its fence waits for the interrupt's step, then runs."""
     session = await session_manager.start_session(spawn_target)
     sid = session.session_id
     agent.hold.add("turn-a")
@@ -388,10 +388,13 @@ async def test_interrupt_clears_the_queue_before_its_fence(
         interrupt = asyncio.create_task(session_manager.interrupt_turn(sid))
         await gate.wait_reached()
         assert session_manager._db.count_pending_prompts(sid) == 0
-        result = await session_manager.submit_or_queue_prompt(sid, "during-c")
-        assert result["queued"] is True
+        during = asyncio.create_task(session_manager.submit_or_queue_prompt(sid, "during-c"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not during.done()  # behind the interrupt's step
         gate.release()
         await asyncio.wait_for(interrupt, 5)
+        await asyncio.wait_for(during, 5)
     await _settle(session)
     await _settle(session)
 
@@ -403,8 +406,8 @@ async def test_interrupt_clears_the_queue_before_its_fence(
 async def test_stop_keeps_a_prompt_queued_at_its_fence(
     session_manager: SessionManager, spawn_target: SpawnTarget, agent: Agent,
 ) -> None:
-    """A prompt arriving while a stop waits at its fence is queued, not sent,
-    and the stop keeps it for the next resume."""
+    """A prompt arriving while a stop waits at its fence is queued behind the
+    stop, not sent, and the stop keeps it for the next resume."""
     session = await session_manager.start_session(spawn_target)
     sid = session.session_id
 
@@ -413,10 +416,14 @@ async def test_stop_keeps_a_prompt_queued_at_its_fence(
     with interleaver.installed():
         stop = asyncio.create_task(session_manager.stop_session(sid))
         await gate.wait_reached()
-        result = await session_manager.submit_or_queue_prompt(sid, "during-stop")
-        assert result["queued"] is True
+        during = asyncio.create_task(session_manager.submit_or_queue_prompt(sid, "during-stop"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not during.done()  # behind the stop's step
         gate.release()
         await asyncio.wait_for(stop, 5)
+        result = await asyncio.wait_for(during, 5)
+        assert result["queued"] is True
 
     assert session.status == SessionStatus.STOPPED
     assert agent.delivered("during-stop") == []
@@ -430,10 +437,9 @@ async def test_stop_during_an_implicit_resume_waits_then_refuses_the_prompt(
     """A stop arriving while a submit's implicit resume is launching waits for
     the launch, then wins: the resumed prompt is refused and never sent.
 
-    Today the stop does not cancel the in-flight launch. It records a durable
-    stop request, fences admission and waits for the lifecycle lock (the
-    admission wait). The resume's recovery admission then sees the stop request
-    and refuses the submit once the launch returns.
+    The launch is not preemptible, so the stop waits behind the submit's step
+    and marks it to be swept. The submit's next preemptible region after the
+    launch refuses it, and the stop then runs.
     """
     session = await _stopped(session_manager, spawn_target)
     sid = session.session_id
@@ -445,16 +451,16 @@ async def test_stop_during_an_implicit_resume_waits_then_refuses_the_prompt(
     gate = interleaver.pause_at("stop.fenced", sid)
     with interleaver.installed():
         stop = asyncio.create_task(session_manager.stop_session(sid))
-        await gate.wait_reached()
-        gate.release()
-        for _ in range(3):
+        for _ in range(5):
             await asyncio.sleep(0)
-        assert not stop.done()
+        assert not stop.done() and not gate.reached.is_set()
         agent.launch_gate.set()
         agent.launch_gate = None
 
-        with pytest.raises(ColdRecoveryStoppedError):
+        with pytest.raises(OperationStopped):
             await asyncio.wait_for(submit, 5)
+        await gate.wait_reached()
+        gate.release()
         await asyncio.wait_for(stop, 5)
 
     assert session.status == SessionStatus.STOPPED

@@ -299,10 +299,38 @@ async def test_strict_mode_only_warns_for_a_legacy_bridge_lock_wait(
     assert any("lock wait on the event loop thread" in r.getMessage() for r in caplog.records)
 
 
+_PROBE: dict[str, Any] = {}
+# Code outside the (patched) bridge package, as a test fake awaited by bridge code is.
+exec(compile("async def probe(caller):\n    return caller()\n", "<probe>", "exec"), _PROBE)
+
+
+async def _plain(op: Any) -> Any:
+    return await op
+
+
+async def _wrapper_caller(wrapper: Any) -> Any:
+    return await wrapper(_PROBE["probe"](index_writer._bridge_caller))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("listing", "expected"), [
+    (None, "test_index_writer:_plain"),
+    ("_PASS_THROUGH", "test_index_writer:_wrapper_caller"),
+    ("_STACK_ROOT", None),
+])
+async def test_an_await_wrapper_attributes_a_lock_wait_as_its_listing_says(
+    monkeypatch: pytest.MonkeyPatch, listing: str | None, expected: str | None,
+) -> None:
+    _bridge_tests(monkeypatch)
+    if listing is not None:
+        monkeypatch.setattr(index_writer, listing, frozenset({"test_index_writer:_plain"}))
+    assert await _wrapper_caller(_plain) == expected
+
+
 def test_every_legacy_on_loop_caller_still_exists() -> None:
     import importlib
 
-    for entry in index_writer.LEGACY_ON_LOOP:
+    for entry in index_writer.LEGACY_ON_LOOP | index_writer._PASS_THROUGH | index_writer._STACK_ROOT:
         module, qualname = entry.split(":")
         target: Any = importlib.import_module(f"agent_bridge.{module}")
         parts = qualname.split(".")

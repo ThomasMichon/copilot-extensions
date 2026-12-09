@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -19,8 +20,9 @@ from repository_policy import AgentHostingError
 
 from agent_bridge import hosting_policy, portable_policy
 from agent_bridge.agent_registry import AgentResolver, CliNamespaceResolver
-from agent_bridge.session_host import bundle, receiver_policy
-from agent_bridge.session_host.client import SessionHostClient
+from agent_bridge.session_host import bundle
+from agent_remote_driver.session_host import receiver_policy
+from agent_remote_driver.session_host.client import SessionHostClient
 
 
 @pytest.fixture(autouse=True)
@@ -124,7 +126,7 @@ def test_policy_change_after_preflight_refuses_the_actual_bundle(
 def test_portable_receiver_rechecks_selected_overlay_without_guest_owner(
     repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(receiver_policy.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(cast(Any, receiver_policy).shutil, "which", lambda _name: None)
     context = portable_policy.selected_context()
     receiver_policy.require_portable_path_hosting(repo, context)
     _policy(repo, "expose_agent: false\n", overlay=True)
@@ -160,10 +162,10 @@ async def test_codespace_selects_declared_raw_command_without_stripping_legacy_g
     from agent_bridge.session_host.codespace_transport import resolve_execution_workspace
 
     guarded = "repository_policy_launch() { legacy-owner-check; }; repository_policy_launch"
-    prior = {"acp_command": guarded, "workspace_folder": "/actual"}
+    prior: dict[str, Any] = {"acp_command": guarded, "workspace_folder": "/actual"}
     assert await resolve_execution_workspace(prior, None) == "/actual"
     assert prior["acp_command"] == guarded
-    current = {
+    current: dict[str, Any] = {
         **prior, "portable_receiving_policy": {
             "version": 1, "acp_command": "cd /actual && copilot --acp --stdio",
         },
@@ -176,7 +178,9 @@ async def test_codespace_selects_declared_raw_command_without_stripping_legacy_g
 
 
 @pytest.mark.asyncio
-async def test_prior_provider_cannot_pass_portable_preflight_then_fail_its_legacy_guard(monkeypatch) -> None:
+async def test_prior_provider_cannot_pass_portable_preflight_then_fail_its_legacy_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge import provider_hosting
     from agent_bridge.transport import SpawnTarget
 
@@ -204,13 +208,13 @@ async def test_prior_provider_cannot_pass_portable_preflight_then_fail_its_legac
 @pytest.mark.asyncio
 @pytest.mark.parametrize("declaration", [None, {"version": 1}, {"version": True}])
 async def test_container_preparation_negotiates_exact_selected_provider_before_new_syntax(
-    monkeypatch: pytest.MonkeyPatch, declaration,
+    monkeypatch: pytest.MonkeyPatch, declaration: Any,
 ) -> None:
     from agent_bridge.session_host import container_transport
 
-    calls = []
+    calls: list[list[str]] = []
 
-    async def run(command, *, timeout):
+    async def run(command: list[str], *, timeout: float) -> tuple[int, bytes, bytes]:
         calls.append(command)
         return 0, json.dumps({
             "name": "selected", "execution_instance": "instance",
@@ -253,7 +257,7 @@ async def test_only_launch_entry_activates_then_checks_before_staging(
     events: list[str] = []
     running = False
 
-    async def provider_call(arguments, **kwargs):
+    async def provider_call(arguments: list[str], **kwargs: Any) -> tuple[int, str, str]:
         nonlocal running
         if arguments == ["start", "selected"]:
             assert kwargs == {"timeout": 240}
@@ -263,18 +267,18 @@ async def test_only_launch_entry_activates_then_checks_before_staging(
                 _policy(repo, "expose_agent: false\n", overlay=True)
         return 0, json.dumps(specification), ""
 
-    provider._run = AsyncMock(side_effect=provider_call)
+    monkeypatch.setattr(provider, "_run", AsyncMock(side_effect=provider_call))
 
     async def ready(name: str) -> None:
         assert name == "selected"
         events.append("ready")
         # The real provider admits a Shutdown target here without waking it.
 
-    async def gate(target) -> None:
+    async def gate(target: Any) -> None:
         assert target.codespace["name"] == "selected"
         events.append("launch-policy")
 
-    async def run(command, *, timeout, input_bytes) -> tuple[int, str, str]:
+    async def run(command: str, *, timeout: float, input_bytes: bytes) -> tuple[int, str, str]:
         events.append("policy")
         from repository_policy import require_agent_hosting
 
@@ -288,14 +292,19 @@ async def test_only_launch_entry_activates_then_checks_before_staging(
         "agent_bridge.session_host.codespace_transport.CodeSpaceTransport", lambda *_a, **_k: guest,
     )
     monkeypatch.setattr("agent_bridge.venue_launch_policy.gate_raw_codespace_spawn", gate)
-    staging = AsyncMock(side_effect=lambda *_a: events.append("staging") or [])
+    def stage(*_a: Any) -> list[Any]:
+        events.append("staging")
+        return []
+
+    staging = AsyncMock(side_effect=stage)
     monkeypatch.setattr(resolver, "_related_plugins_for", staging)
-    provider.ensure_ready = AsyncMock(side_effect=ready)
+    ensure_ready = AsyncMock(side_effect=ready)
+    monkeypatch.setattr(provider, "ensure_ready", ensure_ready)
     if not activate:
         with pytest.raises(AgentHostingError, match="without waking"):
             await resolver.resolve_async("codespace:selected")
         assert events == []
-        provider.ensure_ready.assert_not_awaited()
+        ensure_ready.assert_not_awaited()
     elif denied:
         with pytest.raises(AgentHostingError, match="expose_agent: false"):
             await resolver.resolve_async("codespace:selected", activate=True)
@@ -303,23 +312,27 @@ async def test_only_launch_entry_activates_then_checks_before_staging(
         staging.assert_not_awaited()
     else:
         target = await resolver.resolve_async("codespace:selected", activate=True)
-        assert target.codespace["name"] == "selected"
+        assert target.codespace is not None and target.codespace["name"] == "selected"
         assert events == ["launch-policy", "activate", "ready", "policy", "staging", "policy"]
-        provider.ensure_ready.assert_awaited_once_with("selected")
+        ensure_ready.assert_awaited_once_with("selected")
 
 
 @pytest.mark.asyncio
-async def test_available_policy_denial_is_not_a_stopped_venue_activation(monkeypatch) -> None:
+async def test_available_policy_denial_is_not_a_stopped_venue_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     resolver = AgentResolver({}, {})
     provider = CliNamespaceResolver("codespace", "agent-codespaces")
-    provider._run = AsyncMock(return_value=(0, json.dumps({
+    run = AsyncMock(return_value=(0, json.dumps({
         "type": "command", "spawn_command": ["provider"],
         "codespace": {
             "name": "selected", "workspace_folder": "/actual",
             "portable_receiving_policy": {"version": 1, "activation": "start", "acp_command": "copilot"},
         },
     }), ""))
-    provider.ensure_ready = AsyncMock()
+    monkeypatch.setattr(provider, "_run", run)
+    ensure_ready = AsyncMock()
+    monkeypatch.setattr(provider, "ensure_ready", ensure_ready)
     resolver.register_namespace_resolver(provider)
     monkeypatch.setattr(resolver, "refresh_provider_resolvers", lambda: None)
     monkeypatch.setattr("agent_bridge.venue_launch_policy.gate_raw_codespace_spawn", AsyncMock())
@@ -332,14 +345,14 @@ async def test_available_policy_denial_is_not_a_stopped_venue_activation(monkeyp
     )
     with pytest.raises(AgentHostingError, match="expose_agent: false"):
         await resolver.resolve_async("codespace:selected", activate=True)
-    provider.ensure_ready.assert_not_awaited()
-    assert not any(call.args[0][0] == "start" for call in provider._run.await_args_list)
+    ensure_ready.assert_not_awaited()
+    assert not any(call.args[0][0] == "start" for call in run.await_args_list)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("running", [False, True])
 async def test_http_container_refusal_precedes_activating_readiness(
-    session_manager, monkeypatch: pytest.MonkeyPatch, running: bool,
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, running: bool,
 ) -> None:
     import httpx
     from fastapi import FastAPI
@@ -349,21 +362,22 @@ async def test_http_container_refusal_precedes_activating_readiness(
 
     owner = AgentResolver({}, {})
     provider = CliNamespaceResolver("container", "fixture-provider")
-    provider._run = AsyncMock(return_value=(0, json.dumps({
+    monkeypatch.setattr(provider, "_run", AsyncMock(return_value=(0, json.dumps({
         "type": "command", "spawn_command": ["fixture-provider"], "user": "fixture-user",
         "container": {
             "name": "selected", "instance_id": "fixture-instance", "workspace_folder": "/actual",
             "portable_receiving_policy": {"version": 1},
         },
-    }), ""))
-    provider.ensure_ready = AsyncMock()
+    }), "")))
+    ensure_ready = AsyncMock()
+    monkeypatch.setattr(provider, "ensure_ready", ensure_ready)
     owner.register_namespace_resolver(provider)
     monkeypatch.setattr(owner, "refresh_provider_resolvers", lambda: None)
     staging = AsyncMock(return_value=[])
     monkeypatch.setattr(owner, "_related_plugins_for", staging)
-    calls = []
+    calls: list[list[str]] = []
 
-    async def runtime(argv, **kwargs):
+    async def runtime(argv: list[str], **kwargs: Any) -> tuple[int, bytes, bytes]:
         calls.append(argv)
         if argv == ["docker", "inspect", "fixture-instance"]:
             return 0, json.dumps([{
@@ -385,7 +399,7 @@ async def test_http_container_refusal_precedes_activating_readiness(
         response = await client.post("/api/v1/sessions", json={"agent": "container:selected"})
     assert response.status_code == 400, response.text
     assert ("expose_agent: false" if running else "actual running container") in response.json()["detail"]
-    provider.ensure_ready.assert_not_awaited()
+    ensure_ready.assert_not_awaited()
     staging.assert_not_awaited()
     assert len(calls) == (2 if running else 1)
     assert session_manager.list_sessions() == []
@@ -399,10 +413,10 @@ async def test_http_container_refusal_precedes_activating_readiness(
     "available-upgrade", "available-upgrade-stop", "available-legacy", "available-portable-owner-absent",
 ])
 async def test_stopped_codespace_resume_activates_under_original_stop_fence(
-    repo: Path, session_manager, monkeypatch: pytest.MonkeyPatch, outcome: str,
+    repo: Path, session_manager: Any, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
     from agent_bridge.cold_outages import ColdRecoveryStoppedError
-    from agent_bridge.models import SessionStatus
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.session_manager import Session
     from agent_bridge.spawn_target import SpawnTarget
 
@@ -429,10 +443,10 @@ async def test_stopped_codespace_resume_activates_under_original_stop_fence(
     provider = CliNamespaceResolver("codespace", "agent-codespaces")
     owner.register_namespace_resolver(provider)
     session_manager._resolver = None if outcome == "available-portable-owner-absent" else owner
-    events = []
+    events: list[str] = []
     running = outcome.startswith("available-")
 
-    async def provider_call(arguments, **kwargs):
+    async def provider_call(arguments: list[str], **kwargs: Any) -> tuple[int, str, str]:
         nonlocal running
         if arguments == ["start", "selected"]:
             assert kwargs == {"timeout": 240}
@@ -456,12 +470,12 @@ async def test_stopped_codespace_resume_activates_under_original_stop_fence(
             "type": "command", "spawn_command": ["provider"], "codespace": current,
         }), ""
 
-    async def gate(_target):
+    async def gate(_target: Any) -> None:
         events.append("launch-policy")
         if outcome == "stop-before":
             session._stop_notices += 1
 
-    async def read(command, **kwargs):
+    async def read(command: str, **kwargs: Any) -> tuple[int, str, str]:
         from repository_policy import require_agent_hosting
 
         if "input_bytes" not in kwargs:
@@ -480,7 +494,7 @@ async def test_stopped_codespace_resume_activates_under_original_stop_fence(
         "agent_bridge.session_host.codespace_transport.CodeSpaceTransport", lambda *_a, **_k: guest,
     )
     monkeypatch.setattr("agent_bridge.venue_launch_policy.gate_raw_codespace_spawn", gate)
-    provider._run = AsyncMock(side_effect=provider_call)
+    monkeypatch.setattr(provider, "_run", AsyncMock(side_effect=provider_call))
     admitted = AsyncMock(return_value=session)
     monkeypatch.setattr(session_manager, "_resume_session_admitted", admitted)
     if outcome in ("allow", "upgrade", "available-upgrade", "available-portable-owner-absent"):
@@ -488,6 +502,7 @@ async def test_stopped_codespace_resume_activates_under_original_stop_fence(
         assert events == (["policy"] if running and outcome.startswith("available-") else [
             "launch-policy", "activate", "policy",
         ])
+        assert admitted.await_args is not None
         fence = admitted.await_args.kwargs["hosting_fence"]
         assert fence.session is session and fence.stop_notices == 0
         assert session.target.cwd == "/actual" and session.target.explicit_cwd
@@ -506,10 +521,11 @@ async def test_stopped_codespace_resume_activates_under_original_stop_fence(
 
 @pytest.mark.asyncio
 async def test_real_resume_refresh_cannot_reactivate_after_new_durable_stop(
-    repo: Path, session_manager, monkeypatch: pytest.MonkeyPatch,
+    repo: Path, session_manager: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_bridge.models import SessionStatus
-    from agent_bridge.session_manager import ProviderTargetRefreshError, Session
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.session_manager import Session
+    from agent_bridge.session_routing import OperationStopped
     from agent_bridge.spawn_target import SpawnTarget
 
     metadata = {
@@ -535,12 +551,13 @@ async def test_real_resume_refresh_cannot_reactivate_after_new_durable_stop(
     session_manager._resolver = owner
     monkeypatch.setattr(owner, "refresh_provider_resolvers", lambda: None)
     monkeypatch.setattr(owner, "_related_plugins_for", AsyncMock(return_value=[]))
-    provider.ensure_ready = AsyncMock()
+    ensure_ready = AsyncMock()
+    monkeypatch.setattr(provider, "ensure_ready", ensure_ready)
     entered, finish = asyncio.Event(), asyncio.Event()
     running = True
-    starts = []
+    starts: list[list[str]] = []
 
-    async def provider_call(arguments, **_kwargs):
+    async def provider_call(arguments: list[str], **_kwargs: Any) -> tuple[int, str, str]:
         nonlocal running
         if arguments == ["start", "selected"]:
             starts.append(arguments)
@@ -553,7 +570,7 @@ async def test_real_resume_refresh_cannot_reactivate_after_new_durable_stop(
             "type": "command", "spawn_command": ["fixture"], "codespace": metadata,
         }), ""
 
-    async def read(_command, **kwargs):
+    async def read(_command: str, **kwargs: Any) -> tuple[int, str, str]:
         from repository_policy import require_agent_hosting
 
         assert kwargs["input_bytes"]
@@ -567,7 +584,7 @@ async def test_real_resume_refresh_cannot_reactivate_after_new_durable_stop(
         "agent_bridge.session_host.codespace_transport.CodeSpaceTransport", lambda *_a, **_k: guest,
     )
     monkeypatch.setattr("agent_bridge.venue_launch_policy.gate_raw_codespace_spawn", AsyncMock())
-    provider._run = AsyncMock(side_effect=provider_call)
+    monkeypatch.setattr(provider, "_run", AsyncMock(side_effect=provider_call))
     monkeypatch.setattr(session_manager, "_try_reattach_live_host", AsyncMock(return_value=False))
     new_host = AsyncMock()
     monkeypatch.setattr(session_manager, "_resume_via_new_remote_host", new_host)
@@ -582,13 +599,14 @@ async def test_real_resume_refresh_cannot_reactivate_after_new_durable_stop(
         while token is None and asyncio.get_running_loop().time() < deadline:
             token = session_manager.db.get_session("existing")["cold_recovery_stop_token"]
             await asyncio.sleep(.01)
-        assert token and not stop.done()
-        finish.set()
-        with pytest.raises(ProviderTargetRefreshError):
-            await asyncio.wait_for(resume, timeout=10)
+        assert token
+        # The Stop preempts the resume's provider refresh, so it completes without it.
         await asyncio.wait_for(stop, timeout=10)
+        finish.set()
+        with pytest.raises(OperationStopped, match="stopped: stopping"):
+            await asyncio.wait_for(resume, timeout=10)
         assert starts == []
-        provider.ensure_ready.assert_not_awaited()
+        ensure_ready.assert_not_awaited()
         new_host.assert_not_awaited()
         assert session_manager.db.get_session("existing")["cold_recovery_stop_token"] == token
         assert session.status is SessionStatus.STOPPED and not session.background_recovery_enabled
@@ -602,8 +620,11 @@ async def test_real_resume_refresh_cannot_reactivate_after_new_durable_stop(
             await asyncio.gather(*pending, return_exceptions=True)
 
 
+_DelayedProvider = tuple[CliNamespaceResolver, Path, Path, Path]
+
+
 @pytest.fixture
-def delayed_activation_provider(tmp_path: Path):
+def delayed_activation_provider(tmp_path: Path) -> _DelayedProvider:
     started, release, completed = (tmp_path / name for name in ("started", "release", "completed"))
     program = (
         "import pathlib,time\n"
@@ -621,9 +642,10 @@ def delayed_activation_provider(tmp_path: Path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["pre-drain", "drain", "cancel"])
 async def test_resume_activation_remains_owned_through_cancellation_and_drain(
-    delayed_activation_provider, session_manager, monkeypatch: pytest.MonkeyPatch, outcome: str,
+    delayed_activation_provider: _DelayedProvider, session_manager: Any,
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
-    from agent_bridge.models import SessionStatus
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.provider_hosting import CodeSpaceNotRunning
     from agent_bridge.session_manager import DaemonDrainingError, Session
     from agent_bridge.spawn_target import SpawnTarget
@@ -642,10 +664,11 @@ async def test_resume_activation_remains_owned_through_cancellation_and_drain(
     )
     owner = AgentResolver({}, {})
     owner.register_namespace_resolver(provider)
-    owner._call_resolver = AsyncMock(return_value=target)
+    call_resolver = AsyncMock(return_value=target)
+    monkeypatch.setattr(owner, "_call_resolver", call_resolver)
     session_manager._resolver = owner
 
-    async def hosting(*_args, **_kwargs):
+    async def hosting(*_args: Any, **_kwargs: Any) -> None:
         if not completed.exists():
             raise CodeSpaceNotRunning("stopped")
 
@@ -666,7 +689,7 @@ async def test_resume_activation_remains_owned_through_cancellation_and_drain(
     if outcome == "pre-drain":
         with pytest.raises(DaemonDrainingError):
             await session_manager.resume_session("existing")
-        owner._call_resolver.assert_not_awaited()
+        call_resolver.assert_not_awaited()
         assert not started.exists()
         return
     operation = asyncio.create_task(session_manager.resume_session("existing"))
@@ -696,7 +719,7 @@ async def test_resume_activation_remains_owned_through_cancellation_and_drain(
         assert completed.read_text() == "activated"
         assert session_manager._active_acquisitions == 0
         assert (await session_manager.drain(timeout=0))["drained"] is True
-        owner._call_resolver.assert_awaited_once()
+        call_resolver.assert_awaited_once()
         assert session.target == target and session.acp_session_id == "retained-conversation"
     finally:
         release.touch()
@@ -709,7 +732,8 @@ async def test_resume_activation_remains_owned_through_cancellation_and_drain(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["pre-drain", "drain", "cancel"])
 async def test_http_activation_remains_owned_until_original_provider_settles(
-    delayed_activation_provider, session_manager, monkeypatch: pytest.MonkeyPatch, outcome: str,
+    delayed_activation_provider: _DelayedProvider, session_manager: Any,
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
     import httpx
     from fastapi import FastAPI
@@ -725,12 +749,13 @@ async def test_http_activation_remains_owned_until_original_provider_settles(
     })
     owner = AgentResolver({}, {})
     owner.register_namespace_resolver(provider)
-    owner._call_resolver = AsyncMock(return_value=target)
+    call_resolver = AsyncMock(return_value=target)
+    monkeypatch.setattr(owner, "_call_resolver", call_resolver)
     monkeypatch.setattr(owner, "refresh_provider_resolvers", lambda: None)
     monkeypatch.setattr(owner, "_related_plugins_for", AsyncMock(return_value=[]))
-    provider.ensure_ready = AsyncMock()
+    monkeypatch.setattr(provider, "ensure_ready", AsyncMock())
 
-    async def hosting(*_args, **_kwargs):
+    async def hosting(*_args: Any, **_kwargs: Any) -> None:
         if not completed.exists():
             raise CodeSpaceNotRunning("stopped")
 
@@ -749,7 +774,7 @@ async def test_http_activation_remains_owned_until_original_provider_settles(
         if outcome == "pre-drain":
             response = await client.post("/api/v1/sessions", json={"agent": "codespace:selected"})
             assert response.status_code == 503
-            owner._call_resolver.assert_not_awaited()
+            call_resolver.assert_not_awaited()
             assert not started.exists()
             return
         operation = asyncio.create_task(client.post(
@@ -789,10 +814,10 @@ async def test_http_activation_remains_owned_until_original_provider_settles(
 @pytest.mark.parametrize("moved,became_available", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("explicit_cwd", [False, True])
 async def test_stopped_cross_repo_resume_negotiates_retained_repo_before_policy(
-    repo: Path, session_manager, monkeypatch: pytest.MonkeyPatch,
+    repo: Path, session_manager: Any, monkeypatch: pytest.MonkeyPatch,
     moved: bool, became_available: bool, explicit_cwd: bool,
 ) -> None:
-    from agent_bridge.models import SessionStatus
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.session_manager import Session
     from agent_bridge.spawn_target import SpawnTarget
 
@@ -817,9 +842,9 @@ async def test_stopped_cross_repo_resume_negotiates_retained_repo_before_policy(
     session_manager._resolver = owner
     running = False
     status_reads = 0
-    policy_reads = []
+    policy_reads: list[str] = []
 
-    async def provider_call(arguments, **_kwargs):
+    async def provider_call(arguments: list[str], **_kwargs: Any) -> tuple[int, str, str]:
         nonlocal running
         if arguments == ["start", "selected"]:
             running = True
@@ -839,7 +864,7 @@ async def test_stopped_cross_repo_resume_negotiates_retained_repo_before_policy(
             },
         }), ""
 
-    async def read(command, **kwargs):
+    async def read(command: str, **kwargs: Any) -> tuple[int, str, str]:
         from repository_policy import require_agent_hosting
 
         if "input_bytes" not in kwargs:
@@ -851,7 +876,7 @@ async def test_stopped_cross_repo_resume_negotiates_retained_repo_before_policy(
         answer = require_agent_hosting(repo, marketplace_id="selected-source")
         return 0, json.dumps({**answer.to_dict(), "allowed": True}), ""
 
-    async def is_running():
+    async def is_running() -> bool:
         nonlocal running, status_reads
         status_reads += 1
         if became_available and status_reads >= 2:
@@ -863,7 +888,7 @@ async def test_stopped_cross_repo_resume_negotiates_retained_repo_before_policy(
         "agent_bridge.session_host.codespace_transport.CodeSpaceTransport", lambda *_a, **_k: guest,
     )
     monkeypatch.setattr("agent_bridge.venue_launch_policy.gate_raw_codespace_spawn", AsyncMock())
-    provider._run = AsyncMock(side_effect=provider_call)
+    monkeypatch.setattr(provider, "_run", AsyncMock(side_effect=provider_call))
     admitted = AsyncMock(return_value=session)
     monkeypatch.setattr(session_manager, "_resume_session_admitted", admitted)
     if moved:
@@ -875,6 +900,7 @@ async def test_stopped_cross_repo_resume_negotiates_retained_repo_before_policy(
         assert await session_manager.resume_session("existing") is session
         assert len(policy_reads) == 1
         assert session.target.cwd == "/workspaces/other" and session.target.explicit_cwd is explicit_cwd
+        assert session.target.codespace is not None
         assert session.target.codespace["requested_repo"] == "other"
     assert session.acp_session_id == "retained-conversation"
 
@@ -883,9 +909,9 @@ async def test_stopped_cross_repo_resume_negotiates_retained_repo_before_policy(
 @pytest.mark.parametrize("binding", ["explicit", "provider", "managed"])
 @pytest.mark.parametrize("moved", [False, True])
 async def test_real_remote_host_preparation_preserves_retained_checkout(
-    session_manager, monkeypatch: pytest.MonkeyPatch, binding: str, moved: bool,
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, binding: str, moved: bool,
 ) -> None:
-    from agent_bridge.models import SessionStatus
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.session_manager import Session
     from agent_bridge.spawn_target import SpawnTarget
 
@@ -904,7 +930,7 @@ async def test_real_remote_host_preparation_preserves_retained_checkout(
     ), "codespace:selected")
     session.status = SessionStatus.STOPPED
     session.acp_session_id = "retained-conversation"
-    session.event_log = SimpleNamespace(append=lambda *_args: None)
+    session.event_log = cast(Any, SimpleNamespace(append=lambda *_args: None))
     session_manager._sessions["existing"] = session
     session_manager.db.create_session(
         "existing", "existing", session.agent_name, "/actual", "command", "stopped", 0,
@@ -936,6 +962,7 @@ async def test_real_remote_host_preparation_preserves_retained_checkout(
         assert await session_manager._resume_via_new_remote_host(
             session, on_acp_event=None, permission_callback=None,
         ) == ("fixture-client", "retained-conversation")
+        assert connect.await_args is not None
         assert connect.await_args.kwargs["remote_cwd"] == "/actual"
         assert connect.await_args.kwargs["load_session_id"] == "retained-conversation"
         assert callable(spawner.prepare_child)
@@ -988,20 +1015,21 @@ async def test_shipped_receiver_launches_observes_sends_and_reattaches_without_g
         hello = await client.attach(0, nonce=b"fixture-nonce")
         frames = client.frames()
         cursor = 0
+        host = client
 
-        async def request(number: int, method: str, params: dict) -> dict:
+        async def request(number: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
             nonlocal cursor
-            await client.write(json.dumps({
+            await host.write(json.dumps({
                 "jsonrpc": "2.0", "id": number, "method": method, "params": params,
             }).encode() + b"\n")
-            async def response() -> dict:
+            async def response() -> dict[str, Any]:
                 nonlocal cursor
                 while True:
                     cursor, raw = await anext(frames)
-                    await client.ack(cursor)
+                    await host.ack(cursor)
                     message = json.loads(raw)
                     if message.get("id") == number:
-                        return message["result"]
+                        return cast(dict[str, Any], message["result"])
             return await asyncio.wait_for(response(), 10)
 
         assert (await request(1, "initialize", {"protocolVersion": 1}))["protocolVersion"] == 1

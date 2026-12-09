@@ -10,8 +10,10 @@ table.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -21,6 +23,7 @@ class CommandKind(enum.Enum):
     INTERRUPT = "interrupt"
     STOP = "stop"
     END = "end"
+    END_IF_IDLE = "end_if_idle"
     RESYNC = "resync"
     RESUME = "resume"
     HANDOFF = "handoff"
@@ -51,6 +54,7 @@ SWEEPING = frozenset({CommandKind.STOP, CommandKind.END, CommandKind.SHUTDOWN})
 
 SWEPT = frozenset({
     CommandKind.START, CommandKind.SUBMIT, CommandKind.RESYNC, CommandKind.RESUME,
+    CommandKind.HANDOFF,
 })
 """Commands a later sweeping command supersedes while queued or preemptible."""
 
@@ -65,8 +69,19 @@ class Generations:
 
 @dataclass(frozen=True)
 class Command:
+    """A caller's request.
+
+    ``context`` is the caller's context, which the step runs in a copy of, so
+    the step sees what the caller's own code would have seen inline (a held
+    launch lock, hydration). ``origin`` is the task the caller acts for (see
+    :func:`~agent_bridge.session_owner.context.acting_task`). Without a
+    context the step runs in a fresh copy of the owner's own.
+    """
+
     kind: CommandKind
     payload: Any = None
+    context: contextvars.Context | None = field(default=None, compare=False, repr=False)
+    origin: asyncio.Task[Any] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

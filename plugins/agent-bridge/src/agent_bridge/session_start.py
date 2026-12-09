@@ -18,6 +18,7 @@ from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
 from .launch_activity import tracked as _launch_tracked
+from .session_routing import bounded, preempting, routed_start
 from .session_state import publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
@@ -86,6 +87,7 @@ class _SessionStartMixin:
         return None
 
     @_launch_tracked
+    @routed_start
     async def start_session(
         self,
         target: SpawnTarget,
@@ -105,7 +107,7 @@ class _SessionStartMixin:
         creation_session_id: str | None = None,
         creation_before_launch: Callable[[], Awaitable[None]] | None = None,
         acquisition_launch: LocalLaunchOwner | None = None,
-        dispatch_origin: dict[str, Any] | None = None,
+        dispatch_origin: dict[str, Any] | None = None, _routed_session_id: str | None = None,
     ) -> Session:
         """Create and start a new agent session.
 
@@ -149,7 +151,7 @@ class _SessionStartMixin:
         require_start_owner(self, target, creation_session_id, acquisition_launch)
         from .hosting_policy import require_target_hosting
 
-        await require_target_hosting(target)
+        await preempting(require_target_hosting(target))
         from .acquisition_worktree_writer import require_target
 
         require_target(target)
@@ -221,7 +223,7 @@ class _SessionStartMixin:
         # None (a non-worktree caller / stale runtime) simply skips it.
         if caller_owner_ref is not None and target.caller_owner_ref is None:
             target = replace(target, caller_owner_ref=caller_owner_ref)
-        session_id = creation_session_id or str(uuid.uuid4())[:12]
+        session_id = creation_session_id or _routed_session_id or str(uuid.uuid4())[:12]
         from .owned_workspace import arm
 
         target = arm(target, session_id)
@@ -464,7 +466,7 @@ class _SessionStartMixin:
                     host_options["prepared_local_launch"] = prepared_local_launch
                 if acquisition_launch is not None:
                     host_options["acquisition_launch"] = acquisition_launch
-                client, acp_sid = await self._connect_via_session_host(
+                client, acp_sid = await preempting(self._connect_via_session_host(
                     target,
                     tracker=tracker,
                     session_id=session_id,
@@ -474,7 +476,7 @@ class _SessionStartMixin:
                     model=model,
                     effort=effort,
                     **host_options,
-                )
+                ))
             elif container_target is not None:
                 from .venue_plugins import prepare_venue_plugins, resolve_controller_cwd
                 controller_cwd = await resolve_controller_cwd(target, caller_session_id=session.caller_session_id)
@@ -571,7 +573,7 @@ class _SessionStartMixin:
                                 copilot_args=target.copilot_args,
                             )
                         container_spawner.prepare_child = prepare_container_child
-                    client, acp_sid = await self._connect_via_session_host(
+                    client, acp_sid = await preempting(self._connect_via_session_host(
                         target,
                         tracker=tracker,
                         session_id=session_id,
@@ -594,7 +596,7 @@ class _SessionStartMixin:
                         model=model,
                         effort=effort,
                         parity_fault_result=session.parity_fault_result,
-                    )
+                    ))
                 except Exception as exc:
                     if isinstance(exc, RemoteSpawnCleanupPendingError):
                         self._set_container_launch_pending(session_id, True)
@@ -711,7 +713,7 @@ class _SessionStartMixin:
                     # native CLI flags; ACP cwd matches the concrete child cd.
                     remote_argv = ["bash", "-lc", relay_prelude + acp_command]
                     enter_connect()
-                    client, acp_sid = await self._connect_via_session_host(
+                    client, acp_sid = await preempting(self._connect_via_session_host(
                         target,
                         tracker=tracker,
                         session_id=session_id,
@@ -724,7 +726,7 @@ class _SessionStartMixin:
                         model=model,
                         effort=effort,
                         parity_fault_result=session.parity_fault_result,
-                    )
+                    ))
             elif self._is_codespace_target(target):
                 # A CodeSpace target MUST run under a Session Host: only then does
                 # copilot's stdio belong to a survivable host on the far side, so
@@ -748,11 +750,11 @@ class _SessionStartMixin:
                 # A local provider command: its agent runs on this machine, so
                 # it runs as the child of a local Session Host (#566).
                 hosted = self._hosted_launch_custody()
-                client, acp_sid = await self._connect_owned_host(
+                client, acp_sid = await preempting(self._connect_owned_host(
                     session, tracker=tracker, on_acp_event=on_acp_event,
                     permission_callback=permission_callback, mcp_servers=mcp_servers,
                     model=model, effort=effort, custody=hosted,
-                )
+                ))
             else:
                 # Process-owned (front-owns-stdio) transport, kept only until
                 # each target reaches its own Session Host (#566): an SSH agent
@@ -790,10 +792,10 @@ class _SessionStartMixin:
                         step_started = time.monotonic()
                         launch_pid = getattr(agent_proc.proc, "pid", None)
                         with acp_call("initialize", pid=launch_pid):
-                            await asyncio.wait_for(
+                            await preempting(bounded(
                                 start_client(client, agent_proc.proc, session),
                                 timeout=self._timeouts.session_start,
-                            )
+                            ))
                         timing.add("acp_initialize", time.monotonic() - step_started)
                         # Create ACP session -- binstub agents resolve CWD
                         # remotely, so target.cwd may be None.  The ACP spec
@@ -808,14 +810,14 @@ class _SessionStartMixin:
                         )
                         step_started = time.monotonic()
                         with acp_call("session/new", cwd=session_cwd, pid=launch_pid):
-                            acp_sid = await asyncio.wait_for(
+                            acp_sid = await preempting(bounded(
                                 client.new_session(
                                     cwd=session_cwd,
                                     mcp_servers=mcp_servers,
                                     timing_callback=timing.add,
                                 ),
                                 timeout=self._timeouts.session_new,
-                            )
+                            ))
                         timing.add("session_new_total", time.monotonic() - step_started)
                         log.info("ACP launch timing: result=ok %s", timing.summary())
                     except (TimeoutError, asyncio.TimeoutError) as exc:

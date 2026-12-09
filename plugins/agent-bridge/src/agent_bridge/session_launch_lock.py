@@ -17,16 +17,17 @@ import asyncio
 import contextlib
 import contextvars
 import sys
-from collections.abc import AsyncIterator
-from typing import Any, Literal
+from collections.abc import AsyncIterator, Awaitable
+from typing import Any, Literal, TypeVar
 
 from .session_owner.context import clear_step
 
 __all__ = [
-    "SessionLaunchLock", "deadline_scope", "detached_context", "end_lock_scope",
-    "launch_lock_epoch", "launch_lock_held", "launch_lock_scope",
+    "SessionLaunchLock", "bounded", "deadline_scope", "detached_context", "end_lock_scope",
+    "end_preempts_reconnect", "launch_lock_epoch", "launch_lock_held", "launch_lock_scope",
 ]
 
+_T = TypeVar("_T")
 _HELD: contextvars.ContextVar[frozenset[object]] = contextvars.ContextVar(
     "agent_bridge_session_launch_locks", default=frozenset(),
 )
@@ -67,6 +68,16 @@ def deadline_scope(when: float) -> contextlib.AbstractAsyncContextManager[Any]:
     if sys.version_info >= (3, 11):
         return asyncio.timeout_at(when)
     raise RuntimeError("agent-bridge requires Python 3.11 or newer")
+
+
+async def bounded(operation: Awaitable[_T], timeout: float) -> _T:
+    """``asyncio.wait_for(operation, timeout)`` in the CURRENT task (:func:`deadline_scope`).
+
+    A session owner's cancel-once guard sees a cancellation pending on its
+    step's own task, never one a ``wait_for`` timeout left pending on a child.
+    """
+    async with deadline_scope(asyncio.get_running_loop().time() + timeout):
+        return await operation
 
 
 def detached_context() -> contextvars.Context:
@@ -124,13 +135,19 @@ async def launch_lock_scope(session: Any) -> AsyncIterator[None]:
         yield
 
 
-def end_lock_scope(session: Any) -> contextlib.AbstractAsyncContextManager[None]:
-    """The lock an end takes: the launch lock, unless no Host can be launched.
+def end_preempts_reconnect(session: Any) -> bool:
+    """Whether an end runs beside the session's reconnect instead of after it.
 
     A remote ACP session never owns a Session Host launch, and its reconnect
     holds the lifecycle lock across the old client's shutdown, so ending it
     must preempt that reconnect rather than queue behind it.
     """
-    if getattr(getattr(session, "target", None), "type", None) == "remote-acp":
+    return getattr(getattr(session, "target", None), "type", None) == "remote-acp"
+
+
+def end_lock_scope(session: Any) -> contextlib.AbstractAsyncContextManager[None]:
+    """The lock an end takes: the launch lock, unless no Host can be launched
+    (:func:`end_preempts_reconnect`)."""
+    if end_preempts_reconnect(session):
         return contextlib.nullcontext()
     return launch_lock_scope(session)

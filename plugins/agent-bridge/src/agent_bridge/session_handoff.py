@@ -18,6 +18,7 @@ from .acquisition_worktree_writer import (
 from .acquisition_contract import AcquisitionRefused
 from .pending_stop import StopUnconfirmedError
 from .session_manager import DaemonDrainingError, Session, _workspace_key, log
+from .session_routing import CommandKind, preempting, routed
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
@@ -277,6 +278,7 @@ class _SessionHandoffMixin:
         return text
 
     @_exclude_native_enrollment
+    @routed(CommandKind.HANDOFF)
     @session_writer
     async def handoff_session(
         self,
@@ -346,7 +348,7 @@ class _SessionHandoffMixin:
         from .hosting_policy import require_session_hosting
         from .cold_outages import assert_prompt_allowed
 
-        hosting_fence = await require_session_hosting(self, session, operation="handoff successor")
+        hosting_fence = await preempting(require_session_hosting(self, session, operation="handoff successor"))
         require_unassociated_session(self, session, operation="lifecycle handoff")
         assert_prompt_allowed(self._db, session_id, None)
         # A cooperative stop announced before or at any point during this

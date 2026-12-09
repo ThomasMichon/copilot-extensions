@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -12,22 +13,37 @@ from fastapi import HTTPException
 
 from agent_bridge import relationship_authority as authority
 from agent_bridge.acp_client import AcpClient
-from agent_bridge.models import ServiceConfig, SessionStatus, StartSessionRequest
+from agent_bridge.models import ServiceConfig
 from agent_bridge.routes.sessions import start_session
 from agent_bridge.session_manager import session_manager_from_config
-from agent_bridge.session_manager import DaemonDrainingError
+from agent_bridge.session_manager import DaemonDrainingError, Session, SessionManager
+from agent_bridge.session_start_models import StartSessionRequest
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.session_routing import OperationStopped
 from test_remote_acp_sessions import _remote_request, remote_manager as remote_manager
-from test_remote_relationships import OWNER, create, managed as managed
+from test_remote_relationships import OWNER, create as _untyped_create, managed as managed
+
+
+async def create(manager: Any, **kwargs: Any) -> Any:
+    return await cast(Any, _untyped_create)(manager, **kwargs)
+
+
+def _restored(manager: SessionManager, session_id: str) -> Session:
+    session = manager.get_session(session_id)
+    assert session is not None
+    return session
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("owner", [OWNER, "local/example/other", None])
-async def test_failed_load_retains_exact_native_matching_and_owner(restart, owner, managed, monkeypatch):
+async def test_failed_load_retains_exact_native_matching_and_owner(
+    restart: bool, owner: str | None, managed: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     manager, calls, claims, _ = managed
     load = AcpClient.load_session
 
-    async def unavailable(client, **kwargs):
+    async def unavailable(client: AcpClient, **kwargs: Any) -> Any:
         raise ConnectionError("load reply unavailable")
 
     monkeypatch.setattr(AcpClient, "load_session", unavailable)
@@ -64,10 +80,12 @@ async def test_failed_load_retains_exact_native_matching_and_owner(restart, owne
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["resume", "end"])
-async def test_restart_reconciles_native_id_committed_before_relationship_bind(managed, monkeypatch, operation):
+async def test_restart_reconciles_native_id_committed_before_relationship_bind(
+    managed: Any, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
     manager, calls, claims, _ = managed
 
-    async def lost(client, **kwargs):
+    async def lost(client: AcpClient, **kwargs: Any) -> Any:
         raise ConnectionError("remote acknowledgement unavailable")
 
     monkeypatch.setattr(AcpClient, "new_session", lost)
@@ -82,7 +100,7 @@ async def test_restart_reconciles_native_id_committed_before_relationship_bind(m
         manager._db, ServiceConfig(remote_acp=manager._remote_acp_targets),
     )
     manager._sessions.clear()
-    restored = restarted.get_session(session.session_id)
+    restored = _restored(restarted, session.session_id)
     assert restored.acp_session_id == "accepted-native"
     assert manager._db.get_relationship(session.session_id)["native_id"] is None
     if operation == "resume":
@@ -100,7 +118,9 @@ async def test_restart_reconciles_native_id_committed_before_relationship_bind(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["permission", "form", "prompt"])
-async def test_stop_during_authority_inspection_refuses_admission(managed, monkeypatch, operation):
+async def test_stop_during_authority_inspection_refuses_admission(
+    managed: Any, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
     manager, _, _, _ = managed
     started = await create(manager)
     session = manager.get_session(started.session_id)
@@ -111,7 +131,7 @@ async def test_stop_during_authority_inspection_refuses_admission(managed, monke
     command = authority.command
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def delayed(op, *args):
+    async def delayed(op: str, *args: Any) -> Any:
         result = await command(op, *args)
         if op == "inspect":
             entered.set()
@@ -129,7 +149,9 @@ async def test_stop_during_authority_inspection_refuses_admission(managed, monke
     await asyncio.wait_for(entered.wait(), 2)
     await manager.stop_session(session.session_id)
     release.set()
-    with pytest.raises(authority.RelationshipRefused):
+    # The Stop preempts a Submit's admission; the answers are not routed.
+    refused = OperationStopped if operation == "prompt" else authority.RelationshipRefused
+    with pytest.raises(refused):
         await task
     assert session.status == SessionStatus.STOPPED and session.client is None
     assert session.turn_count == 0 and manager._db.execute_read(
@@ -143,11 +165,11 @@ async def test_stop_during_authority_inspection_refuses_admission(managed, monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["absent", "reserved", "unknown", "wrong-owner", "uncertain"])
 async def test_unconfirmed_reservation_retirement_requires_authoritative_reconciliation(
-    managed, monkeypatch, outcome,
-):
+    managed: Any, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
     manager, calls, claims, _ = managed
 
-    async def unavailable():
+    async def unavailable() -> None:
         raise authority.RelationshipRefused("reservation authority refused")
 
     monkeypatch.setattr(authority, "require_capability", unavailable)
@@ -165,9 +187,9 @@ async def test_unconfirmed_reservation_retirement_requires_authoritative_reconci
             "request_id": row["id"], "namespace": authority.NAMESPACE,
             "kind": "bridge", "recovery": row["recovery"],
         })
-    inspected = []
+    inspected: list[dict[str, Any]] = []
 
-    async def reconcile(op, owner=None, payload=None):
+    async def reconcile(op: str, owner: Any = None, payload: Any = None) -> Any:
         if op == "reserve":
             pytest.fail("retirement must not create a reservation")
         if op == "inspect" and "allow_missing" in payload:
@@ -202,7 +224,9 @@ async def test_unconfirmed_reservation_retirement_requires_authoritative_reconci
 
 
 @pytest.mark.asyncio
-async def test_clean_drain_during_authority_inspection_cannot_admit_a_turn(managed, monkeypatch):
+async def test_clean_drain_during_authority_inspection_cannot_admit_a_turn(
+    managed: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     expected = json.loads((
         Path(__file__).resolve().parents[1]
         / "contract/fixtures/http/current/managed-drain-generation-43.json"
@@ -213,7 +237,7 @@ async def test_clean_drain_during_authority_inspection_cannot_admit_a_turn(manag
     command = authority.command
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def delayed(op, *args):
+    async def delayed(op: str, *args: Any) -> Any:
         result = await command(op, *args)
         if op == "inspect":
             entered.set()
@@ -250,12 +274,14 @@ async def test_clean_drain_during_authority_inspection_cannot_admit_a_turn(manag
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["reserve", "bind", "close"])
-async def test_lost_transaction_remains_unknown_when_reconciliation_refuses(managed, monkeypatch, operation):
+async def test_lost_transaction_remains_unknown_when_reconciliation_refuses(
+    managed: Any, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
     manager, calls, claims, _ = managed
     command = authority.command
     lose = True
 
-    async def lost(op, *args):
+    async def lost(op: str, *args: Any) -> Any:
         nonlocal lose
         if op == "inspect" and not lose:
             raise authority.RelationshipRefused("inspection unavailable")
@@ -276,7 +302,7 @@ async def test_lost_transaction_remains_unknown_when_reconciliation_refuses(mana
         monkeypatch.setattr(authority, "command", lost)
         with pytest.raises(HTTPException) as refused:
             await create(manager)
-        assert refused.value.detail["code"] == "relationship_outcome_unknown"
+        assert cast(dict[str, Any], refused.value.detail)["code"] == "relationship_outcome_unknown"
         session = next(iter(manager._sessions.values()))
     assert len(claims) == 1 and calls.count("new") == (0 if operation == "reserve" else 1)
     assert manager.get_session(session.session_id) is session
@@ -286,16 +312,18 @@ async def test_lost_transaction_remains_unknown_when_reconciliation_refuses(mana
 
 
 @pytest.mark.asyncio
-async def test_relationship_subject_lookup_is_indexed_and_refuses_ambiguity(managed, monkeypatch):
+async def test_relationship_subject_lookup_is_indexed_and_refuses_ambiguity(
+    managed: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     manager, _, _, _ = managed
     started = await create(manager)
     await manager.end_session(started.session_id)
     row = manager._db.get_relationship(started.session_id)
     subject = row["claim"]["ref"]
     execute_read = manager._db.execute_read
-    observed = []
+    observed: list[tuple[str, Any]] = []
 
-    def read(sql, params=()):
+    def read(sql: str, params: Any = ()) -> Any:
         observed.append((sql, params))
         return execute_read(sql, params)
 
@@ -316,18 +344,20 @@ async def test_relationship_subject_lookup_is_indexed_and_refuses_ambiguity(mana
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("repeated", [False, True])
-async def test_cancelled_start_persists_accepted_id_before_awaiting_cleanup(managed, monkeypatch, repeated):
+async def test_cancelled_start_persists_accepted_id_before_awaiting_cleanup(
+    managed: Any, monkeypatch: pytest.MonkeyPatch, repeated: bool,
+) -> None:
     manager, calls, claims, _ = managed
     accepted, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     shutdown = AcpClient.shutdown
 
-    async def known(client, **kwargs):
+    async def known(client: AcpClient, **kwargs: Any) -> Any:
         calls.append("accepted-new")
         client._acp_session_id = "accepted-before-cleanup"
         accepted.set()
         await asyncio.Event().wait()
 
-    async def delayed_shutdown(client):
+    async def delayed_shutdown(client: AcpClient) -> None:
         cleaning.set()
         await release.wait()
         await shutdown(client)
@@ -361,7 +391,7 @@ async def test_cancelled_start_persists_accepted_id_before_awaiting_cleanup(mana
         manager._db, ServiceConfig(remote_acp=manager._remote_acp_targets),
     )
     manager._sessions = restarted._sessions
-    restored = restarted.get_session(session.session_id)
+    restored = _restored(restarted, session.session_id)
     await restarted.resume_session(restored.session_id)
     assert calls == ["connect", "accepted-new", "connect", ("load", "accepted-before-cleanup")]
     assert len(claims) == 1

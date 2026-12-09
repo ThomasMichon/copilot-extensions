@@ -2,11 +2,14 @@
 
 The owner takes envelopes from its inbox in sequence order and runs each as a
 **step**: the pluggable ``step`` function, in a task of its own whose context
-marks it as that step (:mod:`.context`). The owner awaits the step before it
-takes the next envelope, so no two steps of one session interleave. A step
-that needs another operation on its own session calls that operation's body
-directly; a command it sends its own owner fails loudly with
-:class:`~.messages.SelfSendError`, since it could only deadlock.
+marks it as that step (:mod:`.context`). A command's step runs in a copy of
+the context its caller sent, so it sees what the caller's code would have seen
+had it run the operation itself; an event's step runs in a copy of the
+owner's. The owner awaits the step before it takes the next envelope, so no
+two steps of one session interleave. A step that needs another operation on
+its own session calls that operation's body directly; a command sent to an
+owner by its running step, or by any step that step is waiting on, fails
+loudly with :class:`~.messages.SelfSendError`, since it could only deadlock.
 
 Replies. A command's step result, or its exception, settles its reply. A
 command a sweep superseded (:mod:`.inbox`) is refused with "stopping" and no
@@ -15,12 +18,14 @@ owner: the owner has lost an outcome, so it can no longer trust its state. So
 does an effect outcome that cannot become an event, at once, even while a step
 runs; that step is cancelled.
 
-Preemption. A sweeping command enqueued while a Start, Submit, Resync or
-Resume step runs cancels that step if it is inside a :meth:`preemptible`
-region, the parts of a handler whose cancellation cleanup is safe; otherwise
-the step's next region refuses to start. Either way its caller gets
+Preemption. A sweeping command enqueued while a Start, Submit, Resync,
+Resume or Handoff step runs cancels that step if it is inside a
+:meth:`preemptible` region, the parts of a handler whose cancellation cleanup
+is safe; otherwise the step's next region refuses to start. Either way its caller gets
 "stopping", also when a cancelled step absorbs the cancellation and returns.
-Interrupt never preempts.
+A step is cancelled at most once, whether by preemption or by its caller
+(:meth:`cancel_running`). Interrupt never preempts. Handler code that may run
+inside or outside a step enters the region through :func:`step_preemptible`.
 
 Exit. An owner at rest -- no running step, an empty inbox, no effects, and a
 session the ``at_rest`` predicate calls settled -- retires: it closes its
@@ -48,8 +53,8 @@ from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from .context import current_step, mark_step
-from .effects import EffectRegistry, ToEvent
+from .context import act_for, current_step, effect_owner, in_chain, mark_step
+from .effects import EffectRegistry, ToEvent, no_event
 from .inbox import Envelope, Inbox
 from .messages import (
     SWEEPING, SWEPT, Command, CommandKind, CommandRefused, Event, Generations, Message,
@@ -154,6 +159,7 @@ class SessionOwner:
         self._inbox = Inbox()
         self._effects = EffectRegistry(
             self._post_event, self._record_crash, self._inbox.poke, label=session_id,
+            token=self,
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[None] | None = None
@@ -219,38 +225,91 @@ class SessionOwner:
         """Drop a command its caller gave up on, if the owner has not taken it yet."""
         return self._inbox.withdraw(envelope)
 
+    def cancel_running(self, envelope: Envelope) -> asyncio.Task[Any] | None:
+        """Cancel ``envelope``'s step if it is the one running; return its task.
+
+        For a caller that would have cancelled the operation had it run it
+        itself. The step's reply then settles with its outcome as usual: its
+        result if it absorbs the cancellation and returns, unless a sweep
+        preempted it. A step a sweep already cancelled is not cancelled again,
+        so its cleanup is not interrupted; its task is still returned.
+        """
+        running = self._running
+        if running is None or running.envelope is not envelope or running.task.done():
+            return None
+        running.cancel()
+        return running.task
+
     def _post_event(self, event: Event) -> None:
         self._inbox.put(event, reply=None, now=asyncio.get_running_loop().time())
 
     # -- steps ---------------------------------------------------------------
 
-    def _current_record(self) -> _Running | None:
-        """The running or lingering step the running code belongs to, if any."""
+    def _current_record(self, *, chain: bool = False) -> _Running | None:
+        """The running or lingering step the running code belongs to, if any.
+
+        With ``chain``, also when the running code belongs to a step of another
+        owner that this step is waiting on.
+        """
         mark = current_step()
         for running in (self._running, self._lingering):
-            if (
-                running is not None
-                and not running.task.done()
-                and mark == (self, running.envelope.seq)
-            ):
+            if running is None or running.task.done():
+                continue
+            seq = running.envelope.seq
+            if mark == (self, seq) or (chain and in_chain(self, seq)):
                 return running
         return None
 
     def in_step(self) -> bool:
-        """Whether the running code belongs to this owner's step.
+        """Whether the running code belongs to this owner's step, or to a step it waits on.
 
-        That is the running step and the tasks it created or, once the owner has
-        exited, the step it cancelled and that step's tasks, until the step ends.
+        That is the running step and the tasks it created, and the steps of other
+        owners that it is waiting on (they carry its mark, :mod:`.context`), or,
+        once the owner has exited, the step it cancelled and those tasks, until
+        the step ends.
+        """
+        return self._current_record(chain=True) is not None
+
+    def runs_here(self) -> bool:
+        """Whether the running code belongs to this owner's own step (not one it waits on).
+
+        There, an operation on this session runs inline, as part of the step.
         """
         return self._current_record() is not None
+
+    def queued_from(self, task: asyncio.Task[Any] | None) -> bool:
+        """Whether a queued command was sent for ``task`` (its ``origin``).
+
+        For a step whose bounded wait on ``task`` expired: that task may have
+        been waiting on this owner in turn (3.3).
+        """
+        return task is not None and any(
+            isinstance(envelope.message, Command) and envelope.message.origin is task
+            for envelope in self._inbox.queued()
+        )
 
     def owns(self, task: asyncio.Task[Any] | None) -> bool:
         """Whether ``task`` is this owner's own task or one of its effects."""
         return task is not None and (task is self._task or task in self._effects)
 
+    def in_effect(self) -> bool:
+        """Whether the running code belongs to one of this owner's effects."""
+        return effect_owner() is self
+
+    def preemptible_here(self) -> bool:
+        """Whether the running code is the step task of a step Stop may preempt."""
+        running = self._running
+        mark = current_step()
+        return (
+            running is not None
+            and running.sweepable
+            and mark == (self, running.envelope.seq)
+            and running.task is asyncio.current_task()
+        )
+
     @contextlib.contextmanager
     def preemptible(self) -> Iterator[None]:
-        """Mark a region of a Start, Submit, Resync or Resume step that Stop may cancel.
+        """Mark a region of a swept step (:data:`~.messages.SWEPT`) that Stop may cancel.
 
         Only for regions whose cancellation cleanup is safe. Entered after a
         sweeping command was queued, it raises ``CancelledError`` at once.
@@ -282,7 +341,12 @@ class SessionOwner:
         # Also set when a region is cancelled: a step that outlives the cancellation
         # (asyncio.wait_for can absorb one) must not enter another region.
         running.sweep_pending = True
-        if running.regions and running.cancel(STOPPING):
+        # Cancel once: neither a later sweeping command nor the step's own caller
+        # (cancel_running) may interrupt the cleanup the first cancellation started
+        # inside the region. A step its caller already cancelled still counts as
+        # preempted, so its reply is "stopping" however it ends.
+        if running.regions and not running.preempted:
+            running.cancel(STOPPING)
             running.preempted = True
 
     # -- effects -------------------------------------------------------------
@@ -292,11 +356,20 @@ class SessionOwner:
         kind: str,
         coro: Coroutine[Any, Any, Any],
         *,
-        gens: Generations,
-        to_event: ToEvent,
+        gens: Generations = Generations(),
+        to_event: ToEvent = no_event,
+        context: contextvars.Context | None = None,
+        name: str | None = None,
     ) -> asyncio.Task[Any]:
-        """Run ``coro`` as a registered effect whose outcome comes back as an event."""
-        return self._effects.start(kind, coro, gens=gens, to_event=to_event)
+        """Run ``coro`` as a registered effect whose outcome comes back as an event.
+
+        By default the effect's finish only wakes the owner, and it starts in
+        ``detached_context()``; ``context`` starts it in a copy of that
+        context instead, with its step marks cleared.
+        """
+        return self._effects.start(
+            kind, coro, gens=gens, to_event=to_event, context=context, name=name,
+        )
 
     def effect_in_flight(self, kind: str) -> bool:
         return self._effects.in_flight(kind)
@@ -366,7 +439,8 @@ class SessionOwner:
                 self._log_step(envelope, "", "", f"refused: {refusal}", 0.0)
                 return
         loop = asyncio.get_running_loop()
-        context = contextvars.copy_context()
+        carried = message.context if isinstance(message, Command) else None
+        context = carried.copy() if carried is not None else contextvars.copy_context()
         context.run(mark_step, self, envelope.seq)
         before = self._state()
         started = loop.time()
@@ -396,6 +470,8 @@ class SessionOwner:
         self._log_step(envelope, before, self._state(), outcome, latency)
 
     async def _call_step(self, message: Message) -> Any:
+        if isinstance(message, Command):
+            act_for(message.origin)
         return await self._step(self, message)
 
     def _state(self) -> str:
@@ -505,6 +581,23 @@ class SessionOwner:
         lingering = self._lingering
         return None if lingering is None or lingering.task.done() else lingering.task
 
+    def lingering_for(self, envelope: Envelope) -> asyncio.Task[Any] | None:
+        """:attr:`lingering_step`, if it is ``envelope``'s step."""
+        lingering = self._lingering
+        if lingering is None or lingering.envelope is not envelope:
+            return None
+        return self.lingering_step
+
+    def ending(self) -> bool:
+        """Whether a Stop, End or Shutdown is running or queued on this owner."""
+        running = self._running
+        if running is not None and running.envelope.message.kind in SWEEPING:
+            return True
+        return any(
+            isinstance(envelope.message, Command) and envelope.message.kind in SWEEPING
+            for envelope in self._inbox.queued()
+        )
+
     def snapshot(self) -> OwnerSnapshot:
         now = asyncio.get_running_loop().time()
         running = self._running
@@ -528,3 +621,26 @@ class SessionOwner:
             oldest_reply_age=None if oldest is None else now - oldest,
             exited=self._exited,
         )
+
+
+def current_owner() -> SessionOwner | None:
+    """The owner of the innermost step the running code belongs to, if any."""
+    mark = current_step()
+    owner = mark[0] if mark is not None else None
+    return owner if isinstance(owner, SessionOwner) else None
+
+
+@contextlib.contextmanager
+def step_preemptible() -> Iterator[None]:
+    """Enter the running step's preemptible region if Stop may preempt that step.
+
+    For handler code that runs both as a swept step (:data:`~.messages.SWEPT`)
+    and elsewhere (another kind of step, or no owner at all), where it runs
+    unchanged.
+    """
+    owner = current_owner()
+    if owner is not None and owner.preemptible_here():
+        with owner.preemptible():
+            yield
+    else:
+        yield

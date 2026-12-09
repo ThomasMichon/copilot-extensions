@@ -6,9 +6,9 @@ depends on: an Interrupt never overtakes the Submit it targets, and a Stop
 never overtakes the Start it should cancel.
 
 A command that ends the session (:data:`~.messages.SWEEPING`) sweeps the queue
-when it is enqueued: every earlier Start, Submit, Resync or Resume still
-queued is marked superseded, and the owner refuses it with "stopping" when it
-reaches it, without running anything. None of them had been answered, so this
+when it is enqueued: every earlier Start, Submit, Resync, Resume or Handoff
+still queued is marked superseded, and the owner refuses it with "stopping"
+when it reaches it, without running anything. None of them had been answered, so this
 is a valid order. Interrupt does not sweep.
 
 A command's reply future settles exactly once. Until the owner dequeues the

@@ -22,6 +22,7 @@ import pytest
 from agent_bridge.connect import ConnectTracker
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
+from agent_bridge.session_routing import OperationStopped
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.protocol import FAILED_ACP_HANDSHAKE_FAULT
 from agent_bridge.routes.sessions import _session_info
@@ -3411,7 +3412,8 @@ async def test_stop_serializes_with_inflight_reattach(
     await reattach_started.wait()
 
     stop_task = asyncio.create_task(manager.stop_session(session.session_id))
-    await asyncio.sleep(0)  # let stop_session start waiting on the lock
+    for _ in range(20):  # let the stop's owner step start and wait on the lock
+        await asyncio.sleep(0)
     assert not stop_task.done()
 
     release_reattach.set()
@@ -3948,17 +3950,21 @@ class TestSubmitPrompt:
     @pytest.mark.asyncio
     async def test_submit_auto_resumes_stopped(
         self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
-        _patch_acp: MagicMock
+        _patch_acp: MagicMock, mock_acp_client: MagicMock
     ) -> None:
         """STOPPED sessions with an ACP session ID auto-resume on submit."""
         session = await session_manager.start_session(spawn_target)
         session.acp_session_id = "test-acp-id"
         session.status = SessionStatus.STOPPED
         session.client = None
+        release = _hold_turn(mock_acp_client, "Hello")
         # submit_prompt should auto-resume then deliver the prompt
         turn = await session_manager.submit_prompt(session.session_id, "Hello")
         assert isinstance(turn, int)
         assert session.status == SessionStatus.RUNNING
+        release.set()
+        if session._prompt_task is not None:
+            await session._prompt_task
 
     @pytest.mark.asyncio
     async def test_submit_cancels_out_of_turn_bracket(
@@ -5572,6 +5578,24 @@ class TestCodespaceRequiresSessionHost:
         )) is False
 
 
+def _hold_turn(client: MagicMock, prompt: str) -> asyncio.Event:
+    """Hold ``prompt``'s turn on ``client`` until the returned event is set.
+
+    A routed submit returns to its caller a few loop iterations after its owner
+    step starts the turn, by which time an instant mock turn has settled.
+    """
+    release = asyncio.Event()
+    reply = client.send_prompt.return_value
+
+    async def send(text: str, *_args: Any, **_kwargs: Any) -> Any:
+        if text == prompt:
+            await release.wait()
+        return reply
+
+    client.send_prompt.side_effect = send
+    return release
+
+
 class TestDurablePromptQueue:
     """Durable send-or-queue (pending_prompts) + drain-on-settle (#4114)."""
 
@@ -5632,6 +5656,7 @@ class TestDurablePromptQueue:
         order, one per turn, each exactly once."""
         session = await session_manager.start_session(spawn_target)
         sid = session.session_id
+        release = _hold_turn(mock_acp_client, "A")
         # First prompt runs; two follow-ups queue behind it.
         await session_manager.submit_or_queue_prompt(sid, "A")
         assert session.status == SessionStatus.RUNNING
@@ -5639,6 +5664,7 @@ class TestDurablePromptQueue:
         await session_manager.submit_or_queue_prompt(sid, "C")
         assert session_manager._db.count_pending_prompts(sid) == 2
 
+        release.set()
         await self._settle_chain(session_manager, session, sid)
 
         sent = [c.args[0] for c in mock_acp_client.send_prompt.call_args_list]
@@ -5685,10 +5711,12 @@ class TestDurablePromptQueue:
     @pytest.mark.asyncio
     async def test_interrupt_clears_queue(
         self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
-        _patch_acp: MagicMock
+        _patch_acp: MagicMock, mock_acp_client: MagicMock
     ) -> None:
         session = await session_manager.start_session(spawn_target)
         sid = session.session_id
+        release = _hold_turn(mock_acp_client, "A")
+        mock_acp_client.cancel_prompt.side_effect = lambda **_: release.set()
         # A live turn with queued follow-ups.
         await session_manager.submit_or_queue_prompt(sid, "A")
         await session_manager.submit_or_queue_prompt(sid, "B")
@@ -6350,9 +6378,15 @@ class TestCodespaceExclusiveClaim:
     async def test_stop_during_admission_waits_before_acknowledging_dormancy(
         self, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, phase: str,
     ) -> None:
+        """The Stop waits for the admission, then refuses the start it preempted.
+
+        The refused start rolls back its own claim before the Stop commits.
+        """
         import threading
 
         entered, finish = threading.Event(), threading.Event()
+        releases = Mock(return_value=True)
+        monkeypatch.setattr("agent_bridge.session_manager._release_codespace_claim", releases)
         manager = SessionManager(tmp_db)
 
         def wait_for_stop(result: tuple[str, str | None]) -> tuple[str, str | None]:
@@ -6378,11 +6412,14 @@ class TestCodespaceExclusiveClaim:
             assert session.status == SessionStatus.STARTING
             assert _db_row(tmp_db, session.session_id)["status"] == SessionStatus.STARTING.value
             finish.set()
-            await asyncio.wait_for(asyncio.gather(start, stop), 5)
+            with pytest.raises(OperationStopped, match="stopping"):
+                await asyncio.wait_for(start, 5)
+            await asyncio.wait_for(stop, 5)
             assert cast(SessionStatus, session.status) == SessionStatus.STOPPED
             assert session.client is None
             assert _db_row(tmp_db, session.session_id)["status"] == SessionStatus.STOPPED.value
-            assert session.session_id in manager._codespace_lock_sessions
+            releases.assert_called_once()
+            assert session.session_id not in manager._codespace_lock_sessions
         finally:
             finish.set()
             with contextlib.suppress(BaseException):
@@ -6425,7 +6462,8 @@ class TestCodespaceExclusiveClaim:
             assert tmp_db.get_session(session.session_id) is not None
             assert session.session_id in manager._codespace_lock_sessions
             finish.set()
-            await start
+            with pytest.raises(OperationStopped, match="stopping"):
+                await start
             await end
             releases.assert_called_once()
             assert not manager._sessions and not manager._codespace_lock_sessions

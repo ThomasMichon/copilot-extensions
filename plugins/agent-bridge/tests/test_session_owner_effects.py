@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from typing import Any
 
@@ -19,7 +20,14 @@ from agent_bridge.session_owner.messages import (
     Message,
     OwnerGone,
 )
-from agent_bridge.session_owner.owner import OWNER_FAILED, STOPPING, SessionOwner
+from agent_bridge.session_owner.context import current_step
+from agent_bridge.session_owner.owner import (
+    OWNER_FAILED,
+    STOPPING,
+    SessionOwner,
+    current_owner,
+    step_preemptible,
+)
 
 from test_session_owner import Script, held, never_at_rest, reply_of, task_of, until
 
@@ -277,6 +285,32 @@ async def test_an_outcome_that_cannot_become_an_event_after_exit_is_logged(
     assert lost[0].exc_info is not None and isinstance(lost[0].exc_info[1], KeyError)
 
 
+@pytest.mark.asyncio
+async def test_an_effect_started_in_a_given_context_belongs_to_its_owner() -> None:
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="")
+    seen: list[tuple[str, object, bool, bool]] = []
+
+    async def grandchild(owner: SessionOwner) -> bool:
+        return owner.in_effect()
+
+    async def work(owner: SessionOwner) -> None:
+        nested = await asyncio.create_task(grandchild(owner))
+        seen.append((marker.get(), current_step(), owner.in_effect(), nested))
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        assert not owner.in_effect()
+        marker.set("caller")
+        return owner.start_effect("turn", work(owner), context=contextvars.copy_context())
+
+    owner = SessionOwner("s", step=Script(submit=launch))
+    owner.start()
+    task = await reply_of(owner.enqueue(Command(K.SUBMIT)))
+    await task
+
+    assert seen == [("caller", None, True, True)]
+    assert not owner.in_effect()
+
+
 # -- preemption -----------------------------------------------------------------
 
 
@@ -463,13 +497,75 @@ async def test_only_a_swept_step_has_preemptible_regions() -> None:
 @pytest.mark.asyncio
 async def test_stop_does_not_cancel_a_non_swept_step() -> None:
     gate, entered = asyncio.Event(), asyncio.Event()
-    owner = SessionOwner("s", step=Script(handoff=held(gate, entered)))
+    owner = SessionOwner("s", step=Script(inspect=held(gate, entered)))
     owner.start()
-    running = owner.enqueue(Command(K.HANDOFF, "handed"))
+    running = owner.enqueue(Command(K.INSPECT, "handed"))
     await entered.wait()
     stop = owner.enqueue(Command(K.STOP))
     await asyncio.sleep(0)
     gate.set()
 
     assert await reply_of(running) == "handed"
+    await reply_of(stop)
+
+
+@pytest.mark.asyncio
+async def test_step_preemptible_enters_the_region_only_where_stop_may_cancel() -> None:
+    entered = asyncio.Event()
+    outside: list[bool] = []
+
+    async def body() -> str:
+        with step_preemptible():
+            entered.set()
+            await asyncio.Event().wait()
+        return "unreachable"
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        assert current_owner() is owner
+        return await body()
+
+    async def inspect(owner: SessionOwner, message: Message) -> Any:
+        outside.append(owner.preemptible_here())
+        with step_preemptible():
+            return "ran unchanged"
+
+    owner = SessionOwner(
+        "s", step=Script(submit=submit, inspect=inspect), at_rest=never_at_rest,
+    )
+    owner.start()
+    assert await reply_of(owner.enqueue(Command(K.INSPECT))) == "ran unchanged"
+    with step_preemptible():
+        assert current_owner() is None
+    running = owner.enqueue(Command(K.SUBMIT))
+    await entered.wait()
+    stop = owner.enqueue(Command(K.STOP))
+
+    with pytest.raises(CommandRefused, match=STOPPING):
+        await reply_of(running)
+    await reply_of(stop)
+    assert outside == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_child_task_of_a_step_runs_its_region_body_unpreemptibly() -> None:
+    gate, entered = asyncio.Event(), asyncio.Event()
+
+    async def child() -> str:
+        with step_preemptible():
+            entered.set()
+            await gate.wait()
+        return "child finished"
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        return await asyncio.create_task(child())
+
+    owner = SessionOwner("s", step=Script(submit=submit))
+    owner.start()
+    running = owner.enqueue(Command(K.SUBMIT))
+    await entered.wait()
+    stop = owner.enqueue(Command(K.STOP))
+    await asyncio.sleep(0)
+    gate.set()
+
+    assert await reply_of(running) == "child finished"
     await reply_of(stop)

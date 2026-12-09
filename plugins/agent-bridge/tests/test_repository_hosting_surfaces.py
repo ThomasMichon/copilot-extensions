@@ -7,7 +7,7 @@ import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,10 +15,10 @@ from repository_policy import AgentHostingError
 
 from agent_bridge import inventory_cli, local_launch_preparation, workspace_creation
 from agent_bridge.client import BridgeClientError
-from agent_bridge.models import SessionStatus
 from agent_bridge.remote_operations import CarrierRequestRouter
 from agent_bridge.routes import ui_tasks
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 from test_repository_hosting_policy import deny, local_scope as _local_scope, repo as _repo
 from test_workspace_creation import creation_rig as _creation_rig, rig as _rig
@@ -29,8 +29,14 @@ creation_rig = _creation_rig
 rig = _rig
 
 
+def _row(manager: SessionManager, session_id: str) -> dict[str, Any]:
+    row = manager.db.get_session(session_id)
+    assert row is not None
+    return row
+
+
 @pytest.mark.asyncio
-async def test_keyed_denial_precedes_allocation_and_journal(creation_rig) -> None:
+async def test_keyed_denial_precedes_allocation_and_journal(creation_rig: Any) -> None:
     rig = creation_rig
     rig.target.cwd = rig.row["path"]
     deny(Path(rig.row["path"]))
@@ -45,12 +51,12 @@ async def test_keyed_denial_precedes_allocation_and_journal(creation_rig) -> Non
 
 @pytest.mark.asyncio
 async def test_keyed_policy_added_after_allocation_retains_original_reservation(
-    creation_rig, monkeypatch: pytest.MonkeyPatch,
+    creation_rig: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = creation_rig
     rig.target.cwd = rig.row["path"]
 
-    async def resolve(*_a, **_k):
+    async def resolve(*_a: Any, **_k: Any) -> tuple[list[str], str, dict[str, str]]:
         deny(Path(rig.row["path"]))
         return ["copilot"], rig.row["path"], {}
 
@@ -76,7 +82,7 @@ async def test_ui_embody_checks_fresh_actual_record_before_seed(
 ) -> None:
     calls: list[list[str]] = []
 
-    async def owner(args, **_kwargs):
+    async def owner(args: list[str], **_kwargs: Any) -> tuple[dict[str, Any], str]:
         calls.append(args)
         assert "embody" not in args and "--seed" not in args
         deny(repo)
@@ -100,9 +106,9 @@ async def test_ui_task_refuses_before_source_allocation(repo: Path, monkeypatch:
     )))
     owner = AsyncMock()
     monkeypatch.setattr(ui_tasks, "_aw", owner)
-    response = await ui_tasks.start_task(SimpleNamespace())
+    response = await ui_tasks.start_task(cast(Any, SimpleNamespace()))
     assert response.status_code == 409
-    assert "expose_agent" in response.body.decode()
+    assert "expose_agent" in bytes(response.body).decode()
     owner.assert_not_awaited()
 
 
@@ -110,7 +116,7 @@ def test_cli_denial_precedes_reservation_and_mux(monkeypatch: pytest.MonkeyPatch
     calls: list[list[str]] = []
     client = MagicMock()
 
-    def owner(args, **_kwargs):
+    def owner(args: list[str], **_kwargs: Any) -> SimpleNamespace:
         calls.append(args)
         if args[1] == "record":
             return SimpleNamespace(returncode=0, stdout=json.dumps({
@@ -140,6 +146,7 @@ async def test_live_message_delivery_remains_usable_after_repository_denial(
     monkeypatch.setattr(session_manager, "_notify_host_reapable", AsyncMock())
     deny(repo)
     turn = await session_manager.submit_prompt("live", "message to existing agent")
+    assert session._prompt_task is not None
     await session._prompt_task
     assert turn == 0
     delivered.assert_awaited_once_with(session, 0, "message to existing agent")
@@ -172,6 +179,7 @@ async def test_completed_stop_during_outer_resume_admission_retains_authority(
     from agent_bridge import hosting_policy, worktree_native_resume
     from agent_bridge.acquisition_store import AcquisitionStore
     from agent_bridge.cold_outages import ColdRecoveryStoppedError
+    from agent_bridge.session_routing import OperationStopped
 
     manager = session_manager
     session = Session(
@@ -189,7 +197,7 @@ async def test_completed_stop_during_outer_resume_admission_retains_authority(
     monkeypatch.setattr(manager, "_notify_host_reapable", AsyncMock())
     if initial_stop:
         await manager.stop_session(session.session_id, force=True)
-    previous = manager.db.get_session(session.session_id)["cold_recovery_stop_token"]
+    previous = _row(manager, session.session_id)["cold_recovery_stop_token"]
     store = AcquisitionStore(manager.db)
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -212,13 +220,18 @@ async def test_completed_stop_during_outer_resume_admission_retains_authority(
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
         await manager.stop_session(session.session_id, force=True)
-        stopped = manager.db.get_session(session.session_id)
+        stopped = _row(manager, session.session_id)
         token = stopped["cold_recovery_stop_token"]
         assert token and token != previous
         assert session._stop_requested is False
         release.set()
-        with pytest.raises(ColdRecoveryStoppedError, match="stop superseded"):
-            await pending
+        if entry == "implicit":
+            # The Stop preempts the Submit's implicit resume in hosting admission.
+            with pytest.raises(OperationStopped, match="is stopping, not idle"):
+                await pending
+        else:
+            with pytest.raises(ColdRecoveryStoppedError, match="stop superseded"):
+                await pending
         assert manager.db.get_session(session.session_id) == stopped
         assert manager.db.execute_read("SELECT * FROM turns") == []
         assert manager.db.execute_read("SELECT * FROM acquisition_launch_gates") == []

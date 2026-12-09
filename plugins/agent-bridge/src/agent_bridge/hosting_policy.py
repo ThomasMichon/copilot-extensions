@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from repository_policy import AgentHostingError, require_agent_hosting, validate_hosting_result
 
+from .session_launch_lock import bounded
+
 if TYPE_CHECKING:
     from ssh_manager import CommandResult
 
@@ -328,7 +330,7 @@ async def query_ssh_policy(target: SpawnTarget, *, operation: str) -> dict[str, 
         return await manager.exec_command(host, command, timeout=30)
 
     try:
-        result = await asyncio.wait_for(read_policy(), timeout=30)
+        result = await bounded(read_policy(), 30)  # in this task: a step's cancel stays visible
     except (
         OSError, ConnectionError, TimeoutError, asyncio.TimeoutError,
         SSHProfileResolutionError, subprocess.TimeoutExpired,

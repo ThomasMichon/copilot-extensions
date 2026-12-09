@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from agent_bridge import interleave_points
+from agent_bridge.session_owner.context import acting_task
 
 PER_SESSION_METHODS = (
     "resume_session",
@@ -136,7 +137,7 @@ class CallRecorder:
         async def wrapper(session_id: str, *args: Any, **kwargs: Any) -> Any:
             sid = self._sid(session_id)
             frames = _running.get()
-            task = asyncio.current_task()
+            task = acting_task()  # a routed step acts for its caller
             if frames:
                 caller, caller_sid, caller_task = frames[-1]
                 self.calls.append(Call(caller, caller_sid, name, sid, caller_task is task))

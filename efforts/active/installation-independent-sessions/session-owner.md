@@ -4,8 +4,8 @@ Back to the [canonical effort](README.md).
 
 Status: accepted. R0 (the interleaving harness and characterization suite),
 R1 (the index writer, 3.6), R2 (the single write point for `status`, `client`
-and `_prompt_task`) and R3a (the owner package, not yet wired in) are
-implemented; section 4 lists the rest. Scope: `plugins/agent-bridge`. A
+and `_prompt_task`), R3a (the owner package) and R3b (per-session operations
+routed through it) are implemented; section 4 lists the rest. Scope: `plugins/agent-bridge`. A
 prerequisite for the remaining Session Host slices, S6a-2 (hosted relaunch) and
 S6b (removal of the process-owned path); builds on S6a-1 (#15750), which has
 landed. Section 9 records how the design changed in review and implementation.
@@ -286,15 +286,15 @@ Head-of-line delay stays small because decisions are synchronous and the only
 wait inside a step is the bounded persist.
 
 Commands that end the session (`Stop`, `End` and `Shutdown`) **sweep** when
-they're enqueued. Any earlier-sequenced Start, Submit, Resync or Resume command
-that hasn't been dequeued yet is marked superseded. When it's dequeued, it's
+they're enqueued. Any earlier-sequenced Start, Submit, Resync, Resume or Handoff
+command that hasn't been dequeued yet is marked superseded. When it's dequeued, it's
 refused with reason "stopping", with no persist and no effects. This is a valid
 linearization, because none of those commands had been acknowledged. Interrupt
 does not sweep the inbox: it's decided in order, after the Submit it follows.
 It does clear the durable prompt queue (3.8), and by then that queue holds every
 queued Submit sequenced before it. Tests cover each overtaking pair: Submit then
-Interrupt, Start then Stop, Submit then Stop, Resync then Stop, and Resume then
-End.
+Interrupt, Start then Stop, Submit then Stop, Resync then Stop, Resume then
+End, and Handoff then Stop.
 
 **Reply futures:**
 
@@ -303,7 +303,9 @@ End.
   envelope is dropped unanswered, so a cancelled Submit is never sent later.
 - Once a command is dequeued, the caller's cancellation doesn't cancel it. The
   manager awaits the reply under `asyncio.shield`, and the owner finishes the
-  step and its effects.
+  step and its effects. R3b's routed entrypoints forward the cancellation
+  instead (9): the step is cancelled, at most once, and the caller waits for
+  its cleanup, as if it had run the body itself.
 - A command that can't complete within its bound replies with an explicit
   unconfirmed outcome (today's `stop_unconfirmed`), and its obligation stays
   recorded.
@@ -319,15 +321,21 @@ reach a session in one of three ways:
   and awaits the reply. Routes, the CLI, manager-level passes (heartbeat and
   monitoring, startup reattach, dormancy, managed-message drain), detached
   background tasks and other sessions' owners all use these.
-- **Owner-local calls.** The body of each operation moves to a `_handle_*`
-  method that runs inside an owner step. When a running step needs another
-  operation on its own session, it calls the `_handle_*` body directly, as part
-  of the same step. There is no envelope, no reply future and no second pass
+- **Owner-local calls.** When a running step needs another operation on its
+  own session, it calls the public method, and the routing runs that method's
+  body inline, as part of the same step, because the caller is already the
+  session's step. There is no envelope, no reply future and no second pass
   through the inbox, and the step already has the session to itself. Implicit
   resume and the handoff source's own resume and stop are this kind (4, R3b).
 - **Tasks spawned by an earlier step** (turn runners, ACP callbacks, the
   auto-handoff task) are not inside the running step. They use external
   entrypoints, so their command is sequenced after the current step.
+
+Until R6 makes a launch an effect, R3b runs two external entrypoints beside
+the running step when a launch-carrying step runs with nothing queued behind
+it: an Interrupt, and an End of a remote ACP session (9). A Stop's refusals and
+its durable stop request run in the caller when it is sent; only its teardown
+is a step (9).
 
 A context variable carries `(owner, step sequence)`. It is set for each step,
 and child tasks the step creates inherit it. That includes the task Python 3.11
@@ -341,9 +349,10 @@ One hazard is left: a step that waits on a task spawned by an earlier step.
 Today's interrupt and stop do this, with a wait bounded to 10 s on the turn
 task. If that task awaits a reply from the same owner, each side waits for the
 other until the bound expires. R0 records which same-session calls the turn
-runner and ACP callbacks make. R3b turns any that are awaited into posts
-(enqueue without awaiting the reply). The owner also logs a step that reaches
-its bound while the inbox holds a command from the task it's waiting on.
+runner and ACP callbacks make. R3b keeps those waits bounded, and logs a step
+whose bound expires while the inbox holds a command from the task it's waiting
+on. Turning such calls into posts (enqueue without awaiting the reply) is left
+to the family slices.
 
 ### 3.4 Generations and timers
 
@@ -625,10 +634,12 @@ logic is unchanged and the owner just runs it one step at a time. What changes
 is the call structure (3.3):
 
 - Each public per-session method becomes an external entrypoint that enqueues
-  and awaits the reply. Its body moves, unchanged, to a `_handle_*` method.
-- A handler that today calls another public method on its own session calls the
-  matching `_handle_*` body instead, inside the same step. The known sites, all
-  of which R0 characterizes first:
+  and awaits the reply (`@routed`); the owner runs its unchanged body as the
+  step.
+- A handler that today calls another public method on its own session runs
+  that method's body inline, inside the same step: the routing sees that the
+  caller is already the session's step and doesn't enqueue. The known sites,
+  all of which R0 characterizes first:
   - the implicit resume in the submit path;
   - the queued-prompt drain kick and its resume, inside the locked submit or
     queue step;
@@ -665,7 +676,7 @@ handlers can't interleave, because the owner still runs one step at a time.
 | R1 | Writer thread per event loop for the Host index and cleanup ledger; data-only jobs; on-loop lock-wait check (warns in production, strict in tests) | none (latency only) | `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers run their transactions as writer jobs, and the cleanup ledger's settle wait polls on the loop between writer steps. `run_off_loop` remains only for blocking reaps. Existing on-loop call sites are listed in `LEGACY_ON_LOOP`. |
 | R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules; a source scan test keeps direct writes out. Until R3b installs R3a's owner check through `install_write_check`, the check only requires a write to run on an event-loop thread. Hydration from the database (`session_state.hydrating`) is exempt, because it runs before anything else can reach the sessions and may run from a CLI or a worker thread. A failed check warns once per call site, or raises under `AGENT_BRIDGE_STRICT_SESSION_WRITES=1`, which the agent-bridge tests set. |
 | R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures, effect registry, the preemptible region and the owner write check | none (not wired) | Unit-tested on its own. It provides the write check; R3b installs it. |
-| R3b | Step 1: split each per-session method into an external entrypoint and an owner-local `_handle_*` body, then route the entrypoints through the owner | operations on one session serialize | The risk PR. Same-session nested calls use the `_handle_*` bodies, and the self-send guard (3.3) fails loudly on any that were missed. It runs the full R0 suite. Background turn tasks register with the owner. |
+| R3b | Step 1: route each per-session entrypoint through the owner (`@routed`), with Stop, End and Shutdown preempting the launch regions; install the owner write check (observe-only) and shut the owners down with the daemon | operations on one session serialize | The risk PR. A same-session nested call runs its body inline in the current step, and the self-send guard (3.3) fails loudly on one sent from a task the step waits on. It runs the full R0 suite. Turn tasks a step starts run as the owner's effects. |
 | R4 | State enum, `decide()` skeleton, transition table and exhaustive table tests | none | States are derived from the current fields. |
 | R5a/b/c | Teardown family: Stop and End; Interrupt; Shutdown, drain and cold drain | per family | Subsumes the teardown fence, the stop flags and `pending_stop.reach`. |
 | R6a/b | Prompt family: Submit and the write boundary; queued delivery and implicit resume | per family | Subsumes the admission epoch and `SendGate`. |
@@ -810,10 +821,10 @@ whole migration.
 
 | Risk | Mitigation |
 |---|---|
-| R3b changes concurrency for every operation at once | R0 characterization first. The handler logic is unchanged; only the call structure changes (entrypoints and `_handle_*` bodies). Stop, End and Shutdown preempt through the existing hardened cancellation cleanup. The step-latency and stuck-owner signals catch a slow handler blocking its session. |
+| R3b changes concurrency for every operation at once | R0 characterization first. The handler logic is unchanged; only the call structure changes (routed entrypoints whose bodies run inline when the caller is already the session's step). Stop, End and Shutdown preempt through the existing hardened cancellation cleanup. The step-latency and stuck-owner signals catch a slow handler blocking its session. |
 | Head-of-line delay behind a contended persist | Bounded by the writer's per-transaction deadline. Only that session waits; the loop and other sessions don't. Queue depth and step latency are observable. |
 | A long handler during step 1 blocks its session's queue | Only preemptible handlers run long, and Stop, End and Shutdown preempt them. Queued Submits on a busy session are refused or enqueued as they are today. |
-| Re-entrancy deadlock (an operation on a session calling that same session) | Same-session nested calls use the `_handle_*` bodies inside the current step (3.3, 4). A self-send guard keyed on the running step fails loudly on a missed site, including from a child task the step created. A step waiting on an earlier step's task is bounded, and the owner logs it when that task is waiting for the owner. |
+| Re-entrancy deadlock (an operation on a session calling that same session) | Same-session nested calls run their bodies inline inside the current step (3.3, 4). A self-send guard keyed on the running step fails loudly on a missed site, including from a child task the step created. A step waiting on an earlier step's task is bounded, and the owner logs it when that task is waiting for the owner. |
 | One owner's bug affects other sessions | One task per owner with no shared TaskGroup; the done-callback fails only that session. |
 | Cross-process races during a zero-downtime cutover | Unchanged: the index compare-and-set and the cutover claims stay authoritative, and R1 keeps the file format. |
 | Delay to Tier 1 (the remaining hosted slices) | S6a-2 integrates after R3b rather than R7. S6b depends only on S6a-2 and R3b. |
@@ -915,7 +926,7 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
 
 - **Steps are pluggable.** The owner runs a step function for each message,
   with hooks for "at rest" and for describing its state, and a message is a
-  kind plus an opaque payload. R3b's step runs the existing `_handle_*` body.
+  kind plus an opaque payload. R3b's step runs the routed method's body.
   `decide()`, the persist and commit stages, the state enum and typed payloads
   arrive with R4 and the family slices.
 - **Failure is a callback.** An owner that exits through an exception calls
@@ -977,8 +988,138 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
 - **The oldest unsettled reply** includes the running step's command, so a
   step wedged with nothing queued behind it still shows its age. (7)
 - **Deferred to R3b:** logging a step that reaches its bound while the inbox
-  holds a command from the task it's waiting on (3.3). The bounds live in the
-  handlers R3b routes through the owner.
+  holds a command from the task it's waiting on (3.3). R3b does this.
+
+Implementing R3b changed 3.3, 4, 6 and 10 in these ways:
+
+- **A decorator instead of `_handle_*` bodies.** `@routed(kind)` wraps each
+  per-session entrypoint: start, submit (and the admission half of
+  submit-or-queue), interrupt, stop, end-if-idle, end, resync, resume and
+  handoff. A call sends a command whose payload is the method's body and
+  awaits the reply; the step runs the body in a copy of the caller's context.
+  The body runs inline instead, as part of the caller, when the caller is
+  already that session's step, which covers implicit resume and the handoff
+  source's own resume and stop without a second method per operation. It also
+  runs inline when the caller holds the session's lifecycle or turn-start lock:
+  that caller is an entrypoint not routed yet (a heartbeat or recovery pass),
+  and a step queued behind it would wait for a lock it holds. `start_session`
+  is keyed by the id it will register (`creation_session_id`, or a fresh one
+  passed to the body).
+- **A forwarded cancellation instead of a shield.** A caller cancelled while
+  its command runs cancels the step, through the owner's cancel-once guard,
+  and waits for the step's cleanup, as if it had run the body itself. The
+  caller's `CancelledError` keeps the cause the cleanup chained to it. A step
+  that absorbs the cancellation and returns still delivers its result, unless
+  a sweep preempted it. A caller cancelled before its command starts
+  withdraws it, as in 3.3.
+- **Refusals keep the routes' status codes.** A command a Stop or End
+  superseded or preempted fails with `OperationStopped`, a
+  `TeardownRacedError`, so routes still answer 409. A refused Submit keeps the
+  wording clients parse as a proven refusal ("Session X is stopping, not
+  idle"). A command sent after shutdown began fails with
+  `DaemonDrainingError`. A Submit or resume that a Stop preempts while it
+  launches now fails with `OperationStopped` at once, where it used to wait
+  for the launch and then fail with `ColdRecoveryStoppedError` (10.3).
+- **A Stop is recorded when it is sent.** The Stop's refusals (unknown
+  session, active background tasks, the exact and automatic-reap checks) and
+  an explicit stop's durable stop request (`request_cold_recovery_stop`,
+  which disables background recovery) run in the caller, before the Stop waits for its turn;
+  only its teardown is a step (`route()`). A Stop queued behind a step that
+  can't be preempted, such as a Start still allocating its workspace, is
+  therefore already recorded: recovery admission refuses as before routing,
+  and a bridge that exits while the Stop waits leaves the operator's stop on
+  record rather than a session a successor bridge would recover. The Start's
+  first launch region after the allocation then refuses, and its reaped
+  process leaves the session stopped with its workspace allocated and no ACP
+  session. Neither a resume nor a recreate is admitted from that state (the
+  allocation fence can't prove no native launch began), where before routing
+  the Start finished and the Stop stopped a resumable session. A new start
+  is needed. Busy and
+  unknown-session refusals stay immediate. A Stop refused by shutdown
+  (`DaemonDrainingError`) after it was sent has already recorded its stop
+  request, which is the operator's intent. An exact stop's 10 s deadline
+  also bounds its wait for an earlier step, as it bounded the wait for that
+  step's locks before: one still queued at the deadline is withdrawn and
+  refused with `native_stop_lifecycle_busy`, with nothing recorded. Once its
+  step starts, the deadline bounds only its lock waits, as before.
+- **A gone session ends a queued Stop or End.** A Stop or End whose session an
+  earlier command removed, or replaced with a new entry, before its step ran
+  returns without effect, as the unrouted methods did when their identity
+  recheck under the session lock failed.
+- **Handoff is swept.** A Handoff queued behind a Stop or End is superseded.
+  A Stop that arrives while the handoff's successor is spawning waits for it
+  (the spawn is not a region), so the successor is left live and the Stop
+  stops it.
+- **The drain kick follows the admission step.** Submit-or-queue's admission
+  (queueing the row, or sending the prompt) is one Submit step, and the kick
+  that drains the queue, with its resume, runs after that step as a separate
+  command, not inside it. A Stop that refuses the kick's resume can't undo the
+  queued row.
+- **Submit-or-queue goes behind a Stop.** A prompt submitted with
+  submit-or-queue while a Stop or End is running or queued, or whose admission
+  one refuses, is queued as a separate Submit step after it, which records the
+  row and leaves delivery to the heartbeat. It never resumes the session the
+  Stop stopped. A plain `submit_prompt` sent behind a Stop waits for it and
+  then auto-resumes the session, as a Submit sent after a Stop did before.
+- **End-if-idle is its own command kind** (`END_IF_IDLE`). It isn't swept and
+  sweeps nothing, so a queued Start or Submit runs before it and keeps the
+  session busy.
+- **An Interrupt runs beside a launch.** A Start, Submit, Resync, Resume or
+  Handoff step can hold the session for a whole launch, including an implicit
+  resume. An Interrupt sent while such a step runs, with nothing queued behind
+  it, runs its body at once beside the step, as before routing, instead of
+  waiting out the launch. Its teardown fence refuses the admission under way,
+  so that prompt is refused unwritten (or queued, for submit-or-queue), the
+  queue is kept, and the launch continues: the LAUNCHING row of 3.8 as it
+  behaves today. With a command queued behind the step, the Interrupt queues
+  in order, so it never overtakes a Submit it may target. The bypass ends
+  when R6 makes the launch an effect and the Interrupt a step.
+- **An End of a remote ACP session runs beside its reconnect.** A remote ACP
+  session never owns a Session Host launch, and its reconnect holds the
+  session across the old client's shutdown, which a Stop or End can't
+  preempt. As before routing (`end_lock_scope`), an End sent while that
+  reconnect runs, with nothing queued behind it, runs at once beside it; the
+  reconnect then fails as ended or superseded and starts nothing. Other
+  targets' Ends queue (or preempt a region) as usual.
+- **Regions.** Each preemptible launch await in a routed body is wrapped in
+  `preempting()`: the hosting policy reads, the recovery admission, the
+  hosted-turn probes, and the connector calls of start and resume. Nothing
+  else awaits between a connector's return and the end of its region, so a
+  preemption lands either inside the connector, whose cleanup is S6a-1's held
+  rollback, or after it. A coroutine refused before it ran is closed.
+- **`deadline_scope()`, never `asyncio.wait_for`, inside a region.** On
+  Python 3.11, `asyncio.wait_for` runs its awaitable as a child task. If its
+  timeout has already cancelled that child, and a Stop then cancels the step
+  while the child is still cleaning up, the step ends and the child keeps
+  cleaning up beside the next step: the owner can't see a cancellation pending
+  on a child. Every await bounded inside a region in the routed handlers uses
+  `bounded()` (`deadline_scope()` in the current task). A source-scan test
+  fails if a routed module calls `asyncio.wait_for`. Library code the regions
+  reach (transport probes, CodeSpace and container transports, the endpoints)
+  still uses `wait_for`; it keeps no session state across its own timeout, so
+  a child it leaves cleaning up doesn't touch the session.
+- **Turn tasks are effects.** A turn task started by a step, or by one of the
+  owner's effects, runs as an effect of the owner in a detached context, so
+  the owner doesn't retire while the turn runs and the write check admits the
+  turn's writes. It no longer inherits the step's launch locks.
+- **The expired-wait log.** The interrupt and stop steps' bounded waits on the
+  turn task log a warning when the bound expires while the turn task has a
+  command queued behind the step (3.3). Those waits stay bounded; turning the
+  turn task's same-session calls into posts is left to the family slices.
+- **The write check observes.** Heartbeat, startup reattach, cold recovery
+  and the commands run beside a step still write session state outside any
+  owner. The bridge therefore installs
+  the owner write check in observe mode: R2's loop-thread check still decides,
+  and each write the owner check would flag is logged once per reason and
+  call site at debug level, to list the writers the family slices convert.
+  The check also admits the tasks an effect created and the steps of other
+  owners a step waits on.
+- **Shutdown.** After the drain, the daemon shuts every owner down within
+  10 s and logs any still running, before the index writer and the roster
+  cache stop.
+- **`on_failure` logs.** An owner failure is an owner bug. The callback logs
+  it and doesn't mark the session `FAILED`, so the session's existing recovery
+  still applies.
 
 ## 10. Decisions on the open questions
 
@@ -987,7 +1128,8 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
 2. **Merging `queued_recovery` and `pending_stop` into one owner obligation
    record is deferred** until after R8, so storage doesn't change during the
    migration.
-3. **R3b preempts the admission wait**, the simpler option. R0's
+3. **R3b preempts the admission wait**, the simpler option, and implements it
+   (9). R0's
    characterization found nothing that depends on letting a Submit that is
    already past admission finish first. A Stop that arrives while a Submit's
    implicit resume is launching records a durable stop request, fences

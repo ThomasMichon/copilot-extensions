@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 import contextvars
 import functools
 import logging
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from agent_procutil.daemon_instances import admit_daemon_instance
@@ -163,10 +163,43 @@ async def close_database(db: Database) -> None:
         raise cancellation
 
 
+_OWNER_SHUTDOWN_SECONDS = 10.0
+
+
+@contextmanager
+def _observed_session_writes(app: FastAPI) -> Iterator[None]:
+    """Log, without refusing, each session-state write the owner check would flag."""
+    from .session_owner.write_check import observing
+    from .session_state import install_write_check, on_loop_thread
+
+    def registry() -> Any:
+        return getattr(getattr(app.state, "session_manager", None), "_owner_registry", None)
+
+    previous = install_write_check(on_loop_thread)
+    install_write_check(observing(previous, registry))
+    try:
+        yield
+    finally:
+        install_write_check(previous)
+
+
+async def _shutdown_session_owners(app: FastAPI) -> None:
+    """Stop the session owners once the drain is done, before the index writer stops."""
+    manager = getattr(app.state, "session_manager", None)
+    if manager is None:
+        return
+    for owner in await manager.shutdown_owners(_OWNER_SHUTDOWN_SECONDS):
+        log.warning(
+            "Session owner %s still running %.0fs into shutdown",
+            owner.session_id, _OWNER_SHUTDOWN_SECONDS,
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Retain admission through application startup, service and shutdown."""
-    with admit_daemon_instance("agent-bridge", source=__file__, purpose="production"):
+    with admit_daemon_instance("agent-bridge", source=__file__, purpose="production"), \
+            _observed_session_writes(app):
         from .app import _lifespan
 
         try:
@@ -176,7 +209,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             try:
                 from .app_agent_roster import stop_agent_roster_cache
 
-                await stop_agent_roster_cache(app)
+                try:
+                    await _shutdown_session_owners(app)
+                finally:
+                    await stop_agent_roster_cache(app)
             finally:
                 from .consumer_telemetry import close as close_consumer_telemetry
 

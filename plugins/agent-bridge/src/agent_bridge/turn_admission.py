@@ -30,11 +30,12 @@ admitted prompt sendable, so a refusal changes nothing it did not decide.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar
 from typing import Any
+
+from .session_owner.context import acting_task
 
 _resume_pin: ContextVar[tuple[str, int, object] | None] = ContextVar("resume_pin", default=None)
 _send_gate: ContextVar[SendGate | None] = ContextVar("send_gate", default=None)
@@ -150,7 +151,7 @@ def resume_epoch(session: Any, epoch: int) -> Iterator[None]:
     The pin binds the current task only: a task created in the block copies
     the context, but its resumes are not pinned.
     """
-    token = _resume_pin.set((session.session_id, epoch, asyncio.current_task()))
+    token = _resume_pin.set((session.session_id, epoch, acting_task()))
     try:
         yield
     finally:
@@ -163,7 +164,7 @@ def require_resume_epoch(session: Any) -> None:
     Called by resume with the lifecycle lock held, before its first effect.
     """
     pin = _resume_pin.get()
-    if pin is not None and pin[0] == session.session_id and pin[2] is asyncio.current_task():
+    if pin is not None and pin[0] == session.session_id and pin[2] is acting_task():
         require_admissible(session, pin[1])
 
 

@@ -10,19 +10,25 @@ session state itself; the owner does that when it decides the event.
 
 Effects start through ``session_launch_lock.detached_context``: they hold no
 launch lock and are not part of the step that started them, so a command they
-send their own owner is sequenced after that step. An owner that exits leaves
-its effects running; their events are then dropped and logged.
+send their own owner is sequenced after that step. A caller may instead give
+the context an effect starts in, such as a copy of its own that keeps a launch
+lock mark; the step marks are cleared from it either way. The effect's context
+names its owner (``context.mark_effect``), so the owner admits the effect's
+writes and those of the tasks it creates. An owner that exits leaves its
+effects running; their events are then dropped and logged.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
 from ..session_launch_lock import detached_context
+from .context import clear_step, mark_effect
 from .messages import Event, Generations, InboxClosed
 
 logger = logging.getLogger(__name__)
@@ -50,6 +56,11 @@ ToEvent = Callable[[EffectOutcome], Event | None]
 """Turns an effect's outcome into the event its owner decides, or ``None``."""
 
 
+def no_event(outcome: EffectOutcome) -> None:
+    """A ``to_event`` for an effect whose finish only wakes its owner."""
+    return None
+
+
 class EffectRegistry:
     """One owner's running effects.
 
@@ -67,11 +78,13 @@ class EffectRegistry:
         wake: Callable[[], None],
         *,
         label: str = "",
+        token: object = None,
     ) -> None:
         self._post = post
         self._crash = crash
         self._wake = wake
         self._label = label
+        self._token = self if token is None else token
         self._tasks: dict[asyncio.Task[Any], EffectInfo] = {}
 
     def __len__(self) -> int:
@@ -87,11 +100,20 @@ class EffectRegistry:
         *,
         gens: Generations,
         to_event: ToEvent,
+        context: contextvars.Context | None = None,
+        name: str | None = None,
     ) -> asyncio.Task[Any]:
-        """Run ``coro`` as a registered effect task and return the task."""
+        """Run ``coro`` as a registered effect task and return the task.
+
+        ``context`` is the context to start it in (a copy is used), by default
+        ``detached_context()``.
+        """
         loop = asyncio.get_running_loop()
-        task: asyncio.Task[Any] = detached_context().run(
-            loop.create_task, coro, name=f"effect:{self._label}:{kind}",
+        ctx = detached_context() if context is None else context.copy()
+        ctx.run(clear_step)
+        ctx.run(mark_effect, self._token)
+        task: asyncio.Task[Any] = ctx.run(
+            loop.create_task, coro, name=name or f"effect:{self._label}:{kind}",
         )
         # create_task only schedules the first step, so the task is registered
         # before its coroutine runs at all.

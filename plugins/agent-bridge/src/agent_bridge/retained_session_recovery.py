@@ -7,7 +7,6 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-import asyncio
 import json
 import os
 import time
@@ -17,6 +16,7 @@ from .acquisition_contract import AcquisitionRefused, WorktreeWriterRequirement
 from .acquisition_executor import executor
 from .creation_worktree_writer import JOURNAL_KEY, _binding, _read, retained
 from .models import RetainedRecoveryRequest
+from .session_owner.context import acting_task
 from .session_status import SessionStatus
 
 CAPABILITY = "retained_native_session_recovery"
@@ -102,7 +102,7 @@ class RetainedRecovery:
     def require_current(self, *, check_task: bool = True) -> None:
         if (
             not self.active or self.task.done() or self.manager.is_draining
-            or check_task and asyncio.current_task() is not self.task
+            or check_task and acting_task() is not self.task
             or self.manager.get_session(self.session.session_id) is not self.session
             or self.session.acp_session_id != self.request.native_session_id
             or self.manager.db.get_session(self.session.session_id)["cold_recovery_stop_token"] is not None
@@ -358,7 +358,7 @@ async def resume(
             for item in inventory.records:
                 if item.session_id == session_id and not manager._host_index.release_exited_local(item):
                     raise _refuse("Recovery cannot replace unknown or retained Host custody")
-            owner = RetainedRecovery(manager, session, request, session.target.to_json(), asyncio.current_task())
+            owner = RetainedRecovery(manager, session, request, session.target.to_json(), acting_task())
             owner.hosted_epoch = hosted_epoch
             previous[request.operation_id] = {"request": request.model_dump(), "state": "invoking"}
             delivery = f"retained-recovery:{request.operation_id}"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -168,6 +169,7 @@ async def test_native_read_refuses_identity_change_after_legacy_snapshot(
 ])
 async def test_ordinary_result_does_not_infer_origin_after_identity_or_prompt_failure(
     tmp_db: Database, tmp_path: Path, mock_acp_client: Any, fault: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, session = ordinary_session(tmp_db, tmp_path, mock_acp_client)
     result: dict[str, Any] = mock_acp_client.send_prompt.return_value.copy()
@@ -190,11 +192,22 @@ async def test_ordinary_result_does_not_infer_origin_after_identity_or_prompt_fa
         return result
 
     mock_acp_client.send_prompt = AsyncMock(side_effect=send)
+    start_turn = manager._start_turn_task
+
+    def start_after_fault(started: Any, turn: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        # The turn may run before submit_prompt's reply returns, so the fault
+        # lands between the prompt's admission and the turn's first step.
+        async def faulted() -> None:
+            if fault == "client-before":
+                session.client = None
+            elif fault == "native-before":
+                session.acp_session_id = "native-other"
+            await turn
+
+        return start_turn(started, faulted())
+
+    monkeypatch.setattr(manager, "_start_turn_task", start_after_fault)
     await manager.submit_prompt("managed", "fixture prompt")
-    if fault == "client-before":
-        session.client = None
-    elif fault == "native-before":
-        session.acp_session_id = "native-other"
     assert session._prompt_task is not None
     if fault == "cancelled":
         with pytest.raises(asyncio.CancelledError):

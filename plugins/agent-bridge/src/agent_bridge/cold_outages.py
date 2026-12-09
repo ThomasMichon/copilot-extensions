@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from single_instance_lease import OperationLock
 from zdd import diagnostics, process_exit
 
+from .session_owner.context import acting_task
 from .session_state import publish
 from .session_status import SessionStatus
 
@@ -117,7 +118,7 @@ def _assert_recovery_current(manager: SessionManager, session_id: str) -> _Recov
     held = _recovery_admission.get()
     if (
         held is None or not held.active or held.manager is not manager
-        or held.session_id != session_id or held.task is not asyncio.current_task()
+        or held.session_id != session_id or held.task is not acting_task()
     ):
         raise ValueError("cold recovery requires its task-bound admission")
     if _stop_token(manager, session_id) != held.stop_token or (
@@ -132,7 +133,7 @@ def manual_recovery_stop_token(manager: SessionManager, session_id: str) -> str 
     held = _recovery_admission.get()
     if (
         held is not None and held.active and held.manager is manager
-        and held.session_id == session_id and held.task is asyncio.current_task()
+        and held.session_id == session_id and held.task is acting_task()
         and not held.automatic and _exact_notice_current(held)
     ):
         return held.stop_token
@@ -149,7 +150,7 @@ def defer_background_recovery(
     if held is None:
         return False
     try:
-        task = asyncio.current_task()
+        task = acting_task()
     except RuntimeError:
         return False
     if (
@@ -169,7 +170,7 @@ def recovery_admission(
 ) -> Iterator[None]:
     """Serialize native recovery with drain and count until its admission settles."""
     held = _recovery_admission.get()
-    if held is not None and held.active and held.task is asyncio.current_task():
+    if held is not None and held.active and held.task is acting_task():
         if held.manager is not manager or held.session_id != session_id:
             raise ValueError("native recovery admission belongs to another session")
         if automatic and not held.automatic:
@@ -184,7 +185,7 @@ def recovery_admission(
     origin = _automatic_recovery.get()
     if origin is not None and (
         not origin.active or origin.manager is not manager
-        or origin.session_id != session_id or origin.task is not asyncio.current_task()
+        or origin.session_id != session_id or origin.task is not acting_task()
     ):
         raise ValueError("automatic cold recovery belongs to another task/session")
     stop_token = _stop_token(manager, session_id)
@@ -195,7 +196,7 @@ def recovery_admission(
     if automatic and stop_token is not None:
         raise ColdRecoveryStoppedError("Automatic cold recovery is durably stopped")
     held = _RecoveryAdmission(
-        manager, session_id, asyncio.current_task(), stop_token, automatic,
+        manager, session_id, acting_task(), stop_token, automatic,
         stop_notices=getattr(manager.get_session(session_id), "_stop_notices", 0),
     )
     token = _recovery_admission.set(held)
@@ -276,7 +277,7 @@ def reconnect_admitted_before_drain(
     held = _recovery_admission.get()
     if (
         held is None or not held.active or held.manager is not manager
-        or held.session_id != session_id or held.task is not asyncio.current_task()
+        or held.session_id != session_id or held.task is not acting_task()
     ):
         return False
     require_custody(manager, session_id)
@@ -299,7 +300,7 @@ def require_custody(manager: SessionManager, session_id: str) -> _Custody:
         or not held.active
         or held.manager is not manager
         or held.session_id != session_id
-        or held.task is not asyncio.current_task()
+        or held.task is not acting_task()
     ):
         raise ValueError("cold native recovery requires its kernel operation custody")
     held.lock.assert_owned()
@@ -310,7 +311,7 @@ def require_custody(manager: SessionManager, session_id: str) -> _Custody:
 def operation(manager: SessionManager, session_id: str) -> Iterator[None]:
     """Crash-releasing kernel exclusion; an inherited task cannot reuse custody."""
     existing = _custody.get()
-    if existing is not None and existing.active and existing.task is asyncio.current_task():
+    if existing is not None and existing.active and existing.task is acting_task():
         require_custody(manager, session_id)
         yield
         return
@@ -318,7 +319,7 @@ def operation(manager: SessionManager, session_id: str) -> Iterator[None]:
     directory.mkdir(mode=0o700, exist_ok=True)
     key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
     with OperationLock(directory / (key + ".lock")) as lock:
-        held = _Custody(manager, session_id, lock, asyncio.current_task())
+        held = _Custody(manager, session_id, lock, acting_task())
         token = _custody.set(held)
         try:
             yield
@@ -962,7 +963,7 @@ async def recover(
             continue
         if _confirmed(row) and session.client is not None and session.client.is_running:
             continue
-        origin = _AutomaticRecovery(manager, session.session_id, asyncio.current_task())
+        origin = _AutomaticRecovery(manager, session.session_id, acting_task())
         token = _automatic_recovery.set(origin)
         try:
             await manager.resume_session(session.session_id, drain=False, allow_recreate=False)

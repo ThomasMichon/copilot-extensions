@@ -14,6 +14,7 @@ from agent_bridge import owned_workspace as owned, transport
 from agent_bridge.acquisition_contract import AcquisitionRefused
 from agent_bridge.db import Database
 from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_routing import OperationStopped
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.spawn_target import SpawnTarget
 from test_session_manager import _patch_acp as _patch_acp, _patch_spawn as _patch_spawn
@@ -428,14 +429,29 @@ async def test_stop_and_resume_wait_for_original_delayed_allocation_start_to_set
         assert session._lifecycle_lock.locked()
         assert not tasks[1].done() and not tasks[2].done()
         _patch_spawn.assert_not_called()
+        _patch_spawn.return_value.pid, _patch_spawn.return_value.alive = 4242, False
         finish.set()
-        await asyncio.wait_for(asyncio.gather(*tasks), 5)
-        assert session.status == SessionStatus.IDLE
+        if lost_capture:
+            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+            assert session.status == SessionStatus.IDLE
+        else:
+            # The Stop was sent first, so the Start's launch region refuses once
+            # the allocation settles and its process is reaped. The child is
+            # recorded, so the resume cannot prove no native launch began.
+            with pytest.raises(OperationStopped, match="stopped: stopping"):
+                await asyncio.wait_for(tasks[0], 5)
+            await asyncio.wait_for(tasks[1], 5)
+            with pytest.raises(RuntimeError, match="no ACP session ID"):
+                await asyncio.wait_for(tasks[2], 5)
+            assert session.status == SessionStatus.STOPPED
+            assert [e.data for e in session.event_log.get_events() if e.event == "failed_launch_cleanup"] == [
+                {"pid": 4242, "reaped": True},
+            ]
         assert session.target.worktree_id == "actual-child"
         assert len(set(keys)) == 1 and len(keys) == (2 if lost_capture else 1)
-        assert _patch_acp.return_value.new_session.await_count == 1
-        assert _patch_acp.return_value.load_session.await_count == (0 if lost_capture else 1)
-        assert _patch_spawn.await_count == (1 if lost_capture else 2)
+        assert _patch_acp.return_value.new_session.await_count == (1 if lost_capture else 0)
+        assert _patch_acp.return_value.load_session.await_count == 0
+        assert _patch_spawn.await_count == 1
     finally:
         finish.set()
         await asyncio.gather(*tasks, return_exceptions=True)

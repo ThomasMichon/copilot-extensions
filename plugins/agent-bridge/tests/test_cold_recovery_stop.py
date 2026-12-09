@@ -18,6 +18,7 @@ from agent_bridge import cold_outages
 from agent_bridge.db import Database, SCHEMA_VERSION
 from agent_bridge.db_adoption import open_existing_writable
 from agent_bridge.session_manager import Session, SessionBusyError, SessionManager
+from agent_bridge.session_routing import OperationStopped
 from agent_bridge.transport import SpawnTarget
 from test_cold_drain import NATIVE, messages, until
 from test_cold_recovery_drain import (
@@ -26,8 +27,27 @@ from test_cold_recovery_drain import (
 )
 
 
+def _row(db: Database, session_id: str) -> dict[str, Any]:
+    row = db.get_session(session_id)
+    assert row is not None
+    return row
+
+
+def _latest(manager: SessionManager, session_id: str) -> dict[str, Any]:
+    row = cold_outages.latest(manager.db, session_id)
+    assert row is not None
+    return row
+
+
+def _session(manager: SessionManager, session_id: str) -> Session:
+    session = manager.get_session(session_id)
+    assert session is not None
+    return session
+
+
 def _token(manager: SessionManager, session_id: str) -> str | None:
-    return manager.db.get_session(session_id)["cold_recovery_stop_token"]
+    token: str | None = _row(manager.db, session_id)["cold_recovery_stop_token"]
+    return token
 
 
 def _prompts(transcript: Path) -> list[dict[str, Any]]:
@@ -49,7 +69,7 @@ async def test_stop_during_hosting_admission_is_not_absorbed_as_manual_authority
     from agent_bridge import hosting_policy
 
     manager, session_id, transcript = interrupted_successor
-    session = manager.get_session(session_id)
+    session = _session(manager, session_id)
     before_boots = _boots(transcript)
     before_prompts = _prompts(transcript)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -70,7 +90,7 @@ async def test_stop_during_hosting_admission_is_not_absorbed_as_manual_authority
         else manager.resync_session(session_id) if entry == "resync"
         else manager.handoff_session(session_id, seed_text="retained task")
     )
-    pending = asyncio.create_task(operation)
+    pending = asyncio.ensure_future(operation)
     stopping = None
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
@@ -81,12 +101,13 @@ async def test_stop_during_hosting_admission_is_not_absorbed_as_manual_authority
             await stopping
             assert session._stop_requested is False
         release.set()
-        with pytest.raises(cold_outages.ColdRecoveryStoppedError, match="stop superseded"):
+        # The Stop preempts the operation's hosting admission.
+        with pytest.raises(OperationStopped, match="stopped: stopping"):
             await pending
         await stopping
         assert _token(manager, session_id) == token
         assert session.background_recovery_enabled is False
-        assert cold_outages.latest(manager.db, session_id)["state"] == "interrupted"
+        assert _latest(manager, session_id)["state"] == "interrupted"
         assert _boots(transcript) == before_boots
         assert _prompts(transcript) == before_prompts
         connect.assert_not_awaited()
@@ -129,20 +150,20 @@ def test_cold_stop_migration_preserves_ambiguous_legacy_dormancy(tmp_path: Path)
         assert migrated.execute_read("SELECT version FROM schema_version")[0][0] == SCHEMA_VERSION
         # v28 stores no stop provenance: this token preserves ambiguity, not
         # evidence that the operator, rather than cold drain, stopped the row.
-        token = migrated.get_session("ambiguous")["cold_recovery_stop_token"]
+        token = _row(migrated, "ambiguous")["cold_recovery_stop_token"]
         assert isinstance(token, str) and token
-        assert migrated.get_session("recoverable")["cold_recovery_stop_token"] is None
-        assert migrated.get_session("active")["cold_recovery_stop_token"] is None
-        assert migrated.get_session("ambiguous")["background_recovery_enabled"] == 0
+        assert _row(migrated, "recoverable")["cold_recovery_stop_token"] is None
+        assert _row(migrated, "active")["cold_recovery_stop_token"] is None
+        assert _row(migrated, "ambiguous")["background_recovery_enabled"] == 0
     finally:
         migrated.close()
     again = Database(path)
-    assert again.get_session("ambiguous")["cold_recovery_stop_token"] == token
+    assert _row(again, "ambiguous")["cold_recovery_stop_token"] == token
     again.close()
     readonly = Database(path, read_only=True)
     adopted = open_existing_writable(readonly)
     try:
-        assert adopted.get_session("ambiguous")["cold_recovery_stop_token"] == token
+        assert _row(adopted, "ambiguous")["cold_recovery_stop_token"] == token
     finally:
         adopted.close()
         readonly.close()
@@ -162,7 +183,7 @@ def test_cold_stop_schema_current_version_missing_column_is_ensured(tmp_path: Pa
         Database(path, read_only=True)
     repaired = Database(path)
     try:
-        assert repaired.get_session("ambiguous")["cold_recovery_stop_token"]
+        assert _row(repaired, "ambiguous")["cold_recovery_stop_token"]
     finally:
         repaired.close()
 
@@ -198,7 +219,7 @@ async def test_cold_stop_manual_resume_preserves_native_and_clears_captured_toke
         await session._prompt_task
     assert session.acp_session_id == NATIVE
     assert _token(manager, session_id) is None
-    assert cold_outages.latest(manager.db, session_id)["state"] == "reconnected"
+    assert _latest(manager, session_id)["state"] == "reconnected"
     assert session.background_recovery_enabled
     prompts = _prompts(transcript)
     assert len(prompts) == 1
@@ -226,7 +247,7 @@ async def test_cold_stop_during_admission_prevents_native_launch(
         return await refresh(*args, **kwargs)
 
     monkeypatch.setattr(manager, "_refresh_provider_target", paused_refresh)
-    recovering = asyncio.create_task(
+    recovering = asyncio.ensure_future(
         cold_outages.recover(manager, automatic=True)
         if entry == "automatic" else manager.resume_session(session_id)
     )
@@ -237,16 +258,19 @@ async def test_cold_stop_during_admission_prevents_native_launch(
         await until(lambda: _token(manager, session_id) != previous)
         newer = _token(manager, session_id)
         assert newer
-        assert not stopping.done()
+        if entry == "automatic":
+            # Unrouted recovery holds the session's locks, so the Stop waits.
+            assert not stopping.done()
         release.set()
         if entry == "automatic":
             assert await recovering == 0
         else:
-            with pytest.raises(cold_outages.ColdRecoveryStoppedError):
+            # The Stop preempts the resume.
+            with pytest.raises(OperationStopped):
                 await recovering
         await stopping
         assert _token(manager, session_id) == newer
-        assert cold_outages.latest(manager.db, session_id)["state"] == "interrupted"
+        assert _latest(manager, session_id)["state"] == "interrupted"
         assert _boots(transcript) == 1
         assert _prompts(transcript) == []
     finally:
@@ -291,14 +315,14 @@ async def test_cold_stop_during_launch_preparation_prevents_native_spawn(
 
     monkeypatch.setattr(module, name, paused)
     monkeypatch.setattr(spawner.LocalSpawner, "spawn", observe_spawn)
-    recovering = asyncio.create_task(
+    recovering = asyncio.ensure_future(
         cold_outages.recover(manager, automatic=True)
         if entry == "automatic" else manager.resume_session(session_id)
     )
     stopping = None
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
-        assert cold_outages.latest(manager.db, session_id)["recovery_phase"] == "launching"
+        assert _latest(manager, session_id)["recovery_phase"] == "launching"
         stopping = asyncio.create_task(manager.stop_session(session_id, force=True))
         await until(lambda: _token(manager, session_id) != previous)
         newer = _token(manager, session_id)
@@ -307,11 +331,12 @@ async def test_cold_stop_during_launch_preparation_prevents_native_spawn(
         if entry == "automatic":
             assert await recovering == 0
         else:
-            with pytest.raises(cold_outages.ColdRecoveryStoppedError):
+            # The Stop preempts the resume.
+            with pytest.raises(OperationStopped):
                 await recovering
         await stopping
         assert _token(manager, session_id) == newer
-        assert cold_outages.latest(manager.db, session_id)["recovery_phase"] == "launching"
+        assert _latest(manager, session_id)["recovery_phase"] == "launching"
         assert cold_outages.unsettled_launches(manager.db) == [session_id]
         assert spawned == []
         assert _boots(transcript) == 1
@@ -328,17 +353,21 @@ async def test_cold_stop_during_launch_preparation_prevents_native_spawn(
 async def test_cold_stop_after_native_launch_prevents_reconnect(
     interrupted_successor: RecoveryFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_bridge import bridge_lock
+
     manager, session_id, transcript = interrupted_successor
     entered, release = asyncio.Event(), asyncio.Event()
-    connect = manager._connect_via_session_host
+    write = bridge_lock.write
 
-    async def paused_connect(*args: Any, **kwargs: Any) -> Any:
-        result = await connect(*args, **kwargs)
-        entered.set()
-        await release.wait()
-        return result
+    # Pause at the connector's last await, after the native launch is
+    # registered: a Stop preempts the resume there, inside the launch's custody.
+    async def paused_write(*args: Any, **kwargs: Any) -> Any:
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await write(*args, **kwargs)
 
-    monkeypatch.setattr(manager, "_connect_via_session_host", paused_connect)
+    monkeypatch.setattr(bridge_lock, "write", paused_write)
     recovering = asyncio.create_task(cold_outages.recover(manager, automatic=True))
     stopping = None
     try:
@@ -348,7 +377,7 @@ async def test_cold_stop_after_native_launch_prevents_reconnect(
         release.set()
         assert await recovering == 0
         await stopping
-        assert cold_outages.latest(manager.db, session_id)["state"] == "interrupted"
+        assert _latest(manager, session_id)["state"] == "interrupted"
         assert _boots(transcript) == 2
         assert _prompts(transcript) == []
     finally:
@@ -380,13 +409,13 @@ async def _assert_unknown_reconnect_is_not_replayed(
     monkeypatch.setattr(manager, "_connect_via_session_host", connect_without_confirmation)
     session = await manager.resume_session(session_id)
     await session._prompt_task
-    assert cold_outages.latest(manager.db, session_id)["state"] == "reconnect_unknown"
+    assert _latest(manager, session_id)["state"] == "reconnect_unknown"
     await manager.stop_session(session_id, force=True)
     token = _token(manager, session_id)
     with monkeypatch.context() as observation:
         opened = []
         if exit_race:
-            saved = json.loads(cold_outages.latest(manager.db, session_id)["replacement_json"])
+            saved = json.loads(_latest(manager, session_id)["replacement_json"])
             replacements = {
                 (value["pid"], value["start_time"]) for value in saved["execution"].values()
             }
@@ -407,7 +436,7 @@ async def _assert_unknown_reconnect_is_not_replayed(
         if exit_race:
             assert len(opened) == 1
     assert _token(manager, session_id) == token
-    assert cold_outages.latest(manager.db, session_id)["state"] == "reconnect_unknown"
+    assert _latest(manager, session_id)["state"] == "reconnect_unknown"
     assert len(_prompts(transcript)) == 1
 
 
@@ -430,8 +459,8 @@ async def test_cold_stop_provider_completion_cannot_reenable_recovery(
     interrupted_successor: RecoveryFixture,
 ) -> None:
     manager, session_id, _transcript = interrupted_successor
-    session = manager.get_session(session_id)
-    row = cold_outages.latest(manager.db, session_id)
+    session = _session(manager, session_id)
+    row = _latest(manager, session_id)
     manager.db.create_turn(
         session_id, 0, cold_outages.RECONNECT_PROMPT, 1,
         delivery_id="cold-outage:" + row["outage_id"],
@@ -447,8 +476,8 @@ async def test_cold_stop_provider_completion_cannot_reenable_recovery(
     cold_outages.provider_result(manager, session, 0, {"stop_reason": "end_turn"})
     assert _token(manager, session_id) == token
     assert not session.background_recovery_enabled
-    assert manager.db.get_session(session_id)["background_recovery_enabled"] == 0
-    assert cold_outages.latest(manager.db, session_id)["state"] == "reconnected"
+    assert _row(manager.db, session_id)["background_recovery_enabled"] == 0
+    assert _latest(manager, session_id)["state"] == "reconnected"
     assert await cold_outages.recover(manager, automatic=True) == 0
 
 
@@ -457,7 +486,7 @@ async def test_cold_stop_busy_refusal_has_no_durable_intent(
     interrupted_successor: RecoveryFixture, mock_acp_client: MagicMock,
 ) -> None:
     manager, session_id, _transcript = interrupted_successor
-    session = manager.get_session(session_id)
+    session = _session(manager, session_id)
     session.client = mock_acp_client
     mock_acp_client.has_active_background_tasks = True
     mock_acp_client.active_background_tasks = ["busy-worker"]
@@ -475,8 +504,9 @@ async def test_cold_stop_redeploy_detach_does_not_cancel_recovery(
     await manager.stop_session(session_id, force=True, cancel_turn=False)
     assert _token(manager, session_id) is None
     assert await cold_outages.recover(manager, automatic=True) == 1
-    session = manager.get_session(session_id)
-    await session._prompt_task
+    task = _session(manager, session_id)._prompt_task
+    assert task is not None
+    await task
     assert len(_prompts(transcript)) == 1
 
 
@@ -489,7 +519,7 @@ async def test_cold_stop_inherited_automatic_origin_cannot_become_manual(
 
     async def foreign_task_resume(*args: Any, **kwargs: Any) -> Any:
         manager.db.request_cold_recovery_stop(session_id)
-        return await asyncio.create_task(resume(*args, **kwargs))
+        return await asyncio.ensure_future(resume(*args, **kwargs))
 
     monkeypatch.setattr(manager, "resume_session", foreign_task_resume)
     assert await cold_outages.recover(manager, automatic=True) == 0
@@ -505,9 +535,9 @@ def test_cold_stop_token_compare_and_set_cannot_clear_a_newer_stop(tmp_db: Datab
     assert first != second
     assert not tmp_db.clear_cold_recovery_stop("session", first)
     assert not tmp_db.clear_cold_recovery_stop("session", None)
-    assert tmp_db.get_session("session")["cold_recovery_stop_token"] == second
+    assert _row(tmp_db, "session")["cold_recovery_stop_token"] == second
     assert tmp_db.clear_cold_recovery_stop("session", second)
-    assert tmp_db.get_session("session")["cold_recovery_stop_token"] is None
+    assert _row(tmp_db, "session")["cold_recovery_stop_token"] is None
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -523,13 +553,13 @@ def test_cold_stop_two_owner_conditional_enable_preserves_dormancy(
         assert tmp_db.clear_cold_recovery_stop("session", first)
         newer = other.request_cold_recovery_stop("session")
         manager._set_background_recovery_enabled(session, enabled)
-        row = tmp_db.get_session("session")
+        row = _row(tmp_db, "session")
         assert row["cold_recovery_stop_token"] == newer
         assert row["background_recovery_enabled"] == 0
         assert session.background_recovery_enabled is False
         assert not tmp_db.clear_cold_recovery_stop("session", first)
         assert not tmp_db.update_session_stopped("session", 2, True)
-        row = tmp_db.get_session("session")
+        row = _row(tmp_db, "session")
         assert row["status"] == "stopped"
         assert row["cold_recovery_stop_token"] == newer
         assert row["background_recovery_enabled"] == 0
@@ -546,7 +576,7 @@ def test_cold_stop_setter_returns_actual_enabled_state_without_stop(
     session = Session("session", "session", SpawnTarget(type="local", cwd="."))
     manager._set_background_recovery_enabled(session, enabled)
     assert session.background_recovery_enabled is enabled
-    assert bool(tmp_db.get_session("session")["background_recovery_enabled"]) is enabled
+    assert bool(_row(tmp_db, "session")["background_recovery_enabled"]) is enabled
 
 
 def test_cold_stop_unsettled_launches_include_orphans_and_historical_rows(tmp_db: Database) -> None:

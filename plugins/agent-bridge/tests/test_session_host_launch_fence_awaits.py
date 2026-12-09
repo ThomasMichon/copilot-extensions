@@ -61,6 +61,7 @@ from agent_bridge.session_launch_lock import (
     launch_lock_scope,
 )
 from agent_bridge.session_manager import RemoteHostRecoveryPendingError, SessionStatus
+from agent_bridge.session_owner.context import current_step
 from agent_bridge.spawn_target import SpawnTarget
 
 _DEAD_PID = 999990
@@ -311,7 +312,8 @@ class _Blocker:
 
     The attempt runs in a fresh context (it is not part of the operation),
     so it must wait for the launch lock; it may index its replacement only
-    once the whole operation has returned.
+    once the whole operation has returned. A routed operation returns when its
+    owner step has finished, a few loop turns before its caller resumes.
     """
 
     def __init__(self, manager: Any, session: Any, *, in_operation: bool = True) -> None:
@@ -320,16 +322,21 @@ class _Blocker:
         self.in_operation = in_operation
         self.order: list[str] = []
         self.task: asyncio.Task[None] | None = None
+        self.step: asyncio.Future[Any] | None = None
 
     def __call__(self) -> None:
         assert self.task is None, "reached twice"
         assert self.session._lifecycle_lock.locked()
         if self.in_operation:
             assert launch_lock_held(self.session)
+        if current_step() is not None:
+            self.step = asyncio.current_task()
         path = self.manager._host_index._path
 
         async def replace_launch() -> None:
             async with self.session._lifecycle_lock:
+                if self.step is not None and self.step.done():
+                    self.order.append("operation")
                 self.order.append("replacement")
                 HostIndex(path).register(
                     _record("replacement", boundary="local", host_pid=_DEAD_PID - 40),
@@ -341,7 +348,8 @@ class _Blocker:
         )
 
     async def finish(self) -> None:
-        self.order.append("operation")
+        if "operation" not in self.order:
+            self.order.append("operation")
         assert self.task is not None, "the await point was never reached"
         await asyncio.wait_for(self.task, timeout=5)
         assert self.order == ["operation", "replacement"]

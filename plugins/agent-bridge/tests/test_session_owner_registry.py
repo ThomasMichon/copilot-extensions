@@ -152,6 +152,337 @@ async def test_a_caller_cancelled_after_dequeue_does_not_cancel_the_step() -> No
 
 
 @pytest.mark.asyncio
+async def test_a_forwarded_cancellation_cancels_the_step_and_waits_for_its_cleanup() -> None:
+    entered = asyncio.Event()
+    events: list[str] = []
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            events.append("cleaned up")
+
+    registry = registry_of(Script(submit=submit))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert events == ["cleaned up"]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_cancellation_keeps_the_cause_the_steps_cleanup_chained() -> None:
+    entered = asyncio.Event()
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise asyncio.CancelledError("cleanup failed") from RuntimeError("reap failed")
+
+    registry = registry_of(Script(submit=submit))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError) as cancelled:
+        await caller
+    assert isinstance(cancelled.value.__cause__, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_absorbs_a_forwarded_cancellation_returns_its_result() -> None:
+    entered = asyncio.Event()
+    cancelling: list[int] = []
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if message.payload == "uncancel":
+                task = asyncio.current_task()
+                assert task is not None
+                task.uncancel()  # type: ignore[attr-defined]  # 3.11+; the stubs target 3.10
+        return message.payload
+
+    registry = registry_of(Script(submit=submit))
+
+    async def call(payload: str) -> str:
+        result = await registry.call("a", Command(K.SUBMIT, payload), forward_cancel=True)
+        task = asyncio.current_task()
+        assert task is not None
+        cancelling.append(task.cancelling())  # type: ignore[attr-defined]
+        return str(result)
+
+    for payload in ("absorb", "uncancel"):
+        entered.clear()
+        caller = asyncio.create_task(call(payload))
+        await entered.wait()
+        caller.cancel()
+        assert await caller == payload
+    # Run inline, a body that absorbs a cancellation leaves its task cancelling,
+    # and one that uncancels itself clears it.
+    assert cancelling == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_cancellation_withdraws_a_queued_command() -> None:
+    gate, entered = asyncio.Event(), asyncio.Event()
+    script = Script(inspect=held(gate, entered))
+    registry = registry_of(script)
+    busy = asyncio.create_task(registry.call("a", Command(K.INSPECT)))
+    await entered.wait()
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await asyncio.sleep(0)
+    caller.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    gate.set()
+    await busy
+    assert script.kinds() == ["inspect"]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_cancellation_of_a_preempted_step_is_a_cancellation() -> None:
+    entered = asyncio.Event()
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        with owner.preemptible():
+            entered.set()
+            await asyncio.Event().wait()
+
+    registry = registry_of(Script(submit=submit))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    caller.cancel()
+    await asyncio.sleep(0)  # the caller forwards its cancellation to the step
+    owner = registry.peek("a")
+    assert owner is not None
+    stop = owner.enqueue(Command(K.STOP))  # preempts the step before it settles
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    await reply_of(stop)
+
+
+@pytest.mark.asyncio
+async def test_a_preempted_caller_that_was_not_cancelled_sees_stopping() -> None:
+    entered = asyncio.Event()
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        with owner.preemptible():
+            entered.set()
+            await asyncio.Event().wait()
+
+    registry = registry_of(Script(submit=submit))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    await registry.call("a", Command(K.STOP))
+    with pytest.raises(CommandRefused, match="stopping"):
+        await caller
+
+
+def cleanup_in_region(
+    entered: asyncio.Event, cleaning: asyncio.Event, gate: asyncio.Event, seen: list[str],
+) -> Any:
+    """A Submit handler whose cancellation cleanup waits for ``gate`` inside its region."""
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        with owner.preemptible():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                seen.append("cancelled")
+                cleaning.set()
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    seen.append("cleanup interrupted")
+                    raise
+                seen.append("cleaned")
+                raise
+
+    return submit
+
+
+@pytest.mark.asyncio
+async def test_a_stop_after_a_forwarded_cancellation_does_not_cancel_the_step_again() -> None:
+    entered, cleaning, gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen: list[str] = []
+    registry = registry_of(Script(submit=cleanup_in_region(entered, cleaning, gate, seen)))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    caller.cancel()
+    await cleaning.wait()
+    stop = asyncio.create_task(registry.call("a", Command(K.STOP)))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    gate.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    await stop
+    assert seen == ["cancelled", "cleaned"]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_cancellation_after_a_preemption_does_not_cancel_the_step_again(
+) -> None:
+    entered, cleaning, gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen: list[str] = []
+    registry = registry_of(Script(submit=cleanup_in_region(entered, cleaning, gate, seen)))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    stop = asyncio.create_task(registry.call("a", Command(K.STOP)))
+    await cleaning.wait()
+    caller.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    gate.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    await stop
+    assert seen == ["cancelled", "cleaned"]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_cancellation_absorbed_inside_a_region_is_not_a_preemption() -> None:
+    entered = asyncio.Event()
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        with owner.preemptible():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                assert task is not None
+                task.uncancel()  # type: ignore[attr-defined]  # 3.11+; the stubs target 3.10
+        return "absorbed"
+
+    registry = registry_of(Script(submit=submit))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    caller.cancel()
+    assert await caller == "absorbed"
+
+
+@pytest.mark.asyncio
+async def test_an_owner_failing_mid_cleanup_answers_at_once_and_refuses_until_cleaned() -> None:
+    """A routed caller hears "owner failed" without waiting for the failed step's
+    cleanup; the session refuses commands until that cleanup ends, then runs the
+    next one on a fresh owner."""
+    lock = asyncio.Lock()
+    effect_gate, cleanup_gate = asyncio.Event(), asyncio.Event()
+    entered, cleaning = asyncio.Event(), asyncio.Event()
+    trace: list[str] = []
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: Any) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def start(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), to_event=broken)
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        async with lock:
+            if message.payload == "next":
+                trace.append("next ran")
+                return "next"
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await cleanup_gate.wait()
+                trace.append("cleaned")
+                raise
+
+    registry = registry_of(Script(start=start, submit=submit), at_rest=never_at_rest)
+    await registry.call("a", Command(K.START))
+    first = registry.peek("a")
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    effect_gate.set()
+
+    with pytest.raises(OwnerGone) as gone:
+        await asyncio.wait_for(caller, 5)
+    assert gone.value.reason == OWNER_FAILED
+    await cleaning.wait()
+    assert trace == []
+
+    # No replacement owner runs beside the failed step's cleanup.
+    with pytest.raises(OwnerGone) as refused:
+        await registry.call("a", Command(K.SUBMIT, "next"))
+    assert refused.value.reason == OWNER_FAILED
+    assert registry.peek("a") is first
+    cleanup_gate.set()
+    for _ in range(50):
+        if registry.peek("a") is None:
+            break
+        await asyncio.sleep(0)
+    assert await asyncio.wait_for(registry.call("a", Command(K.SUBMIT, "next")), 5) == "next"
+    assert registry.peek("a") is not first
+    assert trace == ["cleaned", "next ran"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_waits_for_cleanup_when_the_owner_fails_during_it() -> None:
+    """The owner failing while a forwarded cancellation's cleanup runs answers the
+    reply early; the cancelled caller still sees ``CancelledError`` only once the
+    cleanup has ended."""
+    effect_gate, cleanup_gate = asyncio.Event(), asyncio.Event()
+    entered, cleaning = asyncio.Event(), asyncio.Event()
+    trace: list[str] = []
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: Any) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def start(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), to_event=broken)
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await cleanup_gate.wait()
+            trace.append("cleaned")
+            raise
+
+    registry = registry_of(Script(start=start, submit=submit), at_rest=never_at_rest)
+    await registry.call("a", Command(K.START))
+    owner = registry.peek("a")
+    assert owner is not None
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT), forward_cancel=True))
+    await entered.wait()
+    caller.cancel()
+    await cleaning.wait()
+    effect_gate.set()
+    await until(lambda: owner.exited == OWNER_FAILED)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not caller.done() and trace == []
+
+    cleanup_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(caller, 5)
+    assert trace == ["cleaned"]
+
+
+@pytest.mark.asyncio
 async def test_shutdown_returns_stragglers_without_cancelling_them() -> None:
     gate = asyncio.Event()
 
