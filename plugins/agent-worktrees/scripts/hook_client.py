@@ -836,6 +836,11 @@ def decide(
         "toolCalls" in payload
         or (payload.get("toolName") or payload.get("tool_name")) in {"apply_patch", "multi_edit"}
     ):
+        if "toolCalls" in payload and not contextual:
+            helper = _load_sibling("hook_pre_relevance.py")
+            irrelevant = getattr(helper, "is_irrelevant", None)
+            if callable(irrelevant) and irrelevant(payload, contextual, _load_sibling):
+                return {}
         # Older healthy monitors cannot classify these native write forms.
         return _fallback_pre(payload, home)
     if (
