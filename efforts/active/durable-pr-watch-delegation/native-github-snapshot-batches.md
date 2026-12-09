@@ -3,6 +3,7 @@
 Back to [Durable PR-Watch Delegation](README.md).
 
 **Status:** Native provider and optional caller merged; serving qualification remains open.
+[App-free check identity](#proposed-app-free-check-identity) is proposed.
 **Tracking:** [#14306](https://github.com/ThomasMichon/copilot-extensions/issues/14306),
 part of [#6007](https://github.com/ThomasMichon/copilot-extensions/issues/6007).
 The following implementation and validation slices are agent-recommended.
@@ -223,6 +224,70 @@ HTTP mutation or automatic startup action is added. Source acceptance (S)
 requires ordinary review/merge; it cannot stand in for promoted release (R),
 executing-runtime/supervisor qualification (I), the authorized exact-fence
 transition or fresh provider-backed membership and fairness (L).
+
+## Proposed App-free check identity
+
+**Agent-recommended; review before implementation.** The released query reads
+checks through the PR's `statusCheckRollup` and selects each run's latest
+`(checkSuite.app.id, name)` by start time. During authorized adoption, the
+fixed query failed with an organization SAML-enforcement authorization error
+whose path ended at `checkSuite.app`. The response did not identify the
+organization; the credential already held repository scopes.
+Snapshot observation is scoped to one selected repository. It must not depend
+on another organization's access policy, enumerate organizations or require
+organization sign-on. The consumer therefore remains on scalar snapshots.
+
+Read-only measurements on this repository's 84 open PRs (2026-12-09) show the
+App key is also the wrong identity, not just an inaccessible one:
+
+- The PR rollup omits check suites created by `workflow_dispatch` and `dynamic`
+  events, while the scalar REST commit check-runs read includes them. Taking
+  every rollup run reproduced scalar normalized facts for 79 of 83 comparable
+  PRs; two differences were dispatch-only failures and two were transient.
+- The current cross-suite `(App, name)` selection reproduced scalar facts for
+  only 56 of 83. It drops older same-named runs from other suites that the
+  REST `latest` filter still returns, so it would diverge even with App access.
+- The commit's `checkSuites`, each with
+  `checkRuns(filterBy: {checkType: LATEST})`, returned exactly the scalar
+  check-run IDs and identical normalized facts for all 84 PRs, without any App
+  field. Head commits had at most 15 suites (median 6); the largest suite had
+  81 latest runs.
+
+Replace only the batch check selection:
+
+- Read check runs through the head commit's `checkSuites` pages, each with
+  `LATEST` check runs and the existing run fields. Request the suite `id` for
+  continuation identity only. Do not request `app`, installation, owner or any
+  organization field, and add no App-, name- or time-based selection. Every
+  run ID must appear once per member; a duplicate invalidates that member.
+- Read legacy statuses from the head commit's `status` contexts and keep the
+  existing newest-first, case-insensitive context selection. Qualify it against
+  the REST combined-status read rather than assuming field-name equivalence.
+- A member's check cursor addresses either its next suite page or a
+  continuation of one suite's runs. A continuation must return the expected
+  suite ID. Suite or run overflow remains incomplete until finished within the
+  original whole-operation budget, never a truncated complete result.
+- Select suite page size and member cap so the worst-case template fanout stays
+  within 8,192 nodes and expected primary cost stays one point. For example,
+  six suites per page keeps ten members at about 8,060 nodes. The measured
+  population needs at most three suite pages per member.
+- Keep the version-1 result envelope, normalizer, durable admission, backoff,
+  retry and capture semantics. Declare an additive executing capability for
+  the new check identity. A selected caller requires it and refuses an older
+  provider before credential acquisition, without REST fallback or probing.
+
+### Check identity delivery and validation
+
+- [ ] Review this proposal before implementation.
+- [ ] Deliver the native query, decoder and additive capability. Cover
+  dispatch/dynamic suites, reruns within and across suites, suite and run
+  continuation, changed or foreign suite IDs, duplicate runs, statuses,
+  fanout/cost bounds and a static check that no App or organization field is
+  requested. Existing scalar behavior and callers remain unchanged.
+- [ ] Require the capability in the optional caller and keep scalar rollback.
+- [ ] Qualify release and authorized adoption separately: compare batch and
+  scalar facts on the full population, then measure cost and freshness within
+  existing limits before claiming L1 progress.
 
 ## Journal
 
