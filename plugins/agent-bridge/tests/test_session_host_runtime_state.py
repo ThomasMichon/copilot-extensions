@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -389,10 +389,13 @@ def _spawned(identity: Any) -> SimpleNamespace:
 def test_the_launch_record_carries_the_pinned_identity(
     identity: Any, recorded: dict[str, Any] | None,
 ) -> None:
-    owner = SimpleNamespace(_host_index=_Index(), _generation_id="g")
+    index = _Index()
+    owner = SimpleNamespace(_host_index=index, _generation_id="g")
+    owner._host_record = MethodType(_SessionHostLaunchCustodyMixin._host_record, owner)
     record = _SessionHostLaunchCustodyMixin._register_host_launch(
         cast(_SessionHostLaunchCustodyMixin, owner), _spawned(identity), "sess1",
     )
+    assert index.records == [record]
     assert record.extra.get("runtime_identity") == recorded
     if recorded is not None:
         assert record.extra["runtime_identity"] is not identity

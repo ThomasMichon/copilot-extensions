@@ -71,6 +71,7 @@ class _Launch:
         self.streams = SimpleNamespace(aclose=self._closer("aclose"))
         self.spawned = SimpleNamespace(
             local_port=1, host_pid=4243, child_pid=4242, boundary="local",
+            protocol_version=1, state_file="", nonce="n",
             aclose=self._closer("spawned"),
         )
 
@@ -85,15 +86,17 @@ class _Launch:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["register", "build"])
 @pytest.mark.parametrize("block", ["terminate", "aclose", "close"])
 async def test_a_shutdown_cancelling_the_rollback_and_its_waiter_still_reaps_the_host(
-    manager: SessionManager, monkeypatch: pytest.MonkeyPatch, block: str,
+    manager: SessionManager, monkeypatch: pytest.MonkeyPatch, block: str, failure: str,
 ) -> None:
     """4844618499: shutdown cancels the waiter and its cleanup task together.
 
-    The registration failed, so nothing indexed will ever reap this Host. The
-    rollback's close is cut short, but it still kills the pinned launch,
-    forgets its handles and reports before the cancellation propagates.
+    The registration failed -- its index transaction on the writer, or its
+    record before any transaction -- so nothing indexed will ever reap this
+    Host. The rollback's close is cut short, but it still kills the pinned
+    launch, forgets its handles and reports before the cancellation propagates.
     """
     launch = _Launch(block)
     kills: list[Any] = []
@@ -106,7 +109,10 @@ async def test_a_shutdown_cancelling_the_rollback_and_its_waiter_still_reaps_the
         raise OSError("index unavailable")
 
     monkeypatch.setattr(f"{_CUSTODY}._reap_unindexed_local_launch", reap)
-    monkeypatch.setattr(manager, "_register_host_launch", register)
+    if failure == "register":
+        monkeypatch.setattr(manager._host_index, "register", register)
+    else:
+        monkeypatch.setattr(manager, "_host_record", register)
     manager._forwards["s1"] = object()
     manager._relays["s1"] = [object()]
     result: dict[str, Any] = {}

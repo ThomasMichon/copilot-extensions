@@ -67,6 +67,17 @@ def _isolate_runtime_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(runtime))
 
 
+@pytest.fixture(autouse=True)
+def _strict_index_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse new on-loop index/ledger lock waits and impure transactions.
+
+    Production only warns for a store lock wait on an event loop thread and
+    leaves the critical-section guard off; tests run strict so a new on-loop
+    caller, or a subprocess or connection inside a transaction, fails here.
+    """
+    monkeypatch.setenv("AGENT_BRIDGE_STRICT_INDEX_IO", "1")
+
+
 @pytest.fixture
 def real_process_table() -> None:
     """Opt a test out of :func:`_no_real_process_tree`."""

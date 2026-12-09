@@ -370,8 +370,8 @@ async def test_cancelled_telemetry_cleanup_still_closes_database(
     async def serving(_app: Any) -> AsyncIterator[None]:
         yield
 
-    async def cancelled(*args: Any, **kwargs: Any) -> None:
-        order.append("telemetry")
+    async def cancelled(function: Any, *args: Any, **kwargs: Any) -> None:
+        order.append(function.__name__)
         raise asyncio.CancelledError
 
     async def database(_db: Any) -> None:
@@ -386,7 +386,8 @@ async def test_cancelled_telemetry_cleanup_still_closes_database(
     with pytest.raises(asyncio.CancelledError):
         async with app_lifecycle.lifespan(cast(FastAPI, app)):
             pass
-    assert order == ["telemetry", "database"]
+    # A cancelled telemetry close and index-writer shutdown still close the database.
+    assert order == ["close", "shutdown_index_writer", "database"]
 
 
 def test_route_cap_does_not_scan_an_extra_root(monkeypatch: pytest.MonkeyPatch) -> None:

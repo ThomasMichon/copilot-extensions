@@ -62,7 +62,17 @@ _OPERATIONS: dict[str, Operation] = {
     "retirement": lambda m, rec: m._retire_index_launch_off_loop(rec),
     "strict read": lambda m, _rec: m._admitted_record_off_loop("s1"),
     "registration": lambda m, _rec: m._register_host_launch_off_loop(_spawned(), "s1"),
+    "resume mark": lambda m, _rec: m._clear_resume_flag("s1"),
 }
+
+
+def _registered(manager: SessionManager, operation: str) -> HostRecord:
+    assert manager._host_index is not None
+    rec = _record()
+    if operation == "resume mark":
+        rec = dataclasses.replace(rec, resume_on_reattach=True)
+    manager._host_index.register(rec)
+    return rec
 
 
 @pytest.mark.asyncio
@@ -71,8 +81,7 @@ async def test_a_contended_index_never_stalls_the_event_loop(
     manager: SessionManager, contended_host_index: Any, operation: str,
 ) -> None:
     assert manager._host_index is not None
-    rec = _record()
-    manager._host_index.register(rec)
+    rec = _registered(manager, operation)
 
     async with contended_host_index(manager._host_index) as held:
         result = await asyncio.wait_for(_OPERATIONS[operation](manager, rec), timeout=10)
@@ -86,6 +95,8 @@ async def test_a_contended_index_never_stalls_the_event_loop(
         assert result is True and durable is None
     elif operation == "strict read":
         assert launch_identity(result) == launch_identity(rec)
+    elif operation == "resume mark":
+        assert durable is not None and durable.resume_on_reattach is False
     else:
         assert durable is not None and durable.nonce == "registered"
 
@@ -120,8 +131,7 @@ async def test_a_cancelled_transaction_commits_and_settles_before_the_cancellati
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert manager._host_index is not None
-    rec = _record()
-    manager._host_index.register(rec)
+    rec = _registered(manager, operation)
     applied: list[bool] = []
     unowned = _Unowned()
     monkeypatch.setattr(manager, "_reap_launch", unowned.reap)
@@ -158,6 +168,8 @@ async def test_a_cancelled_transaction_commits_and_settles_before_the_cancellati
     elif operation == "registration":
         # An owner holds the launch: it is indexed, never left running unindexed.
         assert durable is not None and durable.nonce == "registered"
+    elif operation == "resume mark":
+        assert durable is not None and durable.resume_on_reattach is False
     else:
         # No caller will ever hold it: reaped through its committed record and
         # its front closed before the cancellation was re-raised.

@@ -38,7 +38,12 @@ def _register(idx: HostIndex, session_id: str = "s1") -> None:
     idx.register(HostRecord(session_id=session_id, port=9000, host_pid=111, child_pid=222))
 
 
-def test_current_retirement_excludes_independent_process_registration(tmp_path: Path) -> None:
+def test_current_retirement_excludes_independent_process_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The peer process runs inside the transaction on purpose, to prove the
+    # lease excludes it; the strict purity guard would refuse that spawn.
+    monkeypatch.delenv("AGENT_BRIDGE_STRICT_INDEX_IO", raising=False)
     idx = _idx(tmp_path)
     _register(idx)
     original = idx.get("s1")
