@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -345,6 +346,37 @@ def test_foreign_bridge_root_cannot_resolve_legacy_owner(installation: Installat
     with pytest.raises(ContextRefused, match="requires an installation context"):
         lifecycle._legacy_worktrees_runtime_prefix(own.parent / "foreign-bridge")
     which.assert_not_called()
+
+
+def test_application_footprint_bridge_resolves_its_sibling_worktrees_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployed = tmp_path / "deployed"
+    deploy_installed_layout(deployed, "powershell" if _NATIVE_WINDOWS else "bash")
+    home = tmp_path / "home"
+    apps = home / ".copilot-extensions" / "apps"
+    own = apps / "agent-bridge"
+    slot = own / "versions" / "1.0.0"
+    retained = slot / ".runtime-bootstrap"
+    retained.mkdir(parents=True)
+    for resolver in (deployed / "scripts").glob("versioned_runtime*.py"):
+        shutil.copy2(resolver, retained / resolver.name)
+    peer = apps / "agent-worktrees"
+    python = complete_slot(peer)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(lifecycle, "_agent_bridge_owner_root", lambda: own)
+    which = Mock(return_value=None)
+    monkeypatch.setattr(shutil, "which", which)
+    selection = lifecycle._agent_worktrees_runtime_selection(allow_path_fallback=False)
+    assert selection is not None
+    assert selection[0][-2:] == ["agent_bridge.worktree_owner_launch", str(own)]
+    assert selection[1] == peer
+    assert cast(list[str], lifecycle._legacy_worktrees_runtime_prefix(own))[0] == str(python)
+    which.assert_not_called()
+    with pytest.raises(ContextRefused, match="requires an installation context"):
+        lifecycle._legacy_worktrees_owner_root(apps / "other-application")
 
 
 @pytest.mark.parametrize("explicit", [False, True])

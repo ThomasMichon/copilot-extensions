@@ -681,6 +681,47 @@ def test_installed_reader_uses_retained_sdk_for_qualified_activation(
     assert not (installed.parents[2] / "scripts").exists()
 
 
+def test_application_footprint_vault_resolves_its_sibling_worktrees_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    real_report = configuration.owner_report
+    base, knowledge, _local, _global_path, report = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(configuration, "owner_report", real_report)
+    write(knowledge, {"enabled": True, "vault": "knowledge"})
+    home = tmp_path / "home"
+    apps = home / ".copilot-extensions" / "apps"
+    peer = apps / "agent-worktrees"
+    python = peer / "versions" / "1.0.0" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"fixture interpreter; never executed")
+    (peer / "current-version").write_text("1.0.0", encoding="utf-8")
+    slot = apps / "agent-vault" / "versions" / "1.0.0"
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir(parents=True)
+    for source in (Path(configuration.__file__).parents[2] / "scripts").glob("versioned_runtime*.py"):
+        shutil.copy2(source, bootstrap / source.name)
+    _peer_launch._load_primitive(
+        bootstrap / "versioned_runtime.py", "_vault_app_footprint_fixture_runtime",
+    ).mark_complete(peer, "1.0.0")
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    for name in ("AGENT_RT_ROOT", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENT_VAULT_HOME", str(apps / "agent-vault"))
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert argv[0] == str(python)
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(report).encode(), b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert configuration.runtime_enabled(str(base)) is True
+    assert calls
+
+
 def test_legacy_resolver_is_loaded_once_per_unchanged_sdk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

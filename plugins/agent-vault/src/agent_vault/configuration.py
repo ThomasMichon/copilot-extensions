@@ -139,13 +139,22 @@ def service_configuration_snapshot(cwd: str | None = None) -> dict[str, str]:
     return snapshot
 
 
+def _owner_peer(own_root: Path) -> Path | None:
+    """The native Worktrees peer of a legacy or application-footprint vault root."""
+    if own_root.resolve() == (Path.home() / ".agent-vault").resolve():
+        return Path.home() / ".agent-worktrees"
+    # The application footprint keeps sibling roots: <suite>/apps/<application>.
+    if own_root.name == "agent-vault" and own_root.parent.name == "apps":
+        return own_root.parent / "agent-worktrees"
+    return None
+
+
 def _legacy_report(root: Path) -> dict[str, object] | None:
     from .config import home_dir
 
     own_root = Path(os.environ.get("AGENT_RT_ROOT") or home_dir())
-    legacy = Path.home() / ".agent-vault"
-    peer = Path.home() / ".agent-worktrees"
-    if own_root.resolve() != legacy.resolve() or not peer.is_dir():
+    peer = _owner_peer(own_root)
+    if peer is None or not peer.is_dir():
         return None
     if (peer / ".installation-ownership.json").exists():
         raise _peer_launch.ContextRefused("legacy configuration owner has installation-cell ownership")
