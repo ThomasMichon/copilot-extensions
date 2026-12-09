@@ -1,6 +1,7 @@
 """Follow-the-move: pinned roots of the unselected footprint resolve to the selected one."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -12,7 +13,25 @@ import pytest
 
 from _footprint_migration_fixtures import isolate_home, legacy_profile, write
 from worktree_manager import agent_plugin_runtime, engine_client, footprint_follow as follow, source_config
+from worktree_manager import footprint_migration_processes as processes
 from worktree_manager import footprint_migration_state as state
+
+
+def test_follow_imports_only_the_standard_library() -> None:
+    # Hooks and the runtime-admission toolkit (via source_config) load this
+    # module; a repository import here pulls Manager adapters into that closure.
+    tree = ast.parse(Path(follow.__file__).read_text(encoding="utf-8"))
+    imported = {
+        alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {
+        "." * node.level + (node.module or "")
+        for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    }
+    assert {
+        name for name in imported
+        if name.startswith(".") or name.split(".")[0] not in sys.stdlib_module_names
+    } == set()
 
 
 def _publish(home: Path, selector: str) -> None:
@@ -207,6 +226,8 @@ def test_waiters_are_registered_while_waiting(home: Path) -> None:
         # Bound to this fence and to the waiting process's own incarnation.
         assert follow.waiters(home, "m-1") == {waiter.pid: follow.started_token(waiter.pid)}
         assert follow.started_token(waiter.pid) != "-"
+        # The census excuses a waiter only when its recorded start matches.
+        assert follow.started_token(waiter.pid) == str(processes.start_ticks(waiter.pid))
         assert follow.waiters(home, "m-0") == {}
         follow.lower_fence(home, "m-1")
         assert waiter.wait(timeout=30) == 0

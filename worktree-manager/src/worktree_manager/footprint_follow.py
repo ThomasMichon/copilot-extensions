@@ -340,11 +340,41 @@ def waiters(home: Path, migration_id: str | None = None) -> dict[int, str]:
     return found
 
 
+def _start_ticks(pid: int) -> int | None:
+    # Standard library only: the runtime-admission toolkit and every hook load
+    # this module, so it must not import the process census or its adapters.
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                return None
+            return int(times[0].dwHighDateTime) << 32 | int(times[0].dwLowDateTime)
+        finally:
+            kernel.CloseHandle(handle)
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return int(text[text.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def started_token(pid: int | None = None) -> str:
     """``pid``'s (default: this process's) start time in census units, or ``-``."""
-    from .footprint_migration_processes import start_ticks
-
-    ticks = start_ticks(os.getpid() if pid is None else pid)
+    ticks = _start_ticks(os.getpid() if pid is None else pid)
     return "-" if ticks is None else str(ticks)
 
 
