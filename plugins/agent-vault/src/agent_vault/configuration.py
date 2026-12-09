@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import ModuleType
 from typing import Any, cast
 
@@ -338,6 +339,58 @@ def explicit_preferences(
     # Source references remain native selectors; composition never opens a vault.
     _ordinary(result["values"])
     return result
+
+
+class ActivationUnresolved(ConfigurationError):
+    """Activation could not resolve whether configuration opts the runtime in."""
+
+
+def _owner_selection_pending() -> bool:
+    """A Worktrees owner beside this vault has installed slots but no selected runtime.
+
+    Applications activate concurrently, so on a footprint switch this vault can
+    start before its configuration owner selects a slot; the owner then reads as
+    absent and its opt-in would be silently ignored.
+    """
+    from .config import home_dir
+
+    peer = _owner_peer(Path(os.environ.get("AGENT_RT_ROOT") or home_dir()))
+    if peer is None or not peer.is_dir():
+        return False
+    try:
+        installed = any((peer / "versions").iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return installed and not (peer / "current-version").is_file()
+
+
+def runtime_activation(
+    cwd: str | None = None, *, owner_wait: float = 120.0,
+    sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Whether startup must run: True opted in, False resolved and not opted in.
+
+    Raises ``ActivationUnresolved`` when the owner or configuration cannot be
+    resolved, so activation fails loudly instead of reporting "inactive".
+    """
+    deadline = clock() + owner_wait
+    while _owner_selection_pending():
+        if clock() >= deadline:
+            raise ActivationUnresolved(
+                "the Worktrees configuration owner is installed but selected no runtime"
+            )
+        sleep(0.5)
+    from configuration_context import RepositoryContextRequired
+
+    try:
+        return runtime_enabled(cwd)
+    except RepositoryContextRequired:
+        # The owner resolved and no repository, discovered or machine source opts in.
+        return False
+    except (_peer_launch.ContextRefused, ConfigurationError, OSError, ValueError) as error:
+        raise ActivationUnresolved(str(error) or type(error).__name__) from error
 
 
 def runtime_enabled(cwd: str | None = None) -> bool:

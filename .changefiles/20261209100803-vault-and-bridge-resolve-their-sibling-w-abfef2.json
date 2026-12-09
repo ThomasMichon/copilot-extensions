@@ -1,5 +1,5 @@
 {
-  "comment": "vault and bridge resolve their sibling Worktrees owner on the application footprint; bridge never prints auth-token material (ThomasMichon/copilot-extensions#15930)",
+  "comment": "vault and bridge resolve their sibling Worktrees owner on the application footprint; bridge never prints auth-token material; vault activation succeeds inactive without opt-in, waits for an installing owner and fails loudly when configuration is unresolved (ThomasMichon/copilot-extensions#15930)",
   "changes": [
     {
       "plugin": "agent-vault",

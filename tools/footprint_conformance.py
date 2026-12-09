@@ -209,6 +209,20 @@ INHERITED_ROUTES = (
     "WORKTREE_MANAGER_ROOT", "AGENT_WORKTREES_ROOT", "AGENT_DISPATCH_INSTALL_DIR",
     "AGENT_DISPATCH_ROUTING_DIR", "AGENT_DISPATCH_RUN_DIR", "AGENT_DISPATCH_PORT", "AGENT_DISPATCH_URL",
 )
+# Applications whose declared service runs only after configuration opts in. The
+# fixture never opts in, so activation must succeed with nothing started.
+CONFIGURATION_GATED = frozenset({"agent-vault"})
+
+
+def service_note(name: str, declaration: Mapping[str, Any], live: list[int]) -> str:
+    """Judge one application's service after activation."""
+    if name in CONFIGURATION_GATED:
+        if live:
+            raise AssertionError(f"{name}: started a service without a configuration opt-in: pids={live}")
+        return f"{name}: inactive until configuration opts in; nothing started"
+    if declaration.get("start") and not live:
+        raise AssertionError(f"{name}: declares start but no service is live")
+    return f"{name}: live pids={live}"
 
 
 def _unique_paths(paths: Iterable[Path]) -> list[Path]:
@@ -651,9 +665,7 @@ class Conformance:
             else:
                 self.pids[app.name] = _pids(self._scan(app.root), self.own)
                 live = sorted(self.pids[app.name])
-            if declaration.get("start") and not live:
-                raise AssertionError(f"{app.name}: declares start but no service is live")
-            notes.append(f"{app.name}: live pids={live}")
+            notes.append(service_note(app.name, declaration, live))
         return "; ".join(notes)
 
     def _current_pids(self, app: Any) -> set[int]:
