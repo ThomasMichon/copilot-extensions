@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
 
+from .session_host.spawner import RemoteSpawnCleanupPendingError
+
 log = logging.getLogger("agent-bridge")
 
 
@@ -150,6 +152,16 @@ class ConnectError(RuntimeError):
         super().__init__(f"[stage {int(stage)}/{stage.name}] {message}")
 
 
+class CleanupPendingConnectError(ConnectError, RemoteSpawnCleanupPendingError):
+    """A staged failure whose launch cleanup is not confirmed.
+
+    Still a :class:`ConnectError` for callers that report the stage, and a
+    :class:`~.session_host.spawner.RemoteSpawnCleanupPendingError` for the
+    claim and lock owners that must keep their target while a launched Host
+    may still run.
+    """
+
+
 class ConnectTracker:
     """Emit connection checkpoints to a session event log and the service log.
 
@@ -249,7 +261,9 @@ class ConnectTracker:
 
         A :class:`ConnectError` raised inside is re-raised unchanged (its stage
         is already known). Any other exception is recorded as a failure for this
-        stage and wrapped in a :class:`ConnectError` so the stage is never lost.
+        stage and wrapped in a :class:`ConnectError` so the stage is never lost;
+        a pending cleanup stays visible as one
+        (:class:`CleanupPendingConnectError`).
         """
         self.started(stage, detail)
         try:
@@ -260,6 +274,10 @@ class ConnectTracker:
             raise
         except Exception as exc:
             self.failed(stage, str(exc))
+            if isinstance(exc, RemoteSpawnCleanupPendingError):
+                raise CleanupPendingConnectError(
+                    stage, str(exc), retryable=False, cause=exc,
+                ) from exc
             raise ConnectError(stage, str(exc), cause=exc) from exc
         else:
             self.reached(stage)
