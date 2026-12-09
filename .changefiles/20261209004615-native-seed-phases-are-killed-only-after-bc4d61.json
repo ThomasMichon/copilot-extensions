@@ -1,0 +1,9 @@
+{
+  "comment": "Native seed phases are killed only after a full timeout window without backend progress (process-tree CPU), so loaded hosts no longer abort working launches.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
