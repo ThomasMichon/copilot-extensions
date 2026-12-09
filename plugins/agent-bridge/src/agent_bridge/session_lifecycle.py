@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 from . import pending_stop, queued_recovery
 from .adopted_turn import hosted_turn_state as _hosted_turn_state
 from .adopted_turn import is_adopted, record_turn_state, turn_live
+from .interleave_points import checkpoint
 from .session_host_recovery_outcomes import capture_launch_handles
 from .session_launch_lock import deadline_scope, end_lock_scope
 from .session_status import SessionStatus
@@ -233,6 +234,7 @@ class _SessionLifecycleMixin:
         # and a turn admitted then would be cancelled by it.
         with teardown_fence(session):
             drop_unsent_turn(session)
+            await checkpoint("interrupt.fenced", session_id=session_id)
             if session.client is not None:
                 with contextlib.suppress(Exception):
                     await session.client.cancel_prompt(force=True)
@@ -487,6 +489,7 @@ class _SessionLifecycleMixin:
                 # the turn-start lock re-checks after each await and refuses.
                 # An admitted prompt is dropped only once the stop commits.
                 fence = locks.enter_context(teardown_fence(session, defer_send=True))
+                await checkpoint("stop.fenced", session_id=session_id)
                 await before_deadline(locks.enter_async_context(session._lifecycle_lock))
             except (TimeoutError, asyncio.TimeoutError) as exc:
                 if exact:
