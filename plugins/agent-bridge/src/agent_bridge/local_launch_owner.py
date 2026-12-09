@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from zdd.diagnostics import process_start_time
 
 from .runtime_custody import RuntimeAdmission, RuntimeCustodyError, RuntimeInstallation, RuntimeProducer
+from .session_state import publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY
 
@@ -165,7 +166,7 @@ class LocalLaunchOwner(ABC):
         if self._session is None:
             raise RuntimeCustodyError("Local launch has no bound local session")
         self._client = client
-        self._session.client = client
+        publish(self._session, client=client)
         client._acquisition_launch = self
 
     def retain_failed_start(self) -> None:

@@ -16,6 +16,7 @@ from zdd import diagnostics, process_exit
 
 from . import cold_outages
 from .session_launch_lock import deadline_scope
+from .session_state import publish
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
@@ -145,8 +146,8 @@ async def _settle(manager: SessionManager, session: Session, record: Any) -> Non
 
     def commit() -> None:
         if session.client is client:
-            session.client = None
-        session.status = SessionStatus.STOPPED
+            publish(session, client=None)
+        publish(session, status=SessionStatus.STOPPED)
         now = time.time()
         manager.db.update_session_status(session.session_id, SessionStatus.STOPPED.value, now)
         for index in json.loads(outage["interrupted_turns_json"]):

@@ -13,6 +13,7 @@ from agent_remote_driver.session_preferences import client_preferences
 
 from .committed_cleanup import CommitWatch, finish_committed
 from .session_host.host_index import launch_identity
+from .session_state import publish
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
@@ -118,8 +119,7 @@ class _SessionHostReattachMixin:
             client_obj = dead_client if dead_client is not None else session.client
             if client_obj is not None:
                 client_obj.mark_host_child_exited(exit_code)
-            session.client = None
-            session.status = SessionStatus.STOPPED
+            publish(session, client=None, status=SessionStatus.STOPPED)
             self._db.update_session_status(rec.session_id, SessionStatus.STOPPED.value, time.time())
             if session.event_log:
                 session.event_log.append("session_state_changed", {
@@ -200,8 +200,7 @@ class _SessionHostReattachMixin:
                 # Before publishing: admission cannot reach this transport, so
                 # no prompt is written to the launch ahead of the owed cancel.
                 await cancel_owed(self, session, client, owed)
-            session.client = client
-            session.status = new_status
+            publish(session, client=client, status=new_status)
             self._db.update_session_status(
                 rec.session_id, new_status.value, time.time(), pid=session.pid,
             )

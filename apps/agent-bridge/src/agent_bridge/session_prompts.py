@@ -23,6 +23,7 @@ from . import queued_recovery
 from .adopted_turn import AdoptedTurnBusyError, host_gone, inspect_due, is_adopted
 from .db_events import PendingPromptRemovedError
 from .owned_passes import run_pass
+from .session_state import publish
 from .session_status import SessionStatus
 from .session_manager import DaemonDrainingError, Session, log
 from .session_stop import SESSION_NOT_RUNNING, SESSION_STOPPED
@@ -191,8 +192,8 @@ class _SessionPromptMixin:
                         else "creating a fresh ACP session"
                     ),
                 )
-                # Mark as STOPPED so resume_session accepts it
-                prior, session.status = (session.status, session.client), SessionStatus.STOPPED
+                prior = (session.status, session.client)
+                publish(session, status=SessionStatus.STOPPED)  # so resume_session accepts it
                 # A `send`/prompt must land a working session, so opt into the
                 # end+create last resort: if the stop->resume ladder is exhausted,
                 # recreate a fresh ACP session in place rather than failing the send
@@ -209,7 +210,7 @@ class _SessionPromptMixin:
                         row = self._db.get_session(session_id) or {"status": "stopped"}
                         if (session.status is SessionStatus.STOPPED and session.client is prior[1]
                                 and row["status"] != SessionStatus.STOPPED.value):
-                            session.status = prior[0]
+                            publish(session, status=prior[0])
                         raise
                     except ValueError:
                         # A concurrent resume attached it first: take that client.
@@ -286,7 +287,7 @@ class _SessionPromptMixin:
                 _maybe.close()
 
         # Update status
-        session.status = SessionStatus.RUNNING
+        publish(session, status=SessionStatus.RUNNING)
         # Reset the live-stall clock at turn start. `last_output_at` only
         # advances on an ACP frame, so after a long idle gap it still points at
         # the *previous* turn's last frame. Without this reset, the live-stall
@@ -330,7 +331,7 @@ class _SessionPromptMixin:
         else:
             prompt_task = self._run_prompt(session, turn_index, prompt)
         with send_gate(session, epoch):  # its send re-checks the epoch
-            session._prompt_task = asyncio.create_task(prompt_task)
+            publish(session, prompt_task=asyncio.create_task(prompt_task))
 
         # The child is now busy: tell its session host it is NOT reapable so a
         # front lost mid-turn never self-reaps a running turn (#51).
@@ -724,7 +725,7 @@ class _SessionPromptMixin:
 
             provider_result(self, session, turn_index, result)
 
-            session.status = SessionStatus.IDLE
+            publish(session, status=SessionStatus.IDLE)
             self._db.update_session_status(
                 session.session_id, SessionStatus.IDLE.value, time.time()
             )
@@ -748,7 +749,7 @@ class _SessionPromptMixin:
                 stop_reason=f"error: {exc}",
                 completed_at=time.time(),
             )
-            session.status = SessionStatus.IDLE
+            publish(session, status=SessionStatus.IDLE)
             self._db.update_session_status(
                 session.session_id, SessionStatus.IDLE.value, time.time()
             )

@@ -10,6 +10,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any, cast
 
+from .session_state import publish
 from .session_status import SessionStatus
 from .acquisition_worktree_writer import (
     current, handoff_state, lineage_errors, require_target, session_writer,
@@ -237,7 +238,7 @@ class _SessionHandoffMixin:
             native_consumer=native_owner.consumer if native_owner is not None else None,
         )
         session.turn_count += 1
-        session.status = SessionStatus.RUNNING
+        publish(session, status=SessionStatus.RUNNING)
         session.last_output_at = now
         self._db.update_session_status(
             session.session_id, SessionStatus.RUNNING.value, now
@@ -258,7 +259,7 @@ class _SessionHandoffMixin:
             )
             raise
         finally:
-            session.status = SessionStatus.IDLE
+            publish(session, status=SessionStatus.IDLE)
             self._db.update_session_status(
                 session.session_id, SessionStatus.IDLE.value, time.time()
             )
@@ -375,7 +376,7 @@ class _SessionHandoffMixin:
                     f"Session {session_id} has no live child and no ACP id -- "
                     "cannot hand off"
                 )
-            session.status = SessionStatus.STOPPED
+            publish(session, status=SessionStatus.STOPPED)
             await self.resume_session(session_id, drain=False)
             hosting_fence = hosting_fence.after_authorized_resume(self)
 

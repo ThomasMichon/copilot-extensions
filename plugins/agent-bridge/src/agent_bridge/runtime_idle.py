@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import FastAPI
 from zdd.private_protocol import Deadline, PrivateIPCError, Refusal
@@ -14,11 +14,12 @@ from .acp_continuation import decode_idle_continuation
 from .acp_durability import decode_idle_durability
 from .db import Database
 from .events import EventLog
-from .models import SessionStatus
 from .resolver_runtime import _encode
 from .session_host.private_receipt import VerifiedHostReceipt, decode_host_receipt
 from .session_manager import Session, SessionManager
 from .session_snapshot import _SEMANTIC
+from .session_state import publish
+from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .acp_activation import NativeIdleActivation
@@ -77,8 +78,10 @@ class PendingIdleSession:
         if type(manager) is not SessionManager or type(session) is not Session:
             raise PrivateIPCError(Refusal.AUTHORITY)
         self.pending, self.app, self.frontend, self.original = pending, app, frontend, original
-        self.source, self.database = pending._passive_database, pending._writable_database
-        self.manager, self.session, self.log = manager, session, session.event_log
+        self.source: Database = cast(Database, pending._passive_database)  # checked below
+        self.database = pending._writable_database
+        self.manager, self.session = manager, session
+        self.log: EventLog = cast(EventLog, session.event_log)
         if type(self.source) is not Database or type(self.log) is not EventLog:
             raise PrivateIPCError(Refusal.AUTHORITY)
         self._metadata = metadata
@@ -146,13 +149,14 @@ class PendingIdleSession:
         from .acp_activation import NativeIdleActivation
 
         self.verify(deadline)
+        staged: Any = owner  # prepare() sets these fields; the class does not declare them
         if (
             type(owner) is not NativeIdleActivation or self._owner is not None
             or self.pending._idle_sessions.get(self.session.session_id) is not self
-            or owner._log is not self.log or owner._source is not self.source
-            or owner._original is not self.original or owner._frontend != self.frontend
-            or _encode(owner._continuation) != self._continuation
-            or _encode(owner._durability) != self._durability
+            or staged._log is not self.log or staged._source is not self.source
+            or staged._original is not self.original or staged._frontend != self.frontend
+            or _encode(staged._continuation) != self._continuation
+            or _encode(staged._durability) != self._durability
             or owner.client._on_event is not self._callback
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
@@ -168,8 +172,8 @@ class PendingIdleSession:
             or owner._database is not self.database
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
-        owner.client.session_host_client = owner._raw
-        self.session.client = owner.client
+        cast(Any, owner.client).session_host_client = cast(Any, owner)._raw
+        publish(self.session, client=owner.client)
         self._active = True
 
     def on_event(self, kind: str, data: dict[str, Any]) -> None:
@@ -190,7 +194,7 @@ class PendingIdleSession:
             raise PrivateIPCError(Refusal.AUTHORITY)
         self._closed = True
         if self.session.client is owner.client:
-            self.session.client = None
+            publish(self.session, client=None)
 
     async def aclose(self) -> None:
         if self._owner is not None:
