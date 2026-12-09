@@ -36,7 +36,9 @@ event). Read it before you add or change a hook.
    see [uniform-runtime-resolution](uniform-runtime-resolution.md)). Do not
    add a second binstub or slot mechanism. When the binstub is not installed
    yet, the payload hook degrades (rule 5); it does not run the payload copy
-   of a Python program instead.
+   of a Python program instead. The one listed exception is a transitional
+   Windows `exec` mirror (see `pending-conversion` in
+   [Allowed exceptions](#allowed-exceptions)).
 3. **The hook reads published values; it does not compute them.** Anything
    that needs Python, network, `git` history walks, JSON-heavy processing or
    more than a few file reads is computed ahead of time by the owning service
@@ -50,7 +52,10 @@ event). Read it before you add or change a hook.
    its output, and never retries in a loop. The started daemon takes its
    single-instance lease as usual, so a duplicate start exits at once; the
    hook never supervises it and never becomes the daemon itself. The only
-   exception to this rule is a listed `binstub-runtime` entry (see
+   exceptions to this rule are a listed `binstub-runtime` entry and an
+   allowlisted `pending-conversion` entry, including the transitional
+   `plugins/agent-worktrees/scripts/tool-hook-exec.cmd` mirror until default
+   resident mode replaces command tool hooks (see
    [Allowed exceptions](#allowed-exceptions)).
 5. **Missing or stale data degrades fast.** If the binstub, the published
    file or the daemon is not ready, the hook emits nothing (or `{}` where a
@@ -182,11 +187,21 @@ inline `hooks.json` entry), the reason and its status:
 - `pending-conversion` — an existing hook that still starts Python and is
   scheduled for conversion. The list only shrinks: the validator fails when a
   listed file no longer starts Python (remove the entry), and when a new hook
-  starts Python without an entry.
+  starts Python without an entry. The only new entry this status admits is
+  a deliberate transitional mirror of an already-listed path:
+  `plugins/agent-worktrees/scripts/tool-hook-exec.cmd` is the Windows `exec`
+  counterpart of the listed `bash` `hook_client.py` tool hooks, because
+  reaching the slot through the PowerShell resolver (`resolve-runtime.ps1`)
+  would bring back the Windows PowerShell 5.1 cold start it removes. It
+  delegates slot completeness to the canonical
+  `versioned_runtime.is_complete()` instead of a second completeness check,
+  and it is removed once default resident mode (#15328) replaces command
+  tool hooks.
 - `binstub-runtime` — a hook that must reach the Python runtime because the
   work cannot be precomputed (for example a policy decision that depends on
-  the exact tool input). This status is the one explicit override of rule 4:
-  the hook may wait for the result of one call. It is bounded as follows:
+  the exact tool input). This status is the one permanent override of rule 4
+  (beyond transitional `pending-conversion` entries): the hook may wait for
+  the result of one call. It is bounded as follows:
   - The hook calls the installed CLI binstub once, synchronously, with a hard
     timeout that the hook itself enforces (2 s for `preToolUse` /
     `postToolUse`, 5 s for `sessionStart`, and <= 1.0 s for `sessionEnd` so

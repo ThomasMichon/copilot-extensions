@@ -26,7 +26,7 @@
     },
     "plugins/agent-worktrees/scripts/tool-hook-exec.cmd": {
       "status": "pending-conversion",
-      "reason": "Windows tool hook calls the Python hook client; redirect to the installed hook binstub that uses the resident daemon."
+      "reason": "Transitional Windows exec mirror of the already-allowlisted preToolUse[0].bash/postToolUse[0].bash hook_client.py path (avoids Windows PowerShell 5.1 cold-start tax of resolve-runtime.ps1 while delegating slot completeness to canonical versioned_runtime.is_complete()); remove once #15328 / default resident mode replaces command tool hooks."
     },
     "plugins/agent-worktrees/scripts/managed-session.ps1": {
       "status": "pending-conversion",
