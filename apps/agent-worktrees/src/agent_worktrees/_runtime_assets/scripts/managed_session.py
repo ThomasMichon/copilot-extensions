@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import base64
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
-import tempfile
-import threading
 from typing import Any
 
 _HERE = Path(__file__).resolve().parent
@@ -19,12 +17,23 @@ if str(_HERE) not in sys.path:
 
 from guarded_anchor_map import canonical, repository_identity
 from execution_platform import detect_platform
-from managed_project_identity import _is_link_or_reparse, _validate_receipt, project_identity
 from registry_root import resolve_registry_context, resolve_registry_root
 
 _LIMIT = 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    # Mirrors the generated identity reader so cached admission avoids its imports.
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
 
 
 def _read(path: Path) -> str:
@@ -235,6 +244,8 @@ def _anchor_candidates(
         if not isinstance(remote, str) or not remote:
             root = None
         else:
+            from managed_project_identity import _validate_receipt, project_identity
+
             identity = project_identity(name, remote, selected)
             root = identity.state_root
             inputs[str(root)] = _stamp(root)
@@ -318,6 +329,8 @@ def _session_marker(session: str, home: Path | None) -> Path | None:
 
 
 def _publish_association(path: Path, record: dict[str, Any]) -> None:
+    import tempfile
+
     temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -503,6 +516,9 @@ if __name__ == "__main__":
     owned = sys.argv[1:] == ["--base64-input"]
     try:
         if owned:
+            import base64
+            import threading
+
             raw = base64.b64decode(sys.stdin.buffer.readline(_LIMIT * 2).rstrip(b"\r\n"), validate=True)
             from hook_policy_process import _watch_caller
 

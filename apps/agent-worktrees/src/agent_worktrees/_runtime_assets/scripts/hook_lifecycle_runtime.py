@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
+
+Payload = dict[str, Any]
 
 
 def admitted(kind: str, source_aware: bool, capabilities: object, *, preflight: bool) -> bool:
@@ -23,7 +29,7 @@ def admitted(kind: str, source_aware: bool, capabilities: object, *, preflight: 
     )
 
 
-def unavailable(kind: str) -> dict | None:
+def unavailable(kind: str) -> Payload | None:
     """Keep Windows warm-hook refusal diagnostic without spawning a fallback."""
     if os.name != "nt":
         return None
@@ -35,9 +41,9 @@ def unavailable(kind: str) -> dict | None:
 
 
 def run_start(
-    python: Path, payload: dict, *, source_aware: bool, timeout: float,
+    python: Path, payload: Payload, *, source_aware: bool, timeout: float,
     decision_timeout: float, python_arguments: list[str] | None = None,
-) -> dict | None:
+) -> Payload | None:
     """Run current Start; ``None`` requests only the legacy packet fallback."""
     try:
         environment = os.environ.copy()
@@ -84,8 +90,8 @@ def run_start(
 
 
 def run_end(
-    python: Path, payload: dict, *, timeout: float, python_arguments: list[str] | None = None,
-) -> dict:
+    python: Path, payload: Payload, *, timeout: float, python_arguments: list[str] | None = None,
+) -> Payload:
     """Run source-bound End without permitting an older parser downgrade."""
     try:
         environment = os.environ.copy()
@@ -119,9 +125,9 @@ def run_end(
     return {}
 
 
-def bootstrap_result(completed: subprocess.CompletedProcess) -> dict:
+def bootstrap_result(completed: subprocess.CompletedProcess[str]) -> Payload:
     """Preserve legacy bootstrap JSON/text output without lifecycle side effects."""
-    result: dict = {}
+    result: Payload = {}
     stdout = (completed.stdout or "").strip()
     if stdout:
         try:
@@ -135,4 +141,110 @@ def bootstrap_result(completed: subprocess.CompletedProcess) -> dict:
                 result["additionalContext"] = stdout
     if completed.stderr:
         result["_stderr"] = completed.stderr
+    return result
+
+
+def run_legacy_start(
+    payload: Payload, scripts: Path, python: Path | None, runtime: Any, *,
+    timeout: float, report_only: bool = False,
+) -> Payload:
+    """Run the shell lifecycle hooks an older selected runtime still expects."""
+    if os.name == "nt":
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        suffix = ".ps1"
+        prefix = [shell, "-NoLogo", "-NoProfile", "-File"] if shell else []
+    else:
+        shell = shutil.which("bash")
+        suffix = ".sh"
+        prefix = [shell] if shell else []
+    if not prefix:
+        return {}
+    specs = (
+        ("project-hooks", ()),
+        ("register-nudge", ("--side-effect-only",)),
+        ("register-session", ("--side-effect-only",)),
+        ("anchor-hygiene-check", ()),
+        ("provision-check", ()),
+    )
+    encoded = json.dumps(payload, separators=(",", ":"))
+    processes = []
+    diagnostics = []
+    environment = {**os.environ, "PYTHONPATH": ""}
+    if python is not None and runtime is not None:
+        runtime.configure_python_cache_environment(python, environment)
+    group_kwargs: dict[str, Any] = (
+        {"start_new_session": True}
+        if os.name == "posix"
+        else {
+            "creationflags": getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            ) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        }
+    )
+    for name, extra in specs:
+        if report_only and name != "provision-check":
+            continue
+        script = scripts / f"{name}{suffix}"
+        if not script.is_file():
+            continue
+        if name == "provision-check":
+            try:
+                with script.open("rb") as stream:
+                    header = stream.read(512)
+            except OSError:
+                header = b""
+            if b"# Report-only compatibility contract: provision-status-v1" not in header:
+                diagnostics.append("[agent-worktrees] Report-only provisioning status helper unavailable; no legacy provisioning attempted.\n")
+                continue
+        try:
+            processes.append(
+                subprocess.Popen(
+                    [*prefix, str(script), *extra],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=environment,
+                    **group_kwargs,
+                )
+            )
+        except OSError:
+            continue
+    deadline = time.monotonic() + timeout
+    result: Payload = {}
+    for process in processes:
+        try:
+            stdout, stderr = process.communicate(
+                encoded,
+                timeout=max(0.1, deadline - time.monotonic()),
+            )
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "posix":
+                    getattr(os, "killpg")(getattr(os, "getpgid")(process.pid), getattr(signal, "SIGKILL"))
+                else:
+                    process.send_signal(getattr(signal, "CTRL_BREAK_EVENT"))
+            except (OSError, ProcessLookupError):
+                process.kill()
+            try:
+                stdout, stderr = process.communicate(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = "", ""
+                if process.stdout:
+                    process.stdout.close()
+                if process.stderr:
+                    process.stderr.close()
+        if stderr:
+            diagnostics.append(stderr)
+        try:
+            value = json.loads(stdout.strip() or "{}")
+        except ValueError:
+            if stdout:
+                diagnostics.append(stdout)
+            continue
+        if isinstance(value, dict) and value.get("additionalContext"):
+            result = value
+    if diagnostics:
+        result["_stderr"] = "".join(diagnostics)
     return result

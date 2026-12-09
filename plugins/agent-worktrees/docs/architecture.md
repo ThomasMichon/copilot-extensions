@@ -3697,9 +3697,17 @@ the Picker moved to `worktree-manager/`.
 
 ### Native Windows pre-tool entry
 
-`hooks.json` dispatches through `scripts/pre-tool-hook.ps1` (or its installed
-`bin` copy). Its Windows command entry and transitive membership/policy path
-never start Python. A partial installation reports unavailable evaluation,
+For `powershell` and `pwsh` events, `hooks.json` uses a disjoint `exec` entry:
+`cmd` runs `scripts/tool-hook.cmd`, which starts one stdlib-only
+`hook_client.py` with `python -S` and no PowerShell. Without a usable
+interpreter or client it selects `scripts/tool-hook-fallback.ps1`, which runs
+the PowerShell implementation described below. See
+[hook architecture](../../../docs/patterns/hook-architecture.md) for the
+`exec-client` contract.
+
+For the other tool names, `hooks.json` dispatches through
+`scripts/pre-tool-hook.ps1` (or its installed `bin` copy). Its Windows command
+entry and transitive membership/policy path never start Python. A partial installation reports unavailable evaluation,
 without invoking a standalone compatibility client. Existing sessions that cached the old command keep
 using `hook_client.py`; a payload refresh is not proof their command changed.
 

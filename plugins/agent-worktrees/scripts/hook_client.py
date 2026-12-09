@@ -3,27 +3,46 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
+# An old PATH interpreter may start, but cannot evaluate the client. Delegate
+# before reading stdin or importing modules that require the supported runtime.
+if (
+    __name__ == "__main__" and os.name == "nt" and sys.version_info < (3, 10)
+    and sys.argv[1:2] in (["preToolUse"], ["postToolUse"])
+):
+    import subprocess
+    from pathlib import Path
+
+    raise SystemExit(subprocess.call(
+        [
+            str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(Path(__file__).with_name("tool-hook-fallback.ps1")), sys.argv[1],
+        ],
+        stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ))
+
 import importlib.util
 import json
-import os
 import re
-import signal
-import shutil
 import socket
-import subprocess
-import sys
 import time
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import TypedDict, cast
+from typing import cast
 
 Payload = dict[str, object]
 
 
-class _ProcessGroupOptions(TypedDict, total=False):
-    start_new_session: bool
-    creationflags: int
+def __getattr__(name: str) -> ModuleType:  # Tool hooks skip lifecycle-only imports.
+    if name in {"signal", "shutil", "subprocess"}:
+        return cast(ModuleType, globals().setdefault(name, importlib.import_module(name)))
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _CONNECT_TIMEOUT_S = 0.5
 _SESSION_START_TIMEOUT_S = 12.0
@@ -92,7 +111,44 @@ def _lock_matches_context(lock: Payload, home: Path) -> bool:
     )
 
 
+_NATIVE_TOOL_CAPABILITY = "native-tool-policy-v1"
+_POST_UNCONFIRMED = (
+    "agent-worktrees postToolUse: the resident may have received this event but its reply "
+    "was not confirmed; advisory/accounting completion is unconfirmed; no local fallback "
+    "or retry was run\n"
+)
+
+
+class _DeliveryUnconfirmed(Exception):
+    """The request reached the resident, but its reply was not confirmed."""
+
+
+def _native_tool_transport() -> bool:
+    # Windows tool hooks reach this client only through the exec entry, which
+    # replaced the PowerShell native-policy request it must keep honoring.
+    return os.name == "nt"
+
+
+def _tool_home(kind: str) -> Path:
+    # The Windows PowerShell tool hooks this entry replaced selected AGENT_HOME.
+    override = os.environ.get("AGENT_HOME", "").strip()
+    native = override and _native_tool_transport() and kind in {"preToolUse", "postToolUse"}
+    return Path.home() / override if native else Path.home()
+
+
+def _native_tool_payload(kind: str, payload: Payload) -> Payload:
+    helper = cast(ModuleType, _load_sibling("hook_native_tool.py"))
+    return cast(Payload, helper.policy_payload(
+        kind, payload, elevated=helper.caller_elevated() if kind == "preToolUse" else False,
+    ))
+
+
 def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
+    """Return the resident result, or None when the event was not delivered.
+
+    Raises _DeliveryUnconfirmed once a complete request was sent but no valid
+    reply confirmed it, so callers never replay an effect it may have applied.
+    """
     runtime = _selected_runtime_root(home)
     if runtime is None:
         return None
@@ -130,22 +186,36 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
         if kind == "sessionStart"
         else timeout
     )
-    request = json.dumps(
-        {
-            "version": 1,
-            "token": token,
-            "kind": kind,
-            "payload": payload,
-            "deadline": time.time() + decision_timeout,
-        },
-        separators=(",", ":"),
-    ).encode("utf-8") + b"\n"
+    fields: Payload = {
+        "version": 1,
+        "token": token,
+        "kind": kind,
+        "payload": payload,
+        "deadline": time.time() + decision_timeout,
+    }
+    native = _native_tool_transport() and kind in {"preToolUse", "postToolUse"}
+    if native:
+        generation = endpoint.get("hook_generation")
+        capabilities = endpoint.get("hook_capabilities")
+        if (
+            not isinstance(generation, str) or not generation
+            or not isinstance(capabilities, list) or _NATIVE_TOOL_CAPABILITY not in capabilities
+        ):
+            return None
+        fields["hook_generation"] = generation
+        fields["payload"] = _native_tool_payload(kind, payload)
+    request = json.dumps(fields, separators=(",", ":")).encode("utf-8") + b"\n"
+    if native and len(request) > (2 * 1024 * 1024 if kind == "preToolUse" else _MAX_RESPONSE):
+        return None
+    # Only an unanswered post event can have applied an effect a fallback would repeat.
+    sent = False
     try:
         with socket.create_connection(
             (host, int(port_text)), timeout=min(_CONNECT_TIMEOUT_S, timeout)
         ) as conn:
             conn.settimeout(timeout)
             conn.sendall(request)
+            sent = kind == "postToolUse"
             chunks: list[bytes] = []
             size = 0
             while size < _MAX_RESPONSE:
@@ -157,17 +227,28 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
                 if b"\n" in chunk:
                     break
     except OSError:
+        if sent:
+            raise _DeliveryUnconfirmed from None
         return None
     raw = b"".join(chunks).split(b"\n", 1)[0]
     try:
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError, TypeError):
+        if sent:
+            raise _DeliveryUnconfirmed from None
         return None
-    if (
-        not isinstance(value, dict)
-        or value.get("version") != 1
-        or value.get("fallback") is True
-    ):
+    if isinstance(value, dict) and value.get("version") == 1 and value.get("fallback") is True:
+        # An explicit refusal proves the resident did not evaluate the event.
+        return None
+    if not isinstance(value, dict) or value.get("version") != 1 or (native and (
+        not isinstance(value.get("capabilities"), list)
+        or _NATIVE_TOOL_CAPABILITY not in value["capabilities"]
+        or not isinstance(value.get("result"), dict)
+        or kind == "postToolUse"
+        and not isinstance(value["result"].get("additionalContext", ""), str)
+    )):
+        if sent:
+            raise _DeliveryUnconfirmed
         return None
     if lifecycle and not lifecycle.admitted(
         kind, source_aware, value.get("capabilities"), preflight=False,
@@ -523,107 +604,13 @@ def _fallback_legacy_session_start(
     payload: Payload, *, skip_reconcile: bool = False, report_only: bool = False,
 ) -> Payload:
     """Run non-install hooks; the legacy skip argument has no remaining install work."""
-    scripts = Path(__file__).resolve().parent
-    if os.name == "nt":
-        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
-        suffix = ".ps1"
-        prefix = [shell, "-NoLogo", "-NoProfile", "-File"] if shell else []
-    else:
-        shell = shutil.which("bash")
-        suffix = ".sh"
-        prefix = [shell] if shell else []
-    if not prefix:
-        return {}
-    specs = (
-        ("project-hooks", ()),
-        ("register-nudge", ("--side-effect-only",)),
-        ("register-session", ("--side-effect-only",)),
-        ("anchor-hygiene-check", ()),
-        ("provision-check", ()),
-    )
-    encoded = json.dumps(payload, separators=(",", ":"))
-    processes = []
-    diagnostics = []
-    environment = {**os.environ, "PYTHONPATH": ""}
-    python = _runtime_python(Path.home())
-    if python is not None:
-        _RUNTIME.configure_python_cache_environment(python, environment)
-    group_kwargs: _ProcessGroupOptions = (
-        {"start_new_session": True}
-        if os.name == "posix"
-        else {
-            "creationflags": getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            ) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        }
-    )
-    for name, extra in specs:
-        if report_only and name != "provision-check":
-            continue
-        script = scripts / f"{name}{suffix}"
-        if not script.is_file():
-            continue
-        if name == "provision-check":
-            try:
-                with script.open("rb") as stream:
-                    header = stream.read(512)
-            except OSError:
-                header = b""
-            if b"# Report-only compatibility contract: provision-status-v1" not in header:
-                diagnostics.append("[agent-worktrees] Report-only provisioning status helper unavailable; no legacy provisioning attempted.\n")
-                continue
-        try:
-            processes.append(
-                subprocess.Popen(
-                    [*prefix, str(script), *extra],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    env=environment,
-                    **group_kwargs,
-                )
-            )
-        except OSError:
-            continue
-    deadline = time.monotonic() + _SESSION_START_TIMEOUT_S
-    result: Payload = {}
-    for process in processes:
-        try:
-            stdout, stderr = process.communicate(
-                encoded,
-                timeout=max(0.1, deadline - time.monotonic()),
-            )
-        except subprocess.TimeoutExpired:
-            try:
-                if os.name == "posix":
-                    getattr(os, "killpg")(getattr(os, "getpgid")(process.pid), getattr(signal, "SIGKILL"))
-                else:
-                    process.send_signal(getattr(signal, "CTRL_BREAK_EVENT"))
-            except (OSError, ProcessLookupError):
-                process.kill()
-            try:
-                stdout, stderr = process.communicate(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                stdout, stderr = "", ""
-                if process.stdout:
-                    process.stdout.close()
-                if process.stderr:
-                    process.stderr.close()
-        if stderr:
-            diagnostics.append(stderr)
-        try:
-            value = json.loads(stdout.strip() or "{}")
-        except ValueError:
-            if stdout:
-                diagnostics.append(stdout)
-            continue
-        if isinstance(value, dict) and value.get("additionalContext"):
-            result = value
-    if diagnostics:
-        result["_stderr"] = "".join(diagnostics)
-    return result
+    helper = _load_sibling("hook_lifecycle_runtime.py")
+    if helper is None:
+        return {"_stderr": "[agent-worktrees] Lifecycle transport is unavailable.\n"}
+    return cast(Payload, helper.run_legacy_start(
+        payload, Path(__file__).resolve().parent, _runtime_python(Path.home()), _RUNTIME,
+        timeout=_SESSION_START_TIMEOUT_S, report_only=report_only,
+    ))
 
 
 def _external_update_driver_active(home: Path, python: Path) -> bool:
@@ -785,6 +772,11 @@ def _fallback_pre(
 
 
 def _fallback_post(payload: Payload, home: Path) -> Payload:
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return {"_stderr": (
+            "agent-worktrees postToolUse: selected installation resident unavailable; "
+            "completion is unconfirmed; no legacy fallback was run\n"
+        )}
     contexts = []
     nudge = _load_sibling("nudge_status.py")
     tracking_lookup = None
@@ -834,7 +826,7 @@ def _managed_session_admitted(payload: object, home: Path | None = None) -> bool
 def decide(
     kind: str, payload: Payload, *, home: Path | None = None, require_policy: bool = False,
 ) -> Payload:
-    home = home or Path.home()
+    home = home or _tool_home(kind)
     contextual = bool(os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
     if kind == "preToolUse" and not isinstance(payload, dict):
         return _pre_unavailable("event payload is not an object")
@@ -860,7 +852,10 @@ def decide(
         irrelevant = getattr(helper, "is_irrelevant", None)
         if callable(irrelevant) and irrelevant(payload, contextual, _load_sibling):
             return {}
-    remote = _request(kind, payload, home)
+    try:
+        remote = _request(kind, payload, home)
+    except _DeliveryUnconfirmed:
+        return {"_stderr": _POST_UNCONFIRMED}
     if remote is not None:
         return remote
     if kind == "sessionStart" and not contextual and _resident_started(payload, home):
@@ -909,6 +904,12 @@ def main(argv: list[str] | None = None) -> int:
                     sys.stdout.write("{}")
                 return 0
             payload = {}
+        if _native_tool_transport() and kind in {"preToolUse", "postToolUse"}:
+            native = cast(ModuleType, _load_sibling("hook_native_tool.py"))
+            payload = native.normalize_entry(
+                payload, deferred=strict_policy and "--only-pr-observations" in argv,
+            )
+            raw = json.dumps(payload, separators=(",", ":"))
         admission_payload = (
             payload.get("event") if strict_policy and "--only-pr-observations" in argv else payload
         )
@@ -944,10 +945,10 @@ def main(argv: list[str] | None = None) -> int:
         elif kind == "sessionEnd":
             payload = _enrich_session_end_payload(payload)
         if kind == "postToolUse" and "--local-fallback" in argv[1:]:
-            result = _fallback_post(payload, Path.home())
+            result = _fallback_post(payload, _tool_home(kind))
         elif strict_policy:
             result = (
-                _fallback_pre(payload, Path.home(), require_policy=True, initial_decision=initial, only_observations=True)
+                _fallback_pre(payload, _tool_home(kind), require_policy=True, initial_decision=initial, only_observations=True)
                 if initial is not None else decide(kind, payload, require_policy=True)
             )
         else:
