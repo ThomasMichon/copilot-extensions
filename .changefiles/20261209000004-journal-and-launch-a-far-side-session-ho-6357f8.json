@@ -1,0 +1,9 @@
+{
+  "comment": "Journal and launch a far-side Session Host v2 with its intent recorded before the launch (not yet selected by new sessions)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}

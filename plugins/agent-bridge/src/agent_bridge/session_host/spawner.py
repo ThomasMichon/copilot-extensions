@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import secrets
 import shlex
@@ -133,6 +134,8 @@ class SpawnedHost:
     the Host/child lifetime. ``runtime_identity`` pins the container or
     CodeSpace the launch ran in, read before the launch and again after
     readiness; it is empty when either read failed or the two differ.
+    ``v2`` is the durable ``live`` record of a far-side v2 launch, which
+    :mod:`.far_side_launch` journalled itself; ``None`` for v1.
     """
 
     local_port: int
@@ -147,6 +150,7 @@ class SpawnedHost:
     forward: Any = None
     relay: Any = None
     runtime_identity: dict[str, Any] = field(default_factory=dict)
+    v2: Any = None
     _refresh: Callable[[], Awaitable[None]] | None = None
 
     async def refresh_endpoint(self) -> None:
@@ -227,9 +231,12 @@ class RemoteTransport(Protocol):
         ...
 
     async def run(
-        self, command: str, *, timeout: float = 60.0,
+        self, command: str, *, timeout: float = 60.0, input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
-        """Run a shell command on the far side; return ``(rc, stdout, stderr)``."""
+        """Run a shell command on the far side; return ``(rc, stdout, stderr)``.
+
+        ``input_bytes``, when given, is the command's whole stdin.
+        """
         ...
 
     def ssh_config(self) -> Any:
@@ -337,6 +344,8 @@ class CodeSpaceSpawner:
         require_relay_ready: bool = False,
         relay_ready_timeout: float | None = None,
         provision_prelude: str = "",
+        far_side_protocol: int = 1,
+        journal: Any = None,
     ) -> None:
         self._transport = transport
         self.boundary = getattr(transport, "boundary", "codespace")
@@ -352,6 +361,9 @@ class CodeSpaceSpawner:
         )
         self.prepare_child: Callable[[list[str]], Awaitable[list[str]]] | None = None
         self.provision_prelude = provision_prelude
+        # A v2 launch journals itself, so it needs the bridge's Host index.
+        self._far_side_protocol = far_side_protocol
+        self._journal = journal
 
     @property
     def transport(self) -> RemoteTransport:
@@ -487,6 +499,22 @@ class CodeSpaceSpawner:
         if self.prepare_child is not None:
             # Keep the caller's argv reference current for durable host records.
             child_argv[:] = await self.prepare_child(list(child_argv))
+
+        from .far_side_launch import resolve_far_side_protocol, spawn_v2
+
+        if self._journal is not None and resolve_far_side_protocol(
+            self._far_side_protocol, os.environ, support, self.boundary,
+        ) == 2:
+            return await spawn_v2(
+                self._transport, self._journal, remote_bundle, child_argv,
+                boundary=self.boundary, cwd=cwd, session_id=session_id,
+                policy_context=policy_context, config=config, reverse=reverse,
+                relays=relays, relay_ports=relay_ports,
+                preparation_relays=preparation_relays,
+                runtime_identity=self._runtime_identity,
+                relay_probe=self._serving_probe_for_port if self._require_relay_ready else None,
+                relay_ready_timeout=self._relay_ready_timeout,
+            )
 
         launch = build_remote_launch(
             remote_bundle, state_remote, log_remote, child_argv,
@@ -679,7 +707,19 @@ class CodeSpaceSpawner:
         spawned: SpawnedHost,
         session_id: str,
     ) -> bool:
-        """Stop one launched remote Host and retire its authority record."""
+        """Stop one launched remote Host and retire its authority record.
+
+        A v2 launch has no v1 authority record and is never stopped by pid:
+        it stays journalled until a verified stop releases it, so this
+        confirms nothing (``False``) and its caller keeps the session's
+        targets.
+        """
+        if spawned.v2 is not None:
+            log.warning(
+                "Far-side v2 Session Host for %s is kept: a failed start does "
+                "not stop it until a verified stop is available", session_id,
+            )
+            return False
         pids = tuple(
             pid for pid in (spawned.host_pid, spawned.child_pid)
             if isinstance(pid, int) and pid > 1
