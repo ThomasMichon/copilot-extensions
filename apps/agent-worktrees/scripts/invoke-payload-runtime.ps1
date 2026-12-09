@@ -447,11 +447,15 @@ function Test-InstallationResolutionCurrent {
 
 function Resolve-AgentWorktreesRuntime {
     $AgentRtPy = $null
+    $AwFenced = $null
     if ($env:COPILOT_EXTENSIONS_BOOT_TRACE) {
         $env:COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN = 'agent-worktrees'
     }
     $env:AGENT_RT_ROOT = $runtimeRoot
     . $runtimeResolver -TraceMode ready
+    # A migration copy-window fence outlasted the resolver's wait; a missing
+    # $AgentRtPy is then not a missing install to provision around.
+    if ($AwFenced) { Exit-WorktreesEntry 75 runtime-selection-failed }
     if ($AgentRtPy) { return Get-AdmittedRuntimePython $AgentRtPy }
     return $AgentRtPy
 }

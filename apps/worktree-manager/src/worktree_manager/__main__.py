@@ -1556,11 +1556,15 @@ def _cmd_update_steps(
 
 def main(argv: list[str] | None = None) -> int:
     _terminal_launch.validate_or_exit()
+    args = list(sys.argv[1:] if argv is None else argv)
+    from .footprint_follow import admit_command
+
+    if (refused := admit_command(args, "worktree-manager")) is not None:
+        return refused
     inherited_warning = accept_inherited_engine_command()
     if inherited_warning:
         print(f"worktree-manager: ignoring invalid provider handoff: "
               f"{inherited_warning}", file=sys.stderr)
-    args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] in ("--version", "-V"):
         if _terminal_launch.answer_query(args):
             return 0

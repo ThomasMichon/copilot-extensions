@@ -19,7 +19,10 @@ managed_worktrees_python() (
     if [ -f "$scripts/resolve-runtime.sh" ]; then
         AGENT_RT_ROOT="$runtime_root"
         AGENT_RT_RESOLVE_TRACE_MODE=read-only
+        AW_FENCED=""
         . "$scripts/resolve-runtime.sh"
+        # A migration fence outlasted the wait: never fall back to PATH python.
+        [ -z "${AW_FENCED:-}" ] || return 1
         if [ -n "${AW_PY:-}" ] && [ -x "$AW_PY" ]; then
             printf '%s\n' "$AW_PY"
             return 0

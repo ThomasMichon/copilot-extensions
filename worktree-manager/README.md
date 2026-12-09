@@ -260,10 +260,13 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
   120) for every process running from a root being migrated to exit. A Bridge
   or Index daemon running from a shared interpreter counts through the PIDs
   its root records (Index: `active.json` and `run/endpoint.json`). If any
-  remain, it stops with those processes listed and changes nothing. A
-  state-writing process that hosts the migration itself, such as
-  `agent-worktrees run`, refuses the plan (`hosted-by-state-writer`): run
-  migrate outside it.
+  remain, it stops with those processes listed and changes nothing. Hosted
+  Copilot sessions and their launch chain (multiplexer server, pane and
+  launch-command shells, session host, the Copilot CLI) are not holders: they
+  keep running and follow the move (below). They are recognized by the program
+  each process runs, not by a launcher path one of its arguments mentions. A state-writing process that
+  hosts the migration itself, such as `agent-worktrees run`, refuses the plan
+  (`hosted-by-state-writer`): run migrate outside it.
 - Copying never modifies the source files. SQLite databases are copied with
   the online backup API; other files are copied and verified by SHA-256.
   Copies keep the source's permission bits. A replaced database's own
@@ -294,11 +297,20 @@ The steps around the copy run through the Manager's own entry points:
   SSH carrier.
 - **Quiesce** stops each running service through its global launcher's
   lifecycle verb (`agent-vault stop`, `agent-index stop`,
-  `agent-dispatch _stop-coordinator`), in reverse start order, and never
-  force-kills. Every other holder is an operator step that the drain waits
-  for; the plan and the receipt name each one (`hosted-session`, `picker`,
-  `picker-streamer`, `status-monitor`, `bridge-daemon`, `bridge-carrier`,
-  `dispatch-supervisor`) with what ends it.
+  `agent-dispatch _stop-coordinator`), in reverse start order. The Worktrees
+  status monitor has no stop verb: quiesce asks a monitor whose routing record
+  names its exact process identity to shut down through its authenticated
+  control surface. One that does not exit within the grace (150 seconds), or
+  that no record names, is terminated through a handle bound to that process
+  identity, never by PID alone; without an identity (macOS), or when the PID
+  now names a process started after the one the census saw
+  (`identity-mismatch`), nothing is signalled and the drain waits. Only the
+  monitor program itself counts, never a wrapper such as
+  `agent-worktrees run -- ... status-monitor` that names it as an argument. The switch starts the selected footprint's
+  monitor (`status-monitor-restart`). Nothing else is
+  force-killed. Every other holder is an operator step that the drain waits
+  for; the plan and the receipt name each one (`picker`, `picker-streamer`,
+  `bridge-daemon`, `bridge-carrier`, `dispatch-supervisor`) with what ends it.
 - **Switch** snapshots the global launchers into the journal, activates the
   staged applications (their setup rewrites the launchers, and Manager
   activation retires the outgoing Manager daemon), then starts the stopped
@@ -334,8 +346,87 @@ The steps around the copy run through the Manager's own entry points:
   reported together rather than stopping at the first. A stop that fails
   still reports the stops it confirmed.
 
-Because quiesce and the drain end processes the invoking session depends on,
-run `--apply` and `--rollback` with `--detach`: the plan's checks run in the
+### Live sessions follow the move
+
+Migrate does not stop hosted sessions. A session keeps the environment it was
+launched with (roots, engine argv, hook commands that call
+`~/.agent-worktrees/bin/resolve-runtime.{ps1,sh}` by path), so the migration
+makes those legacy entry points follow it instead:
+
+- **Forwarding.** Before the fence goes up, apply replaces the legacy
+  agent-worktrees resolvers with the staged footprint's follow-aware copies,
+  keeping the originals and their hashes in the journal (`forwarding.json`).
+  Forwarding stays after the apply. Rollback, and an apply that ends before
+  its switch, put the originals back, but never over a file changed since it
+  was forwarded (an installer update, say).
+- **Selected record.** Before the switch commits the selector, the migration
+  publishes `<suite>/footprint-migration/selected.json` (its state-root
+  pairs), so no interruption leaves a committed selector without its record.
+  The `install-footprint` selector alone decides the direction: the
+  follow-aware resolvers, hooks, the Python nudge fallback and the Manager map
+  a path under a root of the unselected footprint to its selected root: an
+  inherited `AGENT_RT_ROOT`, `WORKTREE_MANAGER_ROOT` or engine argv
+  (`WORKTREE_MANAGER_ENGINE_ARGV`, which then runs the selected root's engine,
+  or refuses with "restart this session" when that root has no complete
+  runtime). Version slots and other runtime code never map. A switch that is
+  reverted, and a rollback, need no rewrite: the selector names the other
+  side, so the same pairs map back to it. A kept switch republishes the
+  record only when it is missing or names another migration. An unreadable or
+  unknown selector maps nothing. `AGENT_RT_FOLLOW=0` opts a caller out (the
+  installer's own slot probe does).
+- **Write fence.** From just before the drain until the migration ends
+  (through the switch, its verification and any compensating switch back),
+  `<suite>/footprint-migration/fence` holds hook and CLI writers: a resolver
+  waits up to 60 seconds and a hook up to 5. Each waiter registers under
+  `fence-waiters/` with the fence's migration id and its own process start
+  time, so the drain excuses only that process incarnation while that
+  migration's fence is up, never a later process reusing its PID or a stale
+  registration. Hooks wait less because they run inline in the session's
+  tool calls; a fenced hook skips its bookkeeping for that call rather than
+  stall the session. When the fence lifts they use the selected footprint; a
+  caller still fenced after its wait resolves nothing for that call (the
+  resolver reports "copying state; retry shortly", a hook writes nothing)
+  rather than write a side the copy already read or a selection still being
+  verified. A fenced resolver returns a distinct result, so the CLI front
+  doors and the payload launcher exit 75 instead of provisioning or falling
+  back to a `PATH` interpreter, and a managed session finds no interpreter
+  for that call. A hook process takes a writer lease
+  (`<suite>/footprint-writers/<pid>.<start>`, removed when it exits) for each
+  suite it writes, creating the suite when absent, before its first
+  resolution reads the fence (and before a project lookup looks for a
+  migration at all), so the drain counts a hook that
+  resolved a root just before the fence rose until it exits, whatever
+  interpreter runs it; a hook that cannot take its lease writes nothing.
+  Only that first resolution waits at the fence; a
+  later one in the same process that finds it up writes nothing at once.
+  Manager commands, engine operations and `source set`/`reset`
+  wait at the fence the same way (up to 60 seconds) and then follow the
+  move; a command still fenced exits 75 and an engine operation fails, both
+  with "copying state; retry once it finishes". Only a fresh CLI process
+  registers as a fence waiter: a long-lived process (a Picker or engine whose
+  other threads may still be writing) waits unregistered and so remains a
+  drain holder. The migration renews the
+  fence at least every 30 seconds while it copies, and refuses to switch
+  (failing the apply and resuming the outgoing footprint) if the fence
+  lapsed. From just before the switch until the migration ends, a
+  background heartbeat keeps renewing it every 30 seconds, so the fence
+  holds through activation, verification and any compensating switch back
+  however long they take (renewal failures are reported as
+  `fenceRenewalErrors`). The fence also ends with the migration process,
+  and the migration's own lifecycle verbs are exempt. A migration that ends
+  with the selector unreadable (a failed compensating switch) leaves
+  `<suite>/footprint-migration/recovery`: resolvers, hooks and Manager
+  commands then write nothing until the selector is repaired, so callers
+  pinned to either footprint cannot diverge after the fence is gone. The hold
+  is published before the fence lowers and checked again after a fence wait,
+  so a caller already waiting is refused too.
+- **Front doors.** Plan, apply and rollback refuse
+  (`front-door-not-fence-aware`) while an installed `~/.local/bin`
+  agent-worktrees front door predates the fence, since it would take a held
+  resolver for a missing install; update agent-worktrees first.
+
+Because quiesce restarts services the invoking session may be using, run
+`--apply` and `--rollback` with `--detach`: the plan's checks run in the
 invoking process, then a durable detached runner (a resident `spawn_daemon`
 launch: the Windows WMI launch, `setsid` on POSIX, outside the invoker's Job)
 waits for the invoker to exit and migrates. The runner

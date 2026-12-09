@@ -27,8 +27,10 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import application_footprints as footprints
+from . import footprint_follow as follow
 from . import footprint_migration_copy as copying
 from . import footprint_migration_detach as detaching
+from . import footprint_migration_forwarding as forwarding
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
@@ -39,6 +41,11 @@ _REFUSED, _STOPPED, _FAILED = 2, 3, 1
 _FOREIGN_SHOWN = 20
 # Drain-and-rebuild rounds before a still-changing state map stops the migration.
 _SETTLE_ROUNDS = 3
+# The write fence outlives the drain by the copy window; it also ends with this process.
+_FENCE_MARGIN_SECONDS = 1800.0
+# The copy, and then a background heartbeat from just before the selector may move
+# until the migration ends, renew the fence at most this often.
+_FENCE_RENEW_SECONDS = 30.0
 
 
 @dataclass
@@ -71,6 +78,11 @@ class Context:
     # maintenance stays held until the operator recovers to ``recover_to``.
     uncertain: str | None = None
     recover_to: str | None = None
+    # Set before the legacy resolvers may have been forwarded to the incoming runtime;
+    # an apply that ends before its switch puts the originals back.
+    forwarded: bool = False
+    # Keeps the fence up from just before the selector may move until the migration ends.
+    heartbeat: follow.FenceHeartbeat | None = None
 
     @property
     def suite(self) -> Path:
@@ -108,7 +120,24 @@ class Context:
             ],
             "enumerator": self.enumerator,
             "writers": services.state_writers(roots),
+            "hosted": services.hosted_session,
+            "waiting": self.fence_waiters,
+            "leased": self.writer_leases,
         }
+
+    def writer_leases(self) -> set[tuple[int, str]]:
+        # Only a migration holding the maintenance record prunes; a plan reads.
+        return follow.writer_leases(self.home, prune=bool(self.migration_id))
+
+    def fence_waiters(self) -> dict[int, str]:
+        """Writers registered at this migration's fence, or (for a plan) the raised one's."""
+        current = self.migration_id
+        if not current and follow.fence_active(self.home):
+            try:
+                current = (follow.read_fence(self.home) or {}).get("migrationId", "")
+            except OSError:  # unreadable: no waiter can be attributed to it
+                current = ""
+        return follow.waiters(self.home, current) if current else {}
 
 
 class Steps(Protocol):
@@ -318,8 +347,9 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
             for journal in journals
         ],
         "revertible": applied["migrationId"] if applied else None,
+        "forwarding": forwarding.report(home),
     }
-    refusals += steps.preflight(context)
+    refusals += forwarding.front_door_refusals(home) + steps.preflight(context)
     return report, refusals
 
 
@@ -389,6 +419,26 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
     except Exception as error:  # noqa: BLE001 - reported with the failing step
         result = {"outcome": "failed", "error": f"{type(error).__name__}: {error}"}
     finally:
+        if context.heartbeat is not None:
+            renewal = context.heartbeat.stop()
+            if renewal:
+                result["fenceRenewalErrors"] = renewal
+        if context.uncertain is not None:
+            # The fence ends with this process; this hold outlives it until repair.
+            try:
+                follow.hold_recovery(context.home, context.migration_id)
+            except OSError as error:
+                result["recoveryHoldError"] = f"{type(error).__name__}: {error}"
+        try:
+            follow.lower_fence(context.home, context.migration_id)
+        except OSError as error:  # its owner exits soon, which also ends it
+            result["fenceError"] = f"{type(error).__name__}: {error}"
+        os.environ.pop(follow.FENCE_OWNER_ENV, None)
+        if (context.forwarded and context.direction == FORWARD and context.uncertain is None
+                and not context.switch_committed and result.get("outcome") != "applied"):
+            # Nothing was switched: the legacy footprint keeps its own resolvers. A
+            # rollback that stops keeps forwarding: the new footprint stays selected.
+            _unforward(result, [states.migration_dir(context.home, context.migration_id)])
         if context.quiesced and result.get("outcome") not in ("applied", "rolled-back"):
             if context.uncertain is not None:
                 # Neither footprint is known to be selected: start neither.
@@ -418,6 +468,87 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
         **base, "migrationId": context.migration_id, "ownerSessionId": owner,
         "startedAt": maintenance.started_at, "steps": context.steps, **result,
     }
+
+
+def _staged_version(staged: Any) -> str | None:
+    """The agent-worktrees version the stage step put into ``apps/``, if it says."""
+    apps = staged.get("apps") if isinstance(staged, dict) else None
+    for app in apps if isinstance(apps, list) else ():
+        if isinstance(app, dict) and app.get("app") == forwarding.APP:
+            version = app.get("version")
+            return version if isinstance(version, str) else None
+    return None
+
+
+def _forward(context: Context, version: str | None) -> None:
+    """Point the outgoing resolvers that live sessions call at the follow-aware ones.
+
+    Runs before the fence: an outgoing resolver that predates follow-the-move would
+    neither wait for the copy nor follow the switch.
+    """
+    folder = states.migration_dir(context.home, context.migration_id)
+    context.forwarded = True
+    _run(context, "forward", lambda: forwarding.forward(context.home, folder, version))
+
+
+def _unforward(result: dict[str, Any], folders: list[Path]) -> None:
+    """Restore forwarded resolvers; a failure is reported and never undoes the outcome."""
+    try:
+        result["unforward"] = forwarding.restore(folders)
+    except Exception as error:  # noqa: BLE001 - sessions keep the follow-aware resolver
+        result["unforwardError"] = f"{type(error).__name__}: {error}"
+
+
+def _fence(context: Context) -> None:
+    """Hold live hook and CLI writers from before the copy until the selector settles.
+
+    The fence stays up through switch, verify and any compensation, and comes down
+    only when the migration ends. Fenced writers wait (bounded) and then use
+    whichever footprint is selected, so they never write the outgoing side after
+    the drain looked at it, nor either side while the selector may still change.
+    """
+    seconds = _fence_window(context)
+    # Lifecycle verbs this process runs go through the same resolvers: never fence them.
+    os.environ[follow.FENCE_OWNER_ENV] = context.migration_id
+    follow.raise_fence(context.home, context.migration_id, seconds)
+    context.emit("fence: raised")
+
+
+def _fence_window(context: Context) -> float:
+    return context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS
+
+
+def _renew_fence(context: Context) -> None:
+    """Keep the fence up, or stop: once it lapsed, fenced writers may have resumed."""
+    try:
+        held = follow.renew_fence(context.home, context.migration_id, _fence_window(context))
+    except OSError as error:
+        raise RuntimeError(f"write fence could not be renewed: {error}") from error
+    if not held:
+        raise RuntimeError("write fence lapsed before the selector settled; nothing was switched")
+
+
+def _fence_ticker(context: Context) -> Callable[[], None]:
+    """Renew the fence now, then at most every ``_FENCE_RENEW_SECONDS`` while copying."""
+    _renew_fence(context)
+    last = [follow.now()]
+
+    def tick() -> None:
+        if follow.now() - last[0] >= _FENCE_RENEW_SECONDS:
+            _renew_fence(context)
+            last[0] = follow.now()
+
+    return tick
+
+
+def _hold_or_fail(context: Context, journal: dict[str, Any]) -> None:
+    """Renew the fence before the selector moves; a lapsed one fails the copy."""
+    try:
+        _renew_fence(context)
+    except RuntimeError:
+        journal.update(state="failed", problems=[{"reason": "fence-lapsed"}])
+        states.write_journal(context.home, journal)
+        raise
 
 
 def _drain(context: Context) -> processes.Census:
@@ -496,10 +627,24 @@ def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
     return (
         f"the footprint selector {selector_path(context.home)} could not be read after it "
         f"was reverted to '{side}', whose launchers are installed; services stay stopped "
-        f"and maintenance stays held. To recover: write '{side}' to that file, remove "
-        f"{maintenance.marker} and {maintenance.sidecar}, run 'worktree-manager mux-daemon "
+        f"and maintenance and state writers stay held. To recover: write '{side}' to that "
+        f"file, remove {maintenance.marker}, {maintenance.sidecar} and "
+        f"{follow.recovery_path(context.home)}, run 'worktree-manager mux-daemon "
         "ensure', then start "
         + (", ".join(starts) if starts else "nothing: no service was stopped")
+    )
+
+
+def _publish(context: Context) -> None:
+    """Tell live processes what moved, before the selector says so.
+
+    Readers take the direction from the selector, so a published record never
+    names the wrong side; the fence stays up until the migration ends.
+    """
+    follow.write_selected(
+        context.home, migration_id=context.migration_id, direction=context.direction,
+        selector="new" if context.direction == FORWARD else "legacy",
+        roots=[root.report() for root in context.state.roots],
     )
 
 
@@ -510,6 +655,12 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
     opposite migration (the rollback of a kept apply, or the re-apply after a kept
     rollback) starts them too.
     """
+    record = follow.read_selected(context.home)
+    if record is None or record.get("migrationId") != context.migration_id:
+        try:
+            _publish(context)
+        except Exception as error:  # noqa: BLE001 - live sessions then keep their pins
+            journal["followError"] = f"{type(error).__name__}: {error}"
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
@@ -521,6 +672,8 @@ def _switch_and_verify(
     context: Context, steps: Steps, journal: dict[str, Any], selector: str, previous: str,
 ) -> dict[str, Any]:
     home = context.home
+    # A copy or a verify that outlived the fence may have let fenced writers resume.
+    _hold_or_fail(context, journal)
     # Check the copy before anything starts: once services run they change their state.
     changed = [{"reason": "target-changed", "path": path} for path in states.verify(journal)]
     if changed:
@@ -529,6 +682,15 @@ def _switch_and_verify(
         raise RuntimeError(f"copy verification failed: {json.dumps(changed)}")
     incoming = context.direction == FORWARD
     before = states.fingerprint(context.state, new_side=incoming)
+    _hold_or_fail(context, journal)
+    # Activation, verification and compensation can outlast any fixed window: from
+    # here until the migration ends the fence is renewed in the background.
+    context.heartbeat = follow.FenceHeartbeat(
+        home, context.migration_id, _fence_window(context), _FENCE_RENEW_SECONDS,
+    ).start()
+    # Published before the selector commits, so every selector readers can observe
+    # (even after an interruption here) already has its record.
+    _publish(context)
     context.switch_committed = True
     try:
         write_selector(home, selector)
@@ -539,6 +701,8 @@ def _switch_and_verify(
         if read_selector(home) != selector:
             problems.append({"reason": "selector-not-written", "expected": selector})
         problems += _run(context, "verify", lambda: steps.verify(context))
+        if incoming:
+            problems += forwarding.problems(home)
         if problems:
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
     except Exception as error:
@@ -623,15 +787,18 @@ def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
     context = _context(home, FORWARD, **options)
 
     def body(_maintenance: Maintenance) -> dict[str, Any]:
-        _run(context, "stage", lambda: steps.stage(context))
+        staged = _run(context, "stage", lambda: steps.stage(context))
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
+        _forward(context, _staged_version(staged))
+        _fence(context)
         stopped = _settle(context)
         if stopped is not None:
             return stopped
+        tick = _fence_ticker(context)
         journal = states.new_journal(home, FORWARD, context.migration_id)
         context.emit("copy: started")
-        states.copy_forward(home, context.state, journal)
+        states.copy_forward(home, context.state, journal, tick)
         context.record("copy", {"files": len(journal["entries"])})
         _switch_and_verify(context, steps, journal, "new", "legacy")
         journal["state"] = "applied"
@@ -651,12 +818,17 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
             raise RuntimeError("no applied migration to roll back")
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
+        # A legacy resolver an installer rewrote since the apply would write the
+        # legacy side during the copy back instead of waiting at the fence.
+        _forward(context, None)
+        _fence(context)
         stopped = _settle(context)
         if stopped is not None:
             return stopped
+        tick = _fence_ticker(context)
         journal = states.new_journal(home, BACKWARD, context.migration_id)
         context.emit("copy: started")
-        states.copy_back(home, context.state, applied, journal)
+        states.copy_back(home, context.state, applied, journal, tick)
         context.record("copy", {
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
@@ -664,7 +836,13 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         _switch_and_verify(context, steps, journal, "legacy", "new")
         journal["state"] = "rolled-back"
         states.write_journal(home, journal)
-        return _receipt(context, journal, "rolled-back")
+        receipt = _receipt(context, journal, "rolled-back")
+        # The legacy footprint is selected again: give it back its own resolvers.
+        _unforward(receipt, [
+            states.migration_dir(home, context.migration_id),
+            states.migration_dir(home, str(applied["migrationId"])),
+        ])
+        return receipt
 
     return _migrate(context, steps, body, "rollback")
 

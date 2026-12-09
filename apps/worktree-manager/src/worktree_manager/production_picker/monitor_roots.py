@@ -230,7 +230,10 @@ def ensure_status_monitor_running(*, slot_cache: EngineSlotCache | None = None) 
             return True
     elif _monitor_lock_satisfies_current_runtime(_read_lock(_status_monitor_lock_path())):
         return True
-    base = engine_client.engine_base_command()
+    try:
+        base = engine_client.engine_base_command()
+    except engine_client.EngineError:  # e.g. held past a footprint migration's fence
+        return False
     if not base:
         return False
     return _spawn_status_monitor(base)

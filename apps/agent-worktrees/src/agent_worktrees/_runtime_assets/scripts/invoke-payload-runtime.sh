@@ -289,6 +289,7 @@ profile_home() {
 resolve_runtime() {
     local AGENT_RT_RESOLVE_TRACE_MODE=ready result
     AGENT_RT_PY=""
+    AW_FENCED=""
     if [[ -n "${COPILOT_EXTENSIONS_BOOT_TRACE:-}" ]]; then
         export COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN="agent-worktrees"
     fi
@@ -303,6 +304,9 @@ resolve_runtime() {
         printf '[agent-worktrees] runtime resolver failed; update the owning installation.\n' >&2
         worktrees_entry_fail 126
     fi
+    # A migration copy-window fence outlasted the resolver's wait; an empty
+    # AGENT_RT_PY is then not a missing install to provision around.
+    [[ -z "${AW_FENCED:-}" ]] || worktrees_entry_fail 75 runtime-selection-failed
     if [[ -n "$AGENT_RT_PY" ]]; then
         AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || worktrees_entry_fail 126 python-unavailable
     fi
