@@ -14,7 +14,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -737,6 +737,7 @@ from agent_remote_driver import preference_attestation
 from agent_remote_driver.session_host import host_custody, host_shutdown, launch_v2_host
 from agent_remote_driver.session_host import host_registration as reg
 from agent_remote_driver.session_host import preference_spawn
+from agent_remote_driver.session_host.host import SessionHost
 from agent_remote_driver.session_host.launch_v2 import LaunchRequest
 
 PIDFILE, SCENARIO = sys.argv[1], sys.argv[2]
@@ -763,9 +764,10 @@ MODE = {"attestation": "hold", "sigterm": "hold", "reader": "flood",
         "expired-reap": "stubborn"}.get(SCENARIO, "quiet")
 read_fd, write_fd = os.pipe()
 os.set_blocking(read_fd, False)
-removed, observed, spawned, pid_killed = [], {}, [], []
+removed, written, observed, spawned, pid_killed = [], [], {}, [], []
 real_drain, real_reap = launch_v2_host.drain, host_custody.reap_child
 real_kill = host_shutdown.kill_child
+real_serve = SessionHost.serve
 
 
 def wait_for_grandchild():
@@ -790,6 +792,26 @@ def recording_kill(pid, **kwargs):
 def failing_write(dirfd, **_facts):
     wait_for_grandchild()
     raise reg.RegistrationError("unsafe-directory")
+
+
+def sigterm_write(dirfd, **_facts):
+    # The owner stop is installed only after the ready reply; the signal is
+    # handled once the publication and the reply have run.
+    os.kill(os.getpid(), signal.SIGTERM)
+    written.append(1)
+
+
+async def stalled_serve(self, *args, **kwargs):
+    # The bind stalls until the shutdown routine, started by an owner stop
+    # (a SIGTERM) or by the Host itself, would have finished.
+    while not os.path.exists(PIDFILE):
+        await asyncio.sleep(0.02)
+    if SCENARIO == "bind-sigterm":
+        os.kill(os.getpid(), signal.SIGTERM)
+    else:
+        self.v2_shutdown.start()
+    await asyncio.wait_for(self.v2_shutdown.finished.wait(), 25)
+    return await real_serve(self, *args, **kwargs)
 
 
 def broken_host(*_args, **_kwargs):
@@ -860,11 +882,15 @@ async def main():
     launch_v2_host._spawn_child = fake_spawn
     launch_v2_host.drain = observed_drain
     host_shutdown.kill_child = recording_kill
-    reg.write_registration = lambda dirfd, **facts: None
+    reg.write_registration = lambda dirfd, **facts: written.append(1)
     reg.remove_launch_files = lambda *args: removed.append(args)
     argv = ["copilot"]
     if SCENARIO == "registration":
         reg.write_registration = failing_write
+    elif SCENARIO == "write-sigterm":
+        reg.write_registration = sigterm_write
+    elif SCENARIO in ("bind-sigterm", "early-shutdown"):
+        SessionHost.serve = stalled_serve
     elif SCENARIO == "constructor":
         launch_v2_host.SessionHost = broken_host
     elif SCENARIO in ("attestation", "sigterm", "expired-reap"):
@@ -887,6 +913,11 @@ async def main():
     except Exception as exc:
         # The Host re-raises its original failure after the teardown.
         error = getattr(exc, "code", type(exc).__name__)
+    if "reply" not in observed:
+        try:
+            observed["reply"] = os.read(read_fd, 400).decode()
+        except BlockingIOError:
+            observed["reply"] = None
     grandchild = int(open(PIDFILE).read())
     try:
         os.kill(grandchild, 0)
@@ -894,6 +925,7 @@ async def main():
     except ProcessLookupError:
         alive = False
     print(json.dumps({"error": error, "alive": alive, "removed": len(removed),
+                      "written": len(written),
                       "children": sorted(host_shutdown.list_children() or []),
                       "held_pid_killed": sorted(set(spawned) & set(pid_killed)), **observed}))
 
@@ -901,6 +933,23 @@ asyncio.run(main())
 """
 
 _READY_FIELDS = {"host_pid", "host_sid", "host_start_ticks", "port"}
+
+
+def _run_failed_start(tmp_path: Path, scenario: str) -> dict[str, Any]:
+    # Never in pytest's own process: becoming a subreaper is irreversible.
+    env = {
+        key: value for key, value in os.environ.items() if key not in _SCRUBBED
+    }
+    env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
+    result = subprocess.run(
+        [sys.executable, "-c", _FAILED_START_SCRIPT, str(tmp_path / "grandchild.pid"), scenario],
+        capture_output=True, text=True, timeout=120, env=env, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    if "skip" in outcome:
+        pytest.skip(outcome["skip"])
+    return cast(dict[str, Any], outcome)
 
 
 @pytest.mark.parametrize(("scenario", "error", "reply", "reaps"), [
@@ -916,26 +965,21 @@ _READY_FIELDS = {"host_pid", "host_sid", "host_start_ticks", "port"}
     ("expired-reap", "ValueError", {"error": "host-failed"}, [5]),
     # The child-output reader fails while copilot runs, after the reply.
     ("reader", "host-failed", _READY_FIELDS, None),
+    # SIGTERM while the Host binds: no owner stop before the ready reply.
+    ("bind-sigterm", "cancelled", {"error": "host-failed"}, None),
+    # The Host's own shutdown routine starts and finishes during the bind:
+    # nothing is published, and its drain-complete step removes nothing.
+    ("early-shutdown", "host-failed", {"error": "host-failed"}, None),
 ])
 def test_failed_start_drains_descendants_and_keeps_the_claim(
     tmp_path: Path, scenario: str, error: str, reply: Any, reaps: list[float] | None,
 ) -> None:
-    # Never in pytest's own process: becoming a subreaper is irreversible.
-    env = {
-        key: value for key, value in os.environ.items() if key not in _SCRUBBED
-    }
-    env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
-    result = subprocess.run(
-        [sys.executable, "-c", _FAILED_START_SCRIPT, str(tmp_path / "grandchild.pid"), scenario],
-        capture_output=True, text=True, timeout=120, env=env, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    outcome = json.loads(result.stdout.strip().splitlines()[-1])
-    if "skip" in outcome:
-        pytest.skip(outcome["skip"])
+    outcome = _run_failed_start(tmp_path, scenario)
     sent = json.loads(outcome.pop("reply"))
     assert (set(sent) if isinstance(reply, set) else sent) == reply
     assert outcome.pop("reaps", None) == reaps
+    # A registration is published only by a launch that sends a ready line.
+    assert outcome.pop("written") == (1 if isinstance(reply, set) else 0)
     # Every failure after the claim ends in the one failure teardown: the
     # foreground was answered before the drain began, the orphaned setsid
     # grandchild was killed and reaped, a SIGTERM during the teardown was
@@ -946,6 +990,35 @@ def test_failed_start_drains_descendants_and_keeps_the_claim(
         "error": error, "remaining": 0, "alive": False, "removed": 0, "children": [],
         "held_pid_killed": [],
     }
+
+
+def test_a_sigterm_during_publication_ends_in_the_complete_shutdown(tmp_path: Path) -> None:
+    outcome = _run_failed_start(tmp_path, "write-sigterm")
+    # The registration and the ready reply go out first; the owner stop then
+    # runs the routine, whose drain-complete step removes the launch files.
+    assert set(json.loads(outcome.pop("reply"))) == _READY_FIELDS
+    assert outcome == {
+        "error": None, "alive": False, "removed": 1, "written": 1, "children": [],
+        "held_pid_killed": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_sigterm_the_guard_handles_after_the_hand_off_reaches_the_owner_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # asyncio picks a signal's handler when it reads the signal and runs it
+    # later, so the guard can see a SIGTERM after the Host became ready. It
+    # must not cancel the ready Host, only deliver the signal, once, to the
+    # owner stop that now holds it.
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    guard = launch_v2_host._TermGuard()
+    guard.hand_off()
+    guard._on_sigterm()
+    guard._on_sigterm()
+    await asyncio.sleep(0)
+    assert sent == [(os.getpid(), signal.SIGTERM)]
 
 
 class _HeldProcess:

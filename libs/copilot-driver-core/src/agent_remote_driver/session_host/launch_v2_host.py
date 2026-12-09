@@ -177,6 +177,40 @@ class HostFailed(reg.RegistrationError):
         super().__init__("host-failed")
 
 
+class _Publication:
+    """Orders the registration's publication before its removal (design 7.1).
+
+    Publication and the drain-complete step both run synchronously on the
+    event loop, so this object alone decides their order. The registration
+    is written only while the Host's shutdown routine has not started, and
+    the drain-complete step removes the launch's files only once it has been
+    written. If the routine starts first, nothing is published, the claim
+    stays and the launch ends in the failure teardown. So a registration is
+    never written after the claim is gone, and the claim is never removed
+    while this launch's registration is still to be written.
+    """
+
+    def __init__(self, dirfd: int, launch_id: str) -> None:
+        self._dirfd = dirfd
+        self._launch_id = launch_id
+        self._published = False
+
+    def publish(self, host: SessionHost, **facts: Any) -> None:
+        shutdown = host.v2_shutdown
+        if shutdown is None or shutdown.deadline is not None:
+            # A Host already shutting down never becomes ready.
+            raise HostFailed()
+        reg.write_registration(self._dirfd, launch_id=self._launch_id, **facts)
+        self._published = True
+
+    def release(self) -> None:
+        """The drain-complete step: remove the registration, then the claim."""
+        if not self._published:
+            # The routine then reports ``incomplete``: the launch is spent.
+            raise RuntimeError("the registration was never published; the claim stays")
+        reg.remove_launch_files(self._dirfd, self._launch_id)
+
+
 class _Started:
     """What this launch has started so far, for its failure teardown.
 
@@ -212,17 +246,25 @@ class _Started:
 class _TermGuard:
     """SIGTERM handling outside the Host's own owner stop.
 
-    Before the owner stop is installed (while copilot is being spawned and
-    attested) a SIGTERM cancels the launch, which routes it through the
-    failure teardown. Once teardown begins later SIGTERMs are ignored: the
-    default action would end the Host mid-drain and leave the descendants
-    it inherited running.
+    Until the Host has sent its ready reply and installed its owner stop
+    (while copilot is spawned and attested, and while the Host binds and
+    publishes its registration) a SIGTERM cancels the launch, which routes
+    it through the failure teardown. Once teardown begins later SIGTERMs are
+    ignored: the default action would end the Host mid-drain and leave the
+    descendants it inherited running.
+
+    asyncio picks a signal's handler when it reads the signal, and runs it
+    on a later loop iteration. A SIGTERM read just before the owner stop is
+    installed can therefore reach this guard after the Host became ready;
+    :meth:`hand_off` sends it on to the owner stop instead.
     """
 
     def __init__(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._task = asyncio.current_task()
         self._tearing_down = False
+        self._handed_off = False
+        self._forwarded = False
         self._installed = False
 
     def install(self) -> bool:
@@ -234,9 +276,22 @@ class _TermGuard:
         return True
 
     def _on_sigterm(self) -> None:
+        if self._tearing_down:
+            return
+        if self._handed_off:
+            # The owner stop now holds SIGTERM: deliver it there, once, so a
+            # handler that was never replaced cannot loop.
+            if not self._forwarded:
+                self._forwarded = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return
         task, self._task = self._task, None
-        if task is not None and not self._tearing_down:
+        if task is not None:
             task.cancel()
+
+    def hand_off(self) -> None:
+        """The Host is ready: its owner stop handles SIGTERM from now on."""
+        self._handed_off = True
 
     def teardown(self) -> bool:
         """Ignore SIGTERM from now on; True when this guard holds the handler.
@@ -315,16 +370,17 @@ async def _serve(
         if startup is not None:
             startup.close()
     child, launch_id = started.child, request.launch_id
+    publication = _Publication(dirfd, launch_id)
     host = started.host = SessionHost(
         child, preference_receipt=receipt, lifetime_policy="acp",
         v2_auth=HostAuth(bytes.fromhex(secret), request.session_id, launch_id),
-        drain_complete=lambda: reg.remove_launch_files(dirfd, launch_id),
+        drain_complete=publication.release,
     )
-    uninstall_stop = install_owner_stop(host, child)
+    uninstall_stop: Callable[[], None] | None = None
     try:
         port = await host.serve(port=0)
-        reg.write_registration(
-            dirfd, session_id=request.session_id, launch_id=launch_id, port=port,
+        publication.publish(
+            host, session_id=request.session_id, port=port,
             host_pid=held.host_pid, host_start_ticks=held.host_start_ticks,
             host_sid=held.host_sid, boot_id=cast(str, request.recorded["boot_id"]),
         )
@@ -332,13 +388,19 @@ async def _serve(
             "port": port, "host_pid": held.host_pid,
             "host_start_ticks": held.host_start_ticks, "host_sid": held.host_sid,
         })
+        # Only a ready Host has an owner stop. Until here a SIGTERM cancels
+        # the launch into the failure teardown. The publication, the reply
+        # and this install run without yielding, so a SIGTERM read during
+        # them, or read earlier but handled only now, reaches the owner stop.
+        guard.hand_off()
+        uninstall_stop = install_owner_stop(host, child)
         # Until the shutdown routine (normal or failed) has finished.
         await host.wait_child()
         shutdown = host.v2_shutdown
         if shutdown is None or shutdown.failed:
             raise HostFailed()
     finally:
-        if not guard.teardown():
+        if not guard.teardown() and uninstall_stop is not None:
             uninstall_stop()
     await host.close()
     await reap_child(child)

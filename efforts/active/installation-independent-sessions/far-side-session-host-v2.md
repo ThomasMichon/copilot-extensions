@@ -402,7 +402,9 @@ unreadable id as a foreign launch and an incomplete enumeration as a block.
       already exists, it reports `fenced` on the pipe and exits;
    7. the child spawns copilot, binds `127.0.0.1:0`, writes the
       registration file, writes `{port, host_pid, host_start_ticks,
-      host_sid}` to the pipe, and serves;
+      host_sid}` to the pipe, installs its owner stop, and serves. Before
+      the owner stop is installed, a `SIGTERM` ends the launch in the
+      failure teardown (section 7.1);
    8. the foreground reads the pipe with a deadline, prints one ready line
       and exits 0:
       `CDH-READY {"contract":"copilot-driver.host-ready","version":2,
@@ -607,7 +609,9 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
    does each listed child.
 5. If the drain is complete, the drain-complete function removes the
    registration file and then the claim, relative to the held dir fd. This
-   is the only code that removes either file.
+   is the only code that removes either file. It runs only after this
+   launch published its registration; a routine that starts before the
+   publication ends in the failure teardown below with the claim kept.
 6. If a `terminate` connection is active, send `X` with `complete` or
    `incomplete` and the remaining count. The write has its own 2 s bound;
    if it does not complete, the connection is closed without `X`.
@@ -664,12 +668,21 @@ raises after its process may have started (for example when the stderr
 capture fails), the process object is lost and an asyncio watcher may
 still reap that PID. The teardown then kills only through a pidfd whose
 parent check passes and never falls back to a plain `kill(pid)`, so a
-child it cannot pin stays counted as remaining. Until the owner stop is installed, a `SIGTERM`
-cancels the launch into the same teardown. Once the teardown begins,
-`SIGTERM` is ignored, because its default action would end the Host
-mid-drain and leave the descendants it inherited running. An owner stop
-whose routine raises no longer calls `os._exit` itself. It leaves the exit
-to this teardown, and the owner-stop bound below still ends the Host.
+child it cannot pin stays counted as remaining. Until the ready reply is
+sent, a `SIGTERM` cancels the launch into the same teardown: the owner stop
+is installed only after the reply. The registration is written only while
+no shutdown routine has started, and the routine's drain-complete step
+refuses to remove files before that write; both run on the loop without
+yielding, so a routine that starts during the bind (an owner stop, or the
+Host's own reader or drain watch) makes the write fail into this teardown
+instead of publishing a registration for a Host that has already drained.
+The write, the reply and the install do not yield, so a `SIGTERM` that
+arrives during them, or that asyncio read earlier and handles only after
+them, reaches the owner stop and ends in a complete shutdown. Once the
+teardown begins, `SIGTERM` is ignored, because its default action would end
+the Host mid-drain and leave the descendants it inherited running. An owner
+stop whose routine raises no longer calls `os._exit` itself. It leaves the
+exit to this teardown, and the owner-stop bound below still ends the Host.
 
 The shutdown deadline (20 s) plus the `X` write bound (2 s) stays below the
 existing owner-stop bound (`_OWNER_STOP_BOUND_S = 30.0` in
@@ -1425,7 +1438,7 @@ declined.
 | 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |
 | 3.9 | F1b implementation notes. | A.11 |
 | 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error or a `/proc` that may hide PIDs; a v2 Host never signals descendants from a `/proc` census. | A.12 |
-| 3.11 | F2b implementation notes: launch order in the child, the accepted options, the error contract and the early dispatch; every failure after the claim, from spawn and attestation through serving and the shutdown routine, ends in one bounded failure teardown that drains descendants and keeps the claim; every spawned process stays held by its process object until its wait completes, and drain kills are pidfd-pinned; v2 is advertised only where `--launch-v2` is routed. | A.13 |
+| 3.11 | F2b implementation notes: launch order in the child, the accepted options, the error contract and the early dispatch; every failure after the claim, from spawn and attestation through serving and the shutdown routine, ends in one bounded failure teardown that drains descendants and keeps the claim; every spawned process stays held by its process object until its wait completes, and drain kills are pidfd-pinned; the registration is published only before a shutdown routine starts, and a `SIGTERM` before the ready reply ends in the failure teardown; v2 is advertised only where `--launch-v2` is routed. | A.13 |
 
 ### A.11 Revision 3.9: F1b implementation
 
@@ -1468,3 +1481,4 @@ declined.
 | 13-14 | A failed routine is never `complete`: it answers each `terminate` connection `incomplete` with at least one remaining process, and never runs the drain-complete step. A routine that raises is answered `incomplete`, 1 rather than leaving the connection without `X`. After the routine, a failed Host leaves serving through the failure teardown, not the normal close. | 7.1 |
 | 13-15 | Until the owner stop is installed, a `SIGTERM` cancels the launch into the failure teardown. From the start of the teardown, `SIGTERM` is ignored, since its default action would end the Host mid-drain. A v2 owner stop whose routine raises logs the failure instead of calling `os._exit`; the failure teardown drains the tree, and the existing 30 s owner-stop bound still ends the Host. | 7.1 |
 | 13-16 | Every process the launch spawns is held by its process object from the moment the spawn returns until its `wait()` has completed, before the attestation or any reap can raise. The drain excludes every held PID until then and counts it as remaining, and a reap that times out keeps the process held, so the teardown waits on its process object until the deadline instead of signalling a PID an asyncio watcher may reap and the system may reuse. Every drain kill is pinned through a pidfd and a parent check. A spawn that raised after its process may have started limits the teardown to pinned kills only. Previously an attestation reap that expired dropped the wrapper's process object, and the drain could signal its PID after the watcher had reaped it. | 7.1 |
+| 13-17 | The owner stop is installed only after the ready reply; until then a `SIGTERM` cancels the launch into the failure teardown. The registration write and the drain-complete step share one gate on the loop: the write is refused once a shutdown routine has started, and the step refuses to remove files the launch has not published. Previously the owner stop was installed before the bind, and a routine that ran to completion while the bind was pending (an owner stop, or the Host's own reader or drain watch) removed the claim, after which the launch wrote its registration and replied ready for a Host that had drained. Row 13-15's "until the owner stop is installed" now ends at the ready reply. | 6.1, 7.1 |
