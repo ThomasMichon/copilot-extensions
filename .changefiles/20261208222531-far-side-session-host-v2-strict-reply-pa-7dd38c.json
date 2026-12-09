@@ -1,0 +1,9 @@
+{
+  "comment": "Far-side Session Host v2 strict reply parsers and handshake client",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
