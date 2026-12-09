@@ -89,6 +89,7 @@ def session_manager_from_config(
             live_stall_interrupt_after_s=cfg.live_stall_interrupt_after_s,
             session_host_unexpected_reap_seconds=cfg.session_host_unexpected_reap_seconds,
             session_host_active_reap_seconds=cfg.session_host_active_reap_seconds,
+            far_side_protocol=cfg.far_side_protocol,
         )
         from .remote_acp_catalog import RemoteAcpCatalog
         from .remote_acp_auth import RemoteCredentialPolicy

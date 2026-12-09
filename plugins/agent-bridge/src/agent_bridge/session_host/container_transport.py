@@ -514,8 +514,14 @@ def build_container_spawner(
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
     require_relay_ready: bool = False,
+    far_side_protocol: int = 1,
+    journal: Any = None,
 ) -> CodeSpaceSpawner:
-    """Construct the generic remote spawner for a trusted container."""
+    """Construct the generic remote spawner for a trusted container.
+
+    ``journal`` is the bridge's Host index; without it a launch stays v1
+    whatever ``far_side_protocol`` asks for.
+    """
     from .spawner import CodeSpaceSpawner
 
     source = prepared or target
@@ -537,4 +543,6 @@ def build_container_spawner(
         unexpected_reap_seconds=unexpected_reap_seconds,
         active_reap_seconds=active_reap_seconds,
         require_relay_ready=require_relay_ready,
+        far_side_protocol=far_side_protocol,
+        journal=journal,
     )

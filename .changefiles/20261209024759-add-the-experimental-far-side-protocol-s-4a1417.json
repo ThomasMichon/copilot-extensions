@@ -1,0 +1,9 @@
+{
+  "comment": "Add the experimental far_side_protocol setting (default 1) and pass it with the Host index to new container and CodeSpace Host launches",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from .acquisition_contract import WorktreeWriterRequirement
 
@@ -893,6 +894,29 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         "client a chance to reconnect and recover control. A reattach cancels the "
         "timer. 0 disables (legacy: an active child lives indefinitely).",
     )
+    far_side_protocol: Literal[1, 2] = Field(
+        default=1,
+        description="Far-side Session Host protocol for NEW container and "
+        "CodeSpace Host launches, including a resume that starts a new Host: "
+        "1 (default) or 2 (experimental v2: registration files and an "
+        "authenticated handshake). A v2 request still launches v1 when the far "
+        "side does not offer v2. Existing Hosts keep the protocol they were "
+        "started with. Experimental: the bridge does not yet reattach a v2 Host "
+        "after an SSH drop or restart, or stop it, so such a session fails "
+        "closed on resume. Any other value falls back to 1.",
+    )
+
+    @field_validator("far_side_protocol", mode="before")
+    @classmethod
+    def _far_side_protocol_or_v1(cls, value: object) -> int:
+        # An invalid value must not discard the rest of the operator's config.
+        if type(value) is int and value in (1, 2):
+            return value
+        logging.getLogger("agent-bridge.config").warning(
+            "Ignoring an invalid far_side_protocol setting; using 1",
+        )
+        return 1
+
     live_stall_interrupt_after_s: int = Field(
         default=900,
         description="Live-stall interrupt threshold (#2427, Phase 5). When > 0, "

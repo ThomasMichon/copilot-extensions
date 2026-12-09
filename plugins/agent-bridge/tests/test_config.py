@@ -101,6 +101,21 @@ def test_invalid_native_scheduling_selection_refuses_fallback(
         load_config(strict=strict)
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(1, 1), (2, 2), ("2", 1), (True, 1), (3, 1), (None, 1), ([2], 1)],
+)
+def test_far_side_protocol_falls_back_to_v1_and_keeps_the_rest(
+    config_home: Path, value: Any, expected: int,
+) -> None:
+    (config_home / "config.yaml").write_text(
+        yaml.safe_dump({"far_side_protocol": value, "port": 2345}), encoding="utf-8",
+    )
+    cfg = load_config(strict=True)
+    assert (cfg.far_side_protocol, cfg.port) == (expected, 2345)
+    assert ServiceConfig().far_side_protocol == 1
+
+
 class TestSessionModes:
     @staticmethod
     def policy(root: Path, modes: Any, *, legacy: bool = False, **extra: Any) -> Path:

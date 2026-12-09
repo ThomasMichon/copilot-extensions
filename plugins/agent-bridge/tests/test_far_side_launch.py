@@ -209,6 +209,27 @@ def test_v2_is_chosen_only_when_asked_for_and_offered(
     assert resolve_far_side_protocol(setting, env, support, boundary) == expected
 
 
+def test_far_side_builders_forward_the_protocol_and_journal() -> None:
+    from agent_bridge.session_host.codespace_transport import build_codespace_spawner
+    from agent_bridge.session_host.container_transport import build_container_spawner
+
+    journal = object()
+    target: dict[str, Any] = {
+        "name": "odsp-web-1",
+        "ssh": {"host_alias": "agent-container-odsp-web-1"},
+        "provider_command": ["python", "-m", "agent_containers"],
+    }
+    prepared = {**target, "state_command": ["provider", "session-host-state", "odsp-web-1"]}
+    selected = [
+        build_container_spawner(target, prepared=prepared, far_side_protocol=2, journal=journal),
+        build_codespace_spawner("cs", far_side_protocol=2, journal=journal),
+    ]
+    defaults = [build_container_spawner(target, prepared=prepared), build_codespace_spawner("cs")]
+
+    assert [(s._far_side_protocol, s._journal) for s in selected] == [(2, journal)] * 2
+    assert [(s._far_side_protocol, s._journal) for s in defaults] == [(1, None)] * 2
+
+
 # -- refusals before the intent journal nothing -----------------------------------
 
 

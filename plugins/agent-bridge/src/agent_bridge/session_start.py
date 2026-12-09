@@ -541,6 +541,7 @@ class _SessionStartMixin:
                             self._session_host_unexpected_reap_seconds
                         ),
                         active_reap_seconds=self._session_host_active_reap_seconds,
+                        far_side_protocol=self._far_side_protocol, journal=self._host_index,
                         # Symmetric with the resume path (`_resume_via_new_
                         # remote_host`): when this container declares a
                         # credential-relay reverse-forward, the INITIAL launch
@@ -686,6 +687,7 @@ class _SessionStartMixin:
                         provision_prelude=relay_prelude,
                         unexpected_reap_seconds=self._session_host_unexpected_reap_seconds,
                         active_reap_seconds=self._session_host_active_reap_seconds,
+                        far_side_protocol=self._far_side_protocol, journal=self._host_index,
                     )
                     # Resolve intent before provisioning; strict Git validation
                     # runs after relay/authenticated hooks in prepare_child.

@@ -18,6 +18,7 @@ def test_factory_builds_host_backed_manager(tmp_db: Database) -> None:
     # survivable (it always stands up a host index).
     mgr = session_manager_from_config(tmp_db, ServiceConfig())
     assert mgr._host_index is not None
+    assert mgr._far_side_protocol == 1
 
 
 def test_factory_wires_companion_session_host_params(tmp_db: Database) -> None:
@@ -26,12 +27,14 @@ def test_factory_wires_companion_session_host_params(tmp_db: Database) -> None:
         graceful_cancel_settle_seconds=45,
         live_stall_interrupt_after_s=900,
         session_host_unexpected_reap_seconds=90,
+        far_side_protocol=2,
     )
     mgr = session_manager_from_config(tmp_db, cfg)
     assert mgr._idle_reap_ttl_seconds == 600
     assert mgr._graceful_cancel_settle_seconds == 45
     assert mgr._live_stall_interrupt_after_s == 900
     assert mgr._session_host_unexpected_reap_seconds == 90
+    assert mgr._far_side_protocol == 2
 
 
 def test_factory_keeps_ordinary_drain_defaults(tmp_db: Database) -> None:

@@ -763,7 +763,7 @@ async def _start_codespace_session(
         "agent_bridge.venue_plugins.prepare_venue_plugins",
         AsyncMock(return_value=[]),
     )
-    manager = SessionManager(tmp_db)
+    manager = SessionManager(tmp_db, far_side_protocol=2)
     manager._timeouts.session_host_ready = 150.0
     captured: dict[str, list[str] | None] = {}
 
@@ -791,6 +791,8 @@ async def _start_codespace_session(
 
     await manager.start_session(target, agent_name="codespace:example")
     assert factory.call_args.kwargs["ready_timeout"] == 150.0
+    assert factory.call_args.kwargs["far_side_protocol"] == 2
+    assert factory.call_args.kwargs["journal"] is manager._host_index
     return acp_command, captured["remote_child_argv"]
 
 
@@ -819,7 +821,7 @@ class TestCodespaceSessionHostAcpCommand:
 async def test_codespace_replacement_factory_receives_configured_readiness(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch, relay_fails: bool,
 ) -> None:
-    manager = SessionManager(tmp_db)
+    manager = SessionManager(tmp_db, far_side_protocol=2)
     manager._timeouts.session_host_ready = 150.0
     session = Session(
         "synthetic", "synthetic",
@@ -852,6 +854,41 @@ async def test_codespace_replacement_factory_receives_configured_readiness(
         cast(Mock, manager._release_codespace_lock).assert_called_once_with("synthetic")
     else:
         assert factory.call_args.kwargs["ready_timeout"] == 150.0
+        assert factory.call_args.kwargs["far_side_protocol"] == 2
+        assert factory.call_args.kwargs["journal"] is manager._host_index
+
+
+@pytest.mark.asyncio
+async def test_container_replacement_factory_receives_the_far_side_protocol(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = SessionManager(tmp_db, far_side_protocol=2)
+    session = Session(
+        "synthetic", "synthetic",
+        SpawnTarget(type="command", container={"name": "example-1"}),
+        "container:example-1",
+    )
+    factory = Mock(side_effect=RuntimeError("factory boundary reached"))
+    module = "agent_bridge.session_host.container_transport."
+    monkeypatch.setattr(module + "build_container_spawner", factory)
+    monkeypatch.setattr(module + "ensure_container_ready", AsyncMock())
+    monkeypatch.setattr(module + "prepare_container_session_host", AsyncMock(return_value={
+        "ssh": {"host_alias": "agent-container-example-1"}, "state_command": ["provider"],
+    }))
+    monkeypatch.setattr(module + "cleanup_container_session_host", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "agent_bridge.venue_plugins.resolve_controller_cwd", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr("agent_bridge.relay_state.get_live_relay_port", lambda: 61234)
+    monkeypatch.setattr(manager, "_acquire_container_lock", Mock())
+    monkeypatch.setattr(manager, "_release_container_lock", Mock())
+    manager._sessions[session.session_id] = session
+    with pytest.raises(RuntimeError, match="factory boundary reached"):
+        await manager._resume_via_new_remote_host(
+            session, on_acp_event=None, permission_callback=None,
+        )
+    assert factory.call_args.kwargs["far_side_protocol"] == 2
+    assert factory.call_args.kwargs["journal"] is manager._host_index
 
 
 @pytest.mark.asyncio
@@ -975,6 +1012,8 @@ async def test_trusted_container_selects_remote_session_host(
     assert captured["ensure"]["name"] == "odsp-web-1"
     assert captured["prepare"][1] == 61234
     assert captured["build"][1]["prepared"] is prepared
+    assert captured["build"][1]["far_side_protocol"] == 1
+    assert captured["build"][1]["journal"] is manager._host_index
     assert captured["connect"]["remote_child_argv"] == [
         "bash",
         "-lc",
@@ -990,6 +1029,88 @@ async def test_trusted_container_selects_remote_session_host(
         "/workspaces/odsp-web",
     )
     assert captured["cleanup"][1] is prepared
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("provider_admission")
+async def test_an_unproven_v2_container_launch_keeps_its_lock_and_journal(
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A journalled v2 launch that is not proven holds the venue for later.
+
+    The selected protocol and the manager's journal reach the spawner; the
+    pending outcome keeps the container lock and the launching row, and the
+    v1 recovery the start runs never reaps or rewrites that row.
+    """
+    from agent_bridge.session_host.far_side_launch import FarSideLaunchPendingError
+
+    built: dict[str, Any] = {}
+    released: list[str] = []
+    reserved: dict[str, HostRecord] = {}
+
+    def fake_build(target: dict[str, Any], **kwargs: Any) -> SimpleNamespace:
+        built.update(kwargs)
+        return SimpleNamespace(transport=object())
+
+    async def pending_connect(
+        self: SessionManager, target: SpawnTarget, **kwargs: Any
+    ) -> tuple[MagicMock, str]:
+        (sid,) = self._sessions
+        journal = built["journal"]
+        reserved[sid] = journal.reserve_launch(HostRecord(
+            session_id=sid, port=0, host_pid=0, child_pid=0, protocol_version=2,
+            boundary="container", launch_id="0123456789abcdef0123456789abcdef",
+            launch_secret="5e" * 32, launch_state="launching",
+            instance={
+                "boot_id": "00000000-0000-4000-8000-000000000001",
+                "pidns": "pid:[4026532001]", "init_start": 17,
+                "dir_token": "b" * 32, "machine_id": "c" * 32,
+            },
+            instance_scope="start",
+            runtime_identity={"kind": "container", "id": "abc"}, p3_eligible=True,
+            endpoint={
+                "kind": "container", "remote_port": 0, "local_port": 0,
+                "reverse_forwards": [], "ssh": {"host_alias": "agent-container-example-1"},
+                "container": "abc",
+            },
+        ))
+        raise FarSideLaunchPendingError("verify-unavailable", sid)
+
+    module = "agent_bridge.session_host.container_transport."
+    monkeypatch.setattr(module + "prepare_container_session_host", AsyncMock(return_value={
+        "name": "example-1", "workspace_folder": "/workspaces/example",
+        "ssh": {"host_alias": "agent-container-example-1"},
+        "acp_command": "copilot --acp --stdio",
+        "state_command": ["agent-containers", "session-host-state", "example-1"],
+    }))
+    monkeypatch.setattr(module + "ensure_container_ready", AsyncMock())
+    monkeypatch.setattr(module + "cleanup_container_session_host", AsyncMock(return_value=True))
+    monkeypatch.setattr(module + "build_container_spawner", fake_build)
+    monkeypatch.setattr("agent_bridge.venue_plugins.prepare_venue_plugins",
+                        AsyncMock(return_value=[]))
+    monkeypatch.setattr(SessionManager, "_connect_via_session_host", pending_connect)
+    monkeypatch.setattr(SessionManager, "_acquire_container_lock", lambda *args: None)
+    monkeypatch.setattr(SessionManager, "_release_container_lock",
+                        lambda self, sid: released.append(sid))
+    monkeypatch.setattr("agent_bridge.relay_state.get_live_relay_port", lambda: 61234)
+    target = SpawnTarget(type="command", container={
+        "name": "example-1", "workspace_folder": "/workspaces/example",
+        "provider_command": ["agent-containers"], "acp_command": "copilot --acp --stdio",
+    })
+    manager = SessionManager(tmp_db, far_side_protocol=2)
+
+    session = await manager.start_session(target, agent_name="container:example-1")
+
+    assert built["far_side_protocol"] == 2 and built["journal"] is manager._host_index
+    assert session.status == SessionStatus.FAILED
+    assert released == []
+    container = session.target.container
+    assert container is not None
+    assert container["launch_pending_session_id"] == session.session_id
+    journal = await asyncio.to_thread(manager._host_index.v2_launches)
+    assert journal == reserved
+    assert manager._host_index.get(session.session_id) is None
 
 
 @pytest.mark.asyncio

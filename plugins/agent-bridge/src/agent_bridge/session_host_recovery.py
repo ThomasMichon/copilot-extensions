@@ -35,6 +35,17 @@ def _core() -> Any:
     return core
 
 
+def _far_side_options(manager: Any) -> dict[str, Any]:
+    """The far-side protocol and journal for a resume that starts a new Host.
+
+    Read with the v1 defaults, so a partial manager stand-in never launches v2.
+    """
+    return {
+        "far_side_protocol": getattr(manager, "_far_side_protocol", 1),
+        "journal": getattr(manager, "_host_index", None),
+    }
+
+
 _Operation = TypeVar("_Operation", bound=Callable[..., Any])
 
 
@@ -760,6 +771,7 @@ class _SessionHostRecoveryMixin:
                     ),
                     active_reap_seconds=self._session_host_active_reap_seconds,
                     require_relay_ready=True,
+                    **_far_side_options(self),
                 )
                 remote_cwd = (
                     prepared.get("workspace_folder")
@@ -859,6 +871,7 @@ class _SessionHostRecoveryMixin:
                 provision_prelude=relay_prelude,
                 unexpected_reap_seconds=self._session_host_unexpected_reap_seconds,
                 active_reap_seconds=self._session_host_active_reap_seconds,
+                **_far_side_options(self),
             )
             from .session_host.codespace_transport import resolve_execution_workspace
             remote_cwd = await resolve_execution_workspace(cs_target, spawner.transport)

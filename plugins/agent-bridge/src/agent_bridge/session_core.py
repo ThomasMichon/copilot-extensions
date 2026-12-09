@@ -71,6 +71,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         live_stall_interrupt_after_s: float = 900.0,
         session_host_unexpected_reap_seconds: float = 60.0,
         session_host_active_reap_seconds: float = 0.0,
+        far_side_protocol: int = 1,
         remote_acp_targets: dict[str, Any] | None = None,
         read_only_rehydrate: bool = False,
         captured_sessions: SessionSnapshot | None = None,
@@ -112,13 +113,12 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         # Handed to every LocalSpawner-launched host. 0 disables the timer (the
         # graceful-detach fast path still reaps a reapable child promptly).
         self._session_host_unexpected_reap_seconds = session_host_unexpected_reap_seconds
-        # Bounded keep-alive for an ACTIVE (mid-turn / active background work)
-        # front-less child after an unexpected disconnect (#145): the detached
-        # host holds it this long so a reconnecting front can resume the in-flight
-        # turn, then lets it go (the session stays resumable via fresh child +
-        # load_session replay). 0 disables (legacy: an active child lives until
-        # its own stop). Handed to every LocalSpawner/CodeSpaceSpawner.
+        # Bounded keep-alive for an ACTIVE front-less child after an unexpected
+        # disconnect (#145), so a reconnecting front can resume the in-flight
+        # turn; 0 disables. Handed to every LocalSpawner/CodeSpaceSpawner.
         self._session_host_active_reap_seconds = session_host_active_reap_seconds
+        # The far-side protocol a new container or CodeSpace launch asks for.
+        self._far_side_protocol = far_side_protocol
         self._host_index: Any = None
         self._remote_recovery_inconclusive: set[str] = set()
         self._remote_recovery_skipped: set[str] = set()
