@@ -508,6 +508,13 @@ def resolve_installed_plugin_slot(
     if _namespaced_transition_blocks_legacy(plugin_id, environment=environment):
         return None
     legacy_root = legacy_plugin_root(plugin_id, environment=environment)
+    from .footprint_follow import selected_root
+
+    followed = selected_root(legacy_root, home=_state_home(environment))
+    if followed is not None:
+        # ``footprint migrate`` moved this application: its selected root
+        # serves, and an incomplete one fails closed, never the outgoing slot.
+        return _select_complete_slot(followed)
     if _validated_legacy_root(legacy_root, plugin_id) is not None:
         slot = _select_complete_slot(legacy_root)
         if slot is not None:

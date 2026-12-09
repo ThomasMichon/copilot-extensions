@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -561,8 +561,13 @@ def _refuse_indirect_targets(pairs: list[tuple[Path, Path]]) -> None:
         raise RuntimeError(f"destination passes through a symlink or junction: {links[:20]}")
 
 
-def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[str, Any]:
-    """Copy legacy state forward; earlier-cycle files legacy no longer has are quarantined."""
+def copy_forward(
+    home: Path, state: StateMap, journal: dict[str, Any], tick: Callable[[], None] = lambda: None,
+) -> dict[str, Any]:
+    """Copy legacy state forward; earlier-cycle files legacy no longer has are quarantined.
+
+    ``tick`` runs before each file, so the caller can keep its write fence up.
+    """
     folder = migration_dir(home, str(journal["migrationId"]))
     skipped: list[str] = []
     pairs = forward_pairs(state, skipped)
@@ -600,6 +605,7 @@ def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[s
                     move_aside(sidecar, Path(record["movedTo"]).parent / sidecar.name)
                 )
     for index, (entry, (root, source, target)) in enumerate(zip(journal["entries"], pairs)):
+        tick()
         entry.update(copy_file(
             source, target, source_root=root.legacy, target_root=root.new,
             aside=folder / "displaced" / str(index),
@@ -659,6 +665,7 @@ def _root_of(entry: dict[str, Any], side: str) -> Path:
 
 def copy_back(
     home: Path, state: StateMap, applied: dict[str, Any], journal: dict[str, Any],
+    tick: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     """Copy back new-side edits and new files; legacy was never modified by apply."""
     folder = migration_dir(home, str(journal["migrationId"]))
@@ -713,6 +720,7 @@ def copy_back(
     write_journal(home, journal)
     for index, (entry, pair) in enumerate(zip(journal["entries"], pairs)):
         _change, source, target, source_root, target_root, moved = pair
+        tick()
         entry.update(copy_file(
             source, target, source_root=source_root, target_root=target_root,
             aside=folder / "displaced" / str(index), displace_target=moved,

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -155,6 +156,9 @@ def test_inherited_engine_argv_follows_to_the_selected_runtime(
 
     monkeypatch.setattr(agent_plugin_runtime, "resolve_root_command", resolve)
     monkeypatch.setattr(engine_client, "_INHERITED_ENGINE_COMMAND", None)
+    monkeypatch.setattr(engine_client, "_INHERITED_ENGINE_ERROR", None)
+    monkeypatch.setattr(engine_client, "_ENGINE_CMD_OVERRIDE", None)
+    monkeypatch.delenv(engine_client.ENGINE_CMD_ENV, raising=False)
     monkeypatch.setenv(engine_client.ENGINE_ARGV_ENV, json.dumps(legacy))
     assert engine_client._engine_argv_override() == legacy
     _publish(home, "new")
@@ -163,6 +167,7 @@ def test_inherited_engine_argv_follows_to_the_selected_runtime(
     assert roots == [home / ".copilot-extensions/apps/agent-worktrees"]
     assert engine_client.accept_inherited_engine_command() is None
     assert engine_client._INHERITED_ENGINE_COMMAND == followed
+    assert engine_client.engine_base_command() == followed
     # A selected footprint without a complete runtime refuses instead of running legacy.
     monkeypatch.setattr(agent_plugin_runtime, "resolve_root_command",
                         lambda root, module: None)
@@ -172,6 +177,12 @@ def test_inherited_engine_argv_follows_to_the_selected_runtime(
     warning = engine_client.accept_inherited_engine_command()
     assert warning is not None and "restart this session" in warning
     assert engine_client._INHERITED_ENGINE_COMMAND is None
+    # Accepted once, the refusal stands: engine operations never fall back to the
+    # unselected installation.
+    monkeypatch.setattr(engine_client, "installed_engine_command",
+                        lambda environment=None: pytest.fail("fell back to the installation"))
+    with pytest.raises(engine_client.EngineError, match="restart this session"):
+        engine_client.engine_base_command()
 
 
 def test_fence_lifecycle(home: Path) -> None:
@@ -183,7 +194,7 @@ def test_fence_lifecycle(home: Path) -> None:
     assert not (follow.folder(home) / "fence-waiters").exists() or not os.listdir(
         follow.folder(home) / "fence-waiters")
     assert not follow.lower_fence(home, "other")
-    assert follow.fence_active(home, now=time.time() + 3600) is False
+    assert follow.fence_active(home, at=time.time() + 3600) is False
     assert follow.lower_fence(home, "m-1")
     assert not follow.fence_active(home)
 
@@ -195,6 +206,58 @@ def test_fence_never_holds_its_own_migration(home: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv(follow.FENCE_OWNER_ENV, "m-1")
     assert follow.fence_active(home)
     assert follow.wait_for_fence(home, timeout=0, interval=0)
+
+
+def _expiry(home: Path) -> int:
+    fence = follow.read_fence(home)
+    assert fence is not None
+    return int(fence["expiresAt"])
+
+
+def test_a_fence_is_renewed_only_while_it_still_holds(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1_000_000.0]
+    monkeypatch.setattr(follow, "now", lambda: clock[0])
+    follow.raise_fence(home, "m-1", 30)
+    assert follow.renew_fence(home, "m-1", 120)
+    assert _expiry(home) == 1_000_120
+    assert not follow.renew_fence(home, "m-other", 600)
+    # Too close to expiry, or past it: fenced writers may already have resumed.
+    clock[0] = 1_000_116.0
+    assert not follow.renew_fence(home, "m-1", 600)
+    clock[0] = 1_000_500.0
+    assert not follow.renew_fence(home, "m-1", 600)
+    assert _expiry(home) == 1_000_120
+
+
+def test_admission_holds_writers_until_the_fence_lowers(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    follow.admit(home, timeout=0)
+    follow.raise_fence(home, "m-1", 60)
+    with pytest.raises(follow.FenceRefused, match="m-1 is copying state"):
+        follow.admit(home, timeout=0)
+    monkeypatch.setenv(follow.FENCE_OWNER_ENV, "m-1")
+    follow.admit(home, timeout=0)
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV)
+    lowering = threading.Timer(0.3, follow.lower_fence, (home, "m-1"))
+    lowering.start()
+    try:
+        follow.admit(home, timeout=30)
+    finally:
+        lowering.join()
+    assert not follow.fence_active(home)
+
+
+def test_the_selected_record_rename_is_made_durable(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    synced: list[Path] = []
+    monkeypatch.setattr(follow, "_sync_directory", synced.append)
+    _publish(home, "new")
+    assert synced == [follow.folder(home)]
 
 
 def test_fence_of_an_exited_owner_is_inactive(home: Path) -> None:
@@ -225,9 +288,12 @@ def test_waiters_are_registered_while_waiting(home: Path) -> None:
             time.sleep(0.05)
         # Bound to this fence and to the waiting process's own incarnation.
         assert follow.waiters(home, "m-1") == {waiter.pid: follow.started_token(waiter.pid)}
-        assert follow.started_token(waiter.pid) != "-"
-        # The census excuses a waiter only when its recorded start matches.
-        assert follow.started_token(waiter.pid) == str(processes.start_ticks(waiter.pid))
+        # The census excuses a waiter only when its recorded start matches; a
+        # platform without a process start time (macOS) records ``-`` instead.
+        ticks = processes.start_ticks(waiter.pid)
+        assert follow.started_token(waiter.pid) == ("-" if ticks is None else str(ticks))
+        if sys.platform == "win32" or sys.platform.startswith("linux"):
+            assert ticks is not None
         assert follow.waiters(home, "m-0") == {}
         follow.lower_fence(home, "m-1")
         assert waiter.wait(timeout=30) == 0
@@ -292,3 +358,81 @@ def test_extend_fence_keeps_only_its_own_fence_and_its_waiters(home: Path) -> No
     # Extending never shortens the fence.
     assert follow.extend_fence(home, "m-1", 1)
     assert follow.read_fence(home) == extended
+
+
+def test_engine_operations_wait_at_the_fence(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine_client, "_ENGINE_CMD_OVERRIDE", None)
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    monkeypatch.setattr(follow, "FENCE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(engine_client, "installed_engine_command",
+                        lambda environment=None: pytest.fail("resolved behind the fence"))
+    follow.raise_fence(home, "m-1", 60)
+    with pytest.raises(engine_client.EngineError, match="m-1 is copying state"):
+        engine_client.engine_base_command()
+
+
+def _legacy_config(home: Path) -> bytes | None:
+    path = home / ".worktree-manager" / source_config.CONFIG_NAME
+    return path.read_bytes() if path.exists() else None
+
+
+def test_source_writes_wait_at_the_fence_then_follow_the_move(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager.__main__ import main
+
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    before = _legacy_config(home)
+    follow.raise_fence(home, "m-1", 60)
+    monkeypatch.setattr(follow, "FENCE_WAIT_SECONDS", 0.05)
+    with pytest.raises(follow.FenceRefused):
+        source_config.set_source(ref="canary")
+    with pytest.raises(follow.FenceRefused):
+        source_config.reset_source()
+    assert main(["source", "set", "--ref", "canary"]) == 75
+    assert _legacy_config(home) == before
+
+    # Held across the copy, the write lands where the migration settled.
+    def settle() -> None:
+        _publish(home, "new")
+        follow.lower_fence(home, "m-1")
+
+    monkeypatch.setattr(follow, "FENCE_WAIT_SECONDS", 30.0)
+    settling = threading.Timer(0.3, settle)
+    settling.start()
+    try:
+        source_config.set_source(ref="canary")
+    finally:
+        settling.join()
+    selected = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    assert source_config.configured_source(selected)[1] == "canary"
+    assert _legacy_config(home) == before
+
+
+def test_an_installed_runtime_never_falls_back_to_the_unselected_footprint(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    searched: list[Path] = []
+
+    def select(root: Path) -> Path | None:
+        searched.append(root)
+        return None
+
+    monkeypatch.setattr(agent_plugin_runtime, "_select_complete_slot", select)
+    monkeypatch.setattr(agent_plugin_runtime, "_validated_legacy_root",
+                        lambda root, plugin_id: root)
+    environment = {
+        name: value for name, value in os.environ.items()
+        if not name.startswith(("COPILOT_EXTENSIONS_", "AGENT_"))
+    }
+    environment.update(HOME=str(home), USERPROFILE=str(home))
+    resolve = agent_plugin_runtime.resolve_installed_plugin_slot
+    assert resolve("agent-worktrees", environment=environment) is None
+    assert searched == [home / ".agent-worktrees"]
+    _publish(home, "new")
+    searched.clear()
+    assert resolve("agent-worktrees", environment=environment) is None
+    assert searched == [home / ".copilot-extensions" / "apps" / "agent-worktrees"]

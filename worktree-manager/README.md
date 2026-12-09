@@ -387,7 +387,13 @@ makes those legacy entry points follow it instead:
   caller still fenced after its wait resolves nothing for that call (the
   resolver reports "copying state; retry shortly", a hook writes nothing)
   rather than write a side the copy already read or a selection still being
-  verified. The fence also ends with the migration process, and the
+  verified. Manager commands, engine operations and `source set`/`reset`
+  wait at the fence the same way (up to 60 seconds) and then follow the
+  move; a command still fenced exits 75 and an engine operation fails, both
+  with "copying state; retry once it finishes". The migration renews the
+  fence at least every 30 seconds while it copies, and refuses to switch
+  (failing the apply and resuming the outgoing footprint) if the fence
+  lapsed. The fence also ends with the migration process, and the
   migration's own lifecycle verbs are exempt.
 
 Because quiesce restarts services the invoking session may be using, run

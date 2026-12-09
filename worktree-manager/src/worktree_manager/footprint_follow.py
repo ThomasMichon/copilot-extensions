@@ -102,6 +102,18 @@ def _write(path: Path, data: bytes) -> None:
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
+    # The rename is durable only once its directory entry is.
+    _sync_directory(path.parent)
+
+
+def _sync_directory(directory: Path) -> None:
+    if os.name == "nt":
+        return  # NTFS journals the rename; a directory cannot be opened for fsync.
+    handle = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
 
 
 @dataclass(frozen=True)
@@ -239,9 +251,14 @@ def _clear_waiters(home: Path) -> None:
         (folder(home) / "fence-waiters" / str(pid)).unlink(missing_ok=True)
 
 
+def now() -> float:
+    """Wall-clock seconds; fence expiries are epoch seconds other processes compare."""
+    return time.time()
+
+
 def raise_fence(home: Path, migration_id: str, seconds: float) -> None:
     _clear_waiters(home)
-    expires = int(time.time() + max(1.0, seconds))
+    expires = int(now() + max(1.0, seconds))
     _write(folder(home) / "fence", f"{os.getpid()} {expires} {migration_id}\n".encode("ascii"))
 
 
@@ -250,9 +267,23 @@ def extend_fence(home: Path, migration_id: str, seconds: float) -> bool:
     fence = read_fence(home)
     if fence is None or fence["migrationId"] != migration_id:
         return False
-    expires = max(fence["expiresAt"], int(time.time() + max(1.0, seconds)))
+    expires = max(fence["expiresAt"], int(now() + max(1.0, seconds)))
     _write(folder(home) / "fence", f"{fence['pid']} {expires} {migration_id}\n".encode("ascii"))
     return True
+
+
+def renew_fence(home: Path, migration_id: str, seconds: float, margin: float = 5.0) -> bool:
+    """Extend this migration's fence only while it still holds with ``margin`` to spare.
+
+    ``False`` once the fence lapsed or is about to: fenced writers may already
+    have resumed, so the caller must stop rather than raise it again.
+    """
+    fence = read_fence(home)
+    if fence is None or fence["migrationId"] != migration_id:
+        return False
+    if now() + margin >= fence["expiresAt"]:
+        return False
+    return extend_fence(home, migration_id, seconds)
 
 
 def lower_fence(home: Path, migration_id: str) -> bool:
@@ -305,10 +336,10 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def fence_active(home: Path, now: float | None = None) -> bool:
+def fence_active(home: Path, at: float | None = None) -> bool:
     fence = read_fence(home)
     return (
-        fence is not None and (time.time() if now is None else now) < fence["expiresAt"]
+        fence is not None and (now() if at is None else at) < fence["expiresAt"]
         and _alive(fence["pid"])
     )
 
@@ -406,3 +437,23 @@ def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
         return True
     finally:
         marker.unlink(missing_ok=True)
+
+
+class FenceRefused(RuntimeError):
+    """A write fence outlasted a writer's bounded wait; nothing was written."""
+
+
+def admit(home: Path | None = None, timeout: float | None = None) -> None:
+    """Hold a state writer at an active fence, then let it resolve its roots.
+
+    Callers resolve roots only after this returns, so a writer held across the
+    copy follows the selector the migration settled on. Raises
+    :class:`FenceRefused` when the fence outlasts ``timeout`` (default
+    ``FENCE_WAIT_SECONDS``); the fence's own migration is never held.
+    """
+    target = default_home() if home is None else home
+    if not wait_for_fence(target, FENCE_WAIT_SECONDS if timeout is None else timeout):
+        fence = read_fence(target) or {"migrationId": "?"}
+        raise FenceRefused(
+            f"footprint migration {fence['migrationId']} is copying state; "
+            "retry once it finishes")

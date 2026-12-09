@@ -141,7 +141,10 @@ def ensure_status_monitor_running() -> bool:
 
     if not automatic_maintenance_enabled():
         return False
-    base = engine_client.engine_base_command()
+    try:
+        base = engine_client.engine_base_command()
+    except engine_client.EngineError:  # e.g. held past a footprint migration's fence
+        return False
     if not base:
         return False
     env = _scrub_session_credentials(engine_client._engine_environment())

@@ -43,6 +43,8 @@ _FOREIGN_SHOWN = 20
 _SETTLE_ROUNDS = 3
 # The write fence outlives the drain by the copy window; it also ends with this process.
 _FENCE_MARGIN_SECONDS = 1800.0
+# The copy renews the fence at most this often, so a long copy never outlives it.
+_FENCE_RENEW_SECONDS = 30.0
 
 
 @dataclass
@@ -484,11 +486,48 @@ def _fence(context: Context) -> None:
     whichever footprint is selected, so they never write the outgoing side after
     the drain looked at it, nor either side while the selector may still change.
     """
-    seconds = context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS
+    seconds = _fence_window(context)
     # Lifecycle verbs this process runs go through the same resolvers: never fence them.
     os.environ[follow.FENCE_OWNER_ENV] = context.migration_id
     follow.raise_fence(context.home, context.migration_id, seconds)
     context.emit("fence: raised")
+
+
+def _fence_window(context: Context) -> float:
+    return context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS
+
+
+def _renew_fence(context: Context) -> None:
+    """Keep the fence up, or stop: once it lapsed, fenced writers may have resumed."""
+    try:
+        held = follow.renew_fence(context.home, context.migration_id, _fence_window(context))
+    except OSError as error:
+        raise RuntimeError(f"write fence could not be renewed: {error}") from error
+    if not held:
+        raise RuntimeError("write fence lapsed before the selector settled; nothing was switched")
+
+
+def _fence_ticker(context: Context) -> Callable[[], None]:
+    """Renew the fence now, then at most every ``_FENCE_RENEW_SECONDS`` while copying."""
+    _renew_fence(context)
+    last = [follow.now()]
+
+    def tick() -> None:
+        if follow.now() - last[0] >= _FENCE_RENEW_SECONDS:
+            _renew_fence(context)
+            last[0] = follow.now()
+
+    return tick
+
+
+def _hold_or_fail(context: Context, journal: dict[str, Any]) -> None:
+    """Renew the fence before the selector moves; a lapsed one fails the copy."""
+    try:
+        _renew_fence(context)
+    except RuntimeError:
+        journal.update(state="failed", problems=[{"reason": "fence-lapsed"}])
+        states.write_journal(context.home, journal)
+        raise
 
 
 def _drain(context: Context) -> processes.Census:
@@ -590,10 +629,7 @@ def _publish(context: Context) -> None:
 def _hold_fence(context: Context) -> None:
     """Keep fenced writers waiting until the selector and its record are settled."""
     try:
-        follow.extend_fence(
-            context.home, context.migration_id,
-            context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS,
-        )
+        follow.extend_fence(context.home, context.migration_id, _fence_window(context))
     except OSError:
         pass  # the fence's original expiry still holds
 
@@ -622,6 +658,8 @@ def _switch_and_verify(
     context: Context, steps: Steps, journal: dict[str, Any], selector: str, previous: str,
 ) -> dict[str, Any]:
     home = context.home
+    # A copy or a verify that outlived the fence may have let fenced writers resume.
+    _hold_or_fail(context, journal)
     # Check the copy before anything starts: once services run they change their state.
     changed = [{"reason": "target-changed", "path": path} for path in states.verify(journal)]
     if changed:
@@ -630,7 +668,7 @@ def _switch_and_verify(
         raise RuntimeError(f"copy verification failed: {json.dumps(changed)}")
     incoming = context.direction == FORWARD
     before = states.fingerprint(context.state, new_side=incoming)
-    _hold_fence(context)
+    _hold_or_fail(context, journal)
     # Published before the selector commits, so every selector readers can observe
     # (even after an interruption here) already has its record.
     _publish(context)
@@ -739,9 +777,10 @@ def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         stopped = _settle(context)
         if stopped is not None:
             return stopped
+        tick = _fence_ticker(context)
         journal = states.new_journal(home, FORWARD, context.migration_id)
         context.emit("copy: started")
-        states.copy_forward(home, context.state, journal)
+        states.copy_forward(home, context.state, journal, tick)
         context.record("copy", {"files": len(journal["entries"])})
         _switch_and_verify(context, steps, journal, "new", "legacy")
         journal["state"] = "applied"
@@ -768,9 +807,10 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         stopped = _settle(context)
         if stopped is not None:
             return stopped
+        tick = _fence_ticker(context)
         journal = states.new_journal(home, BACKWARD, context.migration_id)
         context.emit("copy: started")
-        states.copy_back(home, context.state, applied, journal)
+        states.copy_back(home, context.state, applied, journal, tick)
         context.record("copy", {
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),

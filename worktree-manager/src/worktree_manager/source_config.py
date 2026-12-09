@@ -189,12 +189,27 @@ def _write(repo: str | None, ref: str | None, root: Path | None = None) -> None:
     tmp.replace(p)  # atomic publish
 
 
+def _admit() -> None:
+    """Hold a Manager mutation at a footprint migration's write fence.
+
+    Before any root resolves or locks, so a write held across the copy lands
+    under the selector the migration settled on. Raises ``FenceRefused`` (not
+    an ``OSError``) when the fence outlasts the bounded wait.
+    """
+    try:
+        from .footprint_follow import admit
+    except ImportError:  # loaded standalone, without its package
+        return
+    admit()
+
+
 def set_source(
     *, repo: str | None = None, ref: str | None = None, root: Path | None = None
 ) -> tuple[str | None, str | None]:
     """Set the repo and/or ref override, preserving whichever is not provided."""
     from .config_write_lock import config_write_lock
 
+    _admit()
     with config_write_lock(config_path(root)):
         cur_repo, cur_ref = configured_source(root)
         _write(
@@ -211,6 +226,7 @@ def reset_source(
     """Clear the repo and/or ref override (both when neither flag is given)."""
     from .config_write_lock import config_write_lock
 
+    _admit()
     with config_write_lock(config_path(root)):
         cur_repo, cur_ref = configured_source(root)
         if not repo and not ref:

@@ -19,6 +19,7 @@ from _footprint_migration_fixtures import (
 from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_migration_state as states
 
 
 @pytest.fixture
@@ -237,3 +238,65 @@ def test_a_stop_before_copy_lowers_the_fence_and_publishes_nothing(
     assert not (follow.folder(home) / "fence").exists()
     assert follow.read_selected(home) is None
     assert not (home / ".copilot-extensions" / "install-footprint").exists()
+
+def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    clock = [follow.now()]
+    monkeypatch.setattr(follow, "now", lambda: clock[0])
+    return clock
+
+
+def test_a_long_copy_keeps_renewing_the_fence(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    clock = _fake_clock(monkeypatch)
+    copy_file = getattr(states, "copy_file")
+    copied: list[str] = []
+
+    def slow_copy(*args: Any, **kwargs: Any) -> Any:
+        copied.append(str(args[0]))
+        clock[0] += 700.0
+        return copy_file(*args, **kwargs)
+
+    monkeypatch.setattr(states, "copy_file", slow_copy)
+    fenced: dict[str, bool] = {}
+
+    class Watching(FakeSteps):
+        def verify(self, context: migration.Context) -> list[dict[str, Any]]:
+            fenced["verify"] = follow.fence_active(home)
+            return super().verify(context)
+
+    result = run(migration.apply, home, Watching(home))
+
+    assert result["outcome"] == "applied", result
+    # The copy outlasted the fence window several times over; renewals held it.
+    assert len(copied) * 700.0 > 2 * migration._FENCE_MARGIN_SECONDS, copied
+    assert fenced == {"verify": True}
+    assert selector(home) == "new\n"
+
+
+def test_a_fence_that_lapsed_during_the_copy_switches_nothing(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    clock = _fake_clock(monkeypatch)
+    copy_forward = states.copy_forward
+
+    def stalled(*args: Any, **kwargs: Any) -> None:
+        copy_forward(*args, **kwargs)
+        clock[0] += 10 * migration._FENCE_MARGIN_SECONDS
+
+    monkeypatch.setattr(states, "copy_forward", stalled)
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert "lapsed" in json.dumps(result)
+    assert migration.read_selector(home) == "legacy"
+    assert "switch" not in steps.calls and "resume" in steps.calls
+    recorded = journal(result)
+    assert recorded["state"] == "failed"
+    assert recorded["problems"] == [{"reason": "fence-lapsed"}]
+    assert follow.read_selected(home) is None
+    assert not (follow.folder(home) / "fence").exists()

@@ -949,7 +949,12 @@ entry points they call:
   incarnation while that migration's fence is up, never a reused PID or a
   stale registration. A caller still fenced after its wait resolves nothing
   for that call rather than write a side the copy already read or a
-  selection still being verified. The fence stays up through the switch,
+  selection still being verified. Manager commands, engine operations and
+  `source set`/`reset` are admitted the same way (a command still fenced
+  exits 75; an engine operation fails). Apply renews the fence at least
+  every 30 seconds while it copies and checks it still holds before the
+  switch and before publishing; a lapsed fence fails the apply before
+  anything is switched. The fence stays up through the switch,
   verification and any compensating switch back (extended to cover them,
   keeping its waiters) and is lowered when the migration ends. The
   migration's own lifecycle verbs carry its ID

@@ -152,6 +152,9 @@ def _started(pid: int) -> str:
         finally:
             kernel.CloseHandle(handle)
         return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+    if not sys.platform.startswith("linux"):
+        # No process start time without /proc (macOS): resolvers register ``-``.
+        return "-"
     text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     return str(int(text[text.rindex(")") + 2:].split()[19]))
 
