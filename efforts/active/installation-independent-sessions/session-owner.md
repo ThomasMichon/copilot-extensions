@@ -932,7 +932,8 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   step, but leaves the registry only when the step has finished its cleanup.
   Until then the registry refuses the session's commands and events with the
   owner's exit reason, the snapshot still shows the step, and registry
-  shutdown joins it.
+  shutdown joins it within its one bound, including a cleanup that starts
+  while shutdown waits (it rechecks after each completion).
 - **Cancelled steps.** A cancelled command step settles its reply as
   cancelled, and the owner carries on. A cancelled event step fails the owner,
   because an event has no caller to report to.

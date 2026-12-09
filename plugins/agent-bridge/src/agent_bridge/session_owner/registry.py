@@ -127,15 +127,33 @@ class OwnerRegistry:
         self._closing = True
         owners = [owner for owner in self._owners.values() if owner.exited is None]
         # An exited owner's cancelled step may still be cleaning up; it is joined too.
-        cleaning = [owner for owner in self._owners.values() if owner.lingering_step is not None]
+        tracked = owners + [
+            owner for owner in self._owners.values()
+            if owner.exited is not None and owner.lingering_step is not None
+        ]
         for owner in owners:
             try:
                 owner.enqueue(Command(CommandKind.SHUTDOWN))
             except InboxClosed:
                 pass
-        tasks: set[asyncio.Task[Any]] = {owner.task for owner in owners if owner.task is not None}
-        tasks.update(step for owner in cleaning if (step := owner.lingering_step) is not None)
-        if tasks:
-            await asyncio.wait(tasks, timeout=timeout)
-        running = [owner for owner in owners if owner.task is not None and not owner.task.done()]
-        return running + [owner for owner in cleaning if owner.lingering_step is not None]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        # Rechecked after every completion: an owner that fails or is cancelled during
+        # the wait leaves a cancelled step cleaning up, which must be joined as well.
+        while pending := _unfinished(tracked):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        return [owner for owner in tracked if _unfinished([owner])]
+
+
+def _unfinished(owners: list[SessionOwner]) -> set[asyncio.Task[Any]]:
+    """The owner tasks and cancelled-step cleanups of ``owners`` still running."""
+    tasks: set[asyncio.Task[Any]] = set()
+    for owner in owners:
+        if owner.task is not None and not owner.task.done():
+            tasks.add(owner.task)
+        if (step := owner.lingering_step) is not None:
+            tasks.add(step)
+    return tasks

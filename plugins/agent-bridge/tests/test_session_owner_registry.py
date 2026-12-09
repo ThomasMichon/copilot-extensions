@@ -264,6 +264,53 @@ async def test_shutdown_joins_a_cancelled_step_still_cleaning_up() -> None:
     assert owner.lingering_step is None
 
 
+@pytest.mark.asyncio
+async def test_shutdown_joins_a_cleanup_that_starts_during_its_wait() -> None:
+    effect_gate, cleanup_gate = asyncio.Event(), asyncio.Event()
+    entered, cleaning = asyncio.Event(), asyncio.Event()
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: Any) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), gens=Generations(), to_event=broken)
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await cleanup_gate.wait()
+            raise
+
+    registry = registry_of(Script(start=launch, submit=submit), at_rest=never_at_rest)
+    await registry.call("a", Command(K.START))
+    owner = registry.peek("a")
+    assert owner is not None
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+    await entered.wait()
+    shutdown = asyncio.create_task(registry.shutdown(timeout=5))
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    effect_gate.set()  # the owner fails while shutdown waits, leaving the Submit cleaning up
+    with pytest.raises(OwnerGone):
+        await caller
+    await cleaning.wait()
+    await asyncio.wait({task_of(owner)})
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not shutdown.done()
+
+    cleanup_gate.set()
+    assert await asyncio.wait_for(shutdown, 5) == []
+    assert owner.lingering_step is None
+
+
 def test_the_registry_belongs_to_one_loop() -> None:
     registry = registry_of(Script())
 
