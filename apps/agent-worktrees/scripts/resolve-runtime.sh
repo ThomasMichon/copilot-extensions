@@ -20,9 +20,123 @@
 #
 # Application slots contain a physical .venv; historical direct-slot
 # environments remain supported, including Windows slots under git-bash.
+#
+# AW_FENCED is empty unless a footprint migration's copy-window fence outlasted
+# the bounded wait below; it then names that migration and AW_PY is empty on
+# purpose. A caller that would treat an empty AW_PY as a missing install
+# (self-provisioning, a PATH-python fallback) must exit 75 instead.
 AW_PY=""
+AW_FENCED=""
 _aw_trace_buffer=""
 _awr="${AGENT_RT_ROOT:-$HOME/.agent-worktrees}"
+
+# footprint-follow: 1
+# After `worktree-manager footprint migrate` switches footprints, live sessions
+# keep sourcing this resolver with the outgoing root. Once the migration has
+# published its follow record (suite footprint-migration/selected.json), the
+# install-footprint selector alone picks the side: resolve the selected
+# footprint's slot; its code reads and writes the selected state roots, so
+# sessions need no restart. The record is published before the selector is
+# committed, and the migration's fence holds callers (up to 60s) from before the
+# copy until the selector is settled; if it is still up, nothing resolves
+# (callers no-op) rather than write a side the copy already read.
+# AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
+_aw_fence_active() {
+  [ -f "$_aw_fdir/fence" ] || return 0
+  _aw_fpid=""; _aw_fexp=""; _aw_fid=""; _aw_fextra=""
+  { read -r _aw_fpid _aw_fexp _aw_fid _aw_fextra; } < "$_aw_fdir/fence" 2>/dev/null || true
+  case "$_aw_fpid" in ''|*[!0-9]*) return 0 ;; esac
+  case "$_aw_fexp" in ''|*[!0-9]*) return 0 ;; esac
+  [ -n "$_aw_fid" ] && [ -z "$_aw_fextra" ] || return 0
+  [ "$(date +%s 2>/dev/null || echo 0)" -lt "$_aw_fexp" ] || return 0
+  # The migration's own children (its lifecycle verbs) are never fenced.
+  [ "${COPILOT_FOOTPRINT_FENCE_OWNER:-}" != "$_aw_fid" ] || return 0
+  kill -0 "$_aw_fpid" 2>/dev/null || [ -d "/proc/$_aw_fpid" ] || return 0
+  printf '%s' "$_aw_fid"
+}
+
+_aw_follow_selector() {
+  if [ ! -e "$_aw_suite/install-footprint" ]; then printf legacy; return 0; fi
+  _aw_fsel=$(cat "$_aw_suite/install-footprint" 2>/dev/null) || return 0
+  _aw_cr=$(printf '\r')
+  case "$_aw_fsel" in
+    new|"new$_aw_cr") printf new ;;
+    legacy|"legacy$_aw_cr") printf legacy ;;
+  esac
+}
+
+# selected.json is written by footprint_follow.write_selected (indent=2).
+_aw_follow_record() {
+  grep -q '^  "schema": "copilot-extensions.footprint-follow",$' "$_aw_fdir/selected.json" \
+    2>/dev/null
+}
+
+# This shell's start in the migration census's units (Linux /proc stat field
+# 22), or '-' when unknown. Never `set --`: this file is sourced.
+_aw_process_started() {
+  _aw_pstat=""
+  [ "$(uname -s 2>/dev/null)" = Linux ] && _aw_pstat=$(cat "/proc/$$/stat" 2>/dev/null)
+  _aw_pstart=$(printf '%s' "${_aw_pstat##*) }" | cut -d ' ' -f 20 2>/dev/null)
+  case "$_aw_pstart" in ''|*[!0-9]*) printf '%s' - ;; *) printf '%s' "$_aw_pstart" ;; esac
+}
+
+_aw_follow_blocked=0
+if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
+  _aw_home="${HOME%/}"
+  _aw_suite="$_aw_home/.copilot-extensions"
+  _aw_fdir="$_aw_suite/footprint-migration"
+  _aw_side=""
+  case "${_awr%/}" in
+    "$_aw_home/.agent-worktrees") _aw_side=legacy ;;
+    "$_aw_suite/apps/agent-worktrees") _aw_side=new ;;
+  esac
+  if [ -n "$_aw_side" ] && [ -d "$_aw_fdir" ]; then
+    _aw_fence_id=$(_aw_fence_active)
+    if [ -n "$_aw_fence_id" ]; then
+      # Registered so the migration's drain does not count this caller as a writer;
+      # bound to the migration and this process incarnation, never a reused PID.
+      { mkdir -p "$_aw_fdir/fence-waiters" &&
+        printf '%s %s\n' "$_aw_fence_id" "$(_aw_process_started)" > "$_aw_fdir/fence-waiters/$$"
+      } 2>/dev/null || true
+      # AGENT_RT_FENCE_WAIT may only shorten the 60s hold (diagnostics, tests).
+      _aw_fence_wait=60
+      case "${AGENT_RT_FENCE_WAIT:-}" in
+        ''|*[!0-9]*) ;;
+        *) [ "$AGENT_RT_FENCE_WAIT" -lt 60 ] 2>/dev/null && _aw_fence_wait=$AGENT_RT_FENCE_WAIT ;;
+      esac
+      _aw_fence_deadline=$(( $(date +%s 2>/dev/null || echo 0) + _aw_fence_wait ))
+      while [ -n "$_aw_fence_id" ] &&
+            [ "$(date +%s 2>/dev/null || echo 0)" -lt "$_aw_fence_deadline" ]; do
+        sleep 0.25 2>/dev/null || sleep 1
+        _aw_fence_id=$(_aw_fence_active)
+      done
+      rm -f "$_aw_fdir/fence-waiters/$$" 2>/dev/null || true
+      if [ -n "$_aw_fence_id" ]; then
+        printf '%s\n' "footprint migration $_aw_fence_id is copying state; retry shortly" >&2
+        _aw_follow_blocked=1
+        AW_FENCED="$_aw_fence_id"
+      fi
+    fi
+    _aw_fsel=$(_aw_follow_selector)
+    # A failed rollback that left the selector unreadable holds callers until it is repaired.
+    if [ -z "$_aw_fsel" ] && [ "$_aw_follow_blocked" = 0 ] && [ -e "$_aw_fdir/recovery" ]; then
+      _aw_rid=""
+      { read -r _aw_rid; } < "$_aw_fdir/recovery" 2>/dev/null || true
+      _aw_rid=$(printf '%s' "$_aw_rid" | tr -d ' \t\r')
+      [ -n "$_aw_rid" ] || _aw_rid="?"
+      printf '%s\n' "footprint migration $_aw_rid left the install-footprint selector unreadable; repair it before retrying" >&2
+      _aw_follow_blocked=1
+      AW_FENCED="$_aw_rid"
+    fi
+    if [ -n "$_aw_fsel" ] && _aw_follow_record; then
+      if [ "$_aw_fsel" = new ] && [ "$_aw_side" = legacy ]; then
+        _awr="$_aw_suite/apps/agent-worktrees"
+      elif [ "$_aw_fsel" = legacy ] && [ "$_aw_side" = new ]; then
+        _awr="$_aw_home/.agent-worktrees"
+      fi
+    fi
+  fi
+fi
 _awv=""
 _aw_trace_source=""
 _aw_trace_version=""
@@ -202,7 +316,7 @@ _aw_version_key() {
 
 # Tier 1: the `current-version` marker (source of truth; atomically written).
 _aw_boot_trace resolver-marker-start resolver current-version
-[ -f "$_awr/current-version" ] && _awv=$(tr -d ' \t\r\n' < "$_awr/current-version" 2>/dev/null)
+[ "$_aw_follow_blocked" = 0 ] && [ -f "$_awr/current-version" ] && _awv=$(tr -d ' \t\r\n' < "$_awr/current-version" 2>/dev/null)
 if [ -n "$_awv" ]; then _aw_try_slot "$_awv" || true; fi
 if [ -n "$AW_PY" ]; then
   _aw_trace_source="current-version"
@@ -215,7 +329,7 @@ fi
 # Tier 2: marker absent/stale -> the last version the installer activated
 # (`last-known-good`), preferred over a newest-slot guess. Read only here, so the
 # common tier-1 path pays nothing.
-if [ -z "$AW_PY" ] && [ -f "$_awr/last-known-good" ]; then
+if [ -z "$AW_PY" ] && [ "$_aw_follow_blocked" = 0 ] && [ -f "$_awr/last-known-good" ]; then
   _aw_boot_trace resolver-marker-start resolver last-known-good
   _awlkg=$(tr -d ' \t\r\n' < "$_awr/last-known-good" 2>/dev/null)
   _aw_try_slot "$_awlkg" || true
@@ -229,7 +343,7 @@ if [ -z "$AW_PY" ] && [ -f "$_awr/last-known-good" ]; then
 fi
 
 # Tier 3: true first-run -> newest complete installed slot.
-if [ -z "$AW_PY" ]; then
+if [ -z "$AW_PY" ] && [ "$_aw_follow_blocked" = 0 ]; then
   _aw_source_present=0
   _aw_qualified_kind=source
   for _slot in "$_awr"/versions/*; do
@@ -270,11 +384,13 @@ if [ "${AGENT_RT_RESOLVE_TRACE_MODE:-}" = ready ] &&
   fi
 fi
 unset _awr _awv _awlkg _sub _slot _aw_environment _aw_source_present _aw_qualified_kind _aw_trace_source _aw_trace_version \
-  _aw_trace_buffer \
+  _aw_trace_buffer _aw_follow_blocked _aw_home _aw_suite _aw_fdir _aw_side _aw_fence_id \
+  _aw_fence_wait _aw_fence_deadline _aw_fsel _aw_rid _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
   _aw_bt_raw _aw_bt_plugin _aw_bt_extra _aw_bt_log_path _aw_bt_log_dir \
   _aw_bt_line _aw_bt_iso _aw_phase _aw_now_ms _aw_emitter \
   _aw_resolution_source _aw_result _aw_version _aw_dispatch_path \
   2>/dev/null || true
 unset -f _aw_marker_valid _aw_try_slot _aw_version_key \
+  _aw_fence_active _aw_follow_selector _aw_follow_record _aw_process_started \
   _aw_boot_trace_ms _aw_boot_trace_iso _aw_boot_trace_log _aw_boot_trace \
   2>/dev/null || true

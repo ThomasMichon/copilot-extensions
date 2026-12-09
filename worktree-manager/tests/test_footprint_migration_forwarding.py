@@ -1,0 +1,310 @@
+"""footprint migrate forwards the outgoing resolvers live sessions call by path."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _footprint_migration_fixtures import (
+    FakeSteps,
+    isolate_home,
+    legacy_profile,
+    run,
+    selector,
+)
+
+from worktree_manager import footprint_follow as follow
+from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_forwarding as forwarding
+from worktree_manager import footprint_migration_processes as processes
+
+VERSION = "9.9.9"
+OLD = {"resolve-runtime.ps1": b"# legacy resolver\r\n$AwPy = $null\r\n",
+       "resolve-runtime.sh": b"#!/bin/sh\n# legacy resolver\n"}
+NEW = {"resolve-runtime.ps1": b"# footprint-follow: 1\r\n# new resolver\r\n",
+       "resolve-runtime.sh": b"#!/bin/sh\n# footprint-follow: 1\n# new resolver\n"}
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return isolate_home(tmp_path, monkeypatch)
+
+
+class StagingSteps(FakeSteps):
+    """Reports the staged agent-worktrees version, as the real stage step does."""
+
+    def stage(self, context: migration.Context) -> dict[str, Any]:
+        self.calls.append("stage")
+        return {"status": "staged", "apps": [{"app": "agent-worktrees", "version": VERSION}]}
+
+
+def _bin(home: Path) -> Path:
+    return home / ".agent-worktrees" / "bin"
+
+
+def _legacy_resolvers(home: Path, contents: dict[str, bytes] = OLD) -> None:
+    _bin(home).mkdir(parents=True, exist_ok=True)
+    for name, data in contents.items():
+        (_bin(home) / name).write_bytes(data)
+    if os.name != "nt":
+        os.chmod(_bin(home) / "resolve-runtime.sh", 0o755)
+
+
+def _staged_slot(home: Path, version: str = VERSION) -> Path:
+    slot = home / ".copilot-extensions" / "apps" / "agent-worktrees" / "versions" / version
+    site = "Lib/site-packages" if os.name == "nt" else f"lib/python3.{sys.version_info[1]}/site-packages"
+    scripts = slot / ".venv" / site / "agent_worktrees" / "_runtime_assets" / "scripts"
+    scripts.mkdir(parents=True)
+    for name, data in NEW.items():
+        (scripts / name).write_bytes(data)
+    return scripts
+
+
+def _current(home: Path) -> dict[str, bytes]:
+    return {name: (_bin(home) / name).read_bytes() for name in OLD}
+
+
+def _step(result: dict[str, Any], name: str) -> dict[str, Any]:
+    return next(step for step in result["steps"] if step["step"] == name)
+
+
+def test_apply_forwards_legacy_resolvers_before_the_fence(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    seen: list[dict[str, bytes]] = []
+
+    def enumerate_processes() -> list[processes.ProcessInfo]:
+        if follow.fence_active(home):
+            seen.append(_current(home))
+        return []
+
+    plan = migration.plan(home, StagingSteps(home), enumerator=enumerate_processes)
+    assert [entry["followAware"] for entry in plan["forwarding"]] == [False, False]
+
+    result = run(migration.apply, home, StagingSteps(home), enumerator=enumerate_processes)
+
+    assert result["outcome"] == "applied", result
+    # Fenced callers already run the follow-aware resolver: it waits at the fence.
+    assert seen and all(current == NEW for current in seen)
+    assert _current(home) == NEW
+    assert _step(result, "forward")["result"]["forwarded"] == list(OLD)
+    folder = home / ".copilot-extensions" / "footprint-migration" / result["migrationId"]
+    record = forwarding.read_record(folder)
+    assert record is not None
+    for entry in record["entries"]:
+        assert Path(entry["backup"]).read_bytes() == OLD[entry["name"]]
+    if os.name != "nt":
+        assert stat.S_IMODE((_bin(home) / "resolve-runtime.sh").stat().st_mode) == 0o755
+    assert "unforward" not in result
+    assert forwarding.problems(home) == []
+
+
+def test_follow_aware_resolvers_are_left_alone(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home, NEW)
+
+    result = run(migration.apply, home, StagingSteps(home))
+
+    assert result["outcome"] == "applied", result
+    entries = _step(result, "forward")["result"]["entries"]
+    assert [entry["status"] for entry in entries] == ["already-follow-aware"] * 2
+    assert _current(home) == NEW
+
+
+def test_a_profile_without_legacy_resolvers_forwards_nothing(home: Path) -> None:
+    legacy_profile(home)
+
+    result = run(migration.apply, home, StagingSteps(home))
+
+    assert result["outcome"] == "applied", result
+    assert [entry["status"] for entry in _step(result, "forward")["result"]["entries"]] == [
+        "absent", "absent",
+    ]
+    assert not _bin(home).exists()
+
+
+def test_apply_stops_before_the_fence_without_a_follow_aware_source(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    fenced: list[bool] = []
+
+    def enumerate_processes() -> list[processes.ProcessInfo]:
+        fenced.append(follow.fence_active(home))
+        return []
+
+    steps = StagingSteps(home)
+    result = run(migration.apply, home, steps, enumerator=enumerate_processes)
+
+    assert result["outcome"] == "failed", result
+    assert "forwarding-source-missing" in result["error"]
+    assert _current(home) == OLD
+    assert not any(fenced)
+    assert not (home / ".copilot-extensions" / "install-footprint").exists()
+    assert "resume" in steps.calls and "switch" not in steps.calls
+
+
+def test_an_installed_front_door_that_predates_the_fence_blocks_the_migration(
+    home: Path,
+) -> None:
+    # An older front door takes a fenced resolver's empty result for a missing
+    # install and provisions or falls back to a PATH interpreter mid-copy.
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    front = home / ".local" / "bin"
+    front.mkdir(parents=True)
+    shipped = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "bin"
+    for name in ("agent-worktrees", "agent-worktrees.ps1"):
+        (front / name).write_bytes((shipped / name).read_bytes())
+    assert migration.plan(home, StagingSteps(home))["ready"] is True
+
+    (front / "agent-worktrees.ps1").write_bytes(
+        b"$AwPy = & resolve-runtime.ps1\r\nif (-not $AwPy) { install }\r\n")
+    plan = migration.plan(home, StagingSteps(home))
+    refusal = next(r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware")
+    assert refusal["paths"] == [str(front / "agent-worktrees.ps1")]
+    steps = StagingSteps(home)
+    result = run(migration.apply, home, steps)
+    assert result["outcome"] == "refused", result
+    assert _current(home) == OLD and steps.calls == ["preflight"]
+    assert not follow.fence_active(home)
+
+
+def test_a_reverted_switch_restores_the_original_resolvers(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    steps = StagingSteps(home, problems=({"reason": "launcher-missing"},))
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert selector(home) == "legacy\n"
+    assert _current(home) == OLD
+    assert [entry["status"] for entry in result["unforward"]] == ["restored"] * 2
+
+
+def test_a_drain_stop_restores_the_original_resolvers(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    holder = processes.ProcessInfo(
+        pid=4242, parent=1,
+        exe=str(home / ".agent-dispatch" / "versions" / "0.1.0" / "python.exe"),
+        cmdline="python.exe -m agent_dispatch",
+    )
+
+    result = run(migration.apply, home, StagingSteps(home), enumerator=lambda: [holder])
+
+    assert result["outcome"] == "stopped-before-copy", result
+    assert _current(home) == OLD
+
+
+def test_a_kept_switch_keeps_forwarding(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    steps = StagingSteps(
+        home, problems=({"reason": "launcher-missing"},),
+        unswitch_error=RuntimeError("service would not stop"),
+    )
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert selector(home) == "new\n"
+    assert _current(home) == NEW
+    assert "unforward" not in result
+
+
+def test_verify_fails_while_a_legacy_resolver_ignores_the_move(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+
+    def rewrite() -> None:
+        # An installer republishes a resolver that predates follow-the-move.
+        (_bin(home) / "resolve-runtime.sh").write_bytes(OLD["resolve-runtime.sh"])
+
+    result = run(migration.apply, home, StagingSteps(home, on_switch=rewrite))
+
+    assert result["outcome"] == "failed", result
+    assert "legacy-entry-not-forwarded" in result["error"]
+    assert selector(home) == "legacy\n"
+    statuses = {entry["name"]: entry["status"] for entry in result["unforward"]}
+    assert statuses == {"resolve-runtime.ps1": "restored", "resolve-runtime.sh": "original"}
+
+
+def test_rollback_restores_the_original_resolvers(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    assert run(migration.apply, home, StagingSteps(home))["outcome"] == "applied"
+
+    result = run(migration.rollback, home, StagingSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert selector(home) == "legacy\n"
+    assert _current(home) == OLD
+    assert [entry["status"] for entry in result["unforward"]] == ["restored"] * 2
+
+
+def test_rollback_never_overwrites_a_resolver_changed_since_forwarding(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    assert run(migration.apply, home, StagingSteps(home))["outcome"] == "applied"
+    update = b"# footprint-follow: 1\r\n# newer installer\r\n"
+    (_bin(home) / "resolve-runtime.ps1").write_bytes(update)
+
+    result = run(migration.rollback, home, StagingSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert (_bin(home) / "resolve-runtime.ps1").read_bytes() == update
+    assert (_bin(home) / "resolve-runtime.sh").read_bytes() == OLD["resolve-runtime.sh"]
+    statuses = {entry["name"]: entry["status"] for entry in result["unforward"]}
+    assert statuses == {
+        "resolve-runtime.ps1": "changed-since-forwarded", "resolve-runtime.sh": "restored",
+    }
+
+
+def test_rollback_forwards_a_resolver_an_installer_downgraded(home: Path) -> None:
+    legacy_profile(home)
+    _staged_slot(home)
+    assert run(migration.apply, home, StagingSteps(home))["outcome"] == "applied"
+    (home / ".copilot-extensions" / "apps" / "agent-worktrees" / "current-version").write_text(
+        VERSION + "\n", encoding="utf-8",
+    )
+    _legacy_resolvers(home)
+    fenced: list[dict[str, bytes]] = []
+
+    def enumerate_processes() -> list[processes.ProcessInfo]:
+        if follow.fence_active(home):
+            fenced.append(_current(home))
+        return []
+
+    result = run(migration.rollback, home, StagingSteps(home), enumerator=enumerate_processes)
+
+    assert result["outcome"] == "rolled-back", result
+    assert fenced and all(current == NEW for current in fenced)
+    assert _current(home) == OLD
+
+
+def test_restore_reports_a_tampered_backup_and_keeps_going(home: Path, tmp_path: Path) -> None:
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    folder = tmp_path / "migration"
+    forwarding.forward(home, folder, VERSION)
+    record = json.loads((folder / forwarding.RECORD).read_text(encoding="utf-8"))
+    Path(record["entries"][0]["backup"]).write_bytes(b"tampered\n")
+
+    statuses = [entry["status"] for entry in forwarding.restore([folder])]
+
+    assert statuses == ["backup-changed", "restored"]
+    assert (_bin(home) / "resolve-runtime.ps1").read_bytes() == NEW["resolve-runtime.ps1"]
+    assert (_bin(home) / "resolve-runtime.sh").read_bytes() == OLD["resolve-runtime.sh"]

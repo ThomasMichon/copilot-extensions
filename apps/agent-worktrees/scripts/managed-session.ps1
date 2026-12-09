@@ -31,7 +31,10 @@ function Get-ManagedWorktreesPython {
         $previousRoot = $env:AGENT_RT_ROOT
         try {
             $env:AGENT_RT_ROOT = $runtimeRoot
+            $AwFenced = $null
             . $resolver -TraceMode read-only
+            # A migration fence outlasted the wait: never fall back to PATH python.
+            if ($AwFenced) { return $null }
             $python = $AwPy
         } finally {
             if ($null -eq $previousRoot) { Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue }

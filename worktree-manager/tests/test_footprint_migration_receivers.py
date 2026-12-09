@@ -27,6 +27,7 @@ from _footprint_migration_fixtures import (
 )
 
 from worktree_manager import application_footprints
+from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_detach as detaching
 from worktree_manager import footprint_migration_processes as processes
@@ -123,6 +124,8 @@ class World:
         self.environments: list[Mapping[str, str]] = []
         self.retired: list[Path] = []
         self.outcomes: list[str] = []
+        self.monitor_method = "shutdown"
+        self.monitored: list[tuple[list[Path], list[int]]] = []
         self._next = 70000
         self.python = str(home.parent / "uv" / "python" / "python.exe")
 
@@ -143,6 +146,13 @@ class World:
         elif app == "worktree-manager":
             exe = str(root / "versions" / "1.0" / "Scripts" / "python.exe")
             cmdline = f'"{exe}" -m worktree_manager mux-daemon run'
+        elif app == "agent-worktrees":
+            exe = self.python
+            launcher = root / "versions" / "1.0" / ".runtime-bootstrap" / "runtime_launcher.py"
+            cmdline = (
+                f'"{self.python}" -I -S -B {launcher} -m agent_worktrees status-monitor '
+                "--passive --control-port 1"
+            )
         else:
             exe = self.python
             cmdline = (
@@ -201,11 +211,28 @@ class World:
         self.outcomes.append(outcome["outcome"])
         return outcome
 
+    def monitor(
+        self, roots: Sequence[Path], holders: Sequence[ProcessInfo], grace: float,
+    ) -> list[dict[str, Any]]:
+        # The status monitor's control-surface retirement; ``monitor_method`` names
+        # how it ends: "shutdown" exits, anything else leaves it running.
+        self.monitored.append(([*roots], [process.pid for process in holders]))
+        records = []
+        for process in holders:
+            exited = self.monitor_method == "shutdown"
+            if exited:
+                self.running = {
+                    app: found for app, found in self.running.items() if found.pid != process.pid
+                }
+            records.append({"pid": process.pid, "method": self.monitor_method, "exited": exited})
+        return records
+
     def steps(
         self, footprints: FakeFootprints, footprint: Path | None = None,
     ) -> receivers.ReceiverSteps:
         return receivers.ReceiverSteps(
             footprint=footprint, footprints=footprints, runner=self.runner, retire=self.retire,
+            monitor=self.monitor,
         )
 
 
@@ -316,6 +343,81 @@ def test_quiesce_stops_in_reverse_order_and_accepts_a_stopped_vault(home: Path) 
     switched = next(step["result"] for step in applied["steps"] if step["step"] == "switch")
     assert switched["started"] == ["agent-vault", "agent-dispatch"]
     assert any("agent-vault unlock" in note for note in switched["notes"])
+
+
+MONITORED = {**DISPATCH, "agent-worktrees": ("1.0", ("agent-worktrees",))}
+
+
+def monitor_profile(home: Path) -> World:
+    dispatch_profile(home)
+    write(home / ".agent-worktrees" / "current-version", "1.0\n")
+    install_launcher(home, "agent-worktrees", "legacy agent-worktrees\n")
+    world = World(home)
+    world.start("agent-worktrees", "legacy")
+    world.start("agent-dispatch", "legacy")
+    return world
+
+
+def test_quiesce_retires_the_status_monitor_and_switch_restarts_the_selected_one(
+    home: Path,
+) -> None:
+    world = monitor_profile(home)
+    monitor = world.running["agent-worktrees"].pid
+    footprints = FakeFootprints(home, MONITORED)
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert applied["outcome"] == "applied", applied
+    assert world.monitored == [([
+        home / ".agent-worktrees", home / ".copilot-extensions" / "apps" / "agent-worktrees",
+    ], [monitor])]
+    assert world.verbs == [
+        ("agent-dispatch", ("_stop-coordinator",), "legacy"),
+        ("agent-dispatch", ("_ensure-coordinator",), "new"),
+        ("agent-worktrees", ("status-monitor-restart",), "new"),
+    ]
+    assert world.side("agent-worktrees") == "new"
+    quiesced = next(step["result"] for step in applied["steps"] if step["step"] == "quiesce")
+    assert quiesced["stopped"] == ["agent-worktrees", "agent-dispatch"]
+    assert quiesced["retired"] == [{"pid": monitor, "method": "shutdown", "exited": True}]
+    assert quiesced["waitingFor"] == []
+
+
+@pytest.mark.parametrize("method", ["terminated", "identity-mismatch"])
+def test_a_status_monitor_that_outlives_retirement_stops_the_migration_before_copy(
+    home: Path, method: str,
+) -> None:
+    # A refused termination, or a PID that now names another process, leaves the
+    # holder unretired: the migration stops rather than copy under a live writer.
+    world = monitor_profile(home)
+    world.monitor_method = method
+    footprints = FakeFootprints(home, MONITORED)
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert "agent-worktrees did not retire" in result["error"]
+    # The monitor was retired first, so nothing else stopped; resume restarts the rest.
+    assert ("agent-dispatch", ("_stop-coordinator",), "legacy") not in world.verbs
+    assert world.side("agent-dispatch") == "legacy"
+    assert migration.read_selector(home) == "legacy"
+    assert not (home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml").exists()
+
+
+def test_an_unidentifiable_status_monitor_is_left_for_the_drain(home: Path) -> None:
+    world = monitor_profile(home)
+    world.monitor_method = "identity-unavailable"
+    monitor = world.running["agent-worktrees"].pid
+    footprints = FakeFootprints(home, MONITORED)
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "stopped-before-copy", result
+    quiesced = next(step["result"] for step in result["steps"] if step["step"] == "quiesce")
+    assert [holder["pid"] for holder in quiesced["waitingFor"]] == [monitor]
+    assert [holder["pid"] for holder in result["holders"]] == [monitor]
+    assert migration.read_selector(home) == "legacy"
+    assert world.side("agent-dispatch") == "legacy"
 
 
 def test_a_failed_stop_restarts_what_quiesce_stopped_and_copies_nothing(home: Path) -> None:
@@ -670,6 +772,16 @@ def test_an_unreadable_selector_after_the_revert_holds_maintenance_and_services(
     assert held["marker"] in recovery and "agent-dispatch _ensure-coordinator" in recovery
     advice = detaching.summarize(result, None)["advice"]
     assert advice == [recovery]
+    # The fence ended with the migration; its recovery hold keeps writers pinned
+    # to either footprint out until the selector is repaired.
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    assert not follow.fence_active(home)
+    assert "recoveryHoldError" not in result
+    assert str(follow.recovery_path(home)) in recovery
+    with pytest.raises(follow.FenceRefused, match="selector unreadable"):
+        follow.admit(home, timeout=0)
+    write(path, "legacy\n")
+    follow.admit(home, timeout=0)
 
 
 def test_a_failed_state_comparison_after_the_unswitch_keeps_the_incoming_footprint(
@@ -1068,8 +1180,11 @@ def process(cmdline: str, exe: str = "python.exe", pid: int = 4242) -> ProcessIn
     ("python.exe", '"python.exe" -m worktree_manager --project odsp-web', "picker"),
     ("python.exe", '"python.exe" -m agent_worktrees list --json --current --stream --follow',
      "picker-streamer"),
-    ("python.exe", r'"python.exe" C:\h\.agent-worktrees\runtime_launcher.py agent_worktrees '
-     "status-monitor --passive", "status-monitor"),
+    ("python.exe", r'"python.exe" -I -S -B C:\h\.agent-worktrees\versions\1.0.0'
+     r"\.runtime-bootstrap\runtime_launcher.py -m agent_worktrees status-monitor --passive "
+     "--control-port 1", "agent-worktrees"),
+    (r"C:\h\.local\bin\agent-worktrees.exe", r'"C:\h\.local\bin\agent-worktrees.exe" '
+     "status-monitor --passive", "agent-worktrees"),
     ("python.exe", '"python.exe" -m agent_bridge carrier --session one', "bridge-carrier"),
     ("python.exe", '"python.exe" -B -c "import runpy;runpy.run_module(\'agent_bridge\')" start',
      "bridge-daemon"),
@@ -1082,10 +1197,32 @@ def test_classify_names_the_receiver_or_operator_step(
 
     if record["class"] == "service":
         assert record["app"] == expected
-        assert record["stop"][0] == expected
+        assert record["start"][0] == expected
+        # A service without a stop verb is retired by the Manager instead.
+        assert record.get("stop", [expected])[0] == expected
+        assert "stop" in record or record["retire"]
     else:
         assert record["class"] == expected
         assert record["advice"]
+
+
+@pytest.mark.parametrize("verb", [
+    "status-monitor-restart", "status-monitor-cleanup", "status-monitor-reap-stale",
+])
+def test_status_monitor_helpers_are_not_the_monitor_service(verb: str) -> None:
+    cmdline = f'"python.exe" -m agent_worktrees {verb} --json'
+
+    assert services.service_for(process(cmdline)) is None
+
+
+@pytest.mark.parametrize("cmdline", [
+    '"python.exe" -m agent_worktrees run -- python -m agent_worktrees status-monitor --passive',
+    r'"C:\h\.local\bin\agent-worktrees.exe" run -- agent-worktrees status-monitor --passive',
+    '"python.exe" -m agent_dispatch run status-monitor',
+])
+def test_a_program_that_only_names_the_status_monitor_is_not_it(cmdline: str) -> None:
+    # Retiring a wrapper by the monitor's receiver would terminate another program.
+    assert services.service_for(process(cmdline)) is None
 
 
 def test_a_bridge_daemon_holds_state_only_where_its_root_records_it(tmp_path: Path) -> None:

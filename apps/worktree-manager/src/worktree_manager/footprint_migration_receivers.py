@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from . import footprint_migration_monitor as monitors
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
@@ -47,6 +48,7 @@ _TIMED_OUT, _UNLAUNCHABLE = 124, 127
 
 Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
 Retire = Callable[[Path], dict[str, Any]]
+Monitor = Callable[[Sequence[Path], Sequence[processes.ProcessInfo], float], list[dict[str, Any]]]
 
 
 class StepFailed(RuntimeError):
@@ -235,15 +237,19 @@ class ReceiverSteps:
         self, *, footprint: Path | None = None, footprints: Footprints | None = None,
         runner: Runner = run_logged, retire: Retire = retire_other,
         service_timeout: float = SERVICE_TIMEOUT_S, stage_deadline: float = STAGE_DEADLINE_S,
+        monitor: Monitor = monitors.retire, monitor_grace: float = monitors.GRACE_S,
     ) -> None:
         self.footprint = footprint
         self.footprints: Footprints = footprints or RealFootprints()
         self.runner = runner
         self.retire = retire
+        self.monitor = monitor
+        self.monitor_grace = monitor_grace
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
         self.stopped: list[str] = []
+        self.retired: list[dict[str, Any]] = []
         # Services an earlier kept failure left down; a rollback's switch, and a keep
         # after it, start them beside the ones quiesce stopped.
         self.owed: list[str] = []
@@ -337,13 +343,28 @@ class ReceiverSteps:
             self.service_timeout, log,
         )
 
-    def _stop(self, context: Context, apps: Sequence[str]) -> list[str]:
-        """Stop ``apps`` in reverse start order; a failure keeps the confirmed stops in its partial."""
+    def _stop(
+        self, context: Context, apps: Sequence[str],
+        holders: Mapping[str, Sequence[processes.ProcessInfo]],
+    ) -> list[str]:
+        """Stop ``apps`` in reverse start order; a failure keeps the confirmed stops in its partial.
+
+        An application without a stop verb (the status monitor) is retired here
+        through ``holders``; one the monitor could not identify is left for the drain.
+        """
         done: list[str] = []
         order = [service.app for service in services.SERVICES]
         for app in sorted(set(apps), key=order.index, reverse=True):
+            verb = services.service(app).stop
             try:
-                code = self._verb(context, app, services.service(app).stop)
+                if not verb:
+                    self._retire_holders(context, app, holders.get(app, ()))
+                    done.append(app)
+                    continue
+                code = self._verb(context, app, verb)
+            except StepFailed as error:
+                error.partial["stopped"] = list(done)
+                raise
             except Exception as error:  # noqa: BLE001 - the stops already confirmed must survive
                 failure = f"{app} stop failed: {_failure(error)}"
                 raise StepFailed([failure], {"stopped": list(done)}) from error
@@ -351,6 +372,19 @@ class ReceiverSteps:
                 raise StepFailed([f"{app} stop exited {code}"], {"stopped": list(done)})
             done.append(app)
         return done
+
+    def _retire_holders(
+        self, context: Context, app: str, holders: Sequence[processes.ProcessInfo],
+    ) -> None:
+        roots = [context.home / f".{app}", states.suite_root(context.home) / "apps" / app]
+        records = self.monitor(roots, list(holders), self.monitor_grace)
+        self.retired.extend(records)
+        running = [
+            str(record["pid"]) for record in records
+            if not record["exited"] and record["method"] != "identity-unavailable"
+        ]
+        if running:
+            raise StepFailed([f"{app} did not retire: {', '.join(running)}"], {})
 
     def _attempt_start(self, context: Context, apps: Sequence[str]) -> tuple[list[str], list[str]]:
         """Start every app, continuing past failures: ``(started, failures)``."""
@@ -370,9 +404,11 @@ class ReceiverSteps:
             done.append(app)
         return done, failures
 
-    def _running(self, context: Context, roots: list[Path]) -> list[str]:
+    def _running(
+        self, context: Context, roots: list[Path],
+    ) -> dict[str, list[processes.ProcessInfo]]:
         found = processes.census(roots, **context.census_options(incoming=True))
-        return list(services.services(found.holders))
+        return services.services(found.holders)
 
     def _incoming_roots(self, context: Context) -> list[Path]:
         return context.census_roots(incoming=True)
@@ -409,20 +445,44 @@ class ReceiverSteps:
 
     def quiesce(self, context: Context) -> dict[str, Any]:
         found = processes.census(context.census_roots(), **context.census_options())
-        running = list(services.services(found.holders))
+        holders = services.services(found.holders)
+        running = list(holders)
         # Recorded before each verb runs, so a failure still restarts what stopped.
         self.stopped = running
+        self.retired = []
         waiting = [
             services.classify(process) for process in found.holders
             if services.service_for(process) is None
         ]
         try:
-            stopped = self._stop(context, running)
+            stopped = self._stop(context, running, holders)
         except StepFailed as error:
             done = error.partial["stopped"]
-            error.partial.update({"waitingFor": waiting, "notes": self._notes(done)})
+            error.partial.update({
+                "waitingFor": [*waiting, *self._unretired(holders)], "notes": self._notes(done),
+            })
+            if self.retired:
+                error.partial["retired"] = list(self.retired)
             raise
-        return {"stopped": stopped, "waitingFor": waiting, "notes": self._notes(stopped)}
+        result: dict[str, Any] = {
+            "stopped": stopped, "waitingFor": [*waiting, *self._unretired(holders)],
+            "notes": self._notes(stopped),
+        }
+        if self.retired:
+            result["retired"] = list(self.retired)
+        return result
+
+    def _unretired(
+        self, holders: Mapping[str, Sequence[processes.ProcessInfo]],
+    ) -> list[dict[str, Any]]:
+        """Holders the monitor could not identify: the drain waits for them."""
+        skipped = {
+            record["pid"] for record in self.retired if record["method"] == "identity-unavailable"
+        }
+        return [
+            services.classify(process) for found in holders.values() for process in found
+            if process.pid in skipped
+        ]
 
     def switch(self, context: Context) -> dict[str, Any]:
         home = context.home
@@ -508,8 +568,9 @@ class ReceiverSteps:
             return {"status": "nothing-switched"}
         home = context.home
         # Activation may itself start services, so stop every incoming one found running.
-        running = set(self.started) | set(self._running(context, self._incoming_roots(context)))
-        result: dict[str, Any] = {"stopped": self._stop(context, sorted(running))}
+        incoming = self._running(context, self._incoming_roots(context))
+        running = set(self.started) | set(incoming)
+        result: dict[str, Any] = {"stopped": self._stop(context, sorted(running), incoming)}
         # A stop is acknowledged before its server exits: nothing moves back to the
         # outgoing side, nor is its state compared, while an incoming writer remains.
         found = processes.drain(
@@ -525,9 +586,9 @@ class ReceiverSteps:
         if record is None:
             raise RuntimeError(f"launcher snapshot is missing: {folder}")
         # Recorded first, so keeping the incoming side can put its launchers back.
-        incoming = states.migration_dir(home, context.migration_id) / "launchers-incoming"
-        services.snapshot(home, record["commands"], incoming)
-        self.incoming_snapshot = incoming
+        incoming_dir = states.migration_dir(home, context.migration_id) / "launchers-incoming"
+        services.snapshot(home, record["commands"], incoming_dir)
+        self.incoming_snapshot = incoming_dir
         result["launchers"] = services.restore(home, record, folder)
         self.activated = False
         return result

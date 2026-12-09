@@ -121,8 +121,44 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
         for wdir in wt_dirs:
             yml = wdir / f"{name}.yaml"
             if yml.is_file():
-                return name, yml
+                followed = _follow(home, yml, project=True)
+                return (name, followed) if followed is not None and followed.is_file() else None
     return None
+
+
+def _follow(home: Path, path: Path, *, project: bool = False) -> Path | None:
+    """footprint-follow: 1 -- ``path`` on the selected footprint; ``None`` while fenced.
+
+    After ``worktree-manager footprint migrate`` the outgoing roots are never
+    written again, so counters and stamps land where the selected code reads.
+    """
+    runtime = _hook_runtime()
+    if runtime is None:
+        return path
+    follow = runtime.follow_project_path if project else runtime.follow_runtime_root
+    return cast(Path | None, follow(home, path))
+
+
+_RUNTIME_MODULE: list[Any] = []
+
+
+def _hook_runtime() -> Any:
+    if not _RUNTIME_MODULE:
+        module = None
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location(
+                "_nudge_hook_runtime", Path(__file__).with_name("hook_runtime.py"))
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = module
+                spec.loader.exec_module(module)
+        except Exception:
+            module = None
+        _RUNTIME_MODULE.append(
+            module if module is not None and hasattr(module, "follow_project_path") else None)
+    return _RUNTIME_MODULE[0]
 
 
 _NOTE_RE = re.compile(r"^\s*status_note_at:\s*(.+?)\s*$", re.MULTILINE)
@@ -370,7 +406,10 @@ def decide(
     # AGENT_HOME when set, matching the publisher; session-state stays on home.
     agent_home = str(env.get("AGENT_HOME") or "").strip()
     state_home = Path(agent_home) if agent_home else home
-    aw = state_home / ".agent-worktrees"
+    followed = _follow(state_home, state_home / ".agent-worktrees")
+    if followed is None:
+        return None
+    aw = followed
     found = (
         (tracking_lookup or _find_tracking_yaml)(cwd, state_home)
         if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)

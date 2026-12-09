@@ -16,12 +16,13 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .footprint_follow import ROOT_SCAFFOLDING
 from .footprint_migration_copy import (
     SQLITE_SIDECARS, classify, copy_file, first_indirect, indirect, move_aside, narrow_to,
     sha256, write_json_private,
@@ -43,8 +44,9 @@ SSH_CARRIERS = ("agent-ssh", "agent-ssh-service")
 SHARED_ROOTS = {"agent-dispatch-service": "agent-dispatch"}
 
 SUITE_OWNED = frozenset({
-    "apps", "registry", "repos", "footprint-migration", "maintenance", "maintenance.json",
-    "install-footprint", "update", "update-driver", "installer-diagnostics", "bin", "logs",
+    "apps", "registry", "repos", "footprint-migration", "footprint-writers", "maintenance",
+    "maintenance.json", "install-footprint", "update", "update-driver", "installer-diagnostics",
+    "bin", "logs",
 })
 WORKTREES_REGISTRY = frozenset({
     "config.yaml", "config.d", "projects.yaml", "repos.yaml", "forks.yaml", "allow-edits.json",
@@ -76,15 +78,8 @@ _EXCLUDED_NAMES = frozenset({
 # its own root's paths, so carrying it across would point one footprint at the
 # other. Excluded only directly under an application root (``StateRoot``); nested
 # names and project roots' files of the same name are ordinary state.
-_ROOT_SCAFFOLDING = frozenset({
-    "snapshots", "payload-dir", "payload-origin", "stamped-version", "running-version.json",
-    "resolve-runtime.ps1", "resolve-runtime.sh", "versioned_runtime.py",
-    "versioned_runtime_leases.py", "versioned_runtime_construction.py",
-    "versioned_runtime_source.py", "versioned_runtime_publication.py",
-    "installation-context.ps1", "installation-context.sh", "guest-environment.ps1",
-    "guest-environment.sh", "json-query.awk", "serve-service.ps1", "supervise-service.ps1",
-    "supervise-service.sh", "service.ps1", "service.sh", "start-agent-bridge.ps1",
-})
+_ROOT_SCAFFOLDING = ROOT_SCAFFOLDING
+
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
     "-locks", "-routing", "-leases", ".migrating",
@@ -567,8 +562,13 @@ def _refuse_indirect_targets(pairs: list[tuple[Path, Path]]) -> None:
         raise RuntimeError(f"destination passes through a symlink or junction: {links[:20]}")
 
 
-def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[str, Any]:
-    """Copy legacy state forward; earlier-cycle files legacy no longer has are quarantined."""
+def copy_forward(
+    home: Path, state: StateMap, journal: dict[str, Any], tick: Callable[[], None] = lambda: None,
+) -> dict[str, Any]:
+    """Copy legacy state forward; earlier-cycle files legacy no longer has are quarantined.
+
+    ``tick`` runs before each file, so the caller can keep its write fence up.
+    """
     folder = migration_dir(home, str(journal["migrationId"]))
     skipped: list[str] = []
     pairs = forward_pairs(state, skipped)
@@ -606,6 +606,7 @@ def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[s
                     move_aside(sidecar, Path(record["movedTo"]).parent / sidecar.name)
                 )
     for index, (entry, (root, source, target)) in enumerate(zip(journal["entries"], pairs)):
+        tick()
         entry.update(copy_file(
             source, target, source_root=root.legacy, target_root=root.new,
             aside=folder / "displaced" / str(index),
@@ -665,6 +666,7 @@ def _root_of(entry: dict[str, Any], side: str) -> Path:
 
 def copy_back(
     home: Path, state: StateMap, applied: dict[str, Any], journal: dict[str, Any],
+    tick: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     """Copy back new-side edits and new files; legacy was never modified by apply."""
     folder = migration_dir(home, str(journal["migrationId"]))
@@ -719,6 +721,7 @@ def copy_back(
     write_journal(home, journal)
     for index, (entry, pair) in enumerate(zip(journal["entries"], pairs)):
         _change, source, target, source_root, target_root, moved = pair
+        tick()
         entry.update(copy_file(
             source, target, source_root=source_root, target_root=target_root,
             aside=folder / "displaced" / str(index), displace_target=moved,
