@@ -52,9 +52,10 @@ import re
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
+from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -64,30 +65,28 @@ from registry_root import resolve_registry_root
 from tool_call_forms import write_targets
 
 _guard_map: ModuleType | None
-_git_invocation: Callable[
-    [str, str, str], tuple[str | None, list[str], list[tuple[str, str]], bool]
-] | None
-_git_subcommand_writes_worktree: Callable[[str], bool] | None
-_anchor_evaluate: Callable[
-    [str, dict[str, Any], str, list[dict[str, str]]], dict[str, str] | None
-] | None
-literal_write_targets: Callable[[str, str], list[str]] | None
 
 try:
     import guarded_anchor_map as _guard_map
 except (ImportError, OSError, SyntaxError):
     _guard_map = None
 
-try:
-    from anchor_write_guard import (
-        _git_invocation, _git_subcommand_writes_worktree, evaluate as _anchor_evaluate,
-    )
-    from anchor_shell_parser import literal_write_targets
-except (ImportError, OSError, SyntaxError):
-    _git_invocation = None
-    _git_subcommand_writes_worktree = None
-    _anchor_evaluate = None
-    literal_write_targets = None
+
+class _ShellHelpers(NamedTuple):
+    git_invocation: Callable[[str, str, str], tuple[str | None, list[str], list[tuple[str, str]], bool]]
+    git_subcommand_writes_worktree: Callable[[str], bool]
+    anchor_evaluate: Callable[[str, dict[str, Any], str, list[dict[str, str]]], dict[str, str] | None]
+    literal_write_targets: Callable[[str, str], list[str]]
+
+
+@cache
+def _shell_helpers() -> _ShellHelpers | None:
+    try:
+        from anchor_write_guard import _git_invocation, _git_subcommand_writes_worktree, evaluate
+        from anchor_shell_parser import literal_write_targets
+    except (ImportError, OSError, SyntaxError):
+        return None
+    return _ShellHelpers(_git_invocation, _git_subcommand_writes_worktree, evaluate, literal_write_targets)
 
 # --- Tool classification (mirrors statelessness_guard) ------------------------
 WRITE_TOOLS = frozenset({
@@ -179,9 +178,10 @@ def _cd_target(eff_seg: str, base: str) -> str | None:
 
 
 def _git_targets(eff_seg: str, base: str, tool: str) -> list[str]:
-    if _git_invocation is None:
+    shell = _shell_helpers()
+    if shell is None:
         return []
-    subcommand, _args, targets, overridden = _git_invocation(eff_seg, base, tool)
+    subcommand, _args, targets, overridden = shell.git_invocation(eff_seg, base, tool)
     if not subcommand or subcommand == "merge-base" or (
         subcommand not in _GIT_WRITE_SUBCOMMANDS
         and subcommand.partition("-")[0] not in _GIT_WRITE_SUBCOMMANDS
@@ -189,9 +189,7 @@ def _git_targets(eff_seg: str, base: str, tool: str) -> list[str]:
         return []
     return [
         path for kind, path in targets
-        if path and (kind != "work-tree" or cast(
-            Callable[[str], bool], _git_subcommand_writes_worktree,
-        )(subcommand))
+        if path and (kind != "work-tree" or shell.git_subcommand_writes_worktree(subcommand))
     ] + ([] if overridden else [base])
 
 
@@ -394,13 +392,14 @@ def _shell_hit(cmd: str, cwd: str, guarded: list[dict[str, Any]], *, tool: str =
     data payload (dotfiles#1144)."""
     if not _shell_may_write(cmd, tool):
         return None
+    shell = _shell_helpers()
     eff_cwd = cwd
     identity_cache = identity_cache if identity_cache is not None else {}
     for seg in _SHELL_SEP.split(cmd):
         seg_hay = os.path.normcase(seg.replace("/", os.sep)) if _IS_WIN else seg
         eff = _effective_seg(seg)
         at_write_cmd = bool(_WRITE_CMD_START.match(eff))
-        targets = literal_write_targets(eff, tool) if literal_write_targets is not None else []
+        targets = shell.literal_write_targets(eff, tool) if shell is not None else []
         for g in guarded:
             gp = g.get("path")
             if not gp:
@@ -442,8 +441,9 @@ def evaluate(tool: str, args: dict[str, Any], cwd: str, guarded: list[dict[str, 
         if not cmd:
             return None
         worktree_rows = [row for row in guarded if row.get("posture") == "worktree"]
-        if worktree_rows and _anchor_evaluate is not None:
-            hit = _anchor_evaluate(tool, args, cwd, worktree_rows)
+        shell = _shell_helpers() if worktree_rows else None
+        if shell is not None:
+            hit = shell.anchor_evaluate(tool, args, cwd, worktree_rows)
             if hit is not None:
                 return {**hit, "reason": _deny_reason(hit, "(a shell command writes into it).")}
         return _shell_hit(

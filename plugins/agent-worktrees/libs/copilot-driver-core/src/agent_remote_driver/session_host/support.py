@@ -2,12 +2,32 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.util import find_spec
 import sys
 from typing import Any
 
 from . import protocol as proto
 from .inspection import CONTRACT, MAX_BYTES
+
+_v2_front_door = False
+
+
+@contextmanager
+def v2_front_door() -> Iterator[None]:
+    """Mark the process as entered through ``entry.main``.
+
+    Only that front door routes ``--launch-v2``, so only it may advertise the
+    v2 keys. Callers that import ``launcher.main`` directly (the installed
+    application, the headed bundle check) keep declaring v1.
+    """
+    global _v2_front_door
+    previous, _v2_front_door = _v2_front_door, True
+    try:
+        yield
+    finally:
+        _v2_front_door = previous
 
 
 def support_info(
@@ -32,6 +52,11 @@ def support_info(
         and find_spec("agent_remote_driver.session_host.ws_transport") is not None
         and find_spec("websockets") is not None
     )
+    # A v2 far side (design 6.1): authenticated connections, the registration
+    # subcommands and ``--launch-v2``. Linux only, and only behind the front
+    # door that routes ``--launch-v2``; elsewhere the bridge keeps v1.
+    v2_available = not legacy and sys.platform == "linux" and _v2_front_door
+    v2 = {"host_auth": [1, 2], "registration": 2} if v2_available else {}
     return {
         "contract": "agent-remote-driver.session-host",
         "version": 1,
@@ -56,4 +81,5 @@ def support_info(
             "availability": "unavailable",
             "reason": "structured-runtime-work-inventory-unqualified",
         },
+        **v2,
     }

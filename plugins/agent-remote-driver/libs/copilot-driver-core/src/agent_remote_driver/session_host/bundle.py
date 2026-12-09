@@ -11,7 +11,7 @@ from pathlib import Path
 
 import agent_procutil
 
-_MAIN = "agent_remote_driver.session_host.launcher:main"
+_MAIN = "agent_remote_driver.session_host.entry:main"
 _LEGACY_MAIN = "agent_remote_driver.session_host.legacy_launcher:main"
 _DRIVER_MODULES = (
     "__init__.py",
@@ -38,6 +38,7 @@ _DRIVER_MODULES = (
     "headed/host-client.mjs",
     "session_host/__init__.py",
     "session_host/__main__.py",
+    "session_host/entry.py",
     "session_host/boot_identity.py",
     "session_host/protocol.py",
     "session_host/client.py",
@@ -53,6 +54,8 @@ _DRIVER_MODULES = (
     "session_host/host_state.py",
     "session_host/host_custody.py",
     "session_host/host_registration.py",
+    "session_host/launch_v2.py",
+    "session_host/launch_v2_host.py",
     "session_host/strict_json.py",
     "session_host/startup_admission.py",
     "session_host/legacy_launcher.py",

@@ -12,6 +12,9 @@ remaining process for that, which keeps the outcome ``incomplete``.
 
 The Host never calls ``waitpid(-1)`` and never ``waitpid`` on the copilot PID
 that asyncio owns: those would steal exit statuses the event loop relies on.
+Every process the launch spawns is held by its asyncio process object until
+that object's ``wait()`` settles, and the drain leaves each held PID alone
+until then, because an asyncio child watcher may reap it at any moment.
 """
 
 from __future__ import annotations
@@ -19,13 +22,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import functools
 import logging
 import os
 import signal
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from typing import Any, Protocol
+
+from agent_procutil._linux_pidfd import open_pidfd, send_pidfd_signal
 
 from . import host_auth
 from . import protocol as proto
@@ -168,12 +174,63 @@ def _scan_children() -> set[int] | None:
     return found
 
 
-def kill_child(pid: int) -> None:
+def kill_child(pid: int, *, require_pin: bool = False) -> None:
+    """SIGKILL the Host's child ``pid``, pinned to the process that was listed.
+
+    The signal goes through a pidfd opened on ``pid``, and only when
+    ``/proc/<pid>/stat`` then shows this process as the parent. A PID that
+    was reaped and reused after the listing therefore never receives it: a
+    pidfd opened on the reused PID fails the parent check, and a pidfd
+    opened on the listed process cannot reach a later one.
+
+    A listed child that no asyncio watcher owns stays unreaped until the
+    drain reaps it, so its PID cannot be reused and a bare ``kill`` is safe
+    where pidfds are unavailable. ``require_pin`` is for a listing that may
+    include a watcher-owned child: it refuses that fallback, and refuses
+    when the parent cannot be read, leaving the child counted as remaining.
+    """
     if sys.platform == "win32":
         return
-    # Safe from PID reuse: an unreaped child's PID cannot be reassigned.
+    try:
+        descriptor = open_pidfd(pid)
+    except ProcessLookupError:
+        return
+    except (OSError, RuntimeError):
+        _bare_kill(pid, require_pin)
+        return
+    try:
+        parent = _stat_parent(pid)
+        if parent != os.getpid() and (parent is not None or require_pin):
+            return
+        try:
+            send_pidfd_signal(descriptor, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except RuntimeError:
+            _bare_kill(pid, require_pin)
+        except OSError:
+            pass
+    finally:
+        os.close(descriptor)
+
+
+def _bare_kill(pid: int, require_pin: bool) -> None:
+    if sys.platform == "win32":
+        return
+    if require_pin:
+        log.warning("Session Host drain left child %d: it cannot be pinned", pid)
+        return
+    # Safe from PID reuse: an unreaped child no watcher owns keeps its PID.
     with contextlib.suppress(OSError):
         os.kill(pid, signal.SIGKILL)
+
+
+def _stat_parent(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            return _parent_pid(handle.read())
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def reap_child(pid: int) -> None:
@@ -193,50 +250,60 @@ def reap_orphans(exclude: int | None) -> None:
 
 
 async def drain(
-    child_wait: asyncio.Future[object], child_pid: int | None, deadline: float, *,
+    held: Sequence[tuple[asyncio.Future[object], int | None]], deadline: float, *,
     clock: Callable[[], float] = time.monotonic,
     lister: Callable[[], set[int] | None] | None = None,
     killer: Callable[[int], None] | None = None,
     reaper: Callable[[int], None] | None = None,
+    require_pin: bool = False,
 ) -> int:
     """Kill and reap the Host's children until none remain or ``deadline``.
 
-    ``child_wait`` completes when copilot's asyncio ``wait()`` does; until
-    then copilot's PID is excluded and copilot counts as one remaining
-    process. Returns the number of processes still outstanding: 0 only when
-    copilot's wait completed and a listing after the last reap was empty.
+    ``held`` pairs each process the launch holds by its process object with
+    that object's ``wait()``. Until a wait completes its PID is excluded,
+    since an asyncio watcher may reap it at any moment, and the process
+    counts as one remaining. Returns the number of processes still
+    outstanding: 0 only when every held wait completed and a listing after
+    the last reap was empty. ``require_pin`` is set when a spawned process
+    may have lost its process object; see :func:`kill_child`.
     """
+    def pending() -> list[asyncio.Future[object]]:
+        return [wait for wait, _pid in held if not wait.done()]
+
     if not is_child_subreaper():
-        # Unverifiable: let copilot finish exiting, but never report complete.
-        budget = max(0.0, deadline - clock())
-        await asyncio.wait((child_wait,), timeout=budget)
-        return (0 if child_wait.done() else 1) + 1
-    lister, killer, reaper = (
-        lister or list_children, killer or kill_child, reaper or reap_child,
-    )
+        # Unverifiable: let the held processes exit, but never report complete.
+        undone = pending()
+        if undone:
+            await asyncio.wait(undone, timeout=max(0.0, deadline - clock()))
+        return len(pending()) + 1
+    lister = lister or list_children
+    if killer is None:
+        killer = functools.partial(kill_child, require_pin=True) if require_pin else kill_child
+    reaper = reaper or reap_child
     while True:
-        child_done = child_wait.done()
-        exclude = None if child_done else child_pid
+        exclude = {pid for wait, pid in held if pid is not None and not wait.done()}
+        unsettled = len(pending())
         left = _without(lister(), exclude)
         if left is not None:
             for pid in left:
                 killer(pid)
                 reaper(pid)
             left = _without(lister(), exclude)
-        remaining = (0 if child_done else 1) + (1 if left is None else len(left))
+        remaining = unsettled + (1 if left is None else len(left))
         if remaining == 0 or clock() >= deadline:
             return remaining
         budget = max(0.0, min(DRAIN_POLL_S, deadline - clock()))
-        if child_done:
-            await asyncio.sleep(budget)
+        undone = pending()
+        if undone:
+            await asyncio.wait(undone, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
         else:
-            await asyncio.wait((child_wait,), timeout=budget)
+            await asyncio.sleep(budget)
 
 
-def _without(pids: set[int] | None, exclude: int | None) -> set[int] | None:
-    if pids is None or exclude is None:
+def _without(pids: set[int] | None, exclude: set[int]) -> set[int] | None:
+    if pids is None:
         return pids
-    return pids - {exclude}
+    return pids - exclude
 
 
 class _Child(Protocol):
@@ -252,12 +319,14 @@ class _Child(Protocol):
 class Shutdown:
     """A v2 Host's single shutdown routine, run at most once.
 
-    It runs on an authenticated ``terminate``, on owner stop and when copilot
-    exits on its own. ``finished`` is set once the routine has ended, every
-    ``terminate`` connection waiting on it has written ``X`` or given up, and
-    the reader has relayed copilot's final output or the deadline has passed,
-    so nothing that waits on it can close the Host under an unsent ``X`` or
-    under frames an attached front is still being sent.
+    It runs on an authenticated ``terminate``, on owner stop, when copilot
+    exits on its own and when one of the Host's own tasks fails (``fail``).
+    ``finished`` is set once the routine has ended, every ``terminate``
+    connection waiting on it has written ``X`` or given up, and the reader
+    has relayed copilot's final output or the deadline has passed, so
+    nothing that waits on it can close the Host under an unsent ``X`` or
+    under frames an attached front is still being sent. A failed Host never
+    reports ``complete`` and never runs ``drain_complete``: its claim stays.
     """
 
     def __init__(
@@ -276,7 +345,24 @@ class Shutdown:
         self._lapse: asyncio.TimerHandle | None = None
         self._forwarding = False
         self._lapsed = False
+        self._failure: str | None = None
         self.finished = asyncio.Event()
+
+    @property
+    def deadline(self) -> float | None:
+        """The routine's loop-time deadline, once it has started."""
+        return self._deadline if self._task is not None else None
+
+    @property
+    def failed(self) -> bool:
+        """True when the Host failed, or the routine was abandoned or raised."""
+        if self._failure is not None:
+            return True
+        task = self._task
+        if task is None or not task.done():
+            # ``finished`` without a finished routine means ``cancel()``.
+            return self.finished.is_set()
+        return task.cancelled() or task.exception() is not None
 
     def start(self) -> asyncio.Task[tuple[str, int]]:
         if self._task is None:
@@ -284,8 +370,35 @@ class Shutdown:
             self._deadline = loop.time() + SHUTDOWN_DEADLINE_S
             self._lapse = loop.call_at(self._deadline, self._on_lapse)
             self._task = loop.create_task(self._run(self._deadline))
-            self._task.add_done_callback(lambda _task: self._settle())
+            self._task.add_done_callback(self._ended)
         return self._task
+
+    def fail(self, reason: str) -> asyncio.Task[tuple[str, int]]:
+        """Record a Host failure and start the routine (design 7.1).
+
+        A failure after the routine has ended changes nothing: its outcome
+        is already final.
+        """
+        if self._failure is None and (self._task is None or not self._task.done()):
+            self._failure = reason
+            log.warning("Session Host failed (%s); shutting down", reason)
+        return self.start()
+
+    def supervise(self, task: asyncio.Task[Any], name: str) -> None:
+        """Fail the Host if ``task`` raises or ends before shutdown starts."""
+        def done(task: asyncio.Task[Any]) -> None:
+            if task.cancelled():
+                return
+            error = task.exception()
+            if self.finished.is_set():
+                return
+            if error is not None:
+                log.warning("Session Host %s task failed", name, exc_info=error)
+                self.fail(name)
+            elif self._task is None:
+                self.fail(name)
+
+        task.add_done_callback(done)
 
     async def run(self) -> tuple[str, int]:
         """Start the routine if needed and return ``(status, remaining)``."""
@@ -338,7 +451,11 @@ class Shutdown:
     ) -> None:
         """Run shutdown for a ``terminate`` connection, then send it ``X``."""
         with self.hold():
-            status, remaining = await self.run()
+            try:
+                status, remaining = await self.run()
+            except Exception:
+                # The routine itself failed: still a verified answer.
+                status, remaining = "incomplete", 1
             payload = session.terminated(auth, status, remaining)
             with contextlib.suppress(asyncio.TimeoutError, OSError, ConnectionError):
                 await asyncio.wait_for(
@@ -377,6 +494,23 @@ class Shutdown:
                 if not waiting.done():
                     waiting.cancel()
 
+    async def reader_failed(
+        self, stdout: asyncio.StreamReader | None, relay: Callable[[int], Awaitable[None]],
+    ) -> None:
+        """Shut down after the reader failed; keep copilot's stdout from blocking.
+
+        Copilot's remaining output is discarded, not relayed, so copilot can
+        still exit while it is terminated. The caller holds ``forwarding``,
+        so a stdout that never reaches EOF holds ``finished`` only to the
+        deadline.
+        """
+        self.fail("reader")
+        if stdout is not None:
+            with contextlib.suppress(Exception):
+                while await stdout.read(1 << 16):
+                    pass
+        await self.follow_exit(relay)
+
     async def watch(self) -> None:
         """Reap exited orphans, and notice a copilot exit its stdout hid."""
         while self._task is None:
@@ -384,6 +518,12 @@ class Shutdown:
             reap_orphans(self._child.pid)
             if self._child.returncode is not None:
                 self.start()
+
+    def _ended(self, task: asyncio.Task[tuple[str, int]]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("Session Host shutdown routine failed", exc_info=task.exception())
+            self._failure = self._failure or "shutdown"
+        self._settle()
 
     def _on_lapse(self) -> None:
         self._lapsed = True
@@ -410,8 +550,11 @@ class Shutdown:
         child_wait = self._observe(self._child.wait())
         stopping = self._observe(self._terminate())
         await asyncio.wait((stopping,), timeout=max(0.0, deadline - loop.time()))
-        remaining = await drain(child_wait, self._child.pid, deadline, clock=loop.time)
-        if remaining == 0 and self._drain_complete is not None:
+        remaining = await drain([(child_wait, self._child.pid)], deadline, clock=loop.time)
+        if self._failure is not None:
+            # A failed Host is never complete: its claim stays in place.
+            remaining = max(remaining, 1)
+        elif remaining == 0 and self._drain_complete is not None:
             try:
                 self._drain_complete()
             except Exception:

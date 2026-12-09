@@ -86,16 +86,6 @@ from anchor_registry import (
     _repos_yaml,
     load_base_repo_names,
 )
-from anchor_shell_parser import (
-    GIT_INTRINSIC_NONWRITE_COMMANDS as _GIT_READ_BUILTINS,
-    git_branch_invocation_is_readonly as _git_branch_invocation_is_readonly,
-    git_tokens as _git_tokens,
-    literal_write_targets as _literal_write_targets,
-    normalize_post_command as _normalize_post_command,
-    shell_command_substitutions as _shell_command_substitutions,
-    shell_segments as _shell_segments,
-)
-
 # --- Tool classification (mirrors the sibling guards) -------------------------
 WRITE_TOOLS = frozenset({
     "create", "edit", "str_replace", "str_replace_editor",
@@ -232,7 +222,9 @@ def _git_invocation(
     value cannot be resolved, preserving the guard's existing fail-open behavior
     for variables.
     """
-    tokens = _git_tokens(seg, tool)
+    import anchor_shell_parser as parser
+
+    tokens = parser.git_tokens(seg, tool)
     if not tokens:
         return None, [], [], False
     first = tokens[0].lstrip("\"'")
@@ -329,7 +321,7 @@ def _git_invocation(
             index += 1
             continue
         subcommand = "__configured-alias__" if (
-            lower in configured_aliases and lower not in _GIT_READ_BUILTINS
+            lower in configured_aliases and lower not in parser.GIT_INTRINSIC_NONWRITE_COMMANDS
             and not _git_subcommand_is_write(lower)
         ) else lower
         resolved_targets = _git_resolved_targets(
@@ -339,7 +331,7 @@ def _git_invocation(
     if index < len(tokens):
         subcommand = tokens[index].lower()
         if (
-            subcommand in configured_aliases and subcommand not in _GIT_READ_BUILTINS
+            subcommand in configured_aliases and subcommand not in parser.GIT_INTRINSIC_NONWRITE_COMMANDS
             and not _git_subcommand_is_write(subcommand)
         ):
             subcommand = "__configured-alias__"
@@ -402,6 +394,8 @@ def _git_subcommand_writes_worktree(subcommand: str) -> bool:
 
 def shell_may_mutate(command: str, tool: str, *, legacy_writes: re.Pattern[str] | None = None) -> bool:
     """Classify post-tool invalidation, not permission to write an anchor."""
+    import anchor_shell_parser as parser
+
     pending = [(command, 0)]
     remaining = 128
     scan_budget = [131072]
@@ -409,7 +403,7 @@ def shell_may_mutate(command: str, tool: str, *, legacy_writes: re.Pattern[str] 
         text, depth = pending.pop()
         if depth > 8:
             return True
-        for segment in _shell_segments(text, tool):
+        for segment in parser.shell_segments(text, tool):
             remaining -= 1
             if remaining < 0:
                 return True
@@ -417,9 +411,9 @@ def shell_may_mutate(command: str, tool: str, *, legacy_writes: re.Pattern[str] 
             try:
                 pending.extend(
                     (child, depth + 1)
-                    for child in _shell_command_substitutions(segment, tool, scan_budget=scan_budget)
+                    for child in parser.shell_command_substitutions(segment, tool, scan_budget=scan_budget)
                 )
-                normalized, data_assignment = _normalize_post_command(
+                normalized, data_assignment = parser.normalize_post_command(
                     effective, tool, normalize=_effective_seg, scan_budget=scan_budget,
                 )
             except ValueError:
@@ -428,7 +422,7 @@ def shell_may_mutate(command: str, tool: str, *, legacy_writes: re.Pattern[str] 
                 return True
             effective = normalized
             syntax: set[str] = {"read"} if data_assignment else set()
-            targets = _literal_write_targets(effective, tool, syntax=syntax)
+            targets = parser.literal_write_targets(effective, tool, syntax=syntax)
             if targets or syntax & {"{", "evaluation", "write", "control", "unknown"} or (
                 tool.lower() in {"powershell", "pwsh"} and "[" in syntax and "=" in syntax and "read" not in syntax
                 and re.match(r"^\s*\[[^=\r\n]+\]\s*\$", effective)
@@ -439,10 +433,10 @@ def shell_may_mutate(command: str, tool: str, *, legacy_writes: re.Pattern[str] 
                     return True
                 continue
             subcommand, args, _targets, _overridden = _git_invocation(effective, "", tool)
-            if subcommand == "branch" and _git_branch_invocation_is_readonly(args):
+            if subcommand == "branch" and parser.git_branch_invocation_is_readonly(args):
                 continue
             if (subcommand is None and legacy_writes is not None and legacy_writes.search(segment)) or (subcommand and (
-                subcommand not in _GIT_READ_BUILTINS or subcommand == "fetch"
+                subcommand not in parser.GIT_INTRINSIC_NONWRITE_COMMANDS or subcommand == "fetch"
                 or any(arg == "--output" or arg.startswith("--output=") for arg in (args[:args.index("--")] if "--" in args else args))
             )):
                 return True
@@ -729,16 +723,18 @@ def _shell_hit(
     # Cheap early-out: no write-ish token anywhere -> definitely a read.
     if not _WRITE_VERBS.search(cmd):
         return None
+    import anchor_shell_parser as parser
+
     canon_anchor = {_canon(a["path"]): a for a in anchors if a.get("path")}
     # Effective cwd -- starts at the tool's cwd and follows in-command ``cd``s so
     # a repo-scoped git write (no ``-C``) is attributed to the right repo.
     eff_cwd = cwd
     literal_roots = {}
 
-    for seg in _shell_segments(cmd, tool):
+    for seg in parser.shell_segments(cmd, tool):
         seg_hay = os.path.normcase(seg.replace("/", os.sep)) if _IS_WIN else seg
         eff = _effective_seg(seg)
-        for substitution in _shell_command_substitutions(eff, tool):
+        for substitution in parser.shell_command_substitutions(eff, tool):
             hit = _shell_hit(substitution, eff_cwd, anchors, tool)
             if hit is not None:
                 return hit
@@ -764,7 +760,7 @@ def _shell_hit(
         if (
             git_write
             and subcmd == "branch"
-            and _git_branch_invocation_is_readonly(git_args)
+            and parser.git_branch_invocation_is_readonly(git_args)
         ):
             git_write = False
         literal_targets = None
@@ -783,7 +779,7 @@ def _shell_hit(
                 if literal_targets is None:
                     literal_targets = [
                         token.replace("\\", os.sep)
-                        for token in _literal_write_targets(eff, tool)
+                        for token in parser.literal_write_targets(eff, tool)
                     ]
                 for target in literal_targets:
                     resolved = _resolve(target, eff_cwd)
