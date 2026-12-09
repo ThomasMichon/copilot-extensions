@@ -362,10 +362,11 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
     has already passed. The legacy doors call the forwarded legacy resolvers,
     which wait at the fence and otherwise run the selected footprint. The
     replaced doors are kept in the rollback's folder; its switch installs the
-    same legacy launchers anyway, and a stopped rollback leaves doors that
-    still forward to the selected footprint. A launcher activation wrote that
-    the apply never recorded (such as ``agent-worktrees.sh``) has no fence-aware
-    counterpart, so it is moved aside with the same backup.
+    same legacy launchers anyway, and a rollback that ends with the app
+    footprint still selected puts them back (``restore_front_doors``). A
+    launcher activation wrote that the apply never recorded (such as
+    ``agent-worktrees.sh``) has no fence-aware counterpart, so it is moved
+    aside with the same backup.
     """
     folder = states.migration_dir(home, migration_id)
     entries: list[dict[str, Any]] = []
@@ -384,7 +385,8 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
                 return entry
             backup = folder / "front-doors" / name
             copying.write_private(backup, previous)
-            entry.update(previous=hashlib.sha256(previous).hexdigest(), backup=str(backup))
+            entry.update(previous=hashlib.sha256(previous).hexdigest(), backup=str(backup),
+                         mode=stat.S_IMODE(target.stat().st_mode))
         entry["present"] = True
         return entry
 
@@ -435,3 +437,61 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
         "published": [str(target.name) for target, _, _ in pending],
         "removed": [target.name for target in removed],
     }
+
+
+def restore_front_doors(home: Path, migration_id: str) -> dict[str, Any] | None:
+    """A rollback that ends with the app footprint selected puts its doors back.
+
+    ``publish_front_doors`` replaced or moved aside the app footprint's own doors;
+    left alone, a stop before the switch would leave the selected footprint
+    reachable only through the legacy doors, or through none when the applied
+    snapshot recorded no AW doors at all. ``None`` when nothing was published.
+    """
+    record_path = states.migration_dir(home, migration_id) / FRONT_DOOR_RECORD
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    restored: list[str] = []
+    for entry in record["entries"]:
+        target = Path(str(entry["path"]))
+        if "link" in entry:
+            if not (target.is_symlink() and os.readlink(target) == str(entry["link"])):
+                staged = target.with_name(f".{target.name}.{os.getpid()}.link")
+                staged.unlink(missing_ok=True)
+                os.symlink(str(entry["link"]), staged)
+                os.replace(staged, target)
+                restored.append(target.name)
+        elif "backup" in entry:
+            data = Path(str(entry["backup"])).read_bytes()
+            if target.is_symlink() or not target.is_file() or target.read_bytes() != data:
+                if target.is_symlink():
+                    target.unlink()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _replace(target, data)
+                if os.name != "nt" and "mode" in entry:
+                    os.chmod(target, int(entry["mode"]))
+                restored.append(target.name)
+        elif target.is_symlink() or target.exists():
+            # Absent before the rollback: only the legacy door published here.
+            target.unlink()
+            restored.append(target.name)
+    return {"restored": restored}
+
+
+def report_unforward(result: dict[str, Any], folders: list[Path]) -> None:
+    """Restore forwarded resolvers; a failure is reported and never undoes the outcome."""
+    try:
+        result["unforward"] = restore(folders)
+    except Exception as error:  # noqa: BLE001 - sessions keep the follow-aware resolver
+        result["unforwardError"] = f"{type(error).__name__}: {error}"
+
+
+def report_restored_doors(result: dict[str, Any], home: Path, migration_id: str) -> None:
+    """``restore_front_doors`` before services resume; a failure is reported, never raised."""
+    try:
+        doors = restore_front_doors(home, migration_id)
+        if doors is not None:
+            result["frontDoors"] = doors
+    except Exception as error:  # noqa: BLE001 - resume and release still follow
+        result["frontDoorsError"] = f"{type(error).__name__}: {error}"

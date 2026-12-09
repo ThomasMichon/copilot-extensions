@@ -312,6 +312,48 @@ def test_a_rollback_moves_aside_doors_activation_added_to_a_profile_without_any(
     assert sorted(_step(result, "front-doors")["result"]["removed"]) == activated
 
 
+def _new_side_holder(home: Path) -> processes.ProcessInfo:
+    exe = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "versions" / "0.1.0"
+    return processes.ProcessInfo(pid=4242, parent=1, exe=str(exe / "python.exe"),
+                                 cmdline="python.exe -m agent_dispatch")
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["empty-snapshot", "recorded-doors"])
+def test_a_rollback_stopped_before_the_switch_gives_the_app_footprint_its_doors_back(
+    home: Path, recorded: bool,
+) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    if recorded:
+        _fence_aware_doors(home)
+    applied = run(migration.apply, home, ActivatingSteps(home))
+    assert applied["outcome"] == "applied", applied
+    bin_dir = services.bin_dir(home)
+    installed = {path.name: path.read_bytes() for path in bin_dir.iterdir()}
+    assert installed and set(installed.values()) == {GENERIC}
+    at_resume: list[dict[str, bytes]] = []
+
+    class Resuming(ActivatingSteps):
+        def resume(self, context: migration.Context) -> dict[str, Any]:
+            at_resume.append({path.name: path.read_bytes() for path in bin_dir.iterdir()})
+            return super().resume(context)
+
+    result = run(migration.rollback, home, Resuming(home),
+                 enumerator=lambda: [_new_side_holder(home)])
+
+    assert result["outcome"] == "stopped-before-copy", result
+    assert selector(home) == "new\n"
+    published = _step(result, "front-doors")["result"]
+    assert published["published" if recorded else "removed"], published
+    # The selected footprint is reachable through its own launchers again before
+    # its services resume.
+    assert at_resume == [installed]
+    assert {path.name: path.read_bytes() for path in bin_dir.iterdir()} == installed
+    assert sorted(result["frontDoors"]["restored"]) == sorted(installed)
+    assert "frontDoorsError" not in result
+
+
 def test_a_rollback_refuses_while_the_recorded_front_doors_ignore_the_fence(home: Path) -> None:
     legacy_profile(home)
     _legacy_resolvers(home)

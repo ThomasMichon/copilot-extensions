@@ -437,11 +437,14 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
         except OSError as error:  # its owner exits soon, which also ends it
             result["fenceError"] = f"{type(error).__name__}: {error}"
         os.environ.pop(follow.FENCE_OWNER_ENV, None)
-        if (context.forwarded and context.direction == FORWARD and context.uncertain is None
-                and not context.switch_committed and result.get("outcome") != "applied"):
-            # Nothing was switched: the legacy footprint keeps its own resolvers. A
-            # rollback that stops keeps forwarding: the new footprint stays selected.
-            _unforward(result, [states.migration_dir(context.home, context.migration_id)])
+        if context.uncertain is None and not context.switch_committed:
+            # Nothing was switched. The legacy footprint keeps its own resolvers; a
+            # stopped rollback keeps forwarding and gives the app footprint its doors back.
+            if context.direction == FORWARD and context.forwarded:
+                folder = states.migration_dir(context.home, context.migration_id)
+                forwarding.report_unforward(result, [folder])
+            elif context.direction == BACKWARD:
+                forwarding.report_restored_doors(result, context.home, context.migration_id)
         if context.quiesced and result.get("outcome") not in ("applied", "rolled-back"):
             if context.uncertain is not None:
                 # Neither footprint is known to be selected: start neither.
@@ -492,14 +495,6 @@ def _forward(context: Context, version: str | None) -> None:
     folder = states.migration_dir(context.home, context.migration_id)
     context.forwarded = True
     _run(context, "forward", lambda: forwarding.forward(context.home, folder, version))
-
-
-def _unforward(result: dict[str, Any], folders: list[Path]) -> None:
-    """Restore forwarded resolvers; a failure is reported and never undoes the outcome."""
-    try:
-        result["unforward"] = forwarding.restore(folders)
-    except Exception as error:  # noqa: BLE001 - sessions keep the follow-aware resolver
-        result["unforwardError"] = f"{type(error).__name__}: {error}"
 
 
 def _fence(context: Context) -> None:
@@ -844,7 +839,7 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         states.write_journal(home, journal)
         receipt = _receipt(context, journal, "rolled-back")
         # The legacy footprint is selected again: give it back its own resolvers.
-        _unforward(receipt, [
+        forwarding.report_unforward(receipt, [
             states.migration_dir(home, context.migration_id),
             states.migration_dir(home, str(applied["migrationId"])),
         ])
