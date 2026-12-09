@@ -214,14 +214,25 @@ class SessionOwner:
 
     # -- steps ---------------------------------------------------------------
 
+    def _current_record(self) -> _Running | None:
+        """The running or lingering step the running code belongs to, if any."""
+        mark = current_step()
+        for running in (self._running, self._lingering):
+            if (
+                running is not None
+                and not running.task.done()
+                and mark == (self, running.envelope.seq)
+            ):
+                return running
+        return None
+
     def in_step(self) -> bool:
-        """Whether the running code belongs to this owner's running step."""
-        running = self._running
-        return (
-            running is not None
-            and not running.task.done()
-            and current_step() == (self, running.envelope.seq)
-        )
+        """Whether the running code belongs to this owner's step.
+
+        That is the running step and the tasks it created or, once the owner has
+        exited, the step it cancelled and that step's tasks, until the step ends.
+        """
+        return self._current_record() is not None
 
     def owns(self, task: asyncio.Task[Any] | None) -> bool:
         """Whether ``task`` is this owner's own task or one of its effects."""
@@ -234,12 +245,16 @@ class SessionOwner:
         Only for regions whose cancellation cleanup is safe. Entered after a
         sweeping command was queued, it raises ``CancelledError`` at once.
         """
-        running = self._running
-        if running is None or not self.in_step():
+        running = self._current_record()
+        if running is None:
             raise RuntimeError("preemptible() outside this owner's running step")
         if not running.sweepable:
             kind = running.envelope.message.kind.value
             raise RuntimeError(f"a {kind} step is not preemptible")
+        if running is self._lingering:
+            # The owner exited and cancelled this step; a step that absorbed that
+            # cancellation enters no further region.
+            raise asyncio.CancelledError(self._exited)
         if running.sweep_pending:
             running.preempted = True
             running.cancelled = True  # this refusal is the step's one cancellation

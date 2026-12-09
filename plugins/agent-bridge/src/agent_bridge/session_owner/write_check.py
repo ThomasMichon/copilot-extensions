@@ -6,10 +6,14 @@ It admits a write from:
 
 - the session owner's running step, and the tasks that step created;
 - one of the owner's registered effects;
-- the owner's own task (its exit path).
+- the owner's own task (its exit path);
+- after the owner has exited, the step it cancelled and that step's tasks,
+  until the step ends, so its cleanup can still write. The registry starts no
+  replacement owner until then, so these writes never interleave with one.
 
-Every other write is flagged: from a session with no live owner, or from
-outside its owner's step and effects. It still has to run on an event loop
+Every other write is flagged: from a session with no live owner (including an
+exited owner's effects, which a replacement owner may already run beside), or
+from outside its owner's step and effects. It still has to run on an event loop
 thread. Installing the check (``session_state.install_write_check``) is the
 migration's job once every entrypoint routes through the owner; until then
 the default loop-thread check stays installed.
@@ -36,11 +40,15 @@ def owner_write_check(registry: OwnerRegistry) -> WriteCheck:
         except RuntimeError:
             return "outside an event loop thread"
         owner = registry.peek(session.session_id)
-        if owner is None or owner.exited is not None:
+        if owner is None:
+            return NO_OWNER
+        if owner.loop is loop and owner.in_step():
+            return None  # the running step, or an exited owner's step still cleaning up
+        if owner.exited is not None:
             return NO_OWNER
         if owner.loop is not loop:
             return OUTSIDE_OWNER
-        if owner.in_step() or owner.owns(asyncio.current_task()):
+        if owner.owns(asyncio.current_task()):
             return None
         return OUTSIDE_OWNER
 

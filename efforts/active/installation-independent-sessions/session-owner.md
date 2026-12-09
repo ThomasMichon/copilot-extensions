@@ -961,8 +961,13 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   is still "stopping" if it then returns normally. Other command
   kinds, and code outside a region, are never cancelled.
 - **The write check** (`owner_write_check`) admits a write from the running
-  step, a task the step created, or the owner's effects. R3a provides it, and
-  R3b installs it in place of R2's loop-thread check.
+  step, a task the step created, or the owner's effects. After the owner
+  exits, it still admits the step the owner cancelled and that step's tasks
+  until the step ends, so the step's cleanup can write and then release its
+  resources; the registry starts no replacement owner until then. An exited
+  owner's effects are refused, because nothing fences a replacement owner
+  from them. Such a step also enters no further preemptible region. R3a
+  provides the check, and R3b installs it in place of R2's loop-thread check.
 - **The oldest unsettled reply** includes the running step's command, so a
   step wedged with nothing queued behind it still shows its age. (7)
 - **Deferred to R3b:** logging a step that reaches its bound while the inbox

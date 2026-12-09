@@ -450,6 +450,75 @@ async def test_installed_it_refuses_writes_from_outside_the_owner_in_strict_mode
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_by", ["failure", "cancellation"])
+async def test_an_exited_owners_step_can_still_write_during_its_cleanup(exit_by: str) -> None:
+    effect_gate, cleanup_gate = asyncio.Event(), asyncio.Event()
+    entered, cleaning = asyncio.Event(), asyncio.Event()
+    trace: list[str] = []
+    target = session("a")
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: Any) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), gens=Generations(), to_event=broken)
+
+    async def child() -> None:
+        publish(target, client=None)
+        trace.append("child wrote")
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        publish(target, status="running")
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await cleanup_gate.wait()
+            publish(target, status="stopped")  # the cleanup's write, after the owner exited
+            await asyncio.create_task(child())
+            try:
+                with owner.preemptible():
+                    trace.append("entered a region")
+            except asyncio.CancelledError:
+                trace.append("region refused")
+            trace.append("released")  # the resource release that follows the write
+            raise
+
+    registry = registry_of(Script(start=launch, submit=submit), at_rest=never_at_rest)
+    previous = install_write_check(owner_write_check(registry))
+    try:
+        await registry.call("a", Command(K.START))
+        owner = registry.peek("a")
+        assert owner is not None
+        caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+        await entered.wait()
+        if exit_by == "failure":
+            effect_gate.set()
+        else:
+            task_of(owner).cancel()
+        with pytest.raises((OwnerGone, asyncio.CancelledError)):
+            await asyncio.wait_for(caller, 5)
+        await cleaning.wait()
+        await asyncio.wait({task_of(owner)})
+        assert owner.exited is not None and owner.lingering_step is not None
+        assert owner_write_check(registry)(session("a")) == NO_OWNER  # not the step
+
+        cleanup_gate.set()
+        await until(lambda: registry.peek("a") is None)
+        with pytest.raises(RuntimeError, match="with no session owner"):
+            publish(target, status="idle")
+    finally:
+        effect_gate.set()
+        install_write_check(previous)
+    assert trace == ["child wrote", "region refused", "released"]
+    assert target.status == "stopped"
+
+
+@pytest.mark.asyncio
 async def test_a_step_can_wait_for_a_reply_from_another_session() -> None:
     async def relay(owner: SessionOwner, message: Message) -> Any:
         return await registry.call("b", Command(K.INSPECT, "from b"))
