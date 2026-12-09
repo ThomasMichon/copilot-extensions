@@ -11,8 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic, sleep
-from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
 from agent_procutil.owned_process import OwnedCleanupError, _run_owned, run_caller_owned
@@ -55,8 +54,8 @@ class RegisteredOrigin:
     source: str
     copilot_home: Path
     payload: Path
-    definition: dict
-    provenance: dict
+    definition: dict[str, Any]
+    provenance: dict[str, Any]
 
 
 def _plain(path: Path) -> None:
@@ -64,15 +63,34 @@ def _plain(path: Path) -> None:
         raise ValueError("Registered origin path must be absolute and ordinary")
 
 
+def _relocated_home(home: Path) -> Path:
+    """Resolve a Copilot home that is itself relocated (junction or symlink).
+
+    Users move ``~/.copilot`` to another drive with a junction. Only the home
+    itself is resolved; everything beneath the resolved home must still be
+    ordinary.
+    """
+    if not home.is_absolute():
+        raise ValueError("Registered origin path must be absolute and ordinary")
+    return home.resolve()
+
+
+def _rebased(path: Path, original_home: Path, home: Path) -> Path:
+    try:
+        return home / path.relative_to(original_home)
+    except ValueError:
+        return path
+
+
 def _error(operation: str, source: str, detail: str) -> RuntimeError:
     return _failure(
-        operation, source, SimpleNamespace(returncode=1, stderr=detail, stdout=""),
+        operation, source, subprocess.CompletedProcess([], 1, "", detail),
     )
 
 
-def _registrations(home: Path) -> dict:
+def _registrations(home: Path) -> dict[str, Any]:
     _plain(home)
-    registrations = {}
+    registrations: dict[str, Any] = {}
     for name in ("settings.json", "settings.local.json"):
         path = home / name
         _plain(path)
@@ -82,7 +100,7 @@ def _registrations(home: Path) -> dict:
     return registrations
 
 
-def _provenance(primitive: Any, home: Path, plugin: str, marketplace: str, definition: Any) -> dict:
+def _provenance(primitive: Any, home: Path, plugin: str, marketplace: str, definition: Any) -> dict[str, Any]:
     identity(f"{plugin}@{marketplace}")
     if not isinstance(definition, dict) or not isinstance(definition.get("source"), dict):
         raise ValueError("Registered source has no acquisition definition")
@@ -107,7 +125,7 @@ def _provenance(primitive: Any, home: Path, plugin: str, marketplace: str, defin
     }
 
 
-def _ledger(home: Path, source: str, payload: Path) -> dict | None:
+def _ledger(home: Path, source: str, payload: Path) -> dict[str, Any] | None:
     _plain(home / "config.json")
     entries = strict_json(home / "config.json", jsonc_header=True).get("installedPlugins", [])
     if not isinstance(entries, list):
@@ -125,7 +143,8 @@ def _ledger(home: Path, source: str, payload: Path) -> dict | None:
             continue
         location = entry.get("cache_path")
         if location is not None and (
-            not isinstance(location, str) or Path(location) != payload
+            not isinstance(location, str)
+            or Path(location) != payload and Path(location).resolve() != payload
         ):
             raise ValueError("Native ledger names another payload root")
         matches.append(entry)
@@ -134,7 +153,7 @@ def _ledger(home: Path, source: str, payload: Path) -> dict | None:
     return matches[0] if matches else None
 
 
-def _potential_identity(primitive: Any, home: Path, marketplace: str, definition: Any) -> dict | None:
+def _potential_identity(primitive: Any, home: Path, marketplace: str, definition: Any) -> dict[str, Any] | None:
     """Identify candidates only; this never admits incomplete native authority."""
     descriptor = definition.get("source") if isinstance(definition, dict) else None
     if not isinstance(descriptor, dict):
@@ -157,7 +176,7 @@ def _potential_identity(primitive: Any, home: Path, marketplace: str, definition
         normalized = primitive.normalize_source(descriptor, from_receipt=True)
     else:
         normalized = primitive.normalize_source(descriptor, home)
-    return primitive.source_identity(normalized, marketplace)
+    return cast("dict[str, Any]", primitive.source_identity(normalized, marketplace))
 
 
 def select_registered_origin(
@@ -167,10 +186,13 @@ def select_registered_origin(
     """Select from actual registered definitions even when payload bytes are absent."""
     home = Path(copilot_home)
     try:
+        original_home = home
+        home = _relocated_home(home)
         identity(f"{plugin_id}@validation")
         if source_fingerprint is None and payload_hint is None:
             raise ValueError("Origin selection requires a captured identity or attributable payload")
         if payload_hint is not None:
+            payload_hint = _rebased(Path(payload_hint), original_home, home)
             _plain(Path(payload_hint))
         candidates = []
         invalid = []
@@ -282,7 +304,8 @@ def _native_acquisition(
                 raise timeout_error
             raise
         if timeout_error is not None:
-            timeout_error.output, timeout_error.stderr = captured
+            expired: Any = timeout_error
+            expired.output, expired.stderr = captured
             raise timeout_error
         return subprocess.CompletedProcess(argv, rc, *captured)
 
@@ -302,7 +325,7 @@ def _sharing_failure(result: subprocess.CompletedProcess[str]) -> bool:
 def refresh_registered_origin(
     primitive: Any, origin: RegisteredOrigin, *, environment: dict[str, str],
     copilot_command: tuple[str, ...] = ("copilot",),
-) -> dict:
+) -> dict[str, Any]:
     """Rehydrate at the unchanged registered path, then verify actual provenance."""
     plugin, marketplace = identity(origin.source)
 
@@ -366,8 +389,8 @@ def refresh_registered_origin(
                     )
                 except OwnedCleanupError as error:
                     retained = True
-                    scratch._finalizer.detach()
-                    error.neutral_directory = Path(scratch.name)
+                    cast(Any, scratch)._finalizer.detach()
+                    cast(Any, error).neutral_directory = Path(scratch.name)
                     raise
                 except RuntimeError as error:
                     raise _error(
@@ -423,7 +446,7 @@ def refresh_registered_origin(
         )
         if any(actual[key] != origin.provenance[key] for key in _IDENTITY_FIELDS):
             raise ValueError("Acquired payload provenance differs from selected origin")
-        return actual
+        return cast("dict[str, Any]", actual)
     except subprocess.TimeoutExpired as error:
         if isinstance(error.output, (str, bytes)):
             error.output = redact_plugin_credentials(error.output, child)
@@ -432,12 +455,11 @@ def refresh_registered_origin(
         detail = f"Native acquisition timed out after {error.timeout:g} seconds"
         diagnostics = [str(_error("Registered origin refresh", origin.source, detail))]
         for channel, value in (("stdout", error.stdout), ("stderr", error.stderr)):
-            if isinstance(value, bytes):
-                value = value.decode("utf-8", "replace")
-            if isinstance(value, str) and value:
+            text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+            if isinstance(text, str) and text:
                 diagnostic = _failure(
                     channel, origin.source,
-                    SimpleNamespace(returncode=1, stdout="", stderr=value),
+                    subprocess.CompletedProcess([], 1, "", text),
                     environment=child,
                 )
                 diagnostics.append(str(diagnostic)[:190])

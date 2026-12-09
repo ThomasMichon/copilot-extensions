@@ -1,0 +1,13 @@
+{
+  "comment": "Engine repair accepts a relocated Copilot home (a junction or symlink at ~/.copilot); everything beneath the resolved home must still be ordinary.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
