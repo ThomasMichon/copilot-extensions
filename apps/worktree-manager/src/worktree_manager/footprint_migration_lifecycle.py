@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 import zipfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 from .footprint_migration_processes import ProcessInfo
@@ -26,6 +26,14 @@ ADMISSION_MARKER = b"# maintenance admission: token-env-v1"
 _RESOLVERS = ("_installation_context_maintenance.py", "installation-context.sh")
 _GATE_DIRECTORIES = ("bin/installation-context", "scripts/installation-context")
 _ARGUMENT = re.compile(r'(?:[^\s"]+|"[^"]*")+')
+# Activation defers what undoing a failed switch could not stop: dispatch
+# supervisors start autonomous sessions, and a Bridge daemon may host them.
+# Each defers in the module its activation start runs, until the switch commits.
+_DEFERRALS = {
+    "agent-dispatch": ("agent_dispatch/source_start.py", "AGENT_DISPATCH_DEFER_SUPERVISOR"),
+    "agent-bridge": ("agent_bridge/source_start.py", "AGENT_BRIDGE_NO_ENSURE"),
+}
+ACTIVATION_DEFERRALS = {app: {variable: "1"} for app, (_module, variable) in _DEFERRALS.items()}
 
 
 def admission_env() -> str:
@@ -86,6 +94,45 @@ def _is_gate(parts: Sequence[str]) -> bool:
     if len(parts) >= 3 and parts[-2] == "installation-context":
         return parts[-3] in ("scripts", "bin")
     return parts[-1] == _RESOLVERS[0] and "libs" not in parts
+
+
+def _members(source: Path, module: str) -> Iterator[tuple[str, bytes | None]]:
+    """Each copy of package ``module`` in an application's files and wheels, with its bytes."""
+    for path in source.rglob(module.rsplit("/", 1)[-1]):
+        if path.as_posix().endswith(module):
+            try:
+                yield str(path), path.read_bytes()
+            except OSError:
+                yield str(path), None
+    for wheel in source.rglob("*.whl"):
+        try:
+            with zipfile.ZipFile(wheel) as archive:
+                for member in archive.namelist():
+                    if member.endswith(module):
+                        yield f"{wheel}!{member}", archive.read(member)
+        except (OSError, zipfile.BadZipFile) as error:
+            yield f"{wheel}: {type(error).__name__}", None
+
+
+def deferral_gaps(footprint: Path, apps: Iterable[str]) -> dict[str, list[str]]:
+    """Staged applications whose activation start would ignore its deferral.
+
+    Activation then starts a writer that undoing a failed switch cannot stop.
+    """
+    result: dict[str, list[str]] = {}
+    for app in apps:
+        deferral = _DEFERRALS.get(app)
+        source = footprint / "apps" / app
+        if deferral is None or not source.is_dir():
+            continue
+        module, variable = deferral
+        found = list(_members(source, module))
+        gaps = [where for where, data in found if data is None or variable.encode() not in data]
+        if not found:
+            gaps.append(f"{source}: {module} not found")
+        if gaps:
+            result[app] = gaps
+    return result
 
 
 def staged_gaps(footprint: Path, apps: Iterable[str]) -> dict[str, list[str]]:
