@@ -183,6 +183,17 @@ def test_launch_accepts_a_real_python(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert "python-ok" in proc.stdout
 
+@pytest.mark.skipif(os.name != "nt", reason="PATH python.cmd shim is Windows-only")
+def test_launch_accepts_a_real_python_behind_an_older_one(tmp_path):
+    old_dir = tmp_path / "old-python"
+    old_dir.mkdir()
+    # Stands in for an older interpreter earlier on PATH (e.g. machine-wide 3.9): fails the probe.
+    (old_dir / "python.cmd").write_text("@exit /b 1\r\n")
+    proc = _python_check(tmp_path, [old_dir, Path(sys.executable).parent])
+    assert proc.returncode == 0, proc.stderr
+    assert "python-ok" in proc.stdout
+
+
 def test_launch_python_probe_ignores_a_stale_pythonhome(tmp_path, monkeypatch):
     monkeypatch.setenv("PYTHONHOME", str(tmp_path / "missing-python-home"))
     proc = _python_check(tmp_path, [Path(sys.executable).parent])

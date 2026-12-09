@@ -822,9 +822,11 @@ function Assert-HostLauncherPython {
     # The launcher runs a Python daemon-instance helper. Check up front so a box
     # without Python fails here with the remedy, not as a host that exits before
     # writing any log. The Microsoft Store alias stub is not an interpreter.
-    $python = Get-Command -Name python -All -CommandType Application -ErrorAction SilentlyContinue |
-        Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' } | Select-Object -First 1
-    if ($python) {
+    # Test every PATH candidate, as the daemon-instance helper does: an older
+    # interpreter earlier on PATH (e.g. machine-wide 3.9) must not hide a usable one.
+    $pythons = Get-Command -Name python -All -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' }
+    foreach ($python in $pythons) {
         # Same isolation flags as the daemon-instance helper, so a stale PYTHONHOME can't fail a usable interpreter.
         & $python.Source -I -S -B -X utf8 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>$null
         if ($LASTEXITCODE -eq 0) { return }
