@@ -1554,30 +1554,12 @@ def _cmd_update_steps(
     )
 
 
-def _admit_at_fence(args: list[str]) -> int | None:
-    """Hold a fresh invocation at a footprint migration's write fence.
-
-    Before anything resolves a root, so a command held across the copy follows
-    the selector the migration settled on. ``footprint`` (the migration itself
-    and its observers) and version/help never write Manager state.
-    """
-    if args and args[0] in ("footprint", "--version", "-V", "--help", "-h"):
-        return None
-    from .footprint_follow import FenceRefused, admit
-
-    try:
-        admit()
-    except FenceRefused as exc:
-        print(f"worktree-manager: {exc}", file=sys.stderr)
-        return 75
-    return None
-
-
 def main(argv: list[str] | None = None) -> int:
     _terminal_launch.validate_or_exit()
     args = list(sys.argv[1:] if argv is None else argv)
-    refused = _admit_at_fence(args)
-    if refused is not None:
+    from .footprint_follow import admit_command
+
+    if (refused := admit_command(args, "worktree-manager")) is not None:
         return refused
     inherited_warning = accept_inherited_engine_command()
     if inherited_warning:

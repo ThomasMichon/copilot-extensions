@@ -457,3 +457,20 @@ def admit(home: Path | None = None, timeout: float | None = None) -> None:
         raise FenceRefused(
             f"footprint migration {fence['migrationId']} is copying state; "
             "retry once it finishes")
+
+
+def admit_command(args: list[str], prog: str) -> int | None:
+    """Hold a fresh CLI invocation at the fence before it resolves any root.
+
+    Returns ``75`` (after telling the caller why) when still fenced. The
+    ``footprint`` verbs (the migration itself and its observers) and
+    version/help never write state, so they are never held.
+    """
+    if args and args[0] in ("footprint", "--version", "-V", "--help", "-h"):
+        return None
+    try:
+        admit()
+    except FenceRefused as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 75
+    return None

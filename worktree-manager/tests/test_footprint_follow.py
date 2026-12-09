@@ -271,19 +271,25 @@ def test_fence_of_an_exited_owner_is_inactive(home: Path) -> None:
 
 def test_waiters_are_registered_while_waiting(home: Path) -> None:
     follow.raise_fence(home, "m-1", 30)
+    # The base interpreter avoids a venv redirector (the handle must be the
+    # waiting process), so it is told where this package lives.
     script = (
         "import sys\n"
         "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[2])\n"
         "from worktree_manager import footprint_follow as f\n"
         "sys.exit(0 if f.wait_for_fence(Path(sys.argv[1]), timeout=20, interval=0.05) else 3)\n"
     )
+    package_root = str(Path(follow.__file__).resolve().parents[1])
     waiter = subprocess.Popen(
-        [getattr(sys, "_base_executable", None) or sys.executable, "-c", script, str(home)],
+        [getattr(sys, "_base_executable", None) or sys.executable, "-c", script, str(home),
+         package_root],
         env={**os.environ}, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
         deadline = time.monotonic() + 20
         while waiter.pid not in follow.waiters(home):
+            assert waiter.poll() is None, f"the waiter exited early ({waiter.returncode})"
             assert time.monotonic() < deadline, "the waiter never registered"
             time.sleep(0.05)
         # Bound to this fence and to the waiting process's own incarnation.
