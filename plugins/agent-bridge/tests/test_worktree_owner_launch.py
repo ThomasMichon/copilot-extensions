@@ -598,3 +598,21 @@ async def test_context_failure_is_owner_capability_refusal(monkeypatch: pytest.M
         await authority.worktree_command(["list", "--json"], None)
     assert error.value.code == "worktrees_unavailable"
     assert error.value.effect is None
+
+
+def test_elevated_start_names_its_own_token_file_without_printing_the_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge import elevated, service_start_cli
+
+    monkeypatch.setattr(elevated, "ensure_running", lambda: "secret-elevated-token")
+    monkeypatch.setattr(elevated, "discovered_port", lambda: 9281)
+    monkeypatch.setattr(elevated, "elevated_dir", lambda: tmp_path / "elevated")
+
+    service_start_cli._cmd_elevated(argparse.Namespace(elevated_action="start"))
+
+    out = capsys.readouterr().out
+    assert "secret" not in out
+    # The primary daemon's `agent-bridge token` is the wrong credential here.
+    assert "agent-bridge token" not in out
+    assert str(tmp_path / "elevated" / "auth.yaml") in out

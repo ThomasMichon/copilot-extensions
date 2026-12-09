@@ -51,7 +51,7 @@ def _cmd_elevated(args: argparse.Namespace) -> None:
             sys.exit(1)
         port = elevated.discovered_port()
         print(f"Elevated sub-daemon up on 127.0.0.1:{port}")
-        print("Token:  configured (`agent-bridge token` reveals it)" if tok else "Token:  missing")
+        print(f"Token:  configured in {elevated.elevated_dir() / 'auth.yaml'}" if tok else "Token:  missing")
         print(f"ACP WS: ws://127.0.0.1:{port}/acp/<agent>")
     elif action == "stop":
         elevated.stop(deregister=bool(getattr(args, "deregister", False)))
