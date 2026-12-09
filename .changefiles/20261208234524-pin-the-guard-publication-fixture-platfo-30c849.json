@@ -1,0 +1,9 @@
+{
+  "comment": "Pin the guard-publication fixture platform so WSL host detection does not change its Windows scenario.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}
