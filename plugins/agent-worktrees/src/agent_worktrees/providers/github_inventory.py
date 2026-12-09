@@ -92,6 +92,11 @@ def inventory(
             if reply.status != 200:
                 error = "provider-unavailable"
                 break
+            if (
+                reply.primary_exhausted and reply.primary_reset is not None
+                and reply.primary_reset > time.time()
+            ):
+                backoff = Backoff("graphql-primary", reply.primary_reset, "primary-exhausted")
             data = reply.value.get("data") if isinstance(reply.value, dict) else None
             if not isinstance(data, dict):
                 raise ValueError("missing inventory query data")
@@ -102,7 +107,10 @@ def inventory(
             quota = current_quota
             points += quota.cost
             if quota.remaining == 0:
-                backoff = Backoff("graphql-primary", reset, "primary-exhausted")
+                backoff = Backoff(
+                    "graphql-primary", max(reset, backoff.not_before if backoff else reset),
+                    "primary-exhausted",
+                )
             page = Page.decode(reply.value, repository, size)
             if time.monotonic() >= deadline:
                 error = "operation-budget-exhausted"

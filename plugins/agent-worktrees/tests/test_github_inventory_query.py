@@ -188,16 +188,49 @@ def test_transport_loss_retains_prefix_without_retry_or_rest_fallback(
 
 
 @pytest.mark.parametrize("terminal", [True, False])
+@pytest.mark.parametrize("evidence", ["body", "headers", "both"])
 def test_exhausted_quota_accepts_current_page_but_never_sends_another(
-    monkeypatch: pytest.MonkeyPatch, terminal: bool,
+    monkeypatch: pytest.MonkeyPatch, terminal: bool, evidence: str,
 ) -> None:
     value = envelope([7], total=1 if terminal else 2, after=None if terminal else "next")
-    value["data"]["rateLimit"]["remaining"] = 0
-    calls = transport(monkeypatch, [value])
+    if evidence != "headers":
+        value["data"]["rateLimit"]["remaining"] = 0
+    headers = "" if evidence == "body" else (
+        "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4070908860\r\n"
+    )
+    raw = "HTTP/1.1 200 OK\r\n" + headers + "\r\n" + json.dumps(value)
+    calls = transport(monkeypatch, [subprocess.CompletedProcess([], 0, raw, "")])
     result = inventory.inventory("owner/repository", credential_source=Source())
     assert result["numbers"] == [7] and len(calls) == 1
     assert result["outcome"] == ("complete" if terminal else "partial")
     assert result["backoff"]["resource"] == "graphql-primary"
+    assert result["backoff"]["not_before"] == (4070908800 if evidence == "body" else 4070908860)
+    assert result["validated_primary_points"] == 1
+
+
+@pytest.mark.parametrize("defect", ["missing-quota", "invalid-quota", "malformed-json"])
+def test_success_headers_retain_exhaustion_when_body_evidence_is_invalid(
+    monkeypatch: pytest.MonkeyPatch, defect: str,
+) -> None:
+    value = envelope([8], total=2)
+    if defect == "missing-quota":
+        del value["data"]["rateLimit"]
+    else:
+        value["data"]["rateLimit"]["cost"] = 2
+    raw = (
+        "HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 0\r\n"
+        "X-RateLimit-Reset: 4070908860\r\n\r\n"
+        + ("{" if defect == "malformed-json" else json.dumps(value))
+    )
+    calls = transport(monkeypatch, [
+        envelope([7], total=2, after="next"), subprocess.CompletedProcess([], 0, raw, ""),
+    ])
+    result = inventory.inventory("owner/repository", credential_source=Source())
+    assert result["outcome"] == "partial" and result["numbers"] == [7] and result["pages"] == 1
+    assert result["error"] == "invalid-provider-evidence" and len(calls) == 2
+    assert result["backoff"] == {
+        "resource": "graphql-primary", "not_before": 4070908860, "reason": "primary-exhausted",
+    }
     assert result["validated_primary_points"] == 1
 
 
