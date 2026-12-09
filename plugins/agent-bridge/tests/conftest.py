@@ -264,3 +264,13 @@ def test_config(tmp_path: Path) -> ServiceConfig:
 def auth_token(tmp_path: Path) -> str:
     """Generate a test auth token."""
     return "test-token-abc123"
+
+
+@pytest.fixture(autouse=True)
+def _strict_session_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse session lifecycle writes that ``session_state.publish`` would flag.
+
+    Production warns once per call site; tests raise, so a new write from a
+    worker thread or a loop-less caller fails here.
+    """
+    monkeypatch.setenv("AGENT_BRIDGE_STRICT_SESSION_WRITES", "1")

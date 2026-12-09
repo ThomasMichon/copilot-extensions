@@ -1,0 +1,9 @@
+{
+  "comment": "Write a session's status, client and prompt task through one publish point that flags writes from outside an event loop",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

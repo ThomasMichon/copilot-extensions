@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING, Literal, Mapping
 from pydantic import TypeAdapter
 from zdd.private_protocol import MAX_FRAME_BYTES, Deadline, PrivateIPCError, Refusal
 
+from . import session_state
 from .events import EventLog, SseEvent
-from .models import SessionStatus
 from .resolver_runtime import _encode
 from .session_host.private_receipt import HostReceipt, VerifiedHostReceipt, decode_host_receipt
+from .session_status import SessionStatus
 from .transport import SpawnTarget
 
 if TYPE_CHECKING:
@@ -71,14 +72,16 @@ class SessionSnapshot:
     sessions: list[SessionMetadata] = field(repr=False)
 
 
-_ADAPTER = TypeAdapter(SessionSnapshot)
-_SEMANTIC = (
+_ADAPTER: TypeAdapter[SessionSnapshot] = TypeAdapter(SessionSnapshot)
+# Restored with setattr; ``status`` is restored through ``session_state.publish``.
+_RESTORED = (
     "session_id", "name", "target", "agent_name", "caller_id", "caller_session_id",
-    "status", "restart_status", "background_recovery_enabled", "turn_count",
+    "restart_status", "background_recovery_enabled", "turn_count",
     "context_size", "context_used", "usage_model", "model_override", "effort_override",
     "last_usage_at", "created_at", "updated_at", "last_output_at", "last_heartbeat_at",
     "acp_session_id", "mcp_servers", "parity_fault_result", "progress",
 )
+_SEMANTIC = (*_RESTORED, "status")
 
 
 def decode_sessions(payload: object) -> SessionSnapshot:
@@ -208,7 +211,8 @@ def capture_sessions(
             "sessions": sessions,
         }
         decode_sessions(payload)
-        return json.loads(_encode(payload))
+        captured: dict[str, object] = json.loads(_encode(payload))
+        return captured
     except PrivateIPCError:
         raise
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
@@ -222,24 +226,26 @@ def hydrate_sessions(manager: SessionManager, snapshot: SessionSnapshot) -> None
     state = decode_sessions(asdict(snapshot))
     if manager._sessions:
         raise PrivateIPCError(Refusal.AUTHORITY)
-    for metadata in state.sessions:
-        session = Session(
-            metadata.session_id, metadata.name, metadata.target,
-            metadata.agent_name, metadata.caller_id, metadata.caller_session_id,
-            preserve_target=True,
-        )
-        for name in _SEMANTIC:
-            setattr(session, name, getattr(metadata, name))
-        session._crossed_thresholds = set(metadata.crossed_thresholds)
-        session._handoff_pending = metadata.handoff_pending
-        session._stop_requested = metadata.stop_requested
-        session._stop_notices = metadata.stop_notices
-        if metadata.events is not None:
-            session.event_log = EventLog.from_captured_events(
-                metadata.events, metadata.next_event_id, db=manager._db,
-                session_id=metadata.session_id, acp_session_id=metadata.acp_session_id,
-                worktree_id=metadata.target.worktree_id,
+    with session_state.hydrating():  # a restore, not a live transition
+        for metadata in state.sessions:
+            session = Session(
+                metadata.session_id, metadata.name, metadata.target,
+                metadata.agent_name, metadata.caller_id, metadata.caller_session_id,
+                preserve_target=True,
             )
-        manager._sessions[metadata.session_id] = session
+            for name in _RESTORED:
+                setattr(session, name, getattr(metadata, name))
+            session_state.publish(session, status=metadata.status)
+            session._crossed_thresholds = set(metadata.crossed_thresholds)
+            session._handoff_pending = metadata.handoff_pending
+            session._stop_requested = metadata.stop_requested
+            session._stop_notices = metadata.stop_notices
+            if metadata.events is not None:
+                session.event_log = EventLog.from_captured_events(
+                    metadata.events, metadata.next_event_id, db=manager._db,
+                    session_id=metadata.session_id, acp_session_id=metadata.acp_session_id,
+                    worktree_id=metadata.target.worktree_id,
+                )
+            manager._sessions[metadata.session_id] = session
     # Observed in-flight flags and receipts are NOT restored Tasks or custody.
     manager._private_session_snapshot = state

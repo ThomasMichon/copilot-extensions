@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .local_launch_preparation import PreparedLocalLaunch
     from .retained_session_recovery import RetainedRecovery
     from .session_manager import SessionManager
+from .session_state import publish
 from .transport import SpawnTarget
 from .startup_progress import step
 
@@ -314,7 +315,7 @@ class _SessionHostConnectionMixin(
             if acquisition_launch is not None:
                 acquisition_launch.retain_client(client)
             if recovery_operation is not None:
-                recovery_operation.session.client = client
+                publish(recovery_operation.session, client=client)
             if manual_permissions:
                 client.auto_approve = False
             with capture_acp_parse_errors() as parse_errors:

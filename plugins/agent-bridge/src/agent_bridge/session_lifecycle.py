@@ -14,6 +14,7 @@ from .adopted_turn import is_adopted, record_turn_state, turn_live
 from .interleave_points import checkpoint
 from .session_host_recovery_outcomes import capture_launch_handles
 from .session_launch_lock import deadline_scope, end_lock_scope
+from .session_state import publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .turn_admission import drop_unsent_turn, teardown_fence
@@ -148,7 +149,7 @@ class _SessionLifecycleMixin:
                         if session.event_log is not None:
                             session.event_log.set_telemetry_identity(acp_session_id=accepted_sid)
                 if not owned(session) or not shutdown_failed and client_quiescent(client):
-                    session.client = None
+                    publish(session, client=None)
                 else:
                     log.warning(
                         "Managed remote teardown remains pending for session %s; retaining client",
@@ -564,7 +565,7 @@ class _SessionLifecycleMixin:
                 # endpoint. Redeploy detaches keep it: their turn survives.
                 if not allow_background_recovery:
                     relays.extend(self._relays.pop(session_id, []))
-                session.status = SessionStatus.STOPPED
+                publish(session, status=SessionStatus.STOPPED)
                 session._stop_requested = False  # the stop a notice announced has happened
                 session.background_recovery_enabled = self._db.update_session_stopped(
                     session_id, time.time(), allow_background_recovery,
@@ -885,7 +886,7 @@ class _SessionLifecycleMixin:
             # A successfully released session must never resume, even if
             # deferred cancellation interrupts the remaining cleanup.
             committed.append(True)
-            session.status = SessionStatus.ENDED
+            publish(session, status=SessionStatus.ENDED)
             self._db.update_session_status(
                 session_id, SessionStatus.ENDED.value, time.time(),
             )
@@ -927,7 +928,7 @@ class _SessionLifecycleMixin:
                 cancellation = exc
 
         def commit_ended() -> None:
-            session.status = SessionStatus.ENDED
+            publish(session, status=SessionStatus.ENDED)
             # Same-machine mirror of the container lock release above (claim-
             # consistency sweep, agent-bridge-cli-mode-sessions Phase 4
             # follow-up): idempotent no-op if this session never held one.
