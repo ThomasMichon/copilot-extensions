@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
+import zipfile
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -30,6 +33,7 @@ from worktree_manager import application_footprints
 from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_detach as detaching
+from worktree_manager import footprint_migration_lifecycle as lifecycle
 from worktree_manager import footprint_migration_processes as processes
 from worktree_manager import footprint_migration_receivers as receivers
 from worktree_manager import footprint_migration_services as services
@@ -128,6 +132,9 @@ class World:
         self.monitored: list[tuple[list[Path], list[int]]] = []
         self._next = 70000
         self.python = str(home.parent / "uv" / "python" / "python.exe")
+        # Global options the vault service ran with, and those each verb carried.
+        self.vault_options = "--foreground --persistent"
+        self.options: list[tuple[str, tuple[str, ...]]] = []
 
     def root(self, app: str, side: str) -> Path:
         if side == "new":
@@ -140,7 +147,7 @@ class World:
         if app == "agent-vault":
             cmdline = (
                 f'"{self.python}" -B -c "import runpy;runpy.run_module(\'agent_vault.service\')" '
-                f"{root / 'versions' / '0.2.0' / 'Lib' / 'site-packages'} --foreground --persistent"
+                f"{root / 'versions' / '0.2.0' / 'Lib' / 'site-packages'} {self.vault_options}"
             )
             exe = self.python
         elif app == "worktree-manager":
@@ -184,6 +191,10 @@ class World:
         path = Path(argv[index])
         app = path.name.split(".")[0]
         verb = tuple(argv[index + 1:])
+        options: tuple[str, ...] = ()
+        if verb[:1] == ("--configuration-root",):
+            options, verb = verb[:2], verb[2:]
+        self.options.append((app, options))
         side = path.read_text(encoding="utf-8").split()[0]
         self.verbs.append((app, verb, side))
         self.environments.append(dict(env))
@@ -516,6 +527,222 @@ def test_resume_starts_every_stopped_service_when_one_start_fails(home: Path) ->
     resumed = next(step for step in result["steps"] if step["step"] == "resume")
     assert resumed["result"]["started"] == ["agent-dispatch"]
     assert "agent-vault start exited 5" in resumed["error"]
+
+
+def gated(world: World) -> tuple[receivers.Runner, list[str]]:
+    """``world``'s runner behind the shared maintenance gate every global launcher runs.
+
+    Returns the runner and the tokens its verbs carried; an invocation the gate
+    refuses exits 126 and acts on nothing, as the installed launchers do.
+    """
+    facade = migration._installation_context()
+    carried: list[str] = []
+
+    def admitted(env: Mapping[str, str]) -> bool:
+        inspection = facade._maintenance_inspection(
+            profile=world.home, plugin_root=None, current_time=datetime.now(timezone.utc),
+            host=socket.gethostname(), pid_is_live=lambda pid: True,
+        )
+        return inspection["state"] == "inactive" or bool(
+            inspection["state"] == "active" and facade._maintenance_admitted(inspection, env)
+        )
+
+    def runner(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        token = env.get(lifecycle.admission_env())
+        if token:
+            carried.append(token)
+        # The window stays shut to anything that does not carry the owner's token.
+        assert not admitted({k: v for k, v in env.items() if k != lifecycle.admission_env()}) or (
+            not (world.home / ".copilot-extensions" / "maintenance").exists()
+        )
+        if not admitted(env):
+            world.verbs.append(("refused", tuple(argv[-1:]), "gate"))
+            return 126
+        return world.runner(argv, env, timeout, log)
+
+    return runner, carried
+
+
+def test_gated_lifecycle_verbs_run_under_the_migrations_own_maintenance(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    # A token the invoking shell happened to carry is never what a verb presents.
+    monkeypatch.setenv(lifecycle.admission_env(), "f" * 48)
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    runner, carried = gated(world)
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+    steps = receivers.ReceiverSteps(
+        footprints=footprints, runner=runner, retire=world.retire, monitor=world.monitor,
+    )
+
+    applied = run(migration.apply, home, steps, enumerator=world.enumerate)
+
+    assert applied["outcome"] == "applied", applied
+    assert [(app, verb) for app, verb, _side in world.verbs] == [
+        ("agent-dispatch", ("_stop-coordinator",)), ("agent-vault", ("stop",)),
+        ("agent-vault", ("start",)), ("agent-dispatch", ("_ensure-coordinator",)),
+    ]
+    assert len(carried) == 4 and len(set(carried)) == 1 and carried[0] != "f" * 48
+    assert world.side("agent-dispatch") == "new" and world.side("agent-vault") == "new"
+    # The token never reaches a command line, the journal or the completion notice.
+    recorded = json.dumps(applied) + "".join(
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in (home / ".copilot-extensions").rglob("*") if path.is_file()
+        and path.suffix in (".json", ".log")
+    )
+    assert carried[0] not in recorded
+    assert not any(carried[0] in " ".join(map(str, env.values())) for env in [
+        {k: v for k, v in env.items() if k != lifecycle.admission_env()}
+        for env in world.environments
+    ])
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ('--configuration-root "{root}" --foreground', ("--configuration-root", "{root}")),
+    ('--configuration-root="{root}" --foreground', ("--configuration-root", "{root}")),
+    ('--configuration-root "{root}" --native-default-owner --foreground', ()),
+    ("--foreground --persistent", ()),
+], ids=["separate", "equals", "native-default-owner", "no-root"])
+def test_a_vault_starts_again_with_the_configuration_root_it_ran_with(
+    home: Path, options: str, expected: tuple[str, ...],
+) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    root = home.parent / "adopted repo"
+    root.mkdir()
+    world = World(home)
+    world.vault_options = options.format(root=root)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert applied["outcome"] == "applied", applied
+    starts = [
+        carried for (app, carried), (_app, verb, _side) in zip(world.options, world.verbs)
+        if app == "agent-vault" and verb == ("start",)
+    ]
+    assert starts == [tuple(part.format(root=root) for part in expected)]
+    stops = [carried for app, carried in world.options if app == "agent-vault"][:1]
+    assert stops == [()]
+
+
+def test_a_failed_stop_resumes_only_the_services_whose_stop_ran(home: Path) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    world.failures[("agent-dispatch", "_stop-coordinator")] = 126
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    # The vault's stop never ran, so it is never "started" again; dispatch's outcome
+    # is unknown, so it is.
+    assert [(app, verb) for app, verb, _side in world.verbs] == [
+        ("agent-dispatch", ("_stop-coordinator",)), ("agent-dispatch", ("_ensure-coordinator",)),
+    ]
+    assert world.side("agent-vault") == "legacy"
+    quiesce = next(step for step in result["steps"] if step["step"] == "quiesce")
+    assert quiesce["result"]["stopped"] == []
+    assert quiesce["result"]["uncertain"] == ["agent-dispatch"]
+    resumed = next(step for step in result["steps"] if step["step"] == "resume")
+    assert resumed["result"]["started"] == ["agent-dispatch"]
+
+
+def test_plan_refuses_installed_gates_that_would_refuse_the_migrations_own_verbs(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    payload = home.parent / "payload"
+    write(home / ".agent-dispatch" / "payload-dir", f"{payload}\n")
+    gate = write(payload / "scripts" / "installation-context" / "installation-context.sh", "old\n")
+    marked = lifecycle.ADMISSION_MARKER.decode() + "\n"
+    write(home / ".agent-dispatch" / "bin" / "installation-context"
+          / "_installation_context_maintenance.py", marked)
+    footprint = home.parent / "footprint"
+    footprint.mkdir()
+    world = World(home)
+    steps = world.steps(FakeFootprints(home, DISPATCH), footprint)
+
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+
+    refusal = next(
+        r for r in report["refusals"] if r["reason"] == "maintenance-admission-unsupported"
+    )
+    assert refusal["apps"] == {"agent-dispatch": [str(gate)]}
+
+    write(gate, marked)
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+    assert "maintenance-admission-unsupported" not in reasons(report)
+
+
+def stale_gates(source: Path) -> str:
+    """Give ``source`` one marked gate, one ignored snapshot and one stale wheel member."""
+    write(source / "scripts" / "installation-context" / "installation-context.sh",
+          lifecycle.ADMISSION_MARKER.decode() + "\n")
+    # A frozen snapshot no launcher consults is not a gate.
+    write(source / "scripts" / "snapshot" / "libs" / "installation-context"
+          / "installation-context.sh", "old\n")
+    wheel = source / "wheels" / "agent_dispatch-0.2.0-py3-none-any.whl"
+    wheel.parent.mkdir(parents=True)
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("agent_dispatch/_installation_context_maintenance.py", "old\n")
+    return f"{wheel}!agent_dispatch/_installation_context_maintenance.py"
+
+
+def test_stage_refuses_a_footprint_whose_gates_would_refuse_the_migrations_own_verbs(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    stale: list[str] = []
+
+    class Producing(FakeFootprints):
+        def produce(self, home: Path, output: Path, deadline: float) -> Path:
+            stale.append(stale_gates(output / "apps" / "agent-dispatch"))
+            return super().produce(home, output, deadline)
+
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+
+    result = run(migration.apply, home, world.steps(Producing(home, DISPATCH)),
+                 enumerator=world.enumerate)
+
+    assert result["outcome"] != "applied", result
+    error = result["error"]
+    assert error.startswith("RuntimeError: stage refused") and "maintenance-admission" in error
+    assert json.dumps(stale[0])[1:-1] in error
+    assert "snapshot" not in error
+    assert world.verbs == [] and world.side("agent-dispatch") == "legacy"
+    assert migration.read_selector(home) == "legacy"
+
+
+def test_plan_refuses_a_prepared_footprint_whose_gates_would_refuse_the_migrations_own_verbs(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    footprint = home.parent / "footprint"
+    member = stale_gates(footprint / "apps" / "agent-dispatch")
+    world = World(home)
+    steps = world.steps(FakeFootprints(home, DISPATCH), footprint)
+
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+
+    refusal = next(
+        r for r in report["refusals"]
+        if r["reason"] == "maintenance-admission-unsupported" and r["step"] == "stage"
+    )
+    assert refusal["apps"] == {"agent-dispatch": [member]}
 
 
 def test_keep_starts_every_stopped_service_when_one_start_fails(home: Path) -> None:

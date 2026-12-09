@@ -212,8 +212,9 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
     (
         "bridge-daemon", _bridge_daemon,
         "'agent-bridge service stop' terminates the daemon and every session it hosts, so "
-        "migrate does not run it: end the bridge sessions, then run it before the drain "
-        "timeout; the daemon restarts on the next agent-bridge command",
+        "migrate does not run it: end the bridge sessions and run it before --apply; "
+        "agent-bridge commands are refused during the migration's maintenance, which also "
+        "keeps the daemon from restarting, and the drain stops before copying if it still runs",
     ),
 )
 
@@ -359,7 +360,7 @@ def scrubbed_environment(environ: Mapping[str, str] | None = None) -> dict[str, 
     )
     dropped = {
         "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT", "AGENT_HOME",
-        "AGENT_RT_ROOT", "AGENT_CONTAINERS_STATE_DIR",
+        "AGENT_RT_ROOT", "AGENT_CONTAINERS_STATE_DIR", "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN",
         "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__",
         *(prefix + suffix for prefix in prefixes for suffix in suffixes),
     }

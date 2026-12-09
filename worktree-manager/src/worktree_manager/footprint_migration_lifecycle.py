@@ -1,0 +1,138 @@
+"""What ``footprint migrate`` hands its own lifecycle verbs.
+
+The migration holds user-scope maintenance while it stops, switches and starts
+services, and every gated launcher refuses invocations during maintenance. Its
+own verbs carry its maintenance token in a private environment variable that
+the shared installation-context resolution admits only on an exact match with
+the active sidecar; the token never appears on a command line or in a log. A
+gate older than that admission would refuse them, so a migration refuses
+before entering maintenance when an installed or staged gate lacks it.
+
+Services that run against an explicit configuration root (the vault) start
+again with the root their stopped process carried.
+"""
+
+from __future__ import annotations
+
+import re
+import zipfile
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+
+from .footprint_migration_processes import ProcessInfo
+
+# The canonical resolver carries this line exactly when it admits the env token.
+ADMISSION_MARKER = b"# maintenance admission: token-env-v1"
+_RESOLVERS = ("_installation_context_maintenance.py", "installation-context.sh")
+_GATE_DIRECTORIES = ("bin/installation-context", "scripts/installation-context")
+_ARGUMENT = re.compile(r'(?:[^\s"]+|"[^"]*")+')
+
+
+def admission_env() -> str:
+    from . import _installation_context as facade
+
+    return str(getattr(facade, "MAINTENANCE_ADMISSION_ENV"))
+
+
+def admitted_environment(environment: Mapping[str, str], token: str | None) -> dict[str, str]:
+    """``environment`` plus the token, for one lifecycle verb's child only."""
+    child = dict(environment)
+    if token:
+        child[admission_env()] = token
+    return child
+
+
+def _unmarked(files: Iterable[Path]) -> list[str]:
+    gaps = []
+    for path in files:
+        try:
+            if ADMISSION_MARKER not in path.read_bytes():
+                gaps.append(str(path))
+        except OSError:
+            gaps.append(str(path))
+    return gaps
+
+
+def installed_gaps(home: Path, apps: Iterable[str]) -> dict[str, list[str]]:
+    """Installed gate resolvers that would refuse the migration's own verbs, per app.
+
+    A legacy global launcher runs its gate from ``~/.<app>/bin`` or from the
+    payload its ``payload-dir`` names; an app without such a gate is not gated.
+    """
+    result: dict[str, list[str]] = {}
+    for app in apps:
+        roots = [home / f".{app}"]
+        try:
+            payload = (home / f".{app}" / "payload-dir").read_text(encoding="utf-8").strip()
+        except OSError:
+            payload = ""
+        if payload and Path(payload).is_absolute():
+            roots.append(Path(payload))
+        files = [
+            root / directory / name for root in roots for directory in _GATE_DIRECTORIES
+            for name in _RESOLVERS if (root / directory / name).is_file()
+        ]
+        gaps = _unmarked(files)
+        if gaps:
+            result[app] = gaps
+    return result
+
+
+def _is_gate(parts: Sequence[str]) -> bool:
+    """A gate resolver sits in ``scripts``/``bin`` ``installation-context`` or in a package.
+
+    Frozen snapshots nested under a ``libs`` tree are not consulted by launchers.
+    """
+    if len(parts) >= 3 and parts[-2] == "installation-context":
+        return parts[-3] in ("scripts", "bin")
+    return parts[-1] == _RESOLVERS[0] and "libs" not in parts
+
+
+def staged_gaps(footprint: Path, apps: Iterable[str]) -> dict[str, list[str]]:
+    """Resolvers in a footprint's applications (files and wheel members) lacking admission."""
+    result: dict[str, list[str]] = {}
+    for app in apps:
+        source = footprint / "apps" / app
+        if not source.is_dir():
+            continue
+        gaps = _unmarked(
+            path for name in _RESOLVERS for path in source.rglob(name)
+            if _is_gate(path.relative_to(source).parts)
+        )
+        for wheel in source.rglob("*.whl"):
+            try:
+                with zipfile.ZipFile(wheel) as archive:
+                    for member in archive.namelist():
+                        if member.rsplit("/", 1)[-1] in _RESOLVERS and _is_gate(
+                            member.split("/"),
+                        ) and ADMISSION_MARKER not in archive.read(member):
+                            gaps.append(f"{wheel}!{member}")
+            except (OSError, zipfile.BadZipFile) as error:
+                gaps.append(f"{wheel}: {type(error).__name__}")
+        if gaps:
+            result[app] = gaps
+    return result
+
+
+def _arguments(process: ProcessInfo) -> list[str]:
+    return [token.replace('"', "") for token in _ARGUMENT.findall(process.cmdline or "")]
+
+
+def configuration_prefix(processes: Sequence[ProcessInfo]) -> tuple[str, ...]:
+    """The global vault options that reselect the root a stopped service ran with.
+
+    A native default owner is reselected by the vault's own default-owner
+    configuration, so it starts without an explicit root; so does a service
+    whose command line names no root, or names more than one.
+    """
+    roots: set[str] = set()
+    for process in processes:
+        arguments = _arguments(process)
+        if "--native-default-owner" in arguments:
+            return ()
+        for index, argument in enumerate(arguments):
+            if argument == "--configuration-root" and index + 1 < len(arguments):
+                roots.add(arguments[index + 1])
+            elif argument.startswith("--configuration-root="):
+                roots.add(argument.partition("=")[2])
+    return ("--configuration-root", roots.pop()) if len(roots) == 1 else ()

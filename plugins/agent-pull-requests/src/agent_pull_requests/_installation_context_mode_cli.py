@@ -215,7 +215,7 @@ def resolve_installation_mode(
     if invalid_reason is not None:
         status = "invalid"
         reason = invalid_reason
-    elif maintenance["state"] in {"active", "stale"}:
+    elif _maintenance_blocks(maintenance, environment):
         status = "maintenance-blocked"
         reason = f"maintenance-{maintenance['state']}"
     elif activation["state"] == "foreign" or legacy["status"] == "foreign-environment":

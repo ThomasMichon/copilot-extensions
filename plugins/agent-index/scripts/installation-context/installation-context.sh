@@ -4168,6 +4168,7 @@ policy_snapshot() {
 
 maintenance_sidecar_snapshot() {
     local file="$1" owner host pid reason entered_at expected_until entered_epoch expected_epoch now_epoch state
+    local token="" admitted=false
     [[ "$(json_type_path "$file" "")" == object ]] ||
         fail "Maintenance sidecar must be a JSON object."
     [[ "$(json_type_path "$file" owner)" == string ]] || fail "Maintenance owner must be a string."
@@ -4198,8 +4199,16 @@ maintenance_sidecar_snapshot() {
         ((entered_epoch <= now_epoch)) && ((now_epoch <= expected_epoch)); then
         state=active
     fi
-    printf 'state\t%s\nowner\t%s\nhost\t%s\npid\t%s\nreason\t%s\nenteredAt\t%s\nexpectedUntil\t%s\n' \
-        "$state" "$owner" "$host" "$pid" "$reason" "$entered_at" "$expected_until"
+    # maintenance admission: token-env-v1. Only the active owner's exact
+    # private token admits its own lifecycle commands; it is never printed.
+    if [[ "$state" == active && -n "${COPILOT_EXTENSIONS_MAINTENANCE_TOKEN-}" ]]; then
+        json_optional_string_into token "$file" token
+        if ((${#token} >= 32)) && [[ "$token" == "$COPILOT_EXTENSIONS_MAINTENANCE_TOKEN" ]]; then
+            admitted=true
+        fi
+    fi
+    printf 'state\t%s\nowner\t%s\nhost\t%s\npid\t%s\nreason\t%s\nenteredAt\t%s\nexpectedUntil\t%s\nadmitted\t%s\n' \
+        "$state" "$owner" "$host" "$pid" "$reason" "$entered_at" "$expected_until" "$admitted"
 }
 
 activation_snapshot() {
@@ -4643,6 +4652,7 @@ MAINTENANCE_PID=""
 MAINTENANCE_REASON_TEXT=""
 MAINTENANCE_ENTERED_AT=""
 MAINTENANCE_EXPECTED_UNTIL=""
+MAINTENANCE_ADMITTED=false
 
 apply_maintenance_marker() {
     local scope="$1" marker="$2" sidecar="$3" snapshot
@@ -4655,6 +4665,7 @@ apply_maintenance_marker() {
     MAINTENANCE_REASON_TEXT=""
     MAINTENANCE_ENTERED_AT=""
     MAINTENANCE_EXPECTED_UNTIL=""
+    MAINTENANCE_ADMITTED=false
     if [[ -L "$marker" || -L "$sidecar" || ! -f "$sidecar" ]]; then
         MAINTENANCE_STATE=stale
         return 0
@@ -4670,6 +4681,7 @@ apply_maintenance_marker() {
     MAINTENANCE_REASON_TEXT="$(snapshot_value "$snapshot" reason || true)"
     MAINTENANCE_ENTERED_AT="$(snapshot_value "$snapshot" enteredAt || true)"
     MAINTENANCE_EXPECTED_UNTIL="$(snapshot_value "$snapshot" expectedUntil || true)"
+    MAINTENANCE_ADMITTED="$(snapshot_value "$snapshot" admitted || printf false)"
 }
 
 resolve_maintenance_result() {
@@ -4685,6 +4697,7 @@ resolve_maintenance_result() {
     MAINTENANCE_REASON_TEXT=""
     MAINTENANCE_ENTERED_AT=""
     MAINTENANCE_EXPECTED_UNTIL=""
+    MAINTENANCE_ADMITTED=false
     user_marker="$CURRENT_PROFILE_HOME/.copilot-extensions/maintenance"
     user_sidecar="$CURRENT_PROFILE_HOME/.copilot-extensions/maintenance.json"
     if [[ -e "$user_marker" || -L "$user_marker" ]]; then
@@ -5259,7 +5272,7 @@ run_status_action() {
     elif [[ "$ACTIVATION_STATUS" == invalid ]]; then
         status=invalid
         reason=activation-invalid
-    elif [[ "$MAINTENANCE_STATE" == active ]]; then
+    elif [[ "$MAINTENANCE_STATE" == active && "$MAINTENANCE_ADMITTED" != true ]]; then
         status=maintenance-blocked
         reason=maintenance-active
     elif [[ "$MAINTENANCE_STATE" == stale ]]; then
