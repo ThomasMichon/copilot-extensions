@@ -57,6 +57,18 @@ class RemoteSpawnCleanupPendingError(RuntimeError):
     """A launched far-side Host could not be confirmed dead after failure."""
 
 
+class LaunchInterrupted(asyncio.CancelledError):
+    """A cancellation a local spawn held until its launch ended.
+
+    ``spawned`` is the Host it started (``None`` when the launch failed),
+    so the caller that owes its cleanup still receives it.
+    """
+
+    def __init__(self, spawned: Any = None) -> None:
+        super().__init__()
+        self.spawned = spawned
+
+
 def _as_list(value: Any) -> list[Any]:
     if value is None:
         return []

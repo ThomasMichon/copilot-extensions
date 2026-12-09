@@ -757,8 +757,8 @@ class _SessionHostLaunchFenceMixin:
     async def _finish_retirement(self, rec: Any, reason: str) -> None:
         """Finish ``rec``'s committed reap now, for an operation about to relaunch.
 
-        A local launch is reaped (:meth:`_reap_launch`). A remote one is retired
-        only once its far-side stop is confirmed now
+        A local launch is reaped (:meth:`_reap_launch`). A remote one is
+        retired only once its far-side stop is confirmed now
         (:meth:`_finish_remote_retirement`); until then, or when another launch
         was indexed during that stop, this raises
         :class:`LaunchFencePendingError` (``exit``), so nothing respawns beside
@@ -772,41 +772,47 @@ class _SessionHostLaunchFenceMixin:
         if not await self._finish_remote_retirement(rec):
             raise LaunchFencePendingError(rec.session_id, "exit")
 
-    async def _retire_before_owned_spawn(self, session: Any, spawn_target: Any = None) -> None:
-        """Retire ``session``'s still-indexed launch before a bridge-owned relaunch.
+    async def _retire_before_owned_spawn(
+        self, session: Any, spawn_target: Any = None, *,
+        reason: str = "replaced by a bridge-owned relaunch",
+    ) -> None:
+        """Retire ``session``'s still-indexed launch before a relaunch.
 
-        ``spawn_target`` (default ``session.target``) is what ``core.spawn``
-        will launch. Callers decide hosting under the lifecycle lock first; the
+        ``spawn_target`` (default ``session.target``) is what the relaunch will
+        launch. Callers decide hosting under the lifecycle lock first; the
         CodeSpace launch policy :func:`~.transport.spawn` also asks is asked
         here before anything is retired, so a refused relaunch leaves the
         launch in place. A spawn failing after the retirement is a failed
         relaunch, not a refusal: nothing may spawn beside the old Host.
 
-        A resume, recreate or resync that falls back to a bridge-owned child
-        (``core.spawn``) runs only once no Session Host launch for the session
-        remains: a client shutdown merely detaches from a Host, and a failed
-        reattach keeps a live one indexed. Under the caller's launch lock the
-        record is admitted (:meth:`_admit_relaunch`), then stopped and retired
-        -- a local launch through :meth:`_reap_launch`. A remote one follows
-        the same durable-intent order: its ``retiring`` marker is committed
-        (with this daemon's forward and relays detached under that fence and
-        then killed) and its retirement noted for the heartbeat
-        (:meth:`retry_remote_retirements`) *before* the far-side stop is
-        asked for (:meth:`_finish_retirement`). An exit that is not confirmed
-        -- a lost stop response included -- raises a pending error and keeps
-        the marked record and that retry obligation, so nothing spawns beside
-        it and a later resume or startup finishes the retirement rather than
-        adopting the launch. A remote launch without an endpoint has nothing
-        to stop and is retired at once (as :meth:`_reap_host_record` does).
+        A resume, recreate or resync that launches a new agent -- under a local
+        Session Host (:mod:`~agent_bridge.hosted_relaunch`) or as a
+        bridge-owned child (``core.spawn``) -- runs only once no Session Host
+        launch for the session remains: a client shutdown merely detaches from
+        a Host, and a failed reattach keeps a live one indexed. Under the
+        caller's launch lock an unsettled earlier launch is settled first, or
+        refuses; the record is then admitted (:meth:`_admit_relaunch`), stopped
+        and retired -- a local launch through :meth:`_reap_launch`. A remote
+        one follows the same durable-intent order: its ``retiring`` marker is
+        committed (with this daemon's forward and relays detached under that
+        fence and then killed) and its retirement noted for the heartbeat
+        (:meth:`retry_remote_retirements`) *before* the far-side stop is asked
+        for (:meth:`_finish_retirement`). An exit that is not confirmed -- a
+        lost stop response included -- raises a pending error and keeps the
+        marked record and that retry obligation, so nothing spawns beside it
+        and a later resume or startup finishes the retirement rather than
+        adopting the launch. A remote launch without an endpoint has nothing to
+        stop and is retired at once (as :meth:`_reap_host_record` does).
         """
         self = cast("SessionManager", self)
+        from .hosted_transport_prepare import _settle_unsettled
+        await _settle_unsettled(self, session.session_id)
         rec = await self._admit_relaunch(session)
         if rec is None:
             return
         from .venue_launch_policy import gate_raw_codespace_spawn
 
         await gate_raw_codespace_spawn(spawn_target or session.target)
-        reason = "replaced by a bridge-owned relaunch"
         if getattr(rec, "boundary", "local") == "local":
             await self._reap_launch(rec, reason)
             return

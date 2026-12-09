@@ -6,6 +6,8 @@ import asyncio
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..local_launch_owner import LocalLaunchOwner
     from ..retained_session_recovery import RetainedRecovery
     from .spawner import SpawnedHost
@@ -29,7 +31,43 @@ class LocalSpawner:
         env: dict[str, str] | None = None, session_id: str = "",
         acquisition_launch: LocalLaunchOwner | None = None,
         recovery_operation: RetainedRecovery | None = None,
+        journaled_launch: bool = False,
     ) -> SpawnedHost:
+        """Launch the Host in a worker thread a cancellation cannot stop.
+
+        With ``acquisition_launch`` or ``recovery_operation`` that owner
+        retains the Host from the worker thread itself, and with
+        ``journaled_launch`` (a cold-outage replacement) the durable
+        ``launching`` journal entry keeps the launch in the drain census and
+        refuses another until it is reconciled; either way a cancellation
+        returns at once. Otherwise the caller is the Host's only holder: the
+        launch runs on a bare executor future no Task cancellation (a loop
+        shutdown cancels every Task) can detach from, and a cancellation that
+        arrived meanwhile is raised once it ends, as
+        :class:`~.spawner.LaunchInterrupted` carrying the Host it started.
+        """
+        from .index_writer import held_wait
+        from .spawner import LaunchInterrupted
+
+        launch = self.launch_call(
+            child_argv, cwd=cwd, env=env, session_id=session_id,
+            acquisition_launch=acquisition_launch, recovery_operation=recovery_operation,
+        )
+        if journaled_launch or acquisition_launch is not None or recovery_operation is not None:
+            return await asyncio.to_thread(launch)
+        work, interrupted = await held_wait(launch)
+        failed = work.cancelled() or work.exception() is not None
+        if interrupted:
+            raise LaunchInterrupted(None if failed else work.result())
+        return work.result()
+
+    def launch_call(
+        self, child_argv: list[str], *, cwd: str | None = None,
+        env: dict[str, str] | None = None, session_id: str = "",
+        acquisition_launch: LocalLaunchOwner | None = None,
+        recovery_operation: RetainedRecovery | None = None,
+    ) -> Callable[[], SpawnedHost]:
+        """The blocking launch :meth:`spawn` runs in a worker thread."""
         from .. import __version__
         from . import spawner as core
         from .pinned_host import PinnedSpawnedHost
@@ -60,4 +98,4 @@ class LocalSpawner:
                 recovery_operation.retain_host(spawned)
             return spawned
 
-        return await asyncio.to_thread(launch)
+        return launch

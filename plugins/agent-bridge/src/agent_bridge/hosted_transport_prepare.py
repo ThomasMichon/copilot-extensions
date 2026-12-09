@@ -8,10 +8,11 @@ but the prepared process then runs as the child of a local Session Host
 instead of a bridge-owned process, so a bridge restart, cutover or drain
 detaches and reattaches it like any other hosted session.
 
-:func:`hostable_locally` selects those targets at session start;
+:func:`hostable_locally` selects those targets at session start, and for a
+relaunch (:mod:`agent_bridge.hosted_relaunch`);
 :func:`prepare_hosted_launch` describes the child (:class:`HostedLaunch`) and
-refuses every other shape; ``_HostedTransportMixin._connect_owned_host``
-launches it under a
+refuses every other shape (:func:`refuse_unhostable`);
+``_HostedTransportMixin._connect_owned_host`` launches it under a
 :class:`~agent_bridge.hosted_transport_launch.HostedLaunchCustody` and opens
 the ACP session over the Host's reattachable endpoint.
 
@@ -156,19 +157,17 @@ def hostable_locally(target: SpawnTarget) -> bool:
     return _local_host_refusal(target) is None
 
 
-async def prepare_hosted_launch(
-    target: SpawnTarget, *, tracker: ConnectTracker | None = None, session_id: str = "",
-) -> HostedLaunch:
-    """Run a command target's pre-launch work and describe its hosted child.
+def refuse_unhostable(target: SpawnTarget, *, tracker: ConnectTracker | None = None) -> None:
+    """Refuse, rather than guess, every command a local Session Host must not run.
 
-    Refuses, rather than guesses, every shape a local Session Host must not
-    run (see the module docstring): an SSH target fails as a non-retryable
+    See the module docstring: an SSH target fails as a non-retryable
     ``SSH_TO_TARGET`` :class:`~agent_bridge.connect.ConnectError`, a remote
-    ACP endpoint as ``ValueError``, everything else as ``RuntimeError``.
+    ACP endpoint as ``ValueError``, everything else (an SSH or CodeSpace
+    client command, or one whose program cannot be inspected, included) as
+    ``RuntimeError``.
     """
     from .connect import ConnectError, ConnectStage
     from .ssh_command_guard import refuse_remote_client_command
-    from .transport import prepare_command_launch
 
     refusal = _local_host_refusal(target)
     if refusal is None:
@@ -182,6 +181,19 @@ async def prepare_hosted_launch(
                 tracker.failed(ConnectStage.SSH_TO_TARGET, refusal, retryable=False)
             raise ConnectError(ConnectStage.SSH_TO_TARGET, refusal, retryable=False)
         raise (ValueError if target.type == "remote-acp" else RuntimeError)(refusal)
+
+
+async def prepare_hosted_launch(
+    target: SpawnTarget, *, tracker: ConnectTracker | None = None, session_id: str = "",
+) -> HostedLaunch:
+    """Run a command target's pre-launch work and describe its hosted child.
+
+    Refuses every shape a local Session Host must not run
+    (:func:`refuse_unhostable`) before any pre-launch work.
+    """
+    from .transport import prepare_command_launch
+
+    refuse_unhostable(target, tracker=tracker)
     # The command's own hosting check and environment merge run here,
     # unchanged; only the process that results is hosted.
     argv, env = await prepare_command_launch(target)
@@ -272,9 +284,13 @@ def spawner_stderr_tail(spawner: Any) -> str:
 
 
 # Failed launches whose reap did not finish, by session: a start that failed
-# before its index record existed and whose cleanup hold could not be written
-# has no other obligation, so the next launch of the session settles it first.
-_UNSETTLED: dict[str, HostedLaunchCustody] = {}
+# before its index record existed and whose cleanup hold could not be written,
+# or a relaunch whose retirement did not confirm its stop (a committed retiring
+# marker does not refuse a launch by itself), has no
+# other obligation, so the next launch of the session settles it first. Each
+# holder is an ``async reap(manager, session_id, reason)`` with ``reaped``
+# left ``None`` until nothing more is owed.
+_UNSETTLED: dict[str, Any] = {}
 
 
 async def _settle_unsettled(manager: Any, session_id: str) -> None:
@@ -321,8 +337,12 @@ class _HostedTransportMixin:
         model: str | None = None,
         effort: str | None = None,
         mcp_servers: list[dict[str, Any]] | None = None,
+        hosted: HostedLaunch | None = None,
     ) -> tuple[AcpClient, str]:
         """Launch ``session``'s command transport under a local Session Host.
+
+        ``hosted`` is the transport's child already prepared for ``target``
+        (:func:`prepare_hosted_launch`); by default it is prepared here.
 
         Refuses while a previous launch of the session has processes not yet
         seen to exit, or its indexed record (read strictly, see
@@ -354,7 +374,10 @@ class _HostedTransportMixin:
         tracker = tracker if tracker is not None else ConnectTracker(session_id=session.session_id)
         custody = custody if custody is not None else self._hosted_launch_custody()
         try:
-            hosted = await prepare_hosted_launch(target, tracker=tracker, session_id=session.session_id)
+            if hosted is None:
+                hosted = await prepare_hosted_launch(
+                    target, tracker=tracker, session_id=session.session_id,
+                )
             custody.capture_stderr = True
             return await manager._connect_via_session_host(
                 target, tracker=tracker, session_id=session.session_id,
