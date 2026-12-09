@@ -16,6 +16,16 @@ POLICY_ENV_KEYS = (
 )
 
 
+def caller_elevated() -> bool:
+    """Observe the client process's elevation, not the resident's token."""
+    try:
+        import ctypes
+
+        return bool(getattr(ctypes, "windll").shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def normalize_event(payload: Payload) -> Payload:
     """Apply the replaced native hook's defaults without overriding event fields."""
     event = dict(payload)

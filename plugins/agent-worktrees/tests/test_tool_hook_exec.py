@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ast
 import os
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 
 def _run(
     tmp_path: Path, event: str, *, client: str | None, python: bool = True,
+    version: tuple[int, int, int] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     plugin = tmp_path / "plugin with spaces"
     scripts = plugin / "scripts"
@@ -28,6 +30,15 @@ def _run(
         shutil.copyfile(PLUGIN / "scripts" / name, scripts / name)
     if client is not None:
         (scripts / "hook_client.py").write_text(client, encoding="utf-8")
+    if version is not None:
+        source = (PLUGIN / "scripts/hook_client.py").read_text(encoding="utf-8")
+        ast.parse(source, feature_version=version[:2])
+        target = scripts / "compat_client.py"
+        target.write_text(source, encoding="utf-8")
+        (scripts / "hook_client.py").write_text(
+            f"import runpy, sys\nsys.version_info = {version!r}\n"
+            f"runpy.run_path({str(target)!r}, run_name='__main__')\n", encoding="utf-8",
+        )
     (scripts / "pre-tool-hook.ps1").write_text(
         "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n"
         "$reader=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false,$true),$false)\n"
@@ -96,6 +107,13 @@ def test_failed_client_is_not_replayed_or_replaced(tmp_path: Path, event: str) -
     )
     assert result.stdout == '{"additionalContext":"partial"}'
     assert "no retry was run" in result.stderr
+
+
+@pytest.mark.parametrize("event", ["preToolUse", "postToolUse"])
+def test_incompatible_interpreter_delegates_before_consuming_stdin(tmp_path: Path, event: str) -> None:
+    result, payload = _run(tmp_path, event, client=None, version=(3, 8, 20))
+    assert result.stdout == payload
+    assert result.stderr == ""
 
 
 def _managed_environment(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, str]]:
@@ -191,3 +209,29 @@ def test_real_exec_local_policy_uses_event_workspace(tmp_path: Path, cwd_source:
     decision = json.loads(result.stdout)
     assert decision["permissionDecision"] == "deny"
     assert "stateless" in decision["permissionDecisionReason"].lower()
+
+
+@pytest.mark.parametrize("base_repo", [False, True])
+def test_real_exec_compound_command_respects_json_anchor_registry(tmp_path: Path, base_repo: bool) -> None:
+    _, selected, workspace, environment = _managed_environment(tmp_path)
+    environment["AGENT_HOME"] = str(selected)
+    environment["ANCHOR_WRITE_GUARD_MODE"] = "deny"
+    registry = selected / ".agent-worktrees"
+    (registry / "repos.yaml").write_text(json.dumps({
+        "repos": {"fixture": {"class": "worktree", "windows": str(workspace)}},
+    }), encoding="utf-8")
+    (registry / "projects.yaml").write_text(json.dumps({
+        "projects": {"fixture": {"base_repo": base_repo}},
+    }), encoding="utf-8")
+    result = _run_client("preToolUse", {
+        "toolName": "powershell", "cwd": str(workspace),
+        "toolArgs": {"command": f'gh pr close 42; Set-Content "{workspace / "file.txt"}" x'},
+    }, environment)
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    if base_repo:
+        assert decision.get("permissionDecision") != "deny"
+        assert "supersede SDK unavailable" in decision["additionalContext"]
+    else:
+        assert decision["permissionDecision"] == "deny"
+        assert "anchor" in decision["permissionDecisionReason"].lower()

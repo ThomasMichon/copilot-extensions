@@ -4106,7 +4106,7 @@ def test_native_tool_client_forwards_caller_policy_not_resident_env(
     try:
         _serve_lock(tmp_path, server)
         monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
-        monkeypatch.setattr(hook_client, "_caller_elevated", lambda: True)
+        monkeypatch.setattr(hook_client._load_sibling("hook_native_tool.py"), "caller_elevated", lambda: True)
         policy_env_keys = hook_client._load_sibling("hook_native_tool.py").POLICY_ENV_KEYS
         for name in policy_env_keys:
             monkeypatch.delenv(name, raising=False)

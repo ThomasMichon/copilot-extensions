@@ -3,12 +3,32 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
+# An old PATH interpreter may start, but cannot evaluate the client. Delegate
+# before reading stdin or importing modules that require the supported runtime.
+if (
+    __name__ == "__main__" and os.name == "nt" and sys.version_info < (3, 10)
+    and sys.argv[1:2] in (["preToolUse"], ["postToolUse"])
+):
+    import subprocess
+    from pathlib import Path
+
+    raise SystemExit(subprocess.call(
+        [
+            str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(Path(__file__).with_name("tool-hook-fallback.ps1")), sys.argv[1],
+        ],
+        stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ))
+
 import importlib.util
 import json
-import os
 import re
 import socket
-import sys
 import time
 from functools import cache
 from pathlib import Path
@@ -116,19 +136,10 @@ def _tool_home(kind: str) -> Path:
     return Path.home() / override if native else Path.home()
 
 
-def _caller_elevated() -> bool:
-    try:
-        import ctypes
-
-        return bool(getattr(ctypes, "windll").shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
 def _native_tool_payload(kind: str, payload: Payload) -> Payload:
     helper = cast(ModuleType, _load_sibling("hook_native_tool.py"))
     return cast(Payload, helper.policy_payload(
-        kind, payload, elevated=_caller_elevated() if kind == "preToolUse" else False,
+        kind, payload, elevated=helper.caller_elevated() if kind == "preToolUse" else False,
     ))
 
 
@@ -761,6 +772,11 @@ def _fallback_pre(
 
 
 def _fallback_post(payload: Payload, home: Path) -> Payload:
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return {"_stderr": (
+            "agent-worktrees postToolUse: selected installation resident unavailable; "
+            "completion is unconfirmed; no legacy fallback was run\n"
+        )}
     contexts = []
     nudge = _load_sibling("nudge_status.py")
     tracking_lookup = None

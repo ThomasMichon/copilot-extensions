@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,15 @@ def _mapping_observed(document: object, section: str) -> bool:
     )
 
 
+def _load_document(text: str) -> tuple[Any, str]:
+    try:
+        return json.loads(text), "json"
+    except ValueError:
+        import yaml
+
+        return yaml.safe_load(text), "pyyaml"
+
+
 def load_base_repo_names(
     registry_root: Path, *, _observations: list[dict[str, str]] | None = None,
 ) -> set[str]:
@@ -49,16 +59,14 @@ def load_base_repo_names(
         _inventory_observation(_observations, source, "none", reason=type(exc).__name__)
         return set()
     try:
-        import yaml
-
-        data: Any = yaml.safe_load(text)
+        data, parser = _load_document(text)
         projects = (data or {}).get("projects") or {}
         names: set[str] = {
             str(name) for name, meta in projects.items()
             if isinstance(meta, dict) and meta.get("base_repo") is True
         } if isinstance(projects, dict) else set()
         _inventory_observation(
-            _observations, source, "pyyaml",
+            _observations, source, parser,
             reason="" if _mapping_observed(data, "projects") else "invalid-projects-shape",
         )
         return names
@@ -96,9 +104,7 @@ def _load_worktree_class_anchors(
         _inventory_observation(_observations, source, "none", reason=type(exc).__name__)
         return []
     try:
-        import yaml
-
-        data: Any = yaml.safe_load(text)
+        data, parser = _load_document(text)
         anchors: list[dict[str, str]] = []
         repos = (data or {}).get("repos") or {}
         if isinstance(repos, dict):
@@ -110,7 +116,7 @@ def _load_worktree_class_anchors(
                     if isinstance(p, str) and p.strip():
                         anchors.append({"name": str(name), "path": p.strip()})
         _inventory_observation(
-            _observations, source, "pyyaml",
+            _observations, source, parser,
             reason="" if _mapping_observed(data, "repos") else "invalid-repos-shape",
         )
         return anchors

@@ -140,10 +140,17 @@ bounded IPC and its existing policy fallback.
 
 The launcher excludes WindowsApps interpreter aliases. When no interpreter
 or client is available it selects the existing PowerShell implementation
-before reading stdin. Once a client starts, an unsuccessful exit is reported
-without replaying input or appending replacement JSON: delivery and effects
+before reading stdin. An interpreter older than Python 3.10 delegates to that
+same implementation before importing the client dependencies or reading stdin,
+forwarding all three standard streams. Once evaluation starts, an unsuccessful
+exit is reported without replaying input or appending replacement JSON: delivery and effects
 may already have occurred. The launcher exits zero on an unavailable path;
 an exec failure is not an implicit policy denial.
+
+The stdlib registry reader accepts JSON registry documents as well as the
+existing YAML subset. Post-tool fallback never reads or updates legacy tracking
+when an installation context is selected; an unavailable selected resident
+reports unconfirmed completion instead.
 
 ## Redirect chain
 
