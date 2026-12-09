@@ -23,9 +23,11 @@ from _footprint_migration_fixtures import (
 )
 
 from worktree_manager import application_footprints as footprints
+from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_detach as detaching
 from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_migration_services as services
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 
@@ -384,47 +386,74 @@ def test_live_hosted_session_ancestors_do_not_block_the_migration(home: Path) ->
 
 @pytest.mark.parametrize("argv0", ["copilot.exe", "copilot", "copilot.exe.old-4110-1"])
 def test_a_self_updated_copilot_binary_is_still_a_hosted_session(argv0: str) -> None:
-    from worktree_manager import footprint_migration_services as services
-
     process = processes.ProcessInfo(1, None, f"C:\\tools\\{argv0}", f"{argv0} --resume 1")
     assert services.hosted_session(process)
     other = processes.ProcessInfo(2, None, "C:\\tools\\copilotx.exe", "copilotx.exe")
     assert not services.hosted_session(other)
 
 
-def test_state_writer_above_a_hosted_session_still_refuses(home: Path) -> None:
+@pytest.mark.parametrize("wrapped", [
+    "psmux", "{home}/.agent-worktrees/psmux/psmux.exe server -s wt-1",
+])
+def test_state_writer_above_a_hosted_session_still_refuses(home: Path, wrapped: str) -> None:
+    # The wrapper runs agent-worktrees; the psmux it names is only an argument.
     legacy_profile(home)
     host = home / ".agent-worktrees" / "bin" / "agent-worktrees.exe"
     chain = _hosted_chain(home)
     chain[0] = processes.ProcessInfo(4100, 4099, chain[0].exe, chain[0].cmdline, started=1)
-    enumerator = _fake(
-        processes.ProcessInfo(4099, None, str(host), f'"{host}" run -- psmux', started=0),
-        *chain,
+    wrapper = processes.ProcessInfo(
+        4099, None, str(host), f'"{host}" run -- {wrapped.format(home=home.as_posix())}',
+        started=0,
     )
+    enumerator = _fake(wrapper, *chain)
 
     result = run(migration.plan, home, FakeSteps(home), enumerator=enumerator)
 
+    assert not services.hosted_session(wrapper)
     hosted = [r for r in result["refusals"] if r["reason"] == "hosted-by-state-writer"]
     assert [entry["pid"] for entry in hosted[0]["processes"]] == [4099]
 
 
 def test_writer_waiting_on_the_write_fence_is_not_a_holder(home: Path) -> None:
+    # Only a live registration at the raised fence, made by the same process
+    # incarnation, excuses a writer: a reused PID, another migration's marker or a
+    # malformed marker leaves it a holder.
     legacy_profile(home)
     hook = home / ".agent-worktrees" / "versions" / "1.0.0" / "Scripts" / "python.exe"
-    (home / ".copilot-extensions" / "footprint-migration" / "fence-waiters").mkdir(parents=True)
-    (home / ".copilot-extensions" / "footprint-migration" / "fence-waiters" / "4300").touch()
-    enumerator = _fake(
-        processes.ProcessInfo(4300, None, str(hook), f'"{hook}" -m agent_worktrees hook',
-                              started=1),
-        processes.ProcessInfo(4301, None, str(hook), f'"{hook}" -m agent_worktrees hook',
-                              started=1),
-    )
+    follow.raise_fence(home, "m1", 60)
+    markers = home / ".copilot-extensions" / "footprint-migration" / "fence-waiters"
+    markers.mkdir(parents=True, exist_ok=True)
+    for pid, text in [(4300, "m1 11\n"), (4302, "m1 99\n"), (4303, "m0 14\n"), (4304, "")]:
+        (markers / str(pid)).write_text(text, encoding="ascii")
+    enumerator = _fake(*[
+        processes.ProcessInfo(pid, None, str(hook), f'"{hook}" -m agent_worktrees hook',
+                              started=pid - 4289)
+        for pid in (4300, 4301, 4302, 4303, 4304)
+    ])
 
     result = run(migration.plan, home, FakeSteps(home), enumerator=enumerator)
 
     excluded = result["processes"]["excluded"]
     assert [(entry["reason"], entry["pid"]) for entry in excluded] == [("fence-waiting", 4300)]
-    assert [entry["pid"] for entry in result["processes"]["holders"]] == [4301]
+    assert sorted(entry["pid"] for entry in result["processes"]["holders"]) == [
+        4301, 4302, 4303, 4304,
+    ]
+
+
+def test_without_a_raised_fence_no_registered_waiter_is_excused(home: Path) -> None:
+    legacy_profile(home)
+    hook = home / ".agent-worktrees" / "versions" / "1.0.0" / "Scripts" / "python.exe"
+    markers = home / ".copilot-extensions" / "footprint-migration" / "fence-waiters"
+    markers.mkdir(parents=True)
+    (markers / "4300").write_text("m1 11\n", encoding="ascii")
+    enumerator = _fake(processes.ProcessInfo(
+        4300, None, str(hook), f'"{hook}" -m agent_worktrees hook', started=11,
+    ))
+
+    result = run(migration.plan, home, FakeSteps(home), enumerator=enumerator)
+
+    assert result["processes"]["excluded"] == []
+    assert [entry["pid"] for entry in result["processes"]["holders"]] == [4300]
 
 
 @pytest.mark.parametrize("relation", ["reused-parent-pid", "reused-ancestor-pid"])

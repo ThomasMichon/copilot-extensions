@@ -31,18 +31,28 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def test_nothing_follows_without_a_matching_record(home: Path) -> None:
+def test_the_selector_alone_decides_which_side_follows(home: Path) -> None:
     legacy = home / ".agent-dispatch"
+    new = home / ".copilot-extensions/apps/agent-dispatch"
+    selector = home / ".copilot-extensions" / "install-footprint"
     assert follow.follow_root(legacy, home) == legacy
     roots = [root.report() for root in state.build_map(home).roots]
     follow.write_selected(home, migration_id="m-1", direction="forward", selector="new",
                           roots=roots)
-    # The selector still says legacy: an interrupted switch publishes nothing.
-    assert follow.mapping(home) == []
-    write(home / ".copilot-extensions" / "install-footprint", "new\n")
-    assert follow.follow_root(legacy, home) == home / ".copilot-extensions/apps/agent-dispatch"
-    (follow.folder(home) / "follow").write_text("legacy\n", encoding="ascii")
+    # Published before the selector commits: legacy stays selected and in place.
     assert follow.follow_root(legacy, home) == legacy
+    assert follow.follow_root(new, home) == legacy
+    write(selector, "new\n")
+    assert follow.follow_root(legacy, home) == new
+    assert follow.follow_root(new, home) == new
+    # A rollback commits the selector last; the same record then maps back.
+    write(selector, "legacy\n")
+    assert follow.follow_root(new, home) == legacy
+    write(selector, "newer\n")
+    assert follow.mapping(home) == []
+    write(selector, "new\n")
+    (follow.folder(home) / "selected.json").unlink()
+    assert follow.mapping(home) == []
 
 
 def test_forward_maps_roots_and_state_but_never_code(home: Path) -> None:
@@ -194,23 +204,27 @@ def test_waiters_are_registered_while_waiting(home: Path) -> None:
         while waiter.pid not in follow.waiters(home):
             assert time.monotonic() < deadline, "the waiter never registered"
             time.sleep(0.05)
+        # Bound to this fence and to the waiting process's own incarnation.
+        assert follow.waiters(home, "m-1") == {waiter.pid: follow.started_token(waiter.pid)}
+        assert follow.started_token(waiter.pid) != "-"
+        assert follow.waiters(home, "m-0") == {}
         follow.lower_fence(home, "m-1")
         assert waiter.wait(timeout=30) == 0
     finally:
         if waiter.poll() is None:
             waiter.terminate()
             waiter.wait(timeout=30)
-    assert follow.waiters(home) == set()
+    assert follow.waiters(home) == {}
 
 
 def test_leaked_waiter_registrations_are_cleared(home: Path) -> None:
     waiting = follow.folder(home) / "fence-waiters"
     write(waiting / "424242", "")
     follow.raise_fence(home, "m-1", 30)
-    assert follow.waiters(home) == set()
+    assert follow.waiters(home) == {}
     write(waiting / "424243", "")
     assert follow.lower_fence(home, "m-1")
-    assert follow.waiters(home) == set()
+    assert follow.waiters(home) == {}
     assert not waiting.exists()
 
 
@@ -225,8 +239,35 @@ def test_selected_record_format_is_pinned_for_shell_readers(home: Path) -> None:
     assert re.fullmatch(r'  "schema": "copilot-extensions\.footprint-follow",', lines[1])
     assert any(re.fullmatch(r'  "selector": "new",?', line) for line in lines)
     assert record.endswith("}\n") and "\r" not in record
-    assert (follow.folder(home) / "follow").read_bytes() == b"new\n"
     scripts = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "scripts"
     shell = (scripts / "resolve-runtime.sh").read_text(encoding="utf-8")
     assert '''^  "schema": "copilot-extensions.footprint-follow",$''' in shell
-    assert '''s/^  "selector": "\\([a-z]*\\)",\\{0,1\\}$/\\1/p''' in shell
+    # The direction comes from the selector file, never the record's own field.
+    assert '"selector"' not in shell
+
+
+def test_waiter_markers_bind_the_fence_and_the_process_start(home: Path) -> None:
+    waiting = follow.folder(home) / "fence-waiters"
+    for name, text in [("11", "m-1 100\n"), ("12", "m-0 100\n"), ("13", ""), ("14", "m-1\n"),
+                       ("15", "m-1 100 extra\n"), ("x", "m-1 100\n")]:
+        write(waiting / name, text)
+    assert follow.waiters(home, "m-1") == {11: "100"}
+    # Unbound, every numbered marker is listed; a malformed one records no start.
+    assert follow.waiters(home) == {11: "100", 12: "100", 13: "-", 14: "-", 15: "-"}
+
+
+def test_extend_fence_keeps_only_its_own_fence_and_its_waiters(home: Path) -> None:
+    follow.raise_fence(home, "m-1", 1)
+    first = follow.read_fence(home)
+    assert first is not None
+    write(follow.folder(home) / "fence-waiters" / "11", "m-1 100\n")
+    assert not follow.extend_fence(home, "m-0", 600)
+    assert follow.read_fence(home) == first
+    assert follow.extend_fence(home, "m-1", 600)
+    extended = follow.read_fence(home)
+    assert extended is not None and extended["expiresAt"] > first["expiresAt"] + 500
+    assert (extended["pid"], extended["migrationId"]) == (first["pid"], "m-1")
+    assert follow.waiters(home, "m-1") == {11: "100"}
+    # Extending never shortens the fence.
+    assert follow.extend_fence(home, "m-1", 1)
+    assert follow.read_fence(home) == extended

@@ -341,12 +341,11 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
         try { $raw = [IO.File]::ReadAllText($selectorPath) } catch { return $Runtime }
         $selected = @('new', 'legacy') | Where-Object { $raw -ceq $_ -or $raw -ceq "$_`n" -or $raw -ceq "$_`r`n" } | Select-Object -First 1
     }
+    # The selector alone sets the direction; the record says a migration published it.
     try {
-        $word = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'follow')).Trim()
         $record = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'selected.json')) | ConvertFrom-Json -ErrorAction Stop
     } catch { return $Runtime }
-    if (-not $selected -or $word -cne $selected -or [string]$record.selector -cne $selected -or
-        [string]$record.schema -cne 'copilot-extensions.footprint-follow') { return $Runtime }
+    if (-not $selected -or [string]$record.schema -cne 'copilot-extensions.footprint-follow') { return $Runtime }
     if ($selected -ceq 'new' -and $isLegacy) { return $app }
     if ($selected -ceq 'legacy' -and $isApp) { return $legacy }
     return $Runtime

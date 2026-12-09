@@ -31,13 +31,15 @@ $_awr = if ($env:AGENT_RT_ROOT) {
 
 # footprint-follow: 1
 # After `worktree-manager footprint migrate` switches footprints, live sessions
-# keep calling this resolver with the outgoing root. While the migration's
-# follow record (suite footprint-migration\follow and selected.json) matches the
-# install-footprint selector, resolve the selected footprint's slot instead; its
-# code reads and writes the selected state roots, so sessions need no restart.
-# During the copy window the migration's fence holds callers for up to 60s; if
-# it is still up, nothing resolves (callers no-op) rather than write a side the
-# copy already read. AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
+# keep calling this resolver with the outgoing root. Once the migration has
+# published its follow record (suite footprint-migration\selected.json), the
+# install-footprint selector alone picks the side: resolve the selected
+# footprint's slot; its code reads and writes the selected state roots, so
+# sessions need no restart. The record is published before the selector is
+# committed, and the migration's fence holds callers (up to 60s) from before the
+# copy until the selector is settled; if it is still up, nothing resolves
+# (callers no-op) rather than write a side the copy already read.
+# AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
 function _Aw-FollowSame([string]$left, [string]$right) {
   try {
     $a = [IO.Path]::GetFullPath($left).TrimEnd('\', '/')
@@ -59,12 +61,24 @@ function _Aw-FollowSelector([string]$path) {
 
 function _Aw-FollowRecord([string]$directory) {
   try {
-    $word = [IO.File]::ReadAllText((Join-Path $directory 'follow')).Trim()
     $record = [IO.File]::ReadAllText((Join-Path $directory 'selected.json')) | ConvertFrom-Json -ErrorAction Stop
-  } catch { return '' }
-  if ($record -isnot [pscustomobject] -or [string]$record.schema -cne 'copilot-extensions.footprint-follow') { return '' }
-  if ([string]$record.selector -cne $word) { return '' }
-  return $word
+  } catch { return $false }
+  return ($record -is [pscustomobject] -and [string]$record.schema -ceq 'copilot-extensions.footprint-follow')
+}
+
+function _Aw-ProcessStarted {
+  # This process's start in the migration census's units (Windows creation
+  # FILETIME ticks, Linux /proc stat field 22), or '-' when unknown.
+  try {
+    if ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows) {
+      return [string][Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc()
+    }
+    if ($IsLinux) {
+      $stat = [IO.File]::ReadAllText("/proc/$PID/stat")
+      return [string][long]($stat.Substring($stat.LastIndexOf(')') + 2).Split(' ')[19])
+    }
+  } catch {}
+  return '-'
 }
 
 function _Aw-FenceActive([string]$path) {
@@ -91,11 +105,12 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
     $_awFence = Join-Path $_awFollowDir 'fence'
     $_awFenceId = _Aw-FenceActive $_awFence
     if ($_awFenceId) {
-      # Registered so the migration's drain does not count this caller as a writer.
+      # Registered so the migration's drain does not count this caller as a writer;
+      # bound to the migration and this process incarnation, never a reused PID.
       $_awWaiter = Join-Path $_awFollowDir "fence-waiters\$PID"
       try {
         [IO.Directory]::CreateDirectory((Split-Path -Parent $_awWaiter)) | Out-Null
-        [IO.File]::WriteAllText($_awWaiter, '')
+        [IO.File]::WriteAllText($_awWaiter, "$_awFenceId $(_Aw-ProcessStarted)`n")
       } catch {}
       $_awDeadline = [DateTime]::UtcNow.AddSeconds(60)
       try {
@@ -112,7 +127,7 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
       }
     }
     $_awSelected = _Aw-FollowSelector (Join-Path $_awSuite 'install-footprint')
-    if ($_awSelected -and (_Aw-FollowRecord $_awFollowDir) -ceq $_awSelected) {
+    if ($_awSelected -and (_Aw-FollowRecord $_awFollowDir)) {
       if ($_awSelected -ceq 'new' -and $_awIsLegacy) {
         $_awr = $_awAppRoot
       } elseif ($_awSelected -ceq 'legacy' -and $_awIsApp) {

@@ -1,9 +1,9 @@
 """The runtime resolvers follow a completed footprint migration (follow-the-move).
 
 Live sessions keep calling the resolver with the root they started on. While
-the migration's follow record matches the install-footprint selector, both
-real shells resolve the selected footprint's slot, honor the copy-window fence
-and keep the installer's ``AGENT_RT_FOLLOW=0`` opt-out.
+the migration has published its follow record, both real shells resolve the
+slot of whichever footprint the install-footprint selector names, honor the
+copy-window fence and keep the installer's ``AGENT_RT_FOLLOW=0`` opt-out.
 """
 
 from __future__ import annotations
@@ -80,7 +80,6 @@ def _publish(home: Path, selector: str, *, record: str | None = None) -> None:
                    "new": str(_app(home))}],
     }
     (folder / "selected.json").write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
-    (folder / "follow").write_text((record or selector) + "\n", encoding="ascii")
     (home / ".copilot-extensions" / "install-footprint").write_text(
         selector + "\n", encoding="ascii")
 
@@ -134,6 +133,29 @@ def _path(host: str, text: str) -> Path | None:
     return Path(text)
 
 
+def _started(pid: int) -> str:
+    """``pid``'s start time in the migration census's units (as resolvers record it)."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        assert handle, ctypes.get_last_error()
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            assert kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
+        finally:
+            kernel.CloseHandle(handle)
+        return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+    text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    return str(int(text[text.rindex(")") + 2:].split()[19]))
+
+
 def _python(root: Path, version: str) -> Path:
     return root / "versions" / version / "bin" / "python"
 
@@ -164,11 +186,17 @@ def test_legacy_root_follows_a_completed_forward_migration(host: str, home: Path
 
 
 @pytest.mark.parametrize("host", _HOSTS)
-def test_an_unmatched_record_follows_nothing(host: str, home: Path) -> None:
-    # An interrupted switch: the record says new, the selector still legacy.
+def test_the_selector_alone_picks_the_followed_side(host: str, home: Path) -> None:
+    # Published before the selector commits: legacy stays selected, and a root
+    # pinned to the new side already follows back to it.
     _publish(home, "legacy", record="new")
     assert _resolve(host, home)[0] == _python(_legacy(home), "1.0.0")
+    assert _resolve(host, home, root=_app(home))[0] == _python(_legacy(home), "1.0.0")
+    # The record's own selector field is informational once the selector commits.
     _publish(home, "new", record="legacy")
+    assert _resolve(host, home)[0] == _python(_app(home), "2.0.0")
+    # An unreadable selector follows nothing.
+    (home / ".copilot-extensions" / "install-footprint").write_text("newer\n", encoding="ascii")
     assert _resolve(host, home)[0] == _python(_legacy(home), "1.0.0")
 
 
@@ -228,6 +256,9 @@ def test_a_live_fence_holds_callers_until_lowered_then_follows(host: str, home: 
             assert process.poll() is None, process.communicate()
             assert time.monotonic() < deadline, "the caller never registered as a fence waiter"
             time.sleep(0.1)
+        # Bound to the fence's migration and to the waiting shell's own incarnation.
+        marker = waiters / str(process.pid)
+        assert marker.read_text(encoding="ascii").split() == ["m-1", _started(process.pid)]
         # The copy finishes: the record is published, then the fence lowered.
         _publish(home, "new")
         fence.unlink()
@@ -297,8 +328,20 @@ def test_hook_runtime_holds_briefly_for_a_live_fence_then_writes_nothing(
     monkeypatch.setattr(runtime, "_FOLLOW_FENCE_BUDGET_S", 0.5)
     _publish(home, "new")
     fence = _fence(home, os.getpid())
+    markers: list[dict[str, str]] = []
+    sleep = time.sleep
+
+    def waiting(seconds: float) -> None:
+        markers.append({path.name: path.read_text(encoding="ascii")
+                        for path in (fence.parent / "fence-waiters").iterdir()})
+        sleep(seconds)
+
+    monkeypatch.setattr(runtime.time, "sleep", waiting)
     started = time.monotonic()
     assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    monkeypatch.setattr(runtime.time, "sleep", sleep)
+    # Registered while it waited, bound to the migration and this process's start.
+    assert markers and markers[0] == {str(os.getpid()): f"m-1 {_started(os.getpid())}\n"}
     assert time.monotonic() - started < 5
     # The budget is per hook process: a second lookup does not wait again.
     started = time.monotonic()

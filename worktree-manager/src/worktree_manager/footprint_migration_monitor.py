@@ -114,6 +114,9 @@ def _retire_one(
         return {**record, "method": "already-exited", "exited": True}
     if not token:
         return {**record, "method": "identity-unavailable", "exited": False}
+    if token != str(process.started):
+        # The PID now names another process than the holder the census saw.
+        return {**record, "method": "identity-mismatch", "exited": False}
     found = _endpoint(roots, process.pid, token)
     if found is not None:
         host, port, root = found

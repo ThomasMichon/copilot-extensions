@@ -698,11 +698,13 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    writer starts during the wait.
    _(agent-recommended revision:)_ Hosted Copilot sessions and their launch
    chain (multiplexer server, pane and launch-command shells, session host,
-   the Copilot CLI, matched by the program its command line names, since a
-   self-updated CLI runs from a renamed image) are not holders: they follow
+   the Copilot CLI, matched by the program its command line runs, since a
+   self-updated CLI runs from a renamed image, and never by a launcher path
+   that only appears among its arguments) are not holders: they follow
    the move (below). Before the drain, apply raises a write fence that
-   holds live hook and CLI writers until the selector is written; a writer
-   parked at the fence registers itself and is not counted.
+   holds live hook and CLI writers until the migration ends; a writer
+   parked at the fence registers itself for that migration and its own
+   process incarnation and is not counted.
 6. **Copy** durable state legacy to new: an online backup for each database
    and a hash for each file, with every pair recorded in a journal under the
    suite root. Legacy files stay in place, unchanged. Details
@@ -940,19 +942,31 @@ entry points they call:
 - **Fence.** Before the drain, apply writes
   `<suite>/footprint-migration/fence` (owner PID, expiry, migration ID).
   While the owner lives and the fence has not expired, a follow-aware
-  resolver waits up to 60 seconds and a hook up to 5, each registered under
-  `fence-waiters/` so the drain does not count it. A caller still fenced
-  after its wait resolves nothing for that call rather than write a side the
-  copy already read. The migration's own lifecycle verbs carry its ID
+  resolver waits up to 60 seconds and a hook up to 5 (a hook runs inline in
+  the session's tool call, so it skips its bookkeeping rather than stall
+  it). Each waiter registers under `fence-waiters/<pid>` with the fence's
+  migration ID and its own start time, so the drain excuses only that
+  incarnation while that migration's fence is up, never a reused PID or a
+  stale registration. A caller still fenced after its wait resolves nothing
+  for that call rather than write a side the copy already read or a
+  selection still being verified. The fence stays up through the switch,
+  verification and any compensating switch back (extended to cover them,
+  keeping its waiters) and is lowered when the migration ends. The
+  migration's own lifecycle verbs carry its ID
   (`COPILOT_FOOTPRINT_FENCE_OWNER`) and are not fenced.
-- **Publish.** With the selector, apply writes `follow` (the selector it
-  applies to) and `selected.json` (schema
-  `copilot-extensions.footprint-follow`: the migration, direction and each
-  state-root pair) and lowers the fence. Rollback writes them for `legacy`.
-- **Follow.** While `follow`, `selected.json` and the selector agree, the
-  forwarded resolvers, the hook runtime, the Python nudge fallback and the
-  Manager map an inherited path under an unselected root to its selected
-  root: the runtime root (so the resolver picks the selected footprint's
+- **Publish.** Before it commits the selector, apply writes
+  `selected.json` (schema `copilot-extensions.footprint-follow`: the
+  migration, direction and each state-root pair), so an interruption at any
+  point leaves either the old selector or the new selector with its record.
+  Rollback republishes it with its own migration. A kept switch republishes
+  only a missing record or one naming another migration.
+- **Follow.** While `selected.json` exists, the `install-footprint`
+  selector alone decides the direction: the forwarded resolvers, the hook
+  runtime, the Python nudge fallback and the Manager map an inherited path
+  under an unselected root to its selected root, so a reverted switch or a
+  rollback maps back without rewriting the record, and an unreadable or
+  unknown selector maps nothing. Mapped paths include
+  the runtime root (so the resolver picks the selected footprint's
   slot), project state paths, `WORKTREE_MANAGER_ROOT` and the engine argv,
   which then runs the selected root's engine or refuses with "restart this
   session" when that root has no complete runtime. Runtime code paths
@@ -995,16 +1009,16 @@ Known gaps _(agent-recommended)_:
   running process (including resident extension modules) do not follow
   until the session restarts. Inherited peer pins
   (`AGENT_CONFIGURATION_CONTEXT`, `AGENT_WORKTREES_CONFIG_ROOT`,
-  `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`) keep naming legacy roots until then; a
-  root pinned by `AGENT_RT_ROOT` to the new root does not follow back after
-  a rollback.
+  `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`) keep naming legacy roots until then.
 - The follow-aware scripts must reach sessions in the plugin payload before
   a migration; forwarding covers only the legacy resolvers. An installer
   update after the apply may rewrite a forwarded resolver; the restore then
   refuses rather than overwrite it.
 - The fence fails closed: a caller still fenced after its wait does nothing
-  for that call. The resolver's 60-second wait can exceed a hook's own
-  timeout. The Python nudge fallback does not find a worktree created after
+  for that call, and the fence now also covers the switch and its
+  verification. The resolver's 60-second wait can exceed a hook's own
+  timeout. A waiter whose start time cannot be read (macOS) registers
+  without one and is counted by the drain. The Python nudge fallback does not find a worktree created after
   the migration (it does nothing for it).
 - Late single-writer writes from a launch attempt that started before the
   migration are not swept into the new roots after its session exits.

@@ -218,3 +218,48 @@ def test_a_monitor_that_already_exited_is_left_alone(
 
     assert records == [{"pid": PID, "method": "already-exited", "exited": True}]
     assert terminate.calls == []
+
+
+def test_a_reused_pid_is_never_signalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The census saw the holder at STARTED; the PID now names another process whose
+    # identity the census start would not match. Nothing is asked or terminated.
+    root = routed(tmp_path / "legacy", 1, started="999")
+    Process(monkeypatch, exit_after=None)
+    terminate = Terminations()
+    requests: list[tuple[str, int, str]] = []
+
+    def request(host: str, port: int, token: str) -> dict[str, Any]:
+        requests.append((host, port, token))
+        return {"shutdown": True}
+
+    records = monitor.retire(
+        [root], [holder()], grace=0, identity=lambda pid: "999", terminate=terminate,
+        request=request,
+    )
+
+    assert records == [{"pid": PID, "method": "identity-mismatch", "exited": False}]
+    assert terminate.calls == []
+    assert requests == []
+
+
+def test_a_refused_termination_leaves_the_live_holder_unretired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Process(monkeypatch, exit_after=None)
+    monkeypatch.setattr(monitor, "_REQUEST_TIMEOUT_S", 0.0)
+    calls: list[tuple[int, str]] = []
+
+    def refused(pid: int, token: str, *, exit_timeout: float) -> dict[str, Any]:
+        calls.append((pid, token))
+        return {"killed": False, "identity_verified": False, "exit_confirmed": False}
+
+    records = monitor.retire(
+        [tmp_path], [holder()], grace=0, identity=lambda pid: TOKEN, terminate=refused,
+    )
+
+    assert calls == [(PID, TOKEN)]
+    assert records == [
+        {"pid": PID, "method": "terminated", "exited": False, "identityVerified": False},
+    ]

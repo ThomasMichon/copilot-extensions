@@ -382,11 +382,14 @@ def test_quiesce_retires_the_status_monitor_and_switch_restarts_the_selected_one
     assert quiesced["waitingFor"] == []
 
 
+@pytest.mark.parametrize("method", ["terminated", "identity-mismatch"])
 def test_a_status_monitor_that_outlives_retirement_stops_the_migration_before_copy(
-    home: Path,
+    home: Path, method: str,
 ) -> None:
+    # A refused termination, or a PID that now names another process, leaves the
+    # holder unretired: the migration stops rather than copy under a live writer.
     world = monitor_profile(home)
-    world.monitor_method = "terminated"
+    world.monitor_method = method
     footprints = FakeFootprints(home, MONITORED)
 
     result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
@@ -1166,7 +1169,10 @@ def process(cmdline: str, exe: str = "python.exe", pid: int = 4242) -> ProcessIn
     ("python.exe", '"python.exe" -m worktree_manager --project odsp-web', "picker"),
     ("python.exe", '"python.exe" -m agent_worktrees list --json --current --stream --follow',
      "picker-streamer"),
-    ("python.exe", r'"python.exe" C:\h\.agent-worktrees\runtime_launcher.py agent_worktrees '
+    ("python.exe", r'"python.exe" -I -S -B C:\h\.agent-worktrees\versions\1.0.0'
+     r"\.runtime-bootstrap\runtime_launcher.py -m agent_worktrees status-monitor --passive "
+     "--control-port 1", "agent-worktrees"),
+    (r"C:\h\.local\bin\agent-worktrees.exe", r'"C:\h\.local\bin\agent-worktrees.exe" '
      "status-monitor --passive", "agent-worktrees"),
     ("python.exe", '"python.exe" -m agent_bridge carrier --session one', "bridge-carrier"),
     ("python.exe", '"python.exe" -B -c "import runpy;runpy.run_module(\'agent_bridge\')" start',
@@ -1195,6 +1201,16 @@ def test_classify_names_the_receiver_or_operator_step(
 def test_status_monitor_helpers_are_not_the_monitor_service(verb: str) -> None:
     cmdline = f'"python.exe" -m agent_worktrees {verb} --json'
 
+    assert services.service_for(process(cmdline)) is None
+
+
+@pytest.mark.parametrize("cmdline", [
+    '"python.exe" -m agent_worktrees run -- python -m agent_worktrees status-monitor --passive',
+    r'"C:\h\.local\bin\agent-worktrees.exe" run -- agent-worktrees status-monitor --passive',
+    '"python.exe" -m agent_dispatch run status-monitor',
+])
+def test_a_program_that_only_names_the_status_monitor_is_not_it(cmdline: str) -> None:
+    # Retiring a wrapper by the monitor's receiver would terminate another program.
     assert services.service_for(process(cmdline)) is None
 
 

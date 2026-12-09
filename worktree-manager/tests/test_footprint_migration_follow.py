@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _footprint_migration_fixtures import (
@@ -25,10 +26,22 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return isolate_home(tmp_path, monkeypatch)
 
 
-def _record(home: Path) -> tuple[str | None, dict[str, object] | None]:
-    path = follow.folder(home) / "follow"
-    word = path.read_text("ascii").strip() if path.exists() else None
-    return word, follow.read_selected(home)
+_LEGACY = Path(".agent-dispatch") / "tasks.sqlite3"
+_NEW = Path(".copilot-extensions") / "apps" / "agent-dispatch" / "tasks.sqlite3"
+
+
+def _resolved(home: Path) -> tuple[Path, Path]:
+    """Where a writer pinned to each side's dispatch database writes now."""
+    return follow.follow_root(home / _LEGACY, home), follow.follow_root(home / _NEW, home)
+
+
+def _follows_selected_side(home: Path) -> bool:
+    selected = home / (_NEW if migration.read_selector(home) == "new" else _LEGACY)
+    return _resolved(home) == (selected, selected)
+
+
+class _Killed(BaseException):
+    """The migration process dies here; no `except Exception` handler runs."""
 
 
 def test_apply_fences_the_copy_window_then_publishes_the_record(home: Path) -> None:
@@ -44,9 +57,10 @@ def test_apply_fences_the_copy_window_then_publishes_the_record(home: Path) -> N
         return []
 
     def during_switch() -> None:
-        # Services start after the selector and record are published, unfenced.
+        # Services start after the record and selector are published, still fenced.
         seen["switch"] = follow.fence_active(home)
-        seen["record"] = _record(home)[0]
+        record = follow.read_selected(home)
+        seen["record"] = None if record is None else record["selector"]
 
     steps = FakeSteps(home, on_switch=during_switch)
     result = run(migration.apply, home, steps, enumerator=enumerate_processes)
@@ -54,17 +68,17 @@ def test_apply_fences_the_copy_window_then_publishes_the_record(home: Path) -> N
     assert result["outcome"] == "applied", result
     # The plan's census runs unfenced; the drain after quiesce runs fenced.
     assert fenced[0] is False and fenced[-1] is True, fenced
-    assert seen == {"owner": result["migrationId"], "switch": False, "record": "new"}
+    assert seen == {"owner": result["migrationId"], "switch": True, "record": "new"}
     assert follow.FENCE_OWNER_ENV not in os.environ
     assert not (follow.folder(home) / "fence").exists()
-    word, record = _record(home)
-    assert word == "new" and selector(home) == "new\n"
+    record = follow.read_selected(home)
+    assert selector(home) == "new\n"
     assert record is not None and record["migrationId"] == result["migrationId"]
+    assert not (follow.folder(home) / "follow").exists()
+    assert _resolved(home) == (home / _NEW, home / _NEW)
     legacy = home / ".agent-dispatch"
-    new = home / ".copilot-extensions" / "apps" / "agent-dispatch"
-    assert follow.follow_root(legacy / "tasks.sqlite3", home) == new / "tasks.sqlite3"
     assert follow.follow_root(legacy / "versions" / "0.1.0", home) == legacy / "versions" / "0.1.0"
-    assert journal(result)["follow"] == "new"
+    assert "follow" not in journal(result) and "followError" not in journal(result)
 
 
 def test_rollback_republishes_the_record_for_the_legacy_side(home: Path) -> None:
@@ -75,15 +89,93 @@ def test_rollback_republishes_the_record_for_the_legacy_side(home: Path) -> None
     result = run(migration.rollback, home, FakeSteps(home))
 
     assert result["outcome"] == "rolled-back", result
-    word, record = _record(home)
-    assert word == "legacy" and selector(home) == "legacy\n"
+    record = follow.read_selected(home)
+    assert selector(home) == "legacy\n"
     assert record is not None and record["direction"] == "new-to-legacy"
-    new = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "tasks.sqlite3"
-    assert follow.follow_root(new, home) == home / ".agent-dispatch" / "tasks.sqlite3"
+    assert record["migrationId"] == result["migrationId"]
+    assert _resolved(home) == (home / _LEGACY, home / _LEGACY)
     assert not (follow.folder(home) / "fence").exists()
 
 
-def test_a_reverted_switch_puts_back_the_record_readers_saw(home: Path) -> None:
+@pytest.mark.parametrize("action", ["apply", "rollback"])
+def test_every_selector_a_reader_can_observe_already_has_its_record(
+    home: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    legacy_profile(home)
+    if action == "rollback":
+        assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    real = migration.write_selector
+    observed: list[tuple[str, bool, bool]] = []
+
+    def write_selector(target: Path, value: str) -> None:
+        # Just before and just after the commit, as a crash there would leave it.
+        observed.append((migration.read_selector(target), follow.fence_active(target),
+                         _follows_selected_side(target)))
+        real(target, value)
+        observed.append((migration.read_selector(target), follow.fence_active(target),
+                         _follows_selected_side(target)))
+
+    monkeypatch.setattr(migration, "write_selector", write_selector)
+    result = run(getattr(migration, action), home, FakeSteps(home))
+
+    assert result["outcome"] in ("applied", "rolled-back"), result
+    before, after = ("legacy", "new") if action == "apply" else ("new", "legacy")
+    assert observed == [(before, True, True), (after, True, True)]
+
+
+@pytest.mark.parametrize("action", ["apply", "rollback"])
+@pytest.mark.parametrize("committed", [False, True])
+def test_a_migration_killed_at_the_selector_commit_leaves_live_writers_on_one_side(
+    home: Path, monkeypatch: pytest.MonkeyPatch, action: str, committed: bool,
+) -> None:
+    legacy_profile(home)
+    if action == "rollback":
+        assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    real = migration.write_selector
+
+    def write_selector(target: Path, value: str) -> None:
+        if committed:
+            real(target, value)
+        raise _Killed
+
+    monkeypatch.setattr(migration, "write_selector", write_selector)
+    with pytest.raises(_Killed):
+        run(getattr(migration, action), home, FakeSteps(home))
+
+    before, after = ("legacy", "new") if action == "apply" else ("new", "legacy")
+    assert migration.read_selector(home) == (after if committed else before)
+    assert _follows_selected_side(home)
+
+
+def test_the_fence_holds_through_switch_verify_and_compensation(home: Path) -> None:
+    legacy_profile(home)
+    fenced: dict[str, bool] = {}
+
+    class Watching(FakeSteps):
+        def switch(self, context: migration.Context) -> dict[str, Any]:
+            fenced["switch"] = follow.fence_active(home)
+            return super().switch(context)
+
+        def verify(self, context: migration.Context) -> list[dict[str, Any]]:
+            fenced["verify"] = follow.fence_active(home)
+            return super().verify(context)
+
+        def unswitch(self, context: migration.Context) -> dict[str, Any]:
+            fenced["unswitch"] = follow.fence_active(home)
+            return super().unswitch(context)
+
+        def restored(self, context: migration.Context) -> dict[str, Any]:
+            fenced["restored"] = follow.fence_active(home)
+            return super().restored(context)
+
+    result = run(migration.apply, home, Watching(home, problems=({"reason": "x"},)))
+
+    assert result["outcome"] == "failed", result
+    assert fenced == {"switch": True, "verify": True, "unswitch": True, "restored": True}
+    assert not follow.fence_active(home)
+
+
+def test_a_reverted_switch_maps_only_back_to_the_selected_side(home: Path) -> None:
     legacy_profile(home)
     steps = FakeSteps(home, problems=({"reason": "launcher-missing"},))
 
@@ -91,24 +183,25 @@ def test_a_reverted_switch_puts_back_the_record_readers_saw(home: Path) -> None:
 
     assert result["outcome"] == "failed", result
     assert selector(home) == "legacy\n"
-    assert _record(home) == (None, None)
-    assert "follow" not in journal(result)
+    # The record was published before the selector commit; the reverted selector
+    # sends anything the incoming services pinned back to the legacy side.
+    record = follow.read_selected(home)
+    assert record is not None and record["migrationId"] == result["migrationId"]
+    assert _resolved(home) == (home / _LEGACY, home / _LEGACY)
     assert not (follow.folder(home) / "fence").exists()
-    # Nothing maps while no record names the selected side.
-    dispatch = home / ".agent-dispatch" / "tasks.sqlite3"
-    assert follow.follow_root(dispatch, home) == dispatch
 
 
-def test_a_reverted_rollback_restores_the_forward_record(home: Path) -> None:
+def test_a_reverted_rollback_keeps_the_forward_mapping(home: Path) -> None:
     legacy_profile(home)
     assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
-    before = follow.capture(home)
+    before = follow.mapping(home)
 
     result = run(migration.rollback, home, FakeSteps(home, problems=({"reason": "x"},)))
 
     assert result["outcome"] == "failed", result
     assert selector(home) == "new\n"
-    assert follow.capture(home) == before
+    assert follow.mapping(home) == before
+    assert _resolved(home) == (home / _NEW, home / _NEW)
 
 
 def test_a_kept_switch_keeps_the_published_record(home: Path) -> None:
@@ -122,8 +215,10 @@ def test_a_kept_switch_keeps_the_published_record(home: Path) -> None:
 
     assert result["resumeSkipped"] == "switch-committed", result
     assert selector(home) == "new\n"
-    assert _record(home)[0] == "new"
-    assert journal(result)["follow"] == "new"
+    record = follow.read_selected(home)
+    assert record is not None and record["migrationId"] == result["migrationId"]
+    assert "followError" not in journal(result)
+    assert _resolved(home) == (home / _NEW, home / _NEW)
 
 
 def test_a_stop_before_copy_lowers_the_fence_and_publishes_nothing(
@@ -140,5 +235,5 @@ def test_a_stop_before_copy_lowers_the_fence_and_publishes_nothing(
 
     assert result["outcome"] == "stopped-before-copy", json.dumps(result)
     assert not (follow.folder(home) / "fence").exists()
-    assert _record(home) == (None, None)
+    assert follow.read_selected(home) is None
     assert not (home / ".copilot-extensions" / "install-footprint").exists()

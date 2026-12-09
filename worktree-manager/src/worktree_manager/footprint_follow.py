@@ -4,24 +4,29 @@ A session started before ``footprint migrate`` keeps its launch-time
 environment, which pins roots of the footprint it started on. Instead of
 stopping such sessions, the migration records what it moved:
 
-``<suite>/footprint-migration/follow``
-    One word, the selector the record applies to (``new`` or ``legacy``).
 ``<suite>/footprint-migration/selected.json``
-    The migration's state-root pairs.
+    The migration's state-root pairs, published atomically before the
+    migration commits the selector, so every selector a reader can observe
+    already has its record.
 
-While the profile's selector equals ``follow``, a path at or under a root of
-the unselected footprint maps to the matching selected root (legacy to new
-after an apply, new to legacy after a rollback); runtime code paths such as
-version slots never map. Readers only read two small files and never write.
+The profile's selector alone decides the direction: while it says ``new``, a
+path at or under a legacy root maps to the matching new root; while it says
+``legacy`` (after a rollback, or a switch that was reverted), a path under a
+new root maps back to its legacy root. Runtime code paths such as version
+slots never map. Readers only read two small files and never write.
 
-The migration also raises a short write fence around its copy window:
+The migration also raises a write fence from before its copy until the
+selector is settled:
 
 ``<suite>/footprint-migration/fence``
     ``<pid> <expires-epoch-seconds> <migration-id>``; active while unexpired and
     its owner runs.
 ``<suite>/footprint-migration/fence-waiters/<pid>``
-    Registered by a writer while it waits for the fence, so the drain does not
-    count it as a holder.
+    ``<migration-id> <start>``, registered by a writer while it waits for the
+    fence, so the drain does not count it as a holder. ``<start>`` is the
+    writer's start time in the census's units (``-`` when unknown); a
+    registration counts only for that migration and that process incarnation,
+    never for a later process that reuses the PID.
 
 The agent-worktrees resolvers and hooks implement the same contract; files
 that do carry ``MARKER``.
@@ -85,14 +90,6 @@ def _selector(home: Path) -> str | None:
     return None
 
 
-def _word(path: Path) -> str | None:
-    try:
-        value = path.read_bytes()[:16].strip()
-    except OSError:
-        return None
-    return value.decode("ascii", "replace") if value in (b"new", b"legacy") else None
-
-
 def _write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -135,38 +132,18 @@ def write_selected(
     home: Path, *, migration_id: str, direction: str, selector: str,
     roots: list[dict[str, Any]],
 ) -> None:
-    """Publish what moved; ``follow`` is written last so readers see a whole record."""
+    """Publish what moved, atomically; ``selector`` is informational.
+
+    Readers take the direction from the profile's selector, so the migration
+    publishes before it commits the selector: an interruption at any point
+    leaves a record for whichever footprint is selected.
+    """
     record = {
         "schema": SCHEMA, "version": 1, "migrationId": migration_id, "direction": direction,
         "selector": selector, "completedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "roots": roots,
     }
     _write(folder(home) / "selected.json", (json.dumps(record, indent=2) + "\n").encode())
-    _write(folder(home) / "follow", f"{selector}\n".encode("ascii"))
-
-
-_RECORD = ("selected.json", "follow")
-
-
-def capture(home: Path) -> dict[str, bytes | None]:
-    """The record's bytes, so a reverted switch can put back what readers saw."""
-    captured: dict[str, bytes | None] = {}
-    for name in _RECORD:
-        try:
-            captured[name] = (folder(home) / name).read_bytes()
-        except FileNotFoundError:
-            captured[name] = None
-    return captured
-
-
-def restore(home: Path, captured: dict[str, bytes | None]) -> None:
-    """Put back a captured record; ``follow`` first, so readers never see a mismatch."""
-    for name in reversed(_RECORD):
-        data = captured.get(name)
-        if data is None:
-            (folder(home) / name).unlink(missing_ok=True)
-        else:
-            _write(folder(home) / name, data)
 
 
 def read_selected(home: Path) -> dict[str, Any] | None:
@@ -184,13 +161,17 @@ def _names(value: Any) -> frozenset[str]:
 
 
 def mapping(home: Path | None = None) -> list[Pair]:
-    """The active follow pairs, longest source first; empty when nothing moved."""
+    """The active follow pairs, longest source first; empty when nothing moved.
+
+    The selector decides the direction: legacy roots map to new ones while it
+    says ``new``, new roots back to legacy ones while it says ``legacy``.
+    """
     home = default_home() if home is None else home
     selector = _selector(home)
-    if selector is None or _word(folder(home) / "follow") != selector:
+    if selector is None:
         return []
     record = read_selected(home)
-    if record is None or record.get("selector") != selector:
+    if record is None:
         return []
     forward = selector == "new"
     pairs = []
@@ -253,8 +234,7 @@ def selected_root(path: Path, home: Path | None = None) -> Path | None:
 # -- write fence ---------------------------------------------------------------------------
 
 def _clear_waiters(home: Path) -> None:
-    # A waiter killed by its hook timeout never removes its registration, and a
-    # leaked one would exempt an unrelated process that reuses its PID.
+    # A waiter killed by its hook timeout never removes its registration.
     for pid in waiters(home):
         (folder(home) / "fence-waiters" / str(pid)).unlink(missing_ok=True)
 
@@ -263,6 +243,16 @@ def raise_fence(home: Path, migration_id: str, seconds: float) -> None:
     _clear_waiters(home)
     expires = int(time.time() + max(1.0, seconds))
     _write(folder(home) / "fence", f"{os.getpid()} {expires} {migration_id}\n".encode("ascii"))
+
+
+def extend_fence(home: Path, migration_id: str, seconds: float) -> bool:
+    """Keep this migration's fence up for ``seconds`` more; registered waiters stay."""
+    fence = read_fence(home)
+    if fence is None or fence["migrationId"] != migration_id:
+        return False
+    expires = max(fence["expiresAt"], int(time.time() + max(1.0, seconds)))
+    _write(folder(home) / "fence", f"{fence['pid']} {expires} {migration_id}\n".encode("ascii"))
+    return True
 
 
 def lower_fence(home: Path, migration_id: str) -> bool:
@@ -323,13 +313,39 @@ def fence_active(home: Path, now: float | None = None) -> bool:
     )
 
 
-def waiters(home: Path) -> set[int]:
-    """Processes registered as waiting for the fence; read-only."""
+def waiters(home: Path, migration_id: str | None = None) -> dict[int, str]:
+    """Registered fence waiters, by PID, with the start time each recorded; read-only.
+
+    With ``migration_id``, only registrations made at that migration's fence. A
+    start of ``-`` (unknowable on this platform) never matches a process.
+    """
+    directory = folder(home) / "fence-waiters"
     try:
-        names = os.listdir(folder(home) / "fence-waiters")
+        names = os.listdir(directory)
     except OSError:
-        return set()
-    return {int(name) for name in names if name.isdigit()}
+        return {}
+    found: dict[int, str] = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            fields = (directory / name).read_text("ascii").split()
+        except (OSError, UnicodeError):
+            fields = []
+        if len(fields) != 2:
+            fields = ["", "-"]
+        registered, start = fields
+        if migration_id is None or registered == migration_id:
+            found[int(name)] = start
+    return found
+
+
+def started_token(pid: int | None = None) -> str:
+    """``pid``'s (default: this process's) start time in census units, or ``-``."""
+    from .footprint_migration_processes import start_ticks
+
+    ticks = start_ticks(os.getpid() if pid is None else pid)
+    return "-" if ticks is None else str(ticks)
 
 
 def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
@@ -341,12 +357,14 @@ def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
     if not fence_active(home):
         return True
     fence = read_fence(home)
-    if fence is not None and os.environ.get(FENCE_OWNER_ENV) == fence["migrationId"]:
+    if fence is None:
+        return True
+    if os.environ.get(FENCE_OWNER_ENV) == fence["migrationId"]:
         return True
     marker = folder(home) / "fence-waiters" / str(os.getpid())
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
+        marker.write_text(f"{fence['migrationId']} {started_token()}\n", "ascii")
     except OSError:
         pass
     try:

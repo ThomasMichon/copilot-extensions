@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import write_json_private, write_private
-from .footprint_migration_processes import ProcessInfo
+from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
@@ -38,13 +38,33 @@ class Service:
     app: str
     stop: tuple[str, ...]
     start: tuple[str, ...]
-    matches: Callable[[str], bool]
+    matches: Callable[[ProcessInfo], bool]
     note: str | None = None
 
 
 def _pattern(expression: str) -> Callable[[str], bool]:
     compiled = re.compile(expression, re.IGNORECASE)
     return lambda text: compiled.search(text) is not None
+
+
+def _on_text(matches: Callable[[str], bool]) -> Callable[[ProcessInfo], bool]:
+    return lambda process: matches(_text(process))
+
+
+def _status_monitor(process: ProcessInfo) -> bool:
+    """Whether the program ``process`` runs is the status monitor itself.
+
+    Only the executed module or launcher and its own verb count: a wrapper such
+    as ``agent-worktrees run -- ... status-monitor`` names the monitor only as
+    an argument, and retiring it would terminate a different program.
+    """
+    launch = _launch(process)
+    if launch is None or launch.inline or launch.args[:1] != ("status-monitor",):
+        return False
+    if launch.module is not None:
+        return launch.module in ("agent_worktrees", "agent_worktrees.__main__")
+    program = launch.script if launch.script is not None else launch.argv0
+    return _stem(program) == "agent-worktrees"
 
 
 _BRIDGE_PROGRAM = re.compile(
@@ -67,63 +87,106 @@ def _bridge_daemon(text: str) -> bool:
 # Start order; quiesce stops them in reverse.
 SERVICES = (
     Service(
-        "agent-vault", ("stop",), ("start",), _pattern(r"\bagent_vault\.service\b"),
+        "agent-vault", ("stop",), ("start",), _on_text(_pattern(r"\bagent_vault\.service\b")),
         note="the vault service restarts locked: run 'agent-vault unlock' after the migration",
     ),
     Service(
         "agent-index", ("stop",), ("restart",),
-        _pattern(r"\bagent[_-]index[\"']?\s+(?:start|__cell-start|serve)\b"),
+        _on_text(_pattern(r"\bagent[_-]index[\"']?\s+(?:start|__cell-start|serve)\b")),
     ),
     Service(
         "agent-dispatch", ("_stop-coordinator",), ("_ensure-coordinator",),
-        _pattern(r"\bagent[_-]dispatch[\"']?\s+(?:--local\s+)?serve\b"),
+        _on_text(_pattern(r"\bagent[_-]dispatch[\"']?\s+(?:--local\s+)?serve\b")),
     ),
     # The status monitor has no stop verb: the Manager retires it through its own
     # control surface (footprint_migration_monitor); its restart verb starts the
     # selected footprint's monitor. Its restart, cleanup and reap helpers are not it.
-    Service(
-        "agent-worktrees", (), ("status-monitor-restart",),
-        _pattern(r"\bagent_worktrees[\"']?\s+status-monitor(?=$|[\s\"'])"),
-    ),
+    Service("agent-worktrees", (), ("status-monitor-restart",), _status_monitor),
 )
 RETIRE_ADVICE = (
     "retired through its control surface's shutdown (terminated by process identity after "
     "the grace); without a process identity, end it before the drain timeout"
 )
 
-_HOSTED = re.compile(
-    r"session-host-[0-9a-f]+\.pyz|(?:pane-launch|launch-command)\.(?:ps1|sh)\b"
-    r"|[\\/]psmux(?:\.exe)?\b|[\\/]@github[\\/]copilot[\\/]",
+# Programs that end only with their hosted Copilot session, by file name. A
+# self-updated Copilot CLI keeps running from its renamed image.
+_HOSTED_PROGRAM = re.compile(
+    r"psmux(?:\.exe)?|session-host-[0-9a-f]+\.pyz|(?:pane-launch|launch-command)\.(?:ps1|sh)"
+    r"|copilot(?:\.exe)?(?:\.old-\d+-\d+)?",
     re.IGNORECASE,
 )
-# A self-updated Copilot CLI keeps running from its renamed image.
-_COPILOT = re.compile(r"copilot(?:\.exe)?(?:\.old-\d+-\d+)?", re.IGNORECASE)
-_FIRST = re.compile(r'\s*(?:"([^"]*)"|(\S+))')
+_PWSH_INLINE = frozenset({"-command", "-c", "-encodedcommand", "-ec", "-e", "-commandwithargs",
+                          "-cwa"})
+_PWSH_VALUED = frozenset({
+    "-executionpolicy", "-ep", "-ex", "-workingdirectory", "-wd", "-windowstyle", "-w",
+    "-configurationname", "-inputformat", "-outputformat", "-settingsfile", "-custompipename",
+    "-psconsolefile", "-version",
+})
+_SCRIPT_INLINE = {"sh": {"-c"}, "bash": {"-c"}, "dash": {"-c"}, "zsh": {"-c"},
+                  "node": {"-e", "--eval", "-p", "--print"}}
+_SCRIPT_VALUED = {"bash": {"-o", "-O", "--rcfile", "--init-file"}, "sh": {"-o"},
+                  "zsh": {"-o"}, "node": {"-r", "--require", "--import", "--loader"}}
 HOSTED_ADVICE = (
     "a hosted Copilot session and its launch chain follow the move: the selected "
     "footprint's entry points serve its next hook or command, so it keeps running"
 )
 
 
+def _shell_script(launch: _Launch) -> str | None:
+    """The script file a PowerShell, POSIX shell or Node launch runs; none for inline code."""
+    host = _stem(launch.argv0)
+    args = iter(launch.args)
+    if host in ("pwsh", "powershell"):
+        for token in args:
+            option = token.casefold()
+            if option in ("-file", "-f"):
+                return next(args, None)
+            if option in _PWSH_INLINE:
+                return None
+            if option in _PWSH_VALUED:
+                next(args, None)
+            elif not option.startswith("-"):
+                return token
+        return None
+    if host not in _SCRIPT_INLINE:
+        return None
+    for token in args:
+        if token in _SCRIPT_INLINE[host]:
+            return None
+        if token == "--":
+            return next(args, None)
+        if token in _SCRIPT_VALUED.get(host, ()):
+            next(args, None)
+        elif not token.startswith("-"):
+            return token
+    return None
+
+
+def _hosted_program(path: str) -> bool:
+    text = path.replace("\\", "/")
+    name = text.rsplit("/", 1)[-1]
+    return _HOSTED_PROGRAM.fullmatch(name) is not None or "/@github/copilot/" in text.casefold()
+
+
 def hosted_session(process: ProcessInfo) -> bool:
     """Whether ``process`` belongs to a hosted Copilot session's launch chain.
 
     The multiplexer server, the pane and launch-command shells, the session-host
-    archive and the Copilot CLI (by the program its command line names, since a
-    self-updated CLI runs from a renamed image) end only with the session. The
-    session's hooks and commands resolve the selected footprint per call, so the
-    migration follows them rather than waiting for them.
+    archive and the Copilot CLI end only with the session. Only the program the
+    process runs counts (its image, invoked path or script; the Copilot CLI by the
+    name its command line invokes, since a self-updated CLI runs from a renamed
+    image), never its arguments: ``agent-worktrees run -- psmux ...`` is a state
+    writer. The session's hooks and commands resolve the selected footprint per
+    call, so the migration follows them rather than waiting for them.
     """
-    text = process.cmdline or ""
-    if _HOSTED.search(text):
-        return True
-    first = _FIRST.match(text)
-    names = [first.group(1) or first.group(2)] if first else []
-    names.append(process.exe or "")
-    return any(
-        _COPILOT.fullmatch(name.replace("\\", "/").rsplit("/", 1)[-1]) is not None
-        for name in names if name
-    )
+    launch = _launch(process)
+    programs = [process.exe]
+    if launch is not None and not launch.inline:
+        if launch.script is not None and launch.module is None:
+            programs.append(launch.script)
+        elif launch.script is None and launch.module is None:
+            programs += [launch.argv0, _shell_script(launch)]
+    return any(_hosted_program(program) for program in programs if program)
 
 
 # Holders with no stop verb: the drain waits for each, so the plan says how it ends.
@@ -229,8 +292,7 @@ def state_writers(roots: Iterable[Path]) -> Callable[[ProcessInfo], bool]:
 
 
 def service_for(process: ProcessInfo) -> Service | None:
-    text = _text(process)
-    return next((service for service in SERVICES if service.matches(text)), None)
+    return next((service for service in SERVICES if service.matches(process)), None)
 
 
 def classify(process: ProcessInfo) -> dict[str, Any]:

@@ -116,8 +116,15 @@ class Context:
             "enumerator": self.enumerator,
             "writers": services.state_writers(roots),
             "hosted": services.hosted_session,
-            "waiting": lambda: follow.waiters(self.home),
+            "waiting": self.fence_waiters,
         }
+
+    def fence_waiters(self) -> dict[int, str]:
+        """Writers registered at this migration's fence, or (for a plan) the raised one's."""
+        current = self.migration_id
+        if not current and follow.fence_active(self.home):
+            current = (follow.read_fence(self.home) or {}).get("migrationId", "")
+        return follow.waiters(self.home, current) if current else {}
 
 
 class Steps(Protocol):
@@ -470,10 +477,12 @@ def _unforward(result: dict[str, Any], folders: list[Path]) -> None:
 
 
 def _fence(context: Context) -> None:
-    """Hold live hook and CLI writers until the copy is switched or abandoned.
+    """Hold live hook and CLI writers from before the copy until the selector settles.
 
-    Fenced writers wait (bounded) and then use whichever footprint is selected, so
-    they never write the outgoing side after the drain looked at it.
+    The fence stays up through switch, verify and any compensation, and comes down
+    only when the migration ends. Fenced writers wait (bounded) and then use
+    whichever footprint is selected, so they never write the outgoing side after
+    the drain looked at it, nor either side while the selector may still change.
     """
     seconds = context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS
     # Lifecycle verbs this process runs go through the same resolvers: never fence them.
@@ -565,17 +574,28 @@ def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
     )
 
 
-def _publish(context: Context, journal: dict[str, Any], selector: str) -> None:
-    """Tell live processes what moved, then let fenced writers go to the selected side."""
+def _publish(context: Context) -> None:
+    """Tell live processes what moved, before the selector says so.
+
+    Readers take the direction from the selector, so a published record never
+    names the wrong side; the fence stays up until the migration ends.
+    """
     follow.write_selected(
         context.home, migration_id=context.migration_id, direction=context.direction,
-        selector=selector, roots=[root.report() for root in context.state.roots],
+        selector="new" if context.direction == FORWARD else "legacy",
+        roots=[root.report() for root in context.state.roots],
     )
-    journal["follow"] = selector
+
+
+def _hold_fence(context: Context) -> None:
+    """Keep fenced writers waiting until the selector and its record are settled."""
     try:
-        follow.lower_fence(context.home, context.migration_id)
+        follow.extend_fence(
+            context.home, context.migration_id,
+            context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS,
+        )
     except OSError:
-        pass  # lowered again when the migration ends; it also ends with this process
+        pass  # the fence's original expiry still holds
 
 
 def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
@@ -585,10 +605,10 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
     opposite migration (the rollback of a kept apply, or the re-apply after a kept
     rollback) starts them too.
     """
-    incoming = "new" if context.direction == FORWARD else "legacy"
-    if journal.get("follow") != incoming:
+    record = follow.read_selected(context.home)
+    if record is None or record.get("migrationId") != context.migration_id:
         try:
-            _publish(context, journal, incoming)
+            _publish(context)
         except Exception as error:  # noqa: BLE001 - live sessions then keep their pins
             journal["followError"] = f"{type(error).__name__}: {error}"
     try:
@@ -610,11 +630,13 @@ def _switch_and_verify(
         raise RuntimeError(f"copy verification failed: {json.dumps(changed)}")
     incoming = context.direction == FORWARD
     before = states.fingerprint(context.state, new_side=incoming)
-    record = follow.capture(home)
+    _hold_fence(context)
+    # Published before the selector commits, so every selector readers can observe
+    # (even after an interruption here) already has its record.
+    _publish(context)
     context.switch_committed = True
     try:
         write_selector(home, selector)
-        _publish(context, journal, selector)
         _run(context, "switch", lambda: steps.switch(context))
         journal["state"] = "switched"
         states.write_journal(home, journal)
@@ -627,6 +649,7 @@ def _switch_and_verify(
         if problems:
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
     except Exception as error:
+        _hold_fence(context)
         try:
             _run(context, "unswitch", lambda: steps.unswitch(context))
         except Exception as compensation:
@@ -690,11 +713,6 @@ def _switch_and_verify(
                     "services stay stopped and maintenance stays held"
                 ) from revert
             journal["selectorObserved"] = observed
-        try:
-            follow.restore(home, record)
-            journal.pop("follow", None)
-        except Exception as restore:  # noqa: BLE001 - a stale record names the other selector
-            journal["followError"] = f"{type(restore).__name__}: {restore}"
         context.switch_committed = False
         try:
             _run(context, "handoff", lambda: steps.restored(context))

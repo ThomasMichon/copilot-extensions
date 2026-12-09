@@ -26,13 +26,15 @@ _awr="${AGENT_RT_ROOT:-$HOME/.agent-worktrees}"
 
 # footprint-follow: 1
 # After `worktree-manager footprint migrate` switches footprints, live sessions
-# keep sourcing this resolver with the outgoing root. While the migration's
-# follow record (suite footprint-migration/follow and selected.json) matches the
-# install-footprint selector, resolve the selected footprint's slot instead; its
-# code reads and writes the selected state roots, so sessions need no restart.
-# During the copy window the migration's fence holds callers for up to 60s; if
-# it is still up, nothing resolves (callers no-op) rather than write a side the
-# copy already read. AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
+# keep sourcing this resolver with the outgoing root. Once the migration has
+# published its follow record (suite footprint-migration/selected.json), the
+# install-footprint selector alone picks the side: resolve the selected
+# footprint's slot; its code reads and writes the selected state roots, so
+# sessions need no restart. The record is published before the selector is
+# committed, and the migration's fence holds callers (up to 60s) from before the
+# copy until the selector is settled; if it is still up, nothing resolves
+# (callers no-op) rather than write a side the copy already read.
+# AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
 _aw_fence_active() {
   [ -f "$_aw_fdir/fence" ] || return 0
   _aw_fpid=""; _aw_fexp=""; _aw_fid=""; _aw_fextra=""
@@ -59,13 +61,17 @@ _aw_follow_selector() {
 
 # selected.json is written by footprint_follow.write_selected (indent=2).
 _aw_follow_record() {
-  _aw_fword=$(tr -d ' \t\r\n' < "$_aw_fdir/follow" 2>/dev/null) || return 0
   grep -q '^  "schema": "copilot-extensions.footprint-follow",$' "$_aw_fdir/selected.json" \
-    2>/dev/null || return 0
-  _aw_frec=$(sed -n 's/^  "selector": "\([a-z]*\)",\{0,1\}$/\1/p' "$_aw_fdir/selected.json" \
-    2>/dev/null) || return 0
-  [ "$_aw_frec" = "$_aw_fword" ] && printf '%s' "$_aw_fword"
-  return 0
+    2>/dev/null
+}
+
+# This shell's start in the migration census's units (Linux /proc stat field
+# 22), or '-' when unknown. Never `set --`: this file is sourced.
+_aw_process_started() {
+  _aw_pstat=""
+  [ "$(uname -s 2>/dev/null)" = Linux ] && _aw_pstat=$(cat "/proc/$$/stat" 2>/dev/null)
+  _aw_pstart=$(printf '%s' "${_aw_pstat##*) }" | cut -d ' ' -f 20 2>/dev/null)
+  case "$_aw_pstart" in ''|*[!0-9]*) printf '%s' - ;; *) printf '%s' "$_aw_pstart" ;; esac
 }
 
 _aw_follow_blocked=0
@@ -81,8 +87,11 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
   if [ -n "$_aw_side" ] && [ -d "$_aw_fdir" ]; then
     _aw_fence_id=$(_aw_fence_active)
     if [ -n "$_aw_fence_id" ]; then
-      # Registered so the migration's drain does not count this caller as a writer.
-      { mkdir -p "$_aw_fdir/fence-waiters" && : > "$_aw_fdir/fence-waiters/$$"; } 2>/dev/null || true
+      # Registered so the migration's drain does not count this caller as a writer;
+      # bound to the migration and this process incarnation, never a reused PID.
+      { mkdir -p "$_aw_fdir/fence-waiters" &&
+        printf '%s %s\n' "$_aw_fence_id" "$(_aw_process_started)" > "$_aw_fdir/fence-waiters/$$"
+      } 2>/dev/null || true
       _aw_fence_deadline=$(( $(date +%s 2>/dev/null || echo 0) + 60 ))
       while [ -n "$_aw_fence_id" ] &&
             [ "$(date +%s 2>/dev/null || echo 0)" -lt "$_aw_fence_deadline" ]; do
@@ -96,7 +105,7 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
       fi
     fi
     _aw_fsel=$(_aw_follow_selector)
-    if [ -n "$_aw_fsel" ] && [ "$(_aw_follow_record)" = "$_aw_fsel" ]; then
+    if [ -n "$_aw_fsel" ] && _aw_follow_record; then
       if [ "$_aw_fsel" = new ] && [ "$_aw_side" = legacy ]; then
         _awr="$_aw_suite/apps/agent-worktrees"
       elif [ "$_aw_fsel" = legacy ] && [ "$_aw_side" = new ]; then
@@ -353,12 +362,12 @@ if [ "${AGENT_RT_RESOLVE_TRACE_MODE:-}" = ready ] &&
 fi
 unset _awr _awv _awlkg _sub _slot _aw_environment _aw_source_present _aw_qualified_kind _aw_trace_source _aw_trace_version \
   _aw_trace_buffer _aw_follow_blocked _aw_home _aw_suite _aw_fdir _aw_side _aw_fence_id \
-  _aw_fence_deadline _aw_fsel _aw_cr _aw_fword _aw_frec _aw_fpid _aw_fexp _aw_fid _aw_fextra \
+  _aw_fence_deadline _aw_fsel _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
   _aw_bt_raw _aw_bt_plugin _aw_bt_extra _aw_bt_log_path _aw_bt_log_dir \
   _aw_bt_line _aw_bt_iso _aw_phase _aw_now_ms _aw_emitter \
   _aw_resolution_source _aw_result _aw_version _aw_dispatch_path \
   2>/dev/null || true
 unset -f _aw_marker_valid _aw_try_slot _aw_version_key \
-  _aw_fence_active _aw_follow_selector _aw_follow_record \
+  _aw_fence_active _aw_follow_selector _aw_follow_record _aw_process_started \
   _aw_boot_trace_ms _aw_boot_trace_iso _aw_boot_trace_log _aw_boot_trace \
   2>/dev/null || true

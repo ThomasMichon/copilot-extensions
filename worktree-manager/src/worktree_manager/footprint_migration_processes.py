@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -370,7 +370,7 @@ def census(
     manager_daemon_roots: Iterable[Path] = (), enumerator: Enumerator = enumerate_processes,
     self_pid: int | None = None, writers: Callable[[ProcessInfo], bool] | None = None,
     hosted: Callable[[ProcessInfo], bool] | None = None,
-    waiting: Callable[[], set[int]] | None = None,
+    waiting: Callable[[], Mapping[int, str]] | None = None,
 ) -> Census:
     """Processes whose image or command line is under ``roots``.
 
@@ -386,7 +386,9 @@ def census(
     retires, are excluded too, judged by the program each process runs rather
     than paths its arguments mention. ``hosted`` names the launch chain of a
     hosted Copilot session, which follows the move instead of draining, and
-    ``waiting`` the PIDs currently parked at the migration's write fence. Each
+    ``waiting`` the processes parked at the migration's write fence, by PID
+    with the start time each registered: a registration exempts only that
+    process incarnation, never a later process reusing its PID. Each
     exclusion is reported.
     """
     patterns = [_root_pattern(root) for root in roots]
@@ -400,7 +402,7 @@ def census(
     holders: list[ProcessInfo] = []
     hosting: list[ProcessInfo] = []
     excluded: list[tuple[str, ProcessInfo]] = []
-    parked = waiting() if waiting is not None else set()
+    parked = waiting() if waiting is not None else {}
     for process in processes:
         if not (
             _under(process.exe, patterns) or _under(process.cmdline, patterns)
@@ -417,7 +419,7 @@ def census(
             reason = "protected-ssh-carrier"
         elif hosted is not None and hosted(process):
             reason = "hosted-session"
-        elif process.pid in parked:
+        elif process.started is not None and parked.get(process.pid) == str(process.started):
             reason = "fence-waiting"
         elif _at((process.exe,), hosts):
             reason = "session-host"
@@ -439,7 +441,7 @@ def drain(
     sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
     writers: Callable[[ProcessInfo], bool] | None = None,
     hosted: Callable[[ProcessInfo], bool] | None = None,
-    waiting: Callable[[], set[int]] | None = None,
+    waiting: Callable[[], Mapping[int, str]] | None = None,
 ) -> Census:
     """Wait up to ``timeout`` seconds for every holder of ``roots`` to exit."""
     roots, protected = tuple(roots), tuple(protected)

@@ -610,6 +610,32 @@ def _follow_alive(pid: int) -> bool:
     return True
 
 
+def _follow_started() -> str:
+    """This process's start time in the migration census's units, or ``-``.
+
+    Windows: creation FILETIME ticks; Linux: ``/proc`` start time (stat field 22).
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            kernel.GetProcessTimes.restype = wintypes.BOOL
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *(ctypes.byref(t) for t in times)):
+                return "-"
+            return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+        if sys.platform.startswith("linux"):
+            text = Path("/proc/self/stat").read_text(encoding="utf-8", errors="replace")
+            return str(int(text[text.rindex(")") + 2:].split()[19]))
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    return "-"
+
+
 def _follow_fence(folder: Path) -> str | None:
     """The copying migration's id while its fence holds this caller."""
     try:
@@ -642,14 +668,16 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     legacy, app = home / ".agent-worktrees", suite / "apps" / "agent-worktrees"
     if not (_follow_same(runtime, legacy) or _follow_same(runtime, app)) or not folder.is_dir():
         return runtime
-    if _follow_fence(folder) is not None:
+    fence = _follow_fence(folder)
+    if fence is not None:
         if not _follow_fence_deadline:
             _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
-        # Registered so the migration's drain does not count this caller as a writer.
+        # Registered so the migration's drain does not count this caller as a writer;
+        # bound to the migration and this process incarnation, never a reused PID.
         waiter = folder / "fence-waiters" / str(os.getpid())
         try:
             waiter.parent.mkdir(parents=True, exist_ok=True)
-            waiter.touch()
+            waiter.write_text(f"{fence} {_follow_started()}\n", "ascii")
         except OSError:
             pass
         try:
@@ -673,17 +701,16 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
 
 
 def _follow_record(suite: Path) -> tuple[str, dict[str, object]] | None:
-    """The selector and its published follow record, when the two agree."""
+    """The selector and the published follow record; the selector sets the direction."""
     folder = suite / "footprint-migration"
     selector = _follow_selector(suite / "install-footprint")
+    if selector is None:
+        return None
     try:
-        word = (folder / "follow").read_bytes()[:16].strip().decode("ascii")
         record = json.loads((folder / "selected.json").read_text("utf-8"))
     except (OSError, UnicodeError, ValueError):
         return None
-    if (selector is None or word != selector or not isinstance(record, dict)
-            or record.get("schema") != "copilot-extensions.footprint-follow"
-            or record.get("selector") != selector):
+    if not isinstance(record, dict) or record.get("schema") != "copilot-extensions.footprint-follow":
         return None
     return selector, record
 
