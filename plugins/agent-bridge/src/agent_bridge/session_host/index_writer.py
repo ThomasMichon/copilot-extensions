@@ -87,7 +87,10 @@ __all__ = [
 log = logging.getLogger("agent-bridge")
 _T = TypeVar("_T")
 
-_INDEX_OPS = frozenset({"admit", "fenced_launch", "register", "set_resume_flag"})
+_INDEX_OPS = frozenset({
+    "admit", "advance_launch", "fenced_launch", "register", "reserve_launch",
+    "set_resume_flag", "v2_launches",
+})
 _LEDGER_OPS = frozenset({"settle", "sweep"})
 STRICT_ENV = "AGENT_BRIDGE_STRICT_INDEX_IO"
 

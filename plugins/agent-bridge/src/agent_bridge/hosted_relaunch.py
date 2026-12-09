@@ -48,6 +48,7 @@ from .hosted_transport_prepare import (
     prepare_hosted_launch,
     spawner_stderr_tail,
 )
+from .session_host import host_record_v2
 from .session_host_launch_fence import LaunchFencePendingError
 
 if TYPE_CHECKING:
@@ -105,7 +106,9 @@ class LocalRetirement:
     The record it holds pins that launch's identity and owner generation, so
     a launch another writer indexed for the session meanwhile -- another
     bridge's relaunch, or an adoption by another generation -- is refused as
-    superseded and left alone. Like a command launch's custody, it reports
+    superseded and left alone. A far-side v2 record is never retired here:
+    its journal owns it, so it is settled as journaled without a fence call.
+    Like a command launch's custody, it reports
     :attr:`reaped` once nothing more is owed: the launch is retired or no
     longer the one registered. ``None`` until then -- also while signalled
     processes have not been seen to exit, as the committed ``retiring`` marker
@@ -135,6 +138,11 @@ class LocalRetirement:
             return
         if self.record is None:  # No index: nothing was registered to retire.
             self.reaped = {"retired": False}
+            return
+        if host_record_v2.is_v2(self.record):
+            # Its journal holds a far-side v2 launch ``live`` until a verified
+            # stop releases it; the v1 launch fence fails closed on its row.
+            self.reaped = {"retired": False, "journaled": True}
             return
         try:
             await manager._reap_launch(self.record, reason)

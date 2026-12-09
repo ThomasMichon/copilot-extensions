@@ -25,6 +25,8 @@ class _SessionHostLaunchCustodyMixin:
         :meth:`_register_host_launch_off_loop`.
         """
         self = cast("SessionManager", self)
+        if getattr(spawned, "v2", None) is not None:
+            return spawned.v2  # Journalled ``live`` by its launch; never re-registered.
         record = self._host_record(spawned, session_id, extra)
         if record is not None:
             cast(Any, self._host_index).register(record)
@@ -77,10 +79,16 @@ class _SessionHostLaunchCustodyMixin:
     def _registration_job(
         self, spawned: Any, session_id: str, extra: dict[str, Any] | None,
     ) -> tuple[Any, Any]:
-        """The record for ``spawned`` and the index writer job that registers it."""
+        """The record for ``spawned`` and the index writer job that registers it.
+
+        A far-side v2 launch was journalled ``live`` before it returned
+        (:mod:`.session_host.far_side_launch`): its record needs no job.
+        """
         from .session_host.index_writer import IndexJob
 
         self = cast("SessionManager", self)
+        if getattr(spawned, "v2", None) is not None:
+            return spawned.v2, None
         record = self._host_record(spawned, session_id, extra)
         if record is None:
             return None, None
@@ -142,12 +150,20 @@ class _SessionHostLaunchCustodyMixin:
         finishes, its irreversible reap included, and reports it for the
         caller to re-raise. ``sock`` and ``streams`` are ``None`` while the
         launch's connection is not yet open.
+
+        A far-side v2 launch (``spawned.v2``) is owned by its journal, which
+        holds it ``live`` until a verified stop releases it: it is neither
+        asked to terminate over its socket nor stopped by its spawner. Only
+        this bridge's holders -- the ACP streams, the socket, the forward and
+        relays -- are closed, and it is never confirmed, so its caller keeps
+        the session's targets.
         """
         from .committed_cleanup import run_held, step_held
         from .hosted_transport_launch import HostedLaunchCustody
 
         self = cast("SessionManager", self)
         hosted = isinstance(spawner, HostedLaunchCustody)
+        journaled = getattr(spawned, "v2", None) is not None
         reaped: dict[str, Any] | None = None
         interrupted = False
         if hosted:
@@ -156,7 +172,7 @@ class _SessionHostLaunchCustodyMixin:
                     reaped = await spawner.reap(self, session_id, "hosted launch failed")
             except asyncio.CancelledError:
                 interrupted = True
-        elif sock is not None:
+        elif sock is not None and not journaled:
             interrupted |= await step_held(lambda: sock.terminate())
         if streams is not None:
             interrupted |= await step_held(lambda: streams.aclose())
@@ -168,7 +184,7 @@ class _SessionHostLaunchCustodyMixin:
         if not hosted and not remote:
             confirmed, cut = await _reap_unindexed_local_launch(spawned)
             interrupted = interrupted or cut
-        if remote:
+        if remote and not journaled:
             abort = getattr(spawner, "abort_spawned", None)
             if callable(abort):
                 aborted, cut = await run_held(
@@ -198,7 +214,7 @@ class UnownedLaunch:
     started (handed over even when the spawn's caller was cancelled, see
     :class:`~.session_host.spawner.LaunchInterrupted`), its socket and ACP
     streams, its index record -- and settles every exit of the connection
-    in one of three ways:
+    in one of four ways:
 
     * indexed: the caller receives the launch, or its committed record is
       reaped (a stop left unconfirmed keeps it as a ``retiring`` record; a
@@ -212,7 +228,13 @@ class UnownedLaunch:
       a hosted one through its own custody),
       so the session's next launch retries the reap first and is refused
       while it cannot finish; a remote launch's pending error keeps its
-      claim or lock owner holding the target.
+      claim or lock owner holding the target;
+    * journaled: a far-side v2 launch (``spawned.v2``) is owned by its
+      journal, which holds it ``live`` until a verified stop releases it.
+      Only this bridge's holders are closed: it is never asked to terminate,
+      stopped by its spawner, retired through its record or a v1 launch
+      fence, or kept among the unsettled launches. A failure raises the
+      pending classification, so the caller keeps the session's targets.
 
     A cold-outage replacement's spawn is the one cancellation it does not
     hold: that launch's durable ``launching`` journal entry keeps it in the
@@ -254,7 +276,9 @@ class UnownedLaunch:
 
         record, job = self.manager._registration_job(self.spawned, self.session_id, extra)
         if job is None:
-            return None
+            # No index, or a v2 launch already journalled ``live`` by its launch.
+            self.record = record
+            return record
         work, interrupted = await index_job_outcome(job)
         failure = None if work.cancelled() else work.exception()
         if not work.cancelled() and failure is None:
@@ -274,6 +298,11 @@ class UnownedLaunch:
     def local(self) -> bool:
         return getattr(self.spawned, "boundary", "local") == "local"
 
+    @property
+    def journaled(self) -> bool:
+        """Whether the launch is a far-side v2 Host its journal owns."""
+        return getattr(self.spawned, "v2", None) is not None
+
     async def roll_back(self, exc: BaseException, what: str = "start") -> None:
         """Settle the launch after ``exc`` ended its connection; at most once.
 
@@ -281,7 +310,9 @@ class UnownedLaunch:
         launched, the launch is settled or its stop is confirmed. Raises a
         cancellation that landed meanwhile once the rollback ends, and the
         pending classification (keeping ``exc`` a cancellation if it was
-        one) when the stop of an unindexed launch is not confirmed.
+        one) when the stop of an unindexed launch is not confirmed. A v2
+        launch is settled as journaled, never confirmed: only its holders
+        are closed, and the pending classification follows.
         """
         from .connect import CleanupPendingConnectError, ConnectError
         from .session_host.spawner import RemoteSpawnCleanupPendingError
@@ -289,14 +320,16 @@ class UnownedLaunch:
         if self._settling or self.spawned is None:
             return
         self._settling = True
-        if self.record is not None:
+        if self.record is not None and not self.journaled:
             await self._reap_record()
             return
         manager, sid = self.manager, self.session_id
         confirmed, interrupted = await manager._rollback_outcome(
             self.spawner, self.spawned, self.sock, self.streams, sid, self.result,
         )
-        if confirmed:
+        if self.journaled:
+            self.reaped = {"journaled": True}
+        elif confirmed:
             self.reaped = {"reaped": True}
         elif self.local:
             from . import hosted_transport_prepare
@@ -314,6 +347,9 @@ class UnownedLaunch:
         ):
             return
         message = (
+            f"Session Host {what} failed and its far-side v2 Host stays "
+            f"journalled live for {sid}; retaining target ownership"
+            if self.journaled else
             f"Session Host {what} failed and cleanup is inconclusive for {sid}; "
             "retaining target ownership"
         )
@@ -366,8 +402,14 @@ class UnownedLaunch:
             raise asyncio.CancelledError
 
     async def reap(self, manager: Any, session_id: str, reason: str) -> None:
-        """Retry the stop of a retained local launch; :attr:`reaped` once confirmed."""
+        """Retry the stop of a retained local launch; :attr:`reaped` once confirmed.
+
+        A v2 launch is never stopped here: it is settled as journaled.
+        """
         if self.reaped is not None:
+            return
+        if self.journaled:
+            self.reaped = {"journaled": True}
             return
         confirmed, interrupted = await _reap_unindexed_local_launch(self.spawned)
         if confirmed:

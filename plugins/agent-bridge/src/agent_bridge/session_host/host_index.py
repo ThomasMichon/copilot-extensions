@@ -15,32 +15,39 @@ state (that stays in the frontend event log). ``host_version`` (the agent-bridge
 build) and ``protocol_version`` (the wire-envelope generation) are carried so the
 Phase-4 version-mux can route a session to the host generation that owns it and
 tell whether this frontend can still speak its wire (see ``version_mux``).
+The record and its strict row decoding live in :mod:`.host_record`; this
+module re-exports the public names.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.claims import ClaimConflict, decide_acquire
 
+from . import host_record_v2
 from .host_index_cache import _READ_ERRORS, _IndexCache, _Txn
-from .host_inventory import (
-    MAX_PID,
-    HostInventory,
-    HostInventoryError,
-    mesh_markers_disagree,
-    strict_index_hosts,
+from .host_inventory import HostInventory, HostInventoryError, strict_index_hosts
+from .host_record import (
+    HostIndexFenceError,
+    HostRecord,
+    _create_root,
+    _decode_record,
+    _launch_posture_kept,
+    _private_root,
+    _published,
+    is_retiring,
+    launch_identity,
 )
 from .index_writer import (
     acquire_by,
@@ -57,213 +64,6 @@ __all__ = [
 ]
 
 log = logging.getLogger(__name__)
-
-_LAUNCH_FIELDS = ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
-
-
-def launch_identity(record: object) -> tuple[object, ...] | None:
-    """The fields that tell one Host launch of a session from another (``None``: no record)."""
-    if record is None:
-        return None
-    return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
-
-
-# Bridge-side facts about a launch that a record rebuilt from its far side
-# cannot know. A same-launch recovery keeps them; only an explicit value in
-# the replacement changes one: how the launch was started, a stop the
-# bridge owes it and the runtime (container or CodeSpace) it was pinned to
-# at launch. A manual permission posture never loosens for its launch.
-_LAUNCH_POSTURE = ("manual_permissions", "pending_stop", "runtime_identity")
-
-
-def _launch_posture_kept(current: HostRecord, replacement: HostRecord) -> dict[str, Any]:
-    """``replacement``'s extra, keeping ``current``'s launch posture for the same launch.
-
-    A remote recovery rebuilds the record of the launch it found, which
-    cannot know how that launch was started or which runtime it was pinned
-    to; a different launch (another nonce, or none) keeps its own. A launch
-    once recorded manual stays manual, so a later callback-free reattach
-    never auto-approves it.
-    """
-    extra = dict(replacement.extra)
-    if current.nonce and current.nonce == replacement.nonce:
-        for key in _LAUNCH_POSTURE:
-            if key in current.extra:
-                extra.setdefault(key, current.extra[key])
-        if current.extra.get("manual_permissions") is True:
-            extra["manual_permissions"] = True
-    return extra
-
-
-def is_retiring(rec: object) -> bool:
-    """Whether ``rec`` carries a committed reap decision.
-
-    A local launch keeps it until its processes have exited; a remote one
-    until its far-side stop is confirmed (see ``session_host_retirement``).
-    The marker is not part of :func:`launch_identity`: a recovery can rebuild
-    the same launch, so the commit-time fence compares it separately: no
-    replacement may clear it, and only a removal bound to that launch that
-    declares its verified stop (``confirmed_stop``) may delete the record.
-    """
-    extra = getattr(rec, "extra", None)
-    return isinstance(extra, dict) and extra.get("retiring") is True
-
-
-class HostIndexFenceError(RuntimeError):
-    """A launch-fenced index mutation was not admitted; nothing was changed.
-
-    ``reason`` is one of ``lock`` (the cross-process lock timed out),
-    ``read`` (fresh durable state could not be read), ``superseded`` (the
-    expected launch is no longer indexed), ``retiring`` (the indexed launch
-    carries a committed retirement that neither a replacement may clear nor
-    anything but its confirmed stop may remove) or ``flush`` (the durable
-    write failed). ``current`` is the durable record that refused a
-    ``superseded`` or ``retiring`` mutation (``None`` when absent or not
-    read), so a caller can tell a standing retirement from a replacement.
-    The message is value-free.
-    """
-
-    def __init__(self, reason: str, current: HostRecord | None = None) -> None:
-        super().__init__(f"Session Host index fence not admitted ({reason})")
-        self.reason = reason
-        self.current = current
-
-
-@dataclass
-class HostRecord:
-    """How to reach the Session Host that owns one session's child."""
-
-    session_id: str
-    port: int
-    host_pid: int
-    child_pid: int
-    host_version: str = ""
-    protocol_version: int = 1
-    state_file: str = ""
-    created_at: float = 0.0
-    resume_on_reattach: bool = False
-    # Connect-auth nonce to present on ATTACH (empty == unsecured legacy host).
-    nonce: str = ""
-    # Which boundary the host lives across -- decides how the endpoint is
-    # re-pointed on reattach (local: direct loopback, no-op; ssh/codespace:
-    # re-establish the forward). Local is the only P2a boundary.
-    boundary: str = "local"
-    # For a remote (ssh/codespace) boundary, how to rebuild the frontend -L
-    # forward and any dedicated -R relay supervisors from ssh-manager ALONE after
-    # a frontend restart -- no live Spawner, no agent-codespaces import. Empty
-    # for a local host. See
-    # ``session_host.endpoints``.
-    endpoint: dict[str, Any] = field(default_factory=dict)
-    extra: dict[str, Any] = field(default_factory=dict)
-    # Generation-scoped ownership claim (effort
-    # agent-bridge-unified-zdd-cutover, Phase 2): which agent-bridge daemon
-    # *generation* currently owns this session-host record, and the pid to
-    # probe for that generation's liveness. This is the frontend daemon's own
-    # pid, never the session-host child's -- ``host_pid``/``child_pid`` above
-    # already track the child; this pair tracks which daemon instance may
-    # hand it off. Empty/zero means "never claimed" (a record from before
-    # this field existed, or one a generation registered but has not yet
-    # explicitly claimed) -- ``zdd.claims.is_recoverable`` treats that the
-    # same as a claim whose owner is dead: free for the taking, no live
-    # handshake required.
-    owner_generation: str = ""
-    owner_pid: int = 0
-
-    @classmethod
-    def from_state_file(cls, session_id: str, state_file: str | os.PathLike[str],
-                        host_version: str = "") -> HostRecord:
-        """Build a record from the JSON the launcher's ``run_host`` wrote."""
-        data = json.loads(Path(state_file).read_text())
-        recorded_session = str(data.get("session_id") or session_id)
-        if recorded_session != session_id:
-            raise ValueError(
-                f"state file session mismatch: {recorded_session} != {session_id}"
-            )
-        return cls(
-            session_id=session_id,
-            port=int(data["port"]),
-            host_pid=int(data.get("host_pid", data["pid"])),
-            child_pid=int(data["child_pid"]),
-            host_version=host_version or str(data.get("host_version") or ""),
-            protocol_version=int(data.get("protocol_version", 1)),
-            state_file=str(state_file),
-            created_at=float(data.get("created_at") or 0.0),
-            nonce=str(data.get("nonce") or ""),
-            extra={
-                "child_executable": str(data.get("child_executable") or ""),
-                "cwd": str(data.get("cwd") or ""),
-            },
-        )
-
-
-# The JSON types each supplied field must carry (``bool`` is never an ``int``
-# here). An absent field takes its legacy default; a field this build does
-# not know makes the row undecodable.
-_FIELD_TYPES: dict[str, tuple[type, ...]] = {
-    "session_id": (str,), "port": (int,), "host_pid": (int,), "child_pid": (int,),
-    "host_version": (str,), "protocol_version": (int,), "state_file": (str,),
-    "created_at": (int, float), "resume_on_reattach": (bool,), "nonce": (str,),
-    "boundary": (str,), "endpoint": (dict,), "extra": (dict,),
-    "owner_generation": (str,), "owner_pid": (int,),
-}
-_REQUIRED_FIELDS = ("session_id", "port", "host_pid", "child_pid")
-# ``extra`` entries a launch fence or reap acts on: process identities, how
-# to signal them and the committed reap decision.
-_EXTRA_TYPES: dict[str, tuple[type, ...]] = {
-    "host_process_start": (str, type(None)),
-    "child_process_start": (str, type(None)),
-    "retiring": (bool,),
-    "host_group_leader": (bool,),
-    "elevated": (bool,),
-    "pending_stop": (bool,),
-}
-_PID_FIELDS = ("host_pid", "child_pid", "owner_pid")
-
-
-def _decode_record(sid: str, rec: object) -> HostRecord | None:
-    """``rec`` as the launch filed under ``sid``, or ``None`` when it is not one.
-
-    Every supplied field must carry its annotated JSON type (a ``bool`` is
-    not an ``int``), pids and ports must be in range (a zero port is a
-    supported placeholder), ``created_at`` finite, and the fenced ``extra``
-    entries well typed; the embedded ``session_id`` must name ``sid``, and
-    the boundary and endpoint ``kind`` must agree on whether it is a mesh
-    SSH launch (:func:`.mesh_markers_disagree`), so no reader dials or
-    signals a far-side Host's ports and pids on this machine.
-    Dataclass construction checks none of this, and a row that decodes
-    with a wrong type only fails later, at a reattach that then looks like
-    an ordinary failed attach. Total: a check that raises (an integer too
-    large for a float, say) leaves the row undecodable instead of escaping
-    the index read.
-    """
-    try:
-        return _checked_record(sid, rec)
-    except Exception:  # noqa: BLE001 -- any failed check is an undecodable row
-        return None
-
-
-def _checked_record(sid: str, rec: object) -> HostRecord | None:
-    if type(rec) is not dict or not all(key in rec for key in _REQUIRED_FIELDS):
-        return None
-    for key, value in rec.items():
-        types = _FIELD_TYPES.get(key)
-        if types is None or type(value) not in types:
-            return None
-        if type(value) is int and value < 0:
-            return None
-    extra = rec.get("extra", {})
-    if any(
-        key in extra and type(extra[key]) not in types for key, types in _EXTRA_TYPES.items()
-    ):
-        return None
-    if (
-        rec["session_id"] != sid or rec["port"] > 65535
-        or any(rec.get(key, 0) > MAX_PID for key in _PID_FIELDS)
-        or not math.isfinite(rec.get("created_at", 0.0))
-        or mesh_markers_disagree(rec.get("boundary", "local"), rec.get("endpoint", {}))
-    ):
-        return None
-    return HostRecord(**rec)
 
 
 class HostIndex(_IndexCache):
@@ -307,12 +107,14 @@ class HostIndex(_IndexCache):
     # -- persistence -------------------------------------------------------
     @classmethod
     def provision_root(cls, directory: Path) -> None:
-        """Only the creator of the host directory may seed an empty index."""
-        try:
-            directory.mkdir(parents=True)
-        except FileExistsError:
-            if not directory.is_dir():
-                raise
+        """Only the creator of the host directory may seed an empty index.
+
+        The directory is private to its owner (0700 on POSIX): a far-side v2
+        launch journals its launch secret in the index. Every directory
+        created here is durably published (:func:`.host_record._create_root`)
+        before the index is seeded.
+        """
+        if not _create_root(directory):
             return  # A missing index in an existing root is not known to be empty.
         index = cls(directory / "index.json", load=False)
         with index._locked_index(create_parent=False):
@@ -322,7 +124,7 @@ class HostIndex(_IndexCache):
                 index._flush()  # No concurrent registration won the mutex first.
 
     def _load_or_raise(
-        self, *, require_file: bool = False,
+        self, *, require_file: bool = False, v2: bool = False,
     ) -> tuple[dict[str, HostRecord], dict[str, Any]]:
         """Like :meth:`_load` (construction, :meth:`refresh`), but raises on a
         read failure of an existing file instead of keeping stale state.
@@ -336,7 +138,9 @@ class HostIndex(_IndexCache):
         storage too, never as an empty index: only explicit provisioning
         (:meth:`provision_root`, a first :meth:`register`) may create one.
         Returns the decoded records and the undecodable rows; the caller
-        decides whether to publish them.
+        decides whether to publish them. Only a ``v2`` reader decodes a
+        far-side v2 launch (:func:`_decode_record`), and it publishes only
+        :func:`_published` state.
         """
         if not self._path.exists():
             if require_file:
@@ -346,7 +150,7 @@ class HostIndex(_IndexCache):
         records: dict[str, HostRecord] = {}
         undecodable: dict[str, Any] = {}
         for sid, rec in hosts.items():
-            record = _decode_record(sid, rec)
+            record = _decode_record(sid, rec, v2=v2)
             if record is None:
                 # Not a launch this build can read, or one filed under another
                 # session's key -- never "absent" and never re-keyed by its
@@ -356,6 +160,15 @@ class HostIndex(_IndexCache):
                 continue
             records[sid] = record
         return records, undecodable
+
+    @staticmethod
+    def _v2_row(session_id: str, undecodable: dict[str, Any]) -> bool:
+        """Whether a far-side v2 launch row is filed under, or names, ``session_id``."""
+        return any(
+            host_record_v2.is_v2_row(row)
+            and (sid == session_id or row.get("session_id") == session_id)
+            for sid, row in undecodable.items()
+        )
 
     def _unreadable(self, session_id: str, undecodable: dict[str, Any] | None = None) -> bool:
         """Whether an undecodable row is filed under, or names, ``session_id``."""
@@ -367,7 +180,7 @@ class HostIndex(_IndexCache):
 
     def _flush(
         self, records: dict[str, HostRecord] | None = None, *,
-        undecodable: dict[str, Any] | None = None,
+        undecodable: dict[str, Any] | None = None, durable: bool = False,
     ) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if records is None:
@@ -377,7 +190,12 @@ class HostIndex(_IndexCache):
         hosts: dict[str, Any] = {
             sid: row for sid, row in undecodable.items() if sid not in records
         }
-        hosts.update((sid, asdict(r)) for sid, r in records.items())
+        hosts.update((sid, host_record_v2.record_wire(r)) for sid, r in records.items())
+        if len(hosts) > len(records) or any(map(host_record_v2.is_v2, records.values())):
+            # A v2 journal and its secret, or a row this writer cannot read (it
+            # may be one), survive any rewrite as a v2 commit does (I5, I3).
+            _private_root(self._path.parent)
+            durable = True
         payload = {"version": 1, "hosts": hosts}
         # Atomic replace so a crashed write never corrupts the index.
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), suffix=".tmp")
@@ -385,10 +203,20 @@ class HostIndex(_IndexCache):
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 # Never write what the strict reader would refuse to read back.
                 json.dump(payload, fh, allow_nan=False)
+                if durable:
+                    fh.flush()
+                    os.fsync(fh.fileno())
             os.replace(tmp, self._path)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+        if durable and os.name == "posix":
+            # A far-side launch runs only after its journal survives a crash (I5).
+            dir_fd = os.open(self._path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
 
     @contextmanager
     def _locked_index(self, *, create_parent: bool = True) -> Iterator[None]:
@@ -456,7 +284,9 @@ class HostIndex(_IndexCache):
                 from .host_inventory import read_inventory
 
                 inventory = read_inventory(self._path.absolute(), storage_only=True)
-                txn = _Txn({record.session_id: record for record in inventory.records}, {})
+                txn = _Txn(*_published(
+                    {record.session_id: record for record in inventory.records}, {},
+                ))
             else:
                 txn = _Txn(*self._load_or_raise())
             try:
@@ -470,9 +300,14 @@ class HostIndex(_IndexCache):
             yield txn
             self._commit(txn, txn.records)
 
-    def _commit(self, txn: _Txn, records: dict[str, HostRecord]) -> None:
+    def _commit(
+        self, txn: _Txn, records: dict[str, HostRecord], *, durable: bool = False,
+    ) -> None:
         """Flush ``records`` (with ``txn``'s undecodable rows); only then is it committed."""
-        self._flush(records, undecodable=txn.undecodable)
+        if durable:
+            self._flush(records, undecodable=txn.undecodable, durable=True)
+        else:
+            self._flush(records, undecodable=txn.undecodable)
         txn.committed = records
 
     def locked_inventory(self) -> HostInventory:
@@ -527,9 +362,15 @@ class HostIndex(_IndexCache):
         keeps its launch posture (:func:`_launch_posture_kept`). The
         transaction's own map is flushed and then published, so a refresh
         from the event loop meanwhile can neither drop the new launch from
-        the file nor roll it out of the cache.
+        the file nor roll it out of the cache. A session journalled as a
+        far-side v2 launch is never overwritten here (:meth:`reserve_launch`
+        owns it): that is a ``read`` :class:`HostIndexFenceError`.
         """
+        if host_record_v2.is_v2(record):
+            raise ValueError("A far-side v2 launch is journalled by reserve_launch")
         with self._locked_reload() as txn:
+            if self._v2_row(record.session_id, txn.undecodable):
+                raise HostIndexFenceError("read")
             existing = txn.records.get(record.session_id)
             if existing is not None:
                 record.owner_generation = existing.owner_generation
@@ -610,6 +451,8 @@ class HostIndex(_IndexCache):
         """
         if replacement is not None and replacement.session_id != session_id:
             raise ValueError("replacement record is for a different session")
+        if replacement is not None and host_record_v2.is_v2(replacement):
+            raise ValueError("A far-side v2 launch is journalled by reserve_launch")
         if job_expired(self._LOCK_TIMEOUT_S):
             raise HostIndexFenceError("lock")  # Before provisioning creates anything.
         with ExitStack() as stack:
@@ -740,6 +583,9 @@ class HostIndex(_IndexCache):
         """
         with self._locked_records(strict=True) as txn:
             current = txn.read.get(session_id)
+            v2_launch = self._v2_row(session_id, txn.undecodable)
+        if v2_launch:
+            return False  # A far-side v2 launch is not this path's to remove.
         if current is None:
             return None
         if not matches(current):
@@ -856,6 +702,8 @@ class HostIndex(_IndexCache):
         if strict and force:
             raise HostInventoryError("Inherited claims cannot override an existing owner")
         with self._locked_records(strict=strict) as txn:
+            if self._v2_row(session_id, txn.undecodable):
+                raise HostInventoryError("A far-side v2 launch is not claimed here")
             rec = txn.read[session_id]
             if expected is not None and rec != expected:
                 raise HostInventoryError("Session Host changed before claim")
@@ -959,6 +807,140 @@ class HostIndex(_IndexCache):
             if self._unreadable(session_id, undecodable):
                 raise HostIndexFenceError("read")
             return records.get(session_id)
+
+    # -- far-side v2 launch journal (design sections 6.1 and 11) -----------
+    _ADVANCE_FIELDS = frozenset({
+        "launch_state", "port", "host_pid", "child_pid", "host_start_ticks", "host_sid",
+        "host_generation", "endpoint", "fence_token", "p3_eligible", "host_version",
+        "runtime_identity",
+    })
+
+    def reserve_launch(self, record: HostRecord) -> HostRecord:
+        """Durably journal a far-side v2 launch before it runs (I5).
+
+        ``record`` is a valid ``launching`` v2 record. Under the
+        cross-process lock, re-read the durable index and commit it only
+        while the session has no record; the index root is provisioned
+        private (0700) first. Returns the durable record: ``record`` itself,
+        or the one already journalled for the same launch (a retried
+        reservation). Refusals raise :class:`HostIndexFenceError` with
+        nothing written: ``read`` (the index or a row for the session cannot
+        be read), ``retiring`` (the session's launch is being retired),
+        ``reserved`` (the session has another launch, v1 or v2, with that
+        record as ``current``), ``lock`` or ``flush``. A refusal before the
+        lock is a ``ValueError``.
+        """
+        if not host_record_v2.is_v2(record) or record.launch_state != host_record_v2.LAUNCHING:
+            raise ValueError("Only a launching v2 record is reserved")
+        host_record_v2.validate(record)
+        sid = record.session_id
+        with self._v2_transaction(provision=True) as txn:
+            current = txn.read.get(sid)
+            if current is None and self._unreadable(sid, txn.undecodable):
+                raise HostIndexFenceError("read")
+            if current is not None:
+                if is_retiring(current):
+                    raise HostIndexFenceError("retiring", current)
+                if host_record_v2.is_v2(current) and current.launch_id == record.launch_id:
+                    return current
+                raise HostIndexFenceError("reserved", current)
+            self._v2_commit(txn, {**txn.read, sid: record})
+            return record
+
+    def advance_launch(self, session_id: str, launch_id: str, **changes: Any) -> HostRecord:
+        """Move one journalled v2 launch forward; returns its durable record.
+
+        Applies ``changes`` (only the fields a launch learns as it runs) to
+        the session's record while it is still the v2 launch ``launch_id``.
+        A ``live`` launch never returns to ``launching``, ``p3_eligible``
+        only ever becomes false and a committed ``fence_token`` is kept. The
+        result must still be a valid v2 record. Refusals raise
+        :class:`HostIndexFenceError` with nothing written: ``read``,
+        ``superseded`` (no record, or another launch), ``retiring``,
+        ``lock`` or ``flush``; an unknown field or a backwards change is a
+        ``ValueError``.
+        """
+        unknown = set(changes) - self._ADVANCE_FIELDS
+        if unknown or type(launch_id) is not str:
+            raise ValueError("Not a v2 launch advance")
+        with self._v2_transaction(provision=False) as txn:
+            current = txn.read.get(session_id)
+            if current is None and self._unreadable(session_id, txn.undecodable):
+                raise HostIndexFenceError("read")
+            if (
+                current is None or not host_record_v2.is_v2(current)
+                or current.launch_id != launch_id
+            ):
+                raise HostIndexFenceError("superseded", current)
+            if is_retiring(current):
+                raise HostIndexFenceError("retiring", current)
+            if (
+                current.launch_state == host_record_v2.LIVE
+                and changes.get("launch_state", host_record_v2.LIVE) != host_record_v2.LIVE
+            ):
+                raise ValueError("A live v2 launch never returns to launching")
+            if changes.get("p3_eligible") is True and not current.p3_eligible:
+                raise ValueError("p3_eligible never becomes true again")
+            if current.fence_token and changes.get("fence_token", current.fence_token) != (
+                current.fence_token
+            ):
+                raise ValueError("A committed fence token is kept")
+            updated = replace(current, **changes)
+            host_record_v2.validate(updated)
+            self._v2_commit(txn, {**txn.read, session_id: updated})
+            return updated
+
+    def v2_launches(self) -> dict[str, HostRecord]:
+        """Every journalled far-side v2 launch, read strictly under the lock.
+
+        The cache never holds these (:func:`_published`); rediscovery and
+        settlement read them here. An absent root has none. An unreadable
+        index raises :class:`HostIndexFenceError` (``read``).
+        """
+        if not self._path.parent.exists():
+            return {}
+        with self._v2_transaction(provision=False) as txn:
+            return {sid: r for sid, r in txn.read.items() if host_record_v2.is_v2(r)}
+
+    @contextmanager
+    def _v2_transaction(self, *, provision: bool) -> Iterator[_Txn]:
+        """A locked read that decodes v2 launches; it publishes only v1 state.
+
+        A ``provision`` transaction (a reservation) first creates a missing
+        root with its empty index (:meth:`provision_root`) and makes the root
+        private. A missing index in an existing root is unreadable, as for a
+        launch fence: it is not known to be empty.
+        """
+        if job_expired(self._LOCK_TIMEOUT_S):
+            raise HostIndexFenceError("lock")  # Before provisioning creates anything.
+        with ExitStack() as stack:
+            if provision:
+                try:
+                    if not self._path.parent.exists():
+                        type(self).provision_root(self._path.parent)
+                    _private_root(self._path.parent)
+                except (AlreadyRunningError, OSError, ValueError):
+                    raise HostIndexFenceError("flush") from None
+            elif not self._path.parent.exists():
+                raise HostIndexFenceError("read")
+            try:
+                stack.enter_context(self._locked_index(create_parent=provision))
+            except (AlreadyRunningError, OSError, HostInventoryError):
+                raise HostIndexFenceError("lock") from None
+            try:
+                txn = _Txn(*self._load_or_raise(require_file=True, v2=True))
+            except _READ_ERRORS:
+                raise HostIndexFenceError("read") from None
+            try:
+                yield txn
+            finally:
+                self._publish(*_published(txn.latest, txn.undecodable))
+
+    def _v2_commit(self, txn: _Txn, records: dict[str, HostRecord]) -> None:
+        try:
+            self._commit(txn, records, durable=True)
+        except (OSError, TypeError, ValueError):
+            raise HostIndexFenceError("flush") from None
 
     # -- query -------------------------------------------------------------
     def get(self, session_id: str) -> HostRecord | None:
