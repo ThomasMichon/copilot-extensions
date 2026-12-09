@@ -7,7 +7,7 @@ import contextlib
 import functools
 import os
 import time
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -105,122 +105,6 @@ class _SessionHostLaunchCustodyMixin:
             await run_index_job(job, f"Session Host registration for {session_id}")
         return record
 
-    async def _register_unowned_host_launch(
-        self, spawner: Any, spawned: Any, sock: Any, streams: Any, session_id: str,
-        extra: dict[str, Any], result: dict[str, Any] | None,
-    ) -> Any:
-        """:meth:`_register_host_launch_off_loop` for a launch no owner holds but its caller.
-
-        The caller receives the launch only once this returns. A cancellation
-        means it never will: it withdraws a registration that has not started
-        or is held through one that has, and the launch is reaped first --
-        through the record if one committed (a stop left
-        unconfirmed keeps it as a ``retiring`` obligation), otherwise like a
-        failed start -- and only then is the cancellation re-raised. A failed
-        registration indexes nothing that could reap the Host later, so it is
-        rolled back like a failed start before the failure is raised.
-        """
-        from .committed_cleanup import run_owned
-        from .session_host.index_writer import index_job_outcome
-
-        self = cast("SessionManager", self)
-        try:
-            record, job = self._registration_job(spawned, session_id, extra)
-        except Exception as unbuilt:
-            # A record that cannot be built indexes nothing: roll back below.
-            record, job, interrupted = None, None, False
-            work: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-            work.set_exception(unbuilt)
-        else:
-            if job is None:
-                return None
-            work, interrupted = await index_job_outcome(job)
-        failed = work.cancelled() or work.exception() is not None
-        if not interrupted and not failed:
-            return record
-        if failed:
-            record = None
-        if not interrupted:
-            async def rollback() -> None:
-                await self._rollback_failed_host_launch(
-                    spawner, spawned, sock, streams, session_id, result,
-                )
-
-            if await run_owned(rollback, f"Unregistered Session Host rollback for {session_id}"):
-                raise asyncio.CancelledError
-            if work.cancelled():
-                raise RuntimeError(
-                    f"Session Host registration for {session_id} was not run: "
-                    "the index writer shut down",
-                )
-            return work.result()
-        await self._abandon_unowned_launch(
-            record, spawner, spawned, sock, streams, session_id, result,
-        )
-
-    async def _unowned_setup_failed(
-        self, exc: BaseException, spawner: Any, spawned: Any, sock: Any, streams: Any,
-        session_id: str, result: dict[str, Any] | None,
-    ) -> None:
-        """Reap a launch no owner holds whose connection setup failed or was cancelled.
-
-        Nothing indexes the Host yet, so it is reaped like a failed start; a
-        cancellation is re-raised once that ends, a failure whose cleanup is
-        not confirmed raises
-        :class:`~.session_host.spawner.RemoteSpawnCleanupPendingError`, and the
-        caller re-raises any other failure.
-        """
-        if isinstance(exc, asyncio.CancelledError):
-            await self._abandon_unowned_launch(
-                None, spawner, spawned, sock, streams, session_id, result,
-            )
-        if not isinstance(exc, Exception):
-            return
-        confirmed = await self._rollback_failed_host_launch(
-            spawner, spawned, sock, streams, session_id, result,
-        )
-        if not confirmed:
-            from .session_host.spawner import RemoteSpawnCleanupPendingError
-
-            raise RemoteSpawnCleanupPendingError(
-                "Session Host connection setup failed and cleanup is inconclusive "
-                f"for {session_id}; retaining target ownership"
-            ) from exc
-
-    async def _abandon_unowned_launch(
-        self, record: Any, spawner: Any, spawned: Any, sock: Any, streams: Any,
-        session_id: str, result: dict[str, Any] | None,
-    ) -> NoReturn:
-        """Reap a launch whose only holder, its caller, was cancelled; then re-raise.
-
-        Through its committed ``record`` (a stop left unconfirmed keeps it as a
-        ``retiring`` obligation), or like a failed start when none committed.
-        Run to its end through a further cancellation (:func:`finish_owned`).
-        """
-        from .committed_cleanup import finish_owned, step_held
-
-        self = cast("SessionManager", self)
-
-        async def abandon() -> None:
-            if record is None:
-                await self._rollback_failed_host_launch(
-                    spawner, spawned, sock, streams, session_id, result,
-                )
-                return
-            try:
-                await self._reap_launch(record, "session start cancelled")
-            finally:
-                # finish_owned re-raises once this ends: a cancellation landing
-                # in one close must not skip the next or the map removals.
-                for close in (
-                    lambda: streams.aclose(), lambda: sock.close(), lambda: spawned.aclose(),
-                ):
-                    await step_held(close)
-                self._forwards.pop(session_id, None)
-                self._relays.pop(session_id, None)
-
-        await finish_owned(abandon, f"Cancelled Session Host start for {session_id}")
-
     async def _rollback_failed_host_launch(
         self,
         spawner: Any,
@@ -230,17 +114,34 @@ class _SessionHostLaunchCustodyMixin:
         session_id: str,
         result: dict[str, Any] | None,
     ) -> bool:
-        """Reap a failed Host launch and remove every local holder.
+        """:meth:`_rollback_outcome`, re-raising a cancellation it held; whether confirmed."""
+        confirmed, interrupted = await self._rollback_outcome(
+            spawner, spawned, sock, streams, session_id, result,
+        )
+        if interrupted:
+            raise asyncio.CancelledError
+        return confirmed
+
+    async def _rollback_outcome(
+        self,
+        spawner: Any,
+        spawned: Any,
+        sock: Any,
+        streams: Any,
+        session_id: str,
+        result: dict[str, Any] | None,
+    ) -> tuple[bool, bool]:
+        """Reap a failed Host launch and remove every local holder; (confirmed, cancelled).
 
         A hosted transport's launch is stopped only through its custody,
         which commits the durable intent (the retiring marker and the cleanup
         hold) before it signals the pinned Host; the Host is never asked to
         terminate over its socket first. Cleanup is confirmed only once every
         member is seen to exit. A cancellation landing anywhere -- the reap,
-        a close before it (a loop shutdown cancels this rollback's task as
-        well as its waiter) -- still finishes this rollback, its irreversible
-        reap included, before it is re-raised. ``sock`` and ``streams`` are
-        ``None`` while the launch's connection is not yet open.
+        a close before it -- is held by that step, so this rollback still
+        finishes, its irreversible reap included, and reports it for the
+        caller to re-raise. ``sock`` and ``streams`` are ``None`` while the
+        launch's connection is not yet open.
         """
         from .committed_cleanup import run_held, step_held
         from .hosted_transport_launch import HostedLaunchCustody
@@ -289,40 +190,171 @@ class _SessionHostLaunchCustodyMixin:
                 "forward_removed": session_id not in self._forwards,
                 "relay_removed": session_id not in self._relays,
             })
+        return confirmed, interrupted
+
+
+class UnownedLaunch:
+    """The custody of a launch no owner holds but the caller connecting it.
+
+    Created before the spawn, it holds what the launch opens -- the Host it
+    started (handed over even when the spawn's caller was cancelled, see
+    :class:`~.session_host.spawner.LaunchInterrupted`), its socket and ACP
+    streams, its index record -- and settles every exit of the connection
+    in one of three ways:
+
+    * indexed: the caller receives the launch, or its committed record is
+      reaped (a stop left unconfirmed keeps it as a ``retiring`` record);
+    * reaped: an unindexed launch is stopped and seen to exit;
+    * retained: an unindexed launch whose stop is not confirmed raises
+      :class:`~.session_host.spawner.RemoteSpawnCleanupPendingError` (a
+      cancellation stays one). A local launch stays in the session's
+      unsettled launches (:data:`~.hosted_transport_prepare._UNSETTLED`;
+      a hosted one through its own custody),
+      so the session's next launch retries the reap first and is refused
+      while it cannot finish; a remote launch's pending error keeps its
+      claim or lock owner holding the target.
+
+    A cold-outage replacement's spawn is the one cancellation it does not
+    hold: that launch's durable ``launching`` journal entry keeps it in the
+    drain census and refuses another launch until it is reconciled.
+    """
+
+    def __init__(self, manager: Any, session_id: str, result: dict[str, Any] | None) -> None:
+        self.manager = manager
+        self.session_id = session_id
+        self.result = result
+        self.spawner: Any = None
+        self.spawned: Any = None
+        self.sock: Any = None
+        self.streams: Any = None
+        self.record: Any = None
+        # ``None`` until nothing more is owed (see ``_settle_unsettled``).
+        self.reaped: dict[str, Any] | None = None
+        self._settling = False
+
+    async def spawn(self, spawning: Awaitable[Any]) -> Any:
+        """Await the launch, keeping the Host a cancelled local spawn still started."""
+        from .session_host.spawner import LaunchInterrupted
+
+        try:
+            self.spawned = await spawning
+        except LaunchInterrupted as interrupted:
+            self.spawned = interrupted.spawned
+            raise
+        return self.spawned
+
+    async def register(self, extra: dict[str, Any]) -> Any:
+        """Index the launch for its caller; its record (``None`` without an index).
+
+        A cancellation withdraws a registration that has not started and is
+        held through one that has. A committed record is kept either way, so
+        a rollback after this raises reaps the launch through it.
+        """
+        from .session_host.index_writer import index_job_outcome
+
+        record, job = self.manager._registration_job(self.spawned, self.session_id, extra)
+        if job is None:
+            return None
+        work, interrupted = await index_job_outcome(job)
+        failure = None if work.cancelled() else work.exception()
+        if not work.cancelled() and failure is None:
+            self.record = record
         if interrupted:
             raise asyncio.CancelledError
-        return confirmed
+        if work.cancelled():
+            raise RuntimeError(
+                f"Session Host registration for {self.session_id} was not run: "
+                "the index writer shut down",
+            )
+        if failure is not None:
+            raise failure
+        return record
 
+    @property
+    def local(self) -> bool:
+        return getattr(self.spawned, "boundary", "local") == "local"
 
-async def _spawn_unowned_launch(
-    manager: Any, spawner: Any, spawning: Awaitable[Any], session_id: str,
-    result: dict[str, Any] | None,
-) -> Any:
-    """Await a local launch no owner holds but its caller; never lose its Host.
+    async def roll_back(self, exc: BaseException, what: str = "start") -> None:
+        """Settle the launch after ``exc`` ended its connection; at most once.
 
-    A local spawn starts the Host in a worker thread that a cancellation
-    cannot stop, so a cancelled await would drop the launch it returns.
-    The spawn runs as its own task and a cancellation of the caller is
-    held until it ends; a Host it started is then reaped like a failed
-    start (through ``manager``) before the cancellation is re-raised.
-    """
-    launch = asyncio.ensure_future(spawning)
-    cancelled = False
-    while not launch.done():
-        try:
-            await asyncio.shield(launch)
-        except asyncio.CancelledError:
-            # Ours unless the launch itself was cancelled.
-            cancelled = cancelled or not launch.cancelled()
-        except BaseException:
-            pass  # The launch's own failure, raised below.
-    if not cancelled:
-        return launch.result()
-    if launch.cancelled() or launch.exception() is not None:
-        raise asyncio.CancelledError
-    await manager._abandon_unowned_launch(
-        None, spawner, launch.result(), None, None, session_id, result,
-    )
+        Returns, for the caller to re-raise ``exc``, when nothing was
+        launched, the launch is settled or its stop is confirmed. Raises a
+        cancellation that landed meanwhile once the rollback ends, and the
+        pending classification (keeping ``exc`` a cancellation if it was
+        one) when the stop of an unindexed launch is not confirmed.
+        """
+        from .connect import CleanupPendingConnectError, ConnectError
+        from .session_host.spawner import RemoteSpawnCleanupPendingError
+
+        if self._settling or self.spawned is None:
+            return
+        self._settling = True
+        if self.record is not None:
+            await self._reap_record()
+            return
+        manager, sid = self.manager, self.session_id
+        confirmed, interrupted = await manager._rollback_outcome(
+            self.spawner, self.spawned, self.sock, self.streams, sid, self.result,
+        )
+        if confirmed:
+            self.reaped = {"reaped": True}
+        elif self.local:
+            from . import hosted_transport_prepare
+            from .hosted_transport_launch import HostedLaunchCustody
+
+            # A hosted launch is retried through its own custody, whose reap
+            # keeps the durable cleanup intent; its caller may retain it too.
+            hosted = isinstance(self.spawner, HostedLaunchCustody)
+            hosted_transport_prepare._UNSETTLED[sid] = self.spawner if hosted else self
+        if interrupted:
+            raise asyncio.CancelledError
+        if (
+            confirmed or not isinstance(exc, Exception)
+            or isinstance(exc, RemoteSpawnCleanupPendingError)
+        ):
+            return
+        message = (
+            f"Session Host {what} failed and cleanup is inconclusive for {sid}; "
+            "retaining target ownership"
+        )
+        if isinstance(exc, ConnectError):
+            raise CleanupPendingConnectError(
+                exc.stage, message, retryable=False, cause=exc,
+            ) from exc
+        raise RemoteSpawnCleanupPendingError(message) from exc
+
+    async def _reap_record(self) -> None:
+        """Reap the launch through its committed record; re-raise a cancellation once it ends."""
+        from .committed_cleanup import run_owned, step_held
+
+        manager, sid = self.manager, self.session_id
+
+        async def abandon() -> None:
+            try:
+                await manager._reap_launch(self.record, "session start abandoned")
+            finally:
+                # A cancellation landing in one close must not skip the next
+                # or the map removals.
+                for holder, close in (
+                    (self.streams, "aclose"), (self.sock, "close"), (self.spawned, "aclose"),
+                ):
+                    if holder is not None:
+                        await step_held(getattr(holder, close))
+                manager._forwards.pop(sid, None)
+                manager._relays.pop(sid, None)
+
+        if await run_owned(abandon, f"Abandoned Session Host start for {sid}"):
+            raise asyncio.CancelledError
+
+    async def reap(self, manager: Any, session_id: str, reason: str) -> None:
+        """Retry the stop of a retained local launch; :attr:`reaped` once confirmed."""
+        if self.reaped is not None:
+            return
+        confirmed, interrupted = await _reap_unindexed_local_launch(self.spawned)
+        if confirmed and (self.sock is not None or _pinned(self.spawned)):
+            self.reaped = {"reaped": True}
+        if interrupted:
+            raise asyncio.CancelledError
 
 
 def _pinned(spawned: Any) -> bool:

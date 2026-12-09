@@ -16,7 +16,7 @@ from .committed_cleanup import finish_committed
 from .connect import ConnectError, ConnectStage
 from .hosted_transport_prepare import HostedLaunch, _HostedTransportMixin, child_exit_handler, spawner_stderr_tail
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
-from .session_host_launch_custody import _SessionHostLaunchCustodyMixin, _spawn_unowned_launch
+from .session_host_launch_custody import UnownedLaunch, _SessionHostLaunchCustodyMixin
 from .session_host_launch_fence import LaunchFencePendingError, _SessionHostLaunchFenceMixin
 from .session_host_reattach import _SessionHostReattachMixin
 from .session_host_retirement import _RemoteRetirementMixin
@@ -38,6 +38,7 @@ from .startup_progress import step
 class _HostLaunchOptions(TypedDict, total=False):
     acquisition_launch: LocalLaunchOwner
     recovery_operation: RetainedRecovery
+    journaled_launch: bool
 
 
 def _core() -> Any:
@@ -54,9 +55,61 @@ class _SessionHostConnectionMixin(
     """Session Host connection, relay, and reap helpers."""
 
     async def _connect_via_session_host(
+        self, target: SpawnTarget, **options: Any,
+    ) -> tuple[AcpClient, str]:
+        """Spawn a child inside a survivable Session Host and drive ACP over the
+        reattachable loopback endpoint (Session-Host mode).
+
+        ``options`` are :meth:`_host_connection`'s. ``spawner`` selects the
+        boundary seam (default :class:`LocalSpawner`; a
+        :class:`CodeSpaceSpawner` bootstraps the Host inside a CodeSpace and
+        stands up the ``-L`` forward). Registers the durable host index -- with
+        the remote-boundary ``endpoint`` descriptor -- so a restarted frontend
+        can re-forward and reattach. Teardown DETACHES (host-mode
+        ``AcpClient.shutdown``), never reaping the child inadvertently -- goal 1.
+
+        ``hosted_launch`` hosts a prepared command transport process instead of
+        a local copilot launch; ``privileged_session`` binds the elevated
+        relay's source context after ACP ``initialize``.
+
+        A launch no owner holds but this caller (no ``hosted_launch``,
+        ``acquisition_launch`` or ``recovery_operation``) is held by an
+        :class:`~.session_host_launch_custody.UnownedLaunch` from before its
+        spawn: every way this call can end without returning it -- a failure
+        or cancellation of the spawn, connection setup, ACP start or
+        registration, a cancellation of this task directly -- leaves it
+        indexed, reaped, or retained with the pending-cleanup classification.
+        An earlier launch of the session left retained is settled before any
+        launch other than a hosted one (whose preparation settles it), and
+        refuses this one while its stop cannot be confirmed.
+        ``on_registered`` receives such a launch's index record (``None``
+        without an index) once it is registered, so a caller can retire
+        exactly that launch if it fails later.
+        """
+        session_id = options["session_id"]
+        if options.get("hosted_launch") is None:
+            from .hosted_transport_prepare import _settle_unsettled
+
+            await _settle_unsettled(self, session_id)
+        custody = None if any(
+            options.get(owner) is not None
+            for owner in ("hosted_launch", "acquisition_launch", "recovery_operation")
+        ) else UnownedLaunch(self, session_id, options.get("parity_fault_result"))
+        # Called through the class: tests drive this with a bare manager double.
+        connect = _SessionHostConnectionMixin._host_connection
+        if custody is None:
+            return await connect(self, target, custody=None, **options)
+        try:
+            return await connect(self, target, custody=custody, **options)
+        except BaseException as exc:
+            await custody.roll_back(exc)
+            raise
+
+    async def _host_connection(
         self,
         target: SpawnTarget,
         *,
+        custody: UnownedLaunch | None,
         tracker: Any,
         session_id: str,
         on_acp_event: Any,
@@ -79,28 +132,7 @@ class _SessionHostConnectionMixin(
         session_cwd: str | None = None,
         on_registered: Callable[[Any], None] | None = None,
     ) -> tuple[AcpClient, str]:
-        """Spawn a child inside a survivable Session Host and drive ACP over the
-        reattachable loopback endpoint (Session-Host mode).
-
-        ``spawner`` selects the boundary seam (default :class:`LocalSpawner`; a
-        :class:`CodeSpaceSpawner` bootstraps the Host inside a CodeSpace and
-        stands up the ``-L`` forward). Registers the durable host index -- with
-        the remote-boundary ``endpoint`` descriptor -- so a restarted frontend
-        can re-forward and reattach. Teardown DETACHES (host-mode
-        ``AcpClient.shutdown``), never reaping the child inadvertently -- goal 1.
-
-        ``hosted_launch`` hosts a prepared command transport process instead of
-        a local copilot launch; ``privileged_session`` binds the elevated
-        relay's source context after ACP ``initialize``.
-
-        A launch no owner holds but this caller (no ``hosted_launch``,
-        ``acquisition_launch`` or ``recovery_operation``) is reaped when its
-        spawn, connection setup or ACP start fails or is cancelled; a local
-        spawn's Host is kept through a cancellation until it can be.
-        ``on_registered`` receives such a launch's index record (``None``
-        without an index) once it is registered, so a caller can retire
-        exactly that launch if it fails later.
-        """
+        """:meth:`_connect_via_session_host` under ``custody`` (``None`` for an owned launch)."""
         from .session_host.acp_adapter import open_acp_streams
         self = cast("SessionManager", self)
         from agent_remote_driver.session_host.client import SessionHostClient
@@ -119,6 +151,8 @@ class _SessionHostConnectionMixin(
                 ready_timeout=self._timeouts.session_host_ready,
             )
         spawner = cast(Any, spawner)
+        if custody is not None:
+            custody.spawner = spawner
         if hosted_launch is not None and (
             remote_child_argv is not None or prepared_local_launch is not None
             or acquisition_launch is not None or recovery_operation is not None
@@ -210,7 +244,8 @@ class _SessionHostConnectionMixin(
             setattr(spawner, "prepare_child", prepare_bound_child)
         from . import cold_outages
 
-        if cold_outages.latest(self._db, session_id) is not None:
+        journaled = cold_outages.latest(self._db, session_id) is not None
+        if journaled:
             cold_outages.revalidate_launch(self, session_id)
         with tracker.stage(ConnectStage.LAUNCH_ACP):
             # Tag the child's environment with its own bridge session id so a
@@ -255,16 +290,17 @@ class _SessionHostConnectionMixin(
                 host_options["acquisition_launch"] = acquisition_launch
             if recovery_operation is not None:
                 host_options["recovery_operation"] = recovery_operation
-            unowned = hosted_launch is None and acquisition_launch is None and (
-                recovery_operation is None
-            )  # No owner holds this launch but its caller.
+            if journaled and custody is not None and isinstance(spawner, LocalSpawner):
+                # Its durable launching entry holds a cold replacement: a
+                # cancellation returns at once, leaving the launch in the
+                # drain census until it is reconciled.
+                host_options["journaled_launch"] = True
             spawning = spawner.spawn(
                 args, cwd=work_dir, env=child_env, session_id=session_id,
                 **host_options,
             )
             spawned = await step("session-host-start", (
-                _spawn_unowned_launch(self, spawner, spawning, session_id, parity_fault_result)
-                if unowned and getattr(spawner, "boundary", None) == "local" else spawning
+                spawning if custody is None else custody.spawn(spawning)
             ))
             timing.add("host_spawn", time.monotonic() - step_started)
             # The start tokens a hosted record carries are the ones its custody
@@ -274,49 +310,46 @@ class _SessionHostConnectionMixin(
                 if hosted_launch is not None else {}
             )
             sock = streams = None
-            try:
-                # Retain a remote-boundary forward so reattach can refresh it and
-                # teardown can cancel it.
-                if getattr(spawned, "forward", None) is not None:
-                    self._forwards[session_id] = spawned.forward
-                relays = getattr(spawned, "relay", None)
-                if relays is not None:
-                    if not isinstance(relays, (list, tuple, set)):
-                        relays = [relays]
-                    relays = list(relays)
-                    if relays:
-                        self._relays[session_id] = relays
-                step_started = time.monotonic()
-                sock = await step(
-                    "session-host-connect", SessionHostClient.connect(port=spawned.local_port),
-                )
-                if hosted_launch is not None:  # Its custody closes it on any failure.
-                    cast("HostedLaunchCustody", spawner).retain_connection(sock)
-                if acquisition_launch is not None:
-                    acquisition_launch._socket = sock
-                if recovery_operation is not None:
-                    recovery_operation.socket = sock
-                timing.add("host_connect", time.monotonic() - step_started)
-                step_started = time.monotonic()
-                hello = await step(
-                    "session-host-attach", sock.attach(0, nonce=spawned.nonce.encode()),
-                )
-                timing.add("host_attach", time.monotonic() - step_started)
-                step_started = time.monotonic()
-                streams = await step("session-host-streams", open_acp_streams(sock))
-                if hosted_launch is not None:
-                    cast("HostedLaunchCustody", spawner).retain_connection(streams)
-                if acquisition_launch is not None:
-                    acquisition_launch._streams = streams
-                if recovery_operation is not None:
-                    recovery_operation.streams = streams
-                timing.add("host_streams", time.monotonic() - step_started)
-            except BaseException as exc:
-                if unowned:
-                    await self._unowned_setup_failed(
-                        exc, spawner, spawned, sock, streams, session_id, parity_fault_result,
-                    )
-                raise
+            # Retain a remote-boundary forward so reattach can refresh it and
+            # teardown can cancel it.
+            if getattr(spawned, "forward", None) is not None:
+                self._forwards[session_id] = spawned.forward
+            relays = getattr(spawned, "relay", None)
+            if relays is not None:
+                if not isinstance(relays, (list, tuple, set)):
+                    relays = [relays]
+                relays = list(relays)
+                if relays:
+                    self._relays[session_id] = relays
+            step_started = time.monotonic()
+            sock = await step(
+                "session-host-connect", SessionHostClient.connect(port=spawned.local_port),
+            )
+            if custody is not None:
+                custody.sock = sock
+            if hosted_launch is not None:  # Its custody closes it on any failure.
+                cast("HostedLaunchCustody", spawner).retain_connection(sock)
+            if acquisition_launch is not None:
+                acquisition_launch._socket = sock
+            if recovery_operation is not None:
+                recovery_operation.socket = sock
+            timing.add("host_connect", time.monotonic() - step_started)
+            step_started = time.monotonic()
+            hello = await step(
+                "session-host-attach", sock.attach(0, nonce=spawned.nonce.encode()),
+            )
+            timing.add("host_attach", time.monotonic() - step_started)
+            step_started = time.monotonic()
+            streams = await step("session-host-streams", open_acp_streams(sock))
+            if custody is not None:
+                custody.streams = streams
+            if hosted_launch is not None:
+                cast("HostedLaunchCustody", spawner).retain_connection(streams)
+            if acquisition_launch is not None:
+                acquisition_launch._streams = streams
+            if recovery_operation is not None:
+                recovery_operation.streams = streams
+            timing.add("host_streams", time.monotonic() - step_started)
 
             async def _closer() -> None:
                 await streams.aclose()
@@ -346,6 +379,23 @@ class _SessionHostConnectionMixin(
                 publish(recovery_operation.session, client=client)
             if manual_permissions:
                 client.auto_approve = False
+
+            async def roll_back(exc: Exception) -> None:
+                # Raises the pending-cleanup classification when the stop is
+                # not confirmed (an unowned local launch is also retained).
+                if custody is not None:
+                    return await custody.roll_back(exc, "ACP initialization")
+                if not await self._rollback_failed_host_launch(
+                    spawner, spawned, sock, streams, session_id, parity_fault_result,
+                ):
+                    from .session_host.spawner import RemoteSpawnCleanupPendingError
+
+                    raise RemoteSpawnCleanupPendingError(
+                        "Session Host ACP initialization failed and "
+                        f"cleanup is inconclusive for {session_id}; retaining "
+                        "target ownership"
+                    ) from exc
+
             with capture_acp_parse_errors() as parse_errors:
                 try:
                     verify_launch_receipt(
@@ -405,13 +455,6 @@ class _SessionHostConnectionMixin(
                         ))
                         timing.add("session_new_total", time.monotonic() - step_started)
                     log.info("ACP launch timing: result=ok %s", timing.summary())
-                except asyncio.CancelledError:
-                    if unowned:  # No owner holds this launch but its cancelled caller.
-                        await self._abandon_unowned_launch(
-                            None, spawner, spawned, sock, streams, session_id,
-                            parity_fault_result,
-                        )
-                    raise
                 except (TimeoutError, asyncio.TimeoutError) as exc:
                     # Leave a queryable marker so a stalled session-host resume/launch
                     # is not a silent [starting]->[stopped] (#1468). A hosted
@@ -442,24 +485,7 @@ class _SessionHostConnectionMixin(
                             "Host and child custody remain held, do not retry",
                             retryable=False, cause=exc,
                         ) from exc
-                    cleanup_confirmed = await self._rollback_failed_host_launch(
-                        spawner,
-                        spawned,
-                        sock,
-                        streams,
-                        session_id,
-                        parity_fault_result,
-                    )
-                    if not cleanup_confirmed:
-                        from .session_host.spawner import (
-                            RemoteSpawnCleanupPendingError,
-                        )
-
-                        raise RemoteSpawnCleanupPendingError(
-                            "Session Host ACP initialization failed and "
-                            f"cleanup is inconclusive for {session_id}; retaining "
-                            "target ownership"
-                        ) from exc
+                    await roll_back(exc)
                     raise ConnectError(
                         ConnectStage.LAUNCH_ACP,
                         f"Copilot ACP launch (session host) timed out "
@@ -481,24 +507,7 @@ class _SessionHostConnectionMixin(
                         if acquisition_launch is not None:
                             acquisition_launch.retain_failed_start()
                         raise
-                    cleanup_confirmed = await self._rollback_failed_host_launch(
-                        spawner,
-                        spawned,
-                        sock,
-                        streams,
-                        session_id,
-                        parity_fault_result,
-                    )
-                    if not cleanup_confirmed:
-                        from .session_host.spawner import (
-                            RemoteSpawnCleanupPendingError,
-                        )
-
-                        raise RemoteSpawnCleanupPendingError(
-                            "Session Host ACP initialization failed and "
-                            f"cleanup is inconclusive for {session_id}; retaining "
-                            "target ownership"
-                        ) from exc
+                    await roll_back(exc)
                     truncation_note = describe_truncated_child(parse_errors)
                     if truncation_note:
                         log.error(
@@ -524,14 +533,11 @@ class _SessionHostConnectionMixin(
                 # A later reattach (a restart has no callback) keeps this posture.
                 **({"manual_permissions": True} if manual_permissions else {}),
             }
-            # A hosted launch's custody reaps it on cancellation; any other has
-            # no holder but this caller, which a cancellation here never reaches.
+            # A hosted launch's custody reaps it on cancellation; an unowned
+            # launch's custody keeps a committed record to reap it through.
             record = await (
                 self._register_host_launch_off_loop(spawned, session_id, extra)
-                if hosted_launch is not None
-                else self._register_unowned_host_launch(
-                    spawner, spawned, sock, streams, session_id, extra, parity_fault_result,
-                )
+                if custody is None else custody.register(extra)
             )
             if on_registered is not None and hosted_launch is None:
                 on_registered(record)
@@ -550,15 +556,9 @@ class _SessionHostConnectionMixin(
         # effort: never breaks a launch.
         if getattr(spawned, "boundary", "local") == "local":
             from . import bridge_lock
-            try:
-                with contextlib.suppress(Exception):
-                    await bridge_lock.write(session_id, target.worktree_id, spawned.child_pid)
-            except asyncio.CancelledError:
-                if acquisition_launch is None and recovery_operation is None:
-                    await self._abandon_unowned_launch(
-                        record, spawner, spawned, sock, streams, session_id, parity_fault_result,
-                    )
-                raise
+
+            with contextlib.suppress(Exception):
+                await bridge_lock.write(session_id, target.worktree_id, spawned.child_pid)
         return client, acp_sid
 
     async def _ensure_forward(
