@@ -75,6 +75,10 @@ native-cleanup -> residual -> service-survival -> isolation-guard`.
   select exactly the planned version.
 - `health` reads the fixture's own endpoint (and holds a real consumer
   subscription on the Manager so its idle linger cannot end it mid-run).
+  A configuration-gated application (`CONFIGURATION_GATED`, today
+  `agent-vault`) runs its service only after configuration opts in. The
+  fixture never opts in, so for it `health` requires that activation started
+  nothing.
 - `repeat` runs activation again and requires the same service process to be
   reused, with no new fixture processes left behind.
 - `commands` runs every declared command with `--help` (exit 0, non-empty

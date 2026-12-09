@@ -751,6 +751,17 @@ def test_classify_requires_proved_routing_for_lifecycle(
     assert conformance.classify(name, declaration) == kind
 
 
+def test_health_accepts_a_configuration_gated_service_only_while_it_stays_inactive() -> None:
+    gated = {"setup": [], "start": ["__source-start"]}
+
+    assert "nothing started" in conformance.service_note("agent-vault", gated, [])
+    with pytest.raises(AssertionError, match="without a configuration opt-in"):
+        conformance.service_note("agent-vault", gated, [41])
+    with pytest.raises(AssertionError, match="declares start but no service is live"):
+        conformance.service_note("agent-remote-driver", gated, [])
+    assert conformance.service_note("agent-remote-driver", gated, [41]).endswith("live pids=[41]")
+
+
 def test_gate_refuses_unrouted_lifecycle_unless_the_host_is_disposable() -> None:
     kinds = {"worktree-manager": "private", "agent-ssh-service": "unrouted"}
 

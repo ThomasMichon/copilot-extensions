@@ -11,9 +11,11 @@ from types import SimpleNamespace
 
 from agent_procutil import no_window_kwargs
 from agent_vault import cli, configuration, launch, service_generation, source_start
+from configuration_layers import ConfigurationError
 import pytest
 
 Application = tuple[Path, Path, Path, Path]
+_REAL_RUNTIME_ENABLED = configuration.runtime_enabled
 
 
 @pytest.fixture
@@ -36,7 +38,8 @@ def application(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Application:
     monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setattr(source_start, "__file__", str(package))
     monkeypatch.setenv("AGENT_VAULT_HOME", str(root))
-    monkeypatch.setattr(configuration, "runtime_enabled", lambda: True)
+    _neutral_native(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(configuration, "runtime_enabled", lambda _cwd=None: True)
     monkeypatch.setattr(cli, "ensure_service", lambda: pytest.fail("ordinary ensure is not currentness"))
     monkeypatch.setattr(cli, "send_command", lambda *_a: pytest.fail("ordinary ping is not currentness"))
     return root, slot, prefix, helper
@@ -60,13 +63,183 @@ def test_cli_dispatches_prepared_start_to_selected_generation(
         assert "not ready for credential work" in capsys.readouterr().err
 
 
-def test_inactive_application_never_starts(
-    application: Application, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("unconfigured", ("disabled", "no-repository"))
+def test_unconfigured_application_activates_without_starting(
+    application: Application, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], unconfigured: str,
 ) -> None:
-    monkeypatch.setattr(configuration, "runtime_enabled", lambda: False)
-    monkeypatch.setattr(service_generation, "ensure_selected", lambda: pytest.fail("inactive startup"))
-    assert cli.main(["__source-start"]) == 2
-    assert "inactive" in capsys.readouterr().err
+    from configuration_context import RepositoryContextRequired
+
+    def resolved(_cwd: str | None = None) -> bool:
+        if unconfigured == "no-repository":
+            raise RepositoryContextRequired()
+        return False
+
+    monkeypatch.setattr(configuration, "runtime_enabled", resolved)
+    monkeypatch.setattr(service_generation, "ensure_selected", lambda **_: pytest.fail("inactive startup"))
+    monkeypatch.setattr(launch, "spawn_service", lambda *_: pytest.fail("inactive launch"))
+    assert cli.main(["__source-start"]) == 0
+    captured = capsys.readouterr()
+    assert "stays inactive" in captured.out
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("failure", (
+    ConfigurationError("delivered configuration has no matching qualified owner"),
+    configuration._peer_launch.ContextRefused("legacy owner has installation-cell ownership"),
+))
+def test_unresolved_configuration_fails_activation_loudly(
+    application: Application, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], failure: Exception,
+) -> None:
+    def unresolved(_cwd: str | None = None) -> bool:
+        raise failure
+
+    monkeypatch.setattr(configuration, "runtime_enabled", unresolved)
+    monkeypatch.setattr(service_generation, "ensure_selected", lambda **_: pytest.fail("unresolved startup"))
+    assert cli.main(["__source-start"]) == 3
+    err = capsys.readouterr().err
+    assert "could not be resolved" in err and str(failure) in err
+    assert "inactive" not in err
+
+
+def _completion_gated(peer: Path) -> Path | None:
+    """The canonical tiers in miniature: a selector counts only for a completed slot."""
+    for name in ("current-version", "last-known-good"):
+        marker = peer / name
+        if marker.is_file():
+            slot = peer / "versions" / marker.read_text(encoding="utf-8").strip()
+            if (slot / "complete").is_file():
+                return slot / "python"
+    return None
+
+
+def _neutral_native(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, document: object) -> Path:
+    native = tmp_path / "native.json"
+    native.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    for key in ("AGENT_CONFIGURATION_CONTEXT", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_VAULT_PINNED_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    neutral = tmp_path / "neutral"
+    neutral.mkdir(exist_ok=True)
+    monkeypatch.chdir(neutral)
+    return native
+
+
+def _footprint_vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    apps = tmp_path / "suite" / "apps"
+    (apps / "agent-vault").mkdir(parents=True)
+    monkeypatch.setenv("AGENT_RT_ROOT", str(apps / "agent-vault"))
+    monkeypatch.setattr(configuration, "_owner_runtime_resolver", lambda _root: _completion_gated)
+    _neutral_native(tmp_path, monkeypatch, {})
+    return apps / "agent-worktrees"
+
+
+def test_activation_waits_for_its_owner_to_select_a_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = _footprint_vault(tmp_path, monkeypatch)
+    (owner / "versions" / "2.0.0").mkdir(parents=True)
+    (owner / "versions" / "2.0.0" / "complete").touch()
+    monkeypatch.setattr(configuration, "runtime_enabled", lambda _cwd=None: True)
+    elapsed = [0.0]
+
+    def sleep(seconds: float) -> None:
+        elapsed[0] += seconds
+        if elapsed[0] >= 2:
+            (owner / "current-version").write_text("2.0.0\n", encoding="utf-8")
+
+    assert configuration.runtime_activation(
+        owner_wait=10, sleep=sleep, clock=lambda: elapsed[0],
+    ) is True
+    assert elapsed[0] == 2.0
+
+
+@pytest.mark.parametrize("selection", ("none", "incomplete-current"))
+def test_activation_fails_when_its_installed_owner_never_selects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str,
+) -> None:
+    owner = _footprint_vault(tmp_path, monkeypatch)
+    (owner / "versions" / "2.0.0").mkdir(parents=True)
+    if selection == "incomplete-current":
+        (owner / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(configuration, "runtime_enabled", lambda _cwd=None: pytest.fail("raced owner"))
+    elapsed = [0.0]
+    with pytest.raises(configuration.ActivationUnresolved, match="selected no runtime"):
+        configuration.runtime_activation(
+            owner_wait=3, sleep=lambda s: elapsed.__setitem__(0, elapsed[0] + s),
+            clock=lambda: elapsed[0],
+        )
+
+
+def test_activation_accepts_an_owner_selected_through_last_known_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = _footprint_vault(tmp_path, monkeypatch)
+    (owner / "versions" / "2.0.0").mkdir(parents=True)
+    (owner / "versions" / "2.0.0" / "complete").touch()
+    (owner / "last-known-good").write_text("2.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(configuration, "runtime_enabled", lambda _cwd=None: True)
+    assert configuration.runtime_activation(
+        owner_wait=10, sleep=lambda _s: pytest.fail("a completed fallback is a usable runtime"),
+    ) is True
+
+
+def test_native_default_activation_never_waits_on_an_unselected_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault import configuration_scope
+
+    owner = _footprint_vault(tmp_path, monkeypatch)
+    (owner / "versions" / "2.0.0").mkdir(parents=True)
+    base = tmp_path / "default"
+    base.mkdir()
+    (base / ".agent-vault.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    _neutral_native(tmp_path, monkeypatch, {"default_configuration_root": str(base)})
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.setattr(
+        configuration, "_owner_runtime_resolver",
+        lambda _root: pytest.fail("a native default owner is independent of Worktrees"),
+    )
+    assert configuration.runtime_activation(
+        owner_wait=10, sleep=lambda _s: pytest.fail("native default waited on Worktrees"),
+    ) is False
+
+
+@pytest.mark.parametrize(
+    ("document", "diagnostic"),
+    (("{not json", "native.json"), (json.dumps({"enabled": "yes"}), "enabled must be a boolean")),
+)
+def test_invalid_native_configuration_fails_activation_with_its_diagnostic(
+    application: Application, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], document: str, diagnostic: str,
+) -> None:
+    from agent_vault import configuration_scope
+
+    native = _neutral_native(tmp_path, monkeypatch, {})
+    native.write_text(document, encoding="utf-8")
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.setattr(configuration, "runtime_enabled", _REAL_RUNTIME_ENABLED)
+    monkeypatch.setattr(service_generation, "ensure_selected", lambda **_: pytest.fail("invalid startup"))
+    assert cli.main(["__source-start"]) == 3
+    err = capsys.readouterr().err
+    assert "could not be resolved" in err and diagnostic in err
+    assert "startup failed" not in err
+
+
+@pytest.mark.parametrize("owner_state", ("absent", "state-only"))
+def test_activation_without_an_installed_owner_resolves_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_state: str,
+) -> None:
+    owner = _footprint_vault(tmp_path, monkeypatch)
+    if owner_state == "state-only":
+        (owner / "registry").mkdir(parents=True)
+    monkeypatch.setattr(configuration, "runtime_enabled", lambda _cwd=None: False)
+    assert configuration.runtime_activation(
+        owner_wait=0, sleep=lambda _s: pytest.fail("no owner to wait for"),
+    ) is False
 
 
 def test_client_only_application_preserves_selection_without_service_or_activation(

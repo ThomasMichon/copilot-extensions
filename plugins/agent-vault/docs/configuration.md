@@ -294,6 +294,20 @@ state, so an installer refusal remains distinguishable from inactive readiness.
 Activation does not load extension configuration providers or treat invocation
 database/credential environment variables as an opt-in declaration.
 
+The application-footprint activation callback (`__source-start`) has three
+outcomes. When configuration resolves without opting in, the runtime stays
+inactive: activation succeeds (exit 0) and starts nothing. When configuration
+opts in, it starts the selected service and fails if that service is not ready.
+When the owner or configuration cannot be resolved, it fails (exit 3) and
+never reports "inactive". Malformed or invalid configuration is such a
+resolution failure, and its diagnostic is reported. Applications activate
+concurrently. When the selected configuration is a repository or bound
+knowledge root, a Worktrees owner beside this vault
+(`<suite>/apps/agent-worktrees` or `~/.agent-worktrees`) that has installed
+slots but no completed selection yet (`current-version`, `last-known-good`, or
+a complete slot) is waited for, up to a bound, rather than read as absent. The
+native default configuration needs no Worktrees owner, so it is never delayed.
+
 When activation comes from repository or bound-knowledge configuration, invoke
 Vault from the adopted repository (including its worktrees/subdirectories).
 From a neutral directory such as HOME, use `<repo> vault unlock`; the repository
