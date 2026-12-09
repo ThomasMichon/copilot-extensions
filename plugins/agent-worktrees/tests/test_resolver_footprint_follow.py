@@ -392,7 +392,10 @@ def _function(source: str, opener: str) -> str:
 def test_the_powershell_dispatcher_exits_75_while_fenced(home: Path) -> None:
     source = (_SCRIPTS / "invoke-payload-runtime.ps1").read_text(encoding="utf-8")
     function = _function(source.replace("\r\n", "\n"), "function Resolve-AgentWorktreesRuntime {")
-    quote = lambda value: "'" + str(value).replace("'", "''") + "'"  # noqa: E731
+
+    def quote(value: object) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
     script = (
         "$ErrorActionPreference = 'Stop'\n"
         "function Exit-WorktreesEntry([int]$Code, [string]$Cause) {\n"

@@ -325,9 +325,9 @@ def _at(values: Iterable[str | None], patterns: Iterable[re.Pattern[str]]) -> bo
 def _holds_lease(process: ProcessInfo, leases: Mapping[int, set[str]]) -> bool:
     """Whether a writer lease names ``process``; an unknown start errs toward holding."""
     starts = leases.get(process.pid)
-    return bool(starts) and (
-        "-" in starts or process.started is None or str(process.started) in starts
-    )
+    if not starts:
+        return False
+    return "-" in starts or process.started is None or str(process.started) in starts
 
 
 def _manager_daemon(launch: _Launch | None) -> bool:
