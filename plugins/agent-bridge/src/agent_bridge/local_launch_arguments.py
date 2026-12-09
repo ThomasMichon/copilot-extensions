@@ -19,7 +19,6 @@ NATIVE_VALUE_OPTIONS = {
 
 def _worktrees_setup_script() -> Path:
     from . import _peer_launch, session_lifecycle_cli
-    from .install_paths import uses_legacy_install_dir
 
     own_root = session_lifecycle_cli._agent_bridge_owner_root()
     context = session_lifecycle_cli._agent_bridge_installation_context()
@@ -30,9 +29,10 @@ def _worktrees_setup_script() -> Path:
             raise _peer_launch.ContextRefused(f"agent-bridge installation context refused: {exc}") from exc
         root = Path(owner["cellRoot"]) / "plugins" / "agent-worktrees"
     else:
-        if not uses_legacy_install_dir(own_root):
+        peer = session_lifecycle_cli._native_worktrees_peer(own_root)
+        if peer is None:
             raise _peer_launch.ContextRefused("non-legacy bridge requires an installation context")
-        root = Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
+        root = peer
     return root / "scripts" / "default-setup.ps1"
 
 

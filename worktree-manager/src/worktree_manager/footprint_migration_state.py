@@ -79,6 +79,14 @@ _EXCLUDED_NAMES = frozenset({
 # other. Excluded only directly under an application root (``StateRoot``); nested
 # names and project roots' files of the same name are ordinary state.
 _ROOT_SCAFFOLDING = ROOT_SCAFFOLDING
+# Per-process runtime markers an application root holds for its live service:
+# a routing table naming a pid and port, a relay port, an update-in-progress
+# epoch, and the ``.ensure*`` attempt and lock files. Copied across, they send the incoming footprint's clients to a dead
+# legacy endpoint or hold its update path, so each footprint writes its own.
+_ROOT_RUNTIME = frozenset({
+    "active.json", "active.lock", "relay-port", "update-in-progress",
+    "update-in-progress.refcount", "serve.sock.endpoint",
+})
 
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
@@ -134,7 +142,11 @@ class StateRoot:
         # Installer scaffolding sits only at an application root; a project's
         # identically named files are ordinary state.
         return top not in _fold(self.skip) and (
-            self.kind == "project" or top not in _ROOT_SCAFFOLDING
+            self.kind == "project"
+            or (
+                top not in _ROOT_SCAFFOLDING and top not in _ROOT_RUNTIME
+                and not top.startswith(".ensure")
+            )
         )
 
     def forward(self, rel: tuple[str, ...]) -> bool:
@@ -546,6 +558,21 @@ def _new_side(
             yield root, rel, path
 
 
+def _admitted(state: StateMap, target: Path) -> bool:
+    """Whether today's root-aware policy still maps a recorded new-side file.
+
+    An apply journaled before a runtime marker was excluded may still name it;
+    rollback must not copy the incoming process's marker back to legacy.
+    """
+    for root in sorted(state.roots, key=lambda item: len(str(item.new)), reverse=True):
+        try:
+            rel = target.relative_to(root.new).parts
+        except ValueError:
+            continue
+        return bool(rel) and root.reverse(rel) and not any(excluded(part) for part in rel)
+    return True
+
+
 def foreign_state(home: Path, state: StateMap) -> list[str]:
     """New-side state files that no earlier journal of this migration accounts for."""
     known = _known(home)
@@ -678,6 +705,8 @@ def copy_back(
     skipped: list[str] = []
     for entry in applied.get("entries", []):
         target, legacy = Path(entry["target"]), Path(entry["source"])
+        if not _admitted(state, target):
+            continue
         # A copied file, or a folder above it, that became a link during the
         # soak is reported like any other link and never followed.
         link = first_indirect(_root_of(entry, "target").parent, target)

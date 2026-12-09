@@ -51,7 +51,7 @@ def _cmd_elevated(args: argparse.Namespace) -> None:
             sys.exit(1)
         port = elevated.discovered_port()
         print(f"Elevated sub-daemon up on 127.0.0.1:{port}")
-        print(f"Token:  {tok[:8]}...")
+        print(f"Token:  configured in {elevated.elevated_dir() / 'auth.yaml'}" if tok else "Token:  missing")
         print(f"ACP WS: ws://127.0.0.1:{port}/acp/<agent>")
     elif action == "stop":
         elevated.stop(deregister=bool(getattr(args, "deregister", False)))
@@ -421,7 +421,7 @@ def _run_start(
     app.state.bound_port = bound_port
 
     print(f"[agent-bridge] Starting on {cfg.bind}:{bound_port}")
-    print(f"[agent-bridge] Auth token: {token[:8]}...")
+    print("[agent-bridge] Auth token: configured")
     print(f"[agent-bridge] DB: {cfg.db_path}")
     if cfg.idle_shutdown_seconds and cfg.idle_shutdown_seconds > 0:
         print(f"[agent-bridge] Idle shutdown after {cfg.idle_shutdown_seconds}s")

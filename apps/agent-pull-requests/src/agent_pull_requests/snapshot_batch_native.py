@@ -22,6 +22,7 @@ from .watch_replay_store import json_object
 if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
 
+CHECK_IDENTITY = "commit-check-suites-latest/v1"
 PREFIX_REFUSAL_PROTOCOL = "agent-worktrees.pr-snapshot-batch-refusal/v1"
 # A query admitted with less time than this cannot settle, leaving an unresolved fence.
 MINIMUM_QUERY_SECONDS = 10
@@ -32,6 +33,7 @@ def qualify(value: object) -> None:
         "protocol": PROTOCOL, "command": ["pr-watch", "snapshot-batch"], "providers": ["github"],
         "api_bases": ["https://api.github.com"], "credential": "observe/per-request",
         "source_config_api_bases": ["https://github.com", "https://api.github.com"],
+        "check_identity": CHECK_IDENTITY,
         "effects": "query-only", "scalar_default": "unchanged",
     }.items()) or (
         any(value.get(name) is not True for name in (

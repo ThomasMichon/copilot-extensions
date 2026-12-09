@@ -100,3 +100,26 @@ def test_compact_selection_is_independent_and_requires_an_executing_core_binding
     with pytest.raises(ValueError, match="compact inventory core unsupported"):
         RepositoryConfig.parse(raw, "test", root)
     assert not root.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer credential profile")
+@pytest.mark.parametrize("missing", [True, False])
+def test_batch_selection_requires_app_free_check_identity_in_executing_core(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool,
+) -> None:
+    from agent_pull_requests import snapshot_batch_native
+    root = tmp_path / "state"
+    raw = selection(root)
+    entry = raw["repositories"][0]
+    entry["identity"].update(provider="github", endpoint="https://api.github.com")
+    entry["snapshot_batch"] = "agent-worktrees.pr-snapshot-batch/v1"
+    if missing:
+        monkeypatch.delattr(snapshot_batch_native, "CHECK_IDENTITY")
+    else:
+        monkeypatch.setattr(snapshot_batch_native, "CHECK_IDENTITY", "legacy")
+    with pytest.raises(ValueError, match="snapshot batch core unsupported"):
+        RepositoryConfig.parse(raw, "test", root)
+    # Scalar rollback omits snapshot_batch and still parses cleanly.
+    entry.pop("snapshot_batch")
+    assert RepositoryConfig.parse(raw, "test", root).observations[0].snapshot_batch is None
+    assert not root.exists()

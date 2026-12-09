@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import ModuleType
 from typing import Any, cast
 
@@ -139,16 +140,21 @@ def service_configuration_snapshot(cwd: str | None = None) -> dict[str, str]:
     return snapshot
 
 
-def _legacy_report(root: Path) -> dict[str, object] | None:
-    from .config import home_dir
+def _owner_peer(own_root: Path) -> Path | None:
+    """The native Worktrees peer of a legacy or application-footprint vault root."""
+    if own_root.resolve() == (Path.home() / ".agent-vault").resolve():
+        return Path.home() / ".agent-worktrees"
+    # The application footprint keeps sibling roots: <suite>/apps/<application>.
+    if own_root.name == "agent-vault" and own_root.parent.name == "apps":
+        return own_root.parent / "agent-worktrees"
+    return None
 
-    own_root = Path(os.environ.get("AGENT_RT_ROOT") or home_dir())
-    legacy = Path.home() / ".agent-vault"
-    peer = Path.home() / ".agent-worktrees"
-    if own_root.resolve() != legacy.resolve() or not peer.is_dir():
-        return None
-    if (peer / ".installation-ownership.json").exists():
-        raise _peer_launch.ContextRefused("legacy configuration owner has installation-cell ownership")
+
+_OwnerResolver = Callable[[Path], "str | os.PathLike[str] | None"]
+
+
+def _owner_runtime_resolver(own_root: Path) -> _OwnerResolver | None:
+    """The canonical completion-gated runtime resolver, when its SDK is retained."""
     # Installed wheels have no payload scripts; construction retains this SDK
     # beside the selected interpreter for read-only runtime resolution.
     slot = Path(sys.prefix)
@@ -161,14 +167,28 @@ def _legacy_report(root: Path) -> dict[str, object] | None:
         path = own_root / "scripts" / "versioned_runtime.py"
     if not path.is_file():
         path = Path(__file__).resolve().parents[2] / "scripts" / "versioned_runtime.py"
+    if not path.is_file():
+        return None
+    from configuration_context.readiness import qualify_resolver
+
+    qualify_resolver(path, "agent-vault", "agent_vault")
+    return cast(_OwnerResolver, _configuration_resolver(path).resolve_python)
+
+
+def _legacy_report(root: Path) -> dict[str, object] | None:
+    from .config import home_dir
+
+    own_root = Path(os.environ.get("AGENT_RT_ROOT") or home_dir())
+    peer = _owner_peer(own_root)
+    if peer is None or not peer.is_dir():
+        return None
+    if (peer / ".installation-ownership.json").exists():
+        raise _peer_launch.ContextRefused("legacy configuration owner has installation-cell ownership")
+    resolve = _owner_runtime_resolver(own_root)
     environment = _peer_launch.legacy_peer_environment(dict(os.environ))
     environment.pop("AGENT_CONFIGURATION_CONTEXT", None)
-    if path.is_file():
-        from configuration_context.readiness import qualify_resolver
-
-        qualify_resolver(path, "agent-vault", "agent_vault")
-        resolver = _configuration_resolver(path)
-        prefix = ready_owner_prefix(peer, "agent_worktrees", resolver=resolver.resolve_python)
+    if resolve is not None:
+        prefix = ready_owner_prefix(peer, "agent_worktrees", resolver=resolve)
     else:
         from agent_procutil.owned_process import run_caller_owned
         from configuration_context.runtime import deployed_runtime_python
@@ -329,6 +349,78 @@ def explicit_preferences(
     # Source references remain native selectors; composition never opens a vault.
     _ordinary(result["values"])
     return result
+
+
+class ActivationUnresolved(ConfigurationError):
+    """Activation could not resolve whether configuration opts the runtime in."""
+
+
+def _owner_selection_pending() -> bool:
+    """A Worktrees owner beside this vault has installed slots but no usable runtime.
+
+    Applications activate concurrently, so on a footprint switch this vault can
+    start before its configuration owner selects a slot; the owner then reads as
+    absent and its opt-in would be silently ignored. Availability is decided by
+    the same completion-gated resolver the owner report uses, so a completed
+    ``last-known-good`` selection counts even without ``current-version``.
+    """
+    from .config import home_dir
+
+    own_root = Path(os.environ.get("AGENT_RT_ROOT") or home_dir())
+    peer = _owner_peer(own_root)
+    if peer is None or not peer.is_dir():
+        return False
+    try:
+        if not any((peer / "versions").iterdir()):
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    resolve = _owner_runtime_resolver(own_root)
+    if resolve is None:
+        return not any((peer / name).is_file() for name in ("current-version", "last-known-good"))
+    try:
+        return resolve(peer) is None
+    except OSError:
+        return True
+
+
+def runtime_activation(
+    cwd: str | None = None, *, owner_wait: float = 120.0,
+    sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Whether startup must run: True opted in, False resolved and not opted in.
+
+    Raises ``ActivationUnresolved`` when the owner or configuration cannot be
+    resolved, so activation fails loudly instead of reporting "inactive".
+    """
+    from configuration_context import RepositoryContextRequired
+
+    from .config import configuration_selection
+
+    unresolved = (
+        _peer_launch.ContextRefused, ConfigurationError, OSError, ValueError, RuntimeError,
+    )
+    try:
+        # A native default owner is independent of Worktrees: never wait on it.
+        if not configuration_selection(cwd, strict=True)[1]:
+            deadline = clock() + owner_wait
+            while _owner_selection_pending():
+                if clock() >= deadline:
+                    raise ActivationUnresolved(
+                        "the Worktrees configuration owner is installed but selected no runtime"
+                    )
+                sleep(0.5)
+        return runtime_enabled(cwd)
+    except RepositoryContextRequired:
+        # The owner resolved and no repository, discovered or machine source opts in.
+        return False
+    except ActivationUnresolved:
+        raise
+    except unresolved as error:
+        # Malformed native sources raise RuntimeError; report them, never "inactive".
+        raise ActivationUnresolved(str(error) or type(error).__name__) from error
 
 
 def runtime_enabled(cwd: str | None = None) -> bool:

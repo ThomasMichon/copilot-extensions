@@ -404,6 +404,11 @@ def _registry_home(home_dir: Path | None = None, *, strict: bool = True) -> Path
         return Path(agent_home).expanduser() / _REGISTRY_DIR
     home = Path.home()
     if runtime_override:
+        own_root = Path(runtime_override)
+        # The application footprint keeps the Worktrees registry beside its
+        # applications: <suite>/apps/agent-vault -> <suite>/registry.
+        if own_root.name == "agent-vault" and own_root.parent.name == "apps":
+            return own_root.parent.parent / "registry"
         try:
             if Path(runtime_override).resolve().parent != home.resolve():
                 return None
