@@ -742,11 +742,14 @@ from agent_remote_driver.session_host.launch_v2 import LaunchRequest
 PIDFILE, SCENARIO = sys.argv[1], sys.argv[2]
 # Copilot starts a setsid grandchild that only the drain, not copilot's
 # death, can end. In "hold" mode it also keeps copilot's stdout open; in
-# "flood" mode copilot then writes a line longer than the reader's limit.
+# "flood" mode copilot then writes a line longer than the reader's limit;
+# in "stubborn" mode it holds stdout and ignores SIGTERM.
 COPILOT = '''
-import os, subprocess, sys, time
+import os, signal, subprocess, sys, time
 pidfile, mode = sys.argv[1], sys.argv[2]
-out = None if mode == "hold" else subprocess.DEVNULL
+if mode == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+out = None if mode in ("hold", "stubborn") else subprocess.DEVNULL
 p = subprocess.Popen(["sleep", "60"], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
 with open(pidfile + ".tmp", "w") as f:
@@ -756,11 +759,13 @@ if mode == "flood":
     print("x" * 4096, flush=True)
 time.sleep(60)
 '''
-MODE = {"attestation": "hold", "sigterm": "hold", "reader": "flood"}.get(SCENARIO, "quiet")
+MODE = {"attestation": "hold", "sigterm": "hold", "reader": "flood",
+        "expired-reap": "stubborn"}.get(SCENARIO, "quiet")
 read_fd, write_fd = os.pipe()
 os.set_blocking(read_fd, False)
-removed, observed = [], {}
+removed, observed, spawned, pid_killed = [], {}, [], []
 real_drain, real_reap = launch_v2_host.drain, host_custody.reap_child
+real_kill = host_shutdown.kill_child
 
 
 def wait_for_grandchild():
@@ -770,9 +775,16 @@ def wait_for_grandchild():
 
 
 async def fake_spawn(argv, cwd, env, **_policy):
-    return await asyncio.create_subprocess_exec(
+    process = await asyncio.create_subprocess_exec(
         sys.executable, "-c", COPILOT, PIDFILE, MODE, limit=1024,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    spawned.append(process.pid)
+    return process
+
+
+def recording_kill(pid, **kwargs):
+    pid_killed.append(pid)
+    real_kill(pid, **kwargs)
 
 
 def failing_write(dirfd, **_facts):
@@ -812,6 +824,23 @@ async def quick_reap(child, grace=5.0, *, terminate_grace=0.0):
     await real_reap(child, 0.3, terminate_grace=min(terminate_grace, 0.3))
 
 
+async def expired_reap(child, grace=5.0, *, terminate_grace=0.0):
+    # The spawn's bounded reap runs out while the wrapper ignores SIGTERM.
+    observed.setdefault("reaps", []).append(terminate_grace)
+    child.terminate()
+    await asyncio.sleep(0.3)
+
+
+async def late_reap(child, grace=5.0, **_kwargs):
+    # The teardown's reap also runs out; its kill lands only later, by the
+    # process object, while the drain is already waiting.
+    def kill():
+        if child.returncode is None:
+            child.kill()
+
+    asyncio.get_running_loop().call_later(0.5, kill)
+
+
 async def observed_drain(*args, **kwargs):
     try:
         observed["reply"] = os.read(read_fd, 400).decode()
@@ -830,6 +859,7 @@ async def main():
         return
     launch_v2_host._spawn_child = fake_spawn
     launch_v2_host.drain = observed_drain
+    host_shutdown.kill_child = recording_kill
     reg.write_registration = lambda dirfd, **facts: None
     reg.remove_launch_files = lambda *args: removed.append(args)
     argv = ["copilot"]
@@ -837,12 +867,15 @@ async def main():
         reg.write_registration = failing_write
     elif SCENARIO == "constructor":
         launch_v2_host.SessionHost = broken_host
-    elif SCENARIO in ("attestation", "sigterm"):
+    elif SCENARIO in ("attestation", "sigterm", "expired-reap"):
         argv = [preference_attestation.SHELL_MARKER, "copilot"]
         preference_spawn.prepare_launch = prepare_launch
         preference_spawn.read_frame = read_frame
         preference_spawn.verify_frame = verify_frame
         host_custody.reap_child = quick_reap
+        if SCENARIO == "expired-reap":
+            host_custody.reap_child = expired_reap
+            launch_v2_host.reap_child = late_reap
     request = LaunchRequest("sid-1", "0" * 32, {"boot_id": "boot"}, None, None, argv)
     held = launch_v2_host.Held(-1, os.getpid(), 1, os.getsid(0))
     error = None
@@ -861,7 +894,8 @@ async def main():
     except ProcessLookupError:
         alive = False
     print(json.dumps({"error": error, "alive": alive, "removed": len(removed),
-                      "children": sorted(host_shutdown.list_children() or []), **observed}))
+                      "children": sorted(host_shutdown.list_children() or []),
+                      "held_pid_killed": sorted(set(spawned) & set(pid_killed)), **observed}))
 
 asyncio.run(main())
 """
@@ -878,6 +912,8 @@ _READY_FIELDS = {"host_pid", "host_sid", "host_start_ticks", "port"}
     ("attestation", "ValueError", {"error": "host-failed"}, [5]),
     # SIGTERM while copilot is being attested, before the owner stop exists.
     ("sigterm", "cancelled", {"error": "host-failed"}, [5]),
+    # Attestation rejected and every bounded reap of the wrapper runs out.
+    ("expired-reap", "ValueError", {"error": "host-failed"}, [5]),
     # The child-output reader fails while copilot runs, after the reply.
     ("reader", "host-failed", _READY_FIELDS, None),
 ])
@@ -903,10 +939,85 @@ def test_failed_start_drains_descendants_and_keeps_the_claim(
     # Every failure after the claim ends in the one failure teardown: the
     # foreground was answered before the drain began, the orphaned setsid
     # grandchild was killed and reaped, a SIGTERM during the teardown was
-    # ignored, and the spent claim's files were never removed.
+    # ignored, and the spent claim's files were never removed. A spawned
+    # process is only ever signalled through its process object, never by
+    # a PID its child watcher may already have reaped.
     assert outcome == {
         "error": error, "remaining": 0, "alive": False, "removed": 0, "children": [],
+        "held_pid_killed": [],
     }
+
+
+class _HeldProcess:
+    """A spawned process whose wait has not settled (its reap timed out)."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.settle = asyncio.Event()
+
+    async def wait(self) -> int:
+        await self.settle.wait()
+        return -9
+
+
+@pytest.mark.asyncio
+async def test_a_spawn_is_held_before_anything_after_it_can_raise() -> None:
+    started = launch_v2_host._Started()
+    process = _HeldProcess(4242)
+
+    async def spawn(*_args: Any) -> _HeldProcess:
+        return process
+
+    async def lost(*_args: Any) -> None:
+        raise OSError("stderr log failed after the process started")
+
+    assert await started.holding(spawn)("argv") is process
+    assert started.held == [process] and not started.unheld
+    with pytest.raises(OSError):
+        await started.holding(lost)("argv")
+    assert started.held == [process] and started.unheld
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unheld", [False, True])
+async def test_the_failure_teardown_keeps_custody_of_a_process_whose_reap_timed_out(
+    monkeypatch: pytest.MonkeyPatch, unheld: bool,
+) -> None:
+    process = _HeldProcess(4242)
+    started = launch_v2_host._Started()
+    started.held.append(process)
+    started.unheld = unheld
+    seen: dict[str, Any] = {}
+
+    async def timed_out_reap(_process: Any) -> None:
+        return None
+
+    async def drain(held: Any, _deadline: float, **kwargs: Any) -> int:
+        seen["held"] = [(pid, wait.done()) for wait, pid in held]
+        seen["require_pin"] = kwargs["require_pin"]
+        process.settle.set()
+        await held[0][0]
+        return 0
+
+    async def no_stderr(_process: Any) -> None:
+        return None
+
+    monkeypatch.setattr(launch_v2_host, "reap_child", timed_out_reap)
+    monkeypatch.setattr(launch_v2_host, "drain", drain)
+    monkeypatch.setattr(launch_v2_host, "finish_stderr_capture", no_stderr)
+    read_fd, write_fd = os.pipe()
+    try:
+        remaining = await launch_v2_host.fail_teardown(
+            launch_v2_host._Reply(write_fd), "host-failed", started,
+        )
+        assert json.loads(os.read(read_fd, 4096)) == {"error": "host-failed"}
+    finally:
+        os.close(read_fd)
+    # The drain gets the process's own wait, still pending, so it excludes
+    # the PID rather than treating it as an orphan; a lost process object
+    # restricts the drain to pinned kills.
+    assert remaining == 0
+    assert seen == {"held": [(4242, False)], "require_pin": unheld}
 
 
 def test_entry_routes_before_the_launcher(monkeypatch: pytest.MonkeyPatch) -> None:

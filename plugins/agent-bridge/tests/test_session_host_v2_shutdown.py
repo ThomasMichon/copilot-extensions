@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -743,6 +744,108 @@ def test_the_drain_kills_and_reaps_an_orphaned_setsid_grandchild() -> None:
     # after the drain killed it.
     assert outcome == {"status": "complete", "remaining": 0, "alive": False, "children": []}
     assert "drained" in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_the_drain_never_signals_a_held_pid_before_its_wait_settles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    first, second = loop.create_future(), loop.create_future()
+    alive = {10, 20, 30}
+    killed = _subreaper(monkeypatch, set())
+    # A held process leaves the listing once its watcher reaps it, which
+    # happens before its wait settles.
+    monkeypatch.setattr(host_shutdown, "list_children", lambda: set(alive))
+    monkeypatch.setattr(host_shutdown, "reap_child", alive.discard)
+    held: list[tuple[asyncio.Future[object], int | None]] = [(first, 10), (second, 20)]
+
+    remaining = await host_shutdown.drain(held, loop.time() + 0.2, clock=loop.time)
+    assert (remaining, killed) == (2, [30])
+
+    alive.discard(10)
+    first.set_result(0)
+    remaining = await host_shutdown.drain(held, loop.time() + 0.2, clock=loop.time)
+    assert (remaining, killed) == (1, [30])
+
+    async def settle() -> None:
+        await asyncio.sleep(0.05)
+        alive.discard(20)
+        second.set_result(0)
+
+    settling = asyncio.ensure_future(settle())
+    assert await host_shutdown.drain(held, loop.time() + 5, clock=loop.time) == 0
+    await settling
+    assert killed == [30]
+
+
+@pytest.mark.asyncio
+async def test_a_drain_without_a_subreaper_counts_every_unsettled_held_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: False)
+    done = loop.create_future()
+    done.set_result(0)
+    held: list[tuple[asyncio.Future[object], int | None]] = [
+        (done, 10), (loop.create_future(), 20), (loop.create_future(), 30),
+    ]
+    assert await host_shutdown.drain(held, loop.time() + 0.05, clock=loop.time) == 3
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX drain kill")
+@pytest.mark.parametrize(("parent", "require_pin", "failure", "signalled", "bare"), [
+    ("self", False, None, True, False),
+    ("self", True, None, True, False),
+    # A reused PID now belongs to someone else: never signalled.
+    ("other", False, None, False, False),
+    ("other", True, None, False, False),
+    # An unwatched orphan stays unreaped, so its PID cannot have been reused.
+    (None, False, None, True, False),
+    (None, True, None, False, False),
+    ("self", False, ("open", ProcessLookupError()), False, False),
+    ("self", False, ("open", RuntimeError("no pidfd")), False, True),
+    ("self", True, ("open", RuntimeError("no pidfd")), False, False),
+    ("self", True, ("open", OSError(38, "ENOSYS")), False, False),
+    ("self", False, ("send", RuntimeError("no pidfd")), False, True),
+    ("self", True, ("send", RuntimeError("no pidfd")), False, False),
+    ("self", True, ("send", ProcessLookupError()), False, False),
+])
+def test_the_drain_kill_is_pinned_to_the_listed_child(
+    monkeypatch: pytest.MonkeyPatch, parent: str | None, require_pin: bool,
+    failure: tuple[str, BaseException] | None, signalled: bool, bare: bool,
+) -> None:
+    if sys.platform == "win32":
+        return
+    sent: list[tuple[int, int]] = []
+    bare_kills: list[int] = []
+    opened: list[int] = []
+
+    def open_pidfd(_pid: int) -> int:
+        if failure is not None and failure[0] == "open":
+            raise failure[1]
+        descriptor = os.open(os.devnull, os.O_RDONLY)
+        opened.append(descriptor)
+        return descriptor
+
+    def send(descriptor: int, number: int) -> None:
+        if failure is not None and failure[0] == "send":
+            raise failure[1]
+        sent.append((descriptor, number))
+
+    parents = {"self": os.getpid(), "other": 1, None: None}
+    monkeypatch.setattr(host_shutdown, "open_pidfd", open_pidfd)
+    monkeypatch.setattr(host_shutdown, "send_pidfd_signal", send)
+    monkeypatch.setattr(host_shutdown, "_stat_parent", lambda _pid: parents[parent])
+    monkeypatch.setattr(os, "kill", lambda pid, _sig: bare_kills.append(pid))
+
+    host_shutdown.kill_child(4242, require_pin=require_pin)
+
+    assert sent == ([(opened[0], signal.SIGKILL)] if signalled else [])
+    assert bare_kills == ([4242] if bare else [])
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
 
 
 # -- failures inside the Host (design 7.1 "Failure teardown") ---------------

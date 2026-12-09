@@ -178,11 +178,35 @@ class HostFailed(reg.RegistrationError):
 
 
 class _Started:
-    """What this launch has started so far, for its failure teardown."""
+    """What this launch has started so far, for its failure teardown.
+
+    ``held`` keeps every process the launch spawned by its process object,
+    from the moment the spawn returns until teardown has waited for it, so
+    nothing that fails afterwards (an attestation, a reap that times out)
+    can leave it to the drain as a bare PID. ``unheld`` records a spawn that
+    raised after its process may have started, whose object was lost.
+    """
 
     def __init__(self) -> None:
         self.child: Any = None
         self.host: SessionHost | None = None
+        self.held: list[Any] = []
+        self.unheld = False
+
+    def holding(self, spawn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        """Wrap ``spawn`` so its process is held before anything else runs."""
+
+        async def spawn_held(*args: Any, **kwargs: Any) -> Any:
+            try:
+                process = await spawn(*args, **kwargs)
+            except BaseException:
+                self.unheld = True
+                raise
+            # No await between the spawn's return and this append.
+            self.held.append(process)
+            return process
+
+        return spawn_held
 
 
 class _TermGuard:
@@ -272,14 +296,15 @@ async def _serve(
     try:
         from ..preference_attestation import SHELL_MARKER
 
-        spawn = functools.partial(
+        spawn = started.holding(functools.partial(
             _spawn_child, policy_context=policy_context, before_exec=admit_execution,
-        )
+        ))
         if child_argv[0] == SHELL_MARKER:
             from .preference_spawn import spawn_attested
 
             # A refused or failed attestation reaps its own wrapper; the
-            # failure teardown then drains whatever the wrapper started.
+            # failure teardown waits for it through its held process object
+            # and drains whatever it started.
             started.child, receipt = await spawn_attested(
                 child_argv, cwd, None, spawn, before_exec=admit_execution,
             )
@@ -324,16 +349,18 @@ async def fail_teardown(reply: _Reply, code: str, started: _Started) -> int:
     """The one teardown for every failure after the claim (design 7.1).
 
     Answers the foreground if it is still waiting, closes the Host, reaps
-    copilot and kills and reaps every descendant this subreaper inherited,
-    within the shutdown deadline. It never calls the drain-complete
-    callback: the claim stays, because the launch is spent (design A.13).
-    Each step runs even when an earlier one fails. Returns the number of
-    processes still outstanding.
+    every held process through its process object and kills and reaps every
+    descendant this subreaper inherited, within the shutdown deadline. A held
+    process whose reap timed out stays held: the drain keeps its PID out of
+    the listing and waits for its process object until the deadline. It
+    never calls the drain-complete callback: the claim stays, because the
+    launch is spent (design A.13). Each step runs even when an earlier one
+    fails. Returns the number of processes still outstanding.
     """
     reply.error(code)
     loop = asyncio.get_running_loop()
     now = loop.time()
-    host, child = started.host, started.child
+    host, held = started.host, list(started.held)
     shutdown = host.v2_shutdown if host is not None else None
     began = shutdown.deadline if shutdown is not None else None
     # A routine that already ran keeps its deadline; the drain still gets
@@ -341,28 +368,25 @@ async def fail_teardown(reply: _Reply, code: str, started: _Started) -> int:
     deadline = max(now + SHUTDOWN_DEADLINE_S if began is None else began, now + X_WRITE_BOUND_S)
     if host is not None:
         await _logged(host.close(), "close")
-    if child is not None:
-        await _logged(reap_child(child), "reap")
-    remaining = await _logged(_drain_after(child, deadline), "drain")
-    if child is not None:
-        await _logged(finish_stderr_capture(child), "stderr")
+    for process in held:
+        await _logged(reap_child(process), "reap")
+    remaining = await _logged(_drain_after(held, deadline, started.unheld), "drain")
+    for process in held:
+        await _logged(finish_stderr_capture(process), "stderr")
     return 1 if remaining is None else remaining
 
 
-async def _drain_after(child: Any, deadline: float) -> int:
+async def _drain_after(held: list[Any], deadline: float, require_pin: bool) -> int:
     loop = asyncio.get_running_loop()
-    if child is None:
-        waiter: asyncio.Future[Any] = loop.create_future()
-        waiter.set_result(None)
-    else:
-        waiter = asyncio.ensure_future(child.wait())
+    waits = [(asyncio.ensure_future(process.wait()), process.pid) for process in held]
     try:
-        return await drain(waiter, getattr(child, "pid", None), deadline, clock=loop.time)
+        return await drain(waits, deadline, clock=loop.time, require_pin=require_pin)
     finally:
-        if not waiter.done():
-            waiter.cancel()
-        elif not waiter.cancelled():
-            waiter.exception()
+        for waiter, _pid in waits:
+            if not waiter.done():
+                waiter.cancel()
+            elif not waiter.cancelled():
+                waiter.exception()
 
 
 async def _logged(step: Awaitable[_ResultT], name: str) -> _ResultT | None:
