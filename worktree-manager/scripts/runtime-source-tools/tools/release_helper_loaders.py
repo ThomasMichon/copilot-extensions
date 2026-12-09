@@ -5,7 +5,6 @@ import ast
 import hashlib
 import sys
 from collections import Counter
-from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import PurePosixPath
 from typing import NoReturn, cast
@@ -116,23 +115,26 @@ def _spelling(node: ast.AST) -> str:
     return ""
 
 
-def _scope_nodes(scope: ast.AST) -> Iterator[ast.AST]:
+def _scope_nodes(scope: ast.AST) -> list[ast.AST]:
     """Keep bindings in their lexical scope, including definition-time inputs."""
-    yield scope
-    for child in ast.iter_child_nodes(scope):
+    nodes: list[ast.AST] = [scope]
+    stack: list[ast.AST] = list(ast.iter_child_nodes(scope))
+    while stack:
+        child = stack.pop()
+        nodes.append(child)
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            yield child
             for field, value in ast.iter_fields(child):
                 if field == "body":
                     continue
                 if isinstance(value, ast.AST):
-                    yield from ast.walk(value)
+                    nodes.extend(ast.walk(value))
                 elif isinstance(value, list):
                     for item in value:
                         if isinstance(item, ast.AST):
-                            yield from ast.walk(item)
+                            nodes.extend(ast.walk(item))
         else:
-            yield from _scope_nodes(child)
+            stack.extend(ast.iter_child_nodes(child))
+    return nodes
 
 
 class _Discovery:
@@ -141,7 +143,30 @@ class _Discovery:
         self.relative = relative_file(relative)
         if ":" in relative:
             raise UnitEvidenceError(f"noncanonical release implementation path: {relative}")
-        self.parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        parents: dict[ast.AST, ast.AST] = {}
+        sensitive_loads: list[ast.AST] = []
+        file_rebound = False
+        stack: list[ast.AST] = [tree]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, (ast.Store, ast.Del)) and node.id == "__file__":
+                    file_rebound = True
+                elif isinstance(node.ctx, ast.Load) and node.id in _SENSITIVE:
+                    sensitive_loads.append(node)
+            elif isinstance(node, ast.Attribute):
+                if isinstance(node.ctx, ast.Load) and node.attr in _SENSITIVE:
+                    sensitive_loads.append(node)
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == "__file__":
+                file_rebound = True
+            elif isinstance(node, ast.MatchMapping) and node.rest == "__file__":
+                file_rebound = True
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+                stack.append(child)
+        self.parents = parents
+        self._file_rebound = file_rebound
+        self._sensitive_loads = sensitive_loads
         self.result: set[str] = set()
         self.handled: set[ast.Call] = set()
         self.actor_adapter: ast.FunctionDef | None = None
@@ -436,7 +461,7 @@ class _Discovery:
         self, scope: ast.AST, inherited: dict[str, str],
         inherited_dynamic: dict[str, set[str]] | None = None,
     ) -> None:
-        nodes = list(_scope_nodes(scope))
+        nodes = _scope_nodes(scope)
         writes = Counter(
             node.id for node in nodes
             if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
@@ -668,24 +693,15 @@ class _Discovery:
                 self.scope(child, aliases, dynamic_origins)
 
     def run(self) -> set[str]:
-        if any(
-            isinstance(node, ast.Name) and node.id == "__file__"
-            and isinstance(node.ctx, (ast.Store, ast.Del))
-            or isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
-            and node.name == "__file__"
-            or isinstance(node, ast.MatchMapping) and node.rest == "__file__"
-            for node in ast.walk(self.tree)
-        ):
+        if self._file_rebound:
             self.fail(self.tree, "self-file identity is rebound")
         self.runtime_boundary()
         self.installed_runtime_boundary()
         self.scope(self.tree, {})
-        for node in ast.walk(self.tree):
-            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
-                if getattr(node, "id", getattr(node, "attr", "")) in _SENSITIVE:
-                    parent = self.parents.get(node)
-                    if not isinstance(parent, ast.Call) or parent.func is not node or parent not in self.handled:
-                        self.fail(node, "unsupported loader reference or alias")
+        for node in self._sensitive_loads:
+            parent = self.parents.get(node)
+            if not isinstance(parent, ast.Call) or parent.func is not node or parent not in self.handled:
+                self.fail(node, "unsupported loader reference or alias")
         return self.result
 
 

@@ -36,6 +36,22 @@ def canonical_path(value: str | os.PathLike[str]) -> Path:
 
 EXCLUSIONS = "PROMOTION_UNIT_EXCLUSIONS"
 
+_REFUSED_PREFIXES = ("subprocess.", "socket.", "os.exec", "os.spawn", "os.fork")
+_REFUSED_EXACT = frozenset({"os.system", "os.posix_spawn", "pty.spawn", "ctypes.dlopen"})
+_MUTATIONS: dict[str, tuple[tuple[int, int | None], ...]] = {
+    "os.mkdir": ((0, 2),), "os.remove": ((0, 1),), "os.rmdir": ((0, 1),),
+    "os.rename": ((0, 2), (1, 3)), "os.chmod": ((0, 2),),
+    "os.chown": ((0, 3),), "os.truncate": ((0, None),), "os.utime": ((0, 3),),
+}
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_IGNORED_EVENTS = frozenset({
+    "object.__getattr__", "builtins.id", "compile", "exec",
+    "os.putenv", "os.unsetenv", "os.scandir", "os.listdir",
+    "import", "object.__setattr__", "shutil.copyfile", "shutil.copystat",
+    "pathlib.Path.glob", "pathlib.Path.rglob", "gc.get_objects",
+    "sys._getframe", "code.__new__", "function.__new__",
+})
+
 
 def in_file_exclusions(items: Sequence[pytest.Item]) -> set[str]:
     """Node IDs a packet file excludes in its own source, each with a reason.
@@ -101,6 +117,56 @@ class UnitRun(CoveragePlugin):
         self.call_node: str | None = None
         self._os_open = os.open
         self._open_state = _OpenPaths()
+        # Byte-exact POSIX path semantics allow lexical temp fast paths only on Linux;
+        # Windows and macOS retain full canonical resolution on every audited path.
+        self._temp_disjoint = (
+            sys.platform == "linux"
+            and not self.temporary.is_relative_to(self.root)
+            and not self.root.is_relative_to(self.temporary)
+        )
+        temp_str = str(self.temporary)
+        self._temp_raw_prefix = temp_str if temp_str.endswith("/") else temp_str + "/"
+        self._pytest_prefix = self._temp_raw_prefix + "pytest/"
+        self._global_temp_symlink = False
+        self._symlink_buckets: set[str] = set()
+        self._verified_root_reads: set[str] = set()
+
+    def _temp_bucket(self, path_str: str) -> str | None:
+        if path_str.startswith(self._pytest_prefix):
+            rest = path_str[len(self._pytest_prefix):]
+            if not rest:
+                return None
+            sep_index = rest.find("/")
+            bucket = rest[:sep_index] if sep_index != -1 else rest
+            return f"pytest:{bucket}" if bucket else None
+        if path_str.startswith(self._temp_raw_prefix):
+            rest = path_str[len(self._temp_raw_prefix):]
+            sep_index = rest.find("/")
+            if sep_index > 0:
+                return "sub:" + rest[:sep_index]
+        return None
+
+    def _fast_in_temp(self, name: str) -> bool:
+        if (
+            not self._temp_disjoint or self._global_temp_symlink
+            or not name.startswith(self._temp_raw_prefix)
+            or ".." in name or "//" in name or "/./" in name or name.endswith("/.")
+            or "\x00" in name
+        ):
+            return False
+        if not self._symlink_buckets:
+            return True
+        bucket = self._temp_bucket(name)
+        return bucket is not None and bucket not in self._symlink_buckets
+
+    def _mark_temp_symlink(self, destination: Path) -> None:
+        if not self._temp_disjoint:
+            return
+        bucket = self._temp_bucket(str(destination))
+        if bucket:
+            self._symlink_buckets.add(bucket)
+        else:
+            self._global_temp_symlink = True
 
     @property
     def _open_paths(self) -> list[tuple[str, Path]]:
@@ -153,37 +219,24 @@ class UnitRun(CoveragePlugin):
         return create_module
 
     def audit(self, event: str, args: tuple[Any, ...]) -> None:
-        if not self.active or event == "object.__getattr__":
+        if not self.active or event in _IGNORED_EVENTS:
             return
-        if (
-            event.startswith(("subprocess.", "socket.", "os.exec", "os.spawn", "os.fork"))
-            or event in ("os.system", "os.posix_spawn", "pty.spawn", "ctypes.dlopen")
-        ):
-            self.refuse(event)
-        mutations = {
-            "os.mkdir": ((0, 2),), "os.remove": ((0, 1),), "os.rmdir": ((0, 1),),
-            "os.rename": ((0, 2), (1, 3)), "os.chmod": ((0, 2),),
-            "os.chown": ((0, 3),), "os.truncate": ((0, None),), "os.utime": ((0, 3),),
-        }
-        if event in ("os.link", "os.symlink"):
-            if event == "os.symlink":
-                destination = self.mutation_path(args[1], args[2] if len(args) > 2 else None)
-                source = Path(os.fsdecode(args[0]))
-                if not source.is_absolute():
-                    source = destination.parent / source
-            else:
-                source = self.mutation_path(args[0], args[2] if len(args) > 2 else None)
-                destination = self.mutation_path(args[1], args[3] if len(args) > 3 else None)
-            if not all(canonical_path(path).is_relative_to(self.temporary) for path in (source, destination)):
-                self.refuse("filesystem indirection outside synthetic temporary storage")
-        if event in mutations:
-            for index, directory_index in mutations[event]:
-                directory_fd = args[directory_index] if directory_index is not None and len(args) > directory_index else None
-                if not self.mutation_path(args[index], directory_fd).is_relative_to(self.temporary):
-                    self.refuse("mutation outside synthetic unit temporary storage")
-        if event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        if event == "open":
+            if not args or not isinstance(args[0], (str, bytes, os.PathLike)):
+                return
             name = os.fsdecode(args[0])
             mode, flags = args[1:3]
+            if not self._open_paths:
+                if self._fast_in_temp(name):
+                    lowered = name.casefold()
+                    if ".git" not in lowered and not lowered.endswith(".pyc"):
+                        return
+                writing_mode = (
+                    isinstance(mode, str) and any(flag in mode for flag in "wax+")
+                    or isinstance(flags, int) and bool(flags & _WRITE_FLAGS)
+                )
+                if not writing_mode and isinstance(mode, str) and name in self._verified_root_reads:
+                    return
             if self._open_paths and self._open_paths[-1][0] == name:
                 path = self._open_paths[-1][1]
             else:
@@ -191,17 +244,16 @@ class UnitRun(CoveragePlugin):
                 if not path.is_absolute() and mode is None:
                     self.refuse("unattributable descriptor-relative open")
                 path = canonical_path(path)
-            if ".git" in (part.casefold() for part in path.parts):
+            if ".git" in str(path).casefold() and ".git" in (part.casefold() for part in path.parts):
                 self.refuse("actual Git storage access")
             writing = (
                 isinstance(mode, str) and any(flag in mode for flag in "wax+")
-                or isinstance(flags, int) and flags & (
-                    os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-                )
+                or isinstance(flags, int) and bool(flags & _WRITE_FLAGS)
             )
             if writing and not path.is_relative_to(self.temporary):
                 self.refuse("write outside synthetic unit temporary storage")
-            if path.suffix == ".pyc":
+            is_pyc = path.suffix == ".pyc"
+            if is_pyc:
                 # A descriptor-relative open names its file through the descriptor, not the working directory.
                 bytecode = path
                 cached = name if Path(name).is_absolute() else str(bytecode)
@@ -230,18 +282,71 @@ class UnitRun(CoveragePlugin):
                     # Derived evidence binds sources, not the bytes a repository cache would run,
                     # even beside a matching source; runner caches live outside the checkout.
                     self.refuse("repository bytecode")
-            # Failed or pseudo-path opens (for example "<unknown>") read nothing.
-            if not writing and path.is_relative_to(self.root) and path.is_file():
-                self.opened_files.add(path.relative_to(self.root).as_posix())
-            if path.suffix == ".py" and path.is_relative_to(self.root):
+            if path.is_relative_to(self.root):
                 relative = path.relative_to(self.root).as_posix()
-                if self.sources is not None:
-                    self.opened_sources.add(relative)
-                    if relative not in self.sources:
-                        self.refuse("unadmitted source read: " + relative)
-                elif not writing and path.is_file():
-                    # A caught failed open of an optional module read nothing.
-                    self.opened_sources.add(relative)
+                is_file = None
+                # Failed or pseudo-path opens (for example "<unknown>") read nothing.
+                if not writing:
+                    if relative in self.opened_files:
+                        is_file = True
+                    else:
+                        is_file = path.is_file()
+                        if is_file:
+                            self.opened_files.add(relative)
+                if path.suffix == ".py":
+                    if self.sources is not None:
+                        self.opened_sources.add(relative)
+                        if relative not in self.sources:
+                            self.refuse("unadmitted source read: " + relative)
+                    elif not writing and is_file:
+                        # A caught failed open of an optional module read nothing.
+                        self.opened_sources.add(relative)
+                if (
+                    self._temp_disjoint and not self._open_paths and not writing and not is_pyc
+                    and is_file and isinstance(mode, str) and name == str(path)
+                ):
+                    self._verified_root_reads.add(name)
+            return
+        if event in _MUTATIONS:
+            rename_taints_dest = False
+            if event == "os.rename" and self._symlink_buckets and not self._global_temp_symlink:
+                src_arg = args[0]
+                src_fd = args[2] if len(args) > 2 else None
+                if src_fd in (None, -1) and isinstance(src_arg, (str, bytes, os.PathLike)):
+                    src_name = os.fsdecode(src_arg)
+                    if not self._fast_in_temp(src_name):
+                        rename_taints_dest = True
+                else:
+                    rename_taints_dest = True
+            for index, directory_index in _MUTATIONS[event]:
+                directory_fd = args[directory_index] if directory_index is not None and len(args) > directory_index else None
+                arg = args[index]
+                if directory_fd in (None, -1) and isinstance(arg, (str, bytes, os.PathLike)):
+                    if self._fast_in_temp(os.fsdecode(arg)):
+                        if rename_taints_dest and index == 1:
+                            self._mark_temp_symlink(Path(os.fsdecode(arg)))
+                        continue
+                resolved = self.mutation_path(arg, directory_fd)
+                if not resolved.is_relative_to(self.temporary):
+                    self.refuse("mutation outside synthetic unit temporary storage")
+                if rename_taints_dest and index == 1:
+                    self._mark_temp_symlink(resolved)
+            return
+        if event in ("os.link", "os.symlink"):
+            if event == "os.symlink":
+                destination = self.mutation_path(args[1], args[2] if len(args) > 2 else None)
+                source = Path(os.fsdecode(args[0]))
+                if not source.is_absolute():
+                    source = destination.parent / source
+            else:
+                source = self.mutation_path(args[0], args[2] if len(args) > 2 else None)
+                destination = self.mutation_path(args[1], args[3] if len(args) > 3 else None)
+            if not all(canonical_path(path).is_relative_to(self.temporary) for path in (source, destination)):
+                self.refuse("filesystem indirection outside synthetic temporary storage")
+            self._mark_temp_symlink(destination)
+            return
+        if event.startswith(_REFUSED_PREFIXES) or event in _REFUSED_EXACT:
+            self.refuse(event)
 
     def pytest_collect_directory(self, path: Path, parent: pytest.Collector) -> pytest.Directory | None:
         if path != self.root / "tools/promotion_unit_tests":
@@ -322,8 +427,14 @@ class UnitRun(CoveragePlugin):
 
     def dynamic_context(self, frame: FrameType) -> str | None:
         if frame.f_code is self.call_code:
+            # Once the test frame starts its call context, post-call pytest frames need not ask again.
+            self.ask_for_contexts(False)
             return cast(str, self.call_node) + "|call"
         return None
+
+    def pytest_runtest_makereport(self, item: pytest.Item, call: pytest.CallInfo[Any]) -> None:
+        if call.when == "call":
+            self.ask_for_contexts(False)
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if hasattr(report, "wasxfail"):

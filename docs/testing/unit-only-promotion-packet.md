@@ -957,8 +957,19 @@ listing, including no-call files and invalid inputs.
 `tools/run-promotion-unit-tests.py` executes every case collected under
 `tools/promotion_unit_tests/` in one Python process with coverage; see
 [pipelines](../pipelines.md) for selection and in-file exclusions.
-Coverage consults the test-context switcher only during each case's call phase,
-which records the same per-test contexts as consulting it on every call.
+Coverage consults the test-context switcher only during each case's call phase
+and disables further context queries as soon as the test frame enters `|call`
+(or when the call phase finishes), recording the same per-test contexts without
+querying post-call pytest frames. On Linux, when synthetic temporary storage is disjoint
+from the checkout, the effect audit fast-paths clean paths inside per-test
+temporary subtrees (falling back to full canonical resolution for any subtree
+that receives a symlink, hard link, or tainted rename, any `.`/`..`/repeated-separator/
+`.git`/`.pyc` path, or any non-temporary path) and caches already-admitted
+immutable canonical checkout reads; Windows and macOS retain full canonical
+resolution on every audited path. Candidate coverage
+correspondence is validated in place (`validate_projection`) without deep-copying
+raw coverage when no explicit `development_projection` is attached, and
+`coverage.json` is serialized and hashed once.
 After pytest returns and the effect guards are off, a commit-bound run
 recomputes each read file's statement analysis from the recorded lines. On
 Linux and macOS, up to eight freshly spawned worker processes parse the files;

@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any, TYPE_CHECKING, cast
+from typing import Any, TYPE_CHECKING
 from unittest.mock import patch
 
 if TYPE_CHECKING:
@@ -79,10 +79,10 @@ def derived_checkouts(args: argparse.Namespace) -> frozenset[str]:
     return tracked
 
 
-def write_line_coverage(
-    cov: Coverage, path: Path, version: str, *, profile: str = PROFILE,
+def build_line_coverage(
+    cov: Coverage, version: str, *, profile: str = PROFILE,
     only: frozenset[str] | None = None, analyses: dict[str, Analysis] | None = None,
-) -> None:
+) -> dict[str, Any]:
     data = cov.get_data()
     files = {}
     totals = dict(covered_lines=0, num_statements=0, missing_lines=0, excluded_lines=0)
@@ -107,7 +107,7 @@ def write_line_coverage(
             "contexts": {str(line): sorted(contexts) for line, contexts in data.contexts_by_lineno(filename).items()},
             "functions": {}, "classes": {},
         }
-    report = {
+    return {
         "meta": {
             "profile": profile, "collector": "coverage.py", "version": version,
             "scope": "file-line-contexts; function/class expansions intentionally omitted",
@@ -115,6 +115,13 @@ def write_line_coverage(
         },
         "files": files, "totals": totals,
     }
+
+
+def write_line_coverage(
+    cov: Coverage, path: Path, version: str, *, profile: str = PROFILE,
+    only: frozenset[str] | None = None, analyses: dict[str, Analysis] | None = None,
+) -> None:
+    report = build_line_coverage(cov, version, profile=profile, only=only, analyses=analyses)
     path.write_text(json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
@@ -234,25 +241,23 @@ def run_derived(args: argparse.Namespace, started: float) -> int:
     )
     derived_units.verify_selection(manifest, ROOT)
     coverage_path = args.output_dir / "coverage.json"
-    write_line_coverage(
-        cov, coverage_path, coverage.__version__, profile=manifest["profile"], only=frozenset(measured),
+    raw = build_line_coverage(
+        cov, coverage.__version__, profile=manifest["profile"], only=frozenset(measured),
         analyses=analyses,
     )
     if development is not None and origins is not None:
-        from promotion_development_map import build_mapping, project_coverage
+        from promotion_development_map import build_mapping, validate_projection
 
-        raw = cast(dict[str, Any], decode_json(coverage_path.read_bytes()))
         covered = {name: origins[name] for name in raw["files"]}
         mapping = build_mapping(
             dev_sha=args.source_sha, candidate_tree=args.candidate_tree,
             sources={origin: (development / origin).read_bytes() for origin in set(covered.values())},
             candidate_sources={name: (ROOT / name).read_bytes() for name in covered}, origins=covered,
         )
-        project_coverage(raw, mapping)
+        validate_projection(raw, mapping)
         raw["development_mapping"] = mapping
-        coverage_path.write_text(
-            json.dumps(raw, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8",
-        )
+    coverage_bytes = (json.dumps(raw, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    coverage_path.write_bytes(coverage_bytes)
     elapsed = time.monotonic() - started
     verify_observations(
         manifest["nodes"], run.collected, run.reports, run.effects, elapsed, manifest["max_seconds"],
@@ -264,7 +269,7 @@ def run_derived(args: argparse.Namespace, started: float) -> int:
         "manifest_sha256": manifest_digest(manifest), "elapsed_seconds": elapsed,
         "collected": run.collected, "reports": run.reports, "effects": run.effects,
         "imported_sources": sorted(imported), "coverage_file": coverage_path.name,
-        "coverage_sha256": hashlib.sha256(coverage_path.read_bytes()).hexdigest(),
+        "coverage_sha256": hashlib.sha256(coverage_bytes).hexdigest(),
     }
     (args.output_dir / "unit-proof.json").write_text(
         json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8",
@@ -354,11 +359,10 @@ def main() -> int:
     verify_sources(ROOT, manifest["sources"])
     cov.save()
     coverage_path = args.output_dir / "coverage.json"
-    write_line_coverage(cov, coverage_path, coverage.__version__, profile=manifest["profile"])
+    raw = build_line_coverage(cov, coverage.__version__, profile=manifest["profile"])
     if args.development_root is not None:
-        from promotion_development_map import build_mapping, project_coverage
+        from promotion_development_map import build_mapping, validate_projection
 
-        raw = cast(dict[str, Any], decode_json(coverage_path.read_bytes()))
         raw["meta"]["profile"] = manifest["profile"]
         origins = {name: manifest["composition"]["origins"][name] for name in raw["files"]}
         mapping = build_mapping(
@@ -366,11 +370,10 @@ def main() -> int:
             sources={name: development[name] for name in set(origins.values())},
             candidate_sources={name: candidate[name] for name in origins}, origins=origins,
         )
-        project_coverage(raw, mapping)
+        validate_projection(raw, mapping)
         raw["development_mapping"] = mapping
-        coverage_path.write_text(
-            json.dumps(raw, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8",
-        )
+    coverage_bytes = (json.dumps(raw, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    coverage_path.write_bytes(coverage_bytes)
     measured = {
         Path(name).resolve().relative_to(ROOT).as_posix() for name in cov.get_data().measured_files()
     }
@@ -399,7 +402,7 @@ def main() -> int:
         "manifest_sha256": manifest_digest(manifest), "elapsed_seconds": elapsed,
         "collected": run.collected, "reports": run.reports, "effects": run.effects,
         "imported_sources": sorted(imported), "coverage_file": coverage_path.name,
-        "coverage_sha256": hashlib.sha256(coverage_path.read_bytes()).hexdigest(),
+        "coverage_sha256": hashlib.sha256(coverage_bytes).hexdigest(),
     }
     (args.output_dir / "unit-proof.json").write_text(
         json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8",
