@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 from typing import Any
 
 from agent_procutil import no_window_kwargs
@@ -21,8 +20,9 @@ MODES = [None, "", "command", "resident", "RESIDENT", "both"]
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("proven", [False, True])
+@pytest.mark.parametrize("native_transport", [False, True], ids=["portable", "windows"])
 def test_cached_command_entry_selects_only_command_policy(
-    mode: str | None, proven: bool,
+    mode: str | None, proven: bool, native_transport: bool,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     spec = importlib.util.spec_from_file_location("selection_client", PLUGIN / "scripts" / "hook_client.py")
@@ -39,12 +39,13 @@ def test_cached_command_entry_selects_only_command_policy(
         calls.append((args, kwargs))
         return {}
 
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.setattr(client, "_native_tool_transport", lambda: native_transport)
     monkeypatch.setattr(client, "_managed_session_admitted", lambda payload: True)
     selection = client._load_sibling("hook_resident_selection.py")
+    killswitch = client._load_sibling("pretool_killswitch.py")
     monkeypatch.setattr(selection, "proven", lambda kind, raw: proven)
-    monkeypatch.setattr(client, "_load_sibling", lambda name:
-                        selection if name == "hook_resident_selection.py"
-                        else SimpleNamespace(is_active=lambda: False))
+    monkeypatch.setattr(killswitch, "is_active", lambda: False)
     monkeypatch.setattr(client, "decide", decide)
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
     assert client.main(["preToolUse"]) == 0
