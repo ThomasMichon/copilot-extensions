@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: approved, revision 3.8. The open questions in section 18 are
+Status: approved, revision 3.10. The open questions in section 18 are
 decided. Revision history and the design-review findings are in
 Appendix A.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
@@ -547,11 +547,21 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 2. Stop accepting connections, and start one shutdown deadline of 20 s.
    Steps 3 and 4 both run under it. Nothing in them waits without a bound,
    so a copilot that never finishes exiting cannot keep shutdown from
-   reaching the deadline.
+   reaching the deadline. New connections are refused, and an `attach`
+   handshake that completes after this point is closed. An attached front,
+   including one that sent an in-band `TERMINATE`, stays connected to
+   receive copilot's final frames, and a `terminate` handshake already in
+   progress is still answered with `X`.
 3. Terminate copilot with the existing `_terminate_child`. Except under the
    `cli` lifetime policy (which awaits the child's own `terminate()`), that
-   is an immediate SIGKILL tree walk with no SIGTERM grace period; adding
-   one is out of scope. Under the `cli` policy, `terminate()` is awaited
+   is an immediate SIGKILL of copilot through its retained asyncio process
+   object, with no SIGTERM grace period; adding one is out of scope. The
+   process object polls copilot's PID first and skips the signal once
+   copilot has exited or been reaped. A v2 Host never takes the `/proc`
+   descendant census that a v1 Host's tree kill signals, because a
+   descendant reaped after the census can have its PID reused by an
+   unrelated process before the signal arrives. Descendants are left to the
+   drain in step 4. Under the `cli` policy, `terminate()` is awaited
    only for the remaining budget. Then wait for copilot through the asyncio
    process's `wait()`, also bounded by the remaining budget (a timeout
    abandons a shielded wait without disturbing the process's own
@@ -559,11 +569,24 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 4. Drain descendants concurrently with that wait. Repeatedly, until the
    deadline:
    - list the Host's direct children from every task's
-     `/proc/self/task/<tid>/children`, falling back to a `/proc` scan for
-     `ppid == self` when that file is unavailable, and exclude the
-     asyncio-owned copilot PID until its `wait()` has completed;
+     `/proc/self/task/<tid>/children`, and exclude the asyncio-owned
+     copilot PID until its `wait()` has completed. Any doubt about that
+     listing (an unreadable, missing or malformed file, or a task set that
+     changed while it was read) falls back to a `/proc` scan for
+     `ppid == self`. In the scan only an entry that has disappeared is
+     skipped; an entry that cannot be read or parsed makes the listing
+     fail, which counts as described below. The scan also fails when
+     `/proc/self/mountinfo` cannot be read or parsed, or shows a `/proc`
+     mount with any `hidepid` other than `0`/`off`, because hidden
+     entries would look absent;
    - SIGKILL each listed child and reap it with `waitpid(pid, WNOHANG)`.
-     The Host never calls `waitpid(-1)`;
+     The Host never calls `waitpid(-1)`. A listed child is the Host's own
+     and stays unreaped until the drain or the periodic reaper reaps it, so
+     its PID cannot be reassigned before the signal. Listing, signalling
+     and reaping in one pass do not yield to the event loop, and the
+     periodic reaper runs on that loop. Asyncio's child watcher waits only
+     for copilot's PID, which the listing excludes until copilot's `wait()`
+     has completed;
    - a periodic reaper also reaps inherited zombie children by PID;
    - after the last reap, list again.
 
@@ -581,6 +604,18 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 7. Exit without waiting for an unfinished copilot wait. The kernel
    re-parents a copilot that is still present, and because the drain was
    `incomplete` the claim and registration stay in place.
+
+The Host closes only after the routine has ended, every owed `X` has been
+written or abandoned, and the reader has relayed copilot's final output.
+The reader forwards copilot's last frames to an attached front and then
+its exit code and terminal liveness. A front that is slow to read holds
+the close until the shutdown deadline, not beyond it, and the exit relay
+ends by the deadline plus the 2 s `X` bound.
+
+A Host that is not a child subreaper cannot list the descendants it would
+have inherited, so its drain counts one remaining process for that and is
+never `complete`; a failed child listing counts the same way. `--launch-v2`
+refuses to start a Host that cannot become a subreaper.
 
 The shutdown deadline (20 s) plus the `X` write bound (2 s) stays below the
 existing owner-stop bound (`_OWNER_STOP_BOUND_S = 30.0` in
@@ -1334,3 +1369,26 @@ declined.
 | 3.6 | Launch admission no longer treats an unreadable foreign entry as absent. | A.7 |
 | 3.7 | Session dirs on network filesystems are refused. | A.8 |
 | 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |
+| 3.9 | F1b implementation notes. | A.11 |
+| 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error or a `/proc` that may hide PIDs; a v2 Host never signals descendants from a `/proc` census. | A.12 |
+
+### A.11 Revision 3.9: F1b implementation
+
+| # | Change | Sections |
+|---|---|---|
+| 11-1 | Stopping accepting closes the listener, so a new connection is refused rather than accepted and dropped. An attached front stays connected for copilot's final frames and terminal liveness, an `attach` handshake completed after shutdown started is closed, and a `terminate` handshake is still answered with `X`. | 7.1 |
+| 11-2 | A connection holds the shutdown open from before its handshake until its `X` is written or abandoned, so the Host cannot close under an `X` it owes. The listener is closed when shutdown starts, so every hold began earlier and its handshake ends within the 5 s pre-authentication deadline. The routine's 20 s deadline plus the 2 s `X` bound still bounds the whole stop. | 7.1 |
+| 11-3 | Draining starts once copilot's termination step has returned, or at the deadline, and then runs alongside copilot's `wait()`. Under the `cli` policy, copilot's own `terminate()` therefore runs without its descendants being killed underneath it. | 7.1 |
+| 11-4 | A Host that is not a child subreaper, or whose child listing fails, counts one remaining process for what it cannot verify and never reports `complete`. A drain-complete step that raises also turns the result into `incomplete` with the files left in place. | 7.1 |
+| 11-5 | When copilot exits on its own, shutdown starts at its stdout end-of-file. Its exit code and terminal liveness reach an attached front only if its `wait()` completes before the routine ends, and that relay has the same 2 s bound as `X`. A periodic reaper (every 5 s) reaps exited children by PID and starts shutdown if copilot exited without its stdout closing. It excludes copilot's PID and assumes copilot is the Host's only asyncio-owned child process. | 7.1 |
+| 11-6 | Owner stop (`SIGTERM`) on a v2 Host runs the shutdown routine instead of the process-group kill and waits for any owed `X` before closing. The existing exit bound stays armed. An in-band `TERMINATE` frame from an attached v2 front starts the same routine, and once shutdown has started no front-loss reap decision is taken. | 7.1 |
+
+### A.12 Revision 3.10: F1b review fixes
+
+| # | Change | Sections |
+|---|---|---|
+| 12-1 | An in-band `TERMINATE` from an attached v2 front starts the shutdown routine and keeps that front connected, under every lifetime policy, so it receives copilot's final frames and terminal liveness. The `legacy` policy's disconnect after an in-band `TERMINATE` applies only to v1 Hosts. | 7.1 |
+| 12-2 | The Host's close also waits for the reader to relay copilot's final output. A front that stops reading holds it only until the shutdown deadline, and the exit relay ends by the deadline plus the `X` bound, so the 8 s margin below the owner-stop bound is unchanged. Where the Host cannot verify a subreaper drain, a descendant that keeps copilot's stdout open can hold the close until the deadline; `--launch-v2` refuses to start a Host that cannot become a subreaper. | 7.1 |
+| 12-3 | A child listing never treats a read error as an absent process. A per-task `children` file that cannot be read or parsed, or a task set that changes while it is read, falls back to the `/proc` scan. In the scan only a disappeared entry is skipped, and any other read or parse failure fails the listing, which keeps the drain `incomplete`. The scan runs only when the per-task files are unusable. | 7.1 |
+| 12-4 | A v2 Host's termination step kills copilot only through its retained process object and never takes the `/proc` descendant census that a v1 Host's tree kill signals, so a descendant PID reused after the census cannot receive SIGKILL. The subreaper drain kills descendants instead, by the PIDs of the Host's own unreaped children. The v1 tree kill is unchanged. | 7.1 |
+| 12-5 | The fallback scan reads `/proc/self/mountinfo` first and fails, keeping the drain `incomplete`, when it cannot be read or parsed or when a `/proc` mount has any `hidepid` other than `0`/`off`. From `hidepid=2` (and `invisible`, `ptraceable` or `noaccess`) other users' entries are absent rather than unreadable, so a re-parented setuid descendant could otherwise look gone. The per-task `children` files list every child regardless of its user and are unchanged. | 7.1 |
