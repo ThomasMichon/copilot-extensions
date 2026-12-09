@@ -339,12 +339,12 @@ class _HostedTransportMixin:
 
         manager = cast("SessionManager", self)
         await _settle_unsettled(manager, session.session_id)
-        await asyncio.to_thread(hosted_cleanup_pending.require_settled, session.session_id)
+        await hosted_cleanup_pending.require_settled_async(session.session_id)
         # A strict fresh read: another writer's committed ``retiring`` marker
         # must not hide behind this process's cache, and unreadable storage
         # refuses (``LaunchFencePendingError``) instead of reading as none.
-        # Off the loop: the read waits on the cross-process index lock.
-        previous = await asyncio.to_thread(manager._admitted_record, session.session_id)
+        # On the index writer: the read waits on the cross-process index lock.
+        previous = await manager._admitted_record_off_loop(session.session_id)
         if previous is not None and is_retiring(previous):
             # A committed reap whose exit is not yet confirmed: a launch now
             # would run a second agent beside the stopping one.

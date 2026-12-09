@@ -185,6 +185,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     if manager is not None:
                         await settled_thread_call(close_consumer_telemetry, manager)
                 finally:
-                    db = getattr(app.state, "db", None)
-                    if db is not None:
-                        await close_database(db)
+                    try:
+                        from .session_host.index_writer import shutdown_index_writer
+
+                        # Index and ledger jobs still queued after the drain
+                        # are refused; the one running commits first.
+                        await settled_thread_call(
+                            shutdown_index_writer, asyncio.get_running_loop(),
+                        )
+                    finally:
+                        db = getattr(app.state, "db", None)
+                        if db is not None:
+                            await close_database(db)
