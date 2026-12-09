@@ -391,12 +391,21 @@ def test_disjoint_temporary_fast_path_preserves_symlink_rename_git_and_read_boun
     assert "pytest:test_d0" in run._symlink_buckets
     assert run._global_temp_symlink is False
 
-    # Dot segments and repeated separators must fall back to canonical resolution (never bypass tainted buckets).
+    # Dot segments and repeated/mixed separators must fall back to canonical resolution.
     sep = os.sep
+    assert run._temp_bucket(os.path.normcase(f"{temporary}{sep}pytest{sep}")) is None
     assert run._fast_in_temp(f"{temporary}{sep}pytest{sep}.{sep}test_a0{sep}link{sep}config") is False
     assert run._fast_in_temp(f"{temporary}{sep}pytest{sep}{sep}test_a0{sep}link{sep}config") is False
     assert run._fast_in_temp(f"{temporary}/pytest/./test_a0/link/config") is False
     assert run._fast_in_temp(f"{temporary}/pytest//test_a0/link/config") is False
+    if sys.platform == "win32":
+        assert run._fast_in_temp(f"{temporary}\\pytest\\/test_a0\\link\\config") is False
+        assert run._fast_in_temp(f"{temporary}\\pytest/\\test_a0\\link\\config") is False
+
+    # Renaming the parent pytest/ directory propagates descendant symlink taint conservatively.
+    run.audit("os.rename", (f"{temporary}{sep}pytest{sep}", str(temporary / "moved"), -1, -1))
+    assert run._global_temp_symlink is True
+    assert run._fast_in_temp(str(temporary / "moved" / "test_a0" / "file.txt")) is False
 
     # Non-canonical spelling traversing temporary storage must never enter _verified_root_reads.
     noncanonical_admitted = str(bucket_a / ".." / ".." / ".." / "repo" / "module.py")

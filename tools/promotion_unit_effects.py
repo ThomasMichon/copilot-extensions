@@ -134,8 +134,11 @@ class UnitRun(CoveragePlugin):
     def _temp_bucket(self, norm: str) -> str | None:
         if norm.startswith(self._pytest_norm_prefix):
             rest = norm[len(self._pytest_norm_prefix):]
+            if not rest:
+                return None
             sep_index = rest.find(os.sep)
-            return "pytest:" + (rest[:sep_index] if sep_index != -1 else rest)
+            bucket = rest[:sep_index] if sep_index != -1 else rest
+            return f"pytest:{bucket}" if bucket else None
         if norm.startswith(self._temp_norm_prefix):
             rest = norm[len(self._temp_norm_prefix):]
             sep_index = rest.find(os.sep)
@@ -144,20 +147,25 @@ class UnitRun(CoveragePlugin):
         return None
 
     def _fast_in_temp(self, name: str) -> bool:
+        if not self._temp_disjoint or self._global_temp_symlink:
+            return False
+        candidate = name.replace("/", "\\") if self._is_win else name
+        sep = os.sep
         if (
-            not self._temp_disjoint or self._global_temp_symlink
-            or ".." in name or "//" in name or "/./" in name or name.endswith("/.")
-            or (self._is_win and ("\\\\" in name or "\\.\\" in name or "\\./" in name or "/.\\" in name or name.endswith("\\.")))
+            ".." in candidate
+            or (sep + sep) in candidate
+            or (sep + "." + sep) in candidate
+            or candidate.endswith(sep + ".")
         ):
             return False
-        if name.startswith(self._temp_raw_prefix):
+        if candidate.startswith(self._temp_raw_prefix):
             if not self._symlink_buckets:
                 return True
-            norm = os.path.normcase(name) if self._is_win else name
+            norm = os.path.normcase(candidate) if self._is_win else candidate
             bucket = self._temp_bucket(norm)
             return bucket is not None and bucket not in self._symlink_buckets
         if self._is_win:
-            norm = os.path.normcase(name.replace("/", "\\"))
+            norm = os.path.normcase(candidate)
             if norm.startswith(self._temp_norm_prefix):
                 if not self._symlink_buckets:
                     return True
