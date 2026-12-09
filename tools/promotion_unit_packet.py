@@ -14,6 +14,7 @@ import math
 import os
 import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 from promotion_unit_contract import (
     CANDIDATE_PROFILE, MAX_UNIT_EVIDENCE_FILE_BYTES, UnitEvidenceError, admit_manifest, bounded_bytes, decode_json, manifest_digest,
@@ -39,7 +40,7 @@ def _canonical_path(value: object) -> str:
     return path
 
 
-def _manifest(value: object, *, allow_windows_native: bool = False) -> dict:
+def _manifest(value: object, *, allow_windows_native: bool = False) -> dict[str, Any]:
     data = admit_manifest(value, allow_windows_native=allow_windows_native)
     for path in (*data["sources"], *data["coverage_targets"]):
         _canonical_path(path)
@@ -50,7 +51,7 @@ def _manifest(value: object, *, allow_windows_native: bool = False) -> dict:
     return data
 
 
-def _read_file(directory: Path, name: str) -> tuple[bytes, dict]:
+def _read_file(directory: Path, name: str) -> tuple[bytes, dict[str, Any]]:
     path = directory / name
     try:
         before = path.lstat()
@@ -100,7 +101,7 @@ def _lines(value: object, label: str) -> set[int]:
     return set(value)
 
 
-def _verify_coverage(coverage: dict, manifest: dict) -> None:
+def _verify_coverage(coverage: dict[str, Any], manifest: dict[str, Any]) -> None:
     if any(not isinstance(coverage.get(key), dict) for key in ("meta", "files", "totals")):
         raise UnitEvidenceError("coverage must contain meta, files and totals objects")
     files = coverage["files"]
@@ -116,7 +117,7 @@ def _verify_coverage(coverage: dict, manifest: dict) -> None:
         raise UnitEvidenceError("coverage files differ from the exact admitted production targets")
     valid_contexts = {""} | {f"{node}|{phase}" for node in manifest["nodes"] for phase in _PHASES}
     calls = {f"{node}|call": node for node in manifest["nodes"]}
-    observed_calls = set()
+    observed_calls: set[str] = set()
     for name, record in files.items():
         _canonical_path(name)
         if not isinstance(record, dict) or any(
@@ -140,20 +141,20 @@ def _verify_coverage(coverage: dict, manifest: dict) -> None:
         if contextual_lines != {str(line) for line in executed}:
             raise UnitEvidenceError("coverage contexts and executed lines disagree")
     if observed_calls != set(manifest["nodes"]):
-        missing = sorted(set(manifest["nodes"]) - observed_calls)
-        details = "; ".join(node[:512] + ("..." if len(node) > 512 else "") for node in missing[:20])
+        missing_nodes = sorted(set(manifest["nodes"]) - observed_calls)
+        details = "; ".join(node[:512] + ("..." if len(node) > 512 else "") for node in missing_nodes[:20])
         raise UnitEvidenceError(
             "every admitted unit must contribute production call coverage; "
-            f"missing={len(missing)}; nodes=[{details}]; omitted={max(0, len(missing) - 20)}"
+            f"missing={len(missing_nodes)}; nodes=[{details}]; omitted={max(0, len(missing_nodes) - 20)}"
         )
 
 
 def verify_packet(
-    directory: Path, *, expected_source_sha: str, expected_manifest: dict,
+    directory: Path, *, expected_source_sha: str, expected_manifest: dict[str, Any],
     source_root: Path | None = None,
     development_root: Path | None = None,
     allow_windows_native: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Verify a packet against caller-owned source and manifest expectations."""
     if not isinstance(directory, Path) or (source_root is not None and not isinstance(source_root, Path)):
         raise UnitEvidenceError("packet directory and optional source root must be Paths")

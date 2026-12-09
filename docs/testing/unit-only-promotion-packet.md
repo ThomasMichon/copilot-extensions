@@ -963,8 +963,9 @@ and disables further context queries as soon as the test frame enters `|call`
 querying post-call pytest frames. When synthetic temporary storage is disjoint
 from the checkout, the effect audit fast-paths clean paths inside per-test
 temporary subtrees (falling back to full canonical resolution for any subtree
-that receives a symlink, any `..`/`.git`/`.pyc` path, or any non-temporary path)
-and caches already-admitted immutable checkout reads. Candidate coverage
+that receives a symlink, hard link, or tainted rename, any `.`/`..`/repeated-separator/
+`.git`/`.pyc` path, or any non-temporary path) and caches already-admitted
+immutable canonical checkout reads. Candidate coverage
 correspondence is validated in place (`validate_projection`) without deep-copying
 raw coverage when no explicit `development_projection` is attached, and
 `coverage.json` is serialized and hashed once.

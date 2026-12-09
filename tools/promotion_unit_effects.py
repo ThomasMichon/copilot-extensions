@@ -118,7 +118,10 @@ class UnitRun(CoveragePlugin):
         self._os_open = os.open
         self._open_state = _OpenPaths()
         self._is_win = sys.platform == "win32"
-        self._temp_disjoint = not self.temporary.is_relative_to(self.root)
+        self._temp_disjoint = (
+            not self.temporary.is_relative_to(self.root)
+            and not self.root.is_relative_to(self.temporary)
+        )
         temp_str = str(self.temporary)
         temp_norm = os.path.normcase(temp_str)
         self._temp_raw_prefix = temp_str if temp_str.endswith(os.sep) else temp_str + os.sep
@@ -141,7 +144,11 @@ class UnitRun(CoveragePlugin):
         return None
 
     def _fast_in_temp(self, name: str) -> bool:
-        if not self._temp_disjoint or self._global_temp_symlink or ".." in name:
+        if (
+            not self._temp_disjoint or self._global_temp_symlink
+            or ".." in name or "//" in name or "/./" in name or name.endswith("/.")
+            or (self._is_win and ("\\\\" in name or "\\.\\" in name or "\\./" in name or "/.\\" in name or name.endswith("\\.")))
+        ):
             return False
         if name.startswith(self._temp_raw_prefix):
             if not self._symlink_buckets:
@@ -300,7 +307,7 @@ class UnitRun(CoveragePlugin):
                         self.opened_sources.add(relative)
                 if (
                     self._temp_disjoint and not self._open_paths and not writing and not is_pyc
-                    and is_file and isinstance(mode, str) and os.path.isabs(name)
+                    and is_file and isinstance(mode, str) and name == str(path)
                 ):
                     self._verified_root_reads.add(name)
             return
@@ -340,8 +347,7 @@ class UnitRun(CoveragePlugin):
                 destination = self.mutation_path(args[1], args[3] if len(args) > 3 else None)
             if not all(canonical_path(path).is_relative_to(self.temporary) for path in (source, destination)):
                 self.refuse("filesystem indirection outside synthetic temporary storage")
-            if event == "os.symlink":
-                self._mark_temp_symlink(destination)
+            self._mark_temp_symlink(destination)
             return
         if event.startswith(_REFUSED_PREFIXES) or event in _REFUSED_EXACT:
             self.refuse(event)

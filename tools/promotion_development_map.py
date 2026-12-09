@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable
 import copy
 import hashlib
 import json
 import re
+from typing import Any
 import unicodedata
 
 SCHEMA = "copilot-extensions.promotion-development-map"
@@ -19,7 +21,7 @@ def _hash(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _digest(value: dict) -> str:
+def _digest(value: dict[str, Any]) -> str:
     return _hash(json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
     ).encode("utf-8"))
@@ -54,8 +56,8 @@ def _inventory(value: object) -> dict[str, bytes]:
     return value
 
 
-def _aliases(paths) -> None:
-    seen = {}
+def _aliases(paths: Iterable[str]) -> None:
+    seen: dict[str, str] = {}
     for path in paths:
         key = path.casefold()
         if key in seen and seen[key] != path:
@@ -75,11 +77,11 @@ def _version_lines(original: bytes, candidate: bytes) -> set[int] | None:
     except (SyntaxError, UnicodeError, ValueError):
         return None
 
-    def normalize(tree, lines):
-        recognized = {}
+    def normalize(tree: ast.AST, lines: list[bytes]) -> dict[int, tuple[str, bytes, bytes]]:
+        recognized: dict[int, tuple[str, bytes, bytes]] = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                target = node.targets[0]
+                target: ast.AST = node.targets[0]
             elif isinstance(node, ast.AnnAssign):
                 target = node.target
             else:
@@ -119,7 +121,7 @@ def _version_lines(original: bytes, candidate: bytes) -> set[int] | None:
 def build_mapping(
     *, dev_sha: str, candidate_tree: str, sources: dict[str, bytes],
     candidate_sources: dict[str, bytes], origins: dict[str, str],
-) -> dict:
+) -> dict[str, Any]:
     """Build canonical, per-copy correspondence from explicitly admitted bytes."""
     _identity(dev_sha)
     _identity(candidate_tree)
@@ -133,34 +135,36 @@ def build_mapping(
         if path not in candidate_sources or origin not in sources:
             raise ValueError("untrusted origin outside admitted inventories")
     _aliases([*sources, *candidate_sources, *origins.values()])
-    files = {}
+    files: dict[str, dict[str, Any]] = {}
     for path, content in sorted(candidate_sources.items()):
-        origin = origins.get(path, path if path in sources else None)
-        original = sources.get(origin) if origin is not None else None
+        mapped_origin: str | None = origins.get(path, path if path in sources else None)
+        original = sources.get(mapped_origin) if mapped_origin is not None else None
         count = len(content.splitlines(keepends=True))
-        changed = None
+        changed: set[int] | None = None
         kind = "unmapped"
-        reason = "missing-origin" if original is None else "unsupported-transform"
+        reason: str | None = "missing-origin" if original is None else "unsupported-transform"
         if original == content:
             kind, reason = "exact-copy", None
-        elif origin == path:
+        elif mapped_origin == path and original is not None:
             changed = _version_lines(original, content)
             if changed is not None:
                 kind, reason = "known-version-stamp", None
-        lines = {}
-        unmapped = {}
+        lines: dict[str, int] = {}
+        unmapped: dict[str, str | None] = {}
         for number in range(1, count + 1):
-            if kind == "exact-copy" or (kind == "known-version-stamp" and number not in changed):
+            if kind == "exact-copy" or (
+                kind == "known-version-stamp" and changed is not None and number not in changed
+            ):
                 lines[str(number)] = number
             else:
                 unmapped[str(number)] = "changed-version-statement" if kind == "known-version-stamp" else reason
         files[path] = {
-            "origin": origin, "candidate_sha256": _hash(content),
+            "origin": mapped_origin, "candidate_sha256": _hash(content),
             "source_sha256": _hash(original) if original is not None else None,
             "transform": {"kind": kind, "version": VERSION},
             "lines": lines, "unmapped": unmapped, "unmapped_reason": reason,
         }
-    result = {
+    result: dict[str, Any] = {
         "schema": SCHEMA, "version": VERSION, "dev_sha": dev_sha,
         "candidate_tree": candidate_tree,
         "sources": {p: _hash(b) for p, b in sorted(sources.items())},
@@ -172,8 +176,9 @@ def build_mapping(
 
 
 def verify_mapping(
-    mapping, *, dev_sha, candidate_tree, sources, candidate_sources, origins,
-) -> dict:
+    mapping: Any, *, dev_sha: str, candidate_tree: str, sources: dict[str, bytes],
+    candidate_sources: dict[str, bytes], origins: dict[str, str],
+) -> dict[str, Any]:
     """Recompute every correspondence; a supplied digest alone is not provenance."""
     expected = build_mapping(
         dev_sha=dev_sha, candidate_tree=candidate_tree, sources=sources,
@@ -189,7 +194,7 @@ def verify_mapping(
     return expected
 
 
-def _admit_mapping(mapping: dict) -> None:
+def _admit_mapping(mapping: dict[str, Any]) -> None:
     """Check portable structure; callers still verify against authoritative bytes."""
     if type(mapping) is not dict:
         raise ValueError("invalid mapping")
@@ -249,10 +254,10 @@ def _admit_mapping(mapping: dict) -> None:
         raise ValueError("mapping digest mismatch")
 
 
-def _extract_raw_coverage(raw: dict) -> dict[str, dict[str, list[str]]]:
+def _extract_raw_coverage(raw: dict[str, Any]) -> dict[str, Any]:
     if type(raw) is not dict or ("files" in raw) == ("coverage" in raw):
         raise ValueError("raw coverage must contain exactly one supported coverage shape")
-    coverage = raw.get("coverage")
+    coverage: Any = raw.get("coverage")
     if "files" in raw:
         if type(raw["files"]) is not dict:
             raise ValueError("raw files must be a dictionary")
@@ -267,7 +272,7 @@ def _extract_raw_coverage(raw: dict) -> dict[str, dict[str, list[str]]]:
                 raise ValueError("invalid executed lines")
             if len(executed) != len(set(executed)) or type(contexts) is not dict:
                 raise ValueError("invalid promotion line contexts")
-            lines = {str(n): [] for n in executed}
+            lines: dict[str, Any] = {str(n): [] for n in executed}
             if any(not isinstance(n, str) or n not in lines for n in contexts):
                 raise ValueError("context outside executed lines")
             lines.update(contexts)
@@ -279,7 +284,7 @@ def _extract_raw_coverage(raw: dict) -> dict[str, dict[str, list[str]]]:
     return coverage
 
 
-def validate_projection(raw: dict, mapping: dict) -> None:
+def validate_projection(raw: dict[str, Any], mapping: dict[str, Any]) -> None:
     """Validate that raw coverage conforms to mapping without copying raw hits."""
     _admit_mapping(mapping)
     coverage = _extract_raw_coverage(raw)
@@ -300,7 +305,7 @@ def validate_projection(raw: dict, mapping: dict) -> None:
                 raise ValueError("raw line outside candidate contents")
 
 
-def project_coverage(raw: dict, mapping: dict) -> dict:
+def project_coverage(raw: dict[str, Any], mapping: dict[str, Any]) -> dict[str, Any]:
     """Project promotion ``files`` or legacy ``coverage`` without changing raw evidence.
 
     ``verify_mapping`` must first bind the map to authoritative inventories.
@@ -309,7 +314,8 @@ def project_coverage(raw: dict, mapping: dict) -> dict:
     """
     _admit_mapping(mapping)
     coverage = _extract_raw_coverage(raw)
-    copies, development = {}, {}
+    copies: dict[str, dict[str, Any]] = {}
+    development: dict[str, dict[str, set[str]]] = {}
     for path, hits in sorted(coverage.items()):
         _path(path)
         if path not in mapping["files"] or type(hits) is not dict:

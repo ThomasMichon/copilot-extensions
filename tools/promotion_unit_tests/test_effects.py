@@ -385,13 +385,32 @@ def test_disjoint_temporary_fast_path_preserves_symlink_rename_git_and_read_boun
     assert "pytest:test_b0" in run._symlink_buckets
     assert run._global_temp_symlink is False
 
-    # Verified read-only root files cache after admission; writes and unadmitted reads stay refused.
-    run.audit("open", (str(admitted), "r", 0))
+    # Hard-linking into another bucket conservatively taints the destination bucket as well.
+    bucket_d = temporary / "pytest" / "test_d0"
+    run.audit("os.link", (str(bucket_a / "link"), str(bucket_d / "copied_link"), -1, -1))
+    assert "pytest:test_d0" in run._symlink_buckets
+    assert run._global_temp_symlink is False
+
+    # Dot segments and repeated separators must fall back to canonical resolution (never bypass tainted buckets).
+    sep = os.sep
+    assert run._fast_in_temp(f"{temporary}{sep}pytest{sep}.{sep}test_a0{sep}link{sep}config") is False
+    assert run._fast_in_temp(f"{temporary}{sep}pytest{sep}{sep}test_a0{sep}link{sep}config") is False
+    assert run._fast_in_temp(f"{temporary}/pytest/./test_a0/link/config") is False
+    assert run._fast_in_temp(f"{temporary}/pytest//test_a0/link/config") is False
+
+    # Non-canonical spelling traversing temporary storage must never enter _verified_root_reads.
+    noncanonical_admitted = str(bucket_a / ".." / ".." / ".." / "repo" / "module.py")
+    run.audit("open", (noncanonical_admitted, "r", 0))
     assert "module.py" in run.opened_files and "module.py" in run.opened_sources
-    assert str(admitted) in run._verified_root_reads
-    run.audit("open", (str(admitted), "r", 0))
+    assert noncanonical_admitted not in run._verified_root_reads
+
+    # Verified read-only canonical root files cache after admission; writes and unadmitted reads stay refused.
+    canonical_admitted = str(admitted.resolve())
+    run.audit("open", (canonical_admitted, "r", 0))
+    assert canonical_admitted in run._verified_root_reads
+    run.audit("open", (canonical_admitted, "r", 0))
     with pytest.raises(UnitEvidenceError, match="write outside"):
-        run.audit("open", (str(admitted), "w", 0))
+        run.audit("open", (canonical_admitted, "w", 0))
     with pytest.raises(UnitEvidenceError, match="unadmitted source"):
-        run.audit("open", (str(unadmitted), "r", 0))
+        run.audit("open", (str(unadmitted.resolve()), "r", 0))
 
