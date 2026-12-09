@@ -240,7 +240,9 @@ class SessionOwner:
         # Also set when a region is cancelled: a step that outlives the cancellation
         # (asyncio.wait_for can absorb one) must not enter another region.
         running.sweep_pending = True
-        if running.regions:
+        # Cancel once: a later sweeping command must not interrupt the cleanup the
+        # first cancellation started inside the region.
+        if running.regions and not running.preempted:
             running.preempted = True
             running.task.cancel(STOPPING)
 

@@ -352,6 +352,42 @@ async def test_a_preempted_step_that_absorbs_the_cancellation_is_still_stopping(
 
 
 @pytest.mark.asyncio
+async def test_a_second_sweeping_command_does_not_interrupt_the_cleanup() -> None:
+    entered, cleaning, gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    trace: list[str] = []
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        with owner.preemptible():
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await gate.wait()  # cleanup still inside the region
+                trace.append("cleaned")
+                raise
+
+    script = Script(submit=submit)
+    owner = SessionOwner("s", step=script)
+    owner.start()
+    running = owner.enqueue(Command(K.SUBMIT))
+    await entered.wait()
+    owner.enqueue(Command(K.STOP))
+    await cleaning.wait()
+    owner.enqueue(Command(K.END))
+    owner.enqueue(Command(K.SHUTDOWN))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert script.kinds() == ["submit"]
+    gate.set()
+
+    with pytest.raises(CommandRefused, match=STOPPING):
+        await reply_of(running)
+    assert trace == ["cleaned"]
+    await asyncio.wait_for(task_of(owner), 5)
+
+
+@pytest.mark.asyncio
 async def test_interrupt_does_not_preempt() -> None:
     entered = asyncio.Event()
     gate = asyncio.Event()
