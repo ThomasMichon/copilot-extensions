@@ -25,6 +25,11 @@ inspection results and attachment traffic. Integrity of the stream after the
 handshake relies on the transport protecting the whole path to the Host: an
 ssh forward to the far side's loopback, plus the Linux peer-uid filter that
 closes connections from other far-side users.
+
+A ``terminate`` connection ends with ``X``, the one frame after the
+handshake that carries its own MAC. ``mac_t`` binds the drain status and the
+remaining count to both nonces of that connection, so a relay can withhold
+``X`` but cannot forge it or replay one from another connection.
 """
 
 from __future__ import annotations
@@ -47,11 +52,13 @@ MAC_BYTES = 32
 MAX_PREAUTH_FRAME = 512
 PREAUTH_DEADLINE_S = 5.0
 MAX_PREAUTH = 8
-PURPOSES = frozenset({"inspect", "attach"})
+PURPOSES = frozenset({"inspect", "attach", "terminate"})
+TERM_STATUSES = frozenset({"complete", "incomplete"})
 
 _LEN = struct.Struct(">I")
 _HOST_LABEL = b"cdh/v2/host"
 _CLIENT_LABEL = b"cdh/v2/client"
+_TERM_LABEL = b"cdh/v2/term"
 _HEX = frozenset(b"0123456789abcdef")
 
 
@@ -189,7 +196,7 @@ def op_args(purpose: str, last_acked: int | None) -> bytes:
         if type(last_acked) is not int or not 0 <= last_acked < 2**64:
             raise ValueError("attach needs a last-acked cursor")
         return str(last_acked).encode("ascii")
-    if purpose == "inspect" and last_acked is None:
+    if purpose in ("inspect", "terminate") and last_acked is None:
         return b""
     raise ValueError("unsupported purpose or arguments")
 
@@ -220,6 +227,16 @@ def client_mac(
 ) -> bytes:
     data = encode_fields(
         _CLIENT_LABEL, VERSION, c1, c2, auth.sid, auth.launch_id, port, purpose, args,
+    )
+    return hmac.new(auth.key, data, hashlib.sha256).digest()
+
+
+def term_mac(
+    auth: HostAuth, c1: bytes, c2: bytes, port: int, status: str, remaining: int,
+) -> bytes:
+    data = encode_fields(
+        _TERM_LABEL, VERSION, c1, c2, auth.sid, auth.launch_id, port, status,
+        remaining,
     )
     return hmac.new(auth.key, data, hashlib.sha256).digest()
 
@@ -256,6 +273,43 @@ def parse_prove(payload: bytes) -> tuple[str, bytes, bytes]:
     return _purpose(purpose), args, _nonce(mac_c, MAC_BYTES)
 
 
+def pack_terminated(launch_id: str, status: str, remaining: int, mac_t: bytes) -> bytes:
+    return encode_fields(launch_id, status, remaining, mac_t)
+
+
+def parse_terminated(payload: bytes) -> tuple[str, str, int, bytes]:
+    launch_id, raw_status, raw_remaining, mac_t = decode_fields(payload, 4)
+    try:
+        status = raw_status.decode("ascii")
+    except UnicodeDecodeError:
+        raise proto.ProtocolError("unknown drain status") from None
+    if status not in TERM_STATUSES:
+        raise proto.ProtocolError("unknown drain status")
+    remaining = _decimal(raw_remaining)
+    if (status == "complete") != (remaining == 0):
+        raise proto.ProtocolError("drain status disagrees with remaining count")
+    return _token(launch_id), status, remaining, _nonce(mac_t, MAC_BYTES)
+
+
+@dataclass(frozen=True)
+class HandshakeSession:
+    """What a verified Host-side handshake leaves for the rest of the connection."""
+
+    purpose: str
+    last_acked: int | None
+    c1: bytes = field(repr=False)
+    c2: bytes = field(repr=False)
+    port: int
+
+    def terminated(self, auth: HostAuth, status: str, remaining: int) -> bytes:
+        """The ``X`` payload reporting this drain outcome on this connection."""
+        if status not in TERM_STATUSES or (status == "complete") != (remaining == 0):
+            raise ValueError("inconsistent drain outcome")
+        return pack_terminated(auth.launch_id, status, remaining, term_mac(
+            auth, self.c1, self.c2, self.port, status, remaining,
+        ))
+
+
 async def _read_frame(
     reader: asyncio.StreamReader, expected: proto.MsgType,
 ) -> bytes:
@@ -271,7 +325,16 @@ async def serve_handshake(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     auth: HostAuth, ident: HostIdentity,
 ) -> tuple[str, int | None]:
-    """Host side: run C, R, V and return ``(purpose, last_acked)``.
+    """Host side: run C, R, V and return ``(purpose, last_acked)``."""
+    session = await serve_handshake_session(reader, writer, auth, ident)
+    return session.purpose, session.last_acked
+
+
+async def serve_handshake_session(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    auth: HostAuth, ident: HostIdentity,
+) -> HandshakeSession:
+    """Host side: run C, R, V and return the verified session.
 
     Raises :class:`HandshakeError` or :class:`protocol.ProtocolError` on any
     violation; the caller closes the connection.
@@ -290,7 +353,9 @@ async def serve_handshake(
     expected = client_mac(auth, c1, c2, ident.port, purpose, args)
     if not hmac.compare_digest(expected, mac_c):
         raise HandshakeError("client proof rejected")
-    return purpose, _parse_op_args(purpose, args)
+    return HandshakeSession(
+        purpose, _parse_op_args(purpose, args), c1, c2, ident.port,
+    )
 
 
 async def client_handshake(
@@ -303,6 +368,45 @@ async def client_handshake(
     Nothing that depends on the Host's identity is sent before ``mac_h``
     verifies. Returns the authenticated Host generation.
     """
+    generation, _c1, _c2 = await _client_handshake(
+        reader, writer, auth, expected, purpose=purpose, last_acked=last_acked,
+    )
+    return generation
+
+
+async def client_terminate(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    auth: HostAuth, expected: HostIdentity,
+) -> tuple[str, int]:
+    """Bridge side: ask the Host to shut down and return its verified outcome.
+
+    Returns ``(status, remaining)`` from a MAC-verified ``X``. The Host may
+    take up to its shutdown deadline plus the ``X`` write bound to answer;
+    the caller bounds the wait. A connection that closes without ``X``
+    raises :class:`HandshakeError` and proves nothing.
+    """
+    _generation, c1, c2 = await _client_handshake(
+        reader, writer, auth, expected, purpose="terminate",
+    )
+    message = await proto.read_message(reader, max_bytes=MAX_PREAUTH_FRAME)
+    if message is None:
+        raise HandshakeError("closed before terminal ack")
+    if message[0] is not proto.MsgType.TERMINATED:
+        raise HandshakeError("unexpected frame before terminal ack")
+    launch_id, status, remaining, mac_t = parse_terminated(message[1])
+    if not hmac.compare_digest(launch_id.encode(), auth.launch_id.encode()):
+        raise HandshakeError("unexpected launch id")
+    computed = term_mac(auth, c1, c2, expected.port, status, remaining)
+    if not hmac.compare_digest(computed, mac_t):
+        raise HandshakeError("terminal ack rejected")
+    return status, remaining
+
+
+async def _client_handshake(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    auth: HostAuth, expected: HostIdentity, *, purpose: str,
+    last_acked: int | None = None,
+) -> tuple[str, bytes, bytes]:
     args = op_args(purpose, last_acked)
     c1 = secrets.token_bytes(NONCE_BYTES)
     await proto.write_message(writer, proto.MsgType.CHALLENGE, pack_challenge(purpose, c1))
@@ -319,4 +423,4 @@ async def client_handshake(
     await proto.write_message(writer, proto.MsgType.PROVE, pack_prove(
         purpose, args, client_mac(auth, c1, c2, expected.port, purpose, args),
     ))
-    return generation
+    return generation, c1, c2

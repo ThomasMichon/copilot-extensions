@@ -246,6 +246,16 @@ async def _owner_stop(host: Any, child: Any) -> None:
     # The bound runs until the Host exits, not only through close(): the
     # teardown after it waits on a child that its descendants may outlive.
     _arm_exit_deadline(_OWNER_STOP_BOUND_S)
+    if getattr(host, "v2", False) is True:
+        # The shutdown routine terminates the child and drains the tree
+        # itself, and wait_child() lasts until every owed ``X`` is sent.
+        try:
+            await asyncio.shield(host.shutdown())
+            await host.wait_child()
+            await asyncio.shield(host.close())
+        except Exception:
+            os._exit(_SIGTERM_STATUS)
+        return
     # Never the Host's census-based child reap (its descendant walk signals
     # numeric pids that may have been reused): the group and the retained
     # child object are the whole tree this stop may reach.
