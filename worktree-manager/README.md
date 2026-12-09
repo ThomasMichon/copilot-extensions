@@ -393,7 +393,8 @@ makes those legacy entry points follow it instead:
   for that call. A hook process takes a writer lease
   (`<suite>/footprint-writers/<pid>.<start>`, removed when it exits) for each
   suite it writes, creating the suite when absent, before its first
-  resolution reads the fence, so the drain counts a hook that
+  resolution reads the fence (and before a project lookup looks for a
+  migration at all), so the drain counts a hook that
   resolved a root just before the fence rose until it exits, whatever
   interpreter runs it; a hook that cannot take its lease writes nothing.
   Only that first resolution waits at the fence; a
@@ -416,7 +417,9 @@ makes those legacy entry points follow it instead:
   with the selector unreadable (a failed compensating switch) leaves
   `<suite>/footprint-migration/recovery`: resolvers, hooks and Manager
   commands then write nothing until the selector is repaired, so callers
-  pinned to either footprint cannot diverge after the fence is gone.
+  pinned to either footprint cannot diverge after the fence is gone. The hold
+  is published before the fence lowers and checked again after a fence wait,
+  so a caller already waiting is refused too.
 - **Front doors.** Plan, apply and rollback refuse
   (`front-door-not-fence-aware`) while an installed `~/.local/bin`
   agent-worktrees front door predates the fence, since it would take a held

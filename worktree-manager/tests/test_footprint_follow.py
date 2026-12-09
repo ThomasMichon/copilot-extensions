@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -432,6 +433,45 @@ def test_a_failed_recovery_holds_writers_until_the_selector_is_repaired(
         follow.admit(home, timeout=0)
     write(selector, "legacy\n")
     follow.admit(home, timeout=0)
+
+
+def test_a_recovery_hold_published_while_admission_waits_still_refuses(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A failed compensation publishes its hold and then lowers the fence; a
+    # writer already parked at that fence must not be admitted past the hold.
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    follow.raise_fence(home, "m-1", 30)
+    waiting = threading.Event()
+    original = follow.wait_for_fence
+
+    def parked(*args: Any, **kwargs: Any) -> Any:
+        waiting.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(follow, "wait_for_fence", parked)
+    outcome: list[object] = []
+
+    def worker() -> None:
+        try:
+            follow.admit(home, timeout=20)
+        except follow.FenceRefused as error:
+            outcome.append(error)
+        else:
+            outcome.append("admitted")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert waiting.wait(timeout=10)
+        time.sleep(0.2)
+        write(home / ".copilot-extensions" / "install-footprint", "newer\n")
+        follow.hold_recovery(home, "m-1")
+        assert follow.lower_fence(home, "m-1")
+    finally:
+        thread.join(timeout=30)
+    assert len(outcome) == 1 and outcome[0] != "admitted"
+    assert "m-1 left the install-footprint selector" in str(outcome[0])
 
 
 def test_leaked_waiter_registrations_are_cleared(home: Path) -> None:

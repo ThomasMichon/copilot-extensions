@@ -918,3 +918,32 @@ def test_post_tool_fallback_writes_nothing_while_fenced(
     assert nudge._find_tracking_yaml(str(checkout), home) is None
     assert not (_legacy(home) / "nudge-state").exists()
     assert not (_app(home) / "nudge-state").exists()
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_a_first_migration_bind_lookup_leases_before_it_stamps(
+        home: Path, tmp_path: Path) -> None:
+    # No migration has run yet, so there is no migration folder. bind_nudge still
+    # stamps beside the record its lookup found: the lookup leases first, so a
+    # migration fencing next drains that stamp instead of copying past it.
+    shutil.rmtree(home / ".copilot-extensions" / "footprint-migration")
+    checkout = tmp_path / "src" / "wt-1"
+    checkout.mkdir(parents=True)
+    tracking = _project(home, home / ".demo", "wt-1")
+    bind = _load("bind_nudge")
+    assert bind.decide({"cwd": str(checkout)}, home=home) is not None
+    assert (tracking.parent / "wt-1.bind-nudge-at").is_file()
+    assert _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_a_first_migration_bind_lookup_that_cannot_lease_stamps_nothing(
+        home: Path, tmp_path: Path) -> None:
+    shutil.rmtree(home / ".copilot-extensions" / "footprint-migration")
+    (home / ".copilot-extensions" / "footprint-writers").write_text("", encoding="ascii")
+    checkout = tmp_path / "src" / "wt-1"
+    checkout.mkdir(parents=True)
+    tracking = _project(home, home / ".demo", "wt-1")
+    assert _load("bind_nudge").decide({"cwd": str(checkout)}, home=home) is None
+    assert _load("nudge_status")._find_tracking_yaml(str(checkout), home) is None
+    assert not (tracking.parent / "wt-1.bind-nudge-at").exists()

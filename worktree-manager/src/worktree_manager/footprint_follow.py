@@ -628,14 +628,11 @@ def admit(home: Path | None = None, timeout: float | None = None, *,
     ``FENCE_WAIT_SECONDS``); the fence's own migration is never held. Only
     :func:`admit_command` registers its process as a waiter (see
     :func:`wait_for_fence`). After a failed rollback left the selector
-    unreadable, writers are refused until it is repaired (:func:`recovery_hold`).
+    unreadable, writers are refused until it is repaired (:func:`recovery_hold`),
+    including a writer that was already waiting when the hold was published.
     """
     target = default_home() if home is None else home
-    held = recovery_hold(target)
-    if held is not None:
-        raise FenceRefused(
-            f"footprint migration {held} left the install-footprint selector unreadable; "
-            "writers are held until it is repaired")
+    _refuse_recovery(target)
     if not wait_for_fence(target, FENCE_WAIT_SECONDS if timeout is None else timeout,
                           register=register):
         try:
@@ -645,6 +642,16 @@ def admit(home: Path | None = None, timeout: float | None = None, *,
         raise FenceRefused(
             f"footprint migration {fence['migrationId']} is copying state; "
             "retry once it finishes")
+    # The failed compensation publishes its hold before it lowers the fence.
+    _refuse_recovery(target)
+
+
+def _refuse_recovery(home: Path) -> None:
+    held = recovery_hold(home)
+    if held is not None:
+        raise FenceRefused(
+            f"footprint migration {held} left the install-footprint selector unreadable; "
+            "writers are held until it is repaired")
 
 
 def admit_command(args: list[str], prog: str) -> int | None:

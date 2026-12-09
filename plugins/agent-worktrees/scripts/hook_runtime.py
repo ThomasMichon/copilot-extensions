@@ -809,10 +809,12 @@ def follow_project_path(home: Path, path: Path) -> Path | None:
 
     Project state roots (``~/.<project>``) move whole, so a tracking record
     found under the outgoing root is read and stamped on the selected side.
-    ``None`` while a migration copies: the caller writes nothing.
+    ``None`` while a migration copies: the caller writes nothing. The writer
+    lease is taken before a migration is looked for, so a first migration that
+    fences after this lookup still drains the caller's later stamps.
     """
     suite = home / ".copilot-extensions"
-    if os.environ.get("AGENT_RT_FOLLOW") == "0" or not (suite / "footprint-migration").is_dir():
+    if os.environ.get("AGENT_RT_FOLLOW") == "0":
         return path
     if follow_runtime_root(home, home / ".agent-worktrees") is None:
         return None
