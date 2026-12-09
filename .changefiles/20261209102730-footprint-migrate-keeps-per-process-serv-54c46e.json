@@ -1,0 +1,9 @@
+{
+  "comment": "footprint migrate keeps per-process service runtime markers out of the copy, and keeps an applied footprint rollbackable by republishing its recorded fence-aware front doors before the rollback's fence (#15930 E5/E6)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
