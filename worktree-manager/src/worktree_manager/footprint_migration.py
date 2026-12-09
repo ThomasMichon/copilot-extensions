@@ -43,7 +43,8 @@ _FOREIGN_SHOWN = 20
 _SETTLE_ROUNDS = 3
 # The write fence outlives the drain by the copy window; it also ends with this process.
 _FENCE_MARGIN_SECONDS = 1800.0
-# The copy renews the fence at most this often, so a long copy never outlives it.
+# The copy, and then a background heartbeat from just before the selector may move
+# until the migration ends, renew the fence at most this often.
 _FENCE_RENEW_SECONDS = 30.0
 
 
@@ -80,6 +81,8 @@ class Context:
     # Set before the legacy resolvers may have been forwarded to the incoming runtime;
     # an apply that ends before its switch puts the originals back.
     forwarded: bool = False
+    # Keeps the fence up from just before the selector may move until the migration ends.
+    heartbeat: follow.FenceHeartbeat | None = None
 
     @property
     def suite(self) -> Path:
@@ -408,6 +411,10 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
     except Exception as error:  # noqa: BLE001 - reported with the failing step
         result = {"outcome": "failed", "error": f"{type(error).__name__}: {error}"}
     finally:
+        if context.heartbeat is not None:
+            renewal = context.heartbeat.stop()
+            if renewal:
+                result["fenceRenewalErrors"] = renewal
         try:
             follow.lower_fence(context.home, context.migration_id)
         except OSError as error:  # its owner exits soon, which also ends it
@@ -626,14 +633,6 @@ def _publish(context: Context) -> None:
     )
 
 
-def _hold_fence(context: Context) -> None:
-    """Keep fenced writers waiting until the selector and its record are settled."""
-    try:
-        follow.extend_fence(context.home, context.migration_id, _fence_window(context))
-    except OSError:
-        pass  # the fence's original expiry still holds
-
-
 def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
     """The incoming side stays selected: start its services, recording any failure.
 
@@ -669,6 +668,11 @@ def _switch_and_verify(
     incoming = context.direction == FORWARD
     before = states.fingerprint(context.state, new_side=incoming)
     _hold_or_fail(context, journal)
+    # Activation, verification and compensation can outlast any fixed window: from
+    # here until the migration ends the fence is renewed in the background.
+    context.heartbeat = follow.FenceHeartbeat(
+        home, context.migration_id, _fence_window(context), _FENCE_RENEW_SECONDS,
+    ).start()
     # Published before the selector commits, so every selector readers can observe
     # (even after an interruption here) already has its record.
     _publish(context)
@@ -687,7 +691,6 @@ def _switch_and_verify(
         if problems:
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
     except Exception as error:
-        _hold_fence(context)
         try:
             _run(context, "unswitch", lambda: steps.unswitch(context))
         except Exception as compensation:

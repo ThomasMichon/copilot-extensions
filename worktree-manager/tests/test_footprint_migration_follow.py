@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +176,55 @@ def test_the_fence_holds_through_switch_verify_and_compensation(home: Path) -> N
     assert result["outcome"] == "failed", result
     assert fenced == {"switch": True, "verify": True, "unswitch": True, "restored": True}
     assert not follow.fence_active(home)
+
+
+def test_a_switch_slower_than_the_fence_window_stays_fenced_through_compensation(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    clock = _fake_clock(monkeypatch)
+    monkeypatch.setattr(migration, "_FENCE_RENEW_SECONDS", 0.01)
+    fenced: dict[str, bool] = {}
+
+    def elapse(seconds: float, step: float = 30.0) -> None:
+        # Activation runs for `seconds`; each step waits for a heartbeat to land.
+        for done in range(int(seconds // step)):
+            clock[0] += step
+            deadline = time.monotonic() + 5
+            while (fence := follow.read_fence(home)) and fence["expiresAt"] <= clock[0] + step:
+                if time.monotonic() >= deadline:  # nothing renews it: let the rest pass
+                    clock[0] += seconds - (done + 1) * step
+                    return
+                time.sleep(0.005)
+
+    class Slow(FakeSteps):
+        def switch(self, context: migration.Context) -> dict[str, Any]:
+            # Longer than the whole window the last pre-switch renewal granted.
+            elapse(migration._fence_window(context) + 600)
+            fenced["switch"] = follow.fence_active(home)
+            return super().switch(context)
+
+        def verify(self, context: migration.Context) -> list[dict[str, Any]]:
+            fenced["verify"] = follow.fence_active(home)
+            return super().verify(context)
+
+        def unswitch(self, context: migration.Context) -> dict[str, Any]:
+            elapse(migration._fence_window(context) + 600)
+            fenced["unswitch"] = follow.fence_active(home)
+            return super().unswitch(context)
+
+        def restored(self, context: migration.Context) -> dict[str, Any]:
+            fenced["restored"] = follow.fence_active(home)
+            return super().restored(context)
+
+    result = run(migration.apply, home, Slow(home, problems=({"reason": "x"},)))
+
+    assert result["outcome"] == "failed", result
+    assert selector(home) == "legacy\n"
+    assert fenced == {"switch": True, "verify": True, "unswitch": True, "restored": True}
+    assert "fenceRenewalErrors" not in result, result
+    assert not any(thread.name == "footprint-fence" for thread in threading.enumerate())
+    assert not (follow.folder(home) / "fence").exists()
 
 
 def test_a_reverted_switch_maps_only_back_to_the_selected_side(home: Path) -> None:

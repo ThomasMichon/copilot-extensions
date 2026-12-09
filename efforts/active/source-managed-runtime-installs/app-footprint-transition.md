@@ -954,11 +954,14 @@ entry points they call:
   exits 75; an engine operation fails). Apply renews the fence at least
   every 30 seconds while it copies and checks it still holds before the
   switch and before publishing; a lapsed fence fails the apply before
-  anything is switched. The fence stays up through the switch,
-  verification and any compensating switch back (extended to cover them,
-  keeping its waiters) and is lowered when the migration ends. The
-  migration's own lifecycle verbs carry its ID
-  (`COPILOT_FOOTPRINT_FENCE_OWNER`) and are not fenced.
+  anything is switched. From that last check until the migration ends, a
+  background heartbeat in the migration process extends the fence (keeping
+  its waiters) at least every 30 seconds, so it stays up through the switch,
+  verification and any compensating switch back however long activation
+  takes; renewal failures after that point are reported in the result
+  (`fenceRenewalErrors`), since the switch can no longer be withheld. The
+  fence is lowered when the migration ends. The migration's own lifecycle
+  verbs carry its ID (`COPILOT_FOOTPRINT_FENCE_OWNER`) and are not fenced.
 - **Publish.** Before it commits the selector, apply writes
   `selected.json` (schema `copilot-extensions.footprint-follow`: the
   migration, direction and each state-root pair), so an interruption at any

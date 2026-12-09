@@ -38,6 +38,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,12 +99,27 @@ def _write(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        _replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
     # The rename is durable only once its directory entry is.
     _sync_directory(path.parent)
+
+
+def _replace(source: str, target: Path, attempts: int = 40) -> None:
+    """``os.replace``, retried while a reader (a fenced writer polling) holds ``target``.
+
+    Windows refuses to replace a file another process has open; those reads are brief.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == attempts - 1:
+                raise
+            time.sleep(0.025)
 
 
 def _sync_directory(directory: Path) -> None:
@@ -284,6 +300,55 @@ def renew_fence(home: Path, migration_id: str, seconds: float, margin: float = 5
     if now() + margin >= fence["expiresAt"]:
         return False
     return extend_fence(home, migration_id, seconds)
+
+
+class FenceHeartbeat:
+    """Keep one migration's fence up from a background thread until it is stopped.
+
+    Activation, verification and compensation have no fixed upper bound short of
+    their own deadlines, so once the selector may move the fence is extended every
+    ``interval`` seconds instead of sized up front. A fence that was lost (another
+    migration's, or none) is reported, never raised again.
+    """
+
+    def __init__(self, home: Path, migration_id: str, seconds: float, interval: float) -> None:
+        self.home, self.migration_id = home, migration_id
+        self.seconds, self.interval = seconds, interval
+        self.errors: list[str] = []
+        self._lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="footprint-fence", daemon=True)
+
+    def start(self) -> FenceHeartbeat:
+        self.beat()
+        self._thread.start()
+        return self
+
+    def beat(self) -> None:
+        with self._lock:
+            try:
+                fence = read_fence(self.home)
+                if fence is not None and now() >= fence["expiresAt"]:
+                    self._report(f"fence-lapsed: expired at {fence['expiresAt']}")
+                if not extend_fence(self.home, self.migration_id, self.seconds):
+                    self._report("fence-lost: no fence of this migration to extend")
+            except OSError as error:  # the next beat retries well before it expires
+                self._report(f"{type(error).__name__}: {error}")
+
+    def _report(self, error: str) -> None:
+        if error not in self.errors[-1:] and len(self.errors) < 20:
+            self.errors.append(error)
+
+    def _run(self) -> None:
+        while not self._stopping.wait(self.interval):
+            self.beat()
+
+    def stop(self) -> list[str]:
+        """Stop extending (the fence keeps its last expiry); the errors seen so far."""
+        self._stopping.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        return list(self.errors)
 
 
 def lower_fence(home: Path, migration_id: str) -> bool:

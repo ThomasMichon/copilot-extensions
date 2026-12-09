@@ -393,8 +393,12 @@ makes those legacy entry points follow it instead:
   with "copying state; retry once it finishes". The migration renews the
   fence at least every 30 seconds while it copies, and refuses to switch
   (failing the apply and resuming the outgoing footprint) if the fence
-  lapsed. The fence also ends with the migration process, and the
-  migration's own lifecycle verbs are exempt.
+  lapsed. From just before the switch until the migration ends, a
+  background heartbeat keeps renewing it every 30 seconds, so the fence
+  holds through activation, verification and any compensating switch back
+  however long they take (renewal failures are reported as
+  `fenceRenewalErrors`). The fence also ends with the migration process,
+  and the migration's own lifecycle verbs are exempt.
 
 Because quiesce restarts services the invoking session may be using, run
 `--apply` and `--rollback` with `--detach`: the plan's checks run in the

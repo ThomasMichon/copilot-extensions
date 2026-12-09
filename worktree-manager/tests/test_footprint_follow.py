@@ -231,6 +231,30 @@ def test_a_fence_is_renewed_only_while_it_still_holds(
     assert _expiry(home) == 1_000_120
 
 
+def test_a_fence_heartbeat_extends_until_stopped_and_reports_a_lost_fence(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1_000_000.0]
+    monkeypatch.setattr(follow, "now", lambda: clock[0])
+    follow.raise_fence(home, "m-1", 30)
+    heartbeat = follow.FenceHeartbeat(home, "m-1", seconds=30, interval=0.01).start()
+    try:
+        for _ in range(5):
+            clock[0] += 20.0
+            deadline = time.monotonic() + 10
+            while _expiry(home) < clock[0] + 29 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert follow.fence_active(home)
+        # Another migration's fence is never extended or replaced.
+        follow.raise_fence(home, "m-2", 5)
+        heartbeat.beat()
+    finally:
+        errors = heartbeat.stop()
+    assert not any(thread.name == "footprint-fence" for thread in threading.enumerate())
+    assert follow.read_fence(home)["migrationId"] == "m-2"  # type: ignore[index]
+    assert errors and all("fence-lost" in error for error in errors), errors
+
+
 def test_admission_holds_writers_until_the_fence_lowers(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
