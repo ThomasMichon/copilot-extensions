@@ -2,10 +2,12 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 3, after an independent critique and the first review of this
-note (section 9). Scope: `plugins/agent-bridge`. This is a prerequisite for the
-remaining Session Host slices: S6a-2 (hosted relaunch) and S6b (removal of the
-process-owned path). It lands after S6a-1 (#15750).
+Status: accepted. R0, the interleaving harness and characterization suite, is
+implemented; R1, R2 and the owner slices are not. Scope: `plugins/agent-bridge`.
+This is a prerequisite for the remaining Session Host slices: S6a-2 (hosted
+relaunch) and S6b (removal of the process-owned path), and builds on S6a-1
+(#15750), which has landed. Section 9 records how the design changed in review
+and implementation.
 
 ## 1. Why
 
@@ -612,7 +614,7 @@ handlers can't interleave, because the owner still runs one step at a time.
 
 | # | PR | Behaviour change | Notes |
 |---|---|---|---|
-| R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (a no-op in production) pause one operation while another runs. Every S6a-1 finding becomes a scenario, and the read-time status inputs (3.2) are characterized. Before R3b changes the call structure, it also characterizes each same-session nested call listed in step 1 (implicit resume and the handoff source's resume and stop above all), today's Interrupt, Stop and End queue behaviour, and which same-session calls turn runners and ACP callbacks make. The suite runs once, on the one code path. |
+| R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (`interleave_points`, a no-op in production) pause one operation while another runs; R0 places `interrupt.fenced` and `stop.fenced`, and later slices add checkpoints where a scenario needs one. A pinned inventory classifies every call one per-session method makes to another through `self` (same session, other session, or a background task or manager pass), so a new call fails until it is classified. Recorded flows show which same-session calls run nested in the caller's task. Scenarios cover Interrupt and Stop queue behaviour and a Stop during an implicit resume, and the read-time status inputs (3.2) are characterized. S6a-1's findings keep the regressions that landed with each fix. The suite runs once, on the one code path. |
 | R1 | Writer thread for the Host index and cleanup ledger; `Txn` API; runtime loop assertion | none (latency only) | Replaces `run_off_loop`, `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers, plus the cleanup ledger's polling. |
 | R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules. Adds an assertion, in warn mode, that writes happen on the owner's task or one of its registered effects. |
 | R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures and effect registry | none (not wired) | Unit-tested on its own. |
@@ -702,9 +704,15 @@ whole migration.
 - **Same-session nested calls (R0, before R3b).** Implicit resume, the handoff
   source's resume and stop, resync's nested resume, end-if-idle, the
   queued-prompt drain kick, the context-pressure handoff and the reattach
-  "Resume" nudge are characterized as they run today. After R3b, each runs to
-  completion as one owner step. Any enqueue from inside the running step, direct
-  or from a child task the step awaits, fails loudly instead of deadlocking.
+  "Resume" nudge are characterized as they run today. The pinned call-site
+  inventory covers all of them. Implicit resume, the handoff source's resume
+  and stop, end-if-idle, the drain kick and the context-pressure handoff also
+  run as recorded flows, while resync's nested resume and the reattach nudge
+  keep their existing outage and reattach tests. After R3b, each runs to
+  completion as one owner step. Any enqueue from inside the running step,
+  direct or from a child task the step awaits, fails loudly instead of
+  deadlocking. The auto-handoff that a turn's settle schedules runs in its own
+  task, so it stays an external caller.
 - **The write boundary.** A Stop or Interrupt decided at each point around the
   send effect (before the check, between the check and the SDK enqueue, after
   the enqueue) leaves the prompt either unsent or cancelled, never sent after
@@ -712,8 +720,13 @@ whole migration.
 - **Persist failure.** For every cell that persists, a refused or failed write
   publishes nothing. For multi-store steps, a failure between stores leaves only
   surplus obligations.
-- **Interleaving scenarios (R0).** The S6a-1 findings are named scenarios. They
-  hold under R3b's serialization and under each converted family.
+- **Interleaving scenarios (R0).** Each scenario pauses one operation at a named
+  checkpoint and runs another. R0 covers a Submit while an Interrupt is fenced
+  (prompts queued before the Interrupt are cleared, and one queued during it
+  runs after the cancelled turn), a Submit while a Stop is fenced (queued, not
+  sent, and kept) and a Stop during an implicit resume. The S6a-1 findings keep
+  the regressions that landed with each fix. All of them hold under R3b's
+  serialization and under each converted family.
 - **Cancellation.** For each effect kind, cancel at each registered checkpoint,
   including cancelling owners during loop shutdown. Each committed step must be
   either completed or recorded as `cleanup_owed`.
@@ -820,6 +833,16 @@ revision 3:
   running step. R0 characterizes every nested call site before R3b wires
   anything in. (3.3, 4, 6, 8)
 
+Implementing R0 changed the characterization plan in two ways:
+
+- **A pinned call-site inventory.** Instead of only running the nested flows, a
+  test scans the package for calls between per-session methods and compares
+  them with a classified list. R3b cannot then miss a same-session call that
+  would wait behind its own inbox.
+- **S6a-1 findings are not restated.** Each finding already has the regression
+  that landed with its fix. R0 adds the checkpoint mechanism, and a later slice
+  places a checkpoint where it needs to restate one.
+
 ## 10. Decisions on the open questions
 
 1. **`ADOPTED_TURN` stays a separate state** rather than `TURN` with an
@@ -827,7 +850,13 @@ revision 3:
 2. **Merging `queued_recovery` and `pending_stop` into one owner obligation
    record is deferred** until after R8, so storage doesn't change during the
    migration.
-3. **R3b preempts the admission wait**, the simpler option. If R0's
-   characterization shows that something depends on letting a Submit that is
-   already past admission finish first, that evidence is reported before the
-   choice is final.
+3. **R3b preempts the admission wait**, the simpler option. R0's
+   characterization found nothing that depends on letting a Submit that is
+   already past admission finish first. A Stop that arrives while a Submit's
+   implicit resume is launching records a durable stop request, fences
+   admission and waits for the launch today. When the launch returns, the
+   resume's recovery admission sees the request and refuses the Submit
+   (`ColdRecoveryStoppedError`). The prompt is never sent, and the Stop then
+   wins and leaves the session `STOPPED`. Preempting gives callers the same
+   outcome without the wait, and relies on the launch's cancellation-safe
+   cleanup.

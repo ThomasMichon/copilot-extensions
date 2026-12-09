@@ -1,0 +1,9 @@
+{
+  "comment": "Add named interleaving checkpoints (a no-op without a test hook) and a characterization suite for per-session call structure, Interrupt and Stop queue behaviour, and read-time status inputs.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
