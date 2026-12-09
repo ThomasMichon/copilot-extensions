@@ -800,6 +800,34 @@ on the new side do not. A file deleted on the new side is reported, never
 deleted from legacy. Rollback writes its own journal naming the migration it
 reverts, so a later apply accounts for both and the round trip repeats.
 
+Lifecycle admission _(agent-recommended revision, #15927)_: every gated
+launcher refuses invocations during user maintenance, including the
+migration's own stop and start verbs, which is how the first real apply
+failed. Each verb's child environment carries the migration's maintenance
+token in `COPILOT_EXTENSIONS_MAINTENANCE_TOKEN`. The token is never on a
+command line or in a log, and an inherited value is replaced or removed.
+The shared installation-context resolution, in its Python and shell
+implementations and every vendored copy, admits a call only when the
+maintenance is active and the value exactly matches the live sidecar's
+token. Everything else stays refused for the whole window. This was chosen
+over two alternatives:
+
+- An ungated path would duplicate the gate's footprint selection.
+- Ordering maintenance around the verbs would open the window while the
+  post-switch starts still run under it.
+
+A gate older than this admission would still refuse, so two checks happen
+before maintenance is entered:
+
+- The plan refuses (`maintenance-admission-unsupported`) when an installed
+  gate under an app's root or its payload lacks the admission. Update the
+  legacy applications before applying.
+- Stage refuses a footprint (files or wheel members) whose gates lack it, so
+  `--ref` must include the fix.
+
+Daemons that a start verb launches inherit the token. Admission re-reads the
+active sidecar, so the token admits nothing after release.
+
 Step receivers _(agent-recommended revision)_: stage, quiesce, switch,
 unswitch, keep, resume and verify stay injectable hooks; the real ones call
 the Manager's own entry points.
@@ -817,7 +845,13 @@ the Manager's own entry points.
 - **Quiesce** stops each running service holder through its global launcher's
   lifecycle verb, in reverse start order: `agent-dispatch _stop-coordinator`,
   `agent-index stop`, `agent-vault stop` (exit 1, already stopped, is
-  accepted). _(agent-recommended revision: the status monitor is retired, not
+  accepted). _(agent-recommended revision, #15927:)_ A vault service started
+  with `--configuration-root <root>` starts again as `agent-vault
+  --configuration-root <root> start`; a native default owner, or a command
+  line naming no root, starts plainly. Only services whose stop ran (or whose
+  stop failed with an unknown outcome) are restarted by resume or keep, and
+  a failed quiesce records them as `stopped` and `uncertain`.
+  _(agent-recommended revision: the status monitor is retired, not
   waited for.)_ The Worktrees status monitor has no stop verb, so quiesce asks
   a monitor whose `status-monitor-routing` record names its exact process
   identity to shut down through its token-authenticated control surface. One
@@ -832,7 +866,7 @@ the Manager's own entry points.
   | Holder | What ends it |
   | --- | --- |
   | `picker` and its `picker-streamer` | close the Picker window |
-  | `bridge-daemon` | end the bridge sessions, then `agent-bridge service stop`; migrate does not run it, because it ends every hosted bridge session |
+  | `bridge-daemon` | before `--apply`, end the bridge sessions, then `agent-bridge service stop`; migrate does not run it, because it ends every hosted bridge session, and Bridge commands are refused during the window, so a daemon still running stops the drain before the copy |
   | `bridge-carrier` | ends with its bridge session |
   | `dispatch-supervisor` | stop its scheduled task or service, start it afterward |
 
@@ -1002,8 +1036,12 @@ Runbook _(agent-recommended)_, one machine at a time:
 1. `worktree-manager footprint migrate --plan`: review the state map, the
    forwarding report, the operator steps and the refusals. Resolve every
    refusal except a `hosted-by-state-writer` for the host of this session.
+   A `maintenance-admission-unsupported` refusal means the legacy
+   applications must be updated first. End bridge sessions and run
+   `agent-bridge service stop` now; Bridge commands are refused once the
+   window opens.
 2. `worktree-manager footprint migrate --apply --detach --drain-timeout 600`,
-   then close Picker and end bridge sessions as listed. Hosted sessions keep
+   then close Picker as listed. Hosted sessions keep
    running. The drain gives up after the timeout with nothing copied.
 3. `worktree-manager footprint migrate --status` until the outcome is
    `applied`; then `agent-vault unlock`.
@@ -1069,6 +1107,11 @@ Known gaps _(agent-recommended)_:
   locations; an operator-overridden `AGENT_INDEX_ROUTING_DIR` or
   `AGENT_INDEX_RUN_DIR` is not followed.
 - An `uncertain` hold is recovered by hand from the printed steps.
+- A vault start still owed from an earlier kept journal does not know the
+  stopped service's configuration root, so it starts plainly.
+- Daemons launched by a lifecycle start verb inherit the maintenance token
+  in their environment; it admits nothing after release, and stripping it
+  in the launchers would need the shared payload-invocation templates.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.
@@ -1078,6 +1121,10 @@ Known gaps _(agent-recommended)_:
 - [ ] Launchers refuse to start state-changing app commands while the
   maintenance marker exists (follow-up; the migration's process-scan drain
   does not depend on it).
+- [ ] The migration's own lifecycle verbs are admitted by its maintenance
+  token, the vault restarts with its configuration root, and resume starts
+  only services whose stop ran (#15927, from the first dogfood apply).
+  _(In review.)_
 - [ ] `footprint migrate` with plan, apply, rollback, journal and the combined
   maintenance record, tested in isolated roots with a legacy->new->legacy
   state round trip that includes the agent-worktrees registries and project

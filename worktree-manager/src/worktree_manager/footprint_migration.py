@@ -83,6 +83,8 @@ class Context:
     forwarded: bool = False
     # Keeps the fence up from just before the selector may move until the migration ends.
     heartbeat: follow.FenceHeartbeat | None = None
+    # Held maintenance: its token admits this migration's own lifecycle verbs.
+    maintenance: Maintenance | None = field(default=None, repr=False)
 
     @property
     def suite(self) -> Path:
@@ -396,7 +398,7 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
         states.utc_now().replace(":", "").replace("-", "") + "-" + secrets.token_hex(4)
     )
     summary = f"footprint migrate {context.direction} ({context.migration_id})"
-    maintenance = Maintenance(context.home, owner, summary)
+    maintenance = context.maintenance = Maintenance(context.home, owner, summary)
     result: dict[str, Any] = {"outcome": "failed"}
     try:
         try:

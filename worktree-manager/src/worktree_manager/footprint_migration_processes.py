@@ -26,6 +26,8 @@ class ProcessInfo:
     cmdline: str | None
     # Platform start-time ticks, comparable only within one enumeration.
     started: int | None = None
+    # Argument boundaries where the platform keeps them (Linux /proc).
+    argv: tuple[str, ...] | None = None
 
 
 Enumerator = Callable[[], list[ProcessInfo]]
@@ -105,6 +107,13 @@ def _windows_processes() -> list[ProcessInfo]:
     return result
 
 
+def linux_command(raw: bytes) -> tuple[str | None, tuple[str, ...] | None]:
+    """The display command line and its NUL-separated arguments."""
+    parts = raw.rstrip(b"\0").split(b"\0") if raw.rstrip(b"\0") else []
+    argv = tuple(part.decode("utf-8", "replace") for part in parts)
+    return (" ".join(argv).strip() or None), (argv or None)
+
+
 def _linux_processes() -> list[ProcessInfo]:
     result = []
     for entry in Path("/proc").iterdir():
@@ -123,11 +132,10 @@ def _linux_processes() -> list[ProcessInfo]:
         except OSError:
             exe = None
         try:
-            raw = (entry / "cmdline").read_bytes()
-            command: str | None = raw.replace(b"\0", b" ").decode("utf-8", "replace").strip() or None
+            command, argv = linux_command((entry / "cmdline").read_bytes())
         except OSError:
-            command = None
-        result.append(ProcessInfo(pid, parent, exe, command, started))
+            command, argv = None, None
+        result.append(ProcessInfo(pid, parent, exe, command, started, argv))
     return result
 
 
