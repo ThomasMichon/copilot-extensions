@@ -260,17 +260,20 @@ Replace only the batch check selection:
   continuation identity only. Do not request `app`, installation, owner or any
   organization field, and add no App-, name- or time-based selection. Every
   run ID must appear once per member; a duplicate invalidates that member.
-- Read legacy statuses from the head commit's `status` contexts and keep the
-  existing newest-first, case-insensitive context selection. Qualify it against
-  the REST combined-status read rather than assuming field-name equivalence.
+- Read legacy statuses from bounded status-rollup context pages, selecting only
+  `StatusContext` fields until the rollup's `statusContextCount` is met, and keep
+  the existing newest-first, case-insensitive context selection. The commit
+  `status` list is unpaginated and cannot meet the node bound. Qualify it
+  against the REST combined-status read rather than assuming field equivalence.
 - A member's check cursor addresses either its next suite page or a
   continuation of one suite's runs. A continuation must return the expected
   suite ID. Suite or run overflow remains incomplete until finished within the
   original whole-operation budget, never a truncated complete result.
 - Select suite page size and member cap so the worst-case template fanout stays
-  within 8,192 nodes and expected primary cost stays one point. For example,
-  six suites per page keeps ten members at about 8,060 nodes. The measured
-  population needs at most three suite pages per member.
+  within 8,192 nodes and expected primary cost stays one point. Eight suites of
+  50 runs plus one 100-context status page keep ten members at 7,090 nodes and
+  130 connection requests. The measured population needs at most two suite
+  pages per member; two of 511 suites exceed 50 latest runs.
 - Keep the version-1 result envelope, normalizer, durable admission, backoff,
   retry and capture semantics. Declare an additive executing capability for
   the new check identity. A selected caller requires it and refuses an older
@@ -278,7 +281,7 @@ Replace only the batch check selection:
 
 ### Check identity delivery and validation
 
-- [ ] Review this proposal before implementation.
+- [x] Review this proposal before implementation.
 - [ ] Deliver the native query, decoder and additive capability. Cover
   dispatch/dynamic suites, reruns within and across suites, suite and run
   continuation, changed or foreign suite IDs, duplicate runs, statuses,
@@ -370,3 +373,32 @@ Both tracking issues and the full parent effort remain open. The next slice
 is normal release, executing-runtime/binary qualification and explicitly
 authorized consumer adoption, followed by measured serving coverage and cost.
 No source result establishes those facts or enables a provider automatically.
+
+### 2026-12-09 - App-free check identity prepared
+
+The proposal merged through #15913 after current-head Copilot approval and
+required checks. The native slice replaces the rollup selection with head-commit
+check suites, provider-latest runs and paginated legacy status contexts. It declares
+`check_identity: commit-check-suites-latest/v1`, `suite_page_size: 8` and
+`run_page_size: 50`.
+The query has no App, installation or organization field, and continuations
+stay within one operation budget.
+
+A read-only run of the actual query and decoder used the ordinary account
+against this repository's 84 open PRs. All 20 queries cost one point each.
+All 66 completed members matched the scalar check read exactly. The other 18
+needed a second page and became unavailable because candidate evidence changed
+between pages, minutes after `dev` moved. GitHub computes mergeability
+asynchronously after a base change, and a rerun saw no candidate change; the
+changed field was not captured. The decoder now lets `UNKNOWN` mergeability
+resolve only while head, base and every other candidate field stay equal; two
+different known values still refuse.
+Copilot review then found run cursors sharing a slot with suite cursors and an
+unpaginated commit status list that could exceed the node bound. The revised
+template keeps independent suite, run and status cursors and reads statuses
+from bounded status-rollup pages. A second read-only run of the revised query
+covered all 85 open PRs in 17 queries, each costing one point. All 85 members
+matched the scalar check read exactly; one `UNKNOWN` mergeability resolved to
+a known value between pages.
+This is source qualification, not release, caller selection or L1 evidence.
+

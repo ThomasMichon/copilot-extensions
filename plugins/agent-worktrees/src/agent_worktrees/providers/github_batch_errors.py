@@ -31,7 +31,7 @@ def _area(path: list[Any]) -> str:
     if (
         len(tail) >= 5 and tail[:2] == ["commits", "nodes"]
         and type(tail[2]) is int and tail[2] == 0
-        and tail[3:5] == ["commit", "statusCheckRollup"]
+        and tail[3] == "commit" and tail[4] in ("checkSuites", "statusCheckRollup")
     ):
         return "checks"
     return "other"

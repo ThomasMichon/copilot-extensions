@@ -17,7 +17,7 @@ from test_pr_observation_credentials import Source
     ("INTERNAL", ["author", "login"], "internal:candidate"),
     ("UNPROCESSABLE", ["labels"], "unprocessable:labels"),
     ("SERVICE_UNAVAILABLE",
-     ["commits", "nodes", 0, "commit", "statusCheckRollup", "contexts", "nodes", 0],
+     ["commits", "nodes", 0, "commit", "checkSuites", "edges", 0, "node", "checkRuns"],
      "service-unavailable:checks"),
     ("MAX_NODE_LIMIT_EXCEEDED", ["commits", "nodes", 0, "commit", "statusCheckRollup"],
      "node-limit:checks"),
