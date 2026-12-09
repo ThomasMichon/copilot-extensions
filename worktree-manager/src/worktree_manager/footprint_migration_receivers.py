@@ -251,8 +251,8 @@ class ReceiverSteps:
         self.apps: list[AppPlan] = []
         # Every stop quiesce confirmed, plus the one whose outcome a failure left unknown.
         self.stopped: list[str] = []
-        # Global options a service starts with again (the vault's configuration root).
-        self.start_options: dict[str, tuple[str, ...]] = {}
+        # Global options a service's lifecycle verbs carry (the vault's configuration root).
+        self.service_options: dict[str, tuple[str, ...]] = {}
         self.retired: list[dict[str, Any]] = []
         # Services an earlier kept failure left down; a rollback's switch, and a keep
         # after it, start them beside the ones quiesce stopped.
@@ -387,7 +387,7 @@ class ReceiverSteps:
                     self._retire_holders(context, app, holders.get(app, ()))
                     done.append(app)
                     continue
-                code = self._verb(context, app, verb)
+                code = self._verb(context, app, (*self._options(app, holders), *verb))
             except StepFailed as error:
                 error.partial.update(partial)
                 raise
@@ -397,6 +397,19 @@ class ReceiverSteps:
                 raise StepFailed([f"{app} stop exited {code}"], partial)
             done.append(app)
         return done
+
+    def _options(
+        self, app: str, holders: Mapping[str, Sequence[processes.ProcessInfo]],
+    ) -> tuple[str, ...]:
+        """The global options ``app``'s stop carries: what its running process names first.
+
+        The vault's runtime gate refuses ``stop`` outside its configuration root as
+        it does ``start``, so a stop carries the root the stopped process ran with,
+        or the one quiesce recorded when that process is no longer found.
+        """
+        if app == "agent-vault" and holders.get(app):
+            return lifecycle.configuration_prefix(holders[app])
+        return self.service_options.get(app, ())
 
     def _retire_holders(
         self, context: Context, app: str, holders: Sequence[processes.ProcessInfo],
@@ -418,7 +431,7 @@ class ReceiverSteps:
         order = [service.app for service in services.SERVICES]
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
-            verb = (*self.start_options.get(app, ()), *services.service(app).start)
+            verb = (*self.service_options.get(app, ()), *services.service(app).start)
             try:
                 code = self._verb(context, app, verb)
             except Exception as error:  # noqa: BLE001 - every later service still starts
@@ -482,7 +495,7 @@ class ReceiverSteps:
         self.retired = []
         vault = lifecycle.configuration_prefix(holders.get("agent-vault", ()))
         if vault:
-            self.start_options["agent-vault"] = vault
+            self.service_options["agent-vault"] = vault
         waiting = [
             services.classify(process) for process in found.holders
             if services.service_for(process) is None

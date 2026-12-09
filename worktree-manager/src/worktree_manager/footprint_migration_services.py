@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import write_json_private, write_private
+from .footprint_migration_lifecycle import configuration_prefix
 from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS
 
@@ -301,11 +302,14 @@ def classify(process: ProcessInfo) -> dict[str, Any]:
     record: dict[str, Any] = {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
     service = service_for(process)
     if service is not None:
+        # The vault's gate refuses its verbs outside the root it ran with.
+        options = configuration_prefix([process]) if service.app == "agent-vault" else ()
         record.update({
-            "class": "service", "app": service.app, "start": [service.app, *service.start],
+            "class": "service", "app": service.app,
+            "start": [service.app, *options, *service.start],
         })
         if service.stop:
-            record["stop"] = [service.app, *service.stop]
+            record["stop"] = [service.app, *options, *service.stop]
         else:
             record["retire"] = RETIRE_ADVICE
         if service.note:

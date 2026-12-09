@@ -608,30 +608,54 @@ def test_gated_lifecycle_verbs_run_under_the_migrations_own_maintenance(
     ('--configuration-root "{root}" --native-default-owner --foreground', ()),
     ("--foreground --persistent", ()),
 ], ids=["separate", "equals", "native-default-owner", "no-root"])
-def test_a_vault_starts_again_with_the_configuration_root_it_ran_with(
-    home: Path, options: str, expected: tuple[str, ...],
+@pytest.mark.parametrize("activation", ["activated", "unactivated"])
+def test_a_vault_stops_and_starts_with_the_configuration_root_it_ran_with(
+    home: Path, options: str, expected: tuple[str, ...], activation: str,
 ) -> None:
     dispatch_profile(home)
     write(home / ".agent-vault" / "current-version", "0.2.0\n")
     install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
     root = home.parent / "adopted repo"
     root.mkdir()
     world = World(home)
     world.vault_options = options.format(root=root)
     world.start("agent-vault", "legacy")
     world.start("agent-dispatch", "legacy")
-    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+    # A failed activation makes the compensation stop the incoming vault as well.
+    footprints = FakeFootprints(
+        home, {
+            **DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",)),
+            "worktree-manager": ("2.0", ("worktree-manager",)),
+        },
+        unactivated=("worktree-manager",) if activation == "unactivated" else (),
+    )
+    carried = tuple(part.format(root=root) for part in expected)
+    # The plan's operator commands for the holder carry the same root.
+    advice = services.classify(world.running["agent-vault"])
+    assert advice["stop"] == ["agent-vault", *carried, "stop"]
+    assert advice["start"] == ["agent-vault", *carried, "start"]
 
-    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
 
-    assert applied["outcome"] == "applied", applied
-    starts = [
-        carried for (app, carried), (_app, verb, _side) in zip(world.options, world.verbs)
-        if app == "agent-vault" and verb == ("start",)
+    vault = [
+        (verb, side, options)
+        for (app, options), (_app, verb, side) in zip(world.options, world.verbs)
+        if app == "agent-vault"
     ]
-    assert starts == [tuple(part.format(root=root) for part in expected)]
-    stops = [carried for app, carried in world.options if app == "agent-vault"][:1]
-    assert stops == [()]
+    if activation == "activated":
+        assert result["outcome"] == "applied", result
+        assert [(verb, side) for verb, side, _ in vault] == [
+            (("stop",), "legacy"), (("start",), "new"),
+        ]
+    else:
+        assert result["outcome"] == "failed", result
+        assert [(verb, side) for verb, side, _ in vault] == [
+            (("stop",), "legacy"), (("start",), "new"), (("stop",), "new"),
+            (("start",), "legacy"),
+        ]
+    assert [options for _verb, _side, options in vault] == [carried] * len(vault)
 
 
 def test_a_census_root_with_spaces_keeps_its_argument_boundaries(tmp_path: Path) -> None:
