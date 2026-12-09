@@ -314,7 +314,12 @@ The steps around the copy run through the Manager's own entry points:
 - **Switch** snapshots the global launchers into the journal, activates the
   staged applications (their setup rewrites the launchers, and Manager
   activation retires the outgoing Manager daemon), then starts the stopped
-  services through the new launchers. Rollback restores the launchers the
+  services through the new launchers. Activation does not start the
+  agent-dispatch supervisor or the Bridge daemon, which undoing a failed
+  switch could not stop: the supervisor is started again after the migration,
+  and the Bridge daemon starts on its first use. Stage and the plan refuse a
+  footprint whose dispatch or Bridge would not defer them
+  (`activation-deferral-unsupported`). Rollback restores the launchers the
   applied migration recorded (on POSIX their mode too, and verification
   reports a mode-only drift), ensures the legacy Manager daemon through
   `worktree-manager mux-daemon ensure`, retires the app-footprint one and

@@ -195,7 +195,8 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
     (
         "dispatch-supervisor", _pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b"),
         "stop the agent-dispatch supervisor (its scheduled task or service) before the drain: "
-        "it starts autonomous sessions; start it again after the migration",
+        "it starts autonomous sessions; activation does not start it, so start it again "
+        "after the migration",
     ),
     (
         "picker",
@@ -215,7 +216,9 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
         "'agent-bridge service stop' terminates the daemon and every session it hosts, so "
         "migrate does not run it: end the bridge sessions and run it before --apply; "
         "agent-bridge commands are refused during the migration's maintenance, which also "
-        "keeps the daemon from restarting, and the drain stops before copying if it still runs",
+        "keeps the daemon from restarting, and the drain stops before copying if it still "
+        "runs; activation does not start it either, so it starts on its first use after the "
+        "migration",
     ),
 )
 
