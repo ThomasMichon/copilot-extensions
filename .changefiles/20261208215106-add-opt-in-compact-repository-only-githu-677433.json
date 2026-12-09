@@ -1,0 +1,9 @@
+{
+  "comment": "Add opt-in compact repository-only GitHub inventory queries with bounded traversal and quota evidence",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

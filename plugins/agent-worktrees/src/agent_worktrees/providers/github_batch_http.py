@@ -24,6 +24,37 @@ class Reply:
     primary_exhausted: bool = False
 
 
+@dataclass(frozen=True)
+class Backoff:
+    resource: str
+    not_before: float
+    reason: str
+
+
+def query_backoff(reply: Reply) -> Backoff | None:
+    """Keep primary exhaustion distinct from shared secondary throttling."""
+    now = time.time()
+    if reply.retry_at is not None:
+        return Backoff("shared-secondary", max(reply.retry_at, now + 60), "retry-after")
+    errors = reply.value.get("errors", []) if isinstance(reply.value, dict) else []
+    limited = isinstance(errors, list) and any(
+        isinstance(error, dict) and (
+            error.get("type") == "RATE_LIMITED"
+            or isinstance(error.get("extensions"), dict)
+            and error["extensions"].get("code") in ("RATE_LIMITED", "RATE_LIMIT")
+        )
+        for error in errors
+    )
+    if reply.status == 200 and not limited:
+        return None
+    if reply.primary_exhausted and reply.primary_reset is not None and reply.primary_reset > now:
+        return Backoff("graphql-primary", reply.primary_reset, "primary-exhausted")
+    if reply.status in (403, 429) or limited:
+        # Without valid primary evidence, conservatively retain the shared hold.
+        return Backoff("shared-secondary", now + 60, "provider-throttled")
+    return None
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -94,7 +125,27 @@ def read_query(
     repository: str, requests: tuple[PageRequest, ...], *,
     credentials: ObservationCredentials, deadline: float, invoke: Callable[..., Any],
 ) -> Reply:
-    document = query(repository, requests)
+    return _read_document(
+        query(repository, requests), credentials=credentials, deadline=deadline, invoke=invoke,
+    )
+
+
+def read_inventory_query(
+    repository: str, page_size: int, after: str | None, *,
+    credentials: ObservationCredentials, deadline: float, invoke: Callable[..., Any],
+) -> Reply:
+    """Send only the source-owned inventory shape through the shared query owner."""
+    from .github_inventory_query import query as inventory_query
+    return _read_document(
+        inventory_query(repository, page_size, after),
+        credentials=credentials, deadline=deadline, invoke=invoke,
+    )
+
+
+def _read_document(
+    document: dict[str, object], *, credentials: ObservationCredentials,
+    deadline: float, invoke: Callable[..., Any],
+) -> Reply:
     if deadline <= time.monotonic():
         raise ObservationCredentialError("batch operation deadline exhausted", transient=True)
     material = credentials.acquire()
