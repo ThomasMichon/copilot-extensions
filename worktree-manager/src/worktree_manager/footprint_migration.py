@@ -351,7 +351,8 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
         "revertible": applied["migrationId"] if applied else None,
         "forwarding": forwarding.report(home),
     }
-    refusals += forwarding.front_door_refusals(home) + steps.preflight(context)
+    recorded = None if context.direction == FORWARD or applied is None else applied["migrationId"]
+    refusals += forwarding.front_door_refusals(home, recorded) + steps.preflight(context)
     return report, refusals
 
 
@@ -821,8 +822,11 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
         # A legacy resolver an installer rewrote since the apply would write the
-        # legacy side during the copy back instead of waiting at the fence.
+        # legacy side during the copy back instead of waiting at the fence; the app
+        # footprint's front doors never wait, so the recorded legacy ones go back first.
         _forward(context, None)
+        _run(context, "front-doors", lambda: forwarding.publish_front_doors(
+            home, context.migration_id, str(applied["migrationId"])))
         _fence(context)
         stopped = _settle(context)
         if stopped is not None:

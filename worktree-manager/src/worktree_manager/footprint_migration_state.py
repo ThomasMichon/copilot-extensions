@@ -79,6 +79,14 @@ _EXCLUDED_NAMES = frozenset({
 # other. Excluded only directly under an application root (``StateRoot``); nested
 # names and project roots' files of the same name are ordinary state.
 _ROOT_SCAFFOLDING = ROOT_SCAFFOLDING
+# Per-process runtime markers an application root holds for its live service:
+# a routing table naming a pid and port, a relay port, an update-in-progress
+# epoch. Copied across, they send the incoming footprint's clients to a dead
+# legacy endpoint or hold its update path, so each footprint writes its own.
+_ROOT_RUNTIME = frozenset({
+    "active.json", "active.lock", "relay-port", "update-in-progress",
+    "update-in-progress.refcount", "serve.sock.endpoint",
+})
 
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
@@ -106,7 +114,7 @@ def excluded(name: str) -> bool:
     folded = name.casefold()
     return (
         folded in _EXCLUDED_NAMES or ".bak" in folded
-        or ".tmp-" in folded or folded.startswith("mux-daemon")
+        or ".tmp-" in folded or folded.startswith(("mux-daemon", ".ensure"))
         or folded.endswith(_EXCLUDED_SUFFIXES)
     )
 
@@ -134,7 +142,8 @@ class StateRoot:
         # Installer scaffolding sits only at an application root; a project's
         # identically named files are ordinary state.
         return top not in _fold(self.skip) and (
-            self.kind == "project" or top not in _ROOT_SCAFFOLDING
+            self.kind == "project"
+            or (top not in _ROOT_SCAFFOLDING and top not in _ROOT_RUNTIME)
         )
 
     def forward(self, rel: tuple[str, ...]) -> bool:

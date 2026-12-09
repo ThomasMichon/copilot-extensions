@@ -1,6 +1,7 @@
 """footprint migrate forwards the outgoing resolvers live sessions call by path."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -21,6 +22,8 @@ from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_forwarding as forwarding
 from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_migration_services as services
+from worktree_manager import footprint_migration_state as states
 
 VERSION = "9.9.9"
 OLD = {"resolve-runtime.ps1": b"# legacy resolver\r\n$AwPy = $null\r\n",
@@ -174,6 +177,91 @@ def test_an_installed_front_door_that_predates_the_fence_blocks_the_migration(
     assert _current(home) == OLD and steps.calls == ["preflight"]
     assert not follow.fence_active(home)
 
+
+# The app footprint's own launcher: it runs <root>/current-version's slot
+# directly and never consults a resolver or the fence.
+GENERIC = b"$slot = Join-Path $root (Get-Content current-version)\r\n& $slot @args\r\n"
+
+
+class ActivatingSteps(StagingSteps):
+    """Records the launchers and installs the app footprint's, as activation does."""
+
+    def switch(self, context: migration.Context) -> dict[str, Any]:
+        result = super().switch(context)
+        if context.direction == migration.FORWARD:
+            services.snapshot(self.home, ["agent-worktrees"],
+                              states.migration_dir(self.home, context.migration_id) / "launchers")
+            for door in services.launcher_files(self.home, ["agent-worktrees"]):
+                door.write_bytes(GENERIC)
+        return result
+
+
+def _fence_aware_doors(home: Path) -> dict[str, bytes]:
+    shipped = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "bin"
+    doors = {name: (shipped / name).read_bytes() for name in ("agent-worktrees", "agent-worktrees.ps1")}
+    doors["agent-worktrees.cmd"] = b'@powershell -File "%~dp0agent-worktrees.ps1" %*\r\n'
+    services.bin_dir(home).mkdir(parents=True, exist_ok=True)
+    for name, data in doors.items():
+        (services.bin_dir(home) / name).write_bytes(data)
+    return doors
+
+
+def test_an_applied_footprint_stays_rollbackable_through_its_front_doors(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    legacy = _fence_aware_doors(home)
+    applied = run(migration.apply, home, ActivatingSteps(home))
+    assert applied["outcome"] == "applied", applied
+    installed = {name: (services.bin_dir(home) / name).read_bytes() for name in legacy}
+    assert set(installed.values()) == {GENERIC}
+
+    plan = migration.plan(home, ActivatingSteps(home))
+    assert not [r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware"], plan
+
+    fenced: list[dict[str, bytes]] = []
+
+    def enumerate_processes() -> list[processes.ProcessInfo]:
+        if follow.fence_active(home):
+            fenced.append({name: (services.bin_dir(home) / name).read_bytes() for name in legacy})
+        return []
+
+    result = run(migration.rollback, home, ActivatingSteps(home), enumerator=enumerate_processes)
+
+    assert result["outcome"] == "rolled-back", result
+    # Every CLI call during the copy back goes through a door that waits at the fence.
+    assert fenced and all(doors == legacy for doors in fenced)
+    assert sorted(_step(result, "front-doors")["result"]["published"]) == sorted(legacy)
+    folder = home / ".copilot-extensions" / "footprint-migration" / result["migrationId"]
+    record = json.loads((folder / forwarding.FRONT_DOOR_RECORD).read_text(encoding="utf-8"))
+    assert {Path(entry["backup"]).read_bytes() for entry in record["entries"]} == {GENERIC}
+
+
+def test_a_rollback_refuses_while_the_recorded_front_doors_ignore_the_fence(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    _fence_aware_doors(home)
+    applied = run(migration.apply, home, ActivatingSteps(home))
+    assert applied["outcome"] == "applied", applied
+    # The recorded legacy .ps1 predates the fence.
+    folder = states.migration_dir(home, applied["migrationId"]) / "launchers"
+    record = services.read_snapshot(folder)
+    assert record is not None
+    stale = b"$AwPy = & resolve-runtime.ps1\r\nif (-not $AwPy) { install }\r\n"
+    digest = hashlib.sha256(stale).hexdigest()
+    (folder / "blobs" / digest).write_bytes(stale)
+    for row in record["files"]:
+        if row["name"] == "agent-worktrees.ps1":
+            row["sha256"] = digest
+    (folder / "launchers.json").write_text(json.dumps(record), encoding="utf-8")
+
+    plan = migration.plan(home, ActivatingSteps(home))
+    refusal = next(r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware")
+    assert [Path(path).name for path in refusal["paths"]] == ["agent-worktrees.ps1"]
+    result = run(migration.rollback, home, ActivatingSteps(home))
+    assert result["outcome"] == "refused", result
+    assert selector(home) == "new\n"
 
 def test_a_reverted_switch_restores_the_original_resolvers(home: Path) -> None:
     legacy_profile(home)

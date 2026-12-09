@@ -70,6 +70,27 @@ def test_durable_drop_in_directories_move_and_generated_registries_do_not(home: 
     assert not (apps / "agent-worktrees" / "status-monitor.d").exists()
 
 
+def test_service_runtime_markers_stay_with_the_footprint_that_wrote_them(home: Path) -> None:
+    legacy_profile(home)
+    bridge = home / ".agent-bridge"
+    for name in ("active.json", "relay-port", "update-in-progress",
+                 "update-in-progress.refcount", ".ensure-attempt"):
+        write(bridge / name, "7004\n")
+    write(home / ".agent-mcp" / "serve.sock.endpoint", "pipe\n")
+    write(home / ".demo" / "active.json", '{"project": 1}\n')
+
+    result = run(migration.apply, home, FakeSteps(home))
+
+    assert result["outcome"] == "applied", result
+    apps = _apps(home)
+    for name in ("active.json", "relay-port", "update-in-progress",
+                 "update-in-progress.refcount", ".ensure-attempt"):
+        assert not (apps / "agent-bridge" / name).exists(), name
+    assert not (apps / "agent-mcp" / "serve.sock.endpoint").exists()
+    project = home / ".copilot-extensions" / "repos" / "demo" / "active.json"
+    assert project.read_text(encoding="utf-8") == '{"project": 1}\n'
+
+
 def test_rollback_carries_back_a_project_registered_during_the_soak(home: Path) -> None:
     legacy_profile(home)
     assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
