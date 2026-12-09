@@ -634,6 +634,27 @@ def test_a_vault_starts_again_with_the_configuration_root_it_ran_with(
     assert stops == [()]
 
 
+def test_a_census_root_with_spaces_keeps_its_argument_boundaries(tmp_path: Path) -> None:
+    root = tmp_path / "adopted repo"
+    root.mkdir()
+    raw = f"python3\0-m\0agent_vault\0--configuration-root\0{root}\0service\0\0run\0".encode()
+    command, argv = processes.linux_command(raw)
+    assert argv is not None and argv[4:] == (str(root), "service", "", "run")
+    assert command == f"python3 -m agent_vault --configuration-root {root} service  run"
+
+    def prefix(cmdline: str, argv: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        return lifecycle.configuration_prefix([ProcessInfo(7, 1, None, cmdline, None, argv)])
+
+    expected = ("--configuration-root", str(root))
+    assert prefix(cast(str, command), argv) == expected
+    assert prefix(f"python3 -m agent_vault --configuration-root {root} service run") == expected
+    assert prefix(f"python3 -m agent_vault --configuration-root={root} --foreground") == expected
+    missing = tmp_path / "gone repo"
+    assert lifecycle.configuration_prefix([ProcessInfo(
+        7, 1, None, None, None, ("agent_vault", "--configuration-root", str(missing)),
+    )]) == ("--configuration-root", str(missing))
+
+
 def test_a_failed_stop_resumes_only_the_services_whose_stop_ran(home: Path) -> None:
     dispatch_profile(home)
     write(home / ".agent-vault" / "current-version", "0.2.0\n")

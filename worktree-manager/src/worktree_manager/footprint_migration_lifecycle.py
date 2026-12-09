@@ -115,12 +115,26 @@ def staged_gaps(footprint: Path, apps: Iterable[str]) -> dict[str, list[str]]:
 
 
 def _arguments(process: ProcessInfo) -> list[str]:
+    if process.argv is not None:
+        return list(process.argv)
     return [token.replace('"', "") for token in _ARGUMENT.findall(process.cmdline or "")]
+
+
+def _value(arguments: list[str], start: int, exact: bool) -> str:
+    """The option value at `start`; a flattened line may have split it at spaces."""
+    if not exact:
+        for end in range(len(arguments), start + 1, -1):
+            joined = " ".join(arguments[start:end])
+            if Path(joined).is_dir():
+                return joined
+    return arguments[start]
 
 
 def configuration_prefix(processes: Sequence[ProcessInfo]) -> tuple[str, ...]:
     """The global vault options that reselect the root a stopped service ran with.
 
+    Arguments keep their boundaries where the census has them; a flattened
+    display line takes the longest space-joined run that names a directory.
     A native default owner is reselected by the vault's own default-owner
     configuration, so it starts without an explicit root; so does a service
     whose command line names no root, or names more than one.
@@ -128,11 +142,13 @@ def configuration_prefix(processes: Sequence[ProcessInfo]) -> tuple[str, ...]:
     roots: set[str] = set()
     for process in processes:
         arguments = _arguments(process)
+        exact = process.argv is not None
         if "--native-default-owner" in arguments:
             return ()
         for index, argument in enumerate(arguments):
             if argument == "--configuration-root" and index + 1 < len(arguments):
-                roots.add(arguments[index + 1])
+                roots.add(_value(arguments, index + 1, exact))
             elif argument.startswith("--configuration-root="):
-                roots.add(argument.partition("=")[2])
+                split = [argument.partition("=")[2], *arguments[index + 1:]]
+                roots.add(_value(split, 0, exact))
     return ("--configuration-root", roots.pop()) if len(roots) == 1 else ()
