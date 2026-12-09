@@ -219,7 +219,6 @@
       "cd:session_host/host.py::SessionHost.serve::create_server": 1,
       "cd:session_host/host.py::SessionHost.serve_forever::serve_forever": 1,
       "cd:session_host/launch_v2.py::_fork_host::fork": 1,
-      "cd:session_host/launch_v2_host.py::run_v2_host::serve_forever": 1,
       "cd:headed/backend.py::HeadedBackend.serve::start_server": 1,
       "cd:headed/backend.py::HeadedBackend.serve::create_server": 1,
       "c:owner_startup.py::spawn_owner_process::spawn_daemon": 1,

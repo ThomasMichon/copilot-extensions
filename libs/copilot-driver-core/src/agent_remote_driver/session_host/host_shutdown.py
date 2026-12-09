@@ -252,12 +252,14 @@ class _Child(Protocol):
 class Shutdown:
     """A v2 Host's single shutdown routine, run at most once.
 
-    It runs on an authenticated ``terminate``, on owner stop and when copilot
-    exits on its own. ``finished`` is set once the routine has ended, every
-    ``terminate`` connection waiting on it has written ``X`` or given up, and
-    the reader has relayed copilot's final output or the deadline has passed,
-    so nothing that waits on it can close the Host under an unsent ``X`` or
-    under frames an attached front is still being sent.
+    It runs on an authenticated ``terminate``, on owner stop, when copilot
+    exits on its own and when one of the Host's own tasks fails (``fail``).
+    ``finished`` is set once the routine has ended, every ``terminate``
+    connection waiting on it has written ``X`` or given up, and the reader
+    has relayed copilot's final output or the deadline has passed, so
+    nothing that waits on it can close the Host under an unsent ``X`` or
+    under frames an attached front is still being sent. A failed Host never
+    reports ``complete`` and never runs ``drain_complete``: its claim stays.
     """
 
     def __init__(
@@ -276,7 +278,24 @@ class Shutdown:
         self._lapse: asyncio.TimerHandle | None = None
         self._forwarding = False
         self._lapsed = False
+        self._failure: str | None = None
         self.finished = asyncio.Event()
+
+    @property
+    def deadline(self) -> float | None:
+        """The routine's loop-time deadline, once it has started."""
+        return self._deadline if self._task is not None else None
+
+    @property
+    def failed(self) -> bool:
+        """True when the Host failed, or the routine was abandoned or raised."""
+        if self._failure is not None:
+            return True
+        task = self._task
+        if task is None or not task.done():
+            # ``finished`` without a finished routine means ``cancel()``.
+            return self.finished.is_set()
+        return task.cancelled() or task.exception() is not None
 
     def start(self) -> asyncio.Task[tuple[str, int]]:
         if self._task is None:
@@ -284,8 +303,35 @@ class Shutdown:
             self._deadline = loop.time() + SHUTDOWN_DEADLINE_S
             self._lapse = loop.call_at(self._deadline, self._on_lapse)
             self._task = loop.create_task(self._run(self._deadline))
-            self._task.add_done_callback(lambda _task: self._settle())
+            self._task.add_done_callback(self._ended)
         return self._task
+
+    def fail(self, reason: str) -> asyncio.Task[tuple[str, int]]:
+        """Record a Host failure and start the routine (design 7.1).
+
+        A failure after the routine has ended changes nothing: its outcome
+        is already final.
+        """
+        if self._failure is None and (self._task is None or not self._task.done()):
+            self._failure = reason
+            log.warning("Session Host failed (%s); shutting down", reason)
+        return self.start()
+
+    def supervise(self, task: asyncio.Task[Any], name: str) -> None:
+        """Fail the Host if ``task`` raises or ends before shutdown starts."""
+        def done(task: asyncio.Task[Any]) -> None:
+            if task.cancelled():
+                return
+            error = task.exception()
+            if self.finished.is_set():
+                return
+            if error is not None:
+                log.warning("Session Host %s task failed", name, exc_info=error)
+                self.fail(name)
+            elif self._task is None:
+                self.fail(name)
+
+        task.add_done_callback(done)
 
     async def run(self) -> tuple[str, int]:
         """Start the routine if needed and return ``(status, remaining)``."""
@@ -338,7 +384,11 @@ class Shutdown:
     ) -> None:
         """Run shutdown for a ``terminate`` connection, then send it ``X``."""
         with self.hold():
-            status, remaining = await self.run()
+            try:
+                status, remaining = await self.run()
+            except Exception:
+                # The routine itself failed: still a verified answer.
+                status, remaining = "incomplete", 1
             payload = session.terminated(auth, status, remaining)
             with contextlib.suppress(asyncio.TimeoutError, OSError, ConnectionError):
                 await asyncio.wait_for(
@@ -377,6 +427,23 @@ class Shutdown:
                 if not waiting.done():
                     waiting.cancel()
 
+    async def reader_failed(
+        self, stdout: asyncio.StreamReader | None, relay: Callable[[int], Awaitable[None]],
+    ) -> None:
+        """Shut down after the reader failed; keep copilot's stdout from blocking.
+
+        Copilot's remaining output is discarded, not relayed, so copilot can
+        still exit while it is terminated. The caller holds ``forwarding``,
+        so a stdout that never reaches EOF holds ``finished`` only to the
+        deadline.
+        """
+        self.fail("reader")
+        if stdout is not None:
+            with contextlib.suppress(Exception):
+                while await stdout.read(1 << 16):
+                    pass
+        await self.follow_exit(relay)
+
     async def watch(self) -> None:
         """Reap exited orphans, and notice a copilot exit its stdout hid."""
         while self._task is None:
@@ -384,6 +451,12 @@ class Shutdown:
             reap_orphans(self._child.pid)
             if self._child.returncode is not None:
                 self.start()
+
+    def _ended(self, task: asyncio.Task[tuple[str, int]]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("Session Host shutdown routine failed", exc_info=task.exception())
+            self._failure = self._failure or "shutdown"
+        self._settle()
 
     def _on_lapse(self) -> None:
         self._lapsed = True
@@ -411,7 +484,10 @@ class Shutdown:
         stopping = self._observe(self._terminate())
         await asyncio.wait((stopping,), timeout=max(0.0, deadline - loop.time()))
         remaining = await drain(child_wait, self._child.pid, deadline, clock=loop.time)
-        if remaining == 0 and self._drain_complete is not None:
+        if self._failure is not None:
+            # A failed Host is never complete: its claim stays in place.
+            remaining = max(remaining, 1)
+        elif remaining == 0 and self._drain_complete is not None:
             try:
                 self._drain_complete()
             except Exception:

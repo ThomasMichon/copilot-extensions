@@ -732,43 +732,94 @@ def test_kill_host_refuses_a_reused_host_pid(monkeypatch: pytest.MonkeyPatch) ->
 
 
 _FAILED_START_SCRIPT = r"""
-import asyncio, json, os, sys, time
+import asyncio, json, os, signal, socket, sys, time
+from agent_remote_driver import preference_attestation
+from agent_remote_driver.session_host import host_custody, host_shutdown, launch_v2_host
 from agent_remote_driver.session_host import host_registration as reg
-from agent_remote_driver.session_host import host_shutdown, launch_v2_host
+from agent_remote_driver.session_host import preference_spawn
 from agent_remote_driver.session_host.launch_v2 import LaunchRequest
 
-PIDFILE = sys.argv[1]
-# A copilot whose setsid grandchild holds none of its pipes, so only the
-# drain, not copilot's death, can end it.
-COPILOT = ("import os, subprocess, sys, time; "
-           "p = subprocess.Popen(['sleep', '60'], start_new_session=True, "
-           "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-           "open(sys.argv[1] + '.tmp', 'w').write(str(p.pid)); "
-           "os.replace(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(60)")
+PIDFILE, SCENARIO = sys.argv[1], sys.argv[2]
+# Copilot starts a setsid grandchild that only the drain, not copilot's
+# death, can end. In "hold" mode it also keeps copilot's stdout open; in
+# "flood" mode copilot then writes a line longer than the reader's limit.
+COPILOT = '''
+import os, subprocess, sys, time
+pidfile, mode = sys.argv[1], sys.argv[2]
+out = None if mode == "hold" else subprocess.DEVNULL
+p = subprocess.Popen(["sleep", "60"], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
+with open(pidfile + ".tmp", "w") as f:
+    f.write(str(p.pid))
+os.replace(pidfile + ".tmp", pidfile)
+if mode == "flood":
+    print("x" * 4096, flush=True)
+time.sleep(60)
+'''
+MODE = {"attestation": "hold", "sigterm": "hold", "reader": "flood"}.get(SCENARIO, "quiet")
 read_fd, write_fd = os.pipe()
 os.set_blocking(read_fd, False)
 removed, observed = [], {}
-real_drain = launch_v2_host.drain
+real_drain, real_reap = launch_v2_host.drain, host_custody.reap_child
+
+
+def wait_for_grandchild():
+    deadline = time.monotonic() + 20
+    while not os.path.exists(PIDFILE) and time.monotonic() < deadline:
+        time.sleep(0.02)
 
 
 async def fake_spawn(argv, cwd, env, **_policy):
     return await asyncio.create_subprocess_exec(
-        sys.executable, "-c", COPILOT, PIDFILE,
+        sys.executable, "-c", COPILOT, PIDFILE, MODE, limit=1024,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
 
 
 def failing_write(dirfd, **_facts):
-    deadline = time.monotonic() + 20
-    while not os.path.exists(PIDFILE) and time.monotonic() < deadline:
-        time.sleep(0.02)
+    wait_for_grandchild()
     raise reg.RegistrationError("unsafe-directory")
+
+
+def broken_host(*_args, **_kwargs):
+    wait_for_grandchild()
+    raise RuntimeError("constructor failed")
+
+
+def prepare_launch(argv, env, cwd):
+    reader, writer = socket.socketpair()
+    return ["copilot"], env, {}, reader, writer
+
+
+def read_frame(reader):
+    wait_for_grandchild()
+    if SCENARIO == "sigterm":
+        # The owner stop is not installed yet: the launch is cancelled.
+        os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            reader.recv(1)
+        except OSError:
+            pass
+    return {}
+
+
+def verify_frame(*_args):
+    raise ValueError("attestation rejected")
+
+
+async def quick_reap(child, grace=5.0, *, terminate_grace=0.0):
+    # The spawn's own bounded reap, at test speed.
+    observed.setdefault("reaps", []).append(terminate_grace)
+    await real_reap(child, 0.3, terminate_grace=min(terminate_grace, 0.3))
 
 
 async def observed_drain(*args, **kwargs):
     try:
-        observed["reply"] = os.read(read_fd, 200).decode()
+        observed["reply"] = os.read(read_fd, 400).decode()
     except BlockingIOError:
         observed["reply"] = None
+    # A SIGTERM during the failure teardown is ignored, never fatal.
+    os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.sleep(0.05)
     observed["remaining"] = await real_drain(*args, **kwargs)
     return observed["remaining"]
 
@@ -779,16 +830,30 @@ async def main():
         return
     launch_v2_host._spawn_child = fake_spawn
     launch_v2_host.drain = observed_drain
-    reg.write_registration = failing_write
+    reg.write_registration = lambda dirfd, **facts: None
     reg.remove_launch_files = lambda *args: removed.append(args)
-    request = LaunchRequest("sid-1", "0" * 32, {"boot_id": "boot"}, None, None, ["copilot"])
+    argv = ["copilot"]
+    if SCENARIO == "registration":
+        reg.write_registration = failing_write
+    elif SCENARIO == "constructor":
+        launch_v2_host.SessionHost = broken_host
+    elif SCENARIO in ("attestation", "sigterm"):
+        argv = [preference_attestation.SHELL_MARKER, "copilot"]
+        preference_spawn.prepare_launch = prepare_launch
+        preference_spawn.read_frame = read_frame
+        preference_spawn.verify_frame = verify_frame
+        host_custody.reap_child = quick_reap
+    request = LaunchRequest("sid-1", "0" * 32, {"boot_id": "boot"}, None, None, argv)
     held = launch_v2_host.Held(-1, os.getpid(), 1, os.getsid(0))
     error = None
     try:
         await launch_v2_host.run_v2_host.__wrapped__(
             -1, request, "ab" * 32, held, launch_v2_host._Reply(write_fd))
-    except reg.RegistrationError as exc:
-        error = exc.code
+    except asyncio.CancelledError:
+        error = "cancelled"
+    except Exception as exc:
+        # The Host re-raises its original failure after the teardown.
+        error = getattr(exc, "code", type(exc).__name__)
     grandchild = int(open(PIDFILE).read())
     try:
         os.kill(grandchild, 0)
@@ -801,26 +866,46 @@ async def main():
 asyncio.run(main())
 """
 
+_READY_FIELDS = {"host_pid", "host_sid", "host_start_ticks", "port"}
 
-def test_failed_start_drains_descendants_and_keeps_the_claim(tmp_path: Path) -> None:
+
+@pytest.mark.parametrize(("scenario", "error", "reply", "reaps"), [
+    # Registration publication fails after copilot started.
+    ("registration", "unsafe-directory", {"error": "unsafe-directory"}, None),
+    # The Host object cannot be built around a running copilot.
+    ("constructor", "RuntimeError", {"error": "host-failed"}, None),
+    # Attestation rejected; the wrapper's descendant even holds its stdout.
+    ("attestation", "ValueError", {"error": "host-failed"}, [5]),
+    # SIGTERM while copilot is being attested, before the owner stop exists.
+    ("sigterm", "cancelled", {"error": "host-failed"}, [5]),
+    # The child-output reader fails while copilot runs, after the reply.
+    ("reader", "host-failed", _READY_FIELDS, None),
+])
+def test_failed_start_drains_descendants_and_keeps_the_claim(
+    tmp_path: Path, scenario: str, error: str, reply: Any, reaps: list[float] | None,
+) -> None:
     # Never in pytest's own process: becoming a subreaper is irreversible.
     env = {
         key: value for key, value in os.environ.items() if key not in _SCRUBBED
     }
     env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
     result = subprocess.run(
-        [sys.executable, "-c", _FAILED_START_SCRIPT, str(tmp_path / "grandchild.pid")],
-        capture_output=True, text=True, timeout=120, env=env, check=True,
+        [sys.executable, "-c", _FAILED_START_SCRIPT, str(tmp_path / "grandchild.pid"), scenario],
+        capture_output=True, text=True, timeout=120, env=env, check=False,
     )
+    assert result.returncode == 0, result.stderr
     outcome = json.loads(result.stdout.strip().splitlines()[-1])
     if "skip" in outcome:
         pytest.skip(outcome["skip"])
-    # The registration write failed after copilot started: the foreground got
-    # its error before the drain began, the orphaned setsid grandchild was
-    # killed and reaped, and the spent claim's files were never removed.
+    sent = json.loads(outcome.pop("reply"))
+    assert (set(sent) if isinstance(reply, set) else sent) == reply
+    assert outcome.pop("reaps", None) == reaps
+    # Every failure after the claim ends in the one failure teardown: the
+    # foreground was answered before the drain began, the orphaned setsid
+    # grandchild was killed and reaped, a SIGTERM during the teardown was
+    # ignored, and the spent claim's files were never removed.
     assert outcome == {
-        "error": "unsafe-directory", "reply": '{"error":"unsafe-directory"}\n',
-        "remaining": 0, "alive": False, "removed": 0, "children": [],
+        "error": error, "remaining": 0, "alive": False, "removed": 0, "children": [],
     }
 
 

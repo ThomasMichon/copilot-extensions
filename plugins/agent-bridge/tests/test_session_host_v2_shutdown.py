@@ -743,3 +743,153 @@ def test_the_drain_kills_and_reaps_an_orphaned_setsid_grandchild() -> None:
     # after the drain killed it.
     assert outcome == {"status": "complete", "remaining": 0, "alive": False, "children": []}
     assert "drained" in result.stderr
+
+
+# -- failures inside the Host (design 7.1 "Failure teardown") ---------------
+
+
+@pytest.mark.asyncio
+async def test_a_routine_that_raises_is_answered_incomplete_and_keeps_the_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken_drain(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError("drain failed")
+
+    monkeypatch.setattr(host_shutdown, "drain", broken_drain)
+    drained: list[bool] = []
+    async with _host(_FakeChild(), drain_complete=lambda: drained.append(True)) as (host, port):
+        assert await _terminate(port) == ("incomplete", 1)
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and shutdown.failed
+    assert not drained
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["raises", "returns"])
+async def test_a_watch_that_ends_early_shuts_the_host_down_as_failed(
+    monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    async def watch(_self: host_shutdown.Shutdown) -> None:
+        if ending == "raises":
+            raise RuntimeError("watch failed")
+
+    monkeypatch.setattr(host_shutdown.Shutdown, "watch", watch)
+    _subreaper(monkeypatch, set())
+    drained: list[bool] = []
+    child = _FakeChild()
+    async with _host(child, drain_complete=lambda: drained.append(True)) as (host, port):
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and shutdown.failed
+        assert child.killed and await _refused(port)
+    # The drain found nothing, but a failed Host never removes its claim.
+    assert not drained
+
+
+class _NarrowChild(_FakeChild):
+    """A child whose stdout reader overflows on any line longer than 64 bytes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stdout = asyncio.StreamReader(limit=64)
+
+
+@pytest.mark.asyncio
+async def test_a_reader_failure_shuts_the_host_down_as_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _subreaper(monkeypatch, set())
+    drained: list[bool] = []
+    child = _NarrowChild()
+    async with _host(child, drain_complete=lambda: drained.append(True)) as (host, port):
+        reader, writer = await _attach(port)
+        child.feed_frame(b"x" * 200)
+        # The reader failed: copilot is killed, the front still hears that it
+        # ended, and the routine finishes instead of waiting forever.
+        liveness = await asyncio.wait_for(proto.read_message(reader), 5)
+        assert liveness == (proto.MsgType.LIVENESS, proto.pack_liveness(False, -9))
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and shutdown.failed and child.killed
+        writer.close()
+    assert not drained
+
+
+@pytest.mark.asyncio
+async def test_a_failing_front_ends_only_its_own_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _subreaper(monkeypatch, set())
+    real = SessionHost._handle_front
+    calls: list[int] = []
+
+    async def handle(self: SessionHost, reader: Any, writer: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("front failed")
+        await real(self, reader, writer)
+
+    monkeypatch.setattr(SessionHost, "_handle_front", handle)
+    async with _host(_FakeChild()) as (host, port):
+        reader, writer = await _connect(port)
+        assert await _closed(reader)
+        writer.close()
+        # The Host still serves: the next connection's terminate completes.
+        assert await _terminate(port) == ("complete", 0)
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and not shutdown.failed
+
+
+@pytest.mark.asyncio
+async def test_a_failed_v2_owner_stop_leaves_the_exit_to_the_failure_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    monkeypatch.setattr(host_custody, "_arm_exit_deadline", lambda bound: calls.append(bound))
+    monkeypatch.setattr(os, "_exit", lambda code: calls.append(("exit", code)))
+
+    class _Host:
+        v2 = True
+
+        async def shutdown(self) -> tuple[str, int]:
+            raise RuntimeError("routine failed")
+
+        async def wait_child(self) -> None:
+            calls.append("wait_child")
+
+        async def close(self) -> None:
+            calls.append("close")
+
+    child = _FakeChild()
+    await host_custody._owner_stop(_Host(), child)
+    # Only the bounded exit deadline remains; nothing exits mid-teardown.
+    assert calls == [host_custody._OWNER_STOP_BOUND_S] and not child.killed
+
+
+class _Obedient(_FakeChild):
+    """A child that exits on SIGTERM; counts its ``wait()`` calls."""
+
+    def __init__(self, *, obeys: bool) -> None:
+        super().__init__()
+        self.obeys = obeys
+        self.waits = 0
+
+    def terminate(self) -> None:
+        if self.obeys:
+            self.finish(-15)
+
+    async def wait(self) -> int:
+        self.waits += 1
+        return await super().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("obeys", "killed"), [(True, False), (False, True)])
+async def test_a_graceful_reap_terminates_first_with_a_single_wait(
+    obeys: bool, killed: bool,
+) -> None:
+    child = _Obedient(obeys=obeys)
+    await asyncio.wait_for(host_custody.reap_child(child, 1, terminate_grace=0.05), 5)
+    assert child.returncode is not None and child.killed is killed and child.waits == 1

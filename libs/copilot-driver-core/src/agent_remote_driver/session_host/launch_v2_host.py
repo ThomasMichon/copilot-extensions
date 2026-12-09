@@ -11,14 +11,16 @@ serving until its shutdown routine finishes (design sections 6.1 and 7.1).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import functools
 import json
+import logging
 import os
 import signal
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar, cast
 
 from agent_procutil.daemon_instances import daemon_entrypoint
@@ -29,7 +31,7 @@ from .child_io import finish_stderr_capture
 from .host import SessionHost
 from .host_auth import HostAuth
 from .host_custody import install_owner_stop, process_start_ticks, reap_child
-from .host_shutdown import SHUTDOWN_DEADLINE_S, drain, set_child_subreaper
+from .host_shutdown import SHUTDOWN_DEADLINE_S, X_WRITE_BOUND_S, drain, set_child_subreaper
 from .launch_v2 import EXIT_FAILED, LAUNCH_ENV, LaunchRequest
 from .launcher import _ACQUISITION_ENV, _require_receiving_policy, _spawn_child
 from .startup_admission import CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient
@@ -38,6 +40,8 @@ if sys.platform == "win32":  # pragma: no cover - the v2 far side is POSIX-only
     raise ImportError("the v2 Session Host requires a POSIX far side")
 
 _CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
+_ResultT = TypeVar("_ResultT")
+log = logging.getLogger("agent-bridge.session-host")
 
 
 class _DaemonDecorator(Protocol):
@@ -166,12 +170,94 @@ def run_child(dirfd: int, request: LaunchRequest, secret: str, write_fd: int) ->
     return EXIT_FAILED
 
 
+class HostFailed(reg.RegistrationError):
+    """The Host failed after its claim; the launch is spent."""
+
+    def __init__(self) -> None:
+        super().__init__("host-failed")
+
+
+class _Started:
+    """What this launch has started so far, for its failure teardown."""
+
+    def __init__(self) -> None:
+        self.child: Any = None
+        self.host: SessionHost | None = None
+
+
+class _TermGuard:
+    """SIGTERM handling outside the Host's own owner stop.
+
+    Before the owner stop is installed (while copilot is being spawned and
+    attested) a SIGTERM cancels the launch, which routes it through the
+    failure teardown. Once teardown begins later SIGTERMs are ignored: the
+    default action would end the Host mid-drain and leave the descendants
+    it inherited running.
+    """
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._task = asyncio.current_task()
+        self._tearing_down = False
+        self._installed = False
+
+    def install(self) -> bool:
+        try:
+            self._loop.add_signal_handler(signal.SIGTERM, self._on_sigterm)
+        except (NotImplementedError, RuntimeError, ValueError):
+            return False
+        self._installed = True
+        return True
+
+    def _on_sigterm(self) -> None:
+        task, self._task = self._task, None
+        if task is not None and not self._tearing_down:
+            task.cancel()
+
+    def teardown(self) -> bool:
+        """Ignore SIGTERM from now on; True when this guard holds the handler.
+
+        Replacing the owner stop's handler, instead of removing it, leaves no
+        moment in which SIGTERM has its default action.
+        """
+        self._tearing_down = True
+        return self.install()
+
+    def remove(self) -> None:
+        if self._installed:
+            with contextlib.suppress(Exception):
+                self._loop.remove_signal_handler(signal.SIGTERM)
+
+
 @daemon_entrypoint("agent-bridge-session-host", source=__file__, purpose="production")
 async def run_v2_host(
     dirfd: int, request: LaunchRequest, secret: str,
     held: Held, reply: _Reply,
 ) -> None:
-    """Start copilot, serve, register, reply; run until shutdown finishes."""
+    """Start copilot, serve, register, reply; run until shutdown finishes.
+
+    Every failure after the claim -- spawn, attestation, construction, bind,
+    registration, serving or the shutdown routine itself -- ends in
+    :func:`fail_teardown` (design 7.1, A.13).
+    """
+    started = _Started()
+    guard = _TermGuard()
+    guard.install()
+    try:
+        await _serve(dirfd, request, secret, held, reply, started, guard)
+    except BaseException as error:
+        guard.teardown()
+        code = error.code if isinstance(error, reg.RegistrationError) else "host-failed"
+        await fail_teardown(reply, code, started)
+        raise
+    finally:
+        guard.remove()
+
+
+async def _serve(
+    dirfd: int, request: LaunchRequest, secret: str, held: Held,
+    reply: _Reply, started: _Started, guard: _TermGuard,
+) -> None:
     cwd, policy_context = request.cwd, request.policy_context
     child_argv = request.child_argv
     startup_context = os.environ.get(_STARTUP_ENV)
@@ -192,23 +278,23 @@ async def run_v2_host(
         if child_argv[0] == SHELL_MARKER:
             from .preference_spawn import spawn_attested
 
-            child, receipt = await spawn_attested(
+            # A refused or failed attestation reaps its own wrapper; the
+            # failure teardown then drains whatever the wrapper started.
+            started.child, receipt = await spawn_attested(
                 child_argv, cwd, None, spawn, before_exec=admit_execution,
             )
         else:
-            child = await spawn(child_argv, cwd, None)
-            receipt = execution_receipt(child_argv, None, child.pid or 0)
+            started.child = await spawn(child_argv, cwd, None)
+            receipt = execution_receipt(child_argv, None, started.child.pid or 0)
     finally:
         if startup is not None:
             startup.close()
-    launch_id = request.launch_id
-    host = SessionHost(
+    child, launch_id = started.child, request.launch_id
+    host = started.host = SessionHost(
         child, preference_receipt=receipt, lifetime_policy="acp",
         v2_auth=HostAuth(bytes.fromhex(secret), request.session_id, launch_id),
         drain_complete=lambda: reg.remove_launch_files(dirfd, launch_id),
     )
-    tasks: list[asyncio.Task[Any]] = []
-    finished = False
     uninstall_stop = install_owner_stop(host, child)
     try:
         port = await host.serve(port=0)
@@ -221,53 +307,67 @@ async def run_v2_host(
             "port": port, "host_pid": held.host_pid,
             "host_start_ticks": held.host_start_ticks, "host_sid": held.host_sid,
         })
-        tasks.append(asyncio.create_task(host.serve_forever()))
-        tasks.append(asyncio.create_task(host.wait_child()))
-        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            await task
-        finished = True
-    except BaseException as error:
-        # Answer now; the teardown below can take up to its own deadline.
-        reply.error(error.code if isinstance(error, reg.RegistrationError) else "host-failed")
-        raise
+        # Until the shutdown routine (normal or failed) has finished.
+        await host.wait_child()
+        shutdown = host.v2_shutdown
+        if shutdown is None or shutdown.failed:
+            raise HostFailed()
     finally:
-        uninstall_stop()
-        for task in tasks:
-            task.cancel()
-        try:
-            await host.close()
-        finally:
-            try:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            finally:
-                try:
-                    await reap_child(child)
-                finally:
-                    try:
-                        if not finished:
-                            await drain_failed_start(child)
-                    finally:
-                        await finish_stderr_capture(child)
+        if not guard.teardown():
+            uninstall_stop()
+    await host.close()
+    await reap_child(child)
+    await finish_stderr_capture(child)
 
 
-async def drain_failed_start(child: Any) -> int:
-    """Kill and reap what copilot left behind when shutdown never ran.
+async def fail_teardown(reply: _Reply, code: str, started: _Started) -> int:
+    """The one teardown for every failure after the claim (design 7.1).
 
-    A failed start (the bind or the registration write failing after copilot
-    started) or a failure while serving closes the Host without its shutdown
-    routine, and killing copilot alone would leave the descendants this
-    subreaper inherited running. This drain is bounded by the shutdown
-    deadline. It never calls the drain-complete callback: the claim stays,
-    because the launch is spent (design A.13, rows 13-1 and 13-9). Returns
-    the number of processes still outstanding.
+    Answers the foreground if it is still waiting, closes the Host, reaps
+    copilot and kills and reaps every descendant this subreaper inherited,
+    within the shutdown deadline. It never calls the drain-complete
+    callback: the claim stays, because the launch is spent (design A.13).
+    Each step runs even when an earlier one fails. Returns the number of
+    processes still outstanding.
     """
+    reply.error(code)
     loop = asyncio.get_running_loop()
-    waiter = asyncio.ensure_future(child.wait())
+    now = loop.time()
+    host, child = started.host, started.child
+    shutdown = host.v2_shutdown if host is not None else None
+    began = shutdown.deadline if shutdown is not None else None
+    # A routine that already ran keeps its deadline; the drain still gets
+    # a short pass for whatever that routine could not finish.
+    deadline = max(now + SHUTDOWN_DEADLINE_S if began is None else began, now + X_WRITE_BOUND_S)
+    if host is not None:
+        await _logged(host.close(), "close")
+    if child is not None:
+        await _logged(reap_child(child), "reap")
+    remaining = await _logged(_drain_after(child, deadline), "drain")
+    if child is not None:
+        await _logged(finish_stderr_capture(child), "stderr")
+    return 1 if remaining is None else remaining
+
+
+async def _drain_after(child: Any, deadline: float) -> int:
+    loop = asyncio.get_running_loop()
+    if child is None:
+        waiter: asyncio.Future[Any] = loop.create_future()
+        waiter.set_result(None)
+    else:
+        waiter = asyncio.ensure_future(child.wait())
     try:
-        return await drain(waiter, child.pid, loop.time() + SHUTDOWN_DEADLINE_S, clock=loop.time)
+        return await drain(waiter, getattr(child, "pid", None), deadline, clock=loop.time)
     finally:
         if not waiter.done():
             waiter.cancel()
         elif not waiter.cancelled():
             waiter.exception()
+
+
+async def _logged(step: Awaitable[_ResultT], name: str) -> _ResultT | None:
+    try:
+        return await step
+    except Exception:
+        log.warning("Session Host failure teardown step %s failed", name, exc_info=True)
+        return None
