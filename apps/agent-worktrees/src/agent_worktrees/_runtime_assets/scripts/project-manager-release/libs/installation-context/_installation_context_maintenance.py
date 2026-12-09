@@ -149,6 +149,39 @@ def _maintenance_result(
     }
 
 
+# maintenance admission: token-env-v1
+MAINTENANCE_ADMISSION_ENV = "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN"
+
+
+def _maintenance_admitted(
+    maintenance: Mapping[str, Any], environment: Mapping[str, str]
+) -> bool:
+    """Admit the active maintenance owner's own lifecycle commands.
+
+    The owner passes its sidecar token privately through the environment; only
+    an exact match on live, authorizable maintenance is admitted. Stale or
+    invalid maintenance is never admitted, and the token is never echoed.
+    """
+
+    offered = environment.get(MAINTENANCE_ADMISSION_ENV)
+    if not offered or maintenance["state"] != "active" or not maintenance["sidecar"]:
+        return False
+    try:
+        value = read_json(Path(maintenance["sidecar"]))
+    except (InstallationContextError, OSError, ValueError):
+        return False
+    token = value.get("token") if isinstance(value, Mapping) else None
+    if not isinstance(token, str) or len(token) < 32:
+        return False
+    return secrets.compare_digest(token.encode("utf-8"), offered.encode("utf-8"))
+
+
+def _maintenance_blocks(maintenance: Mapping[str, Any], environment: Mapping[str, str]) -> bool:
+    if maintenance["state"] == "stale":
+        return True
+    return maintenance["state"] == "active" and not _maintenance_admitted(maintenance, environment)
+
+
 def _require_management_authorization(
     *,
     profile: Path,

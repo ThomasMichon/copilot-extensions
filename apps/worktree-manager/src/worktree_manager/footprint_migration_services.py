@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import write_json_private, write_private
+from .footprint_migration_lifecycle import configuration_prefix
 from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS
 
@@ -212,8 +213,9 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
     (
         "bridge-daemon", _bridge_daemon,
         "'agent-bridge service stop' terminates the daemon and every session it hosts, so "
-        "migrate does not run it: end the bridge sessions, then run it before the drain "
-        "timeout; the daemon restarts on the next agent-bridge command",
+        "migrate does not run it: end the bridge sessions and run it before --apply; "
+        "agent-bridge commands are refused during the migration's maintenance, which also "
+        "keeps the daemon from restarting, and the drain stops before copying if it still runs",
     ),
 )
 
@@ -300,11 +302,14 @@ def classify(process: ProcessInfo) -> dict[str, Any]:
     record: dict[str, Any] = {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
     service = service_for(process)
     if service is not None:
+        # The vault's gate refuses its verbs outside the root it ran with.
+        options = configuration_prefix([process]) if service.app == "agent-vault" else ()
         record.update({
-            "class": "service", "app": service.app, "start": [service.app, *service.start],
+            "class": "service", "app": service.app,
+            "start": [service.app, *options, *service.start],
         })
         if service.stop:
-            record["stop"] = [service.app, *service.stop]
+            record["stop"] = [service.app, *options, *service.stop]
         else:
             record["retire"] = RETIRE_ADVICE
         if service.note:
@@ -359,7 +364,7 @@ def scrubbed_environment(environ: Mapping[str, str] | None = None) -> dict[str, 
     )
     dropped = {
         "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT", "AGENT_HOME",
-        "AGENT_RT_ROOT", "AGENT_CONTAINERS_STATE_DIR",
+        "AGENT_RT_ROOT", "AGENT_CONTAINERS_STATE_DIR", "COPILOT_EXTENSIONS_MAINTENANCE_TOKEN",
         "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__",
         *(prefix + suffix for prefix in prefixes for suffix in suffixes),
     }
