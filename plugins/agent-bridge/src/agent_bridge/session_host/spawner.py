@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
+from ..committed_cleanup import settle_held
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
 from .remote_stop import parse_stop_verdict, remote_stop_command
@@ -396,10 +397,10 @@ class CodeSpaceSpawner:
                 child_argv, cwd=cwd, env=env, session_id=session_id,
                 preparation_relays=preparation_relays,
             )
-        except BaseException:
-            for relay in preparation_relays:
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await relay.stop()
+        except BaseException as exc:
+            stops = [relay.stop for relay in preparation_relays]
+            if await settle_held(stops, "relay cleanup") and isinstance(exc, Exception):
+                raise asyncio.CancelledError from exc
             raise
 
     async def _spawn(

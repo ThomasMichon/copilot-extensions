@@ -192,6 +192,11 @@ class HostIndex(_IndexCache):
             sid: row for sid, row in undecodable.items() if sid not in records
         }
         hosts.update((sid, host_record_v2.record_wire(r)) for sid, r in records.items())
+        if len(hosts) > len(records) or any(map(host_record_v2.is_v2, records.values())):
+            # A v2 journal and its secret, or a row this writer cannot read (it
+            # may be one), survive any rewrite as a v2 commit does (I5, I3).
+            _private_root(self._path.parent)
+            durable = True
         payload = {"version": 1, "hosts": hosts}
         # Atomic replace so a crashed write never corrupts the index.
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), suffix=".tmp")

@@ -38,12 +38,28 @@ def _instance() -> dict[str, Any]:
     }
 
 
+def _route(remote: int = 0, local: int = 0, **changes: Any) -> dict[str, Any]:
+    """The endpoint a launch journals: unknown (0) ports until it is live."""
+    route: dict[str, Any] = {
+        "kind": "container", "remote_port": remote, "local_port": local,
+        "reverse_forwards": ["9857:127.0.0.1:9857"],
+        "ssh": {
+            "host_alias": "venue.example", "hostname": None, "user": "u", "port": None,
+            "identity_file": None, "proxy_command": None, "config_file": None,
+            "extra_options": {},
+        },
+        "container": "abc",
+    }
+    return {**route, **changes}
+
+
 def _launching(sid: str = "s1", **changes: Any) -> HostRecord:
     record = HostRecord(
         session_id=sid, port=0, host_pid=0, child_pid=0, protocol_version=2,
         boundary="container", launch_id=_LAUNCH, launch_secret=_SECRET,
         launch_state="launching", instance=_instance(), instance_scope="start",
         runtime_identity={"kind": "container", "id": "abc"}, p3_eligible=True,
+        endpoint=_route(),
     )
     return replace(record, **changes)
 
@@ -51,6 +67,7 @@ def _launching(sid: str = "s1", **changes: Any) -> HostRecord:
 _LIVE: dict[str, Any] = {
     "launch_state": "live", "port": 40000, "host_pid": 4242, "child_pid": 4243,
     "host_start_ticks": 123456, "host_sid": 4242, "host_generation": "d" * 32,
+    "endpoint": _route(40000, 51000),
 }
 
 
@@ -88,11 +105,42 @@ def test_a_well_formed_launch_validates_launching_and_live() -> None:
     {"protocol_version": 1},
     {**_LIVE, "host_generation": ""},
     {**_LIVE, "port": 0},
+    # The route: a launching record must already locate the Host ...
+    {"endpoint": {}},
+    {"endpoint": None},
+    {"endpoint": _route(kind="codespace")},
+    {"endpoint": _route(ssh={"host_alias": ""})},
+    {"endpoint": _route(ssh="venue.example")},
+    {"endpoint": _route(ssh={**_route()["ssh"], "port": "22"})},
+    {"endpoint": _route(ssh={**_route()["ssh"], "user": 7})},
+    {"endpoint": _route(ssh={**_route()["ssh"], "extra_options": {"A": 1}})},
+    {"endpoint": _route(reverse_forwards="9857:127.0.0.1:9857")},
+    {"endpoint": _route(reverse_forwards=[9857])},
+    {"endpoint": _route(remote_port=True)},
+    # ... with its unknown ports marked 0, never a guess ...
+    {"endpoint": _route(0, 51000)},
+    {"endpoint": _route(40000, 0)},
+    {"port": 40000, "endpoint": _route(40000, 0)},
+    # ... and a live one has the concrete ports it was proven on.
+    {**_LIVE, "endpoint": _route()},
+    {**_LIVE, "endpoint": _route(40000, 0)},
+    {**_LIVE, "endpoint": _route(40001, 51000)},
+    {**_LIVE, "endpoint": _route(40000, 65536)},
 ])
 def test_a_malformed_launch_is_refused_without_its_values(changes: dict[str, Any]) -> None:
     with pytest.raises(ValueError) as caught:
         host_record_v2.validate(_launching(**changes))
     assert _SECRET not in str(caught.value)
+
+
+def test_a_launching_route_rebuilds_the_ssh_target_with_its_ports_unknown() -> None:
+    from agent_bridge.session_host.endpoints import ssh_config_from_endpoint
+
+    record = _launching()
+    host_record_v2.validate(record)
+    config = ssh_config_from_endpoint(record.endpoint)
+    assert (config.host_alias, config.user) == ("venue.example", "u")
+    assert record.endpoint["remote_port"] == record.endpoint["local_port"] == 0
 
 
 def test_a_v1_row_omits_every_v2_field_and_never_carries_one() -> None:
@@ -224,6 +272,57 @@ def test_only_a_launching_v2_record_is_reserved(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             index.reserve_launch(record)
     assert not index._path.exists() or "s1" not in _rows(index)
+
+
+def _index_fsyncs(monkeypatch: pytest.MonkeyPatch, index: HostIndex) -> list[str]:
+    """What the index write syncs: its temporary file, then its directory."""
+    synced: list[str] = []
+    fsync = os.fsync
+
+    def spy(fd: int) -> None:
+        target, root = Path(os.readlink(f"/proc/self/fd/{fd}")), index._path.parent.resolve()
+        if target == root:
+            synced.append("directory")
+        elif target.parent == root and target.suffix == ".tmp":
+            synced.append("file")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    return synced
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs Linux /proc")
+@pytest.mark.parametrize("carried", ["v2", "undecodable"])
+def test_a_v1_rewrite_carrying_a_v2_or_unreadable_row_is_durable_and_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carried: str,
+) -> None:
+    index = _index(tmp_path)
+    if carried == "v2":
+        index.reserve_launch(_launching())
+    else:
+        index.register(HostRecord(session_id="s0", port=5555, host_pid=10, child_pid=11))
+        raw = json.loads(index._path.read_text())
+        raw["hosts"]["s1"] = {"session_id": "s1", "from_a_newer_writer": True}
+        index._path.write_text(json.dumps(raw))
+    os.chmod(index._path.parent, 0o755)
+    fsyncs = _index_fsyncs(monkeypatch, index)
+    # A v1 write rewrites the whole index, the carried row with it.
+    index.register(HostRecord(session_id="s2", port=5555, host_pid=10, child_pid=11))
+    assert fsyncs == ["file", "directory"]
+    assert stat.S_IMODE(index._path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(index._path.parent.stat().st_mode) == 0o700
+    assert {"s1", "s2"} <= set(_rows(index))
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs Linux /proc")
+def test_a_v1_only_rewrite_is_not_synced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = _index(tmp_path)
+    index.register(HostRecord(session_id="s0", port=5555, host_pid=10, child_pid=11))
+    fsyncs = _index_fsyncs(monkeypatch, index)
+    index.register(HostRecord(session_id="s2", port=5555, host_pid=10, child_pid=11))
+    assert fsyncs == []
 
 
 # -- advance ------------------------------------------------------------------

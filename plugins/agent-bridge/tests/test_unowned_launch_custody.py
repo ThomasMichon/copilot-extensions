@@ -684,6 +684,13 @@ async def test_a_container_start_keeps_its_lock_while_the_far_side_stop_is_pendi
 _LAUNCH = "0123456789abcdef0123456789abcdef"
 
 
+def _v2_route(remote: int, local: int) -> dict[str, Any]:
+    return {
+        "kind": "container", "remote_port": remote, "local_port": local,
+        "reverse_forwards": [], "ssh": {"host_alias": "venue.example"}, "container": "abc",
+    }
+
+
 async def _journal_v2(harness: _Harness) -> HostRecord:
     """Journal a live far-side v2 launch for the session; the harness spawns it."""
     index = harness.manager._host_index
@@ -695,13 +702,13 @@ async def _journal_v2(harness: _Harness) -> HostRecord:
             "boot_id": "00000000-0000-4000-8000-000000000001", "pidns": "pid:[4026532001]",
             "init_start": 17, "dir_token": "b" * 32, "machine_id": "c" * 32,
         },
-        runtime_identity={"kind": "container", "id": "abc"},
+        runtime_identity={"kind": "container", "id": "abc"}, endpoint=_v2_route(0, 0),
     )
     await asyncio.to_thread(index.reserve_launch, launching)
     live: HostRecord = await asyncio.to_thread(
         index.advance_launch, _SID, _LAUNCH, launch_state="live", port=40000,
         host_pid=4242, child_pid=4243, host_start_ticks=123456, host_sid=4242,
-        host_generation="d" * 32,
+        host_generation="d" * 32, endpoint=_v2_route(40000, 51000),
     )
     harness.spawned.v2 = live
     harness.spawned.protocol_version = 2

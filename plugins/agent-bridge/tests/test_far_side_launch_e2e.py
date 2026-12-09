@@ -150,6 +150,7 @@ async def test_a_real_far_side_launch_is_journalled_proven_and_drained(
             child_argv=[sys.executable, "-c", _ECHO], boundary="container", config=object(),
             endpoint_for=lambda remote, local: {
                 "kind": "container", "remote_port": remote, "local_port": local,
+                "reverse_forwards": [], "ssh": {"host_alias": "venue.example"},
             },
             runtime_identity=_venue, cwd=str(workspace), policy_context=_POLICY_CONTEXT,
             forward_factory=forward,

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import NoReturn, TypeVar
 
 log = logging.getLogger(__name__)
@@ -183,6 +183,20 @@ async def run_owned(cleanup: Callable[[], Awaitable[object]], what: str) -> bool
         return True
     if outcome.exception() is not None:
         log.warning("%s failed: %s", what, outcome.exception())
+    return interrupted
+
+
+async def settle_held(stops: Iterable[Callable[[], Awaitable[object]]], what: str) -> bool:
+    """Run each holder's ``stop`` to its end, in order; whether a cancellation landed.
+
+    For a launch that fails while it holds several handles (a forward, its
+    relays). Each ``stop`` runs with :func:`run_owned`: a cancellation is
+    held until that stop ends, and every later stop still runs. The caller
+    re-raises a cancellation once, after all of them have settled.
+    """
+    interrupted = False
+    for stop in stops:
+        interrupted = await run_owned(stop, what) or interrupted
     return interrupted
 
 

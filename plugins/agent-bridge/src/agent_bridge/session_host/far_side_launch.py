@@ -16,15 +16,15 @@ its ssh process until ``cancel`` settles it.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from remote_login_shell import wrap_login_shell
 
+from ..committed_cleanup import settle_held
 from . import far_side_client, far_side_v2, host_record_v2
 from .host_record import HostIndexFenceError, HostRecord
 from .index_writer import IndexJob, run_index_job
@@ -66,8 +66,9 @@ class FarSideLaunchRefused(RuntimeError):
     ``code`` is value free: ``prepare-<reason>``, ``foreign-launch`` (the
     session dir holds a claim, hint or unreadable entry the bridge cannot
     settle yet), ``incomplete`` (the far side could not list the dir),
-    ``launch-<reason>`` (the launch arguments are invalid), ``reserve-lock``
-    or ``reserve-invalid``.
+    ``launch-<reason>`` (the launch arguments are invalid), ``route`` (no
+    endpoint descriptor could be built), ``reserve-lock`` or
+    ``reserve-invalid``.
     """
 
     def __init__(self, code: str, session_id: str) -> None:
@@ -121,25 +122,23 @@ async def _journal(index: Any, op: str, *args: Any, **kwargs: Any) -> HostRecord
     return record
 
 
-async def settle_forward(forward: Any) -> bool:
-    """Cancel ``forward`` once and wait until its ssh process has settled.
+async def _release(
+    stops: Iterable[Callable[[], Awaitable[object]]], error: BaseException,
+) -> BaseException:
+    """Settle every holder a failed launch still has; the exception to raise then.
 
-    A cancellation that arrives meanwhile does not abandon the process: the
-    wait continues until the teardown finishes. Returns whether a
-    cancellation arrived, for the caller to re-raise.
+    Each holder's stop runs to its end (:func:`.committed_cleanup.settle_held`),
+    so a cancellation never abandons one part-way and never skips a later
+    one. ``error`` keeps its classification, except that a cancellation
+    landing while an ordinary failure's holders settle is the one raised:
+    once, after they all settle, chained to the failure. A cancelled
+    launch's own ``CancelledError`` is raised once, never a second one.
     """
-    teardown = asyncio.ensure_future(forward.cancel())
-    interrupted = False
-    while not teardown.done():
-        try:
-            await asyncio.shield(teardown)
-        except asyncio.CancelledError:
-            interrupted = True
-        except Exception:  # noqa: BLE001 -- reported below
-            break
-    if not teardown.cancelled() and teardown.exception() is not None:
-        log.debug("far-side forward teardown failed", exc_info=teardown.exception())
-    return interrupted
+    if await settle_held(stops, "far-side launch cleanup") and isinstance(error, Exception):
+        cancelled = asyncio.CancelledError()
+        cancelled.__cause__ = error
+        return cancelled
+    return error
 
 
 async def launch_v2(
@@ -164,12 +163,18 @@ async def launch_v2(
 
     ``journal`` is the bridge's Host index; its transactions run on the
     index writer. ``endpoint_for(remote_port, local_port)`` is the durable
-    descriptor a restarted bridge re-forwards from. Raises
-    :class:`FarSideLaunchRefused` when nothing was journalled, and
+    descriptor a restarted bridge re-forwards from. The ``launching``
+    record already carries it, with both ports 0 (unknown until live), so
+    a bridge that loses the launch after its exec can still find the Host.
+    Raises :class:`FarSideLaunchRefused` when nothing was journalled, and
     :class:`FarSideLaunchPendingError` once the launch is journalled but
     not proven live. A cancellation is re-raised after the forward, if any,
     is settled; it too leaves the record.
     """
+    try:
+        route = endpoint_for(0, 0)
+    except Exception:  # noqa: BLE001 -- refused before any remote effect
+        raise FarSideLaunchRefused("route", session_id) from None
     before = await runtime_identity()
     try:
         rc, out, _err = await transport.run(
@@ -205,7 +210,7 @@ async def launch_v2(
         host_version=host_version, protocol_version=host_record_v2.V2_PROTOCOL,
         created_at=time.time(), boundary=boundary,
         launch_id=launch_id, launch_secret=secret,
-        launch_state=host_record_v2.LAUNCHING,
+        launch_state=host_record_v2.LAUNCHING, endpoint=route,
         instance=dict(prepared.instance),
         instance_scope=far_side_v2.instance_scope(
             prepared.instance, private_pid_mode=_private_pid_mode(boundary, pinned),
@@ -323,10 +328,8 @@ async def _run_journalled(
             raise FarSideLaunchPendingError(f"advance-{refusal.reason}", session_id) from None
         except ValueError:
             raise FarSideLaunchPendingError("advance-invalid", session_id) from None
-    except BaseException:
-        if await settle_forward(forward):
-            raise asyncio.CancelledError from None
-        raise
+    except BaseException as failure:
+        raise await _release([forward.cancel], failure)  # noqa: B904 -- chained in _release
     log.info(
         "far-side Session Host v2 live: session=%s boundary=%s local=127.0.0.1:%d "
         "-> remote:%d", session_id, live.boundary, local_port, outcome.port,
@@ -381,6 +384,7 @@ async def spawn_v2(
     )
     forward, record = launched.forward, launched.record
     started: list[Any] = []
+    stopped: list[Any] = []
     try:
         for relay, relay_port in zip(relays, relay_ports, strict=True):
             try:
@@ -390,30 +394,31 @@ async def spawn_v2(
                     await wait_for_relay_serving(
                         relay_probe(relay_port, fail_open=False), timeout=relay_ready_timeout,
                     )
-            except Exception:
+            except Exception as start_error:
                 if relay_probe is not None:
                     raise
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await relay.stop()
+                stopped.append(relay)
+                outcome = await _release([relay.stop], start_error)
+                if outcome is not start_error:
+                    raise outcome from start_error
                 log.warning(
                     "Credential relay supervisor failed to start for session %s "
                     "(boundary=%s); continuing auth-light", session_id, boundary,
                 )
                 continue
             started.append(relay)
-    except BaseException as exc:
-        for relay in relays:
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await relay.stop()
-        if await settle_forward(forward):
-            raise asyncio.CancelledError from None
-        if not isinstance(exc, Exception):
-            raise
-        log.warning(
-            "credential relay for far-side session %s was not ready (%s)",
-            session_id, type(exc).__name__,
-        )
-        raise FarSideLaunchPendingError("relay", session_id) from None
+    except BaseException as failure:
+        error: BaseException = failure
+        if isinstance(failure, Exception):
+            log.warning(
+                "credential relay for far-side session %s was not ready (%s)",
+                session_id, type(failure).__name__,
+            )
+            # The Host runs on and keeps its live record: pending, not rolled back.
+            error = FarSideLaunchPendingError("relay", session_id)
+            error.__suppress_context__ = True
+        holders = [r.stop for r in relays if not any(r is s for s in stopped)]
+        raise await _release([*holders, forward.cancel], error)  # noqa: B904
 
     async def _refresh() -> None:
         await forward.refresh()

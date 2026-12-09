@@ -84,13 +84,48 @@ def is_v2_row(row: object) -> bool:
     return type(version) is int and version == V2_PROTOCOL
 
 
+_SSH_TEXT = ("hostname", "user", "identity_file", "proxy_command", "config_file")
+
+
+def _route(endpoint: object, boundary: object, port: object, state: object) -> bool:
+    """Whether ``endpoint`` is the route to the Host a restarted bridge re-forwards.
+
+    It names the venue (``kind`` is the record's boundary), the SSH target
+    and the reverse forwards. Its ``remote_port`` is the record's port; a
+    ``launching`` record does not know the ports yet and marks both 0, which
+    no forward connects to, while a ``live`` one has both.
+    """
+    if type(endpoint) is not dict:
+        return False
+    ssh, reverse = endpoint.get("ssh"), endpoint.get("reverse_forwards")
+    remote, local = endpoint.get("remote_port"), endpoint.get("local_port")
+    if not (
+        type(endpoint.get("kind")) is str and endpoint["kind"] == boundary
+        and type(reverse) is list and all(type(spec) is str for spec in reverse)
+        and _int_in(remote, 0, 65535) and _int_in(local, 0, 65535) and remote == port
+        and type(ssh) is dict and type(ssh.get("host_alias")) is str
+        and ssh["host_alias"] != ""
+        and all(ssh.get(name) is None or type(ssh[name]) is str for name in _SSH_TEXT)
+        and (ssh.get("port") is None or _int_in(ssh["port"], 1, 65535))
+    ):
+        return False
+    options = ssh.get("extra_options", {})
+    if type(options) is not dict or not all(
+        type(key) is str and type(value) is str for key, value in options.items()
+    ):
+        return False
+    return remote == local == 0 if state == LAUNCHING else local != 0
+
+
 def validate(record: object) -> None:
     """Raise ``ValueError`` (value-free) unless ``record`` is a well-formed v2 launch.
 
     Every field is type-checked before it is compared or looked up. A
-    ``launching`` record may still have no port or PIDs; a ``live`` one has
-    the Host's port, PID and generation. The connect nonce is a v1 concept
-    and stays empty, and a v2 Host is never on this machine.
+    ``launching`` record has no port or PIDs yet but already carries the
+    route to the Host (:func:`_route`), with its ports marked unknown; a
+    ``live`` one has the Host's port, PID, generation and the forwarded
+    route. The connect nonce is a v1 concept and stays empty, and a v2 Host
+    is never on this machine.
     """
     def get(name: str) -> Any:
         return getattr(record, name, None)
@@ -115,6 +150,7 @@ def validate(record: object) -> None:
     )
     if ok and state == LIVE:
         ok = get("port") >= 1 and get("host_pid") >= 2 and get("host_generation") != ""
+    ok = ok and _route(get("endpoint"), get("boundary"), get("port"), state)
     if not ok:
         raise ValueError("v2 record is not a well-formed launch")
     try:

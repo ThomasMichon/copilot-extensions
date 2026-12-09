@@ -70,6 +70,13 @@ def _launch_error(code: str, rc: int) -> tuple[int, str, str]:
     return rc, _line({"contract": far_side_v2.LAUNCH_ERROR, "version": 2, "error": code}), ""
 
 
+def _route(remote: int, local: int) -> dict[str, Any]:
+    return {
+        "kind": "container", "remote_port": remote, "local_port": local,
+        "reverse_forwards": [], "ssh": {"host_alias": "venue.example"},
+    }
+
+
 class _FarSide:
     """A scripted far side: ``run`` holds no process, so there is nothing to settle."""
 
@@ -140,9 +147,7 @@ class _Harness:
         kwargs: dict[str, Any] = {
             "bundle": "/home/u/.cache/session-host-abc.pyz", "session_id": _SID,
             "child_argv": ["copilot", "--acp"], "boundary": "container", "config": object(),
-            "endpoint_for": lambda remote, local: {
-                "kind": "container", "remote_port": remote, "local_port": local,
-            },
+            "endpoint_for": lambda remote, local: _route(remote, local),
             "runtime_identity": self._identity, "forward_factory": self._forward,
         }
         kwargs.update(overrides)
@@ -229,6 +234,22 @@ async def test_a_prepare_refusal_journals_nothing(
 
 
 @pytest.mark.asyncio
+async def test_a_route_that_cannot_be_built_or_journalled_is_refused(
+    harness: _Harness,
+) -> None:
+    def unbuildable(remote: int, local: int) -> dict[str, Any]:
+        raise ValueError("no ssh config")
+
+    with pytest.raises(FarSideLaunchRefused) as caught:
+        await harness.launch(endpoint_for=unbuildable)
+    assert caught.value.code == "route" and harness.far.calls == []
+    with pytest.raises(FarSideLaunchRefused) as caught:
+        await harness.launch(endpoint_for=lambda remote, local: {"kind": "container"})
+    assert caught.value.code == "reserve-invalid"
+    assert harness.launches() == [] and await harness.journalled() == {}
+
+
+@pytest.mark.asyncio
 async def test_bad_launch_arguments_are_refused_before_the_intent(harness: _Harness) -> None:
     with pytest.raises(FarSideLaunchRefused) as caught:
         await harness.launch(child_argv=[])
@@ -278,7 +299,7 @@ async def test_a_proven_launch_goes_live(harness: _Harness) -> None:
     assert (live.host_start_ticks, live.host_sid, live.host_generation) == (
         123456, 4242, _GENERATION,
     )
-    assert live.endpoint == {"kind": "container", "remote_port": 40000, "local_port": 49555}
+    assert live.endpoint == _route(40000, 49555)
     assert live.instance_scope == "start" and live.p3_eligible
     assert live.runtime_identity == _VENUE
     assert launched.local_port == 49555 and launched.forward is harness.forwards[0]
@@ -604,3 +625,124 @@ def test_a_v2_launch_is_never_registered_again() -> None:
     mixin: Any = _SessionHostLaunchCustodyMixin
     assert mixin._registration_job(owner, spawned, _SID, None) == (record, None)
     assert mixin._register_host_launch(owner, spawned, _SID) is record
+
+
+class _HeldStop:
+    """Make every relay's ``stop`` wait for ``release``; ``stopped`` counts the finished ones."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.stopping = asyncio.Event()
+        self.release = asyncio.Event()
+        held = self
+
+        async def stop(relay: _Relay) -> None:
+            held.stopping.set()
+            await held.release.wait()
+            relay.stopped += 1
+
+        monkeypatch.setattr(_Relay, "stop", stop)
+
+
+async def _cancel_while_held(task: asyncio.Future[Any], held: _HeldStop) -> BaseException:
+    """Cancel ``task`` twice while a relay stop is held; the one exception it then ends in."""
+    await held.stopping.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()  # Neither cancellation abandons the stop.
+    held.release.set()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    return caught.value
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_while_an_optional_relay_stops_is_not_lost(
+    harness: _Harness, venue: _Venue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fail(relay: _Relay) -> None:
+        raise OSError("relay supervisor")
+
+    monkeypatch.setattr(_Relay, "start", fail)
+    held = _HeldStop(monkeypatch)
+    task = asyncio.ensure_future(_spawner(harness).spawn(["copilot", "--acp"], session_id=_SID))
+    await _cancel_while_held(task, held)
+    assert [relay.stopped for relay in _Relay.instances] == [1]
+    assert harness.forwards[0].cancels == 1
+    assert (await harness.journalled())[_SID].launch_state == host_record_v2.LIVE
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_during_cleanup_after_a_failure_ends_in_one_cancellation(
+    harness: _Harness, venue: _Venue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = _HeldStop(monkeypatch)
+    spawner = _spawner(harness, require_relay_ready=True, relay_ready_timeout=0.01)
+    task = asyncio.ensure_future(spawner.spawn(["copilot", "--acp"], session_id=_SID))
+    cancelled = await _cancel_while_held(task, held)
+    # The failure keeps its classification as the cause of the cancellation.
+    assert isinstance(cancelled.__cause__, FarSideLaunchPendingError)
+    assert cancelled.__cause__.code == "relay"
+    assert [relay.stopped for relay in _Relay.instances] == [1]
+    assert harness.forwards[0].cancels == 1
+    assert (await harness.journalled())[_SID].launch_state == host_record_v2.LIVE
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_during_the_cleanup_of_a_cancellation_settles_every_holder(
+    harness: _Harness, venue: _Venue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host import endpoints
+
+    probing = asyncio.Event()
+
+    async def wait_for_serving(probe: Any, *, timeout: float) -> None:
+        probing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(endpoints, "wait_for_relay_serving", wait_for_serving)
+    held = _HeldStop(monkeypatch)
+    spawner = _spawner(harness, require_relay_ready=True, relay_ready_timeout=30)
+    task = asyncio.ensure_future(spawner.spawn(["copilot", "--acp"], session_id=_SID))
+    await probing.wait()
+    task.cancel()
+    cancelled = await _cancel_while_held(task, held)
+    assert cancelled.__cause__ is None
+    assert [relay.stopped for relay in _Relay.instances] == [1]
+    assert harness.forwards[0].cancels == 1
+
+
+@pytest.mark.asyncio
+async def test_a_launch_lost_before_its_proof_leaves_a_route_to_the_host(
+    harness: _Harness, venue: _Venue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host.endpoints import ssh_config_from_endpoint
+
+    at_launch: list[dict[str, HostRecord]] = []
+    inspecting = asyncio.Event()
+
+    async def launch() -> tuple[int, str, str]:
+        at_launch.append(await harness.journalled())
+        return _ready()
+
+    async def hang(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        inspecting.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    venue.launch = launch
+    monkeypatch.setattr(far_side_client, "inspect", hang)
+    task = asyncio.ensure_future(_spawner(harness).spawn(["copilot", "--acp"], session_id=_SID))
+    await inspecting.wait()
+    task.cancel()  # The bridge loses the launch after its exec, before the handshake.
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    record = await _launching(harness)
+    assert at_launch == [{_SID: record}]  # The route was durable before the exec.
+    route = record.endpoint
+    assert route["kind"] == "container" and route["container"] == "abc"
+    assert (route["remote_port"], route["local_port"]) == (0, 0)
+    assert route["reverse_forwards"] == ["9857:127.0.0.1:9857"]
+    config = ssh_config_from_endpoint(route)
+    assert (config.host_alias, config.user) == ("venue.example", "u")
