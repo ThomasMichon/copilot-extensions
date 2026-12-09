@@ -56,11 +56,15 @@ class Interleaver:
     def __init__(self) -> None:
         self.hits: list[tuple[str, str | None]] = []
         self._gates: dict[tuple[str, str | None], Gate] = {}
+        # Every gate made, including ones already reached and waiting, which
+        # ``_hook`` has taken out of ``_gates``.
+        self._made: list[Gate] = []
 
     def pause_at(self, name: str, session_id: str | None = None) -> Gate:
         """Pause the next operation that reaches ``name`` (for ``session_id``)."""
         gate = Gate(name, session_id)
         self._gates[(name, session_id)] = gate
+        self._made.append(gate)
         return gate
 
     async def _hook(self, name: str, context: dict[str, Any]) -> None:
@@ -73,7 +77,8 @@ class Interleaver:
         await gate._released.wait()
 
     def release_all(self) -> None:
-        for gate in self._gates.values():
+        """Release every gate, whether an operation is waiting there or not."""
+        for gate in self._made:
             gate.release()
 
     @contextlib.contextmanager
@@ -82,6 +87,8 @@ class Interleaver:
         try:
             yield self
         finally:
+            # A failed test must not leave an operation paused at a checkpoint.
+            self.release_all()
             uninstall()
 
 

@@ -461,6 +461,19 @@ async def test_stop_during_an_implicit_resume_waits_then_refuses_the_prompt(
     assert agent.delivered("resumed-prompt") == []
 
 
+
+@pytest.mark.asyncio
+async def test_release_all_frees_an_operation_already_paused_at_its_checkpoint() -> None:
+    interleaver = Interleaver()
+    gate = interleaver.pause_at("stop.fenced", "s1")
+    paused = asyncio.create_task(interleaver._hook("stop.fenced", {"session_id": "s1"}))
+    await gate.wait_reached()
+
+    interleaver.release_all()
+
+    await asyncio.wait_for(paused, 5)
+
+
 # --- Read-time status inputs --------------------------------------------------
 
 
