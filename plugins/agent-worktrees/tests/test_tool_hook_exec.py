@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Callable
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -144,10 +145,11 @@ def test_real_exec_admits_selected_registry_without_moving_session_state(
 ) -> None:
     profile, selected, workspace, environment = _managed_environment(tmp_path)
     environment["AGENT_HOME"] = "registry" if relative else str(selected)
-    servers = {
-        name: HookIpcServer(lambda kind, payload, deadline, name=name: {"additionalContext": name})
-        for name in ("profile", "selected")
-    }
+
+    def answer(name: str) -> Callable[[str, dict[str, Any], float], dict[str, Any]]:
+        return lambda kind, payload, deadline: {"additionalContext": name}
+
+    servers = {name: HookIpcServer(answer(name)) for name in ("profile", "selected")}
     try:
         for name, home in (("profile", profile), ("selected", selected)):
             servers[name].start()
