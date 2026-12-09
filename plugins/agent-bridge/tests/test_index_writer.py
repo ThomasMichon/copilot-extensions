@@ -2,7 +2,8 @@
 
 Jobs are data (a named compare-and-set operation with plain arguments), run in
 submission order on one dedicated thread per event loop. A cancelled caller
-waits for its job to finish; shutdown cancels only jobs that have not started.
+waits for its job to finish; shutdown cancels only jobs that have not started
+and refuses jobs submitted while it joins the writer.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ class _Index:
 
     def __init__(self) -> None:
         self.ran: list[tuple[Any, str]] = []
+        self.threads: list[threading.Thread] = []
         self.entered = threading.Event()
         self.gate = threading.Event()
         self.gate.set()
@@ -48,6 +50,7 @@ class _Index:
         self.entered.set()
         assert self.gate.wait(10)
         self.ran.append((value, threading.current_thread().name))
+        self.threads.append(threading.current_thread())
         return value
 
 
@@ -132,10 +135,72 @@ async def test_shutdown_cancels_unstarted_jobs_and_a_later_job_gets_a_fresh_writ
     index.gate.set()
     await asyncio.wait_for(stopping, timeout=10)
     assert await running == "running"
+    joined = index.threads[0]
+    assert not joined.is_alive()
 
+    # After the join, a later job starts a fresh writer; the old one is gone.
     assert await run_index_job(_job(index, "later"), "job") == "later"
     assert [value for value, _ in index.ran] == ["running", "later"]
+    assert index.threads[1] is not joined
     await loop.run_in_executor(None, shutdown_index_writer, loop)
+
+
+@pytest.mark.asyncio
+async def test_a_job_submitted_while_shutdown_joins_is_refused() -> None:
+    """The closing writer stays registered until its join returns: a job
+    submitted meanwhile is refused, never run by a second writer that could
+    outlive the shutdown."""
+    loop = asyncio.get_running_loop()
+    index = _Index()
+    index.gate.clear()
+    running = asyncio.ensure_future(run_index_job(_job(index, "running"), "job"))
+    await _until(index.entered)
+    closing = index_writer._writers[loop]
+    queued = asyncio.ensure_future(run_index_job(_job(index, "queued"), "queued job"))
+    await asyncio.sleep(0.02)
+    stopping = loop.run_in_executor(None, shutdown_index_writer, loop)
+    # The queued job's refusal shows the shutdown has begun.
+    with pytest.raises(RuntimeError, match="queued job was not run"):
+        await asyncio.wait_for(queued, timeout=10)
+
+    with pytest.raises(RuntimeError, match="late job was not run: the index writer shut down"):
+        await asyncio.wait_for(run_index_job(_job(index, "late"), "late job"), timeout=10)
+    work, interrupted = await index_writer.index_job_outcome(_job(index, "late outcome"))
+    assert work.cancelled() and not interrupted
+    assert not stopping.done()
+    # Still the one closing writer: no second writer was started.
+    assert index_writer._writers[loop] is closing and closing.closing
+
+    index.gate.set()
+    await asyncio.wait_for(stopping, timeout=10)
+    assert await running == "running"
+    assert [value for value, _ in index.ran] == ["running"]
+    assert loop not in index_writer._writers
+
+
+@pytest.mark.asyncio
+async def test_a_failed_join_leaves_the_writer_refusing_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    index = _Index()
+    assert await run_index_job(_job(index, "first"), "job") == "first"
+    executor = index_writer._writers[loop].executor
+
+    def failed_join(*, wait: bool = True, cancel_futures: bool = False) -> None:
+        raise OSError("join failed")
+
+    monkeypatch.setattr(executor, "shutdown", failed_join)
+    with pytest.raises(OSError, match="join failed"):
+        shutdown_index_writer(loop)
+
+    with pytest.raises(RuntimeError, match="was not run: the index writer shut down"):
+        await run_index_job(_job(index, "after"), "after job")
+    assert [value for value, _ in index.ran] == ["first"]
+
+    monkeypatch.undo()
+    await loop.run_in_executor(None, shutdown_index_writer, loop)
+    assert loop not in index_writer._writers
 
 
 @pytest.mark.asyncio

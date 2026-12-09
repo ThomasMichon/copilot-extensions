@@ -484,8 +484,16 @@ Windows.
 - **Cleanup ledger.** `require_settled_async` runs each sweep and settle step
   as a writer job and waits between steps on the loop, so neither the loop nor
   the writer is held for the exit grace.
-- **Shutdown.** Queued jobs that haven't started are cancelled and reported to
-  their callers. The writer finishes its current transaction and is joined.
+- **Shutdown.** Shutdown is a fence: once it returns, no job submitted before
+  it is still running. Queued jobs that haven't started are cancelled and
+  reported to their callers, and the writer finishes its current transaction
+  and is joined. Until the join returns, the writer stays registered as
+  closing, and a job submitted meanwhile is refused in the same way rather
+  than starting a second writer. A job submitted after the join starts a
+  fresh writer, which can't overlap the joined one. Jobs touch only the index
+  and ledger files, never the bridge database, and a late Host registration or
+  retirement is still worth committing for the next generation. If the join
+  fails, the writer stays closing and refuses every later job.
 - **Enforcement.** `_locked_index` and the ledger's `_exclusive` flag a lock
   wait taken on an event loop thread. In production this warns once per call
   site. Raising there would turn every unconverted call site into an outage.
