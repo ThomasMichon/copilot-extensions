@@ -685,7 +685,7 @@ def test_git_native_relative_overrides_match_parser_targets(tmp_path: Path) -> N
         env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    _command, _args, targets, _overridden = guard._git_invocation(
+    _command, _args, targets, _overridden = guard._shell_helpers().git_invocation(
         f"git --git-dir .git --work-tree . -C '{target}' rev-parse",
         str(source), "powershell",
     )

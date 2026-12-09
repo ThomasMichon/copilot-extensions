@@ -1,0 +1,9 @@
+{
+  "comment": "Defer shell mutation parser imports for read-only pre-tool calls and reuse conservative relevance checks for validated native read batches.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import ast
+import builtins
 import io
 import os
 import shutil
@@ -282,6 +283,67 @@ def test_irrelevant_pre_tool_never_reaches_ipc_or_policy(client: ModuleType, mon
 def test_safe_reads_are_irrelevant_when_no_closure_is_found(client: ModuleType, event: dict[str, Any]) -> None:
     relevance = client._load_sibling("hook_pre_relevance.py")
     assert relevance.is_irrelevant(event, False, client._load_sibling)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_read_only_pre_tool_does_not_load_shell_mutation_parser(
+    client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, batch: bool,
+) -> None:
+    original = builtins.__import__
+
+    def load(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "anchor_shell_parser":
+            pytest.fail("an ordinary read loaded the shell mutation parser")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", load)
+    monkeypatch.setattr(client, "_request", lambda *args: pytest.fail("ordinary read reached IPC"))
+    monkeypatch.setattr(client, "_fallback_pre", lambda *args: pytest.fail("ordinary read reached policy"))
+    event = {"toolCalls": [
+        {"name": "powershell", "args": {"command": "Get-Location"}},
+        {"name": "view", "args": {"path": "README.md"}},
+    ]} if batch else payload("powershell", "Get-Location")
+    assert client.decide("preToolUse", event, home=tmp_path) == {}
+
+
+@pytest.mark.parametrize("calls", [
+    [],
+    "invalid",
+    [None],
+    [{"name": "view", "unexpected": True}],
+    [{"name": "powershell", "args": {"command": "Get-Location; Set-Content file value"}}],
+    [{"name": "view"}, {"name": "edit", "args": {"path": "README.md"}}],
+    [{"name": "view"}, {"name": "unknown"}],
+    [{"name": "view"}] * 129,
+])
+def test_uncertain_batches_preserve_original_fallback(
+    client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: Any,
+) -> None:
+    event = {"toolCalls": calls}
+    decision = {"permissionDecision": "deny", "permissionDecisionReason": "original policy"}
+    seen: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(client, "_fallback_pre", lambda *args: _append_result(seen, args, decision))
+    monkeypatch.setattr(client, "_request", lambda *args: pytest.fail("batch reached older resident"))
+    assert client.decide("preToolUse", event, home=tmp_path) is decision
+    assert seen == [(event, tmp_path)]
+
+
+@pytest.mark.parametrize("boundary", ["context", "strict", "missing-forms", "missing-helper"])
+def test_read_batches_preserve_required_policy_boundaries(
+    client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, boundary: str,
+) -> None:
+    event = {"toolCalls": [{"name": "powershell", "args": {"command": "Get-Location"}}]}
+    if boundary == "context":
+        monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "context.json"))
+    if boundary.startswith("missing-"):
+        loader = client._load_sibling
+        missing = "tool_call_forms.py" if boundary == "missing-forms" else "hook_pre_relevance.py"
+        monkeypatch.setattr(client, "_load_sibling", lambda name: None if name == missing else loader(name))
+    decision = {"permissionDecision": "deny"}
+    seen: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(client, "_fallback_pre", lambda *args, **kwargs: _append_result(seen, (args, kwargs), decision))
+    assert client.decide("preToolUse", event, home=tmp_path, require_policy=boundary == "strict") is decision
+    assert seen == [((event, tmp_path), {"require_policy": True} if boundary == "strict" else {})]
 
 
 @pytest.mark.parametrize("command", ["echo ready", "git status --short", "Get-Date; Set-Content file value"])

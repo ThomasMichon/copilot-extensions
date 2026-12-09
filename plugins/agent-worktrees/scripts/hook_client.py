@@ -832,6 +832,11 @@ def decide(
         return _pre_unavailable("event payload is not an object")
     if kind == "preToolUse" and require_policy:
         return _fallback_pre(payload, home, require_policy=True)
+    if kind == "preToolUse" and ("toolCalls" in payload or (payload.get("toolName") or payload.get("tool_name")) in ("view", "rg", "glob", "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command", "execute", "exec", "terminal")):
+        helper = _load_sibling("hook_pre_relevance.py")
+        irrelevant = getattr(helper, "is_irrelevant", None)
+        if callable(irrelevant) and irrelevant(payload, contextual, _load_sibling):
+            return {}
     if kind == "preToolUse" and (
         "toolCalls" in payload
         or (payload.get("toolName") or payload.get("tool_name")) in {"apply_patch", "multi_edit"}
@@ -847,11 +852,6 @@ def decide(
         payload = _enrich_session_end_payload(payload)
     if kind == "postToolUse" and not isinstance(payload.get("_agentWorktrees"), dict):
         payload = _enrich_post_tool_payload(payload)
-    if kind == "preToolUse" and (payload.get("toolName") or payload.get("tool_name")) in ("view", "rg", "glob", "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command", "execute", "exec", "terminal"):
-        helper = _load_sibling("hook_pre_relevance.py")
-        irrelevant = getattr(helper, "is_irrelevant", None)
-        if callable(irrelevant) and irrelevant(payload, contextual, _load_sibling):
-            return {}
     try:
         remote = _request(kind, payload, home)
     except _DeliveryUnconfirmed:
