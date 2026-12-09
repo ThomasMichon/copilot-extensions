@@ -380,6 +380,52 @@ def test_a_rollback_refuses_while_the_recorded_front_doors_ignore_the_fence(home
     assert result["outcome"] == "refused", result
     assert selector(home) == "new\n"
 
+
+class OtherAppSteps(StagingSteps):
+    """An activation that recorded and replaced only another app's launchers."""
+
+    def switch(self, context: migration.Context) -> dict[str, Any]:
+        result = super().switch(context)
+        if context.direction == migration.FORWARD:
+            services.snapshot(self.home, ["agent-dispatch"],
+                              states.migration_dir(self.home, context.migration_id) / "launchers")
+        return result
+
+
+@pytest.mark.parametrize("fence_aware", [True, False], ids=["fence-aware", "stale"])
+def test_a_snapshot_without_agent_worktrees_leaves_its_installed_doors_to_validation(
+    home: Path, fence_aware: bool,
+) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    doors = _fence_aware_doors(home)
+    applied = run(migration.apply, home, OtherAppSteps(home))
+    assert applied["outcome"] == "applied", applied
+    snapshot = services.read_snapshot(states.migration_dir(home, applied["migrationId"]) / "launchers")
+    assert snapshot is not None and snapshot["commands"] == ["agent-dispatch"]
+    bin_dir = services.bin_dir(home)
+    if not fence_aware:
+        doors["agent-worktrees.ps1"] = b"$AwPy = & resolve-runtime.ps1\r\nif (-not $AwPy) { install }\r\n"
+        (bin_dir / "agent-worktrees.ps1").write_bytes(doors["agent-worktrees.ps1"])
+
+    plan = migration.plan(home, OtherAppSteps(home))
+    refusals = [r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware"]
+    if not fence_aware:
+        # The installed door is what the copy window runs, so it is still checked.
+        assert [Path(path).name for path in refusals[0]["paths"]] == ["agent-worktrees.ps1"]
+        return
+    assert not refusals, plan
+
+    result = run(migration.rollback, home, OtherAppSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    # Activation never replaced these doors, so the rollback neither republishes
+    # nor moves them aside.
+    assert _step(result, "front-doors")["result"] == {"published": [], "removed": []}
+    assert {name: (bin_dir / name).read_bytes() for name in doors} == doors
+
+
 def test_a_reverted_switch_restores_the_original_resolvers(home: Path) -> None:
     legacy_profile(home)
     _legacy_resolvers(home)

@@ -285,8 +285,10 @@ def _bin_sibling(home: Path, link: str) -> str | None:
 def _recorded_front_doors(home: Path, applied_id: str) -> list[tuple[dict[str, Any], bytes]] | None:
     """The applied migration's recorded AW front doors, with the bytes each runs.
 
-    ``None`` when the apply recorded no launcher snapshot at all; an empty list
-    when it recorded one without AW front doors. A door symlinked to a recorded
+    ``None`` when the apply recorded no launcher snapshot covering
+    agent-worktrees (activation then never replaced its doors, so the installed
+    ones stay authoritative); an empty list when the covering snapshot found no
+    AW front doors. A door symlinked to a recorded
     sibling (``agent-worktrees -> agent-worktrees.sh``) runs that sibling's
     recorded bytes, since activation replaced the installed one; the sibling
     comes first so it is published before the link that needs it.
@@ -294,6 +296,8 @@ def _recorded_front_doors(home: Path, applied_id: str) -> list[tuple[dict[str, A
     snapshot = _launchers(home, applied_id)
     record = services.read_snapshot(snapshot)
     if record is None:
+        return None
+    if "agent-worktrees" not in {str(name).casefold() for name in record.get("commands", [])}:
         return None
     rows = {str(row["name"]).casefold(): row for row in record["files"]}
     needed: dict[str, dict[str, Any]] = {}
@@ -333,8 +337,8 @@ def front_door_refusals(home: Path, applied_id: str | None = None) -> list[dict[
         except (OSError, ValueError, KeyError) as error:
             stale = [f"{_launchers(home, applied_id)}: {type(error).__name__}: {error}"]
             snapshot = True
-    # With a recorded snapshot, even an empty one, every installed variant is
-    # replaced or moved aside before the fence.
+    # With a snapshot covering agent-worktrees, even one that found no doors,
+    # every installed variant is replaced or moved aside before the fence.
     for name, marker in [] if snapshot else FRONT_DOORS:
         path = home / ".local" / "bin" / name
         try:
