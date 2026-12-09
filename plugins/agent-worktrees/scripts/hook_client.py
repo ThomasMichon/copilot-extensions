@@ -92,14 +92,6 @@ def _lock_matches_context(lock: Payload, home: Path) -> bool:
 
 
 _NATIVE_TOOL_CAPABILITY = "native-tool-policy-v1"
-# The Windows tool-hook contract forwards the caller's guard and nudge switches;
-# the resident's own environment never stands in for this session's settings.
-_NATIVE_POLICY_ENV_KEYS = (
-    "AGENT_WORKTREES_NUDGE", "AGENT_WORKTREES_AGENDA_NUDGE",
-    "AGENT_WORKTREES_NUDGE_CALLS", "AGENT_WORKTREES_NUDGE_MINUTES",
-    "AGENT_WORKTREES_STATELESS_GUARD", "CROSS_REPO_GUARD", "CROSS_REPO_GUARD_MODE",
-    "ANCHOR_WRITE_GUARD", "ANCHOR_WRITE_GUARD_MODE", "PR_SUPERSEDE_GUARD", "PR_SUPERSEDE_GUARD_MODE",
-)
 _POST_UNCONFIRMED = (
     "agent-worktrees postToolUse: the resident may have received this event but its reply "
     "was not confirmed; advisory/accounting completion is unconfirmed; no local fallback "
@@ -134,26 +126,10 @@ def _caller_elevated() -> bool:
 
 
 def _native_tool_payload(kind: str, payload: Payload) -> Payload:
-    native = dict(payload)
-    if "sessionId" not in native:
-        native["sessionId"] = os.environ.get("COPILOT_AGENT_SESSION_ID")
-    if "cwd" not in native:
-        native["cwd"] = (
-            native["workingDirectory"] if "workingDirectory" in native
-            else os.environ.get("COPILOT_PROJECT_DIR")
-        )
-    if kind == "postToolUse":
-        # Accounting and target invalidation consume the invocation, never its output.
-        native.pop("toolResult", None)
-        native.pop("tool_result", None)
-    metadata: Payload = {
-        "nativePolicy": 1,
-        "environment": {key: os.environ.get(key) for key in _NATIVE_POLICY_ENV_KEYS},
-    }
-    if kind == "preToolUse":
-        metadata["callerElevated"] = _caller_elevated()
-    native["_agentWorktrees"] = metadata
-    return native
+    helper = cast(ModuleType, _load_sibling("hook_native_tool.py"))
+    return cast(Payload, helper.policy_payload(
+        kind, payload, elevated=_caller_elevated() if kind == "preToolUse" else False,
+    ))
 
 
 def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
@@ -912,6 +888,12 @@ def main(argv: list[str] | None = None) -> int:
                     sys.stdout.write("{}")
                 return 0
             payload = {}
+        if _native_tool_transport() and kind in {"preToolUse", "postToolUse"}:
+            native = cast(ModuleType, _load_sibling("hook_native_tool.py"))
+            payload = native.normalize_entry(
+                payload, deferred=strict_policy and "--only-pr-observations" in argv,
+            )
+            raw = json.dumps(payload, separators=(",", ":"))
         admission_payload = (
             payload.get("event") if strict_policy and "--only-pr-observations" in argv else payload
         )

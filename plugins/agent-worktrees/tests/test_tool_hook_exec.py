@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from agent_procutil import no_window_kwargs
+from agent_worktrees.hook_ipc import HookIpcServer
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows exec transport")
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -94,3 +95,97 @@ def test_failed_client_is_not_replayed_or_replaced(tmp_path: Path, event: str) -
     )
     assert result.stdout == '{"additionalContext":"partial"}'
     assert "no retry was run" in result.stderr
+
+
+def _managed_environment(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, str]]:
+    profile, workspace = tmp_path / "profile", tmp_path / "consumer"
+    selected = profile / "registry"
+    git_dir = workspace / ".git"
+    for folder in ("objects", "refs"):
+        (git_dir / folder).mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    for home in (profile, selected):
+        registry = home / ".agent-worktrees"
+        registry.mkdir(parents=True)
+        (registry / "projects.yaml").write_text('{"projects":{"fixture":{}}}', encoding="utf-8")
+        (registry / "repos.yaml").write_text(json.dumps({
+            "repos": {"fixture": {platform: str(workspace) for platform in ("windows", "linux", "wsl")}},
+        }), encoding="utf-8")
+        (home / ".copilot" / "session-state" / "exec-fixture").mkdir(parents=True)
+    environment = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("AGENT_", "COPILOT_", "CROSS_REPO_", "ANCHOR_WRITE_", "PR_SUPERSEDE_"))
+        and key not in {"PYTHONPATH", "PRETOOL_KILLSWITCH_STATE_FILE"}
+    }
+    environment.update(
+        HOME=str(profile), USERPROFILE=str(profile), AGENT_HOME="registry",
+        COPILOT_PLUGIN_ROOT=str(PLUGIN), COPILOT_AGENT_SESSION_ID="exec-fixture",
+        COPILOT_PROJECT_DIR=str(workspace),
+        PRETOOL_KILLSWITCH_STATE_FILE=str(profile / "absent-killswitch.json"),
+        PATH=str(Path(sys.executable).parent), PR_SUPERSEDE_GUARD_MODE="deny",
+    )
+    return profile, selected, workspace, environment
+
+
+def _run_client(event: str, payload: dict[str, object], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    entries = json.loads((PLUGIN / "hooks.json").read_text())["hooks"][event]
+    (entry,) = [item for item in entries if "exec" in item]
+    return subprocess.run(
+        [str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"), *entry["args"]],
+        input=json.dumps(payload), text=True, encoding="utf-8", capture_output=True,
+        cwd=environment["USERPROFILE"], env=environment, timeout=30, **no_window_kwargs(),
+    )
+
+
+@pytest.mark.parametrize("event", ["preToolUse", "postToolUse"])
+@pytest.mark.parametrize("relative", [False, True])
+def test_real_exec_admits_selected_registry_without_moving_session_state(
+    tmp_path: Path, event: str, relative: bool,
+) -> None:
+    profile, selected, workspace, environment = _managed_environment(tmp_path)
+    environment["AGENT_HOME"] = "registry" if relative else str(selected)
+    servers = {
+        name: HookIpcServer(lambda kind, payload, deadline, name=name: {"additionalContext": name})
+        for name in ("profile", "selected")
+    }
+    try:
+        for name, home in (("profile", profile), ("selected", selected)):
+            servers[name].start()
+            (home / ".agent-worktrees" / "status-monitor.lock").write_text(
+                json.dumps(servers[name].rendezvous()), encoding="utf-8",
+            )
+        result = _run_client(event, {
+            "toolName": "powershell", "workingDirectory": str(workspace),
+            "toolArgs": {"command": "Set-Content file.txt value"},
+        }, environment)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {"additionalContext": "selected"}
+        marker = Path(".copilot/session-state/exec-fixture/agent-worktrees/managed-session.json")
+        assert (profile / marker).is_file()
+        assert not (selected / marker).exists()
+    finally:
+        for server in servers.values():
+            server.close()
+
+
+@pytest.mark.parametrize("cwd_source", ["cwd", "workingDirectory", "environment"])
+def test_real_exec_local_policy_uses_event_workspace(tmp_path: Path, cwd_source: str) -> None:
+    _, selected, workspace, environment = _managed_environment(tmp_path)
+    environment["AGENT_HOME"] = str(selected)
+    config = workspace / ".agent-worktrees" / "config.yaml"
+    config.parent.mkdir()
+    config.write_text("stateless: true\n", encoding="utf-8")
+    payload: dict[str, object] = {
+        "toolName": "powershell",
+        "toolArgs": {"command": f'gh pr close 42; Set-Content "{workspace / "efforts" / "note.md"}" x'},
+    }
+    if cwd_source != "environment":
+        payload[cwd_source] = str(workspace)
+        environment["COPILOT_PROJECT_DIR"] = environment["USERPROFILE"]
+    if cwd_source == "cwd":
+        payload["workingDirectory"] = environment["USERPROFILE"]
+    result = _run_client("preToolUse", payload, environment)
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    assert decision["permissionDecision"] == "deny"
+    assert "stateless" in decision["permissionDecisionReason"].lower()

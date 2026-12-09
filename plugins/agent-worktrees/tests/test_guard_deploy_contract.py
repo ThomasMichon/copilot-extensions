@@ -103,6 +103,7 @@ def test_all_installers_deploy_every_py_hook() -> None:
         "hook_resident_selection.py",
         "hook_pre_relevance.py", "hook_pre_policy.py", "hook_policy_process.py",
         "hook_lifecycle_runtime.py",
+        "hook_native_tool.py",
         "hook_telemetry.py",
         "native_source_context.py",
         "terminal_probe.py",

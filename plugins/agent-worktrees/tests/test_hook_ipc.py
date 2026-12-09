@@ -4107,7 +4107,8 @@ def test_native_tool_client_forwards_caller_policy_not_resident_env(
         _serve_lock(tmp_path, server)
         monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
         monkeypatch.setattr(hook_client, "_caller_elevated", lambda: True)
-        for name in hook_client._NATIVE_POLICY_ENV_KEYS:
+        policy_env_keys = hook_client._load_sibling("hook_native_tool.py").POLICY_ENV_KEYS
+        for name in policy_env_keys:
             monkeypatch.delenv(name, raising=False)
         # The caller's settings differ from the resident's (unset) environment.
         monkeypatch.setenv("PR_SUPERSEDE_GUARD_MODE", "deny")
@@ -4125,7 +4126,7 @@ def test_native_tool_client_forwards_caller_policy_not_resident_env(
     assert metadata["nativePolicy"] == 1
     assert metadata["environment"] == {
         name: {"PR_SUPERSEDE_GUARD_MODE": "deny", "AGENT_WORKTREES_NUDGE": "0"}.get(name)
-        for name in hook_client._NATIVE_POLICY_ENV_KEYS
+        for name in policy_env_keys
     }
     assert sent["sessionId"] == "caller-session" and sent["cwd"] == str(tmp_path)
     if kind == "preToolUse":
@@ -4159,6 +4160,52 @@ def test_native_tool_client_selects_agent_home_monitor(
     finally:
         for server in servers.values():
             server.close()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_native_entry_normalizes_observation_worker_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool,
+) -> None:
+    from test_tool_hook_exec import _managed_environment
+
+    profile, selected, workspace, environment = _managed_environment(tmp_path)
+    for key in list(os.environ):
+        if key not in environment:
+            monkeypatch.delenv(key)
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(profile)
+    monkeypatch.setattr(hook_client.Path, "home", classmethod(lambda cls: profile))
+    monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
+    event = {
+        "toolName": "powershell", "workingDirectory": str(workspace),
+        "toolArgs": {"command": "gh pr close 42"},
+    }
+    initial = {"additionalContext": "earlier guard decision"}
+    frame = {"event": event, "initial": initial} if deferred else event
+    expected = {**event, "cwd": str(workspace), "sessionId": "exec-fixture"}
+    seen: list[dict[str, Any]] = []
+    loader = hook_client._load_sibling
+
+    def execute(raw: bytes, **kwargs: Any) -> int:
+        seen.append(json.loads(raw))
+        return 0
+
+    def fallback(payload: dict[str, Any], home: Path, **kwargs: Any) -> dict[str, Any]:
+        assert home == selected
+        assert kwargs["initial_decision"] == initial
+        seen.append(payload)
+        return {}
+
+    monkeypatch.setattr(hook_client, "_load_sibling", lambda name: (
+        SimpleNamespace(execute=execute) if name == "hook_policy_process.py" else loader(name)
+    ))
+    monkeypatch.setattr(hook_client, "_fallback_pre", fallback)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(frame)))
+    arguments = ["preToolUseStrict", "--only-pr-observations"] if deferred else ["preToolUse"]
+    assert hook_client.main(arguments) == 0
+    assert seen == [expected]
+    assert os.environ["AGENT_HOME"] == str(selected)
 
 
 def test_native_tool_client_skips_resident_without_native_policy(
