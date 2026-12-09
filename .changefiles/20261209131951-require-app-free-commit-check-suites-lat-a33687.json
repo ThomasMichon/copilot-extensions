@@ -1,0 +1,13 @@
+{
+  "comment": "Require App-free commit-check-suites-latest/v1 check identity in snapshot batch caller qualification while preserving scalar rollback",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}

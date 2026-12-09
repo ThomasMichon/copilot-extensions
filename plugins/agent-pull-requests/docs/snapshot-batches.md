@@ -33,10 +33,14 @@ web-origin inventory/scalar results alongside fixed-API batch results without
 rewriting raw evidence or changing the configured cache key.
 
 The existing passive native inventory declaration must advertise the compatible
-batch protocol, shared web-origin configuration support, fixed command/endpoint, query-only effects and bounded
-members/requests/nodes/capture. An absent/incompatible declaration refuses
-before inventory or query acquisition; no speculative command probe or scalar
-fallback occurs. The native contract separately requires curl/TLS binary
+batch protocol, App-free check identity (`check_identity:
+commit-check-suites-latest/v1`), shared web-origin configuration support, fixed
+command/endpoint, query-only effects and bounded members/requests/nodes/capture.
+An absent/incompatible declaration refuses before inventory or query acquisition;
+no speculative command probe or scalar fallback occurs. The standalone host also
+checks executing core support for `snapshot_batch_native.CHECK_IDENTITY` when
+`snapshot_batch` is selected, while keeping scalar rollback (`snapshot_batch`
+omitted) independent. The native contract separately requires curl/TLS binary
 qualification; source tests and a descriptor do not establish that proof.
 
 Python embeddings select `ReplayStore(..., repository_cache=True,

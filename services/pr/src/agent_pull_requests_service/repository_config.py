@@ -75,6 +75,18 @@ class RepositoryConfig:
             entry = _fields(raw, names | options)
             if options and (filtered or any(entry[name] is None for name in options)):
                 raise ValueError("query profiles require explicit unfiltered protocol selection")
+            if "snapshot_batch" in entry:
+                try:
+                    from agent_pull_requests.snapshot_batch_native import CHECK_IDENTITY
+                    from agent_pull_requests.snapshot_batch_state import PROTOCOL as BATCH_PROTOCOL
+                    if (
+                        entry["snapshot_batch"] != BATCH_PROTOCOL
+                        or CHECK_IDENTITY != "commit-check-suites-latest/v1"
+                        or "snapshot_batch" not in inspect.signature(NativeObservationBinding).parameters
+                    ):
+                        raise ValueError
+                except (ImportError, AttributeError, TypeError, ValueError):
+                    raise ValueError("selected snapshot batch core unsupported") from None
             if "inventory_query" in entry:
                 try:
                     from agent_pull_requests.inventory_query_native import PROTOCOL as INVENTORY_PROTOCOL
