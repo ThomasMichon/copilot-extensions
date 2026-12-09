@@ -3,7 +3,8 @@
 Back to [Durable PR-Watch Delegation](README.md) and its
 [observation readiness gate](prime-time-readiness.md).
 
-**Status:** Proposed; no implementation or runtime selection.
+**Status:** Reviewed in [#15890](https://github.com/ThomasMichon/copilot-extensions/pull/15890);
+implementation and runtime selection remain open.
 **Tracking:** [#6007](https://github.com/ThomasMichon/copilot-extensions/issues/6007).
 This is an agent-recommended refinement of the existing observation lane,
 not a new population, credential owner or polling loop.
@@ -94,7 +95,7 @@ evidence, never complete PR snapshots or permission to expand enrollment.
 
 ## Serial delivery and validation
 
-- [ ] Review this proposal before implementation.
+- [x] Review this proposal before implementation.
 - [ ] Expand the native provider with the fixed query, typed result, strict
   optional selection and additive capability; retain existing callers.
 - [ ] Migrate the existing observer/configuration conditionally, including
@@ -113,3 +114,36 @@ automatic retries or REST fallback; old/new capability and parser behavior;
 and observer serialization/projection with restart, interrupted acquisition,
 shared-secondary holds and retained unresolved history. Provider/installed
 timing and full-population evidence remain separate from unit results.
+
+## Journal
+
+### 2026-12-08 - Proposal accepted
+
+PR [#15890](https://github.com/ThomasMichon/copilot-extensions/pull/15890)
+merged after current-head Copilot approval and required checks. The next
+slice expands the native inventory provider and its contract while preserving
+REST defaults. Observer selection, release, adoption and L1 live evidence remain
+separate, unresolved gates.
+
+### 2026-12-08 - Native provider prepared
+
+The native expansion adds `--query-profile compact-v1`, a passive executing
+capability and a distinct result while leaving unselected REST callers
+unchanged. The fixed repository query shares typed per-send credential,
+transport and backoff handling with snapshot queries. Accepted-prefix
+retention, exact-cap/empty completion and query uncertainty remain explicit.
+The [provider contract](../../../plugins/agent-worktrees/docs/compact-github-inventory.md)
+records selection and caller-owned persistence requirements.
+
+The focused contained packet passes 189 tests, including the actual CLI and
+synthetic credential/native children, malformed and partial pages, throttling,
+expiry, capture limits and legacy inventory/snapshot compatibility. Cleanup
+was verified. This is local source qualification, not a released provider,
+observer migration, live query or L1 completion.
+
+The admitted typing cohort passes. All seven changed Python files also pass
+whole-file strict checking for Linux and Windows against a clean materialized
+consumer. After making the optional CLI's page-size argument explicit for
+typing, its contained parser/legacy-inventory packet passes 95 tests with
+verified cleanup. Documentation and install-contract checks pass; no runtime
+or observer selection changed during qualification.
