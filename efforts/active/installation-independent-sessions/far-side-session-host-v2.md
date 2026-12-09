@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: approved, revision 3.10. The open questions in section 18 are
+Status: approved, revision 3.11. The open questions in section 18 are
 decided. Revision history and the design-review findings are in
 Appendix A.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
@@ -375,7 +375,8 @@ unreadable id as a foreign launch and an incomplete enumeration as a block.
    `transport.run(launch_cmd, input_bytes=secret_hex + "\n")`. `launch_cmd`
    is `python3 -I -S <bundle> --launch-v2 --session <sid> --launch-id <id>
    --boot-id <b> --pidns <p> --init-start <n|none> --dir-token <t>
-   [host options]`. Every transport already supports `input_bytes`
+   [--cwd <dir>] [--repository-policy-context <json>] -- <copilot argv>`
+   (appendix A.13). Every transport already supports `input_bytes`
    (ssh-manager `exec_command`, container exec, CodeSpace ssh). There is no
    `_NONCE_ENV` and no secret in argv.
 6. The foreground launcher:
@@ -388,24 +389,27 @@ unreadable id as a foreign launch and an incomplete enumeration as a block.
       else refuses with `bad-secret` (the value is never echoed);
    3. creates a pipe and forks once. The child calls `setsid()` and so
       becomes the session leader (`host_sid == host_pid`), redirects stdio
-      to `/dev/null`, ignores `SIGHUP`, sets `PR_SET_CHILD_SUBREAPER`, and
-      sets the non-secret environment marker
-      `AGENT_BRIDGE_LAUNCH_ID=<launch_id>`, which every descendant
-      inherits;
-   4. the child takes the session lock (section 5.3). If another Host
+      to `/dev/null`, ignores `SIGHUP`, and sets the non-secret
+      environment marker `AGENT_BRIDGE_LAUNCH_ID=<launch_id>`, which every
+      descendant inherits;
+   4. the child applies the receiving policy for `--cwd` (the check a v1
+      launch makes) and sets `PR_SET_CHILD_SUBREAPER`. A denied policy
+      reports `policy-refused` and a Host that cannot become a subreaper
+      reports `no-subreaper`, both before the lock and the claim;
+   5. the child takes the session lock (section 5.3). If another Host
       holds it, the child reports `busy` on the pipe and exits;
-   5. the child creates the claim with its body (section 5.3). If the claim
+   6. the child creates the claim with its body (section 5.3). If the claim
       already exists, it reports `fenced` on the pipe and exits;
-   6. the child binds `127.0.0.1:0`, writes the registration file, writes
-      `{port, host_pid, host_start_ticks, host_sid}` to the pipe, and runs
-      the Host (which spawns copilot);
-   7. the foreground reads the pipe with a deadline, prints one ready line
+   7. the child spawns copilot, binds `127.0.0.1:0`, writes the
+      registration file, writes `{port, host_pid, host_start_ticks,
+      host_sid}` to the pipe, and serves;
+   8. the foreground reads the pipe with a deadline, prints one ready line
       and exits 0:
       `CDH-READY {"contract":"copilot-driver.host-ready","version":2,
       "launch_id":...,"port":...,"host_pid":...,"host_start_ticks":...,
       "host_sid":...,"boot_id":...}`.
       `fenced` exits with code 3 and `busy` with code 4. Any other failure
-      before ready exits non-zero with a value-free reason.
+      before ready exits with code 2 and one value-free error line.
 7. The bridge takes the last line starting with `CDH-READY `, so output
    from shell startup files cannot mislead it. It parses that line as an
    untrusted hint, stands up the `LocalForward` to the reported port, and
@@ -1371,6 +1375,7 @@ declined.
 | 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |
 | 3.9 | F1b implementation notes. | A.11 |
 | 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error or a `/proc` that may hide PIDs; a v2 Host never signals descendants from a `/proc` census. | A.12 |
+| 3.11 | F2b implementation notes: launch order in the child, the accepted options, the error contract and the early dispatch. | A.13 |
 
 ### A.11 Revision 3.9: F1b implementation
 
@@ -1392,3 +1397,16 @@ declined.
 | 12-3 | A child listing never treats a read error as an absent process. A per-task `children` file that cannot be read or parsed, or a task set that changes while it is read, falls back to the `/proc` scan. In the scan only a disappeared entry is skipped, and any other read or parse failure fails the listing, which keeps the drain `incomplete`. The scan runs only when the per-task files are unusable. | 7.1 |
 | 12-4 | A v2 Host's termination step kills copilot only through its retained process object and never takes the `/proc` descendant census that a v1 Host's tree kill signals, so a descendant PID reused after the census cannot receive SIGKILL. The subreaper drain kills descendants instead, by the PIDs of the Host's own unreaped children. The v1 tree kill is unchanged. | 7.1 |
 | 12-5 | The fallback scan reads `/proc/self/mountinfo` first and fails, keeping the drain `incomplete`, when it cannot be read or parsed or when a `/proc` mount has any `hidepid` other than `0`/`off`. From `hidepid=2` (and `invisible`, `ptraceable` or `noaccess`) other users' entries are absent rather than unreadable, so a re-parented setuid descendant could otherwise look gone. The per-task `children` files list every child regardless of its user and are unchanged. | 7.1 |
+
+### A.13 Revision 3.11: F2b implementation
+
+| # | Change | Sections |
+|---|---|---|
+| 13-1 | The child's order is: leave the launching session, apply the receiving policy, become a subreaper, take the lock, create the claim, then spawn copilot, bind, write the registration and reply. A policy or subreaper refusal therefore leaves only the session dir and dir token. A failure after the claim leaves the claim in place: that launch is spent, and the bridge settles it as in section 10. | 6.1 |
+| 13-2 | The receiving policy is the one a v1 launch applies: with `--repository-policy-context`, the guest-owned receiving policy, then the checkout's own hosting policy for `--cwd`. It is checked again immediately before copilot is executed. An original-acquisition marker in the environment refuses, as the v1 command line does, because a far-side launch cannot validate local launch custody. | 6.1 |
+| 13-3 | copilot is spawned before the bind, as v1 does, so the listener never accepts a connection without a child to attach to. The registration file and the reply follow the bind. | 6.1 |
+| 13-4 | `--launch-v2` accepts only `--session`, `--launch-id`, the four instance fields, `--cwd`, `--repository-policy-context` and copilot's argv after `--`. A repeated or unknown option refuses with `bad-arguments`. v1's port, state-file, nonce, version, reverse-forward, reap, lifetime, mode, backend, attempt-directory and birth-evidence options are not accepted: a v2 Host runs headless under the `acp` policy, and the bridge keeps its reverse forwards in its own record (F3a). The child's stderr log and unset list still reach copilot through the environment, as in v1. | 6.1 |
+| 13-5 | The foreground prints exactly one line: the ready line, or `{"contract":"copilot-driver.host-launch-error","error":<code>,"version":2}`. The Host writes one JSON line on the reply pipe and closes it. If the foreground has already given up (`EPIPE`), the Host carries on and the bridge finds it by its registration (section 10). | 6.1 |
+| 13-6 | The descriptors the Host keeps (the session dir and the lock) are close-on-exec, so copilot does not inherit them. The lock stays held for the Host's lifetime. `host_start_ticks` in the reply, claim and registration is an integer. | 5.3, 6.1 |
+| 13-7 | The bundle entry point dispatches the registration commands and `--launch-v2` before importing the v1 launcher, and the package's top-level names load lazily. The foreground therefore imports only the standard library and the registration module, and the Host's imports happen in the forked child. | 6.1 |
+| 13-8 | `--launch-v2` is routed on every non-Windows platform but starts a Host only where it can become a subreaper; elsewhere it answers `no-subreaper` before the lock and claim. `--support-json` advertises v2 only for the current, non-legacy launcher on Linux. | 2, 6.1 |

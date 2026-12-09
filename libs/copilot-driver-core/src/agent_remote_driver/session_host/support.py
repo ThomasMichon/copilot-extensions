@@ -32,6 +32,9 @@ def support_info(
         and find_spec("agent_remote_driver.session_host.ws_transport") is not None
         and find_spec("websockets") is not None
     )
+    # A v2 far side (design 6.1): authenticated connections, the registration
+    # subcommands and ``--launch-v2``. Linux only; elsewhere the bridge keeps v1.
+    v2 = {"host_auth": [1, 2], "registration": 2} if not legacy and sys.platform == "linux" else {}
     return {
         "contract": "agent-remote-driver.session-host",
         "version": 1,
@@ -56,4 +59,5 @@ def support_info(
             "availability": "unavailable",
             "reason": "structured-runtime-work-inventory-unqualified",
         },
+        **v2,
     }
