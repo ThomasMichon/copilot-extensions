@@ -35,6 +35,7 @@ from agent_bridge.db import Database
 from agent_bridge.hosted_cleanup_pending import HostedCleanupPendingError
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.spawner import RemoteSpawnCleanupPendingError
+from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.session_manager import SessionManager
 from agent_bridge.transport import SpawnTarget
 
@@ -462,19 +463,25 @@ async def test_a_failure_after_registration_reaps_through_the_committed_record(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["cancelled", "failed"])
-async def test_a_reap_failing_before_the_retiring_marker_is_retained_on_the_record(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch, how: str,
+@pytest.mark.parametrize("reap_error", [
+    RuntimeError("index flush failed"),
+    LaunchFencePendingError(_SID, "exit", signalled=True),
+], ids=["before-marker", "signalled"])
+async def test_a_reap_without_a_confirmed_stop_is_retained_on_the_record(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, how: str, reap_error: BaseException,
 ) -> None:
-    """4852679310: a committed launch whose reap fails is not left without a holder.
+    """4852679310, 4853085658: a committed launch whose reap fails keeps a holder.
 
     ``cancelled``: the registration commits while a cancellation is pending,
     so no caller ever receives the record. ``failed``: the caller's
-    bookkeeping fails after receiving it. Either way the record's reap
-    fails before its ``retiring`` marker, and the launch stays live.
+    bookkeeping fails after receiving it. The record's reap fails either
+    before its ``retiring`` marker (``before-marker``) or after signalling
+    under it, the processes not yet seen to exit (``signalled``); either
+    way the launch may still run, and the marker alone refuses no launch.
     """
     from agent_bridge.session_host import index_writer
 
-    reap_launch = AsyncMock(side_effect=RuntimeError("index flush failed"))
+    reap_launch = AsyncMock(side_effect=reap_error)
     monkeypatch.setattr(harness.manager, "_reap_launch", reap_launch)
     options: dict[str, Any] = {}
     real = index_writer.index_job_outcome
@@ -501,18 +508,20 @@ async def test_a_reap_failing_before_the_retiring_marker_is_retained_on_the_reco
     assert retained.record is record and retained.reaped is None
     harness.streams.aclose.assert_awaited_once()
 
-    # The next launch retries that record's retirement first, and is
+    # Every next launch retries that record's retirement first, and is
     # refused while it cannot finish.
-    with pytest.raises(HostedCleanupPendingError):
-        await harness.connect_session()
+    for _ in range(2):
+        with pytest.raises(HostedCleanupPendingError):
+            await harness.connect_session()
+        assert hosted_transport_prepare._UNSETTLED[_SID] is retained
     assert harness.spawner.spawn.await_count == 1
-    assert [call.args[0] for call in reap_launch.await_args_list] == [record, record]
+    assert [call.args[0] for call in reap_launch.await_args_list] == [record] * 3
 
     reap_launch.side_effect = None
     # The next registration commits without a cancellation.
     monkeypatch.setattr(index_writer, "index_job_outcome", real)
     await harness.connect_session()
-    assert reap_launch.await_count == 3 and harness.spawner.spawn.await_count == 2
+    assert reap_launch.await_count == 4 and harness.spawner.spawn.await_count == 2
     assert _SID not in hosted_transport_prepare._UNSETTLED
 
 

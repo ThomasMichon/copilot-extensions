@@ -327,11 +327,12 @@ class UnownedLaunch:
         """Reap the launch through its committed record; re-raise a cancellation once it ends.
 
         The reap is the record's fenced retirement
-        (:class:`~.hosted_relaunch.LocalRetirement`). One that ends before the
-        record's ``retiring`` marker took the stop over -- a registration
-        committed under a pending cancellation, so no caller received the
-        record, included -- leaves a live, non-retiring launch nothing else
-        holds, so that retirement stays in the session's unsettled launches
+        (:class:`~.hosted_relaunch.LocalRetirement`). One that ends without a
+        confirmed stop -- before the record's ``retiring`` marker was
+        committed, or after its signal but before the processes were seen to
+        exit; a registration committed under a pending cancellation, so no
+        caller received the record, included -- leaves a launch that may still
+        run, so that retirement stays in the session's unsettled launches
         (:data:`~.hosted_transport_prepare._UNSETTLED`): the next launch
         finishes it first and is refused while it cannot.
         """

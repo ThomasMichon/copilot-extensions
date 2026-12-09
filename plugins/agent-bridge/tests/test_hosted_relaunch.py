@@ -345,7 +345,12 @@ async def test_a_launch_no_longer_indexed_as_the_rounds_is_left_to_its_owner(
 
 
 @pytest.mark.asyncio
-async def test_a_signalled_stop_is_left_to_its_committed_retiring_marker() -> None:
+async def test_a_signalled_stop_stays_owed_until_its_exit_is_confirmed() -> None:
+    """4853085658: a committed ``retiring`` marker alone does not refuse a launch.
+
+    The round's retirement stays unsettled, so every later launch of the
+    session retries it and is refused until the processes are seen gone.
+    """
     manager: Any = _Manager()
     manager.reap_error = LaunchFencePendingError(_SID, "exit", signalled=True)
     relaunch = RelaunchRound(manager)
@@ -353,8 +358,18 @@ async def test_a_signalled_stop_is_left_to_its_committed_retiring_marker() -> No
 
     with pytest.raises(LaunchFencePendingError):
         await relaunch.retire(manager, _session(), "round failed")
+    assert relaunch.local is not None and relaunch.local.reaped is None
+    assert _UNSETTLED[_SID] is relaunch.local
 
+    for _ in range(2):  # Each retry re-signals; the exit is still unseen.
+        with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+            await hosted_transport_prepare._settle_unsettled(manager, _SID)
+        assert _UNSETTLED[_SID] is relaunch.local
+    manager.reap_error = None
+    await hosted_transport_prepare._settle_unsettled(manager, _SID)
+    assert relaunch.local.reaped == {"retired": True}
     assert _SID not in _UNSETTLED
+    assert [args[0] for name, args in manager.calls if name == "reap"] == [manager.record] * 4
 
 
 @pytest.mark.asyncio

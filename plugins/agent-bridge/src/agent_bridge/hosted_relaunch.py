@@ -106,10 +106,12 @@ class LocalRetirement:
     a launch another writer indexed for the session meanwhile -- another
     bridge's relaunch, or an adoption by another generation -- is refused as
     superseded and left alone. Like a command launch's custody, it reports
-    :attr:`reaped` once nothing more is owed: the launch is retired, no longer
-    the one registered, or its committed ``retiring`` marker holds the
-    obligation. ``None`` until then, so
-    :func:`~.hosted_transport_prepare._settle_unsettled` can keep and retry it.
+    :attr:`reaped` once nothing more is owed: the launch is retired or no
+    longer the one registered. ``None`` until then -- also while signalled
+    processes have not been seen to exit, as the committed ``retiring`` marker
+    alone does not stop the session's next launch -- so
+    :func:`~.hosted_transport_prepare._settle_unsettled` keeps it, retries it
+    and refuses that launch until the stop is confirmed.
     """
 
     def __init__(self, record: Any) -> None:
@@ -142,8 +144,8 @@ class LocalRetirement:
                          "(%s); leaving it to its owner", session_id, exc.reason)
                 self.reaped = {"retired": False, "superseded": exc.reason}
                 return
-            if exc.signalled:  # The committed retiring marker now owns the stop.
-                self.reaped = {"retired": False, "pending": exc.reason}
+            # Still owed, even once signalled: a retry re-admits the marked
+            # record and retires it only after the processes are seen gone.
             raise
         self.reaped = {"retired": True}
 
@@ -177,9 +179,10 @@ class RelaunchRound:
         A command launch is reaped through its custody; a local launch is
         retired through the fence as the record this round registered, so a
         launch another writer indexed since is left alone. One whose
-        retirement does not finish -- before a durable ``retiring`` marker
-        took the obligation over -- stays unsettled for the session, so its
-        next launch settles it first and is refused while it cannot.
+        retirement does not finish -- including a stop signalled under a
+        committed ``retiring`` marker but not yet seen to exit -- stays
+        unsettled for the session, so its next launch settles it first and is
+        refused while it cannot.
         """
         started, self.started = self.started, None
         if started is None:
