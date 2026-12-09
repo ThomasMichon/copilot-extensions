@@ -118,7 +118,9 @@ class SpawnedHost:
     alone (no live Spawner needed) -- empty for a local Host whose port never
     moves. ``forward`` retains a live ``-L`` process so it is not GC'd. ``relay``
     retains any dedicated credential-relay ``-R`` supervisors for teardown with
-    the Host/child lifetime.
+    the Host/child lifetime. ``runtime_identity`` pins the container or
+    CodeSpace the launch ran in, read before the launch and again after
+    readiness; it is empty when either read failed or the two differ.
     """
 
     local_port: int
@@ -132,6 +134,7 @@ class SpawnedHost:
     endpoint: dict[str, Any] = field(default_factory=dict)
     forward: Any = None
     relay: Any = None
+    runtime_identity: dict[str, Any] = field(default_factory=dict)
     _refresh: Callable[[], Awaitable[None]] | None = None
 
     async def refresh_endpoint(self) -> None:
@@ -481,6 +484,7 @@ class CodeSpaceSpawner:
             active_reap_seconds=self._active_reap_seconds,
             policy_context=policy_context,
         )
+        identity = await self._runtime_identity()
         try:
             rc, out, err = await self._transport.run(
                 launch, timeout=self._launch_timeout,
@@ -495,6 +499,8 @@ class CodeSpaceSpawner:
                 session_id=session_id,
                 nonce=nonce,
             )
+            if identity and identity != await self._runtime_identity():
+                identity = {}  # the venue changed across the launch: pin nothing
         except BaseException as exc:
             await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
             raise
@@ -585,8 +591,21 @@ class CodeSpaceSpawner:
             endpoint=endpoint,
             forward=forward,
             relay=started_relays,
+            runtime_identity=identity,
             _refresh=_refresh,
         )
+
+    async def _runtime_identity(self) -> dict[str, Any]:
+        """The transport's venue identity to pin, or ``{}`` when it has none."""
+        read = getattr(self._transport, "runtime_identity", None)
+        if not callable(read):
+            return {}
+        try:
+            identity = await read()
+        except Exception:  # noqa: BLE001 -- an unread identity is simply not pinned
+            log.debug("runtime identity read failed", exc_info=True)
+            return {}
+        return dict(identity) if isinstance(identity, dict) else {}
 
     async def _require_remote_cleanup(
         self, state_remote: str, session_id: str, nonce: str, failure: BaseException,
