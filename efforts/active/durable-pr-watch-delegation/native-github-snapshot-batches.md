@@ -282,7 +282,7 @@ Replace only the batch check selection:
 ### Check identity delivery and validation
 
 - [x] Review this proposal before implementation.
-- [ ] Deliver the native query, decoder and additive capability. Cover
+- [x] Deliver the native query, decoder and additive capability. Cover
   dispatch/dynamic suites, reruns within and across suites, suite and run
   continuation, changed or foreign suite IDs, duplicate runs, statuses,
   fanout/cost bounds and a static check that no App or organization field is
@@ -402,3 +402,14 @@ matched the scalar check read exactly; one `UNKNOWN` mergeability resolved to
 a known value between pages.
 This is source qualification, not release, caller selection or L1 evidence.
 
+### 2026-12-09 - Native check identity accepted; caller requirement prepared
+
+The native provider slice merged through #15915 as `815b4530cd` after
+current-head Copilot approval and required green checks. The optional caller
+slice now requires `check_identity: commit-check-suites-latest/v1` in
+`snapshot_batch_native.qualify` and verifies executing Core support for
+`CHECK_IDENTITY` when `services/pr` parses a `snapshot_batch` selection.
+Older providers and Cores without the App-free check identity refuse passively
+before inventory or credential acquisition, with no REST fallback, while
+scalar rollback (`snapshot_batch` omitted) and independent `inventory_query`
+remain unchanged.

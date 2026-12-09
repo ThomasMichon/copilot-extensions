@@ -223,6 +223,34 @@ def test_provider_without_shared_config_origin_support_refuses_before_acquisitio
         owner.cycle(expires_at=int(time.time()) + 60)
 
 
+@pytest.mark.parametrize("replacement", [None, "", "legacy-rollup/v0", 1])
+def test_provider_without_app_free_check_identity_refuses_before_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, replacement: object,
+) -> None:
+    store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
+    if replacement is None:
+        native[1].pop("check_identity")
+    else:
+        native[1]["check_identity"] = replacement
+    monkeypatch.setattr(watch_observer, "fetch_inventory", lambda *_a, **_kw: pytest.fail("inventory"))
+    with pytest.raises(repository_native.RepositoryNativeUnsupported):
+        owner.cycle(expires_at=int(time.time()) + 60)
+    # Scalar rollback still works against an older provider lacking check_identity.
+    control["numbers"] = [1]
+    scalar_calls: list[int] = []
+    def scalar(_repo: str, number: int, *_args: Any, **_kwargs: Any) -> Any:
+        from agent_pull_requests.watch_provider import decode_snapshot
+        scalar_calls.append(number)
+        return decode_snapshot(native[0](number) | {"api_base": "https://github.com"}, "owner/repository", number)
+    monkeypatch.setattr(watch_observer, "fetch_inventory", lambda *_a, **_kw: {
+        "outcome": "complete", "numbers": [1], "pages": 1, "error": "",
+    })
+    monkeypatch.setattr(watch_observer, "fetch_snapshot", scalar)
+    rolled_back = ReplayObserver(store, bindings=(replace(binding(tmp_path), snapshot_batch=None),))
+    assert rolled_back.cycle(expires_at=int(time.time()) + 60)["observed"] == 1
+    assert scalar_calls == [1]
+
+
 def test_stop_retains_actual_join_and_unresolved_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
 ) -> None:
