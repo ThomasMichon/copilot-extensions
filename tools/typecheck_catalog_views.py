@@ -42,6 +42,20 @@ _DATA = {
     "CATALOG_WINDOWS_SHELL_PYTHON": "repr(windows_catalog_shell)",
     "CATALOG_MULTI_PYTHON": 'repr(data["multiCommandManifest"])',
 }
+_RUNTIME_ROOT_SHAPE = _shape(ast.parse("data['runtimeRoot']", mode="eval").body)
+_REGEX_SHAPES = {
+    name: _shape(ast.parse(f"re.compile({pattern!r})", mode="eval").body)
+    for name, pattern in _REGEXES.items()
+}
+_WINDOWS_CATALOG_SHIMS_SHAPE = _shape(ast.parse("{'powershell', 'cmd'}", mode="eval").body)
+_DATA_SHAPES = {
+    token_name: _shape(ast.parse(expression, mode="eval").body)
+    for token_name, expression in _DATA.items()
+}
+_TRANSPORT_SHAPE = _shape(ast.parse(
+    '"\\n".join("    " + line if line else "" for line in flight_python.splitlines()) + "\\n"',
+    mode="eval",
+).body)
 
 
 def _pairs(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -61,16 +75,30 @@ def _membership(root: Path) -> tuple[str, ...]:
     ))
 
 
-def _binding(body: list[ast.stmt], name: str) -> ast.expr:
+def _store_counts(body: list[ast.stmt]) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for statement in body:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                counts[node.id] += 1
+    return counts
+
+
+def _binding(body: list[ast.stmt], name: str, stores: Counter[str] | None = None) -> ast.expr:
     definitions = [
         n for n in body if isinstance(n, ast.Assign)
         and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
         and n.targets[0].id == name
     ]
-    stores = [n for statement in body for n in ast.walk(statement)
-              if isinstance(n, ast.Name) and n.id == name
-              and isinstance(n.ctx, (ast.Store, ast.Del))]
-    if len(definitions) != 1 or len(stores) != 1:
+    store_count = (
+        stores[name] if stores is not None
+        else sum(
+            1 for statement in body for n in ast.walk(statement)
+            if isinstance(n, ast.Name) and n.id == name
+            and isinstance(n.ctx, (ast.Store, ast.Del))
+        )
+    )
+    if len(definitions) != 1 or store_count != 1:
         raise SourceViewError(f"Ambiguous catalog producer binding: {name}")
     return definitions[0].value
 
@@ -87,7 +115,7 @@ def _flight(expression: ast.expr, root_value: str) -> tuple[str, tuple[int, ...]
         elif (
             isinstance(part, ast.FormattedValue) and part.conversion == -1
             and part.format_spec is None
-            and _shape(part.value) == _shape(ast.parse("data['runtimeRoot']", mode="eval").body)
+            and _shape(part.value) == _RUNTIME_ROOT_SHAPE
         ):
             formatted += 1
             value = root_value
@@ -168,16 +196,15 @@ def catalog_inputs(
     for name, shape in shapes.items():
         if name not in functions or _shape(functions[name]) != shape:
             raise SourceViewError(f"Catalog producer/validator structure changed: {name}")
-    for name, pattern in _REGEXES.items():
-        expected = ast.parse(f"re.compile({pattern!r})", mode="eval").body
-        if _shape(_binding(tree.body, name)) != _shape(expected):
+    module_stores = _store_counts(tree.body)
+    for name, expected_shape in _REGEX_SHAPES.items():
+        if _shape(_binding(tree.body, name, module_stores)) != expected_shape:
             raise SourceViewError(f"Catalog validator changed: {name}")
-    if _shape(_binding(tree.body, "_WINDOWS_CATALOG_SHIMS")) != _shape(
-        ast.parse("{'powershell', 'cmd'}", mode="eval").body
-    ):
+    if _shape(_binding(tree.body, "_WINDOWS_CATALOG_SHIMS", module_stores)) != _WINDOWS_CATALOG_SHIMS_SHAPE:
         raise SourceViewError("Catalog shim enum changed")
     body = functions["render"].body
-    values = _binding(body, "values")
+    body_stores = _store_counts(body)
+    values = _binding(body, "values", body_stores)
     if not isinstance(values, ast.Dict):
         raise SourceViewError("Catalog renderer requires its fixed values table")
     replacements: dict[str, ast.expr] = {}
@@ -185,16 +212,12 @@ def catalog_inputs(
         if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value in replacements:
             raise SourceViewError("Ambiguous renderer replacement key")
         replacements[key.value] = value
-    for token_name, expression in _DATA.items():
-        if token_name not in replacements or _shape(replacements[token_name]) != _shape(ast.parse(expression, mode="eval").body):
+    for token_name, expected_shape in _DATA_SHAPES.items():
+        if token_name not in replacements or _shape(replacements[token_name]) != expected_shape:
             raise SourceViewError(f"Catalog data conversion changed: {token_name}")
-    flight = _binding(body, "flight_python")
+    flight = _binding(body, "flight_python", body_stores)
     _flight(flight, ".agent-example")
-    transport = ast.parse(
-        '"\\n".join("    " + line if line else "" for line in flight_python.splitlines()) + "\\n"',
-        mode="eval",
-    ).body
-    if _shape(replacements.get("CATALOG_FLIGHT_IN_PROCESS", ast.Constant(None))) != _shape(transport):
+    if _shape(replacements.get("CATALOG_FLIGHT_IN_PROCESS", ast.Constant(None))) != _TRANSPORT_SHAPE:
         raise SourceViewError("Catalog flight indentation transport changed")
     template = sources[TEMPLATE].decode("utf-8")
     observed = Counter(re.findall(r"@@([^@\r\n]+)@@", template))
