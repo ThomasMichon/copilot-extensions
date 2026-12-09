@@ -16,7 +16,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows exec tr
 PLUGIN = Path(__file__).resolve().parents[1]
 
 
-def _run(tmp_path: Path, event: str, *, client: str | None, python: bool = True):
+def _run(
+    tmp_path: Path, event: str, *, client: str | None, python: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], str]:
     plugin = tmp_path / "plugin with spaces"
     scripts = plugin / "scripts"
     scripts.mkdir(parents=True)

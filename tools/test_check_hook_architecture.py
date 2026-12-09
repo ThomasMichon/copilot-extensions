@@ -174,7 +174,7 @@ def test_repository_allowlist_matches_scan() -> None:
         {"exec": "cmd", "args": ["/d", "/c", "scripts/start.cmd"]},
     ],
 )
-def test_exec_and_platform_overrides_cannot_bypass_scan(tmp_path: Path, entry: dict) -> None:
+def test_exec_and_platform_overrides_cannot_bypass_scan(tmp_path: Path, entry: dict[str, object]) -> None:
     _write_plugin(tmp_path, '"%PY%" -S hook.py\n', "scripts/start.cmd")
     plugin = tmp_path / "plugins" / "demo"
     (plugin / "hooks.json").write_text(json.dumps({"hooks": {"preToolUse": [entry]}}))

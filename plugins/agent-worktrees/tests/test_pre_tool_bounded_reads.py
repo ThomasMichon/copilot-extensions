@@ -104,9 +104,12 @@ def _fixture(tmp_path: Path) -> Path:
         allocation + "\n        $script:fixtureAllocation = $bytes.Length",
         1,
     )
+    # A script param block must stay the first statement of the fixture.
+    head, separator, body = source.partition("\nparam([string]$Raw)\n")
+    assert separator
     fixture = scripts / "reader.ps1"
     fixture.write_text(
-        ". " + _literal(scripts / "managed-session.ps1") + "\n" + source + "\n",
+        head + separator + ". " + _literal(scripts / "managed-session.ps1") + "\n" + body + "\n",
         encoding="utf-8",
     )
     return fixture

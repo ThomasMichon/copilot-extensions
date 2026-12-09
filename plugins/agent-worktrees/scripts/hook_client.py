@@ -95,7 +95,70 @@ def _lock_matches_context(lock: Payload, home: Path) -> bool:
     )
 
 
+_NATIVE_TOOL_CAPABILITY = "native-tool-policy-v1"
+# The Windows tool-hook contract forwards the caller's guard and nudge switches;
+# the resident's own environment never stands in for this session's settings.
+_NATIVE_POLICY_ENV_KEYS = (
+    "AGENT_WORKTREES_NUDGE", "AGENT_WORKTREES_AGENDA_NUDGE",
+    "AGENT_WORKTREES_NUDGE_CALLS", "AGENT_WORKTREES_NUDGE_MINUTES",
+    "AGENT_WORKTREES_STATELESS_GUARD", "CROSS_REPO_GUARD", "CROSS_REPO_GUARD_MODE",
+    "ANCHOR_WRITE_GUARD", "ANCHOR_WRITE_GUARD_MODE", "PR_SUPERSEDE_GUARD", "PR_SUPERSEDE_GUARD_MODE",
+)
+_POST_UNCONFIRMED = (
+    "agent-worktrees postToolUse: the resident may have received this event but its reply "
+    "was not confirmed; advisory/accounting completion is unconfirmed; no local fallback "
+    "or retry was run\n"
+)
+
+
+class _DeliveryUnconfirmed(Exception):
+    """The request reached the resident, but its reply was not confirmed."""
+
+
+def _native_tool_transport() -> bool:
+    # Windows tool hooks reach this client only through the exec entry, which
+    # replaced the PowerShell native-policy request it must keep honoring.
+    return os.name == "nt"
+
+
+def _caller_elevated() -> bool:
+    try:
+        import ctypes
+
+        return bool(getattr(ctypes, "windll").shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _native_tool_payload(kind: str, payload: Payload) -> Payload:
+    native = dict(payload)
+    if "sessionId" not in native:
+        native["sessionId"] = os.environ.get("COPILOT_AGENT_SESSION_ID")
+    if "cwd" not in native:
+        native["cwd"] = (
+            native["workingDirectory"] if "workingDirectory" in native
+            else os.environ.get("COPILOT_PROJECT_DIR")
+        )
+    if kind == "postToolUse":
+        # Accounting and target invalidation consume the invocation, never its output.
+        native.pop("toolResult", None)
+        native.pop("tool_result", None)
+    metadata: Payload = {
+        "nativePolicy": 1,
+        "environment": {key: os.environ.get(key) for key in _NATIVE_POLICY_ENV_KEYS},
+    }
+    if kind == "preToolUse":
+        metadata["callerElevated"] = _caller_elevated()
+    native["_agentWorktrees"] = metadata
+    return native
+
+
 def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
+    """Return the resident result, or None when the event was not delivered.
+
+    Raises _DeliveryUnconfirmed once a complete request was sent but no valid
+    reply confirmed it, so callers never replay an effect it may have applied.
+    """
     runtime = _selected_runtime_root(home)
     if runtime is None:
         return None
@@ -133,22 +196,36 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
         if kind == "sessionStart"
         else timeout
     )
-    request = json.dumps(
-        {
-            "version": 1,
-            "token": token,
-            "kind": kind,
-            "payload": payload,
-            "deadline": time.time() + decision_timeout,
-        },
-        separators=(",", ":"),
-    ).encode("utf-8") + b"\n"
+    fields: Payload = {
+        "version": 1,
+        "token": token,
+        "kind": kind,
+        "payload": payload,
+        "deadline": time.time() + decision_timeout,
+    }
+    native = _native_tool_transport() and kind in {"preToolUse", "postToolUse"}
+    if native:
+        generation = endpoint.get("hook_generation")
+        capabilities = endpoint.get("hook_capabilities")
+        if (
+            not isinstance(generation, str) or not generation
+            or not isinstance(capabilities, list) or _NATIVE_TOOL_CAPABILITY not in capabilities
+        ):
+            return None
+        fields["hook_generation"] = generation
+        fields["payload"] = _native_tool_payload(kind, payload)
+    request = json.dumps(fields, separators=(",", ":")).encode("utf-8") + b"\n"
+    if native and len(request) > (2 * 1024 * 1024 if kind == "preToolUse" else _MAX_RESPONSE):
+        return None
+    # Only an unanswered post event can have applied an effect a fallback would repeat.
+    sent = False
     try:
         with socket.create_connection(
             (host, int(port_text)), timeout=min(_CONNECT_TIMEOUT_S, timeout)
         ) as conn:
             conn.settimeout(timeout)
             conn.sendall(request)
+            sent = kind == "postToolUse"
             chunks: list[bytes] = []
             size = 0
             while size < _MAX_RESPONSE:
@@ -160,17 +237,28 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
                 if b"\n" in chunk:
                     break
     except OSError:
+        if sent:
+            raise _DeliveryUnconfirmed from None
         return None
     raw = b"".join(chunks).split(b"\n", 1)[0]
     try:
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError, TypeError):
+        if sent:
+            raise _DeliveryUnconfirmed from None
         return None
-    if (
-        not isinstance(value, dict)
-        or value.get("version") != 1
-        or value.get("fallback") is True
-    ):
+    if isinstance(value, dict) and value.get("version") == 1 and value.get("fallback") is True:
+        # An explicit refusal proves the resident did not evaluate the event.
+        return None
+    if not isinstance(value, dict) or value.get("version") != 1 or (native and (
+        not isinstance(value.get("capabilities"), list)
+        or _NATIVE_TOOL_CAPABILITY not in value["capabilities"]
+        or not isinstance(value.get("result"), dict)
+        or kind == "postToolUse"
+        and not isinstance(value["result"].get("additionalContext", ""), str)
+    )):
+        if sent:
+            raise _DeliveryUnconfirmed
         return None
     if lifecycle and not lifecycle.admitted(
         kind, source_aware, value.get("capabilities"), preflight=False,
@@ -864,7 +952,10 @@ def decide(
         irrelevant = getattr(helper, "is_irrelevant", None)
         if callable(irrelevant) and irrelevant(payload, contextual, _load_sibling):
             return {}
-    remote = _request(kind, payload, home)
+    try:
+        remote = _request(kind, payload, home)
+    except _DeliveryUnconfirmed:
+        return {"_stderr": _POST_UNCONFIRMED}
     if remote is not None:
         return remote
     if kind == "sessionStart" and not contextual and _resident_started(payload, home):
