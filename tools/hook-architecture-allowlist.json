@@ -24,6 +24,10 @@
       "status": "pending-conversion",
       "reason": "Provider registration starts Python; port it to native shell or have the installer publish the registration."
     },
+    "plugins/agent-worktrees/scripts/tool-hook-exec.cmd": {
+      "status": "pending-conversion",
+      "reason": "Windows tool hook calls the Python hook client; redirect to the installed hook binstub that uses the resident daemon."
+    },
     "plugins/agent-worktrees/scripts/managed-session.ps1": {
       "status": "pending-conversion",
       "reason": "Hook script starts Python; port it to native shell or a fire-and-forget binstub call."

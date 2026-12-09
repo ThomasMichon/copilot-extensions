@@ -563,3 +563,64 @@ def session_launch_key(payload: dict[str, object]) -> str:
         ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(identity).hexdigest()
+
+
+def selected_registry_context(load: Callable[[str], ModuleType | None]) -> dict[str, object] | None:
+    """Registry context of the prepared installation context, if one is selected."""
+    if not os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return None
+    helper = load("registry_root.py")
+    if helper is None:
+        return None
+    try:
+        value = helper.resolve_registry_context(environment=os.environ)
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def selected_runtime_root(home: Path, load: Callable[[str], ModuleType | None]) -> Path | None:
+    """Runtime root of the selected installation; the legacy root without a context."""
+    legacy = home / ".agent-worktrees"
+    if not os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return legacy
+    helper = load("registry_root.py")
+    if helper is None:
+        return None
+    try:
+        return Path(
+            helper.resolve_registry_root(
+                legacy_root=legacy,
+                environment=os.environ,
+            )
+        )
+    except Exception:
+        return None
+
+
+def lock_matches_context(lock: dict[str, object], context: dict[str, object] | None) -> bool:
+    """True when a monitor lock belongs to the selected installation context."""
+    if context is None:
+        return not (
+            str(lock.get("installReceipt") or "").strip()
+            or str(lock.get("marketplaceId") or "").strip()
+        )
+    return (
+        str(lock.get("installReceipt") or "").strip()
+        == str(context.get("installReceipt") or "").strip()
+        and str(lock.get("marketplaceId") or "").strip()
+        == str(context.get("marketplaceId") or "").strip()
+        and str(lock.get("pluginRoot") or "").strip()
+        == str(context.get("pluginRoot") or "").strip()
+    )
+
+
+def slot_complete(version: str, load: Callable[[str], ModuleType | None]) -> bool:
+    """True when the canonical runtime check accepts installed slot ``version``."""
+    runtime = load("versioned_runtime.py")
+    try:
+        return bool(version) and runtime is not None and runtime.is_complete(
+            Path.home() / ".agent-worktrees", version,
+        )
+    except Exception:
+        return False

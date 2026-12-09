@@ -128,10 +128,9 @@ import { pathToFileURL } from "node:url";
 const { RESIDENT_POST_TOOLS } = await import(pathToFileURL(process.argv[2]));
 process.stdout.write(JSON.stringify([...RESIDENT_POST_TOOLS]));
 """
-    entry = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"][
-        "postToolUse"
-    ][0]
-    assert sorted(_run_hook(script, _environment())) == sorted(entry["matcher"].split("|"))
+    entries = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"]["postToolUse"]
+    names = [name for entry in entries for name in entry["matcher"].split("|")]
+    assert sorted(_run_hook(script, _environment())) == sorted(names)
 
 
 def test_resident_post_forwards_invocation_and_returns_advisory(

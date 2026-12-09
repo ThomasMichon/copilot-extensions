@@ -59,7 +59,6 @@ def test_py_hooks_are_nonempty_and_exist() -> None:
 def test_native_tool_hook_runners_recover_from_invalid_windows_cwd(event: str) -> None:
     data = json.loads(_HOOKS.read_text("utf-8"))
     hooks = data["hooks"][event]
-    assert len(hooks) == 1
     command = hooks[0]["powershell"]
     if event == "preToolUse":
         assert "pre-tool-hook.ps1" in command

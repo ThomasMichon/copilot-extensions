@@ -21,7 +21,9 @@ event). Read it before you add or change a hook.
 
 1. **A hook does its primary logic in its native shell.** The `bash` entry
    runs POSIX `sh`/`bash`; the `powershell` entry runs Windows PowerShell 5.1
-   syntax (no PowerShell 7-only features); a `.cmd` entry runs `cmd`. A hook
+   syntax (no PowerShell 7-only features); an `exec` entry starts one named
+   program with its `args`, for example `cmd.exe /d /c` on a `.cmd` script,
+   and never shares an entry with `bash` or `powershell`. A hook
    must not start Python: no `python`, `python3`, `py`, `uv run`, `uvx`,
    `hook-uv-python` or bootstrap-Python helper, no inline Python heredoc, and
    no `.py` program.
@@ -209,7 +211,8 @@ not a Python start, and is allowed.
 ## What the validator checks
 
 `tools/check-hook-architecture.py` reads every `plugins/*/hooks.json`, each
-inline `bash` and `powershell` command, and each plugin script that an entry
+inline `bash` and `powershell` command, each `exec` program with its `args`
+(reported as `#event[index].exec`), and each plugin script that an entry
 names directly (resolved against the plugin root, so `hooks/start.sh`,
 `scripts/nested/start.sh` and `$r/scripts/start.sh` are all found). In code,
 after whole-line and trailing comments are removed (a `#` inside quotes is

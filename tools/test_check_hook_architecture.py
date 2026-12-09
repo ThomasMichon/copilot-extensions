@@ -122,6 +122,18 @@ def test_variable_prefixed_reference_is_resolved(tmp_path: Path) -> None:
     assert guard.find_problems(tmp_path, allowlist) == []
 
 
+def test_exec_entry_script_is_scanned(tmp_path: Path) -> None:
+    plugin = tmp_path / "plugins" / "demo"
+    _write_plugin(tmp_path, '@echo off\r\n"C:\\py\\python.exe" -S x.py\r\n', "scripts/hook.cmd")
+    entry = {"exec": "cmd.exe", "args": ["/d", "/c", "${PLUGIN_ROOT}/scripts/hook.cmd", "preToolUse"]}
+    (plugin / "hooks.json").write_text(json.dumps({"hooks": {"preToolUse": [entry]}}), encoding="utf-8")
+    allowlist = tmp_path / "allow.json"
+    _write_allowlist(allowlist, [])
+    assert guard.find_problems(tmp_path, allowlist) == [
+        "plugins/demo/scripts/hook.cmd starts Python (python command) and is not in allow.json"
+    ]
+
+
 def _write_allowlist(path: Path, keys: list[str]) -> None:
     entries = {key: {"status": "pending-conversion", "reason": "test"} for key in keys}
     path.write_text(json.dumps({"entries": entries}), encoding="utf-8")

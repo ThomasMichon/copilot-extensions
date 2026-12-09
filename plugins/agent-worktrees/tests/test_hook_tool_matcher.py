@@ -45,33 +45,46 @@ def _guarded_tools() -> set[str]:
     return tools
 
 
-def _matcher(event: str) -> str:
+def _entries(event: str) -> list[dict]:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"]
-    (entry,) = hooks[event]
-    matcher = entry.get("matcher")
-    assert isinstance(matcher, str) and matcher, f"{event} must declare a tool matcher"
-    return matcher
+    for entry in hooks[event]:
+        matcher = entry.get("matcher")
+        assert isinstance(matcher, str) and matcher, f"{event} must declare a tool matcher"
+    return hooks[event]
+
+
+def _matching(event: str, tool: str) -> list[dict]:
+    return [entry for entry in _entries(event) if re.fullmatch(entry["matcher"], tool)]
 
 
 @pytest.mark.parametrize("event", EVENTS)
-def test_tool_hook_matcher_selects_exactly_the_guarded_tools(event: str) -> None:
-    matcher = _matcher(event)
+def test_tool_hook_matchers_select_exactly_the_guarded_tools_once(event: str) -> None:
     guarded = _guarded_tools()
-    # A plain alternation of literal names keeps the selection auditable.
-    names = matcher.split("|")
+    # Plain alternations of literal names keep the selection auditable.
+    names = [name for entry in _entries(event) for name in entry["matcher"].split("|")]
     assert all(name == re.escape(name) for name in names)
+    assert len(names) == len(set(names))
     assert set(names) == guarded
-    assert all(re.fullmatch(matcher, tool) for tool in guarded)
+    assert all(len(_matching(event, tool)) == 1 for tool in guarded)
 
 
 @pytest.mark.parametrize("event", EVENTS)
-def test_tool_hook_matcher_covers_post_tool_mutation_tools(event: str) -> None:
-    matcher = _matcher(event)
+def test_tool_hook_matchers_cover_post_tool_mutation_tools(event: str) -> None:
     for tool in cli._HOOK_WRITE_TOOLS | cli._HOOK_SHELL_TOOLS:
-        assert re.fullmatch(matcher, tool), tool
+        assert _matching(event, tool), tool
+
+
+@pytest.mark.parametrize("event", EVENTS)
+@pytest.mark.parametrize("tool", ("powershell", "pwsh"))
+def test_windows_shell_tools_use_the_exec_launcher(event: str, tool: str) -> None:
+    (entry,) = _matching(event, tool)
+    assert entry["exec"] == "cmd.exe"
+    assert entry["args"] == ["/d", "/c", "${PLUGIN_ROOT}/scripts/tool-hook-exec.cmd", event]
+    assert "bash" not in entry and "powershell" not in entry
+    assert (PLUGIN / "scripts" / "tool-hook-exec.cmd").is_file()
 
 
 @pytest.mark.parametrize("event", EVENTS)
 @pytest.mark.parametrize("tool", READ_ONLY_TOOLS)
 def test_read_only_tools_do_not_spawn_tool_hooks(event: str, tool: str) -> None:
-    assert re.fullmatch(_matcher(event), tool) is None
+    assert _matching(event, tool) == []

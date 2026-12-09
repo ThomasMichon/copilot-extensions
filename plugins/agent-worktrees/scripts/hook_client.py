@@ -45,51 +45,15 @@ def _read_json(path: Path) -> Payload | None:
 
 
 def _selected_registry_context(home: Path) -> Payload | None:
-    if not os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-        return None
-    helper = _load_sibling("registry_root.py")
-    if helper is None:
-        return None
-    try:
-        value = helper.resolve_registry_context(environment=os.environ)
-    except Exception:
-        return None
-    return value if isinstance(value, dict) else None
+    return _RUNTIME.selected_registry_context(_load_sibling) if _RUNTIME is not None else None
 
 
 def _selected_runtime_root(home: Path) -> Path | None:
-    legacy = home / ".agent-worktrees"
-    if not os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-        return legacy
-    helper = _load_sibling("registry_root.py")
-    if helper is None:
-        return None
-    try:
-        return Path(
-            helper.resolve_registry_root(
-                legacy_root=legacy,
-                environment=os.environ,
-            )
-        )
-    except Exception:
-        return None
+    return _RUNTIME.selected_runtime_root(home, _load_sibling) if _RUNTIME is not None else None
 
 
 def _lock_matches_context(lock: Payload, home: Path) -> bool:
-    context = _selected_registry_context(home)
-    if context is None:
-        return not (
-            str(lock.get("installReceipt") or "").strip()
-            or str(lock.get("marketplaceId") or "").strip()
-        )
-    return (
-        str(lock.get("installReceipt") or "").strip()
-        == str(context.get("installReceipt") or "").strip()
-        and str(lock.get("marketplaceId") or "").strip()
-        == str(context.get("marketplaceId") or "").strip()
-        and str(lock.get("pluginRoot") or "").strip()
-        == str(context.get("pluginRoot") or "").strip()
-    )
+    return _RUNTIME is not None and _RUNTIME.lock_matches_context(lock, _selected_registry_context(home))
 
 
 def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
@@ -833,6 +797,7 @@ def _managed_session_admitted(payload: object, home: Path | None = None) -> bool
 
 def decide(
     kind: str, payload: Payload, *, home: Path | None = None, require_policy: bool = False,
+    local_fallback: bool = True,
 ) -> Payload:
     home = home or Path.home()
     contextual = bool(os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
@@ -868,7 +833,11 @@ def decide(
     if kind == "preToolUse":
         return _fallback_pre(payload, home)
     if kind == "postToolUse":
-        return _fallback_post(payload, home)
+        # A timed-out request may still be applied by the monitor; never replay it locally.
+        return _fallback_post(payload, home) if local_fallback else {"_stderr": (
+            "agent-worktrees postToolUse: selected native resident unavailable; advisory/accounting "
+            "completion is unconfirmed; no local fallback or retry was run\n"
+        )}
     if kind == "sessionStart":
         return _fallback_session_start(payload, home)
     if kind == "sessionEnd":
@@ -876,9 +845,18 @@ def decide(
     return {}
 
 
+def _slot_complete(version: str) -> bool:
+    return _RUNTIME is not None and _RUNTIME.slot_complete(version, _load_sibling)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     kind = argv[0] if argv else ""
+    if "--require-slot" in argv[1:]:
+        # The Windows exec launcher picks another entry on 78, so stdin stays unread.
+        index = argv.index("--require-slot", 1)
+        if not _slot_complete(argv[index + 1] if index + 1 < len(argv) else ""):
+            return 78
     if kind == "preToolUseStrict":
         kind = "preToolUse"
         argv.append("--require-policy")
@@ -957,7 +935,8 @@ def main(argv: list[str] | None = None) -> int:
                 handled = execute(payload, raw, _load_sibling, _merge_pre_decisions) if callable(execute) else None
                 if handled is not None:
                     return cast(int, handled)
-            result = decide(kind, payload)
+            result = (decide(kind, payload, local_fallback=False) if "--no-local-fallback" in argv[1:]
+                      else decide(kind, payload))
         diagnostic = result.pop("_stderr", None)
         if diagnostic:
             sys.stderr.write(str(diagnostic))

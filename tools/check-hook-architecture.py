@@ -142,8 +142,12 @@ def scan(repo: Path) -> list[Finding]:
             for index, entry in enumerate(entries):
                 if not isinstance(entry, dict):
                     continue
-                for shell in SHELL_KEYS:
-                    command = entry.get(shell)
+                commands = [(shell, entry.get(shell)) for shell in SHELL_KEYS]
+                if isinstance(entry.get("exec"), str):
+                    args = entry.get("args")
+                    args = [str(arg) for arg in args] if isinstance(args, list) else []
+                    commands.append(("exec", " ".join([entry["exec"], *args])))
+                for shell, command in commands:
                     if not isinstance(command, str):
                         continue
                     key = f"{_relative(hooks_json, repo)}#{event}[{index}].{shell}"

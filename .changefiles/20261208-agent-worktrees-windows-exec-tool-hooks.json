@@ -1,0 +1,9 @@
+{
+  "comment": "Add a Windows cmd exec hook launcher for agent-worktrees powershell/pwsh tool hooks with slot Python fast path and PowerShell fallback",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
