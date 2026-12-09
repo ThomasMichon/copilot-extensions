@@ -127,6 +127,28 @@ def test_discovers_single_enabled_repo_anchor_without_session_start_hook(
     assert ctx.group == "Team/Secrets"
 
 
+def test_application_footprint_vault_discovers_the_suite_registry(
+    isolated_env: tuple[Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, neutral, _ = isolated_env
+    plat = repo_discovery.detect_platform()
+    anchor = tmp_path / "anchors" / "knowledge"
+    anchor.mkdir(parents=True)
+    (anchor / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "alpha"}), encoding="utf-8",
+    )
+    _write_registry(
+        home, {"knowledge": {"class": "knowledge", plat: str(anchor)}}, projects=["knowledge"],
+    )
+    # The application footprint keeps the Worktrees registry at <suite>/registry.
+    suite = home / ".copilot-extensions"
+    suite.mkdir()
+    os.replace(home / ".agent-worktrees", suite / "registry")
+    monkeypatch.setenv("AGENT_VAULT_HOME", str(suite / "apps" / "agent-vault"))
+
+    assert repo_discovery.discover_enabled_repo_root() == anchor.resolve()
+    assert configuration.runtime_enabled(str(neutral)) is True
+
 def test_prefers_adopted_repo_and_refuses_ambiguous_enabled_repos(
     isolated_env: tuple[Path, Path, Path], tmp_path: Path
 ) -> None:
