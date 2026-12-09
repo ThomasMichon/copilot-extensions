@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -743,3 +744,255 @@ def test_the_drain_kills_and_reaps_an_orphaned_setsid_grandchild() -> None:
     # after the drain killed it.
     assert outcome == {"status": "complete", "remaining": 0, "alive": False, "children": []}
     assert "drained" in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_the_drain_never_signals_a_held_pid_before_its_wait_settles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    first, second = loop.create_future(), loop.create_future()
+    alive = {10, 20, 30}
+    killed = _subreaper(monkeypatch, set())
+    # A held process leaves the listing once its watcher reaps it, which
+    # happens before its wait settles.
+    monkeypatch.setattr(host_shutdown, "list_children", lambda: set(alive))
+    monkeypatch.setattr(host_shutdown, "reap_child", alive.discard)
+    held: list[tuple[asyncio.Future[object], int | None]] = [(first, 10), (second, 20)]
+
+    remaining = await host_shutdown.drain(held, loop.time() + 0.2, clock=loop.time)
+    assert (remaining, killed) == (2, [30])
+
+    alive.discard(10)
+    first.set_result(0)
+    remaining = await host_shutdown.drain(held, loop.time() + 0.2, clock=loop.time)
+    assert (remaining, killed) == (1, [30])
+
+    async def settle() -> None:
+        await asyncio.sleep(0.05)
+        alive.discard(20)
+        second.set_result(0)
+
+    settling = asyncio.ensure_future(settle())
+    assert await host_shutdown.drain(held, loop.time() + 5, clock=loop.time) == 0
+    await settling
+    assert killed == [30]
+
+
+@pytest.mark.asyncio
+async def test_a_drain_without_a_subreaper_counts_every_unsettled_held_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: False)
+    done = loop.create_future()
+    done.set_result(0)
+    held: list[tuple[asyncio.Future[object], int | None]] = [
+        (done, 10), (loop.create_future(), 20), (loop.create_future(), 30),
+    ]
+    assert await host_shutdown.drain(held, loop.time() + 0.05, clock=loop.time) == 3
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX drain kill")
+@pytest.mark.parametrize(("parent", "require_pin", "failure", "signalled", "bare"), [
+    ("self", False, None, True, False),
+    ("self", True, None, True, False),
+    # A reused PID now belongs to someone else: never signalled.
+    ("other", False, None, False, False),
+    ("other", True, None, False, False),
+    # An unwatched orphan stays unreaped, so its PID cannot have been reused.
+    (None, False, None, True, False),
+    (None, True, None, False, False),
+    ("self", False, ("open", ProcessLookupError()), False, False),
+    ("self", False, ("open", RuntimeError("no pidfd")), False, True),
+    ("self", True, ("open", RuntimeError("no pidfd")), False, False),
+    ("self", True, ("open", OSError(38, "ENOSYS")), False, False),
+    ("self", False, ("send", RuntimeError("no pidfd")), False, True),
+    ("self", True, ("send", RuntimeError("no pidfd")), False, False),
+    ("self", True, ("send", ProcessLookupError()), False, False),
+])
+def test_the_drain_kill_is_pinned_to_the_listed_child(
+    monkeypatch: pytest.MonkeyPatch, parent: str | None, require_pin: bool,
+    failure: tuple[str, BaseException] | None, signalled: bool, bare: bool,
+) -> None:
+    if sys.platform == "win32":
+        return
+    sent: list[tuple[int, int]] = []
+    bare_kills: list[int] = []
+    opened: list[int] = []
+
+    def open_pidfd(_pid: int) -> int:
+        if failure is not None and failure[0] == "open":
+            raise failure[1]
+        descriptor = os.open(os.devnull, os.O_RDONLY)
+        opened.append(descriptor)
+        return descriptor
+
+    def send(descriptor: int, number: int) -> None:
+        if failure is not None and failure[0] == "send":
+            raise failure[1]
+        sent.append((descriptor, number))
+
+    parents = {"self": os.getpid(), "other": 1, None: None}
+    monkeypatch.setattr(host_shutdown, "open_pidfd", open_pidfd)
+    monkeypatch.setattr(host_shutdown, "send_pidfd_signal", send)
+    monkeypatch.setattr(host_shutdown, "_stat_parent", lambda _pid: parents[parent])
+    monkeypatch.setattr(os, "kill", lambda pid, _sig: bare_kills.append(pid))
+
+    host_shutdown.kill_child(4242, require_pin=require_pin)
+
+    assert sent == ([(opened[0], signal.SIGKILL)] if signalled else [])
+    assert bare_kills == ([4242] if bare else [])
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+# -- failures inside the Host (design 7.1 "Failure teardown") ---------------
+
+
+@pytest.mark.asyncio
+async def test_a_routine_that_raises_is_answered_incomplete_and_keeps_the_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken_drain(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError("drain failed")
+
+    monkeypatch.setattr(host_shutdown, "drain", broken_drain)
+    drained: list[bool] = []
+    async with _host(_FakeChild(), drain_complete=lambda: drained.append(True)) as (host, port):
+        assert await _terminate(port) == ("incomplete", 1)
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and shutdown.failed
+    assert not drained
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["raises", "returns"])
+async def test_a_watch_that_ends_early_shuts_the_host_down_as_failed(
+    monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    async def watch(_self: host_shutdown.Shutdown) -> None:
+        if ending == "raises":
+            raise RuntimeError("watch failed")
+
+    monkeypatch.setattr(host_shutdown.Shutdown, "watch", watch)
+    _subreaper(monkeypatch, set())
+    drained: list[bool] = []
+    child = _FakeChild()
+    async with _host(child, drain_complete=lambda: drained.append(True)) as (host, port):
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and shutdown.failed
+        assert child.killed and await _refused(port)
+    # The drain found nothing, but a failed Host never removes its claim.
+    assert not drained
+
+
+class _NarrowChild(_FakeChild):
+    """A child whose stdout reader overflows on any line longer than 64 bytes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stdout = asyncio.StreamReader(limit=64)
+
+
+@pytest.mark.asyncio
+async def test_a_reader_failure_shuts_the_host_down_as_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _subreaper(monkeypatch, set())
+    drained: list[bool] = []
+    child = _NarrowChild()
+    async with _host(child, drain_complete=lambda: drained.append(True)) as (host, port):
+        reader, writer = await _attach(port)
+        child.feed_frame(b"x" * 200)
+        # The reader failed: copilot is killed, the front still hears that it
+        # ended, and the routine finishes instead of waiting forever.
+        liveness = await asyncio.wait_for(proto.read_message(reader), 5)
+        assert liveness == (proto.MsgType.LIVENESS, proto.pack_liveness(False, -9))
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and shutdown.failed and child.killed
+        writer.close()
+    assert not drained
+
+
+@pytest.mark.asyncio
+async def test_a_failing_front_ends_only_its_own_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _subreaper(monkeypatch, set())
+    real = SessionHost._handle_front
+    calls: list[int] = []
+
+    async def handle(self: SessionHost, reader: Any, writer: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("front failed")
+        await real(self, reader, writer)
+
+    monkeypatch.setattr(SessionHost, "_handle_front", handle)
+    async with _host(_FakeChild()) as (host, port):
+        reader, writer = await _connect(port)
+        assert await _closed(reader)
+        writer.close()
+        # The Host still serves: the next connection's terminate completes.
+        assert await _terminate(port) == ("complete", 0)
+        await asyncio.wait_for(host.wait_child(), 5)
+        shutdown = host.v2_shutdown
+        assert shutdown is not None and not shutdown.failed
+
+
+@pytest.mark.asyncio
+async def test_a_failed_v2_owner_stop_leaves_the_exit_to_the_failure_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    monkeypatch.setattr(host_custody, "_arm_exit_deadline", lambda bound: calls.append(bound))
+    monkeypatch.setattr(os, "_exit", lambda code: calls.append(("exit", code)))
+
+    class _Host:
+        v2 = True
+
+        async def shutdown(self) -> tuple[str, int]:
+            raise RuntimeError("routine failed")
+
+        async def wait_child(self) -> None:
+            calls.append("wait_child")
+
+        async def close(self) -> None:
+            calls.append("close")
+
+    child = _FakeChild()
+    await host_custody._owner_stop(_Host(), child)
+    # Only the bounded exit deadline remains; nothing exits mid-teardown.
+    assert calls == [host_custody._OWNER_STOP_BOUND_S] and not child.killed
+
+
+class _Obedient(_FakeChild):
+    """A child that exits on SIGTERM; counts its ``wait()`` calls."""
+
+    def __init__(self, *, obeys: bool) -> None:
+        super().__init__()
+        self.obeys = obeys
+        self.waits = 0
+
+    def terminate(self) -> None:
+        if self.obeys:
+            self.finish(-15)
+
+    async def wait(self) -> int:
+        self.waits += 1
+        return await super().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("obeys", "killed"), [(True, False), (False, True)])
+async def test_a_graceful_reap_terminates_first_with_a_single_wait(
+    obeys: bool, killed: bool,
+) -> None:
+    child = _Obedient(obeys=obeys)
+    await asyncio.wait_for(host_custody.reap_child(child, 1, terminate_grace=0.05), 5)
+    assert child.returncode is not None and child.killed is killed and child.waits == 1

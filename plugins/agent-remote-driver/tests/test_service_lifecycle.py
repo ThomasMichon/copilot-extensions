@@ -96,6 +96,24 @@ def test_service_command_support_requires_no_installation_or_daemon(
     assert json.loads(capsys.readouterr().out)["operations"] == ["ensure", "status", "stop"]
 
 
+def test_application_front_door_declares_only_the_v1_launch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import agent_remote_driver_app as app
+
+    @contextmanager
+    def retained() -> Iterator[None]:
+        yield
+
+    monkeypatch.delenv("COPILOT_DRIVER_NATIVE_CONNECTOR", raising=False)
+    monkeypatch.setattr(lifecycle, "retain_host_runtime", retained)
+    assert app.main(["--support-json"]) == 0
+    declaration = json.loads(capsys.readouterr().out)
+    # This front door cannot route --launch-v2, so it never offers it.
+    assert declaration["contract"] == "agent-remote-driver.session-host"
+    assert "host_auth" not in declaration and "registration" not in declaration
+
+
 @pytest.mark.parametrize("operation", ["ensure", "status"])
 def test_service_commands_use_selected_owner_without_exposing_private_capability(
     binding: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,

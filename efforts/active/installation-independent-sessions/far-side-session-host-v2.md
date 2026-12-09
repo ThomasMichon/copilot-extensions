@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: approved, revision 3.10. The open questions in section 18 are
+Status: approved, revision 3.11. The open questions in section 18 are
 decided. Revision history and the design-review findings are in
 Appendix A.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
@@ -375,7 +375,8 @@ unreadable id as a foreign launch and an incomplete enumeration as a block.
    `transport.run(launch_cmd, input_bytes=secret_hex + "\n")`. `launch_cmd`
    is `python3 -I -S <bundle> --launch-v2 --session <sid> --launch-id <id>
    --boot-id <b> --pidns <p> --init-start <n|none> --dir-token <t>
-   [host options]`. Every transport already supports `input_bytes`
+   [--cwd <dir>] [--repository-policy-context <json>] -- <copilot argv>`
+   (appendix A.13). Every transport already supports `input_bytes`
    (ssh-manager `exec_command`, container exec, CodeSpace ssh). There is no
    `_NONCE_ENV` and no secret in argv.
 6. The foreground launcher:
@@ -388,24 +389,29 @@ unreadable id as a foreign launch and an incomplete enumeration as a block.
       else refuses with `bad-secret` (the value is never echoed);
    3. creates a pipe and forks once. The child calls `setsid()` and so
       becomes the session leader (`host_sid == host_pid`), redirects stdio
-      to `/dev/null`, ignores `SIGHUP`, sets `PR_SET_CHILD_SUBREAPER`, and
-      sets the non-secret environment marker
-      `AGENT_BRIDGE_LAUNCH_ID=<launch_id>`, which every descendant
-      inherits;
-   4. the child takes the session lock (section 5.3). If another Host
+      to `/dev/null`, ignores `SIGHUP`, and sets the non-secret
+      environment marker `AGENT_BRIDGE_LAUNCH_ID=<launch_id>`, which every
+      descendant inherits;
+   4. the child applies the receiving policy for `--cwd` (the check a v1
+      launch makes) and sets `PR_SET_CHILD_SUBREAPER`. A denied policy
+      reports `policy-refused` and a Host that cannot become a subreaper
+      reports `no-subreaper`, both before the lock and the claim;
+   5. the child takes the session lock (section 5.3). If another Host
       holds it, the child reports `busy` on the pipe and exits;
-   5. the child creates the claim with its body (section 5.3). If the claim
+   6. the child creates the claim with its body (section 5.3). If the claim
       already exists, it reports `fenced` on the pipe and exits;
-   6. the child binds `127.0.0.1:0`, writes the registration file, writes
-      `{port, host_pid, host_start_ticks, host_sid}` to the pipe, and runs
-      the Host (which spawns copilot);
-   7. the foreground reads the pipe with a deadline, prints one ready line
+   7. the child spawns copilot, binds `127.0.0.1:0`, writes the
+      registration file, writes `{port, host_pid, host_start_ticks,
+      host_sid}` to the pipe, installs its owner stop, and serves. Before
+      the owner stop is installed, a `SIGTERM` ends the launch in the
+      failure teardown (section 7.1);
+   8. the foreground reads the pipe with a deadline, prints one ready line
       and exits 0:
       `CDH-READY {"contract":"copilot-driver.host-ready","version":2,
       "launch_id":...,"port":...,"host_pid":...,"host_start_ticks":...,
       "host_sid":...,"boot_id":...}`.
       `fenced` exits with code 3 and `busy` with code 4. Any other failure
-      before ready exits non-zero with a value-free reason.
+      before ready exits with code 2 and one value-free error line.
 7. The bridge takes the last line starting with `CDH-READY `, so output
    from shell startup files cannot mislead it. It parses that line as an
    untrusted hint, stands up the `LocalForward` to the reported port, and
@@ -569,8 +575,10 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 4. Drain descendants concurrently with that wait. Repeatedly, until the
    deadline:
    - list the Host's direct children from every task's
-     `/proc/self/task/<tid>/children`, and exclude the asyncio-owned
-     copilot PID until its `wait()` has completed. Any doubt about that
+     `/proc/self/task/<tid>/children`, and exclude every process the
+     launch holds by its asyncio process object (copilot, or the
+     attestation wrapper that execs it) until that object's `wait()` has
+     completed. Any doubt about that
      listing (an unreadable, missing or malformed file, or a task set that
      changed while it was read) falls back to a `/proc` scan for
      `ppid == self`. In the scan only an entry that has disappeared is
@@ -585,8 +593,12 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
      its PID cannot be reassigned before the signal. Listing, signalling
      and reaping in one pass do not yield to the event loop, and the
      periodic reaper runs on that loop. Asyncio's child watcher waits only
-     for copilot's PID, which the listing excludes until copilot's `wait()`
-     has completed;
+     for the held PIDs, which the listing excludes until their `wait()`
+     has completed. The kill is also pinned: it opens a pidfd on the PID,
+     checks in `/proc/<pid>/stat` that the Host is still the parent, and
+     signals through the pidfd. A child whose parent cannot be read, or a
+     kernel without pidfds, gets a plain `kill(pid)`, which is safe only
+     because nothing else can reap that PID;
    - a periodic reaper also reaps inherited zombie children by PID;
    - after the last reap, list again.
 
@@ -597,7 +609,9 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
    does each listed child.
 5. If the drain is complete, the drain-complete function removes the
    registration file and then the claim, relative to the held dir fd. This
-   is the only code that removes either file.
+   is the only code that removes either file. It runs only after this
+   launch published its registration; a routine that starts before the
+   publication ends in the failure teardown below with the claim kept.
 6. If a `terminate` connection is active, send `X` with `complete` or
    `incomplete` and the remaining count. The write has its own 2 s bound;
    if it does not complete, the connection is closed without `X`.
@@ -616,6 +630,59 @@ A Host that is not a child subreaper cannot list the descendants it would
 have inherited, so its drain counts one remaining process for that and is
 never `complete`; a failed child listing counts the same way. `--launch-v2`
 refuses to start a Host that cannot become a subreaper.
+
+**Failure teardown.** A Host that fails is shut down the same way, but is
+never `complete`. While it serves, a failure of its child-output reader,
+an early end or failure of its drain watch, and a shutdown routine that
+raises all mark the Host failed. A reader failure starts the routine and
+discards copilot's remaining output, so copilot cannot block on a full
+pipe. A failed routine still terminates copilot, drains and answers each
+`terminate` connection, but answers `incomplete` with at least one
+remaining process and never runs step 5. A front's own failure ends only
+that connection. Every failure after the claim, from copilot's spawn and
+attestation through the bind, the registration write, serving and the
+routine itself, then ends in one failure teardown in the launch child:
+
+1. If the foreground is still waiting, reply with the error code.
+2. Close the Host, then reap copilot through its process object (a kill,
+   then closing the Host's pipe ends after 5 s, so a descendant holding
+   copilot's stdout cannot postpone it).
+3. Drain inherited descendants as in step 4 above, until the routine's own
+   deadline or, if no routine ran, 20 s from the start of the teardown,
+   and always for at least the 2 s `X` bound.
+4. Exit without the drain-complete step. The claim, and any registration,
+   stay: the launch is spent (section 10).
+
+**Custody.** Every process the launch spawns is held by its process
+object from the moment the spawn returns until that object's `wait()` has
+completed, and is recorded before anything that can raise (the
+attestation, a reap, a timeout). The drain never signals or reaps a held
+PID before then, because an asyncio watcher may reap it at any moment and
+its PID could be reused; a held process whose `wait()` has not completed
+counts as one remaining process. No path gives up custody on a timeout: a
+refused or timed-out attestation first reaps its wrapper itself (a
+SIGTERM, then a kill, each bounded at 5 s), and if that reap expires the
+wrapper stays held, so this teardown keeps waiting on its process object
+until the deadline while it drains what the wrapper started. If a spawn
+raises after its process may have started (for example when the stderr
+capture fails), the process object is lost and an asyncio watcher may
+still reap that PID. The teardown then kills only through a pidfd whose
+parent check passes and never falls back to a plain `kill(pid)`, so a
+child it cannot pin stays counted as remaining. Until the ready reply is
+sent, a `SIGTERM` cancels the launch into the same teardown: the owner stop
+is installed only after the reply. The registration is written only while
+no shutdown routine has started, and the routine's drain-complete step
+refuses to remove files before that write; both run on the loop without
+yielding, so a routine that starts during the bind (an owner stop, or the
+Host's own reader or drain watch) makes the write fail into this teardown
+instead of publishing a registration for a Host that has already drained.
+The write, the reply and the install do not yield, so a `SIGTERM` that
+arrives during them, or that asyncio read earlier and handles only after
+them, reaches the owner stop and ends in a complete shutdown. Once the
+teardown begins, `SIGTERM` is ignored, because its default action would end
+the Host mid-drain and leave the descendants it inherited running. An owner
+stop whose routine raises no longer calls `os._exit` itself. It leaves the
+exit to this teardown, and the owner-stop bound below still ends the Host.
 
 The shutdown deadline (20 s) plus the `X` write bound (2 s) stays below the
 existing owner-stop bound (`_OWNER_STOP_BOUND_S = 30.0` in
@@ -1371,6 +1438,7 @@ declined.
 | 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |
 | 3.9 | F1b implementation notes. | A.11 |
 | 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error or a `/proc` that may hide PIDs; a v2 Host never signals descendants from a `/proc` census. | A.12 |
+| 3.11 | F2b implementation notes: launch order in the child, the accepted options, the error contract and the early dispatch; every failure after the claim, from spawn and attestation through serving and the shutdown routine, ends in one bounded failure teardown that drains descendants and keeps the claim; every spawned process stays held by its process object until its wait completes, and drain kills are pidfd-pinned; the registration is published only before a shutdown routine starts, and a `SIGTERM` before the ready reply ends in the failure teardown; v2 is advertised only where `--launch-v2` is routed. | A.13 |
 
 ### A.11 Revision 3.9: F1b implementation
 
@@ -1392,3 +1460,25 @@ declined.
 | 12-3 | A child listing never treats a read error as an absent process. A per-task `children` file that cannot be read or parsed, or a task set that changes while it is read, falls back to the `/proc` scan. In the scan only a disappeared entry is skipped, and any other read or parse failure fails the listing, which keeps the drain `incomplete`. The scan runs only when the per-task files are unusable. | 7.1 |
 | 12-4 | A v2 Host's termination step kills copilot only through its retained process object and never takes the `/proc` descendant census that a v1 Host's tree kill signals, so a descendant PID reused after the census cannot receive SIGKILL. The subreaper drain kills descendants instead, by the PIDs of the Host's own unreaped children. The v1 tree kill is unchanged. | 7.1 |
 | 12-5 | The fallback scan reads `/proc/self/mountinfo` first and fails, keeping the drain `incomplete`, when it cannot be read or parsed or when a `/proc` mount has any `hidepid` other than `0`/`off`. From `hidepid=2` (and `invisible`, `ptraceable` or `noaccess`) other users' entries are absent rather than unreadable, so a re-parented setuid descendant could otherwise look gone. The per-task `children` files list every child regardless of its user and are unchanged. | 7.1 |
+
+### A.13 Revision 3.11: F2b implementation
+
+| # | Change | Sections |
+|---|---|---|
+| 13-1 | The child's order is: leave the launching session, apply the receiving policy, become a subreaper, take the lock, create the claim, then spawn copilot, bind, write the registration and reply. A policy or subreaper refusal therefore leaves only the session dir and dir token. A failure after the claim leaves the claim in place: that launch is spent, and the bridge settles it as in section 10. | 6.1 |
+| 13-2 | The receiving policy is the one a v1 launch applies: with `--repository-policy-context`, the guest-owned receiving policy, then the checkout's own hosting policy for `--cwd`. It is checked again immediately before copilot is executed. An original-acquisition marker in the environment refuses, as the v1 command line does, because a far-side launch cannot validate local launch custody. | 6.1 |
+| 13-3 | copilot is spawned before the bind, as v1 does, so the listener never accepts a connection without a child to attach to. The registration file and the reply follow the bind. | 6.1 |
+| 13-4 | `--launch-v2` accepts only `--session`, `--launch-id`, the four instance fields, `--cwd`, `--repository-policy-context` and copilot's argv after `--`. A repeated or unknown option refuses with `bad-arguments`. v1's port, state-file, nonce, version, reverse-forward, reap, lifetime, mode, backend, attempt-directory and birth-evidence options are not accepted: a v2 Host runs headless under the `acp` policy, and the bridge keeps its reverse forwards in its own record (F3a). The child's stderr log and unset list still reach copilot through the environment, as in v1. | 6.1 |
+| 13-5 | The foreground prints exactly one line: the ready line, or `{"contract":"copilot-driver.host-launch-error","error":<code>,"version":2}`. The Host writes one JSON line on the reply pipe and closes it. If the foreground has already given up (`EPIPE`), the Host carries on and the bridge finds it by its registration (section 10). | 6.1 |
+| 13-6 | The descriptors the Host keeps (the session dir and the lock) are close-on-exec, so copilot does not inherit them. The lock stays held for the Host's lifetime. `host_start_ticks` in the reply, claim and registration is an integer. | 5.3, 6.1 |
+| 13-7 | The bundle entry point dispatches the registration commands and `--launch-v2` before importing the v1 launcher, and the package's top-level names load lazily. The foreground therefore imports only the standard library and the registration module, and the Host's imports happen in the forked child. | 6.1 |
+| 13-8 | `--launch-v2` is routed on every non-Windows platform but starts a Host only where it can become a subreaper; elsewhere it answers `no-subreaper` before the lock and claim. `--support-json` advertises v2 only for the current, non-legacy launcher on Linux, and only through the entry point that routes `--launch-v2` (row 13-10). | 2, 6.1 |
+| 13-9 | A start that fails after copilot is spawned (the bind or the registration write) replies with its error code first, then reaps copilot through its process object and runs the subreaper drain under the shutdown deadline, so a descendant copilot left behind is killed and reaped. This teardown never runs the drain-complete step: the claim and any registration stay, because the launch is spent (row 13-1). Rows 13-11 to 13-15 extend it to every failure after the claim. | 6.1, 7.1 |
+| 13-10 | Only the bundle and package entry point, which routes `--launch-v2`, advertises v2 in `--support-json`. A caller that runs the v1 launcher directly (the installed application, the headed bundle check and the bridge's compatibility shim) cannot route `--launch-v2`, so it declares v1. The installed application is not routed through the entry point yet: it holds a runtime retention lease that a forked v2 Host would inherit, and that lease's release by a detached Host is not designed. | 2, 6.1 |
+| 13-11 | There is one failure teardown, and every failure after the claim ends in it: copilot's spawn or its receiving-policy refusal, the attestation, the Host's construction, the owner-stop install, the bind, the registration write, serving, and the shutdown routine itself. It replies with the error code if the foreground is still waiting, closes the Host, reaps copilot, drains under the routine's deadline (or 20 s from its own start, and at least the 2 s `X` bound) and never runs the drain-complete step. Each step runs even when an earlier one fails. | 7.1 |
+| 13-12 | A refused or timed-out attestation reaps its wrapper with a bounded SIGTERM, kill and pipe close (at most about 15 s) and then raises into the failure teardown, whose drain kills and reaps whatever the wrapper started. Previously the wrapper's descendants outlived the Host. | 6.1, 7.1 |
+| 13-13 | A child-output reader that raises (for example on an over-limit line) marks the Host failed and starts the shutdown routine. The rest of copilot's output is discarded rather than relayed, so copilot cannot block on a full pipe, and an attached front still receives copilot's exit and terminal liveness. The Host's drain watch is supervised the same way: an early end or failure marks the Host failed. A front's failure ends only that connection. | 7.1 |
+| 13-14 | A failed routine is never `complete`: it answers each `terminate` connection `incomplete` with at least one remaining process, and never runs the drain-complete step. A routine that raises is answered `incomplete`, 1 rather than leaving the connection without `X`. After the routine, a failed Host leaves serving through the failure teardown, not the normal close. | 7.1 |
+| 13-15 | Until the owner stop is installed, a `SIGTERM` cancels the launch into the failure teardown. From the start of the teardown, `SIGTERM` is ignored, since its default action would end the Host mid-drain. A v2 owner stop whose routine raises logs the failure instead of calling `os._exit`; the failure teardown drains the tree, and the existing 30 s owner-stop bound still ends the Host. | 7.1 |
+| 13-16 | Every process the launch spawns is held by its process object from the moment the spawn returns until its `wait()` has completed, before the attestation or any reap can raise. The drain excludes every held PID until then and counts it as remaining, and a reap that times out keeps the process held, so the teardown waits on its process object until the deadline instead of signalling a PID an asyncio watcher may reap and the system may reuse. Every drain kill is pinned through a pidfd and a parent check. A spawn that raised after its process may have started limits the teardown to pinned kills only. Previously an attestation reap that expired dropped the wrapper's process object, and the drain could signal its PID after the watcher had reaped it. | 7.1 |
+| 13-17 | The owner stop is installed only after the ready reply; until then a `SIGTERM` cancels the launch into the failure teardown. The registration write and the drain-complete step share one gate on the loop: the write is refused once a shutdown routine has started, and the step refuses to remove files the launch has not published. Previously the owner stop was installed before the bind, and a routine that ran to completion while the bind was pending (an owner stop, or the Host's own reader or drain watch) removed the claim, after which the launch wrote its registration and replied ready for a Host that had drained. Row 13-15's "until the owner stop is installed" now ends at the ready reply. | 6.1, 7.1 |
