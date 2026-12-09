@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from agent_remote_driver.session_host import host as host_mod
-from agent_remote_driver.session_host import host_auth
+from agent_remote_driver.session_host import host_auth, host_peer
 from agent_remote_driver.session_host import protocol as proto
 from agent_remote_driver.session_host.host import SessionHost
 from agent_remote_driver.session_host.host_custody import boot_id, process_start_ticks
@@ -232,7 +232,7 @@ async def test_host_rejects_purpose_change_between_challenge_and_proof() -> None
                  host_auth.pack_challenge("inspect", bytes(32)) + b"x"),
     proto.encode(proto.MsgType.CHALLENGE,
                  host_auth.encode_fields(3, "inspect", bytes(32))),
-    proto.encode(proto.MsgType.CHALLENGE, host_auth.pack_challenge("terminate", bytes(32))),
+    proto.encode(proto.MsgType.CHALLENGE, host_auth.pack_challenge("shutdown", bytes(32))),
     proto.encode(proto.MsgType.CHALLENGE, host_auth.pack_challenge("inspect", bytes(31))),
     b"\x00\x00\x02\x01C" + bytes(512),
 ])
@@ -323,8 +323,8 @@ async def test_peer_uid_finds_the_connecting_socket_owner(
     seen: list[int | None] = []
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        seen.append(host_mod._peer_uid(writer.get_extra_info("sockname"),
-                                       writer.get_extra_info("peername")))
+        seen.append(host_peer._peer_uid(writer.get_extra_info("sockname"),
+                                        writer.get_extra_info("peername")))
         writer.close()
 
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
@@ -337,9 +337,9 @@ async def test_peer_uid_finds_the_connecting_socket_owner(
         server.close()
         await server.wait_closed()
     assert seen == [os.getuid()]
-    assert host_mod._peer_uid(("not-an-ip", 1), ("127.0.0.1", 2)) is None
-    assert host_mod._peer_uid(("127.0.0.1", port), ("127.0.0.1", 1)) is None
-    assert host_mod._peer_uid(("127.0.0.1", port), ("::1", 2)) is None
+    assert host_peer._peer_uid(("not-an-ip", 1), ("127.0.0.1", 2)) is None
+    assert host_peer._peer_uid(("127.0.0.1", port), ("127.0.0.1", 1)) is None
+    assert host_peer._peer_uid(("127.0.0.1", port), ("::1", 2)) is None
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux inet_diag lookup")
@@ -355,11 +355,11 @@ def test_peer_uid_has_no_owner_for_a_peer_that_already_closed() -> None:
         conn, _ = listener.accept()
         with client, conn:
             sockname, peername = conn.getsockname(), conn.getpeername()
-            assert host_mod._peer_uid(sockname, peername) == os.getuid()
+            assert host_peer._peer_uid(sockname, peername) == os.getuid()
             client.close()
             conn.settimeout(5)
             assert conn.recv(1) == b""
-            assert host_mod._peer_uid(sockname, peername) is None
+            assert host_peer._peer_uid(sockname, peername) is None
 
 
 @pytest.mark.asyncio

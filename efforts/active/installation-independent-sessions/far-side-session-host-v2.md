@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: approved, revision 3.8. The open questions in section 18 are
+Status: approved, revision 3.9. The open questions in section 18 are
 decided. Revision history and the design-review findings are in
 Appendix A.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
@@ -547,7 +547,10 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 2. Stop accepting connections, and start one shutdown deadline of 20 s.
    Steps 3 and 4 both run under it. Nothing in them waits without a bound,
    so a copilot that never finishes exiting cannot keep shutdown from
-   reaching the deadline.
+   reaching the deadline. New connections are refused, and an `attach`
+   handshake that completes after this point is closed. An attached front
+   stays connected to receive copilot's final frames, and a `terminate`
+   handshake already in progress is still answered with `X`.
 3. Terminate copilot with the existing `_terminate_child`. Except under the
    `cli` lifetime policy (which awaits the child's own `terminate()`), that
    is an immediate SIGKILL tree walk with no SIGTERM grace period; adding
@@ -581,6 +584,11 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 7. Exit without waiting for an unfinished copilot wait. The kernel
    re-parents a copilot that is still present, and because the drain was
    `incomplete` the claim and registration stay in place.
+
+A Host that is not a child subreaper cannot list the descendants it would
+have inherited, so its drain counts one remaining process for that and is
+never `complete`; a failed child listing counts the same way. `--launch-v2`
+refuses to start a Host that cannot become a subreaper.
 
 The shutdown deadline (20 s) plus the `X` write bound (2 s) stays below the
 existing owner-stop bound (`_OWNER_STOP_BOUND_S = 30.0` in
@@ -1334,3 +1342,15 @@ declined.
 | 3.6 | Launch admission no longer treats an unreadable foreign entry as absent. | A.7 |
 | 3.7 | Session dirs on network filesystems are refused. | A.8 |
 | 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |
+| 3.9 | F1b implementation notes. | A.11 |
+
+### A.11 Revision 3.9: F1b implementation
+
+| # | Change | Sections |
+|---|---|---|
+| 11-1 | Stopping accepting closes the listener, so a new connection is refused rather than accepted and dropped. An attached front stays connected for copilot's final frames and terminal liveness, an `attach` handshake completed after shutdown started is closed, and a `terminate` handshake is still answered with `X`. | 7.1 |
+| 11-2 | A connection holds the shutdown open from before its handshake until its `X` is written or abandoned, so the Host cannot close under an `X` it owes. The listener is closed when shutdown starts, so every hold began earlier and its handshake ends within the 5 s pre-authentication deadline. The routine's 20 s deadline plus the 2 s `X` bound still bounds the whole stop. | 7.1 |
+| 11-3 | Draining starts once copilot's termination step has returned, or at the deadline, and then runs alongside copilot's `wait()`. Under the `cli` policy, copilot's own `terminate()` therefore runs without its descendants being killed underneath it. | 7.1 |
+| 11-4 | A Host that is not a child subreaper, or whose child listing fails, counts one remaining process for what it cannot verify and never reports `complete`. A drain-complete step that raises also turns the result into `incomplete` with the files left in place. | 7.1 |
+| 11-5 | When copilot exits on its own, shutdown starts at its stdout end-of-file. Its exit code and terminal liveness reach an attached front only if its `wait()` completes before the routine ends, and that relay has the same 2 s bound as `X`. A periodic reaper (every 5 s) reaps exited children by PID and starts shutdown if copilot exited without its stdout closing. It excludes copilot's PID and assumes copilot is the Host's only asyncio-owned child process. | 7.1 |
+| 11-6 | Owner stop (`SIGTERM`) on a v2 Host runs the shutdown routine instead of the process-group kill and waits for any owed `X` before closing. The existing exit bound stays armed. An in-band `TERMINATE` frame from an attached v2 front starts the same routine, and once shutdown has started no front-loss reap decision is taken. | 7.1 |
