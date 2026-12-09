@@ -351,10 +351,22 @@ class _SessionHostRecoveryMixin:
                 reattached += 1
         if reattached:
             log.info("Reattached %d session(s) to surviving Session Hosts", reattached)
+        if claim_hosts:
+            from .owned_passes import PASS_BUDGET_S
+            from .pending_stop import retry_pending_stops
+
+            # Owed stops reach their launches within what is left of the startup budget.
+            await retry_pending_stops(
+                self, budget=min(PASS_BUDGET_S, max(0.0, deadline - loop.time())),
+            )
         if claim_hosts and recover_cold:
             from .cold_outages import recover
 
             reattached += await recover(self)
+        if claim_hosts:
+            from . import queued_recovery
+
+            queued_recovery.restore(self)  # owed recoveries the restart dropped
         return reattached
 
     async def _recover_remote_host_records(
@@ -552,7 +564,9 @@ class _SessionHostRecoveryMixin:
                     self._hold_inspected(existing, session.session_id)
         return recovered
 
-    async def _try_reattach_live_host(self, session: Session) -> bool:
+    async def _try_reattach_live_host(
+        self, session: Session, *, permission_callback: Any | None = None,
+    ) -> bool:
         """Adopt a still-alive Session Host for ``session`` instead of respawning.
 
         For a host-backed session whose frontend transport dropped (laptop sleep,
@@ -670,6 +684,7 @@ class _SessionHostRecoveryMixin:
             send_resume=False,
             refresh_relays=relay_required,
             require_relay_ready=relay_required,
+            permission_callback=permission_callback,
         )
         if (
             not attached

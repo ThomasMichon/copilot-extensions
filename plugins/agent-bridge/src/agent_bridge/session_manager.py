@@ -834,6 +834,7 @@ class Session:
         self._handoff_pending = False
         self._stop_requested = False  # a stop's notice was admitted: no auto-handoff until stopped/resumed
         self._stop_notices = 0  # every stop notice admitted, ever: a handoff detects one arriving mid-flight
+        self._stop_settling = False  # an explicit stop is cancelling the turn: no new turn, drain or auto-handoff
 
     @property
     def pid(self) -> int | None:

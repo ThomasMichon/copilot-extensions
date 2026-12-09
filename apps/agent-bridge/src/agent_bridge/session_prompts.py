@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import json
 import time
@@ -18,11 +19,25 @@ if TYPE_CHECKING:
     from .runtime_custody import RuntimeAdmission, RuntimeInstallation
     from .turn_custody import NativeTurnConsumer
 
+from . import queued_recovery
+from .adopted_turn import AdoptedTurnBusyError, host_gone, inspect_due, is_adopted
 from .db_events import PendingPromptRemovedError
+from .owned_passes import run_pass
 from .session_status import SessionStatus
 from .session_manager import DaemonDrainingError, Session, log
 from .session_stop import SESSION_NOT_RUNNING, SESSION_STOPPED
 from .transport import SpawnTarget
+from .turn_admission import (
+    TeardownRacedError,
+    admissible,
+    admission_epoch,
+    defer_kick,
+    require_admissible,
+    resume_epoch,
+    send_gate,
+    take_deferred_kick,
+    teardown_active,
+)
 
 
 class _TurnCustody(TypedDict, total=False):
@@ -99,6 +114,7 @@ class _SessionPromptMixin:
         native_admission: KeyedNativePrompt | NativeSendPrompt | None = None,
         pending_prompt_id: int | None = None,
         pending_prompt_caller_id: str | None = None,
+        teardown_epoch: int | None = None,
     ) -> int:
         """Submit a prompt to a session, returning the turn index.
 
@@ -111,6 +127,12 @@ class _SessionPromptMixin:
         but the ACP session ID is available, the process is
         automatically re-spawned and the session resumed before
         delivering the prompt.
+
+        A stop, end or resync takes the lifecycle lock, not this caller's
+        turn-start lock, so admission re-checks :mod:`turn_admission`'s epoch
+        (``teardown_epoch``, captured by a caller that awaited before this,
+        else here) after every await; the last check has no await before the
+        turn is committed.
         """
         from .cold_outages import assert_prompt_allowed, reconnect_admitted_before_drain
 
@@ -123,15 +145,21 @@ class _SessionPromptMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        epoch = admission_epoch(session) if teardown_epoch is None else teardown_epoch
         from .managed_stop_state import prompt_fenced
 
         if prompt_fenced(self, session_id):
             raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
         assert_prompt_allowed(self._db, session_id, delivery_id)
-        if session.status not in (SessionStatus.IDLE, SessionStatus.STOPPED):
-            raise ValueError(
-                f"Session {session_id} is {session.status.value}, not idle"
-            )
+        if session.status not in (SessionStatus.IDLE, SessionStatus.STOPPED) or session._stop_settling:
+            state = "stopping" if session._stop_settling else session.status.value
+            raise ValueError(f"Session {session_id} is {state}, not idle")
+        require_admissible(session, epoch)
+        # A reattached Host's own turn. A disconnected client is recovered
+        # first (below), and the recovered Host's turn is checked after that.
+        if self._client_running(session) and await self._hosted_turn_live(session):
+            raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
+        require_admissible(session, epoch)
         if no_resume and session.status == SessionStatus.STOPPED:
             raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
         native_owner = session._native_turn_transport
@@ -150,29 +178,54 @@ class _SessionPromptMixin:
             from .hosting_policy import require_session_hosting
 
             await require_session_hosting(self, session, operation="implicit resume")
-            log.info(
-                "Session %s (%s) process is dead -- auto-%s",
-                session_id,
-                session.name,
-                (
-                    "resuming"
-                    if session.acp_session_id
-                    else "creating a fresh ACP session"
-                ),
-            )
-            # Mark as STOPPED so resume_session accepts it
-            session.status = SessionStatus.STOPPED
-            # A `send`/prompt must land a working session, so opt into the
-            # end+create last resort: if the stop->resume ladder is exhausted,
-            # recreate a fresh ACP session in place rather than failing the send
-            # (#1468).
-            await self.resume_session(
-                session_id, drain=False, allow_recreate=session.target.type != "remote-acp"
-            )
-            # resume_session sets status to IDLE and attaches a new client
+            require_admissible(session, epoch)
+            # Re-checked after the await: a concurrent resume may have attached it.
+            if not self._client_running(session):
+                log.info(
+                    "Session %s (%s) process is dead -- auto-%s",
+                    session_id,
+                    session.name,
+                    (
+                        "resuming"
+                        if session.acp_session_id
+                        else "creating a fresh ACP session"
+                    ),
+                )
+                # Mark as STOPPED so resume_session accepts it
+                prior, session.status = (session.status, session.client), SessionStatus.STOPPED
+                # A `send`/prompt must land a working session, so opt into the
+                # end+create last resort: if the stop->resume ladder is exhausted,
+                # recreate a fresh ACP session in place rather than failing the send
+                # (#1468).
+                with resume_epoch(session, epoch):  # a stop that lands first keeps it stopped
+                    try:
+                        await self.resume_session(
+                            session_id, drain=False,
+                            allow_recreate=session.target.type != "remote-acp",
+                        )
+                    except TeardownRacedError:
+                        # Refused before it acted: the mark was never persisted,
+                        # so undo it unless a stop since made STOPPED durable.
+                        row = self._db.get_session(session_id) or {"status": "stopped"}
+                        if (session.status is SessionStatus.STOPPED and session.client is prior[1]
+                                and row["status"] != SessionStatus.STOPPED.value):
+                            session.status = prior[0]
+                        raise
+                    except ValueError:
+                        # A concurrent resume attached it first: take that client.
+                        attached = self._client_running(session)
+                        if session.status != SessionStatus.IDLE or not attached:
+                            raise
+                require_admissible(session, epoch)
+            # A resume (ours or a concurrent one) sets IDLE and attaches a new
+            # client -- possibly a reattached Host still running the turn it had.
+            if await self._hosted_turn_live(session):
+                raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
+            require_admissible(session, epoch)
 
         from .remote_relationships import assert_admission
         await assert_admission(self, session)
+        require_admissible(session, epoch)  # no await from here to the commit
         if self._draining and not reconnect_admitted_before_drain(
             self, session_id, delivery_id, prompt=prompt, no_resume=no_resume,
         ):
@@ -276,7 +329,8 @@ class _SessionPromptMixin:
             prompt_task = self._run_prompt(session, turn_index, prompt, content_source=content_source)
         else:
             prompt_task = self._run_prompt(session, turn_index, prompt)
-        session._prompt_task = asyncio.create_task(prompt_task)
+        with send_gate(session, epoch):  # its send re-checks the epoch
+            session._prompt_task = asyncio.create_task(prompt_task)
 
         # The child is now busy: tell its session host it is NOT reapable so a
         # front lost mid-turn never self-reaps a running turn (#51).
@@ -325,6 +379,7 @@ class _SessionPromptMixin:
                 raise KeyError(f"Session {session_id} not found")
             if no_resume and session.status == SessionStatus.STOPPED:
                 raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
+            epoch = admission_epoch(session)  # the one the queued admission decides under
             result, kick_session = await self._submit_or_queue_prompt_locked(
                 session,
                 prompt,
@@ -332,7 +387,8 @@ class _SessionPromptMixin:
                 no_resume=no_resume,
             )
         if kick_session is not None:
-            await self._kick_pending_drain(kick_session, allow_resume=not no_resume)
+            with resume_epoch(kick_session, epoch):
+                await self._kick_pending_drain(kick_session, allow_resume=not no_resume)
         return result
 
     async def _submit_or_queue_prompt_locked(
@@ -366,7 +422,11 @@ class _SessionPromptMixin:
         if no_resume:  # a stop is under way: the notice must not leave a successor behind
             session._stop_requested, session._handoff_pending = True, False
             session._stop_notices += 1
-        if (not no_resume
+        epoch = admission_epoch(session)
+        # A turn a reattached Host still runs is live, though no local task
+        # owns it. A disconnected client's Host is checked after its recovery.
+        adopted_live = self._client_running(session) and await self._hosted_turn_live(session)
+        if (not no_resume and admissible(session, epoch) and not adopted_live
                 and session.status in (SessionStatus.IDLE, SessionStatus.STOPPED)
                 and self._is_over_critical(session)
                 and self._auto_handoff_eligible(session)):
@@ -381,10 +441,10 @@ class _SessionPromptMixin:
             # goes on to act on "its" session (a cooperative stop) follows it.
             return ({**delivered, "session_id": delivered.get("session_id") or successor.session_id}, None)
 
-        turn_live = (
-            session.status == SessionStatus.RUNNING
-            or (session._prompt_task is not None
-                and not session._prompt_task.done())
+        turn_live = (  # a stop, end or resync under way counts: queue it, kick nothing
+            session.status == SessionStatus.RUNNING or not admissible(session, epoch)
+            or adopted_live
+            or (session._prompt_task is not None and not session._prompt_task.done())
         )
         queue_nonempty = self._db.count_pending_prompts(session_id) > 0
         # During a redeploy drain we must not start a new turn, but we can still
@@ -392,20 +452,31 @@ class _SessionPromptMixin:
         must_queue = turn_live or queue_nonempty or self._draining
 
         if not must_queue:
+            stop_requested = session._stop_requested
             if not no_resume:
                 # An ordinary prompt starting a turn (nothing queued ahead of it,
                 # so the notice already ran) means the stop was abandoned. One
                 # merely queued behind the notice says nothing, so it's left set.
                 session._stop_requested = False
-            turn_index = await self._submit_prompt_locked(session_id, prompt, no_resume=no_resume)
-            return (
-                {
-                    "queued": False,
-                    "turn_index": turn_index,
-                    "status": session.status.value,
-                },
-                None,
-            )
+            try:
+                turn_index = await self._submit_prompt_locked(
+                    session_id, prompt, no_resume=no_resume, teardown_epoch=epoch,
+                )
+            except (AdoptedTurnBusyError, TeardownRacedError):
+                # The implicit resume reattached a Host still running its own
+                # turn, or a stop, end or resync started: this prompt queues,
+                # and the heartbeat delivers it once that turn or teardown ends.
+                session._stop_requested = stop_requested
+                turn_live = True
+            else:
+                return (
+                    {
+                        "queued": False,
+                        "turn_index": turn_index,
+                        "status": session.status.value,
+                    },
+                    None,
+                )
 
         now = time.time()
         queue_id = self._db.enqueue_prompt(
@@ -430,6 +501,8 @@ class _SessionPromptMixin:
         # admission cannot leave the session dormant despite a queued prompt
         # already committed to running it (review of #3058).
         kick_session = session if not turn_live and not self._draining else None
+        if not admissible(session, epoch):
+            defer_kick(session)  # the heartbeat kicks it once that teardown ends
         if kick_session is not None and session.status == SessionStatus.STOPPED and not no_resume:
             from .acquisition_worktree_writer import DELIVERY_KEY
             from .creation_worktree_writer import JOURNAL_KEY as CREATION_WRITER_KEY
@@ -451,7 +524,8 @@ class _SessionPromptMixin:
 
         For an IDLE session with a live client, drain directly. For a
         recoverable STOPPED session (queue outlived a restart, or a fresh submit
-        landed on a dormant session), resume it -- ``resume_session`` drains as
+        landed on a dormant session) or an IDLE one whose client disconnected,
+        resume it -- ``resume_session`` drains as
         it lands IDLE -- unless ``allow_resume`` is off (a stop notice, whose
         session a racing stop may just have stopped). Best-effort: a failure here
         leaves the rows durably queued for the next resume/settle, never lost.
@@ -462,12 +536,15 @@ class _SessionPromptMixin:
         if prompt_fenced(self, session.session_id):
             return
         try:
-            if (session.status == SessionStatus.IDLE
-                    and session.client and session.client.is_running):
+            if session.status == SessionStatus.IDLE and self._client_running(session):
                 await self._drain_pending_prompts(session)
-            elif (allow_resume and session.status == SessionStatus.STOPPED
+            elif (allow_resume and session.status in (SessionStatus.STOPPED, SessionStatus.IDLE)
                     and session.acp_session_id):
+                # STOPPED, or IDLE with a disconnected client: its fenced
+                # recovery delivers what was queued behind the lost transport.
                 await self.resume_session(session.session_id)
+        except TeardownRacedError:
+            defer_kick(session)  # a stopped session stays stopped; see _kick_held_queue
         except Exception as exc:
             log.warning(
                 "Kick-drain for session %s failed (queue preserved): %s",
@@ -495,11 +572,17 @@ class _SessionPromptMixin:
         self = cast("SessionManager", self)
         from .managed_stop_state import prompt_fenced
 
-        if prompt_fenced(self, session.session_id):
+        epoch = admission_epoch(session)
+        if prompt_fenced(self, session.session_id) or teardown_active(session):
             return
         if session.status != SessionStatus.IDLE:
             return
-        if not (session.client and session.client.is_running):
+        if not self._client_running(session):
+            return
+        if await self._hosted_turn_live(session):
+            return  # the heartbeat kicks the drain once the Host's turn ends
+        if not admissible(session, epoch):
+            defer_kick(session)
             return
         while True:
             row = self._db.peek_pending_prompt(session.session_id)
@@ -511,8 +594,11 @@ class _SessionPromptMixin:
                 await self._submit_prompt_locked(
                     session.session_id, prompt, pending_prompt_id=row["id"],
                     pending_prompt_caller_id=row.get("caller_id"),
-                    no_resume=True,
+                    no_resume=True, teardown_epoch=epoch,
                 )
+            except TeardownRacedError:
+                defer_kick(session)  # the row stays queued
+                return
             except PendingPromptRemovedError:
                 log.info(
                     "Queued prompt %d for session %s removed before admission; checking next",
@@ -773,6 +859,8 @@ class _SessionPromptMixin:
         if (
             session.status != SessionStatus.IDLE or session.has_active_background_tasks
             or session._native_turn_transport is not None
+            # A reattached Host may still run a turn this bridge did not start.
+            or getattr(session.client, "adopted_hosted_turn", False) is True
         ):
             return False
         from .acquisition_launch_owner import session_association
@@ -799,6 +887,11 @@ class _SessionPromptMixin:
                 pass
         return False
 
+    @staticmethod
+    def _client_running(session: Session) -> bool:
+        client = session.client
+        return client is not None and bool(client.is_running)
+
     def _session_host_client(self, session: Session) -> Any:
         """The session's host control channel, or None if not host-backed."""
         if session.client is None:
@@ -823,6 +916,60 @@ class _SessionPromptMixin:
         with contextlib.suppress(Exception):
             await hc.detach(False if preserve_host else self._host_reapable(session))
 
+    async def _kick_held_queue(self, session: Session) -> None:
+        """Deliver a queue that no turn settle is left to drain.
+
+        A prompt queued while a stop, end or resync ran is kicked once it
+        ends; a stopped session stays stopped. A reattached Host that died
+        leaves a disconnected adopted client no inspection can reach: once
+        its launch is resolved ended (:func:`adopted_turn.host_gone`), its
+        fenced recovery delivers what was queued behind it. A recovery that
+        fails stays owed (:mod:`queued_recovery`) whatever client it leaves.
+        """
+        self = cast("SessionManager", self)
+        sid, client, epoch = session.session_id, session.client, admission_epoch(session)
+        if session._lifecycle_lock.locked() or teardown_active(session):
+            return
+        owed = queued_recovery.owed(session)
+        if owed and self._client_running(session):
+            queued_recovery.settle(session)  # recovered by another route
+            return
+        idle, stopped = SessionStatus.IDLE, SessionStatus.STOPPED
+        recoverable = (idle, stopped) if owed else (idle,)
+        resume = (
+            not self._draining and not self._client_running(session)
+            and session.status in recoverable
+            and session.background_recovery_enabled
+            and (queued_recovery.due(session) if owed else (
+                is_adopted(client) and await host_gone(self, session)
+            ))
+            # A stop, end or resync that began during the read keeps the queue.
+            and admissible(session, epoch) and session.client is client
+            and session.status in recoverable and session.background_recovery_enabled
+        )
+        if not (take_deferred_kick(session) or resume):
+            return
+        if not self._db.count_pending_prompts(sid):
+            if resume:
+                queued_recovery.settle(session)  # nothing is left to deliver
+            return
+        with resume_epoch(session, epoch):
+            await self._kick_pending_drain(session, allow_resume=resume)
+        if not resume or self._sessions.get(sid) is not session:
+            return
+        if self._client_running(session) or admission_epoch(session) != epoch:
+            # Recovered, or a stop, end or resync since took the session over.
+            queued_recovery.settle(session)
+            return
+        if not session.background_recovery_enabled:
+            return  # an explicit stop retired it
+        failures = queued_recovery.note_failure(session)
+        if self._can_background_dormant_after_failure(session, failures):
+            try:
+                await self.stop_session(sid, cancel_turn=False, allow_background_recovery=False)
+            except Exception as exc:  # the next heartbeat retries; others still run
+                log.warning("Dormant stop of session %s failed: %s", sid, exc)
+
     async def refresh_host_reapable(self) -> None:
         """Reconcile every host-backed session's reapable state to its host.
 
@@ -833,7 +980,19 @@ class _SessionPromptMixin:
         enough to reap a session that is actually busy, or to miss reaping a
         genuinely idle one (#51)."""
         self = cast("SessionManager", self)
-        for session in list(self._sessions.values()):
+        sessions = list(self._sessions.values())
+        # Every due adopted Host is asked at once under one deadline; one now
+        # reporting its turn ended delivers what was queued behind it.
+        for session in await inspect_due(self, sessions):
+            if (not session._lifecycle_lock.locked()
+                    and self._db.count_pending_prompts(session.session_id) > 0):
+                await self._kick_pending_drain(session, allow_resume=False)
+        # A held queue's recovery may relaunch: each runs owned, under one budget.
+        await run_pass(self, "held_queue", {
+            session.session_id: functools.partial(self._kick_held_queue, session)
+            for session in sessions
+        })
+        for session in sessions:
             await self._notify_host_reapable(session)
         from .managed_messages import drain_ready
 

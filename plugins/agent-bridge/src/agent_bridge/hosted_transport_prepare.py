@@ -1,22 +1,26 @@
-"""Prepare and connect a command transport as a local Session Host's child.
+"""Prepare and connect a same-machine command agent under a local Session Host.
 
-A command target whose agent runs on the bridge's own machine keeps all of
-its pre-launch work in the bridge -- hosting policy, the environment merge --
+A Session Host runs on its agent's own machine, with the agent's privilege.
+A local Session Host therefore hosts only an unelevated command whose agent
+runs on this machine (a local provider command): the command keeps all of its
+pre-launch work in the bridge -- hosting policy and the environment merge --
 but the prepared process then runs as the child of a local Session Host
 instead of a bridge-owned process, so a bridge restart, cutover or drain
-detaches and reattaches it like any other hosted session. Only unelevated
-local ``spawn_command`` providers are meant to take this path. Preparation
-still accepts a sudo-wrapped elevated launch and the elevated sub-daemon
-relay, but an elevated agent is to run under an elevated Session Host that
-the bridge connects to directly, not as the child of an unelevated Host.
+detaches and reattaches it like any other hosted session.
 
-:func:`prepare_hosted_launch` describes that child (:class:`HostedLaunch`);
-``_HostedTransportMixin._connect_owned_host`` launches it under a
+:func:`hostable_locally` selects those targets at session start;
+:func:`prepare_hosted_launch` describes the child (:class:`HostedLaunch`) and
+refuses every other shape; ``_HostedTransportMixin._connect_owned_host``
+launches it under a
 :class:`~agent_bridge.hosted_transport_launch.HostedLaunchCustody` and opens
-the ACP session over the Host's reattachable endpoint. Nothing routes a
-session here yet. SSH targets are always refused: a Session Host runs on the
-agent's machine and never runs ``ssh``, so a mesh SSH target reaches its
-agent through a Host on the target machine instead.
+the ACP session over the Host's reattachable endpoint.
+
+Never hosted locally: an SSH target or an SSH client command (its agent runs
+under a Session Host on the target machine), a CodeSpace or container venue
+(under its far-side Host), an agent-containers member (its agent runs inside
+the member) and an elevated agent (under an elevated Session Host), whether
+the target is marked elevated or its command runs behind an explicit
+elevation wrapper such as ``sudo -A``.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ class HostedLaunch:
     :func:`~agent_bridge.hosted_transport_launch.launch_overlay`): it carries
     the child's complete environment plus the names the Host must unset.
     ``boundary`` names the transport in launch timing and in the Host record
-    (``command`` or ``elevated``). ``policy_checked`` records that preparation
+    (``command``). ``policy_checked`` records that preparation
     already ran the hosting-policy check, so the connector does not repeat it.
     ``cwd`` is the transport child's start directory (the bridge's working
     directory, exactly as a directly owned child had); the Host's state
@@ -85,47 +89,104 @@ def far_side_venue(target: SpawnTarget) -> str | None:
     return None
 
 
+def _elevation_wrapper(target: SpawnTarget) -> str | None:
+    """The explicit elevation wrapper (``sudo -A ...``) a command runs behind.
+
+    ``None`` for an SSH or CodeSpace client or an uninspectable command (an
+    unknown wrapper option, ``env -S``), which :func:`prepare_hosted_launch`
+    refuses loudly instead.
+    """
+    from .ssh_command_guard import elevation_wrapper_in, refuse_remote_client_command
+
+    try:
+        refuse_remote_client_command(target.spawn_command, what="The command")
+        return elevation_wrapper_in(target.spawn_command)
+    except ValueError:
+        return None
+
+
+def _local_host_refusal(target: SpawnTarget) -> str | None:
+    """Why ``target``'s agent cannot run under a local Session Host (``None``: it can)."""
+    from .transport import _is_agent_containers_target
+
+    if target.type == "remote-acp":
+        return "Remote ACP endpoints are connections, not hosted launches"
+    venue = far_side_venue(target)
+    if venue is not None:
+        return (
+            f"A {venue} target must run under its far-side Session Host; "
+            "refusing to host its transport command locally"
+        )
+    if target.type == "ssh":
+        return (
+            f"SSH target {target.host!r} must run under a Session Host on its target "
+            "machine; refusing to host its SSH transport under a local Session Host"
+        )
+    if target.type != "command" and not target.spawn_command:
+        return (
+            f"Target type {target.type!r} has no Session Host transport; "
+            "refusing to launch it outside a Session Host"
+        )
+    if target.elevated:
+        return (
+            "An elevated agent must run under an elevated Session Host; refusing "
+            "to host it under an unelevated local Session Host"
+        )
+    if (wrapper := _elevation_wrapper(target)) is not None:
+        return (
+            f"The command runs its agent behind an elevation wrapper ({wrapper!r}); an "
+            "elevated agent must run under an elevated Session Host; refusing to host "
+            "it under an unelevated local Session Host"
+        )
+    if _is_agent_containers_target(target):
+        return (
+            "An agent-containers member runs its agent inside the member; refusing "
+            "to host its exec client under a local Session Host"
+        )
+    return None
+
+
+def hostable_locally(target: SpawnTarget) -> bool:
+    """Whether session start runs ``target`` under a local Session Host.
+
+    True for an unelevated command whose agent runs on this machine; an SSH
+    or CodeSpace client command, or one whose program ``env -S`` hides, is
+    still routed here so that :func:`prepare_hosted_launch` refuses it loudly.
+    """
+    return _local_host_refusal(target) is None
+
+
 async def prepare_hosted_launch(
     target: SpawnTarget, *, tracker: ConnectTracker | None = None, session_id: str = "",
 ) -> HostedLaunch:
     """Run a command target's pre-launch work and describe its hosted child.
 
-    Refuses, rather than guesses, every shape without a local hosted
-    transport: a CodeSpace or container target (it runs under its far-side
-    Host), an SSH target (it runs under a Host on the target machine, never a
-    local Host whose child is an SSH client; a non-retryable ``SSH_TO_TARGET``
-    failure) and any other target type.
+    Refuses, rather than guesses, every shape a local Session Host must not
+    run (see the module docstring): an SSH target fails as a non-retryable
+    ``SSH_TO_TARGET`` :class:`~agent_bridge.connect.ConnectError`, a remote
+    ACP endpoint as ``ValueError``, everything else as ``RuntimeError``.
     """
     from .connect import ConnectError, ConnectStage
+    from .ssh_command_guard import refuse_remote_client_command
     from .transport import prepare_command_launch
 
-    if target.type == "remote-acp":
-        raise ValueError("Remote ACP endpoints are connections, not hosted launches")
-    venue = far_side_venue(target)
-    if venue is not None:
-        raise RuntimeError(
-            f"A {venue} target must run under its far-side Session Host; "
-            "refusing to host its transport command locally"
-        )
-    if target.type == "ssh" and not target.spawn_command:
-        message = (
-            f"SSH target {target.host} must run under a Session Host on the "
-            "target machine; refusing to host an SSH client locally"
-        )
-        if tracker is not None:
-            tracker.failed(ConnectStage.SSH_TO_TARGET, message, retryable=False)
-        raise ConnectError(ConnectStage.SSH_TO_TARGET, message, retryable=False)
-    if target.type != "command" and not target.spawn_command:
-        raise RuntimeError(
-            f"Target type {target.type!r} has no Session Host transport; "
-            "refusing to launch it outside a Session Host"
-        )
-    # The command's own hosting check, elevated relay re-kick and environment
-    # merge run here, unchanged; only the process that results is hosted.
+    refusal = _local_host_refusal(target)
+    if refusal is None:
+        try:
+            refuse_remote_client_command(target.spawn_command, what="The command")
+        except ValueError as exc:  # an SSH/CodeSpace client, or uninspectable
+            refusal = f"{exc}; it never runs under a local Session Host"
+    if refusal is not None:
+        if target.type == "ssh":
+            if tracker is not None:
+                tracker.failed(ConnectStage.SSH_TO_TARGET, refusal, retryable=False)
+            raise ConnectError(ConnectStage.SSH_TO_TARGET, refusal, retryable=False)
+        raise (ValueError if target.type == "remote-acp" else RuntimeError)(refusal)
+    # The command's own hosting check and environment merge run here,
+    # unchanged; only the process that results is hosted.
     argv, env = await prepare_command_launch(target)
     return HostedLaunch(
-        argv=list(argv), env=launch_overlay(env), cwd=_child_cwd(),
-        boundary="elevated" if target.elevated else "command", policy_checked=True,
+        argv=list(argv), env=launch_overlay(env), cwd=_child_cwd(), policy_checked=True,
     )
 
 
@@ -264,19 +325,30 @@ class _HostedTransportMixin:
         """Launch ``session``'s command transport under a local Session Host.
 
         Refuses while a previous launch of the session has processes not yet
-        seen to exit. A failure or cancellation retires whatever Host this
-        call started, through its custody; a reap that does not finish keeps
-        that custody for the session, and the next call settles it before
-        admitting another launch.
+        seen to exit, or its indexed record (read strictly, see
+        :meth:`_admitted_record`) carries a committed ``retiring`` decision.
+        A failure or cancellation retires whatever Host this call started,
+        through its custody; a reap that does not finish keeps that custody
+        for the session, and the next call settles it before admitting
+        another launch.
         """
         from .connect import ConnectTracker
-        from .elevated import relay_agent_for
         from .owned_workspace import prepare_session as prepare_owned_workspace
+        from .session_host.host_index import is_retiring
         from .session_manager import _default_cwd, _venue_workspace_cwd
 
         manager = cast("SessionManager", self)
         await _settle_unsettled(manager, session.session_id)
         await asyncio.to_thread(hosted_cleanup_pending.require_settled, session.session_id)
+        # A strict fresh read: another writer's committed ``retiring`` marker
+        # must not hide behind this process's cache, and unreadable storage
+        # refuses (``LaunchFencePendingError``) instead of reading as none.
+        # Off the loop: the read waits on the cross-process index lock.
+        previous = await asyncio.to_thread(manager._admitted_record, session.session_id)
+        if previous is not None and is_retiring(previous):
+            # A committed reap whose exit is not yet confirmed: a launch now
+            # would run a second agent beside the stopping one.
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
         await prepare_owned_workspace(session, manager._db)
         target = target if target is not None else session.target
         tracker = tracker if tracker is not None else ConnectTracker(session_id=session.session_id)
@@ -284,11 +356,6 @@ class _HostedTransportMixin:
         try:
             hosted = await prepare_hosted_launch(target, tracker=tracker, session_id=session.session_id)
             custody.capture_stderr = True
-            # A sudo-wrapped child runs as another user; the elevated relay
-            # client (its command re-resolved by preparation) runs as this one.
-            custody.elevated = (
-                hosted.boundary == "elevated" and relay_agent_for(target.spawn_command) is None
-            )
             return await manager._connect_via_session_host(
                 target, tracker=tracker, session_id=session.session_id,
                 on_acp_event=on_acp_event, permission_callback=permission_callback,

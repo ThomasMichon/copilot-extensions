@@ -57,6 +57,7 @@ from ..worktree_head import resolve_head
 from ..preference_requests import apply_request_preferences, reused_preference_source
 from ..dispatch_origin import inspect as inspect_dispatch_origin
 from ..persisted_session_views import persisted_session_info as _persisted_session_info
+from ..pending_stop import StopUnconfirmedError
 from ._start_refusals import LocalLaunchPreparationError, start_refusal
 from .event_pages import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, events_before_page, rows_to_events as _rows_to_events
 from .prompts import (  # noqa: F401 -- preserved public route imports
@@ -1457,17 +1458,18 @@ async def recreate_container_for_parity(
 
 @router.post("/{session_id}/interrupt", response_model=SessionInfo)
 async def interrupt_turn(session_id: str, request: Request) -> SessionInfo:
-    """Interrupt the in-flight turn, leaving the session alive and idle.
+    """Interrupt the in-flight turn (a no-op if none), leaving the session alive and idle.
 
-    Cancels the *current turn* (ACP session/cancel) and returns the agent to
-    idle -- distinct from ``/stop`` and ``DELETE`` (which tear the session down).
-    A no-op if nothing is in flight. Returns the session's resulting state.
+    Unlike ``/stop`` and ``DELETE``, it only cancels the current turn (ACP
+    session/cancel). 409 while a Session Host may run a turn no client reattached.
     """
     mgr: SessionManager = request.app.state.session_manager
     try:
         session = await mgr.interrupt_turn(session_id)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    except StopUnconfirmedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _session_info(session, mgr)
 
 

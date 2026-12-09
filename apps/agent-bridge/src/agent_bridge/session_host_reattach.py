@@ -5,15 +5,44 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import contextlib
+import dataclasses
+import functools
 import time
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_remote_driver.session_preferences import client_preferences
 
+from .committed_cleanup import CommitWatch, finish_committed
+from .session_host.host_index import launch_identity
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
+
+
+async def _hold_manual_posture(manager: SessionManager, session: Session, rec: Any) -> None:
+    """Persist a manual permission posture on ``rec``'s launch before its client is published.
+
+    A client's posture lives on its launch record, so a later reattach with no
+    callback to supply (a restart) keeps it manual. Posture only tightens: an
+    automatic launch resumed with a callback becomes manual for good. A write
+    that cannot be committed raises :class:`LaunchFencePendingError` and the
+    caller publishes nothing. The index transaction runs off the event loop
+    (:meth:`_fence_launch_off_loop`) and is awaited before the publish.
+    """
+    index = manager._host_index
+    if index is None:
+        return
+    current = index.get(session.session_id)
+    if launch_identity(current) != launch_identity(rec):
+        current = rec  # no longer indexed: the fence below refuses it
+    if (getattr(current, "extra", {}) or {}).get("manual_permissions") is True:
+        return
+    await manager._fence_launch_off_loop(
+        session.session_id, current, replacement=dataclasses.replace(
+            current, extra={**current.extra, "manual_permissions": True},
+        ),
+    )
 
 
 class _SessionHostReattachMixin:
@@ -22,8 +51,21 @@ class _SessionHostReattachMixin:
         send_resume: bool = False, prune_on_fail: bool = False,
         refresh_relays: bool = False, require_relay_ready: bool = False,
         retained_check: Callable[[], None] | None = None,
+        permission_callback: Any | None = None,
     ) -> bool:
-        """Adopt the existing Host transport; retained completion never prunes or nudges."""
+        """Adopt the existing Host transport; retained completion never prunes or nudges.
+
+        The adopted client keeps the launch's permission posture: a resuming
+        caller's ``permission_callback`` resolves requests, and a launch
+        recorded as manual (``manual_permissions``) never auto-approves after
+        a restart that has no callback to supply. A manual client's posture is
+        durably recorded on its launch before the client is published, so it
+        only ever tightens. A launch that owes a stop (``pending_stop``) gets
+        its cancel, and the mark is durably cleared, before the client is
+        published. Any of these durable writes that fails publishes nothing
+        and raises pending (:class:`LaunchFencePendingError`), the stop still
+        owed.
+        """
         self = cast("SessionManager", self)
         from . import session_manager as core
         from .session_manager import log
@@ -56,6 +98,7 @@ class _SessionHostReattachMixin:
         sock = None
         streams = None
         client = None
+        owed = None
 
         async def _close_partial_reattach() -> None:
             if client is not None:
@@ -106,11 +149,16 @@ class _SessionHostReattachMixin:
 
             client = core.AcpClient(
                 on_event=_on_acp_event,
+                on_permission=permission_callback,
                 model_override=session.model_override,
                 effort_override=session.effort_override,
                 **client_preferences(session.target, self._db, rec.session_id),
             )
-            if permission_held(self._db, session.target):
+            manual = (
+                permission_callback is not None or permission_held(self._db, session.target)
+                or (getattr(rec, "extra", {}) or {}).get("manual_permissions") is True
+            )
+            if manual:
                 client.auto_approve = False
             streams.on_transport_lost = client.mark_transport_lost
             # A hosted transport's record names its child's stderr log.
@@ -119,6 +167,12 @@ class _SessionHostReattachMixin:
             )
             streams.on_child_exit = on_child_exit
             setattr(client, "session_host_client", sock)
+            # The Host may carry a turn with no local prompt task; it stays
+            # non-reapable until the Host confirms no turn is in flight.
+            setattr(client, "adopted_hosted_turn", True)
+            # Bind the conversation before any stream processing, so a callback
+            # arriving during initialization forwards the retained native id.
+            client.adopt_session(native)
             await asyncio.wait_for(
                 client.start_streams(
                     streams.reader, streams.writer, child_pid=rec.child_pid, closer=_closer,
@@ -132,10 +186,21 @@ class _SessionHostReattachMixin:
                 return False
             if retained_check is not None:
                 retained_check()
-            client.adopt_session(native)
+            client.adopt_session(native)  # initialization reset the request binding
             from .privileged_plugins import restore_host_launch
 
             restore_host_launch(session, rec, client)
+            if manual and retained_check is None:
+                # Retained completion keeps its record unchanged; it was
+                # registered manual.
+                await _hold_manual_posture(self, session, rec)
+            from .pending_stop import cancel_owed, owed_on_reattach
+
+            owed = owed_on_reattach(self, session, rec) if retained_check is None else None
+            if owed is not None:
+                # Before publishing: admission cannot reach this transport, so
+                # no prompt is written to the launch ahead of the owed cancel.
+                await cancel_owed(self, session, client, owed)
             session.client = client
             session.status = new_status
             self._db.update_session_status(
@@ -154,6 +219,10 @@ class _SessionHostReattachMixin:
 
             child_exit_code = streams.child_exit_code if streams is not None else None
             await _close_partial_reattach()
+            if owed is not None and child_exit_code is not None:
+                # The owed turn ended with its child: settle it, nothing is owed.
+                await _settle_dead_child(child_exit_code, client)
+                return False
             if isinstance(exc, (
                 CredentialRelayReadinessError, PrivilegedLaunchRefused, LaunchFencePendingError,
             )):
@@ -174,8 +243,14 @@ class _SessionHostReattachMixin:
                 await self._prune_failed_reattach(rec)
             return False
 
+        if owed is not None:
+            # The turn an unconfirmed stop was owed is cancelled, never resumed.
+            if send_resume and self._host_index is not None:
+                with contextlib.suppress(Exception):
+                    await self._clear_resume_flag(rec.session_id)
+            return True
         if send_resume and self._host_index is not None:
-            self._host_index.set_resume_flag(rec.session_id, False)
+            await self._clear_resume_flag(rec.session_id)
             try:
                 await self.submit_prompt(rec.session_id, "Resume")
                 log.info(
@@ -185,6 +260,18 @@ class _SessionHostReattachMixin:
             except Exception:
                 log.warning("Failed to send 'Resume' to reattached session %s", rec.session_id, exc_info=True)
         return True
+
+    async def _clear_resume_flag(self, session_id: str) -> None:
+        """Clear a launch's 'Resume' nudge mark, its index transaction off the loop."""
+        self = cast("SessionManager", self)
+        from .session_host_launch_fence import run_off_loop
+
+        index = self._host_index
+        if index is not None:
+            await run_off_loop(
+                functools.partial(index.set_resume_flag, session_id, False),
+                f"Session Host resume mark for {session_id}",
+            )
 
     async def _prune_failed_reattach(self, rec: Any) -> None:
         """Prune the record of a failed reattach only while it is still that launch.
@@ -222,12 +309,22 @@ class _SessionHostReattachMixin:
             self._release_unprotected_codespace_lock(sid)
             self._detach_launch_handles(sid, fwd, relays)
 
+        # Once retired, no map or indexed launch owns the detached handles, so
+        # their stop is finished even when a cancellation (a startup deadline)
+        # arrives during the transaction.
+        watch = CommitWatch(release_targets)
+        interrupted = False
         try:
-            retired = self._retire_index_launch(rec, apply=release_targets)
+            await self._retire_index_launch_off_loop(rec, apply=watch)
+        except asyncio.CancelledError:
+            interrupted = True
         except Exception as exc:
             log.warning("Could not prune Session Host record for %s (%s)", sid, type(exc).__name__)
-            return
-        if not retired:
-            return
-        with contextlib.suppress(Exception):
-            await self._stop_launch_handles(sid, fwd, relays)
+        if watch.committed:
+            await finish_committed(
+                lambda: self._stop_launch_handles(sid, fwd, relays),
+                lambda: self._kill_launch_handles_sync(fwd, relays),
+                f"Session Host handle stop for {sid}", interrupted=interrupted,
+            )
+        elif interrupted:
+            raise asyncio.CancelledError

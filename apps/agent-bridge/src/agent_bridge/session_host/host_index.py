@@ -34,6 +34,7 @@ from typing import Any
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.claims import ClaimConflict, decide_acquire
 
+from .host_index_cache import _READ_ERRORS, _IndexCache, _Txn
 from .host_inventory import (
     MAX_PID,
     HostInventory,
@@ -57,6 +58,31 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
     if record is None:
         return None
     return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
+
+
+# Bridge-side facts about a launch that a record rebuilt from its far side
+# cannot know. A same-launch recovery keeps them; only an explicit value in
+# the replacement changes one: how the launch was started and a stop the
+# bridge owes it. A manual permission posture never loosens for its launch.
+_LAUNCH_POSTURE = ("manual_permissions", "pending_stop")
+
+
+def _launch_posture_kept(current: HostRecord, replacement: HostRecord) -> dict[str, Any]:
+    """``replacement``'s extra, keeping ``current``'s launch posture for the same launch.
+
+    A remote recovery rebuilds the record of the launch it found, which
+    cannot know how that launch was started; a different launch (another
+    nonce) keeps its own. A launch once recorded manual stays manual, so a
+    later callback-free reattach never auto-approves it.
+    """
+    extra = dict(replacement.extra)
+    if current.nonce and current.nonce == replacement.nonce:
+        for key in _LAUNCH_POSTURE:
+            if key in current.extra:
+                extra.setdefault(key, current.extra[key])
+        if current.extra.get("manual_permissions") is True:
+            extra["manual_permissions"] = True
+    return extra
 
 
 def is_retiring(rec: object) -> bool:
@@ -179,12 +205,9 @@ _EXTRA_TYPES: dict[str, tuple[type, ...]] = {
     "retiring": (bool,),
     "host_group_leader": (bool,),
     "elevated": (bool,),
+    "pending_stop": (bool,),
 }
 _PID_FIELDS = ("host_pid", "child_pid", "owner_pid")
-# What a read of the index file raises when it is unreadable: a JSON integer
-# literal past the interpreter's digit limit is a plain ``ValueError`` (not a
-# ``JSONDecodeError``) and a non-mapping envelope an ``AttributeError``.
-_READ_ERRORS = (OSError, ValueError, AttributeError, TypeError)
 
 
 def _decode_record(sid: str, rec: object) -> HostRecord | None:
@@ -233,7 +256,7 @@ def _checked_record(sid: str, rec: object) -> HostRecord | None:
     return HostRecord(**rec)
 
 
-class HostIndex:
+class HostIndex(_IndexCache):
     """Atomic, JSON-backed ``session_id -> HostRecord`` map.
 
     **Cross-process write safety (PR #4543 review).** The old and new
@@ -242,15 +265,18 @@ class HostIndex:
     or updates records for sessions it is adopting/spawning while the old
     one is still draining. Every mutating method therefore acquires an
     exclusive cross-process lock, **reloads the latest on-disk state**
-    into ``self._records`` (discarding this process's now-possibly-stale
-    in-memory snapshot), applies the mutation, and flushes -- all before
-    releasing the lock. Without the reload, a mutation from a
+    (never this process's now-possibly-stale in-memory snapshot), applies
+    the mutation, flushes and publishes it -- all before releasing the
+    lock. Without the reload, a mutation from a
     longer-lived instance (a snapshot taken at process startup) could
     silently overwrite a concurrent write from the other generation.
     Query-only methods (``get``, ``all``, ``live_records``, ...) still read
     the in-process cache directly -- that staleness is the existing,
     accepted tradeoff (a fresher read is always available by constructing
     a new ``HostIndex``); only writes needed this guarantee.
+
+    **Thread safety.** See :mod:`.host_index_cache`: a mutation flushes
+    and publishes its own transaction, never the shared cache.
     """
 
     # How long a mutating call waits for a contending process's lock before
@@ -262,10 +288,7 @@ class HostIndex:
 
     def __init__(self, path: str | os.PathLike[str], *, load: bool = True) -> None:
         self._path = Path(path)
-        self._records: dict[str, HostRecord] = {}
-        # Rows the last lenient read could not decode, kept verbatim: they
-        # are written back on every flush and fail every launch fence closed.
-        self._undecodable: dict[str, Any] = {}
+        self._init_cache()
         # Launches whose refused unconfirmed removal was already logged.
         self._retiring_refusals: set[tuple[object, ...] | None] = set()
         if load:
@@ -288,30 +311,11 @@ class HostIndex:
             except FileNotFoundError:
                 index._flush()  # No concurrent registration won the mutex first.
 
-    def _load(self) -> None:
-        """(Re)populate ``self._records`` from disk.
-
-        Safe to call again later, not just once at construction (see
-        :meth:`refresh`/:meth:`_locked_reload`). Parses into a fresh
-        temporary map first and only replaces ``self._records`` on a fully
-        successful read (PR #4543 review): a transient read failure or
-        corrupt/partial write on an *existing* index file must never be
-        treated as "empty". A missing file (no index has ever been written
-        yet) is the one legitimate "actually empty" case. This lenient
-        variant is for construction/:meth:`refresh` (a read failure there
-        simply keeps whatever was already in memory); :meth:`_locked_reload`
-        uses the stricter :meth:`_load_or_raise` instead, since silently
-        proceeding to mutate-and-flush a stale snapshot after a read failure
-        risks clobbering a concurrent writer's just-written state.
-        """
-        try:
-            self._load_or_raise()
-        except _READ_ERRORS:
-            pass
-
-    def _load_or_raise(self, *, require_file: bool = False) -> None:
-        """Like :meth:`_load`, but raises on a read failure of an existing
-        file instead of silently keeping stale in-memory state.
+    def _load_or_raise(
+        self, *, require_file: bool = False,
+    ) -> tuple[dict[str, HostRecord], dict[str, Any]]:
+        """Like :meth:`_load` (construction, :meth:`refresh`), but raises on a
+        read failure of an existing file instead of keeping stale state.
 
         Every read -- lenient load, read-modify-write and launch fence alike
         -- parses the file with the strict reader :func:`strict_index_hosts`
@@ -321,12 +325,13 @@ class HostIndex:
         it. ``require_file`` (launch fences) treats a missing file as unknown
         storage too, never as an empty index: only explicit provisioning
         (:meth:`provision_root`, a first :meth:`register`) may create one.
+        Returns the decoded records and the undecodable rows; the caller
+        decides whether to publish them.
         """
         if not self._path.exists():
             if require_file:
                 raise FileNotFoundError("Session Host index is missing")
-            self._records, self._undecodable = {}, {}
-            return
+            return {}, {}
         hosts = strict_index_hosts(self._path.read_bytes())
         records: dict[str, HostRecord] = {}
         undecodable: dict[str, Any] = {}
@@ -340,21 +345,27 @@ class HostIndex:
                 undecodable[sid] = rec
                 continue
             records[sid] = record
-        self._records, self._undecodable = records, undecodable
+        return records, undecodable
 
-    def _unreadable(self, session_id: str) -> bool:
+    def _unreadable(self, session_id: str, undecodable: dict[str, Any] | None = None) -> bool:
         """Whether an undecodable row is filed under, or names, ``session_id``."""
-        return session_id in self._undecodable or any(
+        rows = self._undecodable if undecodable is None else undecodable
+        return session_id in rows or any(
             isinstance(row, dict) and row.get("session_id") == session_id
-            for row in self._undecodable.values()
+            for row in rows.values()
         )
 
-    def _flush(self, records: dict[str, HostRecord] | None = None) -> None:
+    def _flush(
+        self, records: dict[str, HostRecord] | None = None, *,
+        undecodable: dict[str, Any] | None = None,
+    ) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if records is None:
             records = self._records
+        if undecodable is None:
+            undecodable = self._undecodable
         hosts: dict[str, Any] = {
-            sid: row for sid, row in self._undecodable.items() if sid not in records
+            sid: row for sid, row in undecodable.items() if sid not in records
         }
         hosts.update((sid, asdict(r)) for sid, r in records.items())
         payload = {"version": 1, "hosts": hosts}
@@ -397,15 +408,20 @@ class HostIndex:
             lease.release()
 
     @contextmanager
-    def _locked_records(self, *, strict: bool = False) -> Iterator[None]:
-        """Reload under the existing mutex; the caller flushes only a committed change.
+    def _locked_records(self, *, strict: bool = False) -> Iterator[_Txn]:
+        """Read a transaction under the existing mutex; the caller commits only a change.
 
         A strict read never creates storage: an absent root (the mutex lives
         in it) has no records, so the caller sees an empty map unlocked.
+        The transaction's latest state becomes the cache on exit, under the
+        mutex (an unlocked empty read only when nothing else published).
         """
         if strict and not self._path.parent.exists():
-            self._records, self._undecodable = {}, {}
-            yield
+            seen, txn = self._generation, _Txn({}, {})
+            try:
+                yield txn
+            finally:
+                self._publish(txn.latest, txn.undecodable, if_generation=seen)
             return
         with self._locked_index():
             if strict:
@@ -413,17 +429,24 @@ class HostIndex:
                 from .host_inventory import read_inventory
 
                 inventory = read_inventory(self._path.absolute(), storage_only=True)
-                self._records = {record.session_id: record for record in inventory.records}
-                self._undecodable = {}
+                txn = _Txn({record.session_id: record for record in inventory.records}, {})
             else:
-                self._load_or_raise()
-            yield
+                txn = _Txn(*self._load_or_raise())
+            try:
+                yield txn
+            finally:
+                self._publish(txn.latest, txn.undecodable)
 
     @contextmanager
-    def _locked_reload(self) -> Iterator[None]:
-        with self._locked_records():
-            yield
-            self._flush()
+    def _locked_reload(self) -> Iterator[_Txn]:
+        with self._locked_records() as txn:
+            yield txn
+            self._commit(txn, txn.records)
+
+    def _commit(self, txn: _Txn, records: dict[str, HostRecord]) -> None:
+        """Flush ``records`` (with ``txn``'s undecodable rows); only then is it committed."""
+        self._flush(records, undecodable=txn.undecodable)
+        txn.committed = records
 
     def locked_inventory(self) -> HostInventory:
         """Observe fresh strict storage without refreshing cache or flushing."""
@@ -454,7 +477,9 @@ class HostIndex:
         registered after this ``HostIndex`` was constructed. No lock is
         needed for a plain reload: writes are atomic replace, so a reader
         never observes a torn file, only possibly a slightly earlier or
-        later complete version.
+        later complete version. A read that a mutation's publication
+        overtook is discarded (that mutation read the file under the lock
+        after this refresh began), so a refresh never rolls the cache back.
         """
         self._load()
 
@@ -471,14 +496,19 @@ class HostIndex:
         this durable index currently has recorded for ownership when the
         record already exists; a genuinely new record keeps its own
         caller-stamped ownership (the initial-spawn path stamps its own
-        generation at registration time).
+        generation at registration time). Re-registering the same launch
+        keeps its launch posture (:func:`_launch_posture_kept`). The
+        transaction's own map is flushed and then published, so a refresh
+        from the event loop meanwhile can neither drop the new launch from
+        the file nor roll it out of the cache.
         """
-        with self._locked_reload():
-            existing = self._records.get(record.session_id)
+        with self._locked_reload() as txn:
+            existing = txn.records.get(record.session_id)
             if existing is not None:
                 record.owner_generation = existing.owner_generation
                 record.owner_pid = existing.owner_pid
-            self._records[record.session_id] = record
+                record.extra = _launch_posture_kept(existing, record)
+            txn.records = {**txn.records, record.session_id: record}
 
     def remove(self, session_id: str) -> bool:
         """Remove ``session_id``'s record; ``False`` when none was removed.
@@ -489,13 +519,13 @@ class HostIndex:
         :meth:`release_exited_local`, never by session id alone, which would
         also delete a replacement indexed after the stop was verified.
         """
-        with self._locked_reload():
-            current = self._records.get(session_id)
+        with self._locked_reload() as txn:
+            current = txn.records.get(session_id)
             if current is not None and is_retiring(current):
                 self._refuse_retiring(current, "a removal")
                 return False
-            existed = self._records.pop(session_id, None) is not None
-        return existed
+            txn.records = {sid: r for sid, r in txn.records.items() if sid != session_id}
+        return current is not None
 
     def _refuse_retiring(self, current: HostRecord, operation: str) -> None:
         """Note, once per launch, that ``operation`` left a retiring record to its stop."""
@@ -585,14 +615,36 @@ class HostIndex:
         try:
             if provisioning and not self._path.exists():
                 # Explicit provisioning of a first launch creates the index.
-                self._records, self._undecodable = {}, {}
+                txn = _Txn({}, {})
             else:
-                self._load_or_raise(require_file=True)
+                txn = _Txn(*self._load_or_raise(require_file=True))
         except _READ_ERRORS:
             raise HostIndexFenceError("read") from None
-        if self._unreadable(session_id):
+        try:
+            self._fence_commit(
+                txn, session_id, expected, retire=retire, replacement=replacement,
+                allow_absent=allow_absent, owner=owner, confirmed_stop=confirmed_stop,
+            )
+        finally:
+            self._publish(txn.latest, txn.undecodable)
+        if apply is not None:
+            apply()
+
+    def _fence_commit(
+        self,
+        txn: _Txn,
+        session_id: str,
+        expected: HostRecord | None,
+        *,
+        retire: bool,
+        replacement: HostRecord | None,
+        allow_absent: bool,
+        owner: str | None,
+        confirmed_stop: bool,
+    ) -> None:
+        if self._unreadable(session_id, txn.undecodable):
             raise HostIndexFenceError("read")
-        current = self._records.get(session_id)
+        current = txn.read.get(session_id)
         same = launch_identity(current) == launch_identity(expected)
         if not same and not (allow_absent and current is None):
             raise HostIndexFenceError("superseded", current)
@@ -620,13 +672,14 @@ class HostIndex:
                     owner_generation=current.owner_generation,
                     owner_pid=current.owner_pid,
                     resume_on_reattach=current.resume_on_reattach,
+                    extra=_launch_posture_kept(current, replacement),
                 )
-            remaining = {**self._records, session_id: stored}
+            remaining = {**txn.read, session_id: stored}
         elif retire and current is not None:
-            remaining = {sid: r for sid, r in self._records.items() if sid != session_id}
+            remaining = {sid: r for sid, r in txn.read.items() if sid != session_id}
         if remaining is not None:
             try:
-                self._flush(remaining)
+                self._commit(txn, remaining)
             except (OSError, TypeError, ValueError):
                 raise HostIndexFenceError("flush") from None
             if replacement is not None and remaining.get(session_id) is not None:
@@ -634,10 +687,8 @@ class HostIndex:
                 replacement.owner_generation = stored.owner_generation
                 replacement.owner_pid = stored.owner_pid
                 replacement.resume_on_reattach = stored.resume_on_reattach
+                replacement.extra = stored.extra
                 remaining[session_id] = replacement
-            self._records = remaining
-        if apply is not None:
-            apply()
 
     def retire_matching(
         self, session_id: str, matches: Callable[[HostRecord], bool], *,
@@ -656,22 +707,19 @@ class HostIndex:
         when it does not match, was replaced or is refused, ``True`` once
         removed. Blocking: run it off the event loop.
         """
-        with self._locked_records(strict=True):
-            current = self._records.get(session_id)
+        with self._locked_records(strict=True) as txn:
+            current = txn.read.get(session_id)
         if current is None:
             return None
         if not matches(current):
             return False
-        with self._locked_records(strict=True):
-            if self._records.get(session_id) != current:
+        with self._locked_records(strict=True) as txn:
+            if txn.read.get(session_id) != current:
                 return False
             if is_retiring(current) and not confirmed_stop:
                 self._refuse_retiring(current, "a removal")
                 return False
-            remaining = self._records.copy()
-            del remaining[session_id]
-            self._flush(remaining)
-            self._records = remaining
+            self._commit(txn, {sid: r for sid, r in txn.read.items() if sid != session_id})
         return True
 
     def release_exited_local(
@@ -686,8 +734,8 @@ class HostIndex:
         from single_instance_lease.supersession import pid_alive
         from zdd.process_exit import observe_original_exit
 
-        with self._locked_records(strict=inherited_by is not None):
-            current = self._records.get(expected.session_id)
+        with self._locked_records(strict=inherited_by is not None) as txn:
+            current = txn.read.get(expected.session_id)
             if current != expected or current.boundary != "local":
                 return False
             if inherited_by is not None:
@@ -702,10 +750,9 @@ class HostIndex:
                     return False
             if settle is not None and not settle(current):
                 return False
-            remaining = self._records.copy()
-            del remaining[expected.session_id]
-            self._flush(remaining)
-            self._records = remaining
+            self._commit(
+                txn, {sid: r for sid, r in txn.read.items() if sid != expected.session_id},
+            )
         return True
 
     def set_resume_flag(self, session_id: str, value: bool) -> bool:
@@ -715,11 +762,11 @@ class HostIndex:
         turn we cancelled, so the restarted frontend knows to resume it. Returns
         True if the record existed and was updated.
         """
-        with self._locked_reload():
-            rec = self._records.get(session_id)
+        with self._locked_reload() as txn:
+            rec = txn.records.get(session_id)
             if rec is None or rec.resume_on_reattach == value:
                 return False
-            rec.resume_on_reattach = value
+            txn.records = {**txn.records, session_id: replace(rec, resume_on_reattach=value)}
         return True
 
     def prune_dead(self, is_alive: Callable[[int], bool]) -> list[HostRecord]:
@@ -728,13 +775,13 @@ class HostIndex:
         A ``retiring`` record is kept for its retirement: a local pid check
         proves nothing about a far-side launch.
         """
-        with self._locked_reload():
+        with self._locked_reload() as txn:
             dead = [
-                r for r in self._records.values()
+                r for r in txn.records.values()
                 if not is_retiring(r) and not is_alive(r.host_pid)
             ]
-            for r in dead:
-                self._records.pop(r.session_id, None)
+            gone = {r.session_id for r in dead}
+            txn.records = {sid: r for sid, r in txn.records.items() if sid not in gone}
         return dead
 
     # -- generation-scoped claims (effort agent-bridge-unified-zdd-cutover,
@@ -777,8 +824,8 @@ class HostIndex:
         strict = require_owner_fields or expected is not None
         if strict and force:
             raise HostInventoryError("Inherited claims cannot override an existing owner")
-        with self._locked_records(strict=strict):
-            rec = self._records[session_id]
+        with self._locked_records(strict=strict) as txn:
+            rec = txn.read[session_id]
             if expected is not None and rec != expected:
                 raise HostInventoryError("Session Host changed before claim")
             if strict:
@@ -789,9 +836,8 @@ class HostIndex:
             )
             acquired = rec.owner_generation != generation or rec.owner_pid != owner_pid
             if acquired:
-                rec.owner_generation = generation
-                rec.owner_pid = owner_pid
-                self._flush()
+                rec = replace(rec, owner_generation=generation, owner_pid=owner_pid)
+                self._commit(txn, {**txn.read, session_id: rec})
         if acquired and on_acquired is not None:
             on_acquired(rec)
         return rec
@@ -805,13 +851,12 @@ class HostIndex:
         racing an already-superseded release must not clobber the new
         owner). Returns True if a release happened.
         """
-        with self._locked_records(strict=expected is not None):
-            rec = self._records.get(session_id)
+        with self._locked_records(strict=expected is not None) as txn:
+            rec = txn.read.get(session_id)
             if rec is None or rec.owner_generation != generation or (expected is not None and rec != expected):
                 return False
-            rec.owner_generation = ""
-            rec.owner_pid = 0
-            self._flush()
+            released = replace(rec, owner_generation="", owner_pid=0)
+            self._commit(txn, {**txn.read, session_id: released})
         return True
 
     def release_all(self, generation: str) -> list[str]:
@@ -822,14 +867,14 @@ class HostIndex:
         waiting for that generation to notice the owner died. Returns the
         released session ids.
         """
-        with self._locked_reload():
+        with self._locked_reload() as txn:
             released = [
-                sid for sid, r in self._records.items() if r.owner_generation == generation
+                sid for sid, r in txn.records.items() if r.owner_generation == generation
             ]
-            for sid in released:
-                rec = self._records[sid]
-                rec.owner_generation = ""
-                rec.owner_pid = 0
+            txn.records = {
+                sid: replace(r, owner_generation="", owner_pid=0) if sid in released else r
+                for sid, r in txn.records.items()
+            }
         return released
 
     def claims_owned_by(self, generation: str) -> list[HostRecord]:
@@ -876,12 +921,13 @@ class HostIndex:
             except (AlreadyRunningError, OSError):
                 raise HostIndexFenceError("lock") from None
             try:
-                self._load_or_raise(require_file=True)
+                records, undecodable = self._load_or_raise(require_file=True)
             except _READ_ERRORS:
                 raise HostIndexFenceError("read") from None
-            if self._unreadable(session_id):
+            self._publish(records, undecodable)
+            if self._unreadable(session_id, undecodable):
                 raise HostIndexFenceError("read")
-            return self._records.get(session_id)
+            return records.get(session_id)
 
     # -- query -------------------------------------------------------------
     def get(self, session_id: str) -> HostRecord | None:

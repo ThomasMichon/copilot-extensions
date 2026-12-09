@@ -22,6 +22,7 @@ from .config import load_config, load_or_create_auth_token
 from .db import Database
 from .heartbeat_loop import HeartbeatHooks, run_heartbeat_loop
 from .loop_governance import LoopGovernance
+from .owned_passes import cancel_all as cancel_owned_passes
 from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
 from .transport import shutdown_ssh
@@ -1010,6 +1011,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Shutdown: stop worktree discovery
     await stop_worktree_cache(app)
     await stop_agent_roster_cache(app)  # Phase 3b
+
+    # Shutdown: owned heartbeat reaches end with the heartbeat; their
+    # obligations persist for the successor.
+    await cancel_owned_passes(mgr)
 
     # Shutdown: prepare in-flight turns for the frontend restart. By default
     # (dotfiles#1661) this is DETACH-ONLY -- it does NOT cancel the remote

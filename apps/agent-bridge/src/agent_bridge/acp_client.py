@@ -696,11 +696,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
 
 
     @idle_operation
-    async def cancel_prompt(self) -> None:
-        """Cancel the current prompt via ACP session/cancel."""
+    async def cancel_prompt(self, *, force: bool = False) -> None:
+        """Cancel the current prompt via ACP session/cancel; ``force`` sends the
+        (idempotent) cancel even when this client saw no turn in flight.
+        """
         if self._remote_transport is not None:
             self._remote_cancel_answers(deliver_cancel=True)
-        if self._connection and self._acp_session_id and not self._prompt_complete:
+        if self._connection and self._acp_session_id and (force or not self._prompt_complete):
             await self._connection.cancel(session_id=self._acp_session_id)
 
     @idle_operation

@@ -141,7 +141,11 @@ class RetainedRecovery:
         self.host_process = process
 
     def retain_host(self, host: Any) -> None:
-        self.host_record = self.manager._register_host_launch(host, self.session_id)
+        # Recovery clients always resolve permissions manually; a later
+        # callback-free reattach of this launch keeps that posture.
+        self.host_record = self.manager._register_host_launch(
+            host, self.session_id, {"manual_permissions": True},
+        )
 
     def admit_host_child(self, context: str, request: dict[str, Any]) -> None:
         self.require_current(check_task=False)

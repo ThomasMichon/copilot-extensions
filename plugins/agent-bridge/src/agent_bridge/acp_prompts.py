@@ -10,6 +10,7 @@ from acp.schema import TextContentBlock
 
 from .acp_continuation import idle_operation
 from .runtime_custody import RuntimeCustodyError
+from .turn_admission import PromptSendDropped, check_send_boundary
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -49,6 +50,11 @@ class AcpPromptMixin:
                 client._stop_reason = result.stop_reason
                 client._prompt_complete = True
                 client._emit("turn_complete", {"stop_reason": result.stop_reason})
+            except PromptSendDropped:
+                # Never sent: the turn ends cancelled with nothing to cancel.
+                client._stop_reason = "cancelled"
+                client._prompt_complete = True
+                client._emit("turn_complete", {"stop_reason": "cancelled"})
             except Exception as exc:
                 client._prompt_error = str(exc)
                 client._prompt_complete = True
@@ -63,11 +69,19 @@ class AcpPromptMixin:
     ) -> Any:
         """Race the prompt against host transport loss without replaying it."""
         client = cast("AcpClient", self)
-        prompt_fut = asyncio.ensure_future(
-            native_attempt.send(client, text) if native_attempt is not None else client._prompt_rpc(
+
+        async def send() -> Any:
+            # No await between this check and the SDK enqueueing the prompt
+            # frame, so a stop or interrupt that closed the gate first is
+            # never followed by this prompt, and a later cancel follows it.
+            check_send_boundary()
+            if native_attempt is not None:
+                return await native_attempt.send(client, text)
+            return await client._prompt_rpc(
                 session_id=client._acp_session_id, prompt=[TextContentBlock(type="text", text=text)],
             )
-        )
+
+        prompt_fut = asyncio.ensure_future(send())
         lost_fut = asyncio.ensure_future(client._transport_lost_event.wait())
         try:
             await asyncio.wait({prompt_fut, lost_fut}, return_when=asyncio.FIRST_COMPLETED)

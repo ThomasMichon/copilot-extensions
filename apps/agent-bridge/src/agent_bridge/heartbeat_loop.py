@@ -2,12 +2,13 @@
 
 Each tick runs owned cold recovery and then, once session maintenance is
 ready, the per-session maintenance steps. Those steps only act on a session
-that is RUNNING, holds a client, or has a retained non-terminal Session Host
-record, and on a far-side Host stop that is due for a retry (see
-``heartbeat_work_pending``). While no session qualifies they are
-provable no-ops, so a tick skips them and their governance rechecks. Once a
-full (ready) cold-recovery pass has run, an idle tick also stays entirely in
-memory until that pass is ``idle_interval`` old.
+that is RUNNING, holds a client, has a retained non-terminal Session Host
+record, or owes a queue recovery whose backoff has elapsed, and on a
+far-side Host stop that is due for a retry (see ``heartbeat_work_pending``).
+While no session qualifies they are provable no-ops, so a tick skips them
+and their governance rechecks. Once a full (ready) cold-recovery pass has
+run, an idle tick also stays entirely in memory until that pass is
+``idle_interval`` old.
 """
 
 from __future__ import annotations

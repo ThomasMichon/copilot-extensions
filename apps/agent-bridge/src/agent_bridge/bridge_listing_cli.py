@@ -176,7 +176,9 @@ def register(sub: argparse._SubParsersAction[Any]) -> None:
     _add_scope_arguments(placements)
     placements.set_defaults(func=potential_targets)
     parser = sub.add_parser(
-        "list", help="List project bridges, including dormant workspace conversations",
+        "list", help="List CLI and ACP conversations, including dormant workspaces",
+        description="List conversations without starting Bridge. The current project is the default scope. "
+        "Use --active only when you need confirmed native process activity.",
         epilog=_SCOPE_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_scope_arguments(parser)
@@ -209,9 +211,11 @@ def register(sub: argparse._SubParsersAction[Any]) -> None:
     parser.set_defaults(func=command)
     inspection = sub.add_parser(
         "show", help="Inspect one bridge by exact workspace, native or managed identity",
+        description="Inspect a single conversation from list in the same project and host scope. "
+        "Conflicting matches refuse; incomplete inventory is not proof of absence.",
         epilog=_SCOPE_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    inspection.add_argument("target")
+    inspection.add_argument("target", help="Exact workspace handle, native CLI/ACP session ID, or exposed alias")
     _add_scope_arguments(inspection)
     inspection.add_argument(
         "--host",

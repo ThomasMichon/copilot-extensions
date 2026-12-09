@@ -14,6 +14,7 @@ import contextlib
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from . import queued_recovery
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
@@ -197,15 +198,22 @@ class _HostLivenessMixin:
         ``refresh_host_reapable`` (including the managed-message drain
         backstop), ``retry_remote_retirements`` and ``reconcile_wedged_running``
         would touch: a RUNNING session, any session holding a client, a due
-        far-side retirement, or a non-terminal session with a Session Host
-        record. When it is False every one of those steps is a no-op, so the
-        heartbeat skips them (and their host probes) safely.
+        far-side retirement, a non-terminal session with a Session Host
+        record, or a due queue recovery (:mod:`queued_recovery`). A failed
+        recovery can leave its session STOPPED with neither a client nor a
+        Host record, and only ``refresh_host_reapable`` retries it. When this
+        is False every one of those steps is a no-op, so the heartbeat skips
+        them (and their host probes) safely.
         """
         self = cast("SessionManager", self)
         if self._remote_retirement_due():
             return True
+        recoverable = (SessionStatus.IDLE, SessionStatus.STOPPED)
         for session in list(self._sessions.values()):
             if session.status == SessionStatus.RUNNING or session.client is not None:
+                return True
+            if (queued_recovery.due(session) and session.background_recovery_enabled
+                    and session.status in recoverable):
                 return True
         if self._host_index is None:
             return False
