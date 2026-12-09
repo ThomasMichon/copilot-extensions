@@ -1106,6 +1106,7 @@ def test_execution_completion_preserves_guard_publication_findings(producer: Sim
     p = producer
     original = config.load_config
     machine = "fixture"
+    monkeypatch.setattr(config, "detect_platform", lambda: "windows")
     monkeypatch.setattr(state_root, "config_source_anchors", lambda cfg, **kwargs: [
         SimpleNamespace(anchor=cfg.default_repo.anchor),
     ])
