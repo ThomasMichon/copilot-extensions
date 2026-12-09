@@ -213,7 +213,7 @@ def verify_packet(
         if source_root is None or development_root is None:
             raise UnitEvidenceError("candidate packet requires both authoritative source roots")
         from promotion_candidate_units import _bytes
-        from promotion_development_map import project_coverage, verify_mapping
+        from promotion_development_map import project_coverage, validate_projection, verify_mapping
 
         composition = manifest["composition"]
         if composition["dev_sha"] != expected_source_sha:
@@ -228,9 +228,12 @@ def verify_packet(
         )
         raw = {key: value for key, value in coverage.items()
                if key not in ("development_mapping", "development_projection")}
-        projection = project_coverage(raw, mapping)
-        if "development_projection" in coverage and coverage["development_projection"] != projection:
-            raise UnitEvidenceError("development coverage projection differs from verified raw hits")
+        if "development_projection" in coverage:
+            projection = project_coverage(raw, mapping)
+            if coverage["development_projection"] != projection:
+                raise UnitEvidenceError("development coverage projection differs from verified raw hits")
+        else:
+            validate_projection(raw, mapping)
     raw_digests = {
         "manifest_file_sha256": hashlib.sha256(manifest_raw).hexdigest(),
         "proof_sha256": hashlib.sha256(proof_raw).hexdigest(),

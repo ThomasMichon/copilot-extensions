@@ -6,7 +6,9 @@ import json
 
 import pytest
 
-from promotion_development_map import build_mapping, project_coverage, verify_mapping
+from promotion_development_map import (
+    build_mapping, project_coverage, validate_projection, verify_mapping,
+)
 
 DEV = "a" * 40
 TREE = "b" * 40
@@ -260,5 +262,28 @@ def test_legacy_empty_import_context_is_preserved():
     {"files": {"src/a.py": {"executed_lines": [1], "contexts": {"1": [False]}}}},
 ])
 def test_invalid_or_ambiguous_promotion_shape_is_rejected(raw):
+    mapping = build_mapping(**inputs())
     with pytest.raises(ValueError):
-        project_coverage(raw, build_mapping(**inputs()))
+        project_coverage(raw, mapping)
+    with pytest.raises(ValueError):
+        validate_projection(raw, mapping)
+
+
+def test_validate_projection_checks_raw_coverage_without_deepcopy(monkeypatch: pytest.MonkeyPatch):
+    mapping = build_mapping(**inputs())
+    raw = {
+        "meta": {"branch_coverage": False},
+        "files": {"src/a.py": {
+            "executed_lines": [1, 2, 3],
+            "contexts": {"1": [""], "3": ["test|call"]},
+            "missing_lines": [], "summary": {"covered_lines": 3},
+        }},
+        "totals": {"covered_lines": 3},
+    }
+    monkeypatch.setattr(copy, "deepcopy", lambda *_a, **_k: pytest.fail("validate_projection must not deepcopy raw coverage"))
+    validate_projection(raw, mapping)
+    with pytest.raises(ValueError, match="outside candidate contents"):
+        validate_projection({"coverage": {"src/a.py": {"4": ["test"]}}}, mapping)
+    with pytest.raises(ValueError, match="outside admitted candidate"):
+        validate_projection({"coverage": {"missing.py": {"1": ["test"]}}}, mapping)
+

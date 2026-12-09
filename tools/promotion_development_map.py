@@ -249,14 +249,7 @@ def _admit_mapping(mapping: dict) -> None:
         raise ValueError("mapping digest mismatch")
 
 
-def project_coverage(raw: dict, mapping: dict) -> dict:
-    """Project promotion ``files`` or legacy ``coverage`` without changing raw evidence.
-
-    ``verify_mapping`` must first bind the map to authoritative inventories.
-    Structural/digest checks here cannot authenticate a self-rehashed forgery.
-    Context strings, including phase suffixes, are opaque and preserved.
-    """
-    _admit_mapping(mapping)
+def _extract_raw_coverage(raw: dict) -> dict[str, dict[str, list[str]]]:
     if type(raw) is not dict or ("files" in raw) == ("coverage" in raw):
         raise ValueError("raw coverage must contain exactly one supported coverage shape")
     coverage = raw.get("coverage")
@@ -283,6 +276,39 @@ def project_coverage(raw: dict, mapping: dict) -> dict:
         raise ValueError("raw coverage must contain a line coverage dictionary")
     for path in coverage:
         _path(path)
+    return coverage
+
+
+def validate_projection(raw: dict, mapping: dict) -> None:
+    """Validate that raw coverage conforms to mapping without copying raw hits."""
+    _admit_mapping(mapping)
+    coverage = _extract_raw_coverage(raw)
+    mapping_files = mapping["files"]
+    for path, hits in coverage.items():
+        if path not in mapping_files or type(hits) is not dict:
+            raise ValueError("raw coverage outside admitted candidate")
+        record = mapping_files[path]
+        mapped_lines = record["lines"]
+        unmapped_lines = record["unmapped"]
+        for line, contexts in hits.items():
+            if (
+                not isinstance(line, str) or not re.fullmatch(r"[1-9][0-9]*", line)
+                or type(contexts) is not list or any(not isinstance(c, str) for c in contexts)
+            ):
+                raise ValueError("invalid raw line attribution")
+            if line not in mapped_lines and line not in unmapped_lines:
+                raise ValueError("raw line outside candidate contents")
+
+
+def project_coverage(raw: dict, mapping: dict) -> dict:
+    """Project promotion ``files`` or legacy ``coverage`` without changing raw evidence.
+
+    ``verify_mapping`` must first bind the map to authoritative inventories.
+    Structural/digest checks here cannot authenticate a self-rehashed forgery.
+    Context strings, including phase suffixes, are opaque and preserved.
+    """
+    _admit_mapping(mapping)
+    coverage = _extract_raw_coverage(raw)
     copies, development = {}, {}
     for path, hits in sorted(coverage.items()):
         _path(path)

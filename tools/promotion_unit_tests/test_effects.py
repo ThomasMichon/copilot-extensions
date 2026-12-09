@@ -306,3 +306,92 @@ def test_real_coverage_records_each_call_context_after_toggling(tmp_path: Path) 
         4: ["bodies.py::first|call"],
         6: ["bodies.py::second|call"],
     }
+
+
+def test_dynamic_context_disables_switching_once_call_starts_and_on_makereport(tmp_path: Path) -> None:
+    def body() -> None:
+        pass
+
+    def switcher(frame: FrameType) -> None:
+        pass
+
+    asking = SimpleNamespace(should_start_context=switcher)
+    cov = SimpleNamespace(_collector=SimpleNamespace(
+        tracers=[asking], should_start_context=switcher,
+    ))
+    run = UnitRun(cast(Any, cov), tmp_path, {}, tmp_path)
+    item = SimpleNamespace(obj=body, nodeid="test.py::test_case")
+    run.pytest_runtest_call(cast(pytest.Function, item))
+    assert asking.should_start_context is switcher
+    assert run.dynamic_context(cast(FrameType, SimpleNamespace(f_code=body.__code__))) == item.nodeid + "|call"
+    assert asking.should_start_context is None
+
+    run.pytest_runtest_call(cast(pytest.Function, item))
+    assert asking.should_start_context is switcher
+    run.pytest_runtest_makereport(
+        cast(pytest.Item, item), cast(Any, SimpleNamespace(when="setup")),
+    )
+    assert asking.should_start_context is switcher
+    run.pytest_runtest_makereport(
+        cast(pytest.Item, item), cast(Any, SimpleNamespace(when="call")),
+    )
+    assert asking.should_start_context is None
+
+
+def test_disjoint_temporary_fast_path_preserves_symlink_rename_git_and_read_boundaries(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    temporary = tmp_path / "temp"
+    root.mkdir()
+    temporary.mkdir()
+    admitted = root / "module.py"
+    admitted.write_text("VALUE = 1\n", encoding="utf-8")
+    unadmitted = root / "other.py"
+    unadmitted.write_text("VALUE = 2\n", encoding="utf-8")
+
+    run = UnitRun(Mock(), root, {"module.py": "a" * 64}, temporary)
+    run.active = True
+    assert run._temp_disjoint is True
+
+    bucket_a = temporary / "pytest" / "test_a0"
+    bucket_b = temporary / "pytest" / "test_b0"
+    sub_a = temporary / "tmp_sub_a"
+    run.audit("os.mkdir", (str(bucket_a), 0o777, -1))
+    run.audit("open", (str(bucket_a / "data.txt"), "w", 0))
+
+    with pytest.raises(UnitEvidenceError, match="Git storage"):
+        run.audit("open", (str(bucket_a / ".git" / "config"), "r", 0))
+    with pytest.raises(UnitEvidenceError, match="write outside"):
+        run.audit("open", (str(bucket_a / ".." / ".." / ".." / "escape.txt"), "w", 0))
+    with pytest.raises(UnitEvidenceError, match="unattributable Python bytecode"):
+        run.audit("open", (str(bucket_a / "bad.pyc"), "r", 0))
+
+    # Symlink in bucket_a or sub_a taints only that bucket, not unrelated buckets or global state.
+    run.audit("os.symlink", ("target", str(bucket_a / "link"), -1))
+    assert "pytest:test_a0" in run._symlink_buckets
+    assert "pytest:test_b0" not in run._symlink_buckets
+    assert run._global_temp_symlink is False
+
+    run.audit("os.symlink", ("target", str(sub_a / "link"), -1))
+    assert "sub:tmp_sub_a" in run._symlink_buckets
+    assert run._global_temp_symlink is False
+
+    # Renaming from a clean bucket does not taint destination or global state.
+    run.audit("os.rename", (str(bucket_b / "clean_src"), str(temporary / "pytest" / "test_c0" / "dst"), -1, -1))
+    assert "pytest:test_c0" not in run._symlink_buckets
+    assert run._global_temp_symlink is False
+
+    # Renaming from a symlinked bucket taints the destination bucket without flipping global state.
+    run.audit("os.rename", (str(bucket_a / "dir"), str(bucket_b / "moved"), -1, -1))
+    assert "pytest:test_b0" in run._symlink_buckets
+    assert run._global_temp_symlink is False
+
+    # Verified read-only root files cache after admission; writes and unadmitted reads stay refused.
+    run.audit("open", (str(admitted), "r", 0))
+    assert "module.py" in run.opened_files and "module.py" in run.opened_sources
+    assert str(admitted) in run._verified_root_reads
+    run.audit("open", (str(admitted), "r", 0))
+    with pytest.raises(UnitEvidenceError, match="write outside"):
+        run.audit("open", (str(admitted), "w", 0))
+    with pytest.raises(UnitEvidenceError, match="unadmitted source"):
+        run.audit("open", (str(unadmitted), "r", 0))
+
