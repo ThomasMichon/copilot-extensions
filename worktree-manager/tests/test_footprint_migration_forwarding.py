@@ -192,10 +192,13 @@ class ActivatingSteps(StagingSteps):
             services.snapshot(self.home, ["agent-worktrees"],
                               states.migration_dir(self.home, context.migration_id) / "launchers")
             for door in services.launcher_files(self.home, ["agent-worktrees"]):
+                door.unlink()
                 door.write_bytes(GENERIC)
             # Activation writes every launcher variant, recorded or not.
+            services.bin_dir(self.home).mkdir(parents=True, exist_ok=True)
             for name in ("agent-worktrees", "agent-worktrees.sh", "agent-worktrees.ps1",
                          "agent-worktrees.cmd"):
+                (services.bin_dir(self.home) / name).unlink(missing_ok=True)
                 (services.bin_dir(self.home) / name).write_bytes(GENERIC)
         return result
 
@@ -244,6 +247,69 @@ def test_an_applied_footprint_stays_rollbackable_through_its_front_doors(home: P
     folder = home / ".copilot-extensions" / "footprint-migration" / result["migrationId"]
     record = json.loads((folder / forwarding.FRONT_DOOR_RECORD).read_text(encoding="utf-8"))
     assert {Path(entry["backup"]).read_bytes() for entry in record["entries"]} == {GENERIC}
+
+
+def test_a_symlinked_front_door_rolls_back_through_its_recorded_target(home: Path) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    doors = _fence_aware_doors(home)
+    bin_dir = services.bin_dir(home)
+    (bin_dir / "agent-worktrees.sh").write_bytes(doors["agent-worktrees"])
+    (bin_dir / "agent-worktrees").unlink()
+    try:
+        os.symlink("agent-worktrees.sh", bin_dir / "agent-worktrees")
+    except OSError:
+        pytest.skip("symlinks are unavailable here")
+    applied = run(migration.apply, home, ActivatingSteps(home))
+    assert applied["outcome"] == "applied", applied
+    assert (bin_dir / "agent-worktrees.sh").read_bytes() == GENERIC
+
+    plan = migration.plan(home, ActivatingSteps(home))
+    assert not [r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware"], plan
+
+    fenced: list[bytes] = []
+
+    def enumerate_processes() -> list[processes.ProcessInfo]:
+        if follow.fence_active(home):
+            assert os.readlink(bin_dir / "agent-worktrees") == "agent-worktrees.sh"
+            fenced.append((bin_dir / "agent-worktrees").read_bytes())
+        return []
+
+    result = run(migration.rollback, home, ActivatingSteps(home), enumerator=enumerate_processes)
+
+    assert result["outcome"] == "rolled-back", result
+    assert fenced and all(data == doors["agent-worktrees"] for data in fenced)
+    assert _step(result, "front-doors")["result"]["removed"] == []
+
+
+def test_a_rollback_moves_aside_doors_activation_added_to_a_profile_without_any(
+    home: Path,
+) -> None:
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    applied = run(migration.apply, home, ActivatingSteps(home))
+    assert applied["outcome"] == "applied", applied
+    snapshot = services.read_snapshot(states.migration_dir(home, applied["migrationId"]) / "launchers")
+    assert snapshot is not None and snapshot["files"] == []
+
+    plan = migration.plan(home, ActivatingSteps(home))
+    assert not [r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware"], plan
+
+    activated = sorted(path.name for path in services.bin_dir(home).iterdir())
+    seen: list[list[str]] = []
+
+    def enumerate_processes() -> list[processes.ProcessInfo]:
+        if follow.fence_active(home):
+            seen.append(sorted(path.name for path in services.bin_dir(home).iterdir()))
+        return []
+
+    result = run(migration.rollback, home, ActivatingSteps(home), enumerator=enumerate_processes)
+
+    assert result["outcome"] == "rolled-back", result
+    assert seen and all(names == [] for names in seen)
+    assert sorted(_step(result, "front-doors")["result"]["removed"]) == activated
 
 
 def test_a_rollback_refuses_while_the_recorded_front_doors_ignore_the_fence(home: Path) -> None:

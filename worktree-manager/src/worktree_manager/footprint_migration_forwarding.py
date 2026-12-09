@@ -273,22 +273,44 @@ def _launchers(home: Path, migration_id: str) -> Path:
     return states.migration_dir(home, migration_id) / "launchers"
 
 
-def _recorded_front_doors(home: Path, applied_id: str) -> list[tuple[dict[str, Any], bytes]]:
-    """The applied migration's recorded AW front doors, with the bytes each runs."""
+def _bin_sibling(home: Path, link: str) -> str | None:
+    """The ``~/.local/bin`` name a launcher symlink targets, if it stays in that directory."""
+    directory = services.bin_dir(home)
+    target = Path(link) if Path(link).is_absolute() else directory / link
+    same = os.path.normcase(os.path.abspath(target.parent)) == os.path.normcase(
+        os.path.abspath(directory))
+    return target.name.casefold() if same else None
+
+
+def _recorded_front_doors(home: Path, applied_id: str) -> list[tuple[dict[str, Any], bytes]] | None:
+    """The applied migration's recorded AW front doors, with the bytes each runs.
+
+    ``None`` when the apply recorded no launcher snapshot at all; an empty list
+    when it recorded one without AW front doors. A door symlinked to a recorded
+    sibling (``agent-worktrees -> agent-worktrees.sh``) runs that sibling's
+    recorded bytes, since activation replaced the installed one; the sibling
+    comes first so it is published before the link that needs it.
+    """
     snapshot = _launchers(home, applied_id)
     record = services.read_snapshot(snapshot)
-    doors = []
-    for row in [] if record is None else record["files"]:
-        if str(row["name"]).casefold() not in _PUBLISHED:
-            continue
-        if "link" in row:
-            # A symlinked legacy door points into the legacy bin, which the
-            # migration never moves.
-            data = (services.bin_dir(home) / str(row["link"])).read_bytes()
-        else:
-            data = services._blob(snapshot, row)
-        doors.append((row, data))
-    return doors
+    if record is None:
+        return None
+    rows = {str(row["name"]).casefold(): row for row in record["files"]}
+    needed: dict[str, dict[str, Any]] = {}
+
+    def content(row: dict[str, Any], hops: int = 0) -> bytes:
+        if "link" not in row:
+            return services._blob(snapshot, row)
+        sibling = _bin_sibling(home, str(row["link"]))
+        if sibling is not None and sibling in rows and hops < len(rows):
+            needed[sibling] = rows[sibling]
+            return content(rows[sibling], hops + 1)
+        # Any other link points into the legacy bin, which the migration never moves.
+        return (services.bin_dir(home) / str(row["link"])).read_bytes()
+
+    doors = [(row, content(row)) for name, row in rows.items() if name in _PUBLISHED]
+    siblings = [(row, content(row)) for name, row in needed.items() if name not in _PUBLISHED]
+    return siblings + doors
 
 
 def front_door_refusals(home: Path, applied_id: str | None = None) -> list[dict[str, Any]]:
@@ -299,18 +321,21 @@ def front_door_refusals(home: Path, applied_id: str | None = None) -> list[dict[
     so those recorded doors are what it checks.
     """
     stale: list[str] = []
-    published: set[str] = set()
+    snapshot = False
     if applied_id is not None:
         try:
-            for row, data in _recorded_front_doors(home, applied_id):
+            doors = _recorded_front_doors(home, applied_id)
+            snapshot = doors is not None
+            for row, data in doors or ():
                 name = str(row["name"])
-                published.add(name.casefold())
-                if _PUBLISHED[name.casefold()] not in data:
+                if _PUBLISHED.get(name.casefold(), b"") not in data:
                     stale.append(str(services.bin_dir(home) / name))
         except (OSError, ValueError, KeyError) as error:
             stale = [f"{_launchers(home, applied_id)}: {type(error).__name__}: {error}"]
-    # With recorded doors, every installed variant is replaced or moved aside.
-    for name, marker in [] if published else FRONT_DOORS:
+            snapshot = True
+    # With a recorded snapshot, even an empty one, every installed variant is
+    # replaced or moved aside before the fence.
+    for name, marker in [] if snapshot else FRONT_DOORS:
         path = home / ".local" / "bin" / name
         try:
             data = path.read_bytes()
@@ -364,8 +389,10 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
         return entry
 
     doors = _recorded_front_doors(home, applied_id)
+    if doors is None:
+        return {"published": [], "removed": []}
     for row, data in doors:
-        if _PUBLISHED[str(row["name"]).casefold()] not in data:
+        if _PUBLISHED.get(str(row["name"]).casefold(), b"") not in data:
             raise ForwardingError("front-door-not-fence-aware", str(row["name"]))
     recorded = {str(row["name"]).casefold() for row, _data in doors}
     for row, data in doors:
@@ -378,14 +405,14 @@ def publish_front_doors(home: Path, migration_id: str, applied_id: str) -> dict[
                 pending.append((target, b"", row))
         elif previous != data or target.is_symlink():
             pending.append((target, data, row))
-    if not entries:
-        return {"published": []}
     for name in _ACTIVATED:
         target = services.bin_dir(home) / name
         if name.casefold() in recorded or not (target.is_symlink() or target.exists()):
             continue
         entries.append({**keep(name), "removed": True})
         removed.append(target)
+    if not entries:
+        return {"published": [], "removed": []}
     # Journaled before anything is replaced.
     record = {"schema": SCHEMA, "version": 1, "source": applied_id, "entries": entries}
     copying.write_json_private(folder / FRONT_DOOR_RECORD, record)
