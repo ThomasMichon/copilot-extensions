@@ -29,7 +29,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from agent_remote_driver.session_host.client import SessionHostClient
 
-from agent_bridge import hosted_transport_prepare
+from agent_bridge import hosted_transport_prepare, session_host_launch_custody
 from agent_bridge.connect import ConnectError, ConnectTracker
 from agent_bridge.db import Database
 from agent_bridge.hosted_cleanup_pending import HostedCleanupPendingError
@@ -39,6 +39,7 @@ from agent_bridge.session_manager import SessionManager
 from agent_bridge.transport import SpawnTarget
 
 _SID = "new"
+_REAL_REAP = session_host_launch_custody._reap_unindexed_local_launch
 
 
 class _Harness:
@@ -73,7 +74,13 @@ class _Harness:
         self.connect = AsyncMock(return_value=self.sock)
         self.open_streams = AsyncMock(return_value=self.streams)
         self.reap = AsyncMock(return_value=(True, False))
+        # The real reap never confirms a launch without creation pins.
         self.pinned = True
+
+        async def reap(spawned: Any) -> tuple[bool, bool]:
+            gone, interrupted = await self.reap(spawned)
+            return gone and self.pinned, interrupted
+
         self.result: dict[str, Any] = {}
         monkeypatch.setattr(SessionHostClient, "connect", self.connect)
         monkeypatch.setattr(
@@ -83,10 +90,7 @@ class _Harness:
             "agent_bridge.session_manager.AcpClient", MagicMock(return_value=self.client),
         )
         monkeypatch.setattr(
-            "agent_bridge.session_host_launch_custody._pinned", lambda _spawned: self.pinned,
-        )
-        monkeypatch.setattr(
-            "agent_bridge.session_host_launch_custody._reap_unindexed_local_launch", self.reap,
+            "agent_bridge.session_host_launch_custody._reap_unindexed_local_launch", reap,
         )
 
     async def connect_session(self, **options: Any) -> Any:
@@ -280,6 +284,29 @@ async def test_a_retained_unpinned_launch_stays_refused(harness: _Harness) -> No
             await harness.connect_session()
     assert harness.spawner.spawn.await_count == 1
     assert _SID in hosted_transport_prepare._UNSETTLED
+
+
+@pytest.mark.asyncio
+async def test_an_unpinned_host_whose_terminate_failed_is_retained(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4852924353: an opened socket and a failed TERMINATE confirm nothing."""
+    monkeypatch.setattr(
+        session_host_launch_custody, "_reap_unindexed_local_launch", _REAL_REAP,
+    )
+    harness.sock.attach.side_effect = OSError("attach failed")
+    harness.sock.terminate.side_effect = OSError("terminate failed")
+
+    with pytest.raises(ConnectError) as raised:
+        await harness.connect_session()
+
+    _assert_pending_connect_error(raised.value, OSError)
+    harness.sock.terminate.assert_awaited_once()
+    assert harness.result["host_process_removed"] is False
+    assert hosted_transport_prepare._UNSETTLED[_SID].spawned is harness.spawned
+    with pytest.raises(HostedCleanupPendingError):
+        await harness.connect_session()
+    assert harness.spawner.spawn.await_count == 1
 
 
 @pytest.mark.asyncio

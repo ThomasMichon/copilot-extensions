@@ -168,8 +168,6 @@ class _SessionHostLaunchCustodyMixin:
         if not hosted and not remote:
             confirmed, cut = await _reap_unindexed_local_launch(spawned)
             interrupted = interrupted or cut
-            if sock is None and not _pinned(spawned):
-                confirmed = False  # No TERMINATE was sent, and no pin can signal it.
         if remote:
             abort = getattr(spawner, "abort_spawned", None)
             if callable(abort):
@@ -371,18 +369,10 @@ class UnownedLaunch:
         if self.reaped is not None:
             return
         confirmed, interrupted = await _reap_unindexed_local_launch(self.spawned)
-        if confirmed and (self.sock is not None or _pinned(self.spawned)):
+        if confirmed:
             self.reaped = {"reaped": True}
         if interrupted:
             raise asyncio.CancelledError
-
-
-def _pinned(spawned: Any) -> bool:
-    """Whether ``spawned`` carries a creation pin its Host or child can be signalled by."""
-    from .session_host.pinned_host import pinned_identities
-
-    host_start, child_start, _ = pinned_identities(spawned)
-    return host_start is not None or child_start is not None
 
 
 async def _reap_unindexed_local_launch(spawned: Any) -> tuple[bool, bool]:
@@ -391,9 +381,11 @@ async def _reap_unindexed_local_launch(spawned: Any) -> tuple[bool, bool]:
     A ``TERMINATE`` over the socket reaps only the child: a Host outlives it
     and the closed front, and nothing indexed will ever reap it. Each process
     is signalled only by its creation pin (:func:`_kill_pinned`), as is the
-    process group a Host that leads one runs the child's tools in; a launch
-    with no pins is left to that ``TERMINATE``, as before. The kill holds a
-    cancellation until it returns, so the caller can finish and re-raise it.
+    process group a Host that leads one runs the child's tools in. A launch
+    with no pins gets only that ``TERMINATE`` (if its socket opened), which
+    can fail and never stops the Host, so it is never confirmed gone and its
+    holder stays retained. The kill holds a cancellation until it returns,
+    so the caller can finish and re-raise it.
     """
     from .session_host.pinned_host import pinned_identities
     from .session_host_launch_fence import _kill_pinned, off_loop_outcome
@@ -406,7 +398,7 @@ async def _reap_unindexed_local_launch(spawned: Any) -> tuple[bool, bool]:
         if pid and token is not None
     ]
     if not pins:
-        return True, False
+        return False, False
     work, interrupted = await off_loop_outcome(functools.partial(_kill_pinned, pins, group))
     gone = not work.cancelled() and work.exception() is None and bool(work.result())
     return gone, interrupted
