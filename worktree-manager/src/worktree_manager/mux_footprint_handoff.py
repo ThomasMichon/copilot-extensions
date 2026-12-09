@@ -639,7 +639,7 @@ def _is_target_daemon(pid: int, root: Path, *, timeout: float) -> bool:
     for token in tokens:
         if token.startswith("--root="):
             return _same(Path(token.split("=", 1)[1]).expanduser(), root)
-    return _same(default_root(), root)
+    return _same(default_root(follow=False), root)
 
 
 def _force_stop(target: dict[str, Any], root: Path, footprint: str, deadline: float) -> str:

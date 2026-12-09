@@ -1,6 +1,7 @@
 """Runtime readiness, resident lifecycle receipts and hook decision helpers."""
 from __future__ import annotations
 
+import atexit
 import json
 import hashlib
 import importlib.util
@@ -565,3 +566,276 @@ def session_launch_key(payload: dict[str, object]) -> str:
         ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(identity).hexdigest()
+
+
+# footprint-follow: 1
+# Mirrors worktree_manager.footprint_follow and resolve-runtime.{ps1,sh} for the
+# hook runtime root: after `worktree-manager footprint migrate` switches
+# footprints, a live session's hooks follow its selected application root.
+_FOLLOW_FENCE_BUDGET_S = 5.0
+_FOLLOW_FENCE_READS = 50
+_FOLLOW_FENCE_READ_PAUSE_S = 0.01
+_follow_fence_deadline: list[float] = []
+_follow_lease_fd: list[int] = []
+_follow_lease_held: list[tuple[int, str]] = []
+
+
+def _follow_selector(path: Path) -> str | None:
+    try:
+        raw = path.read_bytes()[:9]
+    except FileNotFoundError:
+        return "legacy"
+    except OSError:
+        return None
+    return next((word for word in ("new", "legacy")
+                 if raw in (word.encode(), f"{word}\n".encode(), f"{word}\r\n".encode())), None)
+
+
+def _follow_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return bool(ctypes.get_last_error() == 5)
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _follow_started() -> str:
+    """This process's start time in the migration census's units, or ``-``.
+
+    Windows: creation FILETIME ticks; Linux: ``/proc`` start time (stat field 22).
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            kernel.GetProcessTimes.restype = wintypes.BOOL
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *(ctypes.byref(t) for t in times)):
+                return "-"
+            return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+        if sys.platform.startswith("linux"):
+            text = Path("/proc/self/stat").read_text(encoding="utf-8", errors="replace")
+            return str(int(text[text.rindex(")") + 2:].split()[19]))
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    return "-"
+
+
+def _follow_lease(suite: Path) -> bool | None:
+    """Lease this process as a writer of ``suite``'s migrated roots; read the fence after.
+
+    A hook runs under a shared interpreter, so the migration's census cannot
+    tell from its image or command line that it writes a migrated root. The
+    lease (``footprint-writers/<pid>.<start>`` in the census's units) makes it a
+    holder the drain waits for until this process exits. Each suite (profile)
+    a process writes is leased separately, and the suite is created when
+    absent, since a migration may still create it. ``True`` when this call
+    took it, ``False`` when this process already holds it (it may be writing
+    the root it resolved earlier) and ``None`` when it cannot.
+    """
+    key = (os.getpid(), os.path.normcase(os.path.abspath(str(suite))))
+    if key in _follow_lease_held:
+        return False
+    path = suite / "footprint-writers" / f"{os.getpid()}.{_follow_started()}"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        if sys.platform == "win32":
+            # Held open for the process's life: deleted however it ends, never inherited.
+            _follow_lease_fd.append(os.open(path, flags | getattr(os, "O_TEMPORARY", 0), 0o600))
+        else:
+            os.close(os.open(path, flags, 0o600))
+    except FileExistsError:
+        return False if path.is_file() else None
+    except OSError:
+        return None
+    owner = os.getpid()
+    _follow_lease_held.append(key)
+    if sys.platform == "win32":
+        return True
+
+    def release() -> None:
+        # A forked child runs this too; only the leasing process removes it.
+        if os.getpid() == owner:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    atexit.register(release)
+    return True
+
+
+def _follow_fence(folder: Path) -> str | None:
+    """The copying migration's id while its fence holds this caller.
+
+    A fence being replaced can be briefly unreadable on Windows; one that stays
+    unreadable holds this caller (``?``) rather than reading as no fence.
+    """
+    for attempt in range(_FOLLOW_FENCE_READS):
+        try:
+            parts = (folder / "fence").read_text("ascii").split()
+            break
+        except (FileNotFoundError, NotADirectoryError, UnicodeError):
+            return None
+        except OSError:
+            if attempt + 1 >= _FOLLOW_FENCE_READS:
+                return "?"
+            time.sleep(_FOLLOW_FENCE_READ_PAUSE_S)
+    if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    if time.time() >= int(parts[1]) or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
+        return None
+    return parts[2] if _follow_alive(int(parts[0])) else None
+
+
+def _follow_same(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.normpath(str(left))) == os.path.normcase(os.path.normpath(str(right)))
+
+
+def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
+    """The selected footprint's runtime root, or ``None`` while a migration copies.
+
+    Only the legacy root (selector ``new``) or the application root (selector
+    ``legacy``, after a rollback) moves. The copy window's fence holds a hook
+    for at most a few seconds per process, well inside its own timeout; a
+    caller that cannot wait writes nothing rather than a side the copy read.
+    """
+    if os.environ.get("AGENT_RT_FOLLOW") == "0":
+        return runtime
+    suite = home / ".copilot-extensions"
+    folder = suite / "footprint-migration"
+    legacy, app = home / ".agent-worktrees", suite / "apps" / "agent-worktrees"
+    if not (_follow_same(runtime, legacy) or _follow_same(runtime, app)):
+        return runtime
+    # Leased before the fence is read, so a migration that fences after this
+    # resolution still drains this writer; one that cannot lease writes nothing.
+    leased = _follow_lease(suite)
+    if leased is None:
+        return None
+    if not folder.is_dir():
+        return runtime
+    fence = _follow_fence(folder)
+    if fence is not None:
+        if not leased:
+            # Already a writer: parking would excuse it from the drain.
+            return None
+        if not _follow_fence_deadline:
+            _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
+        # Registered so the migration's drain does not count this caller as a writer;
+        # bound to the migration and this process incarnation, never a reused PID.
+        waiter = folder / "fence-waiters" / str(os.getpid())
+        try:
+            waiter.parent.mkdir(parents=True, exist_ok=True)
+            waiter.write_text(f"{fence} {_follow_started()}\n", "ascii")
+        except OSError:
+            pass
+        try:
+            while _follow_fence(folder) is not None:
+                if time.monotonic() >= _follow_fence_deadline[0]:
+                    return None
+                time.sleep(0.25)
+        finally:
+            try:
+                waiter.unlink()
+            except OSError:
+                pass
+    if _follow_recovery(suite):
+        return None
+    selected = _follow_record(suite)
+    if selected is None:
+        return runtime
+    if selected[0] == "new" and _follow_same(runtime, legacy):
+        return app
+    if selected[0] == "legacy" and _follow_same(runtime, app):
+        return legacy
+    return runtime
+
+
+def _follow_recovery(suite: Path) -> bool:
+    """Whether a failed rollback holds writers: it left the selector unreadable.
+
+    The migration's fence ended with its process; this hold ends once the
+    selector is repaired (``footprint_follow.recovery_hold``).
+    """
+    if _follow_selector(suite / "install-footprint") is not None:
+        return False
+    try:
+        os.stat(suite / "footprint-migration" / "recovery")
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _follow_record(suite: Path) -> tuple[str, dict[str, object]] | None:
+    """The selector and the published follow record; the selector sets the direction."""
+    folder = suite / "footprint-migration"
+    selector = _follow_selector(suite / "install-footprint")
+    if selector is None:
+        return None
+    try:
+        record = json.loads((folder / "selected.json").read_text("utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("schema") != "copilot-extensions.footprint-follow":
+        return None
+    return selector, record
+
+
+def follow_project_path(home: Path, path: Path) -> Path | None:
+    """``path`` under a migrated project state root, on the selected footprint.
+
+    Project state roots (``~/.<project>``) move whole, so a tracking record
+    found under the outgoing root is read and stamped on the selected side.
+    ``None`` while a migration copies: the caller writes nothing. The writer
+    lease is taken before a migration is looked for, so a first migration that
+    fences after this lookup still drains the caller's later stamps.
+    """
+    suite = home / ".copilot-extensions"
+    if os.environ.get("AGENT_RT_FOLLOW") == "0":
+        return path
+    if follow_runtime_root(home, home / ".agent-worktrees") is None:
+        return None
+    selected = _follow_record(suite)
+    roots = selected[1].get("roots") if selected else None
+    if selected is None or not isinstance(roots, list):
+        return path
+    parts = Path(os.path.normpath(str(path))).parts
+    for root in roots:
+        if not isinstance(root, dict) or root.get("kind") != "project":
+            continue
+        legacy, new = root.get("legacy"), root.get("new")
+        if not isinstance(legacy, str) or not isinstance(new, str):
+            continue
+        source, moved = (legacy, new) if selected[0] == "new" else (new, legacy)
+        base = Path(os.path.normpath(source)).parts
+        if len(parts) <= len(base) or not _follow_same(Path(*parts[:len(base)]), Path(*base)):
+            continue
+        # A project root that is the suite root keeps the suite's own entries.
+        skip = root.get("skip") if selected[0] == "new" else None
+        if isinstance(skip, list) and parts[len(base)].casefold() in {str(n).casefold() for n in skip}:
+            continue
+        return Path(moved).joinpath(*parts[len(base):])
+    return path

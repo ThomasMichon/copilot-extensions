@@ -87,6 +87,28 @@ def _engine_override() -> list[str] | None:
     return shlex.split(raw, posix=os.name != "nt")
 
 
+def _follow_engine(argv: list[str]) -> list[str] | str:
+    """``argv``, or the selected footprint's engine when ``argv`` runs the unselected one.
+
+    A command of the footprint ``footprint migrate`` left unselected would write
+    the moved state through its own roots, so the selected root's runtime serves
+    instead. Returns a reason when that runtime is unavailable.
+    """
+    from .footprint_follow import selected_root
+
+    root = selected_root(Path(argv[0]))
+    if root is None:
+        return list(argv)
+    command = agent_plugin_runtime.resolve_root_command(root, ENGINE_BIN.replace("-", "_"))
+    if command is None:
+        return (f"{ENGINE_ARGV_ENV} runs a footprint that is no longer selected and {root} "
+                "has no complete runtime; restart this session")
+    module = command[-2:]
+    tail = next((argv[index + 2:] for index in range(len(argv) - 1)
+                 if argv[index:index + 2] == module), [])
+    return [*command, *tail]
+
+
 def _engine_argv_override() -> list[str] | None:
     """Return the provider-owned exact argv inherited from the launch seam."""
     raw = os.environ.get(ENGINE_ARGV_ENV)
@@ -102,10 +124,20 @@ def _engine_argv_override() -> list[str] | None:
         or any(not isinstance(part, str) or not part for part in parsed)
     ):
         raise EngineError(f"{ENGINE_ARGV_ENV} must be a non-empty JSON string array")
-    return list(parsed)
+    return _engine_argv_followed(parsed)
+
+
+def _engine_argv_followed(argv: list[str]) -> list[str]:
+    followed = _follow_engine(argv)
+    if isinstance(followed, str):
+        raise EngineError(followed)
+    return followed
 
 
 _INHERITED_ENGINE_COMMAND: list[str] | None = None
+# Why the inherited argv cannot follow a footprint migration: engine operations
+# report it rather than fall back to the unselected installation.
+_INHERITED_ENGINE_ERROR: str | None = None
 
 
 def inherited_engine_command() -> list[str] | None:
@@ -119,7 +151,8 @@ def accept_inherited_engine_command() -> str | None:
     Returns a warning when the inherited value was malformed. Recovery commands
     remain usable and the bad value is never inherited by descendants.
     """
-    global _INHERITED_ENGINE_COMMAND
+    global _INHERITED_ENGINE_COMMAND, _INHERITED_ENGINE_ERROR
+    _INHERITED_ENGINE_ERROR = None
     raw = os.environ.pop(ENGINE_ARGV_ENV, None)
     if raw is None:
         _INHERITED_ENGINE_COMMAND = None
@@ -136,8 +169,10 @@ def accept_inherited_engine_command() -> str | None:
     ):
         _INHERITED_ENGINE_COMMAND = None
         return f"{ENGINE_ARGV_ENV} must be a non-empty JSON string array"
-    _INHERITED_ENGINE_COMMAND = list(parsed)
-    return None
+    followed = _follow_engine(parsed)
+    _INHERITED_ENGINE_COMMAND = None if isinstance(followed, str) else followed
+    _INHERITED_ENGINE_ERROR = followed if isinstance(followed, str) else None
+    return _INHERITED_ENGINE_ERROR
 
 
 def installed_engine_command(environment: dict[str, str] | None = None) -> list[str] | None:
@@ -167,15 +202,25 @@ def engine_base_command() -> list[str] | None:
     Resolution order: the in-process override (demo/tests) → the explicit
     command override → the exact provider argv inherited from the
     agent-worktrees front door → the validated marker-selected provider runtime.
-    A same-named command found through PATH is never used.
+    A same-named command found through PATH is never used. Every engine
+    resolution first waits out a footprint migration's write fence, and the
+    inherited argv follows the selector the migration settled on.
     """
     if _ENGINE_CMD_OVERRIDE:
         return list(_ENGINE_CMD_OVERRIDE)
+    from .footprint_follow import FenceRefused, admit
+
+    try:
+        admit()
+    except FenceRefused as exc:
+        raise EngineError(str(exc)) from exc
     override = _engine_override()
     if override:
         return override
+    if _INHERITED_ENGINE_ERROR:
+        raise EngineError(_INHERITED_ENGINE_ERROR)
     if _INHERITED_ENGINE_COMMAND:
-        return list(_INHERITED_ENGINE_COMMAND)
+        return _engine_argv_followed(_INHERITED_ENGINE_COMMAND)
     inherited = _engine_argv_override()
     if inherited:
         return inherited

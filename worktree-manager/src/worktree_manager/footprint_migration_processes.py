@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -322,6 +322,14 @@ def _at(values: Iterable[str | None], patterns: Iterable[re.Pattern[str]]) -> bo
     return any(pattern.match(text) for pattern in patterns for text in texts)
 
 
+def _holds_lease(process: ProcessInfo, leases: Mapping[int, set[str]]) -> bool:
+    """Whether a writer lease names ``process``; an unknown start errs toward holding."""
+    starts = leases.get(process.pid)
+    if not starts:
+        return False
+    return "-" in starts or process.started is None or str(process.started) in starts
+
+
 def _manager_daemon(launch: _Launch | None) -> bool:
     return (
         launch is not None and launch.module == _MANAGER_MODULE
@@ -369,20 +377,31 @@ def census(
     roots: Iterable[Path], *, protected: Iterable[Path] = (), session_hosts: Iterable[Path] = (),
     manager_daemon_roots: Iterable[Path] = (), enumerator: Enumerator = enumerate_processes,
     self_pid: int | None = None, writers: Callable[[ProcessInfo], bool] | None = None,
+    hosted: Callable[[ProcessInfo], bool] | None = None,
+    waiting: Callable[[], Mapping[int, str]] | None = None,
+    leased: Callable[[], Iterable[tuple[int, str]]] | None = None,
 ) -> Census:
     """Processes whose image or command line is under ``roots``.
 
     ``writers`` names further state writers whose image and command line do not
     mention a root (a daemon launched from a shared interpreter, say); they are
-    judged by the same exclusions. This process and its descendants are
-    excluded, and so are ancestors that
+    judged by the same exclusions. ``leased`` names the process incarnations
+    (PID and start time, ``-`` for any) that leased themselves as writers
+    before reading the fence, such as hooks running payload scripts under a
+    shared interpreter; they are holders too. This process and its descendants
+    are excluded, and so are ancestors that
     only launch the migrate command. Other ancestors under a root, such as
     ``agent-worktrees run`` (which writes its owner record when its child
     exits), are holders reported in ``hosting``. Protected SSH carriers,
     terminal-multiplexer session hosts (they host sessions and write no
     migrated state) and the Manager's own mux daemon, which the switch step
     retires, are excluded too, judged by the program each process runs rather
-    than paths its arguments mention. Each exclusion is reported.
+    than paths its arguments mention. ``hosted`` names the launch chain of a
+    hosted Copilot session, which follows the move instead of draining, and
+    ``waiting`` the processes parked at the migration's write fence, by PID
+    with the start time each registered: a registration exempts only that
+    process incarnation, never a later process reusing its PID. Each
+    exclusion is reported.
     """
     patterns = [_root_pattern(root) for root in roots]
     carrier = [_root_pattern(root) for root in protected]
@@ -395,9 +414,14 @@ def census(
     holders: list[ProcessInfo] = []
     hosting: list[ProcessInfo] = []
     excluded: list[tuple[str, ProcessInfo]] = []
+    parked = waiting() if waiting is not None else {}
+    leases: dict[int, set[str]] = {}
+    for pid, start in leased() if leased is not None else ():
+        leases.setdefault(pid, set()).add(start)
     for process in processes:
         if not (
             _under(process.exe, patterns) or _under(process.cmdline, patterns)
+            or _holds_lease(process, leases)
             or (writers is not None and writers(process))
         ):
             continue
@@ -409,6 +433,10 @@ def census(
             reason = "migration-launcher"
         elif _at(program, carrier):
             reason = "protected-ssh-carrier"
+        elif hosted is not None and hosted(process):
+            reason = "hosted-session"
+        elif process.started is not None and parked.get(process.pid) == str(process.started):
+            reason = "fence-waiting"
         elif _at((process.exe,), hosts):
             reason = "session-host"
         elif _manager_daemon(launch) and _at(program, managers):
@@ -428,6 +456,9 @@ def drain(
     enumerator: Enumerator = enumerate_processes, interval: float = 0.5,
     sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
     writers: Callable[[ProcessInfo], bool] | None = None,
+    hosted: Callable[[ProcessInfo], bool] | None = None,
+    waiting: Callable[[], Mapping[int, str]] | None = None,
+    leased: Callable[[], Iterable[tuple[int, str]]] | None = None,
 ) -> Census:
     """Wait up to ``timeout`` seconds for every holder of ``roots`` to exit."""
     roots, protected = tuple(roots), tuple(protected)
@@ -437,6 +468,7 @@ def drain(
         result = census(
             roots, protected=protected, session_hosts=session_hosts,
             manager_daemon_roots=manager_daemon_roots, enumerator=enumerator, writers=writers,
+            hosted=hosted, waiting=waiting, leased=leased,
         )
         # An ancestor never exits while this process waits on it.
         if not result.holders or result.hosting or monotonic() >= deadline:

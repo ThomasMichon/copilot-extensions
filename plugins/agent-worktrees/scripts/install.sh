@@ -1196,9 +1196,13 @@ _versioned_activate_inner() {
     # prev undetected and unprotected.
     local prev=""
     local _saved_rt_root="${AGENT_RT_ROOT-}"
+    local _saved_rt_follow="${AGENT_RT_FOLLOW-}"
+    local _had_rt_follow="${AGENT_RT_FOLLOW+1}"
     local _resolver_src="$SCRIPT_DIR/resolve-runtime.sh"
     if [[ -f "$_resolver_src" ]]; then
         AGENT_RT_ROOT="$INSTALL_DIR"
+        # Probe this root's own slot, never a migrated footprint it follows.
+        AGENT_RT_FOLLOW=0
         # install.sh runs under `set -euo pipefail`; resolve-runtime.sh has
         # bare (non-&&/||-guarded) commands that can return non-zero on a
         # normal miss (e.g. an invalid marker), which would abort THIS script
@@ -1217,6 +1221,11 @@ _versioned_activate_inner() {
             AGENT_RT_ROOT="$_saved_rt_root"
         else
             unset AGENT_RT_ROOT
+        fi
+        if [[ -n "$_had_rt_follow" ]]; then
+            AGENT_RT_FOLLOW="$_saved_rt_follow"
+        else
+            unset AGENT_RT_FOLLOW
         fi
     fi
     _versioned_mark_complete || return $?
