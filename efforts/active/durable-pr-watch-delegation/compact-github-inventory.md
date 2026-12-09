@@ -5,7 +5,10 @@ Back to [Durable PR-Watch Delegation](README.md) and its
 
 **Status:** Reviewed in [#15890](https://github.com/ThomasMichon/copilot-extensions/pull/15890);
 native provider merged in [#15892](https://github.com/ThomasMichon/copilot-extensions/pull/15892);
-observer migration and runtime selection remain open.
+Core consumer merged in [#15895](https://github.com/ThomasMichon/copilot-extensions/pull/15895)
+and released through [#15900](https://github.com/ThomasMichon/copilot-extensions/pull/15900).
+One authorized adoption completed inventory within its original limits;
+L1 snapshot freshness remains open.
 **Tracking:** [#6007](https://github.com/ThomasMichon/copilot-extensions/issues/6007).
 This is an agent-recommended refinement of the existing observation lane,
 not a new population, credential owner or polling loop.
@@ -99,9 +102,9 @@ evidence, never complete PR snapshots or permission to expand enrollment.
 - [x] Review this proposal before implementation.
 - [x] Expand the native provider with the fixed query, typed result, strict
   optional selection and additive capability; retain existing callers.
-- [ ] Migrate the existing observer/configuration conditionally, including
+- [x] Migrate the existing observer/configuration conditionally, including
   shared durable query admission and independently selected scalar snapshots.
-- [ ] Qualify promoted release and authorized adoption separately: complete
+- [x] Qualify promoted release and authorized adoption separately: complete
   inventory within the original limits, then return to L1 snapshot freshness,
   slow-target fairness and restart evidence. Do not equate inventory capacity
   with refresh throughput.
@@ -173,3 +176,24 @@ refusal and a real native child. Service configuration passes 22 focused tests.
 All nine changed Python files pass whole-file strict Linux and Windows checking.
 Lint, documentation consistency and install-contract checks pass. These are
 source controls, not release, installed adoption or full-population evidence.
+
+### 2026-12-08 - Consumer merged
+
+PR [#15895](https://github.com/ThomasMichon/copilot-extensions/pull/15895)
+merged after current-head Copilot approval and required checks. Compact
+inventory reuses the existing account/API query admission while scalar and
+batch snapshots stay independently selectable.
+
+### 2026-12-09 - Released and adopted
+
+Normal promotion [#15900](https://github.com/ThomasMichon/copilot-extensions/pull/15900)
+released the provider and consumer. One explicitly authorized consumer
+deployment then selected the compact profile without raising its page, member,
+deadline or capture limits. Its first traversal completed in two pages, and
+accepted membership equaled the provider's open total of 82 PRs.
+
+Inventory completeness did not make snapshots fresh. Shortly after adoption,
+only 19 of 82 members had a snapshot younger than two hours, under scalar
+snapshots that spend about a dozen REST requests per PR. L1 therefore returns
+to batched snapshots and their
+[App-free check identity](native-github-snapshot-batches.md#proposed-app-free-check-identity).
