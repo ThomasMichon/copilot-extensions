@@ -203,7 +203,9 @@ class UnownedLaunch:
     in one of three ways:
 
     * indexed: the caller receives the launch, or its committed record is
-      reaped (a stop left unconfirmed keeps it as a ``retiring`` record);
+      reaped (a stop left unconfirmed keeps it as a ``retiring`` record; a
+      reap failing before that marker keeps its record-bound retirement
+      among the unsettled launches below);
     * reaped: an unindexed launch is stopped and seen to exit;
     * retained: an unindexed launch whose stop is not confirmed raises
       :class:`~.session_host.spawner.RemoteSpawnCleanupPendingError` (a
@@ -324,14 +326,27 @@ class UnownedLaunch:
         raise RemoteSpawnCleanupPendingError(message) from exc
 
     async def _reap_record(self) -> None:
-        """Reap the launch through its committed record; re-raise a cancellation once it ends."""
+        """Reap the launch through its committed record; re-raise a cancellation once it ends.
+
+        The reap is the record's fenced retirement
+        (:class:`~.hosted_relaunch.LocalRetirement`). One that ends before the
+        record's ``retiring`` marker took the stop over -- a registration
+        committed under a pending cancellation, so no caller received the
+        record, included -- leaves a live, non-retiring launch nothing else
+        holds, so that retirement stays in the session's unsettled launches
+        (:data:`~.hosted_transport_prepare._UNSETTLED`): the next launch
+        finishes it first and is refused while it cannot.
+        """
+        from . import hosted_transport_prepare
         from .committed_cleanup import run_owned, step_held
+        from .hosted_relaunch import LocalRetirement
 
         manager, sid = self.manager, self.session_id
+        retirement = LocalRetirement(self.record)
 
         async def abandon() -> None:
             try:
-                await manager._reap_launch(self.record, "session start abandoned")
+                await retirement.retire_once(manager, sid, "session start abandoned")
             finally:
                 # A cancellation landing in one close must not skip the next
                 # or the map removals.
@@ -343,7 +358,12 @@ class UnownedLaunch:
                 manager._forwards.pop(sid, None)
                 manager._relays.pop(sid, None)
 
-        if await run_owned(abandon, f"Abandoned Session Host start for {sid}"):
+        try:
+            interrupted = await run_owned(abandon, f"Abandoned Session Host start for {sid}")
+        finally:
+            if retirement.reaped is None:
+                hosted_transport_prepare._UNSETTLED[sid] = retirement
+        if interrupted:
             raise asyncio.CancelledError
 
     async def reap(self, manager: Any, session_id: str, reason: str) -> None:

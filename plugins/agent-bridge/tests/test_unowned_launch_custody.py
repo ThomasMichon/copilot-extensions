@@ -434,6 +434,88 @@ async def test_a_failure_after_registration_reaps_through_the_committed_record(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["cancelled", "failed"])
+async def test_a_reap_failing_before_the_retiring_marker_is_retained_on_the_record(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, how: str,
+) -> None:
+    """4852679310: a committed launch whose reap fails is not left without a holder.
+
+    ``cancelled``: the registration commits while a cancellation is pending,
+    so no caller ever receives the record. ``failed``: the caller's
+    bookkeeping fails after receiving it. Either way the record's reap
+    fails before its ``retiring`` marker, and the launch stays live.
+    """
+    from agent_bridge.session_host import index_writer
+
+    reap_launch = AsyncMock(side_effect=RuntimeError("index flush failed"))
+    monkeypatch.setattr(harness.manager, "_reap_launch", reap_launch)
+    options: dict[str, Any] = {}
+    real = index_writer.index_job_outcome
+    if how == "cancelled":
+        async def interrupted(job: Any) -> Any:
+            work, _ = await real(job)
+            return work, True  # Committed, with a cancellation held through it.
+
+        monkeypatch.setattr(index_writer, "index_job_outcome", interrupted)
+        expected: type[BaseException] = asyncio.CancelledError
+    else:
+        def fail(_record: Any) -> None:
+            raise RuntimeError("caller bookkeeping failed")
+
+        options["on_registered"] = fail
+        expected = RuntimeError
+
+    with pytest.raises(expected):
+        await harness.connect_session(**options)
+
+    record = harness.manager._host_index.get(_SID)
+    assert record is not None and reap_launch.await_count == 1
+    retained = hosted_transport_prepare._UNSETTLED[_SID]
+    assert retained.record is record and retained.reaped is None
+    harness.streams.aclose.assert_awaited_once()
+
+    # The next launch retries that record's retirement first, and is
+    # refused while it cannot finish.
+    with pytest.raises(HostedCleanupPendingError):
+        await harness.connect_session()
+    assert harness.spawner.spawn.await_count == 1
+    assert [call.args[0] for call in reap_launch.await_args_list] == [record, record]
+
+    reap_launch.side_effect = None
+    # The next registration commits without a cancellation.
+    monkeypatch.setattr(index_writer, "index_job_outcome", real)
+    await harness.connect_session()
+    assert reap_launch.await_count == 3 and harness.spawner.spawn.await_count == 2
+    assert _SID not in hosted_transport_prepare._UNSETTLED
+
+
+@pytest.mark.asyncio
+async def test_a_bridge_owned_relaunch_settles_a_retained_launch_first(
+    harness: _Harness,
+) -> None:
+    """4852679373: no process-owned agent starts beside a retained local Host.
+
+    Every process-owned resume, recreate and resync calls
+    ``_retire_before_owned_spawn`` before ``core.spawn``.
+    """
+    harness.connect.side_effect = OSError("connect failed")
+    harness.reap.return_value = (False, False)
+    with pytest.raises(RemoteSpawnCleanupPendingError):
+        await harness.connect_session()
+    session = SimpleNamespace(session_id=_SID, target=SpawnTarget(type="command", cwd="/w"))
+
+    with pytest.raises(HostedCleanupPendingError):
+        await harness.manager._retire_before_owned_spawn(session)
+    assert harness.reap.await_count == 2  # The retry of the retained stop.
+    assert _SID in hosted_transport_prepare._UNSETTLED
+
+    harness.reap.return_value = (True, False)
+    await harness.manager._retire_before_owned_spawn(session)
+    assert harness.reap.await_count == 3
+    assert _SID not in hosted_transport_prepare._UNSETTLED
+
+
+@pytest.mark.asyncio
 async def test_a_failed_remote_connection_setup_stops_the_far_side_host(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, permitted_provider_hosting: Any,
 ) -> None:

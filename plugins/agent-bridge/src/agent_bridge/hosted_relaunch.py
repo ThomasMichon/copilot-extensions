@@ -97,17 +97,19 @@ async def prepare_relaunch(
     return PreparedLaunch(target, hosted)
 
 
-class _LocalRetirement:
-    """Retire the one local launch a round registered, through the launch fence.
+class LocalRetirement:
+    """Retire one registered local launch through the launch fence.
 
+    The launch is a relaunch round's, or a start abandoned after its record
+    was committed (:class:`~.session_host_launch_custody.UnownedLaunch`).
     The record it holds pins that launch's identity and owner generation, so
     a launch another writer indexed for the session meanwhile -- another
     bridge's relaunch, or an adoption by another generation -- is refused as
     superseded and left alone. Like a command launch's custody, it reports
     :attr:`reaped` once nothing more is owed: the launch is retired, no longer
-    this round's, or its committed ``retiring`` marker holds the obligation.
-    ``None`` until then, so :func:`~.hosted_transport_prepare._settle_unsettled`
-    can keep and retry it.
+    the one registered, or its committed ``retiring`` marker holds the
+    obligation. ``None`` until then, so
+    :func:`~.hosted_transport_prepare._settle_unsettled` can keep and retry it.
     """
 
     def __init__(self, record: Any) -> None:
@@ -117,21 +119,27 @@ class _LocalRetirement:
     async def reap(self, manager: SessionManager, session_id: str, reason: str) -> None:
         if self.reaped is not None:
             return
-        if self.record is None:  # No index: nothing was registered to retire.
-            self.reaped = {"retired": False}
-            return
         session = manager._sessions.get(session_id)
         # As before any relaunch: a background reap of this session not under
         # the caller's launch lock is waited out first.
         await manager._await_hosted_reap(
             session_id, getattr(session, "_lifecycle_lock", None),
         )
+        await self.retire_once(manager, session_id, reason)
+
+    async def retire_once(self, manager: SessionManager, session_id: str, reason: str) -> None:
+        """One fenced retirement of the record; :attr:`reaped` once nothing is owed."""
+        if self.reaped is not None:
+            return
+        if self.record is None:  # No index: nothing was registered to retire.
+            self.reaped = {"retired": False}
+            return
         try:
             await manager._reap_launch(self.record, reason)
         except LaunchFencePendingError as exc:
             if exc.superseded:
-                log.info("Relaunched launch of session %s is no longer indexed as this "
-                         "round's (%s); leaving it to its owner", session_id, exc.reason)
+                log.info("The registered launch of session %s is no longer indexed "
+                         "(%s); leaving it to its owner", session_id, exc.reason)
                 self.reaped = {"retired": False, "superseded": exc.reason}
                 return
             if exc.signalled:  # The committed retiring marker now owns the stop.
@@ -152,11 +160,11 @@ class RelaunchRound:
 
     def __init__(self, manager: SessionManager) -> None:
         self.custody: HostedLaunchCustody = manager._hosted_launch_custody()
-        self.local: _LocalRetirement | None = None
+        self.local: LocalRetirement | None = None
         self.started: str | None = None
 
     def _registered(self, record: Any) -> None:
-        self.local = _LocalRetirement(record)
+        self.local = LocalRetirement(record)
         self.started = "local"
 
     async def stderr_tail(self) -> str:

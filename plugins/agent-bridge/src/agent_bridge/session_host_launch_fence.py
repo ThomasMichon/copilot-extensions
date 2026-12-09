@@ -790,7 +790,11 @@ class _SessionHostLaunchFenceMixin:
         bridge-owned child (``core.spawn``) -- runs only once no Session Host
         launch for the session remains: a client shutdown merely detaches
         from a Host, and a failed reattach keeps a live one indexed. Under the
-        caller's launch lock the record is admitted (:meth:`_admit_relaunch`),
+        caller's launch lock, a launch an earlier failure left unsettled
+        (:data:`~.hosted_transport_prepare._UNSETTLED`) is settled first --
+        refusing with :class:`~.hosted_cleanup_pending.HostedCleanupPendingError`
+        while its stop is unconfirmed -- then the record is admitted
+        (:meth:`_admit_relaunch`),
         then stopped and retired -- a local launch through
         :meth:`_reap_launch`. A remote one follows
         the same durable-intent order: its ``retiring`` marker is committed
@@ -805,6 +809,9 @@ class _SessionHostLaunchFenceMixin:
         to stop and is retired at once (as :meth:`_reap_host_record` does).
         """
         self = cast("SessionManager", self)
+        from .hosted_transport_prepare import _settle_unsettled
+
+        await _settle_unsettled(self, session.session_id)
         rec = await self._admit_relaunch(session)
         if rec is None:
             return
