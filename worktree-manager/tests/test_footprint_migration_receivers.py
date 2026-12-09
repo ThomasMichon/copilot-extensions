@@ -27,6 +27,7 @@ from _footprint_migration_fixtures import (
 )
 
 from worktree_manager import application_footprints
+from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_detach as detaching
 from worktree_manager import footprint_migration_processes as processes
@@ -771,6 +772,16 @@ def test_an_unreadable_selector_after_the_revert_holds_maintenance_and_services(
     assert held["marker"] in recovery and "agent-dispatch _ensure-coordinator" in recovery
     advice = detaching.summarize(result, None)["advice"]
     assert advice == [recovery]
+    # The fence ended with the migration; its recovery hold keeps writers pinned
+    # to either footprint out until the selector is repaired.
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    assert not follow.fence_active(home)
+    assert "recoveryHoldError" not in result
+    assert str(follow.recovery_path(home)) in recovery
+    with pytest.raises(follow.FenceRefused, match="selector unreadable"):
+        follow.admit(home, timeout=0)
+    write(path, "legacy\n")
+    follow.admit(home, timeout=0)
 
 
 def test_a_failed_state_comparison_after_the_unswitch_keeps_the_incoming_footprint(

@@ -316,10 +316,14 @@ function Send-PostToolReadDemand {
 }
 
 # Mirrors hook_runtime._follow_lease: leases this process as a writer of the
-# migrated roots (named in the migration census's units) before the fence is
-# read, so a migration that fences later still drains it. Held until exit.
+# suite's migrated roots (named in the migration census's units) before the
+# fence is read, so a migration that fences later still drains it. Each suite
+# is leased separately and created when absent; held until exit. $false when
+# no lease could be taken: the caller then writes nothing.
 function Enter-FootprintWriterLease([string]$Suite) {
-    if ($null -ne $script:FootprintWriterLease) { return }
+    if ($null -eq $script:FootprintWriterLeases) { $script:FootprintWriterLeases = @{} }
+    $key = [IO.Path]::GetFullPath($Suite).TrimEnd('\', '/').ToLowerInvariant()
+    if ($script:FootprintWriterLeases.ContainsKey($key)) { return $true }
     $process = [Diagnostics.Process]::GetCurrentProcess()
     $start = '-'
     try {
@@ -333,11 +337,12 @@ function Enter-FootprintWriterLease([string]$Suite) {
     $writers = [IO.Path]::Combine($Suite, 'footprint-writers')
     try {
         $null = [IO.Directory]::CreateDirectory($writers)
-        $script:FootprintWriterLease = [IO.FileStream]::new(
+        $script:FootprintWriterLeases[$key] = [IO.FileStream]::new(
             [IO.Path]::Combine($writers, "$($process.Id).$start"), [IO.FileMode]::CreateNew,
             [IO.FileAccess]::Write, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1,
             [IO.FileOptions]::DeleteOnClose)
-    } catch {}
+    } catch { return $false }
+    return $true
 }
 
 # footprint-follow: 1 -- mirrors resolve-runtime.ps1: after `worktree-manager
@@ -353,7 +358,7 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
     $isLegacy = [string]::Equals($Runtime.TrimEnd('\'), $legacy, $mode)
     $isApp = [string]::Equals($Runtime.TrimEnd('\'), $app, $mode)
     if (-not ($isLegacy -or $isApp)) { return $Runtime }
-    if ([IO.Directory]::Exists($suite)) { Enter-FootprintWriterLease $suite }
+    if (-not (Enter-FootprintWriterLease $suite)) { throw "footprint migration writer lease unavailable" }
     if (-not [IO.Directory]::Exists($folder)) { return $Runtime }
     # A fence being replaced can be briefly unreadable; one that stays unreadable holds this reader.
     $fence = $null
@@ -376,9 +381,14 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
     $selectorPath = [IO.Path]::Combine($suite, 'install-footprint')
     $selected = 'legacy'
     if ([IO.File]::Exists($selectorPath)) {
-        try { $raw = [IO.File]::ReadAllText($selectorPath) } catch { return $Runtime }
+        try { $raw = [IO.File]::ReadAllText($selectorPath) } catch { $raw = $null }
         $selected = @('new', 'legacy') | Where-Object { $raw -ceq $_ -or $raw -ceq "$_`n" -or $raw -ceq "$_`r`n" } | Select-Object -First 1
     }
+    # A failed rollback that left the selector unreadable holds writers until it is repaired.
+    if (-not $selected -and [IO.File]::Exists([IO.Path]::Combine($folder, 'recovery'))) {
+        throw "footprint migration recovery holds writers until the install-footprint selector is repaired"
+    }
+    if (-not $selected) { return $Runtime }
     # The selector alone sets the direction; the record says a migration published it.
     try {
         $record = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'selected.json')) | ConvertFrom-Json -ErrorAction Stop

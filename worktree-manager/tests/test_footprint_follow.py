@@ -251,8 +251,11 @@ def test_a_fence_heartbeat_extends_until_stopped_and_reports_a_lost_fence(
             while _expiry(home) < clock[0] + 29 and time.monotonic() < deadline:
                 time.sleep(0.005)
             assert follow.fence_active(home)
-        # Another migration's fence is never extended or replaced.
-        follow.raise_fence(home, "m-2", 5)
+        # Another migration's fence is never extended or replaced. Raise it
+        # between beats: one migration owns the maintenance record at a time, so
+        # only this test can race a beat already reading the old fence.
+        with heartbeat._lock:
+            follow.raise_fence(home, "m-2", 5)
         heartbeat.beat()
     finally:
         errors = heartbeat.stop()
@@ -352,7 +355,8 @@ def test_waiters_are_registered_while_waiting(home: Path) -> None:
         "from pathlib import Path\n"
         "sys.path.insert(0, sys.argv[2])\n"
         "from worktree_manager import footprint_follow as f\n"
-        "sys.exit(0 if f.wait_for_fence(Path(sys.argv[1]), timeout=20, interval=0.05) else 3)\n"
+        "sys.exit(0 if f.wait_for_fence(Path(sys.argv[1]), timeout=20, interval=0.05,\n"
+        "                               register=True) else 3)\n"
     )
     package_root = str(Path(follow.__file__).resolve().parents[1])
     waiter = subprocess.Popen(
@@ -382,6 +386,52 @@ def test_waiters_are_registered_while_waiting(home: Path) -> None:
             waiter.terminate()
             waiter.wait(timeout=30)
     assert follow.waiters(home) == {}
+
+
+def test_a_long_lived_process_waits_at_the_fence_unregistered(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An engine worker or Picker thread admitting a write while another thread
+    # still writes the outgoing footprint must stay a drain holder: only a
+    # fresh CLI process (admit_command) registers as an excused waiter.
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    follow.raise_fence(home, "m-1", 30)
+    refused: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            follow.admit(home, timeout=1.5)
+        except follow.FenceRefused as error:
+            refused.append(error)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            assert os.getpid() not in follow.waiters(home)
+            time.sleep(0.05)
+    finally:
+        thread.join(timeout=30)
+    assert refused and "m-1 is copying state" in str(refused[0])
+    assert follow.waiters(home) == {}
+
+
+def test_a_failed_recovery_holds_writers_until_the_selector_is_repaired(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(follow.FENCE_OWNER_ENV, raising=False)
+    selector = home / ".copilot-extensions" / "install-footprint"
+    follow.hold_recovery(home, "m-1")
+    # A readable selector never binds the hold (a leftover marker is inert).
+    follow.admit(home, timeout=0)
+    assert follow.recovery_hold(home) is None
+    write(selector, "newer\n")
+    assert follow.recovery_hold(home) == "m-1"
+    with pytest.raises(follow.FenceRefused, match="m-1 left the install-footprint selector"):
+        follow.admit(home, timeout=0)
+    write(selector, "legacy\n")
+    follow.admit(home, timeout=0)
 
 
 def test_leaked_waiter_registrations_are_cleared(home: Path) -> None:

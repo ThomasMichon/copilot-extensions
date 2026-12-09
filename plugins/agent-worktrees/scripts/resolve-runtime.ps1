@@ -149,6 +149,16 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
       }
     }
     $_awSelected = _Aw-FollowSelector (Join-Path $_awSuite 'install-footprint')
+    # A failed rollback that left the selector unreadable holds callers until it is repaired.
+    $_awRecovery = Join-Path $_awFollowDir 'recovery'
+    if (-not $_awSelected -and -not $_awFollowBlocked -and [IO.File]::Exists($_awRecovery)) {
+      $_awRecoveryId = '?'
+      try { $_awRecoveryId = ([IO.File]::ReadAllText($_awRecovery)).Trim() } catch {}
+      if (-not $_awRecoveryId) { $_awRecoveryId = '?' }
+      [Console]::Error.WriteLine("footprint migration $_awRecoveryId left the install-footprint selector unreadable; repair it before retrying")
+      $_awFollowBlocked = $true
+      $AwFenced = $_awRecoveryId
+    }
     if ($_awSelected -and (_Aw-FollowRecord $_awFollowDir)) {
       if ($_awSelected -ceq 'new' -and $_awIsLegacy) {
         $_awr = $_awAppRoot

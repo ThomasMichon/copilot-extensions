@@ -118,6 +118,16 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
       fi
     fi
     _aw_fsel=$(_aw_follow_selector)
+    # A failed rollback that left the selector unreadable holds callers until it is repaired.
+    if [ -z "$_aw_fsel" ] && [ "$_aw_follow_blocked" = 0 ] && [ -e "$_aw_fdir/recovery" ]; then
+      _aw_rid=""
+      { read -r _aw_rid; } < "$_aw_fdir/recovery" 2>/dev/null || true
+      _aw_rid=$(printf '%s' "$_aw_rid" | tr -d ' \t\r')
+      [ -n "$_aw_rid" ] || _aw_rid="?"
+      printf '%s\n' "footprint migration $_aw_rid left the install-footprint selector unreadable; repair it before retrying" >&2
+      _aw_follow_blocked=1
+      AW_FENCED="$_aw_rid"
+    fi
     if [ -n "$_aw_fsel" ] && _aw_follow_record; then
       if [ "$_aw_fsel" = new ] && [ "$_aw_side" = legacy ]; then
         _awr="$_aw_suite/apps/agent-worktrees"
@@ -375,7 +385,7 @@ if [ "${AGENT_RT_RESOLVE_TRACE_MODE:-}" = ready ] &&
 fi
 unset _awr _awv _awlkg _sub _slot _aw_environment _aw_source_present _aw_qualified_kind _aw_trace_source _aw_trace_version \
   _aw_trace_buffer _aw_follow_blocked _aw_home _aw_suite _aw_fdir _aw_side _aw_fence_id \
-  _aw_fence_wait _aw_fence_deadline _aw_fsel _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
+  _aw_fence_wait _aw_fence_deadline _aw_fsel _aw_rid _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
   _aw_bt_raw _aw_bt_plugin _aw_bt_extra _aw_bt_log_path _aw_bt_log_dir \
   _aw_bt_line _aw_bt_iso _aw_phase _aw_now_ms _aw_emitter \
   _aw_resolution_source _aw_result _aw_version _aw_dispatch_path \

@@ -148,6 +148,33 @@ def test_apply_stops_before_the_fence_without_a_follow_aware_source(home: Path) 
     assert "resume" in steps.calls and "switch" not in steps.calls
 
 
+def test_an_installed_front_door_that_predates_the_fence_blocks_the_migration(
+    home: Path,
+) -> None:
+    # An older front door takes a fenced resolver's empty result for a missing
+    # install and provisions or falls back to a PATH interpreter mid-copy.
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    front = home / ".local" / "bin"
+    front.mkdir(parents=True)
+    shipped = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "bin"
+    for name in ("agent-worktrees", "agent-worktrees.ps1"):
+        (front / name).write_bytes((shipped / name).read_bytes())
+    assert migration.plan(home, StagingSteps(home))["ready"] is True
+
+    (front / "agent-worktrees.ps1").write_bytes(
+        b"$AwPy = & resolve-runtime.ps1\r\nif (-not $AwPy) { install }\r\n")
+    plan = migration.plan(home, StagingSteps(home))
+    refusal = next(r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware")
+    assert refusal["paths"] == [str(front / "agent-worktrees.ps1")]
+    steps = StagingSteps(home)
+    result = run(migration.apply, home, steps)
+    assert result["outcome"] == "refused", result
+    assert _current(home) == OLD and steps.calls == ["preflight"]
+    assert not follow.fence_active(home)
+
+
 def test_a_reverted_switch_restores_the_original_resolvers(home: Path) -> None:
     legacy_profile(home)
     _legacy_resolvers(home)

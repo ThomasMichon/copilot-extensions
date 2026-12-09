@@ -391,15 +391,20 @@ makes those legacy entry points follow it instead:
   doors and the payload launcher exit 75 instead of provisioning or falling
   back to a `PATH` interpreter, and a managed session finds no interpreter
   for that call. A hook process takes a writer lease
-  (`<suite>/footprint-writers/<pid>.<start>`, removed when it exits) before
-  its first resolution reads the fence, so the drain counts a hook that
+  (`<suite>/footprint-writers/<pid>.<start>`, removed when it exits) for each
+  suite it writes, creating the suite when absent, before its first
+  resolution reads the fence, so the drain counts a hook that
   resolved a root just before the fence rose until it exits, whatever
-  interpreter runs it. Only that first resolution waits at the fence; a
+  interpreter runs it; a hook that cannot take its lease writes nothing.
+  Only that first resolution waits at the fence; a
   later one in the same process that finds it up writes nothing at once.
   Manager commands, engine operations and `source set`/`reset`
   wait at the fence the same way (up to 60 seconds) and then follow the
   move; a command still fenced exits 75 and an engine operation fails, both
-  with "copying state; retry once it finishes". The migration renews the
+  with "copying state; retry once it finishes". Only a fresh CLI process
+  registers as a fence waiter: a long-lived process (a Picker or engine whose
+  other threads may still be writing) waits unregistered and so remains a
+  drain holder. The migration renews the
   fence at least every 30 seconds while it copies, and refuses to switch
   (failing the apply and resuming the outgoing footprint) if the fence
   lapsed. From just before the switch until the migration ends, a
@@ -407,7 +412,15 @@ makes those legacy entry points follow it instead:
   holds through activation, verification and any compensating switch back
   however long they take (renewal failures are reported as
   `fenceRenewalErrors`). The fence also ends with the migration process,
-  and the migration's own lifecycle verbs are exempt.
+  and the migration's own lifecycle verbs are exempt. A migration that ends
+  with the selector unreadable (a failed compensating switch) leaves
+  `<suite>/footprint-migration/recovery`: resolvers, hooks and Manager
+  commands then write nothing until the selector is repaired, so callers
+  pinned to either footprint cannot diverge after the fence is gone.
+- **Front doors.** Plan, apply and rollback refuse
+  (`front-door-not-fence-aware`) while an installed `~/.local/bin`
+  agent-worktrees front door predates the fence, since it would take a held
+  resolver for a missing install; update agent-worktrees first.
 
 Because quiesce restarts services the invoking session may be using, run
 `--apply` and `--rollback` with `--detach`: the plan's checks run in the

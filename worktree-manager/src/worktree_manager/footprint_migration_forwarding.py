@@ -251,3 +251,32 @@ def problems(home: Path) -> list[dict[str, Any]]:
         for entry in report(home)
         if entry["present"] and not entry.get("followAware", False)
     ]
+
+
+# Installed CLI front doors and the marker that shows each honors a held
+# resolver (it exits 75 instead of provisioning or falling back to a PATH
+# python that would write the outgoing roots while the copy runs). The .cmd
+# front door runs the .ps1 beside it.
+FRONT_DOORS = (("agent-worktrees", b"AW_FENCED"), ("agent-worktrees.ps1", b"AwFenced"))
+
+
+def front_door_refusals(home: Path) -> list[dict[str, Any]]:
+    """Read-only: refuse while an installed front door would not honor the fence."""
+    stale: list[str] = []
+    for name, marker in FRONT_DOORS:
+        path = home / ".local" / "bin" / name
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            data = b""
+        if marker not in data:
+            stale.append(str(path))
+    if not stale:
+        return []
+    return [{
+        "step": "plan", "reason": "front-door-not-fence-aware", "paths": stale,
+        "advice": "update agent-worktrees so its installed front doors honor the "
+        "migration's write fence, then plan again",
+    }]

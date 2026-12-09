@@ -322,6 +322,45 @@ def test_a_fence_that_outlasts_the_wait_names_the_migration(host: str, home: Pat
     assert (python, fenced) == ("", "m-1")
 
 
+@pytest.mark.parametrize("host", _HOSTS)
+def test_a_failed_recovery_holds_the_resolver_until_the_selector_is_repaired(
+        host: str, home: Path) -> None:
+    # The migration's fence ended with it; a compensating switch that left the
+    # selector unreadable must not let callers pinned to either footprint diverge.
+    _publish(home, "new")
+    (home / ".copilot-extensions" / "footprint-migration" / "recovery").write_text(
+        "m-1\n", encoding="ascii")
+    python, fenced, _, _ = _fenced_resolve(host, home)
+    assert (_path(host, python), fenced) == (_python(_app(home), "2.0.0"), "")
+    selector = home / ".copilot-extensions" / "install-footprint"
+    selector.write_text("garbage\n", encoding="ascii")
+    python, fenced, err, _ = _fenced_resolve(host, home)
+    assert (python, fenced) == ("", "m-1")
+    assert "footprint migration m-1 left the install-footprint selector unreadable" in err
+    selector.write_text("legacy\n", encoding="ascii")
+    python, fenced, _, _ = _fenced_resolve(host, home)
+    assert (_path(host, python), fenced) == (_python(_legacy(home), "1.0.0"), "")
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_a_failed_recovery_holds_hook_writers_until_the_selector_is_repaired(home: Path) -> None:
+    runtime = _load("hook_runtime")
+    _publish(home, "new")
+    (home / ".copilot-extensions" / "footprint-migration" / "recovery").write_text(
+        "m-1\n", encoding="ascii")
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
+    selector = home / ".copilot-extensions" / "install-footprint"
+    selector.write_text("garbage\n", encoding="ascii")
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    assert runtime.follow_runtime_root(home, _app(home)) is None
+    if os.name == "nt":
+        assert _native_runtime(home).stdout.startswith("fenced: footprint migration recovery holds")
+    selector.write_text("legacy\n", encoding="ascii")
+    assert runtime.follow_runtime_root(home, _app(home)) == _legacy(home)
+    if os.name == "nt":
+        assert _native_runtime(home).stdout == str(_legacy(home))
+
+
 def _fenced_front_door(host: str, home: Path, tmp_path: Path, *,
                        provision: bool) -> tuple[subprocess.CompletedProcess[str], Path]:
     """Run a real CLI front door whose resolver is held past its wait."""
@@ -655,17 +694,39 @@ def test_a_hook_that_resolved_before_the_fence_stays_a_leased_writer(
 
 
 @pytest.mark.usefixtures("hook_env")
-def test_a_hook_that_cannot_lease_writes_nothing_while_fenced(
+def test_a_hook_that_cannot_lease_writes_nothing(
         home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Without its lease the drain cannot see this writer, fenced or not: a
+    # migration fencing after this resolution would copy past its writes.
     runtime = _load("hook_runtime")
     monkeypatch.setattr(runtime, "_FOLLOW_FENCE_BUDGET_S", 5.0)
     (home / ".copilot-extensions" / "footprint-writers").write_text("", encoding="ascii")
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
     _publish(home, "new")
-    assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
     _fence(home, os.getpid())
     started = time.monotonic()
     assert runtime.follow_runtime_root(home, _legacy(home)) is None
     assert time.monotonic() - started < 1
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_a_hook_leases_a_suite_that_does_not_exist_yet(home: Path) -> None:
+    runtime = _load("hook_runtime")
+    shutil.rmtree(home / ".copilot-extensions", ignore_errors=True)
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+    assert _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_a_hook_leases_each_profile_it_writes(home: Path, tmp_path: Path) -> None:
+    runtime = _load("hook_runtime")
+    other = tmp_path / "other-home"
+    (other / ".agent-worktrees").mkdir(parents=True)
+    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+    assert runtime.follow_runtime_root(other, _legacy(other)) == _legacy(other)
+    assert _leases(home) == [lease] and _leases(other) == [lease]
 
 
 def test_a_python_hook_lease_ends_with_its_process(home: Path) -> None:
@@ -732,6 +793,65 @@ def test_a_native_hook_leases_itself_until_it_exits(home: Path) -> None:
     assert len(names.split(",")) == 1 and names.startswith(f"{pid}."), names
     assert names.split(".")[1].isdigit()
     assert _leases(home) == []
+
+
+def _native_leases(*homes: Path) -> subprocess.CompletedProcess[str]:
+    """Resolve each home's root in one pwsh process; print the roots and its leases."""
+    executable = _executable("pwsh")
+    environ = {key: value for key, value in os.environ.items() if key.upper() not in {
+        "AGENT_RT_FOLLOW", "COPILOT_FOOTPRINT_FENCE_OWNER", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_HOME",
+    }}
+    environ["USERPROFILE"] = str(homes[0])
+    facts = str(_SCRIPTS / "hook-facts.ps1").replace("'", "''")
+    calls = []
+    for home in homes:
+        quoted = str(home).replace("'", "''")
+        legacy = str(_legacy(home)).replace("'", "''")
+        writers = str(home / ".copilot-extensions" / "footprint-writers").replace("'", "''")
+        calls.append(
+            f"try {{ $root = Get-FollowedWorktreesRuntime '{quoted}' '{legacy}' }} "
+            f"catch {{ $root = 'fenced: ' + $_ }}; "
+            f"$names = if ([IO.Directory]::Exists('{writers}')) {{ @([IO.Directory]::GetFiles('{writers}') | "
+            f"ForEach-Object {{ [IO.Path]::GetFileName($_) }}) -join ',' }} else {{ '' }}; "
+            f"[Console]::Out.WriteLine(\"$root|$PID|$names\")"
+        )
+    script = f". '{facts}'; " + "; ".join(calls)
+    return subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                          capture_output=True, text=True, env=environ, timeout=120,
+                          creationflags=_NO_WINDOW)
+
+
+def test_a_native_hook_leases_a_suite_that_does_not_exist_yet(home: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("the native post-tool reader is Windows-only")
+    shutil.rmtree(home / ".copilot-extensions", ignore_errors=True)
+    result = _native_leases(home)
+    root, pid, names = result.stdout.strip().split("|")
+    assert root == str(_legacy(home)), result.stderr
+    assert names.startswith(f"{pid}.") and "," not in names
+    assert _leases(home) == []
+
+
+def test_a_native_hook_that_cannot_lease_writes_nothing(home: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("the native post-tool reader is Windows-only")
+    (home / ".copilot-extensions" / "footprint-writers").write_text("", encoding="ascii")
+    assert _native_runtime(home).stdout.startswith("fenced: footprint migration writer lease unavailable")
+
+
+def test_a_native_hook_leases_each_profile_it_writes(home: Path, tmp_path: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("the native post-tool reader is Windows-only")
+    # The post-tool root follows AGENT_HOME while nudge state follows USERPROFILE.
+    other = tmp_path / "agent-home"
+    (other / ".agent-worktrees").mkdir(parents=True)
+    result = _native_leases(other, home, other)
+    lines = [line.split("|") for line in result.stdout.strip().splitlines()]
+    assert [line[0] for line in lines] == [str(_legacy(other)), str(_legacy(home)), str(_legacy(other))], (
+        result.stderr)
+    pid = lines[0][1]
+    assert lines[0][2].startswith(f"{pid}.") and lines[1][2] == lines[0][2] == lines[2][2]
+    assert _leases(home) == [] and _leases(other) == []
 
 
 # -- the Python post-tool fallback ---------------------------------------------------------

@@ -349,7 +349,7 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
         "revertible": applied["migrationId"] if applied else None,
         "forwarding": forwarding.report(home),
     }
-    refusals += steps.preflight(context)
+    refusals += forwarding.front_door_refusals(home) + steps.preflight(context)
     return report, refusals
 
 
@@ -423,6 +423,12 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
             renewal = context.heartbeat.stop()
             if renewal:
                 result["fenceRenewalErrors"] = renewal
+        if context.uncertain is not None:
+            # The fence ends with this process; this hold outlives it until repair.
+            try:
+                follow.hold_recovery(context.home, context.migration_id)
+            except OSError as error:
+                result["recoveryHoldError"] = f"{type(error).__name__}: {error}"
         try:
             follow.lower_fence(context.home, context.migration_id)
         except OSError as error:  # its owner exits soon, which also ends it
@@ -621,8 +627,9 @@ def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
     return (
         f"the footprint selector {selector_path(context.home)} could not be read after it "
         f"was reverted to '{side}', whose launchers are installed; services stay stopped "
-        f"and maintenance stays held. To recover: write '{side}' to that file, remove "
-        f"{maintenance.marker} and {maintenance.sidecar}, run 'worktree-manager mux-daemon "
+        f"and maintenance and state writers stay held. To recover: write '{side}' to that "
+        f"file, remove {maintenance.marker}, {maintenance.sidecar} and "
+        f"{follow.recovery_path(context.home)}, run 'worktree-manager mux-daemon "
         "ensure', then start "
         + (", ".join(starts) if starts else "nothing: no service was stopped")
     )

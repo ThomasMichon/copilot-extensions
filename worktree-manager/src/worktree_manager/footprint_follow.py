@@ -28,7 +28,14 @@ selector is settled:
     fence, so the drain does not count it as a holder. ``<start>`` is the
     writer's start time in the census's units (``-`` when unknown); a
     registration counts only for that migration and that process incarnation,
-    never for a later process that reuses the PID.
+    never for a later process that reuses the PID. Only a writer that has
+    written nothing yet and does nothing else while it waits registers (a
+    fresh CLI or hook process, never a long-lived one with other threads).
+``<suite>/footprint-migration/recovery``
+    ``<migration-id>``, left when a failed rollback could not read back the
+    selector it reverted. While it exists and the selector is not exactly
+    readable, every writer is refused, after the migration's process (and its
+    fence) ended; repairing the selector releases them.
 
 A hook resolves its state root from a payload script under a shared
 interpreter, so neither its image nor its command line names a migrated root.
@@ -387,6 +394,30 @@ def lower_fence(home: Path, migration_id: str) -> bool:
     return True
 
 
+def recovery_path(home: Path) -> Path:
+    return folder(home) / "recovery"
+
+
+def hold_recovery(home: Path, migration_id: str) -> None:
+    """Hold every writer while a failed rollback leaves the selector unreadable.
+
+    The fence ends with the migration's process; this hold outlives it and binds
+    only while the selector cannot be read, so repairing the selector ends it.
+    """
+    _write(recovery_path(home), f"{migration_id}\n".encode("ascii"))
+
+
+def recovery_hold(home: Path) -> str | None:
+    """The migration whose failed recovery holds writers, while the selector is unreadable."""
+    try:
+        held = recovery_path(home).read_text("ascii").strip() or "?"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, UnicodeError):
+        held = "?"
+    return held if _selector(home) is None else None
+
+
 def read_fence(home: Path) -> dict[str, Any] | None:
     """The fence, or ``None`` when there is none (or it is malformed).
 
@@ -545,10 +576,14 @@ def started_token(pid: int | None = None) -> str:
 
 
 def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
-                   interval: float = 0.25) -> bool:
-    """Wait, registered as a waiter, until no fence is active; ``False`` on timeout.
+                   interval: float = 0.25, *, register: bool = False) -> bool:
+    """Wait until no fence is active; ``False`` on timeout.
 
-    The fence's own migration (``FENCE_OWNER_ENV``) never waits for it.
+    ``register`` lists this process as a waiter, which excuses it from the
+    migration's drain; only a process that has written nothing yet and does
+    nothing else while it waits (a fresh CLI invocation) may register. A
+    long-lived process's other threads may still be writing. The fence's own
+    migration (``FENCE_OWNER_ENV``) never waits for it.
     """
     if not fence_active(home):
         return True
@@ -560,12 +595,13 @@ def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
         return True
     if os.environ.get(FENCE_OWNER_ENV) == fence["migrationId"]:
         return True
-    marker = folder(home) / "fence-waiters" / str(os.getpid())
-    try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{fence['migrationId']} {started_token()}\n", "ascii")
-    except OSError:
-        pass
+    marker = folder(home) / "fence-waiters" / str(os.getpid()) if register else None
+    if marker is not None:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{fence['migrationId']} {started_token()}\n", "ascii")
+        except OSError:
+            pass
     try:
         deadline = time.monotonic() + max(0.0, min(timeout, FENCE_WAIT_SECONDS))
         while fence_active(home):
@@ -574,23 +610,34 @@ def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
             time.sleep(interval)
         return True
     finally:
-        marker.unlink(missing_ok=True)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
 
 
 class FenceRefused(RuntimeError):
     """A write fence outlasted a writer's bounded wait; nothing was written."""
 
 
-def admit(home: Path | None = None, timeout: float | None = None) -> None:
+def admit(home: Path | None = None, timeout: float | None = None, *,
+          register: bool = False) -> None:
     """Hold a state writer at an active fence, then let it resolve its roots.
 
     Callers resolve roots only after this returns, so a writer held across the
     copy follows the selector the migration settled on. Raises
     :class:`FenceRefused` when the fence outlasts ``timeout`` (default
-    ``FENCE_WAIT_SECONDS``); the fence's own migration is never held.
+    ``FENCE_WAIT_SECONDS``); the fence's own migration is never held. Only
+    :func:`admit_command` registers its process as a waiter (see
+    :func:`wait_for_fence`). After a failed rollback left the selector
+    unreadable, writers are refused until it is repaired (:func:`recovery_hold`).
     """
     target = default_home() if home is None else home
-    if not wait_for_fence(target, FENCE_WAIT_SECONDS if timeout is None else timeout):
+    held = recovery_hold(target)
+    if held is not None:
+        raise FenceRefused(
+            f"footprint migration {held} left the install-footprint selector unreadable; "
+            "writers are held until it is repaired")
+    if not wait_for_fence(target, FENCE_WAIT_SECONDS if timeout is None else timeout,
+                          register=register):
         try:
             fence = read_fence(target) or {"migrationId": "?"}
         except OSError:
@@ -610,7 +657,7 @@ def admit_command(args: list[str], prog: str) -> int | None:
     if args and args[0] in ("footprint", "--version", "-V", "--help", "-h"):
         return None
     try:
-        admit()
+        admit(register=True)
     except FenceRefused as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
         return 75

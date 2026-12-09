@@ -577,7 +577,7 @@ _FOLLOW_FENCE_READS = 50
 _FOLLOW_FENCE_READ_PAUSE_S = 0.01
 _follow_fence_deadline: list[float] = []
 _follow_lease_fd: list[int] = []
-_follow_lease_held: list[int] = []
+_follow_lease_held: list[tuple[int, str]] = []
 
 
 def _follow_selector(path: Path) -> str | None:
@@ -642,20 +642,23 @@ def _follow_started() -> str:
 
 
 def _follow_lease(suite: Path) -> bool | None:
-    """Lease this process as a writer of the migrated roots; read the fence after.
+    """Lease this process as a writer of ``suite``'s migrated roots; read the fence after.
 
     A hook runs under a shared interpreter, so the migration's census cannot
     tell from its image or command line that it writes a migrated root. The
     lease (``footprint-writers/<pid>.<start>`` in the census's units) makes it a
-    holder the drain waits for until this process exits. ``True`` when this
-    call took it, ``False`` when this process already holds it (it may be
-    writing the root it resolved earlier) and ``None`` when it cannot.
+    holder the drain waits for until this process exits. Each suite (profile)
+    a process writes is leased separately, and the suite is created when
+    absent, since a migration may still create it. ``True`` when this call
+    took it, ``False`` when this process already holds it (it may be writing
+    the root it resolved earlier) and ``None`` when it cannot.
     """
-    if os.getpid() in _follow_lease_held:
+    key = (os.getpid(), os.path.normcase(os.path.abspath(str(suite))))
+    if key in _follow_lease_held:
         return False
     path = suite / "footprint-writers" / f"{os.getpid()}.{_follow_started()}"
     try:
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         if sys.platform == "win32":
             # Held open for the process's life: deleted however it ends, never inherited.
@@ -667,7 +670,7 @@ def _follow_lease(suite: Path) -> bool | None:
     except OSError:
         return None
     owner = os.getpid()
-    _follow_lease_held.append(owner)
+    _follow_lease_held.append(key)
     if sys.platform == "win32":
         return True
 
@@ -726,14 +729,16 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     if not (_follow_same(runtime, legacy) or _follow_same(runtime, app)):
         return runtime
     # Leased before the fence is read, so a migration that fences after this
-    # resolution still drains this writer (a bare profile needs no lease).
-    leased = _follow_lease(suite) if suite.is_dir() else True
+    # resolution still drains this writer; one that cannot lease writes nothing.
+    leased = _follow_lease(suite)
+    if leased is None:
+        return None
     if not folder.is_dir():
         return runtime
     fence = _follow_fence(folder)
     if fence is not None:
         if not leased:
-            # Already a writer (or unleased): parking would excuse it from the drain.
+            # Already a writer: parking would excuse it from the drain.
             return None
         if not _follow_fence_deadline:
             _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
@@ -755,6 +760,8 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
                 waiter.unlink()
             except OSError:
                 pass
+    if _follow_recovery(suite):
+        return None
     selected = _follow_record(suite)
     if selected is None:
         return runtime
@@ -763,6 +770,23 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     if selected[0] == "legacy" and _follow_same(runtime, app):
         return legacy
     return runtime
+
+
+def _follow_recovery(suite: Path) -> bool:
+    """Whether a failed rollback holds writers: it left the selector unreadable.
+
+    The migration's fence ended with its process; this hold ends once the
+    selector is repaired (``footprint_follow.recovery_hold``).
+    """
+    if _follow_selector(suite / "install-footprint") is not None:
+        return False
+    try:
+        os.stat(suite / "footprint-migration" / "recovery")
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _follow_record(suite: Path) -> tuple[str, dict[str, object]] | None:
