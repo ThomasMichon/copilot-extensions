@@ -4,8 +4,9 @@ A launch fence's ``apply`` takes a launch's forward and relay supervisors out
 of the manager's maps when its index transaction commits (a retirement, a
 detach, a stop). From then on nothing else will stop those handles: no map
 holds them and no indexed launch is left to drive a later cleanup. An index
-transaction runs on the index writer thread and holds a cancellation until
-it finishes (``run_index_job``), so a caller's deadline or a shutdown that
+transaction runs on the index writer thread and, once started, holds a
+cancellation until it finishes (``run_index_job``; one that has not started
+is withdrawn and commits nothing), so a caller's deadline or a shutdown that
 arrives meanwhile is re-raised right after the commit. These helpers make the
 owed teardown run anyway, before that cancellation propagates.
 

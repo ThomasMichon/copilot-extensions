@@ -458,7 +458,13 @@ Windows.
   (`process_lock`) queues this process's threads without polling, including
   the writers of two event loops in one process. Second, the store's file
   lease excludes other bridge processes and generations. Both waits share the
-  existing bound, and past it the transaction fails as busy, as before.
+  existing bound, and past it the transaction fails as busy, as before. For a
+  writer job that bound starts when the job is submitted, so time spent in
+  the writer's queue counts against it. A job whose bound passed while it was
+  queued is refused as busy before it takes a lock or creates anything, and a
+  job that starts late waits only for what remains. Every blocking wait inside
+  a job is timed against that one deadline: the process lock, the index lease,
+  and the ledger's process gate and lease.
 - **Jobs are data, not code.** An `IndexJob` names one of the index's own
   compare-and-set methods (`admit`, `fenced_launch`, `register`,
   `set_resume_flag`) with plain arguments. A `LedgerJob` names one ledger step
@@ -475,9 +481,12 @@ Windows.
   operation that returns an awaitable is refused. It never starts a subprocess
   or opens a network connection: with `AGENT_BRIDGE_STRICT_INDEX_IO=1`, an
   audit hook refuses either inside a critical section on any thread.
-- **Cancellation.** A caller's cancellation is held until its job finishes,
-  then re-raised. A caller holding a session's launch lock therefore never
-  releases it while its transaction may still commit.
+- **Cancellation.** A caller's cancellation withdraws a job that hasn't
+  started yet. The job then never runs, commits nothing and settles as a
+  refusal. A cancellation that arrives after the job started is held until the
+  job finishes, then re-raised. A caller holding a session's launch lock
+  therefore never releases it while its transaction may still commit, and its
+  wait is bounded by its own job's deadline, not by the jobs queued ahead.
 - **Reads.** The unlocked `refresh()` and `_load()` reads are unchanged. They
   take no lock and never wait: writes are atomic replaces, and a read that a
   mutation's publication overtook is discarded.
@@ -486,9 +495,10 @@ Windows.
   the writer is held for the exit grace.
 - **Shutdown.** Shutdown is a fence: once it returns, no job submitted before
   it is still running. Queued jobs that haven't started are cancelled and
-  reported to their callers, and the writer finishes its current transaction
-  and is joined. Until the join returns, the writer stays registered as
-  closing, and a job submitted meanwhile is refused in the same way rather
+  reported to their callers, and the writer finishes its current transaction,
+  whose deadline bounds its lock waits, and is joined. Until the join
+  returns, the writer stays registered as closing, and a job submitted
+  meanwhile is refused in the same way rather
   than starting a second writer. A job submitted after the join starts a
   fresh writer, which can't overlap the joined one. Jobs touch only the index
   and ledger files, never the bridge database, and a late Host registration or
@@ -879,7 +889,7 @@ Implementing R0 changed the characterization plan in two ways:
   that landed with its fix. R0 adds the checkpoint mechanism, and a later slice
   places a checkpoint where it needs to restate one.
 
-Implementing R1 changed 3.6 in three ways:
+Implementing R1 changed 3.6 in four ways:
 
 - **Named operations instead of a generic `Txn`.** Each job names one of the
   store's existing compare-and-set methods with plain arguments, so the
@@ -890,6 +900,12 @@ Implementing R1 changed 3.6 in three ways:
 - **The on-loop check warns in production and raises only in strict mode.**
   The test suite runs strict, so a new on-loop caller fails in CI, while
   existing call sites are listed until their family slices convert them.
+- **The lock bound starts at submission.** With every loop's transactions on
+  one serial writer, a job's wait in the queue would otherwise come before its
+  lock timeout even started, and a held cancellation would keep a caller's
+  deadline from bounding it. A job now carries its submission time: it is
+  refused once its bound has passed, waits only for what remains, and is
+  withdrawn if its caller is cancelled before it starts.
 
 ## 10. Decisions on the open questions
 

@@ -40,7 +40,9 @@ from single_instance_lease import AlreadyRunningError, SingleInstance
 
 from .session_host.index_writer import (
     LedgerJob,
+    acquire_by,
     critical_section,
+    lock_deadline,
     run_index_job,
     warn_if_on_loop,
 )
@@ -112,18 +114,24 @@ def _read(path: Path) -> dict[str, Any] | None:
 def _exclusive() -> Iterator[None]:
     """Hold the ledger across this process's threads and every bridge process.
 
-    Raises :class:`HostedLedgerBusyError` when another process keeps the lock
-    past the bound; callers treat that as pending. An async caller runs it
-    on the index writer (:func:`require_settled_async`).
+    Raises :class:`HostedLedgerBusyError` when another thread or process
+    keeps the lock past the bound; callers treat that as pending. The
+    process gate and the lease share that one bound, which for an index
+    writer job starts at its submission
+    (:func:`~.session_host.index_writer.lock_deadline`), so a job queued past
+    it is refused before it creates anything. An async caller runs it on the
+    index writer (:func:`require_settled_async`).
     """
     warn_if_on_loop("Hosted cleanup ledger")
-    with _LOCK:
+    deadline = lock_deadline(_LEASE_TIMEOUT_S)
+    if not acquire_by(_LOCK, deadline):
+        raise HostedLedgerBusyError()
+    try:
         directory = _directory()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lease = SingleInstance(
             directory, service="agent-bridge-hosted-cleanup-pending", lock_name=_LEASE_NAME,
         )
-        deadline = time.monotonic() + _LEASE_TIMEOUT_S
         while True:
             try:
                 lease.acquire()
@@ -137,6 +145,8 @@ def _exclusive() -> Iterator[None]:
                 yield
         finally:
             lease.release()
+    finally:
+        _LOCK.release()
 
 
 def _write(path: Path, entry: dict[str, Any]) -> None:

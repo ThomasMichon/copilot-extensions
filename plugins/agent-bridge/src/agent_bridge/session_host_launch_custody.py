@@ -89,8 +89,12 @@ class _SessionHostLaunchCustodyMixin:
     ) -> Any:
         """:meth:`_register_host_launch` with its index transaction on the index writer.
 
-        A cancellation is held until the launch is indexed and then re-raised,
-        so a spawned Host is never left running unindexed by this bridge.
+        For a hosted launch, whose custody reaps it when this raises. A
+        cancellation withdraws a registration that has not started (nothing
+        is indexed, so the custody reaps it as a launch that failed before
+        registration) and is otherwise held until the launch is indexed and
+        then re-raised, so the custody's reap finds the record. Either way a
+        spawned Host is never left running unindexed by this bridge.
         """
         from .session_host.index_writer import run_index_job
 
@@ -106,8 +110,9 @@ class _SessionHostLaunchCustodyMixin:
         """:meth:`_register_host_launch_off_loop` for a launch no owner holds but its caller.
 
         The caller receives the launch only once this returns. A cancellation
-        held through the index transaction means it never will, so the launch
-        is reaped first -- through the record if one committed (a stop left
+        means it never will: it withdraws a registration that has not started
+        or is held through one that has, and the launch is reaped first --
+        through the record if one committed (a stop left
         unconfirmed keeps it as a ``retiring`` obligation), otherwise like a
         failed start -- and only then is the cancellation re-raised. A failed
         registration indexes nothing that could reap the Host later, so it is

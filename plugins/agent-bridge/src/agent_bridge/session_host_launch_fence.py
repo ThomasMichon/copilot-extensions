@@ -369,8 +369,11 @@ class _SessionHostLaunchFenceMixin:
         refusal or settlement bookkeeping right after it, with no await
         between. ``apply`` thus runs just after the index lock is released
         rather than under it; the caller's launch lock still excludes every
-        other operation on the session's launch (module rule 1). A cancellation is held until the transaction finishes, its
-        outcome is settled exactly as without one (``apply`` runs if it
+        other operation on the session's launch (module rule 1). A
+        cancellation withdraws a transaction that has not started, which then
+        settles as a ``lock`` refusal (nothing committed); one arriving after
+        it started is held until it finishes. Either way the outcome is
+        settled exactly as without a cancellation (``apply`` runs if it
         committed), and only then is the cancellation re-raised.
         """
         self = cast("SessionManager", self)

@@ -15,23 +15,36 @@ processes and generations. Both waits share one bound; past it the
 transaction fails as busy, as before. The writer only keeps those waits off
 the loop.
 
+Deadline. A writer job's bound starts when it is submitted, not when it
+starts: its time queued behind earlier jobs counts against it
+(:func:`lock_deadline`), so every lock wait it takes -- the process lock,
+the store's lease -- gets only the remaining budget (:func:`acquire_by`), and
+a job whose bound passed while it was queued is refused at its first lock
+wait, before any side effect, with its store's own busy error. However many
+jobs queue behind a contended lease, each fails about one bound after its
+submission.
+
 A job is data, not code: an :class:`IndexJob` names one of the index's own
 compare-and-set methods with plain arguments, and a :class:`LedgerJob` one
 ledger step. Nothing that could capture loop-owned state -- a closure, a bound
 method, a partial -- may be passed, so the writer thread never touches a
 session, a client or a manager map; the caller settles the outcome on the
-loop. A cancellation is held until the job finishes (:func:`held_wait`), so a
-caller holding a session's launch lock never releases it while its
-transaction may still commit.
+loop. A cancelled caller withdraws a job that has not started (a
+``concurrent.futures`` cancellation succeeds only then, so the job never
+runs) and returns at once with a cancelled future. A job that has started is
+waited for (:func:`held_wait`), so a caller holding a session's launch lock
+never releases it while its transaction may still commit.
 
 Shutdown (:func:`shutdown_index_writer`) is a fence: once it returns, no job
 submitted before it returned is still running. It cancels the jobs that have
 not started and joins the running one; a job submitted while it joins is
-refused the same way. Each refused caller sees a cancelled future. After the
-join the loop has no writer, and a later job starts a fresh one, which cannot
-overlap the joined writer. Jobs touch only the index and ledger files, never
-the bridge database, and a late Host registration or retirement record is
-still worth committing for the next generation.
+refused the same way. Each refused caller sees a cancelled future. The join
+waits for at most the one running job, whose lock waits the deadline
+bounds. After the join the
+loop has no writer, and a later job starts a fresh one, which cannot overlap
+the joined writer. Jobs touch only the index and ledger files, never the
+bridge database, and a late Host registration or retirement record is still
+worth committing for the next generation.
 
 Purity. A transaction's critical section (:func:`critical_section`) does only
 its store's own read, compare-and-set and flush, plus bounded local
@@ -57,6 +70,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -65,9 +79,9 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 __all__ = [
-    "LEGACY_ON_LOOP", "IndexJob", "LedgerJob", "critical_section", "held_wait",
-    "index_job_outcome", "process_lock", "run_index_job", "shutdown_index_writer",
-    "warn_if_on_loop",
+    "LEGACY_ON_LOOP", "IndexJob", "LedgerJob", "acquire_by", "critical_section", "held_wait",
+    "index_job_outcome", "job_expired", "lock_deadline", "process_lock", "run_index_job",
+    "shutdown_index_writer", "warn_if_on_loop",
 ]
 
 log = logging.getLogger("agent-bridge")
@@ -97,6 +111,10 @@ _warned: set[str] = set()
 _process_locks: dict[str, threading.Lock] = {}
 _process_locks_guard = threading.Lock()
 _section = threading.local()
+# The running writer job's submission time (``time.monotonic()``).
+_submitted: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "index_writer_submitted", default=None,
+)
 _guard_installed = False
 # Audit events a critical section must never raise: a child process or a
 # network connection.
@@ -111,6 +129,27 @@ def process_lock(path: str | os.PathLike[str]) -> threading.Lock:
     key = os.path.normcase(os.path.abspath(os.fspath(path)))
     with _process_locks_guard:
         return _process_locks.setdefault(key, threading.Lock())
+
+
+def lock_deadline(timeout: float) -> float:
+    """When a store's lock waits must give up: ``timeout`` after this transaction began.
+
+    Inside a writer job that is its submission, so its time queued counts;
+    anywhere else it is now.
+    """
+    submitted = _submitted.get()
+    return (time.monotonic() if submitted is None else submitted) + timeout
+
+
+def job_expired(timeout: float) -> bool:
+    """Whether the running writer job's ``timeout`` passed before it took a lock."""
+    return time.monotonic() >= lock_deadline(timeout)
+
+
+def acquire_by(lock: threading.Lock, deadline: float) -> bool:
+    """Acquire ``lock`` before ``deadline`` (``time.monotonic()``); never once it passed."""
+    remaining = deadline - time.monotonic()
+    return remaining > 0 and lock.acquire(timeout=remaining)
 
 
 def _audit(event: str, _args: tuple[Any, ...]) -> None:
@@ -209,13 +248,24 @@ def _submit(
         return work
 
 
-async def _held(work: asyncio.Future[_T]) -> tuple[asyncio.Future[_T], bool]:
+async def _held(
+    work: asyncio.Future[_T], withdraw: Callable[[], object] | None = None,
+) -> tuple[asyncio.Future[_T], bool]:
+    """Wait for ``work`` through cancellations; whether one arrived.
+
+    On each cancellation ``withdraw`` (when given) cancels the underlying
+    job, which succeeds only before it starts; ``work`` then settles as
+    cancelled. A job that started is always waited for. ``work`` itself is
+    never cancelled: its wrapper would read as done while its thread runs.
+    """
     interrupted = False
     while not work.done():
         try:
             await asyncio.wait({work})
         except asyncio.CancelledError:
             interrupted = True
+            if withdraw is not None:
+                withdraw()
     return work, interrupted
 
 
@@ -235,8 +285,22 @@ async def held_wait(
     return await _held(_submit(asyncio.get_running_loop(), executor, fn))
 
 
-def _submit_job(loop: asyncio.AbstractEventLoop, job: IndexJob | LedgerJob) -> asyncio.Future[Any]:
-    """``job`` on ``loop``'s writer, or a cancelled future while that writer shuts down."""
+def _run_job(job: IndexJob | LedgerJob, submitted: float) -> Any:
+    token = _submitted.set(submitted)
+    try:
+        return job.run()
+    finally:
+        _submitted.reset(token)
+
+
+def _submit_job(
+    loop: asyncio.AbstractEventLoop, job: IndexJob | LedgerJob,
+) -> tuple[asyncio.Future[Any], Callable[[], object] | None]:
+    """``job`` on ``loop``'s writer and how to withdraw it before it starts.
+
+    A cancelled future, with nothing to withdraw, while that writer shuts down.
+    """
+    submitted = time.monotonic()
     with _writers_guard:
         writer = _writers.get(loop)
         if writer is None:
@@ -247,24 +311,36 @@ def _submit_job(loop: asyncio.AbstractEventLoop, job: IndexJob | LedgerJob) -> a
         if writer.closing:
             refused: asyncio.Future[Any] = loop.create_future()
             refused.cancel()
-            return refused
-        return _submit(loop, writer.executor, job.run)
+            return refused, None
+        try:
+            started = writer.executor.submit(
+                contextvars.copy_context().run, _run_job, job, submitted,
+            )
+        except RuntimeError as exc:
+            failed: asyncio.Future[Any] = loop.create_future()
+            failed.set_exception(exc)
+            return failed, None
+        return asyncio.wrap_future(started, loop=loop), started.cancel
 
 
 async def index_job_outcome(job: IndexJob | LedgerJob) -> tuple[asyncio.Future[Any], bool]:
     """``job`` on this loop's writer: its finished future and whether a cancellation was held.
 
-    The future is cancelled when the writer's shutdown refused the job.
+    The future is cancelled when the writer's shutdown refused the job, or
+    when a cancellation withdrew it before it started (the flag is then set).
     """
-    return await _held(_submit_job(asyncio.get_running_loop(), job))
+    work, withdraw = _submit_job(asyncio.get_running_loop(), job)
+    return await _held(work, withdraw)
 
 
 async def run_index_job(job: IndexJob | LedgerJob, what: str) -> Any:
     """``job`` on this loop's writer; its result, or its failure re-raised.
 
-    A cancellation is held until the job finishes and re-raised then (a
-    failure meanwhile is logged as ``what``). A job the writer's shutdown
-    refused (:func:`shutdown_index_writer`) raises :class:`RuntimeError`.
+    A cancellation withdraws a job that has not started and is re-raised at
+    once; one arriving after the job started is held until it finishes and
+    re-raised then (a failure meanwhile is logged as ``what``). A job the
+    writer's shutdown refused (:func:`shutdown_index_writer`) raises
+    :class:`RuntimeError`.
     """
     work, interrupted = await index_job_outcome(job)
     if interrupted:
@@ -279,11 +355,12 @@ async def run_index_job(job: IndexJob | LedgerJob, what: str) -> Any:
 def shutdown_index_writer(loop: asyncio.AbstractEventLoop) -> None:
     """Stop ``loop``'s writer: refuse new jobs, cancel unstarted ones, join its thread.
 
-    Blocking (the running job finishes first); call it off the loop. The
-    writer stays registered as closing until the join returns, so a job
-    submitted meanwhile is refused rather than starting a second writer. A
-    job submitted after it returns starts a fresh writer; if the join fails,
-    the writer stays closing and every later job is refused.
+    Blocking (the running job finishes first, within its deadline); call it
+    off the loop. The writer stays registered as closing until the join
+    returns, so a job submitted meanwhile is refused rather than starting a
+    second writer. A job submitted after it returns starts a fresh writer;
+    if the join fails, the writer stays closing and every later job is
+    refused.
     """
     with _writers_guard:
         writer = _writers.get(loop)

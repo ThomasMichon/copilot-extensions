@@ -42,7 +42,14 @@ from .host_inventory import (
     mesh_markers_disagree,
     strict_index_hosts,
 )
-from .index_writer import critical_section, process_lock, warn_if_on_loop
+from .index_writer import (
+    acquire_by,
+    critical_section,
+    job_expired,
+    lock_deadline,
+    process_lock,
+    warn_if_on_loop,
+)
 
 __all__ = [
     "ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "is_retiring",
@@ -389,22 +396,25 @@ class HostIndex(_IndexCache):
 
         This process's threads queue on :func:`.index_writer.process_lock`
         first; the native lease then excludes other processes. Both waits
-        share one bound. The lease wait sleep-polls, so an async caller
-        awaits the transaction on the index writer (:mod:`.index_writer`).
+        share one bound, which for a writer job starts at its submission
+        (:func:`.index_writer.lock_deadline`): a job whose bound passed while
+        it was queued is refused before it creates anything. The lease wait
+        sleep-polls, so an async caller awaits the transaction on the index
+        writer (:mod:`.index_writer`).
         """
         warn_if_on_loop("Session Host index")
-        if create_parent:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            from .host_inventory import plain_parents
-
-            plain_parents(self._path.absolute())
         lock_name = self._path.name + ".lock"
-        deadline = time.monotonic() + self._LOCK_TIMEOUT_S
+        deadline = lock_deadline(self._LOCK_TIMEOUT_S)
         gate = process_lock(self._path.parent / lock_name)
-        if not gate.acquire(timeout=self._LOCK_TIMEOUT_S):
+        if not acquire_by(gate, deadline):
             raise AlreadyRunningError(self._path.parent / lock_name, os.getpid())
         try:
+            if create_parent:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                from .host_inventory import plain_parents
+
+                plain_parents(self._path.absolute())
             lease = SingleInstance(
                 self._path.parent, service="agent-bridge-host-index", lock_name=lock_name,
             )
@@ -594,10 +604,14 @@ class HostIndex(_IndexCache):
         which may create the file. An absent root proves no launch: a fence
         expecting none seeds it as its creator (:meth:`provision_root`, root
         and empty index together) before taking the lock; any other fence on
-        an absent root is a ``read`` failure that creates nothing.
+        an absent root is a ``read`` failure that creates nothing. A writer
+        job whose lock bound passed while it was queued fails as ``lock``
+        before any of this.
         """
         if replacement is not None and replacement.session_id != session_id:
             raise ValueError("replacement record is for a different session")
+        if job_expired(self._LOCK_TIMEOUT_S):
+            raise HostIndexFenceError("lock")  # Before provisioning creates anything.
         with ExitStack() as stack:
             if not self._path.parent.exists():
                 if expected is not None:
