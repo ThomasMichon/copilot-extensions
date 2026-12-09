@@ -19,15 +19,11 @@ from agent_procutil.daemon_instances import admit_daemon_instance
 
 import asyncio
 import contextlib
-import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import secrets
-import socket
-import struct
-import sys
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -35,9 +31,11 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from ..session_preferences import MAX_RECEIPT_BYTES, validate_receipt
 
 from . import host_auth
+from . import host_shutdown
 from . import osutil
 from . import protocol as proto
 from .host_custody import boot_id, process_start_ticks
+from .host_peer import _peer_uid
 
 if TYPE_CHECKING:
     from agent_procutil.daemon_instances import DaemonInstanceGuard
@@ -46,7 +44,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent-bridge.session-host")
 
-# Indirection seam for the in-host child reap's tree-kill (dotfiles #911). Bound
+# Indirection seam for a v1 Host's in-host child reap tree-kill (dotfiles #911). Bound
 # to osutil.kill_pid; kept as a module attribute so tests can stub *only* the
 # in-host reap without touching the session-manager's own osutil.kill_pid reap.
 _tree_kill = osutil.kill_pid
@@ -104,7 +102,8 @@ class SessionHost:
                  on_child_exit: Callable[[int], None] | None = None,
                  preference_receipt: dict[str, Any] | None = None,
                  lifetime_policy: str = "legacy",
-                 v2_auth: host_auth.HostAuth | None = None) -> None:
+                 v2_auth: host_auth.HostAuth | None = None,
+                 drain_complete: Callable[[], None] | None = None) -> None:
         if lifetime_policy not in {"legacy", "acp", "cli"}:
             raise ValueError("Unsupported Session Host lifetime policy")
         if v2_auth is not None and (not isinstance(v2_auth, host_auth.HostAuth) or nonce):
@@ -137,6 +136,9 @@ class SessionHost:
         self._server: asyncio.base_events.Server | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._closing = False
+        # False once v2 shutdown starts: no new connections, but an attached
+        # front stays to receive copilot's final frames.
+        self._accepting = True
         self._lifecycle_lock = asyncio.Lock()
         self._instance_guard: DaemonInstanceGuard | None = None
         self._close_task: asyncio.Task[None] | None = None
@@ -198,8 +200,18 @@ class SessionHost:
         # is held as in flight and inspections report idle evidence unreliable.
         self._turn_tracking_reliable = True
         self._self_reap_task: asyncio.Task[None] | None = None
+        # v2 only: the single shutdown routine (design section 7.1).
+        self._shutdown = host_shutdown.Shutdown(
+            child, stop_accepting=self._stop_accepting,
+            terminate=self._terminate_child, drain_complete=drain_complete,
+        ) if v2_auth is not None else None
+        self._shutdown_watch: asyncio.Task[None] | None = None
 
     # -- introspection (tests / diagnostics) -------------------------------
+    @property
+    def v2(self) -> bool:
+        return self._shutdown is not None
+
     @property
     def max_seq(self) -> int:
         return self._max_seq
@@ -243,6 +255,14 @@ class SessionHost:
 
     # -- child reader ------------------------------------------------------
     async def _reader_loop(self) -> None:
+        if self._shutdown is None:
+            await self._forward_child()
+            return
+        # Shutdown is finished only once the final frames are relayed.
+        with self._shutdown.forwarding():
+            await self._forward_child()
+
+    async def _forward_child(self) -> None:
         stdout = self._child.stdout
         assert stdout is not None
         while True:
@@ -260,10 +280,17 @@ class SessionHost:
             if front is not None and not front.closed:
                 await self._flush_front(front)
         # child stdout closed -> child exiting
+        if self._shutdown is not None:
+            await self._shutdown.follow_exit(self._relay_exit)
+            return
         try:
-            self._child_exit = await self._child.wait()
+            code = await self._child.wait()
         except ProcessLookupError:
-            self._child_exit = -1
+            code = -1
+        await self._relay_exit(code)
+
+    async def _relay_exit(self, code: int) -> None:
+        self._child_exit = code
         self._child_done.set()
         if self._on_child_exit is not None:
             try:
@@ -278,7 +305,7 @@ class SessionHost:
 
     # -- frontend serving --------------------------------------------------
     def _accept_front(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self._closing:
+        if self._closing or not self._accepting:
             writer.close()
             return
         task = asyncio.create_task(self._run_front(reader, writer))
@@ -427,24 +454,32 @@ class SessionHost:
             log.warning("too many unauthenticated frontend connections; rejecting")
             writer.close()
             return
-        self._preauth += 1
-        try:
-            ident = host_auth.HostIdentity(
-                port=sockname[1] if isinstance(sockname, tuple) else 0,
-                host_pid=os.getpid(), host_start_ticks=self._v2_start_ticks,
-                boot_id=self._v2_boot_id, host_generation=self._inspection_generation,
-            )
-            purpose, last_acked = await asyncio.wait_for(
-                host_auth.serve_handshake(reader, writer, auth, ident),
-                host_auth.PREAUTH_DEADLINE_S,
-            )
-        except (TimeoutError, asyncio.TimeoutError, host_auth.HandshakeError,
-                proto.ProtocolError, OSError, ConnectionError, ValueError, TypeError):
-            log.warning("frontend failed the v2 handshake; rejecting")
-            writer.close()
-            return
-        finally:
-            self._preauth -= 1
+        shutdown = self._shutdown
+        assert shutdown is not None
+        # A connection that may still ask to terminate holds shutdown open.
+        with shutdown.hold():
+            self._preauth += 1
+            try:
+                ident = host_auth.HostIdentity(
+                    port=sockname[1] if isinstance(sockname, tuple) else 0,
+                    host_pid=os.getpid(), host_start_ticks=self._v2_start_ticks,
+                    boot_id=self._v2_boot_id, host_generation=self._inspection_generation,
+                )
+                session = await asyncio.wait_for(
+                    host_auth.serve_handshake_session(reader, writer, auth, ident),
+                    host_auth.PREAUTH_DEADLINE_S,
+                )
+            except (TimeoutError, asyncio.TimeoutError, host_auth.HandshakeError,
+                    proto.ProtocolError, OSError, ConnectionError, ValueError, TypeError):
+                log.warning("frontend failed the v2 handshake; rejecting")
+                writer.close()
+                return
+            finally:
+                self._preauth -= 1
+            if session.purpose == "terminate":
+                await shutdown.acknowledge(writer, session, auth)
+                return
+        purpose, last_acked = session.purpose, session.last_acked
         if purpose == "inspect":
             from .inspection import CONTRACT, encode
 
@@ -456,7 +491,7 @@ class SessionHost:
                     "boot_id": ident.boot_id, "port": ident.port,
                 }))
             return
-        if purpose == "attach" and last_acked is not None:
+        if purpose == "attach" and last_acked is not None and self._accepting:
             await self._admit_front(reader, writer, last_acked)
             return
         writer.close()
@@ -517,6 +552,10 @@ class SessionHost:
                     self._graceful_detach = True
                     break
                 elif mtype == proto.MsgType.TERMINATE:
+                    if self._shutdown is not None:
+                        # A v2 front stays for copilot's final frames.
+                        self._shutdown.start()
+                        continue
                     await self._terminate_child()
                     if self._lifetime_policy == "legacy":
                         break
@@ -665,20 +704,25 @@ class SessionHost:
         if self._lifetime_policy == "cli" and callable(terminate):
             await terminate()
             return
-        # Tree-kill, not just the copilot pid: copilot spawns MCP-bridge
+        # v1: tree-kill, not just the copilot pid: copilot spawns MCP-bridge
         # (agent_mcp) and sub-agent processes as descendants, and a bare
         # proc.kill() reaps only copilot and leaves that subtree orphaned to
         # accumulate as stale daemons (dotfiles #911). osutil.kill_pid collects
         # the whole tree (taskkill /T on Windows, /proc walk on POSIX). Called
         # via the module attribute so tests can stub it.
+        # v2 never takes that census: a descendant reaped after it is listed
+        # can have its PID reused before the signal. The subreaper drain
+        # kills the descendants instead, by the PIDs of the Host's own
+        # unreaped children, which cannot be reassigned.
         pid = self._child.pid
-        if pid:
+        if pid and self._shutdown is None:
             try:
                 _tree_kill(int(pid), force=True)
             except Exception:  # noqa: S110 -- reaping is best-effort
                 pass
-        # Also drive the asyncio transport so its returncode/bookkeeping settle
-        # (a no-op when the tree-kill above already reaped the child).
+        # Kill copilot through its retained process object, which polls the
+        # PID and skips the signal once copilot has exited or been reaped.
+        # This also settles the asyncio transport's returncode/bookkeeping.
         killer = getattr(proc, "kill", None)
         if callable(killer):
             try:
@@ -711,7 +755,8 @@ class SessionHost:
         """
         if self._lifetime_policy != "legacy":
             return
-        if self._closing or self._front is not None:
+        # Once v2 shutdown has started it owns the child.
+        if self._closing or not self._accepting or self._front is not None:
             return
         if not self.child_alive:
             return
@@ -808,7 +853,11 @@ class SessionHost:
         """
         log.info("Session host self-reaping (child pid=%s): %s",
                  self._child.pid, reason)
-        await self._terminate_child()
+        if self._shutdown is not None:
+            await self._shutdown.run()
+            await self._shutdown.finished.wait()
+        else:
+            await self._terminate_child()
         await self.close()
 
     # -- lifecycle ---------------------------------------------------------
@@ -837,6 +886,8 @@ class SessionHost:
                         start_serving=False,
                     )
                 self._reader_task = asyncio.create_task(self._reader_loop())
+                if self._shutdown is not None:
+                    self._shutdown_watch = asyncio.create_task(self._shutdown.watch())
                 await self._server.start_serving()
                 return int(self._server.sockets[0].getsockname()[1])
         except BaseException:
@@ -848,13 +899,36 @@ class SessionHost:
 
     async def serve_forever(self) -> None:
         assert self._server is not None
+        if self._shutdown is not None:
+            # Shutdown closes the server; serving ends when shutdown has.
+            await self._shutdown.finished.wait()
+            return
         async with self._server:
             await self._server.serve_forever()
 
     async def wait_child(self) -> None:
-        """Wait until final child frames and terminal liveness have been relayed."""
+        """Wait until final child frames and terminal liveness have been relayed.
+
+        A v2 Host instead waits until its shutdown has finished, including
+        every ``X`` it owes a ``terminate`` connection.
+        """
+        if self._shutdown is not None:
+            await self._shutdown.finished.wait()
+            return
         assert self._reader_task is not None
         await asyncio.shield(self._reader_task)
+
+    async def shutdown(self) -> tuple[str, int]:
+        """Run the v2 shutdown routine once; return ``(status, remaining)``."""
+        if self._shutdown is None:
+            raise RuntimeError("Only a v2 Session Host has the shutdown routine")
+        return await self._shutdown.run()
+
+    def _stop_accepting(self) -> None:
+        self._accepting = False
+        self._cancel_reap_timer()
+        if self._server is not None:
+            self._server.close()
 
     async def close(self) -> None:
         if self._close_task is None:
@@ -871,8 +945,12 @@ class SessionHost:
                 self._server.close()
             for writer in tuple(self._connections.values()):
                 writer.close()
-            tasks = set(self._connections)
-            tasks.update(task for task in (self._reader_task, self._self_reap_task) if task is not None)
+            tasks: set[asyncio.Future[Any]] = set(self._connections)
+            tasks.update(task for task in (
+                self._reader_task, self._self_reap_task, self._shutdown_watch,
+            ) if task is not None)
+            if self._shutdown is not None:
+                tasks.update(self._shutdown.cancel())
             if caller is not None and caller is self._self_reap_task:
                 tasks.discard(caller)
             for task in tasks:
@@ -884,71 +962,6 @@ class SessionHost:
             if self._instance_guard is not None:
                 self._instance_guard.close()
                 self._instance_guard = None
-
-
-_NETLINK_SOCK_DIAG = 4
-_SOCK_DIAG_BY_FAMILY = 20
-_NLM_F_REQUEST = 1
-_INET_DIAG_NOCOOKIE = 0xFFFFFFFF
-_NLMSG_HEADER = struct.Struct("=IHHII")
-_DIAG_REQUEST = struct.Struct("=BBBxI")
-_DIAG_SOCKID = struct.Struct(">HH16s16s")
-# nlmsghdr, then inet_diag_msg: 4 one-byte fields, the 48-byte socket id
-# (36 address bytes, interface, 8-byte cookie), expires/rqueue/wqueue, uid.
-_DIAG_UID_OFFSET = _NLMSG_HEADER.size + 4 + 48 + 12
-
-
-def _diag_address(address: Any) -> tuple[int, bytes, int]:
-    ip = ipaddress.ip_address(str(address[0]).split("%", 1)[0])
-    port = int(address[1])
-    if not 0 < port < 65536:
-        raise ValueError("port")
-    if isinstance(ip, ipaddress.IPv4Address):
-        return socket.AF_INET, ip.packed + bytes(12), port
-    return socket.AF_INET6, ip.packed, port
-
-
-def _peer_uid(sockname: Any, peername: Any) -> int | None:
-    """Linux: the uid owning the peer end of a TCP connection, else ``None``.
-
-    One exact ``inet_diag`` lookup of the peer socket's 4-tuple. The kernel
-    answers inside ``sendto``, in constant time, so an unauthenticated flood
-    cannot make the Host walk the socket table. Any failure returns ``None``
-    and the connection keeps only the normal pre-authentication bounds.
-    """
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        family, peer_ip, peer_port = _diag_address(peername)
-        own_family, own_ip, own_port = _diag_address(sockname)
-        if family != own_family:
-            return None
-        sockid = _DIAG_SOCKID.pack(peer_port, own_port, peer_ip, own_ip)
-        request = (
-            _DIAG_REQUEST.pack(family, socket.IPPROTO_TCP, 0, 0xFFFFFFFF)
-            + sockid
-            + struct.pack("=III", 0, _INET_DIAG_NOCOOKIE, _INET_DIAG_NOCOOKIE)
-        )
-        header = _NLMSG_HEADER.pack(
-            _NLMSG_HEADER.size + len(request), _SOCK_DIAG_BY_FAMILY, _NLM_F_REQUEST, 1, 0,
-        )
-        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_SOCK_DIAG) as diag:
-            diag.setblocking(False)
-            diag.sendto(header + request, (0, 0))
-            reply = diag.recv(512)
-        length, kind = struct.unpack_from("=IH", reply)
-        if (kind != _SOCK_DIAG_BY_FAMILY or length > len(reply)
-                or length < _DIAG_UID_OFFSET + 8):
-            return None
-        answered = reply[_NLMSG_HEADER.size + 4:_NLMSG_HEADER.size + 4 + _DIAG_SOCKID.size]
-        if reply[_NLMSG_HEADER.size] != family or answered != sockid:
-            return None
-        uid, inode = struct.unpack_from("=II", reply, _DIAG_UID_OFFSET)
-        # A peer that already closed is answered by a time-wait entry whose
-        # uid the kernel reports as 0 and whose inode is 0: no real owner.
-        return None if inode == 0 else int(uid)
-    except (AttributeError, OSError, TypeError, ValueError, IndexError, struct.error):
-        return None
 
 
 class _suppress_close:
