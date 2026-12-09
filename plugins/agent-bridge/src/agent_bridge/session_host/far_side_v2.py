@@ -106,6 +106,11 @@ def _str_match(value: object, pattern: re.Pattern[str]) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _str_in(value: object, allowed: frozenset[str]) -> bool:
+    """Whether ``value`` is one of ``allowed``; any non-string, hashable or not, is not."""
+    return isinstance(value, str) and value in allowed
+
+
 def _require(ok: bool, code: str = "bad-reply") -> None:
     if not ok:
         raise FarSideError(code)
@@ -283,7 +288,7 @@ def _reply(returncode: int, stdout: str | bytes, contract: str) -> dict[str, Any
         _require(
             set(value) == {"contract", "version", "error"}
             and _int_in(value["version"], VERSION, VERSION)
-            and value["error"] in REGISTRATION_ERRORS and returncode == _ERROR_EXIT
+            and _str_in(value["error"], REGISTRATION_ERRORS) and returncode == _ERROR_EXIT
         )
         raise FarSideRefusal(value["error"])
     _require(
@@ -381,7 +386,7 @@ def parse_fence(returncode: int, stdout: str | bytes) -> Fence:
     value = _reply(returncode, stdout, FENCE)
     _require(
         set(value) == {"contract", "version", "result", "instance"}
-        and value["result"] in FENCE_RESULTS
+        and _str_in(value["result"], FENCE_RESULTS)
     )
     instance = None if value["instance"] is None else parse_instance(value["instance"])
     # ``fenced`` is decided after an instance check in the same process.
@@ -464,7 +469,7 @@ def _launch_error(line: str) -> str | None:
     if (
         isinstance(value, dict) and set(value) == {"contract", "version", "error"}
         and value["contract"] == LAUNCH_ERROR and _int_in(value["version"], VERSION, VERSION)
-        and value["error"] in LAUNCH_ERRORS
+        and _str_in(value["error"], LAUNCH_ERRORS)
     ):
         return str(value["error"])
     return None

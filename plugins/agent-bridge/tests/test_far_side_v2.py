@@ -188,6 +188,9 @@ def test_a_registration_error_is_a_refusal_with_its_code(code: str) -> None:
     (0, {"contract": fs.REGISTRATION_ERROR, "version": 2, "error": "bad-session"}),
     (2, {"contract": fs.REGISTRATION_ERROR, "version": 2, "error": "bad-session", "x": 1}),
     (2, {"contract": fs.REGISTRATION_ERROR, "version": 1, "error": "bad-session"}),
+    (2, {"contract": fs.REGISTRATION_ERROR, "version": 2, "error": ["bad-session"]}),
+    (2, {"contract": fs.REGISTRATION_ERROR, "version": 2, "error": {"code": "bad-session"}}),
+    (2, {"contract": fs.REGISTRATION_ERROR, "version": 2, "error": None}),
 ])
 def test_an_unrecognised_refusal_is_a_bad_reply(returncode: int, value: dict[str, Any]) -> None:
     with pytest.raises(fs.FarSideError) as caught:
@@ -238,8 +241,10 @@ def test_a_malformed_listing_is_refused(changes: dict[str, Any]) -> None:
     ("claimed", None, True),
     ("fenced", None, False),
     ("maybe", _instance(), False),
+    (["fenced"], _instance(), False),
+    ({"result": "fenced"}, _instance(), False),
 ])
-def test_fence_results(result: str, instance: dict[str, Any] | None, ok: bool) -> None:
+def test_fence_results(result: Any, instance: dict[str, Any] | None, ok: bool) -> None:
     stdout = _line({"contract": fs.FENCE, "version": 2, "result": result, "instance": instance})
     if ok:
         assert fs.parse_fence(0, stdout) == fs.Fence(result=result, instance=instance)
@@ -317,6 +322,12 @@ def test_a_launch_error_counts_only_when_the_exit_code_agrees(
 ) -> None:
     stdout = "motd\n" + _launch_error(code) + "\ntrailing noise\n"
     assert _launch(returncode, stdout) == fs.LaunchFailure(code=expected, returncode=returncode)
+
+
+@pytest.mark.parametrize("code", [["fenced"], {"error": "fenced"}, None, 3])
+def test_a_launch_error_of_the_wrong_type_is_unknown(code: object) -> None:
+    stdout = _line({"contract": fs.LAUNCH_ERROR, "version": 2, "error": code})
+    assert _launch(3, stdout) == fs.LaunchFailure(code="unknown", returncode=3)
 
 
 def test_an_oversized_launch_error_line_is_unknown() -> None:

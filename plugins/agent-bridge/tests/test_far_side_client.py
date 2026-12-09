@@ -25,6 +25,7 @@ from agent_remote_driver.session_host import host_auth, inspection
 from agent_remote_driver.session_host import protocol as proto
 from agent_remote_driver.session_host.host import SessionHost
 from agent_remote_driver.session_host.host_custody import boot_id, process_start_ticks
+from agent_remote_driver.session_preferences import MAX_RECEIPT_BYTES
 
 from agent_bridge.session_host import far_side_client as client
 from agent_bridge.session_host import far_side_v2 as fs
@@ -221,6 +222,29 @@ async def test_open_attach_admits_the_front_and_replays_after_the_cursor() -> No
             seq, data = await asyncio.wait_for(frames.__anext__(), 5)
             assert (seq, data.rstrip(b"\n")) == (2, b'{"id":2}')
             assert "client" not in repr(attachment)
+        finally:
+            await attachment.client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", [
+    # A malformed optional receipt of the wrong JSON type is dropped, not fatal.
+    {"version": 1, "child_pid": 4242, "status": []},
+    {"version": 1, "child_pid": 4242, "status": {"unsupported": True}},
+    # The largest HELLO the Host sends: a receipt of exactly MAX_RECEIPT_BYTES.
+    {"pad": "x" * (MAX_RECEIPT_BYTES - len(json.dumps({"pad": ""})))},
+])
+async def test_open_attach_tolerates_any_receipt_the_host_can_send(
+    receipt: dict[str, Any],
+) -> None:
+    async with _host() as (host, port):
+        host._preference_receipt = receipt  # as sent, bypassing the Host's own check
+        attachment = await client.open_attach(
+            _LOOPBACK, port, _auth(), _expected(port), last_acked=0,
+        )
+        try:
+            assert attachment.hello.child_pid == 4242
+            assert attachment.hello.preference_receipt is None
         finally:
             await attachment.client.close()
 

@@ -190,7 +190,9 @@ def _parse_hello(payload: bytes) -> Hello:
     child_pid = proto.unpack_u64(payload[8:16])
     receipt = None
     if 16 < len(payload) <= 16 + MAX_RECEIPT_BYTES:
-        with contextlib.suppress(ValueError, UnicodeError):
+        # An optional receipt that fails validation in any way, including a field
+        # of the wrong JSON type, is dropped rather than failing the attach.
+        with contextlib.suppress(ValueError, TypeError, UnicodeError):
             receipt = validate_receipt(strict_loads(payload[16:]), child_pid)
     return Hello(
         max_seq=proto.unpack_u64(payload[:8]), child_pid=child_pid,
@@ -212,7 +214,8 @@ async def open_attach(
         generation = await host_auth.client_handshake(
             reader, writer, auth, expected, purpose="attach", last_acked=last_acked,
         )
-        message = await proto.read_message(reader, max_bytes=16 + MAX_RECEIPT_BYTES)
+        # The frame length counts the type byte as well as the HELLO payload.
+        message = await proto.read_message(reader, max_bytes=1 + 16 + MAX_RECEIPT_BYTES)
         if message is None:
             raise FarSideError("refused")
         _require(message[0] is proto.MsgType.HELLO, "invalid")
