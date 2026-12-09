@@ -58,6 +58,7 @@ from agent_remote_driver.session_host.child_io import (
 from . import hosted_cleanup_pending
 from .session_host.local_spawner import LocalSpawner
 from .session_host.pinned_host import pinned_identities
+from .session_host.spawner import LaunchInterrupted
 
 if TYPE_CHECKING:
     from .session_host.spawner import SpawnedHost
@@ -572,7 +573,8 @@ class HostedLaunchCustody(LocalSpawner):
 
     A failed or cancelled start must not orphan the Host and its transport
     child, including a Host whose launch finished after the caller was
-    cancelled (the launch is shielded until its result is retained);
+    cancelled (:meth:`LocalSpawner.spawn` holds the cancellation until the
+    launch ends and hands this custody the Host it started);
     :meth:`reap` retires exactly the launch this spawner started, by the
     identities pinned when it was created.
     """
@@ -615,21 +617,13 @@ class HostedLaunchCustody(LocalSpawner):
             # from its own working directory, not this frontend's.
             kwargs["cwd"] = os.path.abspath(kwargs["cwd"])
         kwargs["env"] = env
-        launch = asyncio.ensure_future(super().spawn(child_argv, **kwargs))
-        cancelled = False
-        while not launch.done():
-            try:
-                await asyncio.shield(launch)
-            except asyncio.CancelledError:
-                # Ours unless the launch itself was cancelled: keep waiting
-                # (through any number of cancellations) until it is retained.
-                cancelled = cancelled or not launch.cancelled()
-            except BaseException:
-                pass  # The launch's own failure, raised below.
-        spawned = launch.result()
+        try:
+            # Held through any cancellation, a direct one of this task too.
+            spawned = await super().spawn(child_argv, **kwargs)
+        except LaunchInterrupted as interrupted:
+            self.spawned = interrupted.spawned
+            raise
         self.spawned = spawned
-        if cancelled:
-            raise asyncio.CancelledError
         return spawned
 
     def launch_identity(self, spawned: Any) -> dict[str, Any]:

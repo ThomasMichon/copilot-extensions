@@ -274,3 +274,17 @@ def _strict_session_writes(monkeypatch: pytest.MonkeyPatch) -> None:
     worker thread or a loop-less caller fails here.
     """
     monkeypatch.setenv("AGENT_BRIDGE_STRICT_SESSION_WRITES", "1")
+
+
+@pytest.fixture(autouse=True)
+def _no_unsettled_launches() -> Iterator[None]:
+    """Start and end every test with no retained failed launch.
+
+    A launch whose cleanup is not confirmed stays in this process-wide map
+    and refuses its session's next launch; session ids repeat across tests.
+    """
+    from agent_bridge import hosted_transport_prepare
+
+    hosted_transport_prepare._UNSETTLED.clear()
+    yield
+    hosted_transport_prepare._UNSETTLED.clear()

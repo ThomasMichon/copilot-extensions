@@ -24,6 +24,7 @@ from test_hosted_session_routing import admitted as admitted
 from agent_bridge.committed_cleanup import run_held, run_owned
 from agent_bridge.db import Database
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
+from agent_bridge.session_host_launch_custody import UnownedLaunch
 from agent_bridge.session_manager import SessionManager
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
@@ -85,6 +86,26 @@ class _Launch:
         return close
 
 
+def _custody(
+    launch: _Launch, manager: SessionManager, result: dict[str, Any] | None,
+) -> UnownedLaunch:
+    custody = UnownedLaunch(manager, "s1", result)
+    custody.spawned, custody.sock, custody.streams = launch.spawned, launch.sock, launch.streams
+    return custody
+
+
+async def _register(
+    launch: _Launch, manager: SessionManager, result: dict[str, Any] | None,
+) -> None:
+    """What the connector does: index the launch, settling it on any exit."""
+    custody = _custody(launch, manager, result)
+    try:
+        await custody.register({})
+    except BaseException as exc:
+        await custody.roll_back(exc)
+        raise
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["register", "build"])
 @pytest.mark.parametrize("block", ["terminate", "aclose", "close"])
@@ -118,9 +139,7 @@ async def test_a_shutdown_cancelling_the_rollback_and_its_waiter_still_reaps_the
     result: dict[str, Any] = {}
 
     before = asyncio.all_tasks()
-    task = asyncio.ensure_future(manager._register_unowned_host_launch(
-        None, launch.spawned, launch.sock, launch.streams, "s1", {}, result,
-    ))
+    task = asyncio.ensure_future(_register(launch, manager, result))
     await asyncio.wait_for(launch.entered.wait(), 5)
     _cancel_every_task(before)
     with pytest.raises(asyncio.CancelledError):
@@ -204,9 +223,9 @@ async def test_a_cancelled_abandon_still_closes_everything_and_forgets_the_handl
     manager._relays["s1"] = [object()]
 
     before = asyncio.all_tasks()
-    task = asyncio.ensure_future(manager._abandon_unowned_launch(
-        object(), None, launch.spawned, launch.sock, launch.streams, "s1", None,
-    ))
+    custody = _custody(launch, manager, None)
+    custody.record = object()
+    task = asyncio.ensure_future(custody.roll_back(RuntimeError("abandoned")))
     await asyncio.wait_for(launch.entered.wait(), 5)
     _cancel_every_task(before)
     with pytest.raises(asyncio.CancelledError):

@@ -23,6 +23,7 @@ import pytest
 
 from agent_bridge.db import Database
 from agent_bridge.session_host.host_index import HostIndex, HostRecord, launch_identity
+from agent_bridge.session_host_launch_custody import UnownedLaunch
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.session_manager import SessionManager
 
@@ -118,6 +119,16 @@ class _Unowned:
 
         return close
 
+    async def register(self, manager: SessionManager) -> None:
+        """What the connector does: index the launch, settling it on any exit."""
+        custody = UnownedLaunch(manager, "s1", None)
+        custody.spawned, custody.sock, custody.streams = self.spawned, self.sock, self.streams
+        try:
+            await custody.register({})
+        except BaseException as exc:
+            await custody.roll_back(exc)
+            raise
+
     async def reap(self, rec: HostRecord, reason: str) -> dict[str, Any]:
         # The pins name this test process: record the reap, signal nothing.
         self.reaped.append(rec.nonce)
@@ -143,9 +154,7 @@ async def test_a_cancelled_transaction_commits_and_settles_before_the_cancellati
                 "s1", rec, replacement=_manual(rec), apply=lambda: applied.append(held.released),
             )
         elif operation == "unowned registration":
-            pending = manager._register_unowned_host_launch(
-                None, unowned.spawned, unowned.sock, unowned.streams, "s1", {}, None,
-            )
+            pending = unowned.register(manager)
         else:
             pending = _OPERATIONS[operation](manager, rec)
         task = asyncio.ensure_future(pending)

@@ -436,31 +436,46 @@ def test_same_launch_needs_the_nonce_and_the_pinned_host_token() -> None:
 
 
 @pytest.mark.asyncio
-async def test_repeated_cancellation_still_retains_the_launched_host(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("cancel", ["repeated", "every task"])
+async def test_a_cancelled_launch_still_retains_the_host_its_worker_started(
+    monkeypatch: pytest.MonkeyPatch, cancel: str,
 ) -> None:
-    release = asyncio.Event()
-    started = asyncio.Event()
-    launched = SimpleNamespace(host_pid=_HOST)
+    """4851907118: a cancel of the launching task itself keeps the worker's Host.
 
-    async def slow_spawn(self: Any, child_argv: list[str], **kwargs: Any) -> Any:
+    A loop shutdown cancels every Task, the spawning one included, not only
+    its waiter. The launch's worker thread keeps running regardless, so the
+    custody still receives the Host it started once that worker returns.
+    """
+    from agent_bridge.session_host import spawner
+
+    started, release = threading.Event(), threading.Event()
+    handle = SimpleNamespace(
+        port=1, host_pid=_HOST, child_pid=_CHILD, protocol_version=1, state_file="", proc=None,
+    )
+
+    def gated_launch(*_args: Any, **_kwargs: Any) -> Any:
         started.set()
-        await release.wait()
-        return launched
+        assert release.wait(10), "the test never released the launch"
+        return handle
 
-    monkeypatch.setattr(LocalSpawner, "spawn", slow_spawn)
+    monkeypatch.setattr(spawner, "launch_session_host", gated_launch)
     custody = HostedLaunchCustody()
+    before = asyncio.all_tasks()
     task = asyncio.ensure_future(custody.spawn(["transport"], session_id="sid-c"))
-    await started.wait()
+    assert await asyncio.to_thread(started.wait, 10)
     for _ in range(3):
-        task.cancel()
+        if cancel == "every task":
+            for pending in asyncio.all_tasks() - before:
+                pending.cancel()
+        else:
+            task.cancel()
         await asyncio.sleep(0)
     assert not task.done() and custody.spawned is None
     release.set()
 
     with pytest.raises(asyncio.CancelledError):
-        await task
-    assert custody.spawned is launched
+        await asyncio.wait_for(task, 10)
+    assert custody.spawned is not None and custody.spawned.host_pid == _HOST
 
 
 # -- creation pinning ---------------------------------------------------------

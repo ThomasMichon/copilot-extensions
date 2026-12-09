@@ -586,3 +586,33 @@ async def test_startup_reattach_needs_exit_evidence_for_a_stopped_verdict(
     await session_manager.reattach_session_hosts()
     await _background_reaps(session_manager)
     assert _stored(session_manager) is None and world.signals == [(_HOST, "tok-host")]
+
+
+@pytest.mark.asyncio
+async def test_a_relaunch_round_never_retires_a_launch_indexed_after_its_own(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4851579100: another bridge's replacement is refused as superseded, untouched."""
+    from agent_bridge.hosted_relaunch import RelaunchRound
+
+    monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda pid: {
+        _HOST: "tok-host", _CHILD: "tok-child",
+    }.get(pid))
+    ours = _hosted(session_manager, hosted=False)
+    relaunch = RelaunchRound(session_manager)
+    relaunch._registered(ours)
+    theirs = HostRecord(
+        session_id="s1", port=5556, host_pid=_HOST + 2, child_pid=_CHILD + 2,
+        nonce="launch-2", boundary="local", created_at=200.0, endpoint={}, extra={},
+    )
+    HostIndex(session_manager._host_index._path).register(theirs)  # another writer
+
+    session = session_manager._sessions["s1"]
+    async with launch_lock_scope(session):
+        await relaunch.retire(session_manager, session, "round failed")
+
+    stored = _stored(session_manager)
+    assert stored is not None and stored.nonce == "launch-2" and not is_retiring(stored)
+    assert world.kills == [] and world.signals == [] and world.group_kills == []
+    assert relaunch.local is not None
+    assert relaunch.local.reaped == {"retired": False, "superseded": "superseded"}
