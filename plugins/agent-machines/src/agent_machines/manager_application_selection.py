@@ -12,9 +12,16 @@ from .automatic_update_ownership import _unique_object
 
 # Root-bound global renderings from runtime_application_binstubs.global_binstubs.
 # Normalize only the one literal root binding, not any other launcher behavior.
+# Newest first; an older rendering stays recognized until its owner republishes.
 _SELECTION_DIGESTS = {
-    "posix": "0056def123305af4e93015d938cb7641f43d4a01bd59aacf8620071969d3b259",
-    "nt": "5997499f2b7dd953af91c1c601ee97620174295b494218a213ccbcb74f93e104",
+    "posix": (
+        "e7b4427a9fc075dbc552080e6e1081248e413236885a761570dc89639650e15b",
+        "0056def123305af4e93015d938cb7641f43d4a01bd59aacf8620071969d3b259",
+    ),
+    "nt": (
+        "d95b276563ca984f123c8691218a2e5a07ff51cb83474810e3fb5a8e737dbd68",
+        "5997499f2b7dd953af91c1c601ee97620174295b494218a213ccbcb74f93e104",
+    ),
 }
 
 
@@ -34,7 +41,7 @@ def recognized_launcher(content: bytes, root: Path, *, platform: str) -> bool:
     if content.count(expected) != 1:
         return False
     normalized = content.replace(expected, b"<manager-root>\n")
-    return hashlib.sha256(normalized).hexdigest() == _SELECTION_DIGESTS[platform]
+    return hashlib.sha256(normalized).hexdigest() in _SELECTION_DIGESTS[platform]
 
 
 def validate_application(content: bytes, generation: str) -> str:

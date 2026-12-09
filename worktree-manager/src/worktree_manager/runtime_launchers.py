@@ -63,7 +63,10 @@ def _sh_binstub() -> str:
         "# worktree-manager binstub (versioned) — resolves the current-version marker.\n"
         'set -euo pipefail\n'
         'unset __PYVENV_LAUNCHER__\n'
-        'root="${WORKTREE_MANAGER_ROOT:-$HOME/.worktree-manager}"\n'
+        'root="${WORKTREE_MANAGER_ROOT:-}"\n'
+        'case "$root" in "$HOME/.copilot-extensions/apps/"*|'
+        '"${USERPROFILE:-/}\\\\.copilot-extensions\\\\apps\\\\"*) root= ;; esac\n'
+        'root="${root:-$HOME/.worktree-manager}"\n'
         'export WORKTREE_MANAGER_ROOT="$root"\n'
         'ver="$(cat "$root/current-version")"\n'
         'slot="$root/versions/$ver"\n'
@@ -113,6 +116,11 @@ def _cmd_binstub() -> str:
         ':runtime\r\n'
         'set "PYTHONUTF8=1"\r\n'
         'set "__PYVENV_LAUNCHER__="\r\n'
+        'if defined WORKTREE_MANAGER_ROOT set '
+        '"INHERITED_TAIL=%WORKTREE_MANAGER_ROOT:*\\.copilot-extensions\\apps\\=%"\r\n'
+        'if defined WORKTREE_MANAGER_ROOT if /I '
+        '"%USERPROFILE%\\.copilot-extensions\\apps\\%INHERITED_TAIL%"=="%WORKTREE_MANAGER_ROOT%" '
+        'set "WORKTREE_MANAGER_ROOT="\r\n'
         'if "%WORKTREE_MANAGER_ROOT%"=="" set "WORKTREE_MANAGER_ROOT=%USERPROFILE%\\.worktree-manager"\r\n'
         'set "VER="\r\n'
         'for /L %%R in (1,1,4096) do (\r\n'
@@ -151,8 +159,17 @@ def _ps1_binstub() -> str:
         "$PSNativeCommandUseErrorActionPreference = $false\n"
         "$env:PYTHONUTF8 = '1'\n"
         "$env:__PYVENV_LAUNCHER__ = $null\n"
-        '$root = if ($env:WORKTREE_MANAGER_ROOT) { $env:WORKTREE_MANAGER_ROOT } '
-        'else { Join-Path $env:USERPROFILE ".worktree-manager" }\n'
+        "$root = $env:WORKTREE_MANAGER_ROOT\n"
+        "if ($root) {\n"
+        "    $inherited = $root.Replace('\\', '/')\n"
+        "    foreach ($profileRoot in @($env:USERPROFILE, $env:HOME)) {\n"
+        "        if (-not $profileRoot) { continue }\n"
+        "        $profileRoot = $profileRoot.Replace('\\', '/').TrimEnd('/')\n"
+        '        if ($inherited.StartsWith("$profileRoot/.copilot-extensions/apps/", '
+        "[StringComparison]::OrdinalIgnoreCase)) { $root = $null }\n"
+        "    }\n"
+        "}\n"
+        'if (-not $root) { $root = Join-Path $env:USERPROFILE ".worktree-manager" }\n'
         '$env:WORKTREE_MANAGER_ROOT = $root\n'
         '$ver = (Get-Content (Join-Path $root "current-version") -Raw -ErrorAction Stop).Trim()\n'
         '$slot = Join-Path (Join-Path $root "versions") $ver\n'

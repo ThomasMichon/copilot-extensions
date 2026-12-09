@@ -1027,6 +1027,25 @@ entry points they call:
   which then runs the selected root's engine or refuses with "restart this
   session" when that root has no complete runtime. Runtime code paths
   (version slots) never map, and `AGENT_RT_FOLLOW=0` opts out.
+- **Launcher root pins** _(agent-recommended revision, from the second
+  dogfood apply)_. The generic `~/.local/bin` app launchers that activation
+  writes bake the selected root but read the app's root variable first
+  (`WORKTREE_MANAGER_ROOT`, `AGENT_WORKTREES_ROOT`,
+  `AGENT_DISPATCH_INSTALL_DIR`, ...). A session launched before the switch
+  inherits the legacy root, whose slots have another layout, so the
+  launcher ran a slot that does not exist. All four forms (`.ps1`, `.cmd`,
+  `.sh`, extensionless) now ignore an inherited value naming the app's
+  legacy default root or any root under `~/.copilot-extensions/apps/` and
+  use the baked root; any other explicit root (an isolated test root) is
+  honored. The retained legacy Manager launchers likewise ignore an
+  inherited root under `~/.copilot-extensions/apps/`, so a session started
+  while the new footprint was selected keeps working after a rollback that
+  restores them. Rollback restores the exact launcher bytes taken before the
+  apply, so a machine that migrated with an older Manager regains doors
+  without that check. `WORKTREE_MANAGER_ENGINE_ARGV` needs no launcher
+  mapping (the selected Manager follows it to the selected engine), and
+  `AGENT_WORKTREES_CONFIG_ROOT` names the harness configuration, not a
+  runtime root.
 
 Long-lived processes that are not sessions (Picker, the status monitor,
 daemons and services) keep their receivers or operator steps as above.
@@ -1112,6 +1131,12 @@ Known gaps _(agent-recommended)_:
 - Daemons launched by a lifecycle start verb inherit the maintenance token
   in their environment; it admits nothing after release, and stripping it
   in the launchers would need the shared payload-invocation templates.
+- After a rollback on a machine whose legacy Manager launchers predate the
+  pin check, a session started while the new footprint was selected keeps
+  `WORKTREE_MANAGER_ROOT` (and the engine argv) naming the new root:
+  restart it, or clear both variables. Launch sites (terminal launch, the
+  mux daemon) do not scrub inherited root pins from the sessions they
+  start; the launchers' own check is the mitigation.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.
@@ -1150,6 +1175,9 @@ Known gaps _(agent-recommended)_:
   fence, the published follow record, and follow-aware resolvers, hooks and
   Manager, proven in isolated roots with real resolver and hook invocations
   across apply and rollback. _(In review.)_
+- [ ] App launchers ignore an inherited legacy or app-footprint root pin, and
+  the retained legacy Manager launchers ignore an app-footprint pin (E8, from
+  the second dogfood apply). _(In review.)_
 - [ ] Follow-ups: other applications' resolvers and the remaining legacy
   hook entry points follow; inherited peer pins map; a launch-attempt sweep
   reconciles late writes after a pre-migration session exits.

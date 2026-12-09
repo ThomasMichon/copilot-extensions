@@ -623,6 +623,32 @@ def test_retained_launcher_preserves_executed_child_status(
     assert "fixture diagnostic" in result.stderr
 
 
+@pytest.mark.parametrize("pin", ["app-footprint", "custom"])
+def test_retained_launcher_ignores_an_inherited_app_footprint_root(
+    launcher: _Launcher, tmp_path: Path, pin: str,
+) -> None:
+    """After a rollback, a pre-rollback session's app-root pin selects the legacy root."""
+    argv, env, custom_slot = launcher
+    home = tmp_path / "home"
+    legacy_slot = home / ".worktree-manager" / "versions" / "1.2.3"
+    apps_root = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    (apps_root / "versions").mkdir(parents=True)
+    (apps_root / "current-version").write_text("9.9.9\n", encoding="utf-8")
+    (home / ".worktree-manager" / "versions").mkdir(parents=True)
+    (home / ".worktree-manager" / "current-version").write_text("1.2.3\n", encoding="utf-8")
+    for slot, label in ((legacy_slot, "legacy"), (custom_slot, "custom")):
+        venv.EnvBuilder(with_pip=False).create(slot)
+        bootstrap = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+        bootstrap.parent.mkdir()
+        bootstrap.write_text(f"print({label!r})\n", encoding="utf-8")
+    env.update(HOME=str(home), USERPROFILE=str(home))
+    if pin == "app-footprint":
+        env["WORKTREE_MANAGER_ROOT"] = str(apps_root)
+    result = _run(argv, env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == ("legacy" if pin == "app-footprint" else "custom")
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 native stderr semantics")
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_retained_powershell51_forwards_native_diagnostic_and_status(

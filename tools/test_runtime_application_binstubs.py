@@ -3254,6 +3254,47 @@ def test_global_forwards_to_slot_uv_and_preserves_failure(application: tuple[Pat
 
 
 @pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
+@pytest.mark.parametrize("inherited", ["legacy", "legacy-trailing", "sibling-app", "explicit"])
+def test_global_maps_inherited_footprint_root_to_baked_root(
+    application: tuple[Path, Path, Path, dict[str, str]], extension: str, inherited: str,
+) -> None:
+    root, slot, caller, environment = application
+    staged = invoke(slot / ("install" + extension), ["--stage"], caller, environment)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    home = Path(environment["HOME"])
+    selected = home / ".copilot-extensions" / "apps" / "fixture-app"
+    copied = selected / "versions" / slot.name
+    shutil.copytree(slot, copied)
+    (selected / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    legacy = home / ".fixture-app"
+    (legacy / "versions" / slot.name / "payload").mkdir(parents=True)
+    (legacy / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    (root / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    doors = root / "selected-global"
+    doors.mkdir()
+    for name, text in global_binstubs(
+        "fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=selected,
+    ).items():
+        path = doors / name
+        path.write_text(text, encoding="utf-8", newline="")
+        if path.suffix == ".sh" or not path.suffix:
+            path.chmod(0o700)
+    environment["FIXTURE_APP_HOME"] = {
+        "legacy": str(legacy),
+        "legacy-trailing": str(legacy) + os.sep,
+        "sibling-app": str(home / ".copilot-extensions" / "apps" / "other-app"),
+        "explicit": str(root),
+    }[inherited]
+    environment["UV_PYTHON"] = sys.executable
+    result = invoke(doors / ("fixture-app" + extension), ["--fail"], caller, environment)
+    assert result.returncode == 17, result.stdout + result.stderr
+    facts = json.loads(result.stdout)
+    expected_root, expected_slot = (root, slot) if inherited == "explicit" else (selected, copied)
+    assert Path(facts["prefix"]).samefile(expected_slot / ".venv")
+    assert facts["home"] and Path(facts["home"]).samefile(expected_root)
+
+
+@pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
 @pytest.mark.parametrize("version", ["..", "1/../../outside", "1 & echo unsafe"])
 def test_global_refuses_invalid_marker_without_invocation(application: tuple[Path, Path, Path, dict[str, str]], extension: str, version: str) -> None:
     root, _slot, caller, environment = application
