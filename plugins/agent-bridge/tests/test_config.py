@@ -1082,6 +1082,46 @@ class TestValidateConfig:
             for error in resolver.topology_errors
         )
 
+    @pytest.mark.parametrize("repo_config", [False, True], ids=["no-config", "config-present"])
+    def test_machines_yaml_outside_an_adopted_repo(
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        repo_config: bool,
+    ) -> None:
+        # Readiness rebuilds the resolver until it succeeds: a copy of machines.yaml
+        # outside any adopted repository must be reported, not fail every build.
+        import configuration_context
+        from agent_bridge.agent_registry import build_resolver
+
+        monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "no-projects.yaml"))
+        loose = tmp_path / "loose"
+        loose.mkdir()
+        (loose / "machines.yaml").write_text(
+            "machines:\n  box:\n    ssh:\n      ready: true\n"
+            "      environments:\n        - name: windows\n          alias: box\n          shell: pwsh\n"
+        )
+        if repo_config:
+            (loose / ".copilot-extensions" / "agent-bridge").mkdir(parents=True)
+            (loose / ".copilot-extensions" / "agent-bridge" / "config.yaml").write_text("{}\n")
+
+        def no_context(root: Path) -> None:
+            raise configuration_context.RepositoryContextRequired()
+
+        monkeypatch.setattr("agent_bridge.configuration.ordinary_layers", no_context)
+        save_config(ServiceConfig(topologies={
+            "fleet": TopologyProfile(machines_yaml=(loose / "machines.yaml").as_posix()),
+        }))
+
+        if repo_config:
+            with pytest.raises(configuration_context.RepositoryContextRequired):
+                build_resolver(load_config())
+            return
+        resolver = build_resolver(load_config())
+        assert resolver is not None and "box" in resolver.machines
+        assert any(
+            e.startswith("fleet: ") and "not inside an adopted repository" in e
+            for e in resolver.topology_errors
+        )
+
     @pytest.mark.parametrize("windows", [False, True], ids=["posix", "powershell"])
     def test_readopt_command_keeps_each_value_one_argument(
         self, tmp_path: Path, windows: bool,
