@@ -107,31 +107,24 @@ function Get-AwNativeSeedPhaseTimeout {
 
 function Get-AwNativeSeedPhaseProgress {
     param([Diagnostics.Process]$Process)
-    # Signature of the backend process tree's CPU time; any change means the backend is still working.
+    # The backend process tree's CPU time: a canonical signature and its total.
     try {
         $Process.Refresh()
         if ($Process.HasExited) { return $null }
-        $parts = [Collections.Generic.List[string]]::new()
-        $parts.Add([string]$Process.TotalProcessorTime.Ticks)
+        $started = $Process.StartTime
         $byParent = @{}
-        if ($IsWindows) {
-            $started = $Process.StartTime
-            foreach ($row in @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate, KernelModeTime, UserModeTime -ErrorAction Stop)) {
+        foreach ($candidate in @(Get-Process -ErrorAction SilentlyContinue)) {
+            try {
+                $parent = $candidate.Parent
                 # Parent ids can be stale reused PIDs; descendants cannot predate the backend.
-                if ($null -eq $row.CreationDate -or $row.CreationDate -lt $started) { continue }
-                $key = [int]$row.ParentProcessId
-                if (-not $byParent.ContainsKey($key)) { $byParent[$key] = [Collections.Generic.List[object]]::new() }
-                $byParent[$key].Add(@([int]$row.ProcessId, ([uint64]$row.KernelModeTime + [uint64]$row.UserModeTime)))
-            }
-        } else {
-            foreach ($candidate in @(Get-Process -ErrorAction SilentlyContinue)) {
-                try { $parent = $candidate.Parent } catch { continue }
-                if ($null -eq $parent) { continue }
+                if ($null -eq $parent -or $candidate.StartTime -lt $started) { continue }
                 $key = [int]$parent.Id
                 if (-not $byParent.ContainsKey($key)) { $byParent[$key] = [Collections.Generic.List[object]]::new() }
-                try { $byParent[$key].Add(@([int]$candidate.Id, $candidate.TotalProcessorTime.Ticks)) } catch {}
-            }
+                $byParent[$key].Add(@([int]$candidate.Id, [long]$candidate.TotalProcessorTime.Ticks))
+            } catch { continue }
         }
+        $entries = [Collections.Generic.List[object]]::new()
+        $entries.Add(@([int]$Process.Id, [long]$Process.TotalProcessorTime.Ticks))
         $pending = [Collections.Generic.Queue[int]]::new()
         $pending.Enqueue($Process.Id)
         $seen = [Collections.Generic.HashSet[int]]::new()
@@ -139,11 +132,15 @@ function Get-AwNativeSeedPhaseProgress {
             $id = $pending.Dequeue()
             if (-not $seen.Add($id) -or -not $byParent.ContainsKey($id)) { continue }
             foreach ($child in $byParent[$id]) {
-                $parts.Add("$($child[0]):$($child[1])")
+                $entries.Add($child)
                 $pending.Enqueue($child[0])
             }
         }
-        return $parts -join '|'
+        $ordered = @($entries | Sort-Object { $_[0] })
+        return @{
+            Signature = ($ordered | ForEach-Object { "$($_[0]):$($_[1])" }) -join '|'
+            CpuTicks = [long]($ordered | ForEach-Object { $_[1] } | Measure-Object -Sum).Sum
+        }
     } catch { return $null }
 }
 
@@ -184,21 +181,29 @@ function Invoke-AwNativeSeedPhase {
         $process.StandardInput.Close()
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
-        $progress = Get-AwNativeSeedPhaseProgress -Process $process
         $sinceProgress = [Diagnostics.Stopwatch]::StartNew()
+        $progress = Get-AwNativeSeedPhaseProgress -Process $process
+        $cpuBudgetTicks = [long]$timeoutMilliseconds * [TimeSpan]::TicksPerMillisecond
         while (-not $process.WaitForExit([Math]::Min(1000, [Math]::Max(1, $timeoutMilliseconds - $sinceProgress.ElapsedMilliseconds)))) {
-            # A loaded host can starve a working backend; only a full window without progress is a stall.
+            # A loaded host can starve a working backend, so the phase budget is CPU time,
+            # and a full window without any CPU progress is a stall.
             $current = Get-AwNativeSeedPhaseProgress -Process $process
-            if ($null -ne $current -and $current -cne $progress) {
+            $reason = $null
+            if ($null -ne $current -and $current.CpuTicks -ge $cpuBudgetTicks) {
+                $reason = "used $($timeoutMilliseconds / 1000) seconds of CPU"
+            } elseif ($null -ne $current -and ($null -eq $progress -or $current.Signature -cne $progress.Signature)) {
                 $progress = $current
                 $sinceProgress.Restart()
                 continue
+            } elseif ($sinceProgress.ElapsedMilliseconds -lt $timeoutMilliseconds) {
+                continue
+            } else {
+                $reason = "timed out after $($timeoutMilliseconds / 1000) seconds without progress"
             }
-            if ($sinceProgress.ElapsedMilliseconds -lt $timeoutMilliseconds) { continue }
             $process.Kill($true)
             $null = $process.WaitForExit(1000)
             Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
-                "Native backend phase timed out after $($timeoutMilliseconds / 1000) seconds without progress; " +
+                "Native backend phase $reason; " +
                 "handoff is unconfirmed; do not automatically retry.`n"
             )
             return $null

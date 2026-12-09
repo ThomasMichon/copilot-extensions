@@ -1,5 +1,5 @@
 {
-  "comment": "Native seed phases are killed only after a full timeout window without backend progress (process-tree CPU), so loaded hosts no longer abort working launches.",
+  "comment": "Native seed phases on Windows are bounded by backend CPU time and a no-progress window instead of wall-clock time, so a starved but working backend on a loaded host is no longer killed.",
   "changes": [
     {
       "plugin": "agent-worktrees",

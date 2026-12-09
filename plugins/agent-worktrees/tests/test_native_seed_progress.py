@@ -1,4 +1,4 @@
-"""Native seed phase deadline extends while the backend makes progress."""
+"""Native seed phases outlast slow hosts but not stalled or runaway backends."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+from typing import Any
 
 import pytest
 
@@ -18,26 +19,21 @@ pytestmark = [
 ]
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "native-seed-boundary.ps1"
+REPLY = (
+    "print(json.dumps({'version':1,'argv':['copilot'],'environment':None,"
+    "'attempt_id':'a'*32,'resolution_id':'b'*32,'operation_id':'c'*32,'parent_id':None}))\n"
+)
 
 
 def _literal(value: Path | str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-@pytest.mark.timeout(60)
-def test_finite_phase_keeps_a_busy_backend_past_the_stall_window(tmp_path: Path) -> None:
+def _phase(tmp_path: Path, body: str) -> tuple[str, dict[str, Any]]:
     pwsh = shutil.which("pwsh")
     assert pwsh is not None
-    bootstrap = tmp_path / "busy-provider.py"
-    bootstrap.write_text(
-        "import json,time\n"
-        "end=time.monotonic()+12\n"
-        "while time.monotonic()<end:\n"
-        "    sum(range(10000))\n"
-        "print(json.dumps({'version':1,'argv':['copilot'],'environment':None,"
-        "'attempt_id':'a'*32,'resolution_id':'b'*32,'operation_id':'c'*32,'parent_id':None}))\n",
-        encoding="utf-8",
-    )
+    bootstrap = tmp_path / "provider.py"
+    bootstrap.write_text("import json,time\n" + body, encoding="utf-8")
     driver = tmp_path / "phase.ps1"
     driver.write_text(
         f". {_literal(SCRIPT)}\n"
@@ -53,8 +49,28 @@ def test_finite_phase_keeps_a_busy_backend_past_the_stall_window(tmp_path: Path)
         cwd=tmp_path, timeout=50, max_stdout_bytes=65536, max_stderr_bytes=65536,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    reply = json.loads(result.stdout)
-    assert reply["reply"] is not None, result.stderr
+    return result.stderr, json.loads(result.stdout)
+
+
+@pytest.mark.timeout(60)
+def test_finite_phase_keeps_a_starved_backend_that_still_makes_progress(tmp_path: Path) -> None:
+    stderr, reply = _phase(tmp_path, (
+        "end=time.monotonic()+13\n"
+        "while time.monotonic()<end:\n"
+        "    burst=time.monotonic()+0.05\n"
+        "    while time.monotonic()<burst: pass\n"
+        "    time.sleep(0.2)\n"
+        + REPLY
+    ))
+    assert reply["reply"] is not None, stderr
     assert reply["reply"]["argv"] == ["copilot"]
-    assert reply["elapsed"] >= 12
-    assert "timed out" not in result.stderr
+    assert reply["elapsed"] >= 13
+    assert "Native backend phase" not in stderr
+
+
+@pytest.mark.timeout(60)
+def test_finite_phase_still_kills_a_runaway_backend_at_its_cpu_budget(tmp_path: Path) -> None:
+    stderr, reply = _phase(tmp_path, "while True: pass\n")
+    assert reply["reply"] is None
+    assert 10 <= reply["elapsed"] < 25
+    assert "used 10 seconds of CPU" in stderr
