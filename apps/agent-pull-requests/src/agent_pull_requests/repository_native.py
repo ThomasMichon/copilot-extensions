@@ -82,6 +82,9 @@ def qualify(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> Non
     if binding.snapshot_batch is not None:
         from .snapshot_batch_native import qualify as qualify_batch
         qualify_batch(support.get("snapshot_batch"))
+    if binding.inventory_query is not None:
+        from .inventory_query_native import qualify as qualify_inventory
+        qualify_inventory(support.get("inventory_query"))
     checkpoint()
 
 

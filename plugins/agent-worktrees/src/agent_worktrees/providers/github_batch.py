@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 import math
 import time
 from typing import Any
@@ -10,41 +10,11 @@ from typing import Any
 from ..pr_snapshot_payload import snapshot_payload
 from .base import run_cli
 from .github_batch_decode import Member, Quota, response, timestamp
-from .github_batch_http import Reply, read_query
+from .github_batch_http import Backoff, query_backoff as _backoff, read_query
 from .github_batch_query import API_BASE, ENDPOINT, validate_selection
 from .observation_credentials import (
     MAX_SNAPSHOT_REQUESTS, CredentialSource, ObservationCredentialError, ObservationCredentials,
 )
-
-
-@dataclass(frozen=True)
-class Backoff:
-    resource: str
-    not_before: float
-    reason: str
-
-
-def _backoff(reply: Reply) -> Backoff | None:
-    now = time.time()
-    if reply.retry_at is not None:
-        return Backoff("shared-secondary", max(reply.retry_at, now + 60), "retry-after")
-    errors = reply.value.get("errors", []) if isinstance(reply.value, dict) else []
-    limited = isinstance(errors, list) and any(
-        isinstance(error, dict) and (
-            error.get("type") == "RATE_LIMITED"
-            or isinstance(error.get("extensions"), dict)
-            and error["extensions"].get("code") in ("RATE_LIMITED", "RATE_LIMIT")
-        )
-        for error in errors
-    )
-    if reply.status == 200 and not limited:
-        return None
-    if reply.primary_exhausted and reply.primary_reset is not None and reply.primary_reset > now:
-        return Backoff("graphql-primary", reply.primary_reset, "primary-exhausted")
-    if reply.status in (403, 429) or limited:
-        # Without valid primary evidence, conservatively retain the shared hold.
-        return Backoff("shared-secondary", now + 60, "provider-throttled")
-    return None
 
 
 def snapshots(

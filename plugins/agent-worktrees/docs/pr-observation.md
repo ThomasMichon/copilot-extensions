@@ -361,6 +361,10 @@ within the original page budget; exhausting that budget without proof, or
 reaching the original pull limit, remains partial.
 There is no automatic retry or page-size fallback.
 
+For an explicitly selected GitHub.com-only query alternative, see
+[compact GitHub inventory](compact-github-inventory.md). Its separately
+declared optional profile and response leave these REST defaults unchanged.
+
 Passive `inventory --contract --json` additively advertises
 `inventory_page_size` with version 1, option `--page-size`, minimum 1, maximum
 50 and default 50. A consumer requiring smaller pages must discover that
