@@ -1,0 +1,276 @@
+"""Tests for the session owner registry and the owner-only session write check."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_bridge.session_launch_lock import detached_context
+from agent_bridge.session_owner.messages import (
+    Command,
+    CommandKind,
+    CommandRefused,
+    Event,
+    EventKind,
+    Generations,
+    Message,
+)
+from agent_bridge.session_owner.owner import SHUTTING_DOWN, SessionOwner
+from agent_bridge.session_owner.registry import OwnerRegistry
+from agent_bridge.session_owner.write_check import NO_OWNER, OUTSIDE_OWNER, owner_write_check
+from agent_bridge.session_state import WriteCheck, install_write_check, publish
+
+from test_session_owner import Script, held, never_at_rest, reply_of, task_of, until
+
+K = CommandKind
+
+
+def registry_of(script: Script, **options: Any) -> OwnerRegistry:
+    return OwnerRegistry(lambda sid: SessionOwner(sid, step=script, **options))
+
+
+# -- registry -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_one_live_owner_per_session_and_a_fresh_one_after_it_retires() -> None:
+    registry = registry_of(Script())
+    first = registry.get_or_create("a")
+
+    assert registry.get_or_create("a") is first
+    assert registry.get_or_create("b") is not first
+    assert await registry.call("a", Command(K.INSPECT, 1)) == 1
+    await task_of(first)
+    assert registry.get("a") is None
+
+    second = registry.get_or_create("a")
+    assert second is not first
+    assert registry.peek("a") is second
+
+
+@pytest.mark.asyncio
+async def test_an_exiting_owner_only_removes_its_own_entry() -> None:
+    registry = registry_of(Script(), at_rest=never_at_rest)
+    first = registry.get_or_create("a")
+    task_of(first).cancel()
+    await asyncio.wait({task_of(first)})
+    second = registry.get_or_create("a")
+
+    registry._forget(first)  # a late exit callback of the old owner
+    assert registry.peek("a") is second
+    task_of(second).cancel()
+
+
+@pytest.mark.asyncio
+async def test_post_fails_over_from_a_closed_inbox() -> None:
+    script = Script()
+    registry = registry_of(script, at_rest=never_at_rest)
+    stale = registry.get_or_create("a")
+    stale._inbox.close("retiring")  # closed, but its exit has not run yet
+
+    envelope = registry.post("a", Command(K.SUBMIT, "fresh"))
+    assert await reply_of(envelope) == "fresh"
+    fresh = registry.peek("a")
+    assert fresh is not None and fresh is not stale
+    await asyncio.wait_for(task_of(stale), 1)  # a closed inbox ends its owner; no busy loop
+    assert registry.peek("a") is fresh
+    task_of(fresh).cancel()
+
+
+@pytest.mark.asyncio
+async def test_post_queues_an_event_without_a_reply() -> None:
+    script = Script()
+    registry = registry_of(script)
+    envelope = registry.post("a", Event(EventKind.TIMER_FIRED, "tick"))
+
+    assert envelope.reply is None
+    owner = registry.peek("a")
+    assert owner is not None
+    await task_of(owner)
+    assert script.ran == [("timer_fired", "tick")]
+
+
+@pytest.mark.asyncio
+async def test_call_takes_commands_only() -> None:
+    registry = registry_of(Script())
+
+    with pytest.raises(TypeError):
+        await registry.call("a", Event(EventKind.TIMER_FIRED))  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_cancelled_while_queued_withdraws_its_command() -> None:
+    gate, entered = asyncio.Event(), asyncio.Event()
+    script = Script(inspect=held(gate, entered))
+    registry = registry_of(script)
+    busy = asyncio.create_task(registry.call("a", Command(K.INSPECT)))
+    await entered.wait()
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+    await asyncio.sleep(0)
+    caller.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    gate.set()
+    await busy
+    assert script.kinds() == ["inspect"]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_cancelled_after_dequeue_does_not_cancel_the_step() -> None:
+    gate, entered = asyncio.Event(), asyncio.Event()
+    finished: list[bool] = []
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        entered.set()
+        await gate.wait()
+        finished.append(True)
+
+    registry = registry_of(Script(submit=submit))
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+    await entered.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    gate.set()
+    owner = registry.peek("a")
+    assert owner is not None
+    await task_of(owner)
+    assert finished == [True]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_returns_stragglers_without_cancelling_them() -> None:
+    gate = asyncio.Event()
+
+    async def work() -> None:
+        await gate.wait()
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("reap", work(), gens=Generations(), to_event=lambda outcome: None)
+
+    script = Script(start=launch)
+    registry = registry_of(script, at_rest=never_at_rest)
+    await registry.call("slow", Command(K.START))
+    await registry.call("quick", Command(K.INSPECT))
+    quick = registry.peek("quick")
+
+    stragglers = await registry.shutdown(timeout=0.05)
+    assert [owner.session_id for owner in stragglers] == ["slow"]
+    assert quick is not None and task_of(quick).done()
+    assert script.kinds().count("shutdown") == 2
+
+    with pytest.raises(CommandRefused) as refused:
+        registry.get_or_create("new")
+    assert refused.value.reason == SHUTTING_DOWN
+    with pytest.raises(CommandRefused, match=SHUTTING_DOWN):
+        await registry.call("slow", Command(K.SUBMIT))
+
+    gate.set()
+    slow_task = task_of(stragglers[0])
+    assert slow_task is not None
+    await slow_task
+
+
+def test_the_registry_belongs_to_one_loop() -> None:
+    registry = registry_of(Script())
+
+    async def use() -> None:
+        registry.get("a")
+
+    asyncio.run(use())
+    with pytest.raises(RuntimeError, match="another event loop"):
+        asyncio.run(use())
+
+
+# -- write check ----------------------------------------------------------------
+
+
+def session(sid: str = "a") -> SimpleNamespace:
+    return SimpleNamespace(session_id=sid, status="idle", client=None, _prompt_task=None)
+
+
+@pytest.mark.asyncio
+async def test_the_write_check_admits_the_step_its_children_and_effects() -> None:
+    reasons: dict[str, str | None] = {}
+
+    async def child(check: WriteCheck) -> str | None:
+        return check(session())
+
+    async def effect(check: Any) -> None:
+        reasons["effect"] = check(session())
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        check = message.payload
+        reasons["step"] = check(session())
+        reasons["child"] = await asyncio.create_task(child(check))
+        detached = detached_context().run(asyncio.get_running_loop().create_task, child(check))
+        reasons["detached"] = await detached
+        task = owner.start_effect("inspect", effect(check), gens=Generations(),
+                                  to_event=lambda outcome: None)
+        await task
+
+    registry = registry_of(Script(submit=submit))
+    check = owner_write_check(registry)
+    await registry.call("a", Command(K.SUBMIT, check))
+
+    assert reasons == {"step": None, "child": None, "detached": OUTSIDE_OWNER, "effect": None}
+
+
+@pytest.mark.asyncio
+async def test_the_write_check_flags_writes_outside_the_owner() -> None:
+    gate, entered = asyncio.Event(), asyncio.Event()
+    registry = registry_of(Script(submit=held(gate, entered)))
+    check = owner_write_check(registry)
+
+    assert check(session("none")) == NO_OWNER
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+    await entered.wait()
+    assert check(session("a")) == OUTSIDE_OWNER
+    gate.set()
+    await caller
+
+    off_loop: list[str | None] = []
+    thread = threading.Thread(target=lambda: off_loop.append(check(session("a"))))
+    thread.start()
+    thread.join()
+    assert off_loop == ["outside an event loop thread"]
+
+
+@pytest.mark.asyncio
+async def test_installed_it_refuses_writes_from_outside_the_owner_in_strict_mode() -> None:
+    written: list[str] = []
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        target = message.payload
+        publish(target, status="running")
+        written.append(target.status)
+
+    registry = registry_of(Script(submit=submit))
+    previous = install_write_check(owner_write_check(registry))
+    try:
+        target = session("a")
+        await registry.call("a", Command(K.SUBMIT, target))
+        await until(lambda: registry.peek("a") is None)
+        with pytest.raises(RuntimeError, match="with no session owner"):
+            publish(target, status="stopped")
+    finally:
+        install_write_check(previous)
+    assert written == ["running"]
+    assert target.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_a_step_can_wait_for_a_reply_from_another_session() -> None:
+    async def relay(owner: SessionOwner, message: Message) -> Any:
+        return await registry.call("b", Command(K.INSPECT, "from b"))
+
+    registry = registry_of(Script(submit=relay))
+
+    assert await registry.call("a", Command(K.SUBMIT)) == "from b"
+    await until(lambda: len(registry) == 0)

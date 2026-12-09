@@ -1,0 +1,9 @@
+{
+  "comment": "Add the session owner package (owner, registry, inbox, effect registry, preemptible region and owner write check), unit-tested and not yet wired in",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
