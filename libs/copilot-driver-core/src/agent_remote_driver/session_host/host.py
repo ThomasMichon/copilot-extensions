@@ -255,6 +255,14 @@ class SessionHost:
 
     # -- child reader ------------------------------------------------------
     async def _reader_loop(self) -> None:
+        if self._shutdown is None:
+            await self._forward_child()
+            return
+        # Shutdown is finished only once the final frames are relayed.
+        with self._shutdown.forwarding():
+            await self._forward_child()
+
+    async def _forward_child(self) -> None:
         stdout = self._child.stdout
         assert stdout is not None
         while True:
@@ -545,9 +553,10 @@ class SessionHost:
                     break
                 elif mtype == proto.MsgType.TERMINATE:
                     if self._shutdown is not None:
+                        # A v2 front stays for copilot's final frames.
                         self._shutdown.start()
-                    else:
-                        await self._terminate_child()
+                        continue
+                    await self._terminate_child()
                     if self._lifetime_policy == "legacy":
                         break
         except proto.ProtocolError:

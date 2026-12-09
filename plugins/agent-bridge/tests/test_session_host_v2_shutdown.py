@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+import io
 import json
 import os
 from pathlib import Path
@@ -367,13 +368,211 @@ async def test_an_attached_front_receives_final_frames_and_liveness(
         writer.close()
 
 
+class _FinalWordsChild(_FakeChild):
+    """A child that writes one last frame when it is killed."""
+
+    def kill(self) -> None:
+        self.killed = True
+        if self._returncode is None:
+            self.feed_frame(b'{"final":true}')
+            self.finish(-9)
+
+
+async def _attach(port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    reader, writer = await _connect(port)
+    await host_auth.client_handshake(
+        reader, writer, _auth(), _expected(port), purpose="attach", last_acked=0,
+    )
+    hello = await proto.read_message(reader)
+    assert hello is not None and hello[0] == proto.MsgType.HELLO
+    return reader, writer
+
+
+@pytest.mark.asyncio
+async def test_an_in_band_terminate_keeps_a_v2_front_for_final_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: False)
+    child = _FinalWordsChild()
+    # The default ``legacy`` policy: a v1 Host drops the front here.
+    async with _host(child) as (host, port):
+        reader, writer = await _attach(port)
+        await proto.write_message(writer, proto.MsgType.TERMINATE)
+        frame = await asyncio.wait_for(proto.read_message(reader), 5)
+        assert frame == (proto.MsgType.FRAME, proto.pack_frame(1, b'{"final":true}\n'))
+        liveness = await asyncio.wait_for(proto.read_message(reader), 5)
+        assert liveness == (proto.MsgType.LIVENESS, proto.pack_liveness(False, -9))
+        await asyncio.wait_for(host.wait_child(), 5)
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_finishes_only_after_a_backpressured_front_gets_final_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _subreaper(monkeypatch, set())
+    child = _FinalWordsChild()
+    async with _host(child) as (host, port):
+        reader, writer = await _attach(port)
+        # The front stops draining: every send to it waits for ``ready``.
+        ready = asyncio.Event()
+        flush = host._flush_front
+
+        async def backpressured(front: Any) -> None:
+            await ready.wait()
+            await flush(front)
+
+        monkeypatch.setattr(host, "_flush_front", backpressured)
+        child.feed_frame(b'{"id":1}')
+        await asyncio.sleep(0.05)
+        # The drain completes while the reader is still owed to the front.
+        assert await asyncio.wait_for(host.shutdown(), 5) == ("complete", 0)
+        await asyncio.sleep(0.1)
+        assert host._shutdown is not None and not host._shutdown.finished.is_set()
+        ready.set()
+        received = [await asyncio.wait_for(proto.read_message(reader), 5) for _ in range(3)]
+        assert received == [
+            (proto.MsgType.FRAME, proto.pack_frame(1, b'{"id":1}\n')),
+            (proto.MsgType.FRAME, proto.pack_frame(2, b'{"final":true}\n')),
+            (proto.MsgType.LIVENESS, proto.pack_liveness(False, -9)),
+        ]
+        await asyncio.wait_for(host.wait_child(), 5)
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_front_that_never_reads_holds_shutdown_only_to_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: False)
+    monkeypatch.setattr(host_shutdown, "SHUTDOWN_DEADLINE_S", 0.3)
+    child = _FakeChild()
+    child.finish(0)
+
+    async def nothing() -> None:
+        return None
+
+    shutdown = host_shutdown.Shutdown(
+        child, stop_accepting=lambda: None, terminate=nothing, drain_complete=None,
+    )
+    with shutdown.forwarding():
+        started = asyncio.get_running_loop().time()
+        assert await asyncio.wait_for(shutdown.run(), 2) == ("incomplete", 1)
+        assert not shutdown.finished.is_set()
+        await asyncio.wait_for(shutdown.finished.wait(), 2)
+        assert asyncio.get_running_loop().time() - started >= 0.25
+
+
+@pytest.mark.asyncio
+async def test_the_exit_relay_ends_by_the_deadline_plus_the_x_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: False)
+    monkeypatch.setattr(host_shutdown, "SHUTDOWN_DEADLINE_S", 0.1)
+    monkeypatch.setattr(host_shutdown, "X_WRITE_BOUND_S", 0.2)
+    child = _FakeChild()
+    child.finish(0)
+
+    async def nothing() -> None:
+        return None
+
+    async def stuck(_code: int) -> None:
+        await asyncio.Event().wait()
+
+    shutdown = host_shutdown.Shutdown(
+        child, stop_accepting=lambda: None, terminate=nothing, drain_complete=None,
+    )
+    shutdown.start()
+    # The reader reached copilot's EOF only after the bound had passed.
+    await asyncio.sleep(0.4)
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(shutdown.follow_exit(stuck), 1)
+    assert asyncio.get_running_loop().time() - started < 0.1
+    assert shutdown.finished.is_set()
+
+
+def _fake_proc(
+    monkeypatch: pytest.MonkeyPatch, tasks: list[Any], files: dict[str, Any],
+) -> None:
+    """Serve ``/proc`` listings and reads to host_shutdown from fakes."""
+    listings = iter(tasks)
+    real_listdir = os.listdir
+
+    def listdir(path: Any = ".") -> list[str]:
+        if path == "/proc/self/task":
+            listing = next(listings)
+            if isinstance(listing, BaseException):
+                raise listing
+            return [str(name) for name in listing]
+        if path == "/proc":
+            return [name.split("/")[2] for name in files if name.endswith("/stat")]
+        return real_listdir(path)
+
+    def fake_open(path: str, _mode: str = "r") -> Any:
+        content = files[path]
+        if isinstance(content, BaseException):
+            raise content
+        return io.BytesIO(content)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    monkeypatch.setattr(host_shutdown, "open", fake_open, raising=False)
+
+
+def _stat(pid: int, parent: int) -> bytes:
+    return f"{pid} (a) b) S {parent} 1 1 0".encode()
+
+
+def test_the_proc_scan_skips_only_a_process_that_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    me = os.getpid()
+    _fake_proc(monkeypatch, [], {
+        "/proc/11/stat": _stat(11, me),
+        "/proc/12/stat": _stat(12, 1),
+        "/proc/13/stat": FileNotFoundError(),
+        "/proc/14/stat": ProcessLookupError(),
+    })
+    assert host_shutdown._scan_children() == {11}
+
+
+@pytest.mark.parametrize("unreadable", [PermissionError(), OSError(5, "EIO"), b"", b"15 (a) S x"])
+def test_an_unreadable_or_malformed_stat_makes_the_scan_incomplete(
+    monkeypatch: pytest.MonkeyPatch, unreadable: Any,
+) -> None:
+    _fake_proc(monkeypatch, [], {
+        "/proc/11/stat": _stat(11, os.getpid()), "/proc/15/stat": unreadable,
+    })
+    assert host_shutdown._scan_children() is None
+
+
+@pytest.mark.parametrize(("tasks", "children", "expected"), [
+    ([["1", "2"], ["2", "1"]], [b"21 22\n", b""], {21, 22}),
+    # A thread ended (or began) while the files were read.
+    ([["1", "2"], ["1"]], [b"21\n", b"22\n"], {99}),
+    ([["1", "2"], OSError()], [b"21\n", b"22\n"], {99}),
+    # A missing or unreadable children file is never read as "no children".
+    ([["1", "2"], ["1", "2"]], [b"21\n", FileNotFoundError()], {99}),
+    ([["1", "2"], ["1", "2"]], [b"21\n", PermissionError()], {99}),
+    ([["1", "2"], ["1", "2"]], [b"21\n", b"2x\n"], {99}),
+])
+def test_children_listing_falls_back_to_the_scan_on_any_doubt(
+    monkeypatch: pytest.MonkeyPatch, tasks: list[Any], children: list[Any], expected: set[int],
+) -> None:
+    _fake_proc(monkeypatch, tasks, {
+        f"/proc/self/task/{tid}/children": content for tid, content in zip(("1", "2"), children)
+    })
+    monkeypatch.setattr(host_shutdown, "_scan_children", lambda: {99})
+    assert host_shutdown.list_children() == expected
+
+
 @pytest.mark.asyncio
 async def test_owner_stop_runs_a_v2_hosts_shutdown_instead_of_signalling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[str] = []
     monkeypatch.setattr(host_custody, "_arm_exit_deadline", lambda _bound: None)
-    monkeypatch.setattr(os, "killpg", lambda *_a: calls.append("killpg"))
+    # A negative-call sentinel; Windows has no killpg to replace.
+    monkeypatch.setattr(os, "killpg", lambda *_a: calls.append("killpg"), raising=False)
 
     class _Host:
         v2 = True

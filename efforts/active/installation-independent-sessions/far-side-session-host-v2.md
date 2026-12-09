@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: approved, revision 3.9. The open questions in section 18 are
+Status: approved, revision 3.10. The open questions in section 18 are
 decided. Revision history and the design-review findings are in
 Appendix A.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
@@ -548,9 +548,10 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
    Steps 3 and 4 both run under it. Nothing in them waits without a bound,
    so a copilot that never finishes exiting cannot keep shutdown from
    reaching the deadline. New connections are refused, and an `attach`
-   handshake that completes after this point is closed. An attached front
-   stays connected to receive copilot's final frames, and a `terminate`
-   handshake already in progress is still answered with `X`.
+   handshake that completes after this point is closed. An attached front,
+   including one that sent an in-band `TERMINATE`, stays connected to
+   receive copilot's final frames, and a `terminate` handshake already in
+   progress is still answered with `X`.
 3. Terminate copilot with the existing `_terminate_child`. Except under the
    `cli` lifetime policy (which awaits the child's own `terminate()`), that
    is an immediate SIGKILL tree walk with no SIGTERM grace period; adding
@@ -562,9 +563,13 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 4. Drain descendants concurrently with that wait. Repeatedly, until the
    deadline:
    - list the Host's direct children from every task's
-     `/proc/self/task/<tid>/children`, falling back to a `/proc` scan for
-     `ppid == self` when that file is unavailable, and exclude the
-     asyncio-owned copilot PID until its `wait()` has completed;
+     `/proc/self/task/<tid>/children`, and exclude the asyncio-owned
+     copilot PID until its `wait()` has completed. Any doubt about that
+     listing (an unreadable, missing or malformed file, or a task set that
+     changed while it was read) falls back to a `/proc` scan for
+     `ppid == self`. In the scan only an entry that has disappeared is
+     skipped; an entry that cannot be read or parsed makes the listing
+     fail, which counts as described below;
    - SIGKILL each listed child and reap it with `waitpid(pid, WNOHANG)`.
      The Host never calls `waitpid(-1)`;
    - a periodic reaper also reaps inherited zombie children by PID;
@@ -584,6 +589,13 @@ There is one shutdown routine. It runs on an authenticated `terminate`, on
 7. Exit without waiting for an unfinished copilot wait. The kernel
    re-parents a copilot that is still present, and because the drain was
    `incomplete` the claim and registration stay in place.
+
+The Host closes only after the routine has ended, every owed `X` has been
+written or abandoned, and the reader has relayed copilot's final output.
+The reader forwards copilot's last frames to an attached front and then
+its exit code and terminal liveness. A front that is slow to read holds
+the close until the shutdown deadline, not beyond it, and the exit relay
+ends by the deadline plus the 2 s `X` bound.
 
 A Host that is not a child subreaper cannot list the descendants it would
 have inherited, so its drain counts one remaining process for that and is
@@ -1343,6 +1355,7 @@ declined.
 | 3.7 | Session dirs on network filesystems are refused. | A.8 |
 | 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |
 | 3.9 | F1b implementation notes. | A.11 |
+| 3.10 | F1b review fixes: the close waits for the reader's final forwarding; an in-band `TERMINATE` keeps a v2 front; a child listing is never trusted on a read error. | A.12 |
 
 ### A.11 Revision 3.9: F1b implementation
 
@@ -1354,3 +1367,11 @@ declined.
 | 11-4 | A Host that is not a child subreaper, or whose child listing fails, counts one remaining process for what it cannot verify and never reports `complete`. A drain-complete step that raises also turns the result into `incomplete` with the files left in place. | 7.1 |
 | 11-5 | When copilot exits on its own, shutdown starts at its stdout end-of-file. Its exit code and terminal liveness reach an attached front only if its `wait()` completes before the routine ends, and that relay has the same 2 s bound as `X`. A periodic reaper (every 5 s) reaps exited children by PID and starts shutdown if copilot exited without its stdout closing. It excludes copilot's PID and assumes copilot is the Host's only asyncio-owned child process. | 7.1 |
 | 11-6 | Owner stop (`SIGTERM`) on a v2 Host runs the shutdown routine instead of the process-group kill and waits for any owed `X` before closing. The existing exit bound stays armed. An in-band `TERMINATE` frame from an attached v2 front starts the same routine, and once shutdown has started no front-loss reap decision is taken. | 7.1 |
+
+### A.12 Revision 3.10: F1b review fixes
+
+| # | Change | Sections |
+|---|---|---|
+| 12-1 | An in-band `TERMINATE` from an attached v2 front starts the shutdown routine and keeps that front connected, under every lifetime policy, so it receives copilot's final frames and terminal liveness. The `legacy` policy's disconnect after an in-band `TERMINATE` applies only to v1 Hosts. | 7.1 |
+| 12-2 | The Host's close also waits for the reader to relay copilot's final output. A front that stops reading holds it only until the shutdown deadline, and the exit relay ends by the deadline plus the `X` bound, so the 8 s margin below the owner-stop bound is unchanged. Where the Host cannot verify a subreaper drain, a descendant that keeps copilot's stdout open can hold the close until the deadline; `--launch-v2` refuses to start a Host that cannot become a subreaper. | 7.1 |
+| 12-3 | A child listing never treats a read error as an absent process. A per-task `children` file that cannot be read or parsed, or a task set that changes while it is read, falls back to the `/proc` scan. In the scan only a disappeared entry is skipped, and any other read or parse failure fails the listing, which keeps the drain `incomplete`. Where `/proc` hides other users' processes (`hidepid`), the fallback scan therefore fails and the drain stays `incomplete`. The scan runs only when the per-task files are unusable. | 7.1 |

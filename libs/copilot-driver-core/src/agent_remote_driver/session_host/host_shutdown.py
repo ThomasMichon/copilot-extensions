@@ -83,7 +83,13 @@ def _parent_pid(stat: bytes) -> int:
 
 
 def list_children() -> set[int] | None:
-    """The Host's direct children, or None when they cannot be listed."""
+    """The Host's direct children, or None when they cannot be listed.
+
+    Reads every thread's ``children`` file. Any doubt (an unreadable or
+    missing file, or a thread set that changed while it was read, since an
+    ending thread's children move to a thread already read) falls back to
+    the full ``/proc`` scan rather than trusting a partial listing.
+    """
     try:
         tasks = os.listdir("/proc/self/task")
     except OSError:
@@ -94,16 +100,18 @@ def list_children() -> set[int] | None:
         try:
             with open(f"/proc/self/task/{tid}/children", "rb") as handle:
                 found.update(int(pid) for pid in handle.read().split())
-        except FileNotFoundError:
-            # The thread ended, or the kernel lacks the children file.
-            if os.path.isdir(f"/proc/self/task/{tid}"):
-                readable = False
         except (OSError, ValueError):
+            # The thread ended, the kernel lacks the file, or it is unreadable.
             readable = False
+    try:
+        readable = readable and set(os.listdir("/proc/self/task")) == set(tasks)
+    except OSError:
+        readable = False
     return found if readable else _scan_children()
 
 
 def _scan_children() -> set[int] | None:
+    """Children by ``/proc/<pid>/stat`` parent; None unless every entry was read."""
     me = os.getpid()
     try:
         entries = [entry for entry in os.listdir("/proc") if entry.isdigit()]
@@ -113,11 +121,17 @@ def _scan_children() -> set[int] | None:
     for entry in entries:
         try:
             with open(f"/proc/{entry}/stat", "rb") as handle:
-                if _parent_pid(handle.read()) == me:
-                    found.add(int(entry))
-        except (OSError, ValueError, IndexError):
-            # Gone between the listing and the read.
-            continue
+                stat = handle.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # gone between the listing and the read
+        except OSError:
+            return None
+        try:
+            parent = _parent_pid(stat)
+        except (ValueError, IndexError):
+            return None
+        if parent == me:
+            found.add(int(entry))
     return found
 
 
@@ -206,9 +220,11 @@ class Shutdown:
     """A v2 Host's single shutdown routine, run at most once.
 
     It runs on an authenticated ``terminate``, on owner stop and when copilot
-    exits on its own. ``finished`` is set once the routine has ended and every
-    ``terminate`` connection waiting on it has written ``X`` or given up, so
-    nothing that waits on it can close the Host under an unsent ``X``.
+    exits on its own. ``finished`` is set once the routine has ended, every
+    ``terminate`` connection waiting on it has written ``X`` or given up, and
+    the reader has relayed copilot's final output or the deadline has passed,
+    so nothing that waits on it can close the Host under an unsent ``X`` or
+    under frames an attached front is still being sent.
     """
 
     def __init__(
@@ -223,11 +239,18 @@ class Shutdown:
         self._task: asyncio.Task[tuple[str, int]] | None = None
         self._side: set[asyncio.Future[Any]] = set()
         self._owners = 0
+        self._deadline = 0.0
+        self._lapse: asyncio.TimerHandle | None = None
+        self._forwarding = False
+        self._lapsed = False
         self.finished = asyncio.Event()
 
     def start(self) -> asyncio.Task[tuple[str, int]]:
         if self._task is None:
-            self._task = asyncio.get_running_loop().create_task(self._run())
+            loop = asyncio.get_running_loop()
+            self._deadline = loop.time() + SHUTDOWN_DEADLINE_S
+            self._lapse = loop.call_at(self._deadline, self._on_lapse)
+            self._task = loop.create_task(self._run(self._deadline))
             self._task.add_done_callback(lambda _task: self._settle())
         return self._task
 
@@ -237,6 +260,8 @@ class Shutdown:
 
     def cancel(self) -> list[asyncio.Future[Any]]:
         """Abandon the routine (Host teardown); a cancelled run reports nothing."""
+        if self._lapse is not None:
+            self._lapse.cancel()
         pending = [*self._side, *((self._task,) if self._task is not None else ())]
         for future in pending:
             future.cancel()
@@ -258,6 +283,22 @@ class Shutdown:
             self._owners -= 1
             self._settle()
 
+    @contextlib.contextmanager
+    def forwarding(self) -> Iterator[None]:
+        """Keep ``finished`` unset while copilot's output is still relayed.
+
+        The Host's reader holds this for its whole life, so ``finished``
+        waits for copilot's final frames to reach an attached front even
+        when that front is slow to read. Unlike ``hold`` it lapses at the
+        shutdown deadline: a front that stops reading cannot keep the Host.
+        """
+        self._forwarding = True
+        try:
+            yield
+        finally:
+            self._forwarding = False
+            self._settle()
+
     async def acknowledge(
         self, writer: asyncio.StreamWriter, session: host_auth.HandshakeSession,
         auth: host_auth.HostAuth,
@@ -276,7 +317,8 @@ class Shutdown:
         """Start shutdown at copilot's stdout EOF; relay its exit if seen.
 
         Never waits for copilot past the shutdown, and holds ``finished``
-        only for the bounded ``relay``, alongside any terminal ack.
+        only for the bounded ``relay``, which ends by the shutdown deadline
+        plus the ``X`` write bound.
         """
         task = self.start()
         with self.hold():
@@ -294,8 +336,10 @@ class Shutdown:
                     code = waiting.result()
                 except ProcessLookupError:
                     code = -1
+                # Like ``X``, the relay ends by the deadline plus its bound.
+                left = self._deadline + X_WRITE_BOUND_S - asyncio.get_running_loop().time()
                 with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(relay(code), X_WRITE_BOUND_S)
+                    await asyncio.wait_for(relay(code), max(0.0, min(X_WRITE_BOUND_S, left)))
             finally:
                 if not waiting.done():
                     waiting.cancel()
@@ -308,8 +352,15 @@ class Shutdown:
             if self._child.returncode is not None:
                 self.start()
 
+    def _on_lapse(self) -> None:
+        self._lapsed = True
+        self._settle()
+
     def _settle(self) -> None:
-        if self._owners == 0 and self._task is not None and self._task.done():
+        if (self._owners == 0 and self._task is not None and self._task.done()
+                and (self._lapsed or not self._forwarding)):
+            if self._lapse is not None:
+                self._lapse.cancel()
             self.finished.set()
 
     def _observe(self, awaitable: Awaitable[Any]) -> asyncio.Future[Any]:
@@ -318,9 +369,8 @@ class Shutdown:
         future.add_done_callback(_retire(self._side))
         return future
 
-    async def _run(self) -> tuple[str, int]:
+    async def _run(self, deadline: float) -> tuple[str, int]:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + SHUTDOWN_DEADLINE_S
         self._stop_accepting()
         # Shielded observers: a timeout abandons them without disturbing the
         # process object's own bookkeeping.
