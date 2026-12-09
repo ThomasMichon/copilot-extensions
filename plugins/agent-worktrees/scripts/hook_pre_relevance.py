@@ -26,6 +26,17 @@ def is_irrelevant(payload: dict[str, Any], contextual: bool, load_guard: Callabl
     # Cell admission and uncertain input retain the original policy path.
     if contextual or not isinstance(payload, dict):
         return False
+    if "toolCalls" in payload:
+        forms = load_guard("tool_call_forms.py")
+        if forms is None:
+            return False
+        try:
+            events = forms.tool_events(payload, strict=True)
+        except (TypeError, ValueError):
+            return False
+        return bool(events) and all(
+            is_irrelevant(event, contextual, load_guard) for event in events
+        )
     tool = str(payload.get("toolName") or payload.get("tool_name") or "")
     if tool not in _READ_TOOLS and tool not in {
         "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run",

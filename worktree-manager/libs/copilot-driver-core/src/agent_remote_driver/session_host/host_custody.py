@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import signal
 import sys
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 from .osutil import process_start_time
+
+log = logging.getLogger("agent-bridge.session-host")
 
 
 def boot_id() -> str:
@@ -199,20 +202,33 @@ def _arm_exit_deadline(bound: float) -> threading.Timer:
     return timer
 
 
-async def reap_child(child: Any, grace: float = _CHILD_PIPE_GRACE_S) -> None:
+async def reap_child(
+    child: Any, grace: float = _CHILD_PIPE_GRACE_S, *, terminate_grace: float = 0.0,
+) -> None:
     """Kill ``child`` if it still runs, then wait for its exit, not its pipes.
 
     ``Process.wait()`` also waits for the child's pipes to close, which a
     surviving descendant that inherited its stdout can postpone indefinitely.
     After ``grace`` the Host closes its own ends of those pipes, which ends the
     wait once the child's exit is known. A child already reaped is left as is.
+    With ``terminate_grace`` the child is first asked to exit with SIGTERM.
+    One ``wait()`` serves every step, so the whole reap is bounded.
     """
     if child.returncode is not None:
         return
-    with contextlib.suppress(ProcessLookupError):
-        child.kill()
-    waiter = asyncio.ensure_future(child.wait())
+    waiter: asyncio.Future[Any] | None = None
     try:
+        if terminate_grace > 0:
+            with contextlib.suppress(ProcessLookupError):
+                child.terminate()
+            waiter = asyncio.ensure_future(child.wait())
+            await asyncio.wait({waiter}, timeout=terminate_grace)
+            if waiter.done():
+                return
+        with contextlib.suppress(ProcessLookupError):
+            child.kill()
+        if waiter is None:
+            waiter = asyncio.ensure_future(child.wait())
         _done, pending = await asyncio.wait({waiter}, timeout=grace)
         if pending:
             close = getattr(getattr(child, "_transport", None), "close", None)
@@ -221,11 +237,10 @@ async def reap_child(child: Any, grace: float = _CHILD_PIPE_GRACE_S) -> None:
                     close()
             await asyncio.wait({waiter}, timeout=grace)
     finally:
-        if waiter.done():
-            if not waiter.cancelled():
-                waiter.exception()
-        else:
+        if waiter is not None and not waiter.done():
             waiter.cancel()
+        elif waiter is not None and not waiter.cancelled():
+            waiter.exception()
 
 
 def _kill_retained_child(child: Any) -> None:
@@ -249,12 +264,14 @@ async def _owner_stop(host: Any, child: Any) -> None:
     if getattr(host, "v2", False) is True:
         # The shutdown routine terminates the child and drains the tree
         # itself, and wait_child() lasts until every owed ``X`` is sent.
+        # A routine that fails is left to the launch child's failure
+        # teardown, which drains the tree; the bound above still ends it.
         try:
             await asyncio.shield(host.shutdown())
             await host.wait_child()
             await asyncio.shield(host.close())
         except Exception:
-            os._exit(_SIGTERM_STATUS)
+            log.warning("Session Host owner stop failed", exc_info=True)
         return
     # Never the Host's census-based child reap (its descendant walk signals
     # numeric pids that may have been reused): the group and the retained

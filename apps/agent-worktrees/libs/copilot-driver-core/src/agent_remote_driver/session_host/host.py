@@ -213,6 +213,10 @@ class SessionHost:
         return self._shutdown is not None
 
     @property
+    def v2_shutdown(self) -> host_shutdown.Shutdown | None:
+        return self._shutdown
+
+    @property
     def max_seq(self) -> int:
         return self._max_seq
 
@@ -260,7 +264,11 @@ class SessionHost:
             return
         # Shutdown is finished only once the final frames are relayed.
         with self._shutdown.forwarding():
-            await self._forward_child()
+            try:
+                await self._forward_child()
+            except Exception:
+                log.warning("Session Host child reader failed", exc_info=True)
+                await self._shutdown.reader_failed(self._child.stdout, self._relay_exit)
 
     async def _forward_child(self) -> None:
         stdout = self._child.stdout
@@ -310,7 +318,13 @@ class SessionHost:
             return
         task = asyncio.create_task(self._run_front(reader, writer))
         self._connections[task] = writer
-        task.add_done_callback(lambda done: self._connections.pop(done, None))
+        task.add_done_callback(self._front_done)
+
+    def _front_done(self, task: asyncio.Task[None]) -> None:
+        # A front's failure ends only that connection, never the Host.
+        self._connections.pop(task, None)
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("Session Host front failed", exc_info=task.exception())
 
     async def _run_front(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         tasks = []
@@ -888,6 +902,8 @@ class SessionHost:
                 self._reader_task = asyncio.create_task(self._reader_loop())
                 if self._shutdown is not None:
                     self._shutdown_watch = asyncio.create_task(self._shutdown.watch())
+                    self._shutdown.supervise(self._reader_task, "reader")
+                    self._shutdown.supervise(self._shutdown_watch, "watch")
                 await self._server.start_serving()
                 return int(self._server.sockets[0].getsockname()[1])
         except BaseException:

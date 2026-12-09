@@ -33,19 +33,13 @@ async def spawn_attested(
         except OSError:
             pass
         reader.close()
-        if child is not None and child.returncode is None:
-            try:
-                child.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(child.wait(), 5)
-            except asyncio.TimeoutError:
-                child.kill()
-                await child.wait()
         if child is not None:
             from .child_io import finish_stderr_capture
+            from .host_custody import reap_child
 
+            # Bounded even when a descendant holds the child's pipes; a v2
+            # launch child's failure teardown then drains that descendant.
+            await reap_child(child, terminate_grace=5)
             await finish_stderr_capture(child)
         raise
     finally:
