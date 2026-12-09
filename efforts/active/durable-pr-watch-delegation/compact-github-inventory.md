@@ -4,7 +4,8 @@ Back to [Durable PR-Watch Delegation](README.md) and its
 [observation readiness gate](prime-time-readiness.md).
 
 **Status:** Reviewed in [#15890](https://github.com/ThomasMichon/copilot-extensions/pull/15890);
-implementation and runtime selection remain open.
+native provider merged in [#15892](https://github.com/ThomasMichon/copilot-extensions/pull/15892);
+observer migration and runtime selection remain open.
 **Tracking:** [#6007](https://github.com/ThomasMichon/copilot-extensions/issues/6007).
 This is an agent-recommended refinement of the existing observation lane,
 not a new population, credential owner or polling loop.
@@ -96,7 +97,7 @@ evidence, never complete PR snapshots or permission to expand enrollment.
 ## Serial delivery and validation
 
 - [x] Review this proposal before implementation.
-- [ ] Expand the native provider with the fixed query, typed result, strict
+- [x] Expand the native provider with the fixed query, typed result, strict
   optional selection and additive capability; retain existing callers.
 - [ ] Migrate the existing observer/configuration conditionally, including
   shared durable query admission and independently selected scalar snapshots.
@@ -147,3 +148,28 @@ consumer. After making the optional CLI's page-size argument explicit for
 typing, its contained parser/legacy-inventory packet passes 95 tests with
 verified cleanup. Documentation and install-contract checks pass; no runtime
 or observer selection changed during qualification.
+
+### 2026-12-08 - Native provider merged
+
+PR [#15892](https://github.com/ThomasMichon/copilot-extensions/pull/15892)
+merged after current-head Copilot approval and required checks. Primary-limit
+headers remain effective even when an HTTP-success body's quota is malformed,
+without discarding a separately valid current page. Focused provider controls
+pass 100 tests after that correction, and both changed files pass strict Linux
+and Windows typing. No deployed selection changed.
+
+The next slice migrates Core consumption and local configuration independently
+of snapshot batching. It reuses existing account/API admission; released
+compatibility, authorized adoption and the full observation readiness gate
+remain open.
+
+### 2026-12-08 - Consumer prepared
+
+The optional Core reader and local configuration reuse the existing admission
+row while leaving scalar snapshots independently selectable. The observer,
+admission and compatibility packet passes 90 tests; the final focused reader
+packet passes 14, including delayed cleanup, an unknown later send, prefix
+refusal and a real native child. Service configuration passes 22 focused tests.
+All nine changed Python files pass whole-file strict Linux and Windows checking.
+Lint, documentation consistency and install-contract checks pass. These are
+source controls, not release, installed adoption or full-population evidence.
