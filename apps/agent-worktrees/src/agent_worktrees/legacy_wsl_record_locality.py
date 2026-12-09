@@ -13,7 +13,10 @@ readers. No stored machine, config or reference string is rewritten.
 
 from __future__ import annotations
 
+import collections
 import logging
+import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -33,6 +36,44 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _RESOLUTION_ERRORS = (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, ExecutionSpaceError)
+_WARNING_COOLDOWN_SECONDS = 300.0
+_WARNING_MAX_ENTRIES = 256
+_warning_lock = threading.Lock()
+_warning_timestamps: collections.OrderedDict[tuple[str, str, str], float] = collections.OrderedDict()
+
+
+def clear_warning_throttle() -> None:
+    """Clear per-process locality warning suppression state (for tests)."""
+    with _warning_lock:
+        _warning_timestamps.clear()
+
+
+def _warn_throttled(kind: str, target_key: str, message: str, exc: BaseException) -> None:
+    now = time.monotonic()
+    err_text = str(exc)
+    cache_key = (kind, target_key, err_text)
+    with _warning_lock:
+        last = _warning_timestamps.get(cache_key)
+        if last is not None and now - last < _WARNING_COOLDOWN_SECONDS:
+            _warning_timestamps.move_to_end(cache_key)
+            return
+        if cache_key not in _warning_timestamps and len(_warning_timestamps) >= _WARNING_MAX_ENTRIES:
+            expired = [
+                k for k, ts in _warning_timestamps.items()
+                if now - ts >= _WARNING_COOLDOWN_SECONDS
+            ]
+            for k in expired:
+                _warning_timestamps.pop(k, None)
+            if len(_warning_timestamps) >= _WARNING_MAX_ENTRIES:
+                # Aggregate active overflow under a single per-kind key so memory stays
+                # strictly bounded and >256 targets never thrash the cooldown.
+                cache_key = (kind, "__overflow__", "")
+                overflow_last = _warning_timestamps.get(cache_key)
+                if overflow_last is not None and now - overflow_last < _WARNING_COOLDOWN_SECONDS:
+                    return
+        _warning_timestamps[cache_key] = now
+        _warning_timestamps.move_to_end(cache_key)
+    _LOG.warning(message, exc)
 
 
 def _actual_platform() -> str:
@@ -177,7 +218,12 @@ def resolve_legacy_wsl_owner_ref(ref: "ClaimRef", config: cfg.Config) -> Path | 
         ):
             return None
     except _RESOLUTION_ERRORS as exc:
-        _LOG.warning("Cannot establish record alias execution locality: %s", exc)
+        _warn_throttled(
+            "alias-locality",
+            f"{ref.project}/{ref.worktree_id}/{ref_machine}",
+            "Cannot establish record alias execution locality: %s",
+            exc,
+        )
         return None
     path = cfg.project_dir(ref.project) / "worktrees" / f"{ref.worktree_id}.yaml"
     if not path.exists():
@@ -247,7 +293,12 @@ def resolve_legacy_wsl_owner_ref(ref: "ClaimRef", config: cfg.Config) -> Path | 
         if not record_namespace_matches(record, receiving_config):
             return None
     except _RESOLUTION_ERRORS as exc:
-        _LOG.warning("Cannot establish legacy WSL record locality: %s", exc)
+        _warn_throttled(
+            "record-locality",
+            f"{ref.project}/{ref.worktree_id}/{ref_machine}",
+            "Cannot establish legacy WSL record locality: %s",
+            exc,
+        )
         return None
     # Current registry selection and the receiving namespace qualify an alias;
     # legacy naming fields in the record supply no identity evidence.

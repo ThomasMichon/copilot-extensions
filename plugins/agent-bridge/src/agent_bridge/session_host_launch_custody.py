@@ -24,6 +24,7 @@ class _SessionHostLaunchCustodyMixin:
         from zdd.diagnostics import process_start_time
 
         if self._host_index is not None:
+            identity = getattr(spawned, "runtime_identity", None)
             record = HostRecord(
                 session_id=session_id,
                 port=spawned.local_port,
@@ -47,6 +48,9 @@ class _SessionHostLaunchCustodyMixin:
                         **({"host_group_leader": spawned.host_group_leader}
                            if isinstance(spawned, PinnedSpawnedHost) else {}),
                     } if spawned.boundary == "local" else {}),
+                    # The container or CodeSpace the launch ran in.
+                    **({"runtime_identity": dict(identity)}
+                       if isinstance(identity, dict) and identity else {}),
                     # A hosted transport's pinned identities and stderr log.
                     **(extra or {}),
                 },

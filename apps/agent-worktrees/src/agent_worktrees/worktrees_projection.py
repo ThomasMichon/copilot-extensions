@@ -23,6 +23,7 @@ from typing import Any
 from . import worktrees_observation_contract as observations
 from .worktrees_projection_index import (
     INDEX_SCHEMA,
+    IndexDiff,
     ProjectionError,
     ProjectionOwnershipChanged,
     ProjectionUnavailable,
@@ -199,6 +200,7 @@ class _Publication:
     semantic_revisions: dict[str, int] | None = None
     semantic_rows: dict[str, str] | None = None
     wire_platform: str | None = None
+    latest_inputs: dict[str, str] | None = None
 
     def read(self, ids: Iterable[str], *, quality: str, contract_version: int = 1) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
@@ -260,6 +262,7 @@ class _PreparedPublication:
     changed: dict[str, str]
     observation_rows: list[tuple[str, str, str]]
     reuse_index: bool
+    index_diff: IndexDiff | None = None
 
 
 class WorktreesProjection:
@@ -453,14 +456,42 @@ class WorktreesProjection:
                 raise ProjectionUnavailable("projection publisher is closed")
             previous = self._projects.get(project)
         encoded: dict[str, str] = {}
+        latest_inputs: dict[str, str] = {}
         raw_rows: dict[str, dict[str, Any]] = {}
         semantic_rows: dict[str, str] = {}
-        identities = []
+        identities: list[dict[str, Any]] = []
+        unchanged_ids: set[str] = set()
+        same_platform = previous is not None and self.wire_platform == previous.wire_platform
+        can_reuse_previous = (
+            same_platform
+            and previous is not None
+            and previous.latest_inputs is not None
+            and previous.semantic_rows is not None
+            and previous.semantic_revisions is not None
+            and previous.observations is not None
+        )
         for row in rows:
             wid, payload = _encode_row(row)
             if wid in encoded:
                 raise ProjectionError("duplicate current worktree identity")
+            if (
+                can_reuse_previous
+                and previous is not None
+                and previous.latest_inputs is not None
+                and previous.latest_inputs.get(wid) == payload
+            ):
+                assert previous.semantic_rows is not None
+                encoded[wid] = previous.rows[wid]
+                latest_inputs[wid] = previous.latest_inputs[wid]
+                semantic_rows[wid] = previous.semantic_rows[wid]
+                unchanged_ids.add(wid)
+                # All five identity fields were validated by _encode_row as immutable scalars.
+                identities.append({field: row.get(field) for field in (
+                    "id", "status", "platform", "codename", "checkout_present",
+                )})
+                continue
             encoded[wid] = payload
+            latest_inputs[wid] = payload
             # Iterators may reuse the row dictionary and its nested fact values.
             row = json.loads(payload)
             raw_rows[wid] = row
@@ -478,13 +509,28 @@ class WorktreesProjection:
             previous is not None and previous.index_key == index_key
         ) else None
         reuse_index = index is not None
+        index_diff: IndexDiff | None = None
         if index is None:
-            index = SelectionIndex(identities)
+            prev_index = previous.index if previous is not None else None
+            if prev_index is not None:
+                index = SelectionIndex(identities, previous=prev_index)
+                index_diff = index.diff(prev_index)
+            else:
+                index = SelectionIndex(identities)
         revision = previous.revision + 1 if previous is not None else 1
         facts: dict[str, dict[str, Any]] = {}
         versions: dict[str, int] = {}
         changed = {}
         for wid, payload in encoded.items():
+            if wid in unchanged_ids:
+                assert (
+                    previous is not None
+                    and previous.semantic_revisions is not None
+                    and previous.observations is not None
+                )
+                versions[wid] = previous.semantic_revisions[wid]
+                facts[wid] = previous.observations[wid]
+                continue
             row = raw_rows[wid]
             old_payload = None if previous is None else previous.rows.get(wid)
             same = (
@@ -497,7 +543,6 @@ class WorktreesProjection:
                 versions[wid] = previous.semantic_revisions[wid]
             else:
                 versions[wid] = revision
-            same_platform = previous is not None and self.wire_platform == previous.wire_platform
             if not (same and same_platform and payload == old_payload):
                 wire_row = (
                     {"platform": self.wire_platform, **row}
@@ -520,14 +565,14 @@ class WorktreesProjection:
                 changed[wid] = payload
         publication = _Publication(
             self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
-            facts, versions, semantic_rows, self.wire_platform,
+            facts, versions, semantic_rows, self.wire_platform, latest_inputs,
         )
         observation_rows = [
             (project, wid, json.dumps({
                 "semantic_revision": versions[wid], **facts[wid],
             }, separators=(",", ":")))
             for wid in encoded
-            if (
+            if wid not in unchanged_ids and (
                 previous is None
                 or previous.observations is None
                 or previous.semantic_revisions is None
@@ -537,7 +582,7 @@ class WorktreesProjection:
         ]
         return _PreparedPublication(
             self._writer_id, project, previous, publication, changed,
-            observation_rows, reuse_index,
+            observation_rows, reuse_index, index_diff,
         )
 
     def publish_prepared(
@@ -569,6 +614,7 @@ class WorktreesProjection:
                     prepared.changed, prepared.observation_rows, publication.index,
                     prepared.reuse_index, publication.revision, publication.observed_at,
                     authority_check, ensure_schema=ensure_schema,
+                    index_diff=prepared.index_diff,
                 )
             if reclaim_pages:
                 self._storage_maintenance_pending = True
@@ -582,7 +628,7 @@ class WorktreesProjection:
         encoded: dict[str, str], changed: dict[str, str],
         observation_rows: list[tuple[str, str, str]], index: SelectionIndex, reuse_index: bool,
         revision: int, observed_at: float, authority_check: Callable[[], bool] | None,
-        *, ensure_schema: bool = True,
+        *, ensure_schema: bool = True, index_diff: IndexDiff | None = None,
     ) -> bool:
         if ensure_schema:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -625,9 +671,11 @@ class WorktreesProjection:
              else SCHEMA_VERSION, self.generation, revision,
              observed_at, len(encoded)),
         )
+        index_deleted = False
         if not reuse_index:
-            index.persist(conn, project)
-        return bool(removed or not reuse_index)
+            use_diff = index_diff if not ensure_schema else None
+            index_deleted = index.persist(conn, project, diff=use_diff)
+        return bool(removed or index_deleted)
 
     def read(
         self, project: str, *, worktree_id: str | None = None, codename: str | None = None,

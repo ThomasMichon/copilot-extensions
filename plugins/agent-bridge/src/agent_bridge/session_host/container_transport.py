@@ -21,6 +21,13 @@ from typing import TYPE_CHECKING, Any
 from agent_procutil import no_window_flags
 from ssh_manager import ConnectionManager, SSHConfig
 
+from .runtime_state import (
+    RuntimeState,
+    classify_container,
+    container_identity,
+    valid_container_identity,
+)
+
 if TYPE_CHECKING:
     from .spawner import CodeSpaceSpawner
 
@@ -457,6 +464,34 @@ class ContainerTransport:
             and state.get("running") is True
             and identity_matches
         )
+
+    async def _query_state(self, *extra: str) -> object:
+        """One provider reply, or ``None`` when the query failed."""
+        from ..transport import _reresolve_stale_interpreter
+
+        self._state_command = _reresolve_stale_interpreter(self._state_command)
+        try:
+            rc, out, _err = await _run_provider(
+                [*self._state_command, *extra], timeout=45.0,
+            )
+            return json.loads(out.decode()) if rc == 0 else None
+        except (OSError, RuntimeError, ValueError):  # ValueError: undecodable output
+            return None
+
+    async def runtime_identity(self) -> dict[str, Any]:
+        """The running container's identity to pin, or ``{}``; never wakes it."""
+        return container_identity(
+            await self._query_state(), self._name, self._container_id_prefix,
+        )
+
+    async def runtime_state(self, recorded: object) -> RuntimeState:
+        """Classify the pinned container, queried by its full id; never wakes it."""
+        if not valid_container_identity(recorded):
+            return classify_container(None, recorded)
+        reply = await self._query_state(
+            "--expected-container-id", recorded["container_id"],
+        )
+        return classify_container(reply, recorded)
 
     def ssh_config(self) -> SSHConfig:
         return self._config

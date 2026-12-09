@@ -62,18 +62,20 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
 
 # Bridge-side facts about a launch that a record rebuilt from its far side
 # cannot know. A same-launch recovery keeps them; only an explicit value in
-# the replacement changes one: how the launch was started and a stop the
-# bridge owes it. A manual permission posture never loosens for its launch.
-_LAUNCH_POSTURE = ("manual_permissions", "pending_stop")
+# the replacement changes one: how the launch was started, a stop the
+# bridge owes it and the runtime (container or CodeSpace) it was pinned to
+# at launch. A manual permission posture never loosens for its launch.
+_LAUNCH_POSTURE = ("manual_permissions", "pending_stop", "runtime_identity")
 
 
 def _launch_posture_kept(current: HostRecord, replacement: HostRecord) -> dict[str, Any]:
     """``replacement``'s extra, keeping ``current``'s launch posture for the same launch.
 
     A remote recovery rebuilds the record of the launch it found, which
-    cannot know how that launch was started; a different launch (another
-    nonce) keeps its own. A launch once recorded manual stays manual, so a
-    later callback-free reattach never auto-approves it.
+    cannot know how that launch was started or which runtime it was pinned
+    to; a different launch (another nonce, or none) keeps its own. A launch
+    once recorded manual stays manual, so a later callback-free reattach
+    never auto-approves it.
     """
     extra = dict(replacement.extra)
     if current.nonce and current.nonce == replacement.nonce:
