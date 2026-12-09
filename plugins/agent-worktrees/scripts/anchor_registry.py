@@ -39,13 +39,16 @@ def _mapping_observed(document: object, section: str) -> bool:
     )
 
 
-def _load_document(text: str) -> tuple[Any, str]:
-    try:
-        return json.loads(text), "json"
-    except ValueError:
-        import yaml
+def _load_document(text: str, *, observe: bool) -> Any:
+    # Published observations keep their existing parser contract across versions.
+    if not observe:
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    import yaml
 
-        return yaml.safe_load(text), "pyyaml"
+    return yaml.safe_load(text)
 
 
 def load_base_repo_names(
@@ -59,14 +62,14 @@ def load_base_repo_names(
         _inventory_observation(_observations, source, "none", reason=type(exc).__name__)
         return set()
     try:
-        data, parser = _load_document(text)
+        data = _load_document(text, observe=_observations is not None)
         projects = (data or {}).get("projects") or {}
         names: set[str] = {
             str(name) for name, meta in projects.items()
             if isinstance(meta, dict) and meta.get("base_repo") is True
         } if isinstance(projects, dict) else set()
         _inventory_observation(
-            _observations, source, parser,
+            _observations, source, "pyyaml",
             reason="" if _mapping_observed(data, "projects") else "invalid-projects-shape",
         )
         return names
@@ -104,7 +107,7 @@ def _load_worktree_class_anchors(
         _inventory_observation(_observations, source, "none", reason=type(exc).__name__)
         return []
     try:
-        data, parser = _load_document(text)
+        data = _load_document(text, observe=_observations is not None)
         anchors: list[dict[str, str]] = []
         repos = (data or {}).get("repos") or {}
         if isinstance(repos, dict):
@@ -116,7 +119,7 @@ def _load_worktree_class_anchors(
                     if isinstance(p, str) and p.strip():
                         anchors.append({"name": str(name), "path": p.strip()})
         _inventory_observation(
-            _observations, source, parser,
+            _observations, source, "pyyaml",
             reason="" if _mapping_observed(data, "repos") else "invalid-repos-shape",
         )
         return anchors
