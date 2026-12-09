@@ -2,12 +2,13 @@
 
 Back to the [canonical effort](README.md).
 
-Status: accepted. R0, the interleaving harness and characterization suite,
-and R1, the index writer (3.6), are implemented; R2 and the owner slices are
-not. Scope: `plugins/agent-bridge`. This is a prerequisite for the remaining
-Session Host slices: S6a-2 (hosted relaunch) and S6b (removal of the
-process-owned path), and builds on S6a-1 (#15750), which has landed. Section 9
-records how the design changed in review and implementation.
+Status: accepted. R0, the interleaving harness and characterization suite;
+R1, the index writer (3.6); and R2, the single write point for `status`,
+`client` and `_prompt_task`, are implemented; the owner slices are not. Scope:
+`plugins/agent-bridge`. This is a prerequisite for the remaining Session Host
+slices: S6a-2 (hosted relaunch) and S6b (removal of the process-owned path),
+and builds on S6a-1 (#15750), which has landed. Section 9 records how the
+design changed in review and implementation.
 
 ## 1. Why
 
@@ -662,7 +663,7 @@ handlers can't interleave, because the owner still runs one step at a time.
 |---|---|---|---|
 | R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (`interleave_points`, a no-op in production) pause one operation while another runs; R0 places `interrupt.fenced` and `stop.fenced`, and later slices add checkpoints where a scenario needs one. A pinned inventory classifies every call one per-session method makes to another through `self` (same session, other session, or a background task or manager pass), so a new call fails until it is classified. Recorded flows show which same-session calls run nested in the caller's task. Scenarios cover Interrupt and Stop queue behaviour and a Stop during an implicit resume, and the read-time status inputs (3.2) are characterized. S6a-1's findings keep the regressions that landed with each fix. The suite runs once, on the one code path. |
 | R1 | Writer thread per event loop for the Host index and cleanup ledger; data-only jobs; on-loop lock-wait check (warns in production, strict in tests) | none (latency only) | `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers run their transactions as writer jobs, and the cleanup ledger's settle wait polls on the loop between writer steps. `run_off_loop` remains only for blocking reaps. Existing on-loop call sites are listed in `LEGACY_ON_LOOP`. |
-| R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules. Adds an assertion, in warn mode, that writes happen on the owner's task or one of its registered effects. |
+| R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules; a source scan test keeps direct writes out. Until R3a installs the owner check through `install_write_check`, the check only requires a write to run on an event-loop thread. Hydration from the database (`session_state.hydrating`) is exempt, because it runs before anything else can reach the sessions and may run from a CLI or a worker thread. A failed check warns once per call site, or raises under `AGENT_BRIDGE_STRICT_SESSION_WRITES=1`, which the agent-bridge tests set. |
 | R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures and effect registry | none (not wired) | Unit-tested on its own. |
 | R3b | Step 1: split each per-session method into an external entrypoint and an owner-local `_handle_*` body, then route the entrypoints through the owner | operations on one session serialize | The risk PR. Same-session nested calls use the `_handle_*` bodies, and the self-send guard (3.3) fails loudly on any that were missed. It runs the full R0 suite. Background turn tasks register with the owner. |
 | R4 | State enum, `decide()` skeleton, transition table and exhaustive table tests | none | States are derived from the current fields. |

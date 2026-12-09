@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from . import relationship_authority as authority
-from .models import SessionStatus
+from .session_status import SessionStatus
+from .session_state import publish
 
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
@@ -17,7 +18,7 @@ def owned(session: Session) -> bool:
     return session.target.type == "remote-acp" and session.target.caller_owner_ref is not None
 
 
-def client_quiescent(client) -> bool:
+def client_quiescent(client: Any) -> bool:
     transport = getattr(client, "_remote_transport", None)
     return (
         not client.is_running and not client.has_active_background_tasks
@@ -25,7 +26,7 @@ def client_quiescent(client) -> bool:
     )
 
 
-def binding(session: Session) -> dict:
+def binding(session: Session) -> dict[str, Any]:
     return {
         "target": session.target.remote_acp,
         "project": session.target.project,
@@ -33,7 +34,7 @@ def binding(session: Session) -> dict:
     }
 
 
-def _row(manager: SessionManager, session: Session) -> dict:
+def _row(manager: SessionManager, session: Session) -> dict[str, Any]:
     row = manager._db.get_relationship(session.session_id)
     if row is None or row["owner"] != session.target.caller_owner_ref or row["recovery"]["binding"] != binding(session):
         raise authority.RelationshipRefused("Managed relationship journal is missing or changed")
@@ -49,7 +50,7 @@ def native_ids(manager: SessionManager, session: Session) -> set[str]:
     return {value for value in values if value is not None}
 
 
-def _reconcile_native_id(manager: SessionManager, session: Session) -> dict:
+def _reconcile_native_id(manager: SessionManager, session: Session) -> dict[str, Any]:
     row = _row(manager, session)
     if row["phase"] in {"attempting", "retiring", "retired"} and row["native_id"] is None:
         stored = manager._db.get_session(session.session_id)
@@ -67,9 +68,9 @@ def _reconcile_native_id(manager: SessionManager, session: Session) -> dict:
 
 
 async def _transaction(
-    manager: SessionManager, session: Session, operation: str, payload: dict,
+    manager: SessionManager, session: Session, operation: str, payload: dict[str, Any],
     *, closed: bool = False, allow_closed: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     row = _row(manager, session)
     try:
         result = await authority.command(operation, row["owner"], payload)
@@ -105,7 +106,7 @@ async def acquire(manager: SessionManager, session: Session, requested_native_id
     if row["claim"] is not None and row["native_id"]:
         authority.require_binding_capacity(row["claim"])
         await bind(manager, session, row["native_id"])
-        return row["native_id"]
+        return cast("str | None", row["native_id"])
     if row["claim"] is None:
         await authority.require_capability()
     result = await _transaction(manager, session, "reserve", {
@@ -123,7 +124,7 @@ async def acquire(manager: SessionManager, session: Session, requested_native_id
         )
     if row["phase"] == "attempting":
         manager._db.save_relationship_claim(session.session_id, result, "reserved")
-    return row["requested_native_id"]
+    return cast("str | None", row["requested_native_id"])
 
 
 def enter_attempt(manager: SessionManager, session: Session) -> None:
@@ -168,7 +169,7 @@ async def assert_admission(manager: SessionManager, session: Session) -> None:
         raise authority.RelationshipRefused("Managed relationship changed during admission")
 
 
-def inspection(manager: SessionManager, session: Session) -> dict:
+def inspection(manager: SessionManager, session: Session) -> dict[str, Any]:
     if not owned(session):
         return {"ownership": "unowned"}
     row = manager._db.get_relationship(session.session_id)
@@ -177,7 +178,7 @@ def inspection(manager: SessionManager, session: Session) -> dict:
     return inspect_row(row)
 
 
-def inspect_row(row: dict) -> dict:
+def inspect_row(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "ownership": "owned" if row["phase"] == "bound" else row["phase"],
         "relationship_id": row["id"], "owner": row["owner"],
@@ -187,7 +188,7 @@ def inspect_row(row: dict) -> dict:
     }
 
 
-def verification(manager: SessionManager, subject: str) -> dict:
+def verification(manager: SessionManager, subject: str) -> dict[str, Any]:
     if not isinstance(subject, str) or not subject.startswith(authority.NAMESPACE + ":l1.") or len(subject) > 4096:
         raise authority.RelationshipRefused("Invalid relationship verification subject")
     row = manager._db.relationship_subject(subject)
@@ -239,9 +240,9 @@ async def _end_locked(manager: SessionManager, session: Session) -> None:
                 await client.shutdown()
                 if not client_quiescent(client):
                     raise authority.RelationshipUnknown("Local remote transport did not quiesce")
-                session.client = None
+                publish(session, client=None)
             manager._db.retire_relationship(session.session_id)
-            session.status = SessionStatus.STOPPED
+            publish(session, status=SessionStatus.STOPPED)
             manager._db.update_session_stopped(session.session_id, time.time(), False)
             if row["claim"] is None:
                 result = await authority.command("inspect", row["owner"], {
@@ -269,7 +270,7 @@ async def _end_locked(manager: SessionManager, session: Session) -> None:
                 )
                 manager._db.save_relationship_claim(session.session_id, result, "closed")
         manager._db.update_session_status(session.session_id, SessionStatus.ENDED.value, time.time())
-        session.status = SessionStatus.ENDED
+        publish(session, status=SessionStatus.ENDED)
         if session.event_log:
             session.event_log.append("relationship_retired", inspection(manager, session))
         manager._sessions.pop(session.session_id, None)

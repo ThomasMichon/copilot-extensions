@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from . import queued_recovery
+from .session_state import publish
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
@@ -47,8 +48,7 @@ class _HostLivenessMixin:
                 return
 
             def settle() -> None:
-                session.client = None
-                session.status = SessionStatus.STOPPED
+                publish(session, client=None, status=SessionStatus.STOPPED)
                 self._db.update_session_status(
                     session.session_id, SessionStatus.STOPPED.value, time.time(),
                 )
@@ -140,8 +140,8 @@ class _HostLivenessMixin:
                 if client is not None:
                     client.mark_host_child_exited(-1)
                 if session.client is client:
-                    session.client = None
-                session.status = SessionStatus.STOPPED
+                    publish(session, client=None)
+                publish(session, status=SessionStatus.STOPPED)
                 self._db.update_session_status(
                     session.session_id, SessionStatus.STOPPED.value, time.time()
                 )

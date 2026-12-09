@@ -24,6 +24,7 @@ from agent_bridge.models import AttentionReason
 from agent_bridge.session_host.host_index import HostIndex
 from agent_bridge.session_manager import SessionManager
 from agent_bridge.session_observation_contract import ReadRequest, decode, read_position, validate_frame
+from agent_bridge.session_state import hydrating
 from agent_bridge.session_status import SessionStatus
 
 
@@ -373,10 +374,12 @@ def test_defer_prepared_merge_while_another_writer_is_active(tmp_db: Database) -
     assert prepared is not None
     with closing(sqlite3.connect(tmp_db.db_path)) as writer:
         writer.execute("BEGIN IMMEDIATE")
-        mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
+        with hydrating():
+            mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
         assert session.awaiting_maintenance_refresh
         writer.rollback()
-    mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
+    with hydrating():  # a synchronous test has no loop for the write check
+        mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
     assert not session.awaiting_maintenance_refresh
 
 
@@ -414,7 +417,8 @@ def test_dequeued_event_fences_only_its_session(
             if not same_session:
                 prepared = InheritedRefresh.read(tmp_db, row, None, target=RefreshTarget.capture(session))
                 assert prepared is not None
-            mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
+            with hydrating():
+                mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
             assert session.awaiting_maintenance_refresh == same_session and reader.latest_id == 1
         finally:
             release.set()
@@ -425,7 +429,8 @@ def test_dequeued_event_fences_only_its_session(
         return
     retry = InheritedRefresh.read(tmp_db, row, None, target=RefreshTarget.capture(session))
     assert retry is not None
-    mgr._rehydrate(merge=True, session_id=sid, prepared=retry)
+    with hydrating():
+        mgr._rehydrate(merge=True, session_id=sid, prepared=retry)
     assert not session.awaiting_maintenance_refresh and reader.get_events(1)[0].event == "turn_complete"
     assert reader.append("agent_message", {"text": "next"}).id == 3
 
