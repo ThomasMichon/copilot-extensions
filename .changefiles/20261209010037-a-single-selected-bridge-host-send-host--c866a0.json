@@ -1,0 +1,9 @@
+{
+  "comment": "A single selected Bridge host (send --host, list --host) is read within the 60-second fleet boundary instead of the 15-second per-host share, so a slow but healthy host is no longer reported unavailable.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

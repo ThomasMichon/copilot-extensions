@@ -62,6 +62,9 @@ async def _observe_hosts(
     service = getattr(request.app.state, "remote_operations", None)
     service = service or RemoteOperationService(resolver)
     limit = asyncio.Semaphore(4)
+    # The per-host bound only keeps one slow host from delaying the others;
+    # a single selected host gets the whole fleet read boundary.
+    single = len(selected) == 1 and deadline is None
 
     async def read(host: str) -> tuple[str, dict[str, Any]]:
         async with limit:
@@ -69,6 +72,10 @@ async def _observe_hosts(
                 if is_local_route(resolver, host):
                     result = await asyncio.wait_for(
                         inventory(request, local_only=True), HOST_TIMEOUT
+                    )
+                elif single:
+                    result = await asyncio.wait_for(
+                        service.bridge_inventory(host, timeout=FLEET_TIMEOUT), FLEET_TIMEOUT
                     )
                 else:
                     result = await asyncio.wait_for(service.bridge_inventory(host), HOST_TIMEOUT)
