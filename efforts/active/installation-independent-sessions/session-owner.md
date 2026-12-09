@@ -954,7 +954,10 @@ Implementing R3a changed 3.1, 3.3, 3.5 and 7 in these ways:
   Shutdown queued while the region runs cancels it, once: a step is never
   cancelled twice, by a later sweeping command, the owner's own cancellation
   or the owner's exit, so cleanup the first cancellation started inside the
-  region finishes before the next step (or before a replacement owner). One queued before the region is
+  region finishes before the next step (or before a replacement owner). A
+  cancellation already underway in the step's own task, such as its own
+  `asyncio.timeout()` or `deadline_scope()` expiring, counts as that one
+  cancellation: the owner issues none, and the step is treated as preempted. One queued before the region is
   entered makes it refuse to start. Either way the command is refused
   with "stopping". A step that outlives the cancellation (Python 3.11's
   `asyncio.wait_for` can absorb one) enters no further region, and its reply

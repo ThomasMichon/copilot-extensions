@@ -94,20 +94,30 @@ class _Running:
     cancelled: bool = False
 
     def cancel(self, msg: str | None = None) -> bool:
-        """Cancel the step at most once; whether this call cancelled it.
+        """Cancel the step at most once; whether this call took its one cancellation.
 
         A second cancellation would interrupt the cleanup the first one started.
+        That includes a cancellation already underway in the step's own task, such
+        as its ``asyncio.timeout()`` or ``deadline_scope()`` expiring: it counts as
+        the step's one cancellation, and no other is issued.
         """
         if self.cancelled or self.task.done():
             return False
         self.cancelled = True
-        self.task.cancel(msg)
+        if not _cancelling(self.task):
+            self.task.cancel(msg)
         return True
 
     @property
     def sweepable(self) -> bool:
         message = self.envelope.message
         return isinstance(message, Command) and message.kind in SWEPT
+
+
+def _cancelling(task: asyncio.Task[Any]) -> int:
+    """The cancellation requests pending on ``task`` (``Task.cancelling()``, 3.11+)."""
+    cancelling: Callable[[], int] | None = getattr(task, "cancelling", None)
+    return 0 if cancelling is None else cancelling()
 
 
 def _retrieve(task: asyncio.Task[Any]) -> None:

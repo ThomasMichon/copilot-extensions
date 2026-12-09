@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from agent_bridge.session_launch_lock import detached_context
+from agent_bridge.session_launch_lock import deadline_scope, detached_context
 from agent_bridge.session_owner.messages import (
     Command,
     CommandKind,
@@ -20,7 +20,13 @@ from agent_bridge.session_owner.messages import (
     Message,
     OwnerGone,
 )
-from agent_bridge.session_owner.owner import OWNER_ENDED, OWNER_FAILED, SHUTTING_DOWN, SessionOwner
+from agent_bridge.session_owner.owner import (
+    OWNER_ENDED,
+    OWNER_FAILED,
+    SHUTTING_DOWN,
+    STOPPING,
+    SessionOwner,
+)
 from agent_bridge.session_owner.registry import OwnerRegistry
 from agent_bridge.session_owner.write_check import NO_OWNER, OUTSIDE_OWNER, owner_write_check
 from agent_bridge.session_state import WriteCheck, install_write_check, publish
@@ -359,6 +365,69 @@ async def test_an_owner_failure_does_not_cancel_a_preempted_steps_cleanup_again(
     cleanup_gate.set()
     await until(lambda: registry.peek("a") is None)
     assert trace == ["cleaned"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupter", ["stop", "owner failure"])
+async def test_a_step_timeout_cleanup_is_not_cancelled_again(interrupter: str) -> None:
+    effect_gate, cleanup_gate = asyncio.Event(), asyncio.Event()
+    cleaning = asyncio.Event()
+    trace: list[str] = []
+
+    async def work() -> None:
+        await effect_gate.wait()
+
+    def broken(outcome: Any) -> Event:
+        raise KeyError("no event for this outcome")
+
+    async def launch(owner: SessionOwner, message: Message) -> Any:
+        owner.start_effect("inspect", work(), gens=Generations(), to_event=broken)
+
+    async def submit(owner: SessionOwner, message: Message) -> Any:
+        with owner.preemptible():
+            try:
+                async with deadline_scope(asyncio.get_running_loop().time()):
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        cleaning.set()
+                        await cleanup_gate.wait()  # the step's own timeout's cleanup
+                        trace.append("cleaned")
+                        raise
+            except TimeoutError:
+                trace.append("timed out")
+                return "timed out"
+
+    async def stop(owner: SessionOwner, message: Message) -> Any:
+        trace.append("stop")
+
+    registry = registry_of(Script(start=launch, submit=submit, stop=stop), at_rest=never_at_rest)
+    await registry.call("a", Command(K.START))
+    owner = registry.peek("a")
+    assert owner is not None
+    caller = asyncio.create_task(registry.call("a", Command(K.SUBMIT)))
+    await cleaning.wait()
+    if interrupter == "stop":
+        stop_reply = reply_of(registry.post("a", Command(K.STOP)))
+    else:
+        effect_gate.set()
+    for _ in range(5):
+        await asyncio.sleep(0)  # let the interruption reach the step
+    assert trace == []
+
+    cleanup_gate.set()
+    if interrupter == "stop":
+        with pytest.raises(CommandRefused) as refused:
+            await asyncio.wait_for(caller, 5)
+        assert refused.value.reason == STOPPING  # a preempted step's reply is unchanged
+        await asyncio.wait_for(stop_reply, 5)
+        assert trace == ["cleaned", "timed out", "stop"]
+    else:
+        with pytest.raises(OwnerGone):
+            await asyncio.wait_for(caller, 5)
+        await until(lambda: registry.peek("a") is None)
+        assert trace == ["cleaned", "timed out"]
+    effect_gate.set()
 
 
 def test_the_registry_belongs_to_one_loop() -> None:
