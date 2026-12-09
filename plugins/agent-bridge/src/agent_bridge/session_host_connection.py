@@ -16,12 +16,14 @@ from .committed_cleanup import finish_committed
 from .connect import ConnectError, ConnectStage
 from .hosted_transport_prepare import HostedLaunch, _HostedTransportMixin, child_exit_handler, spawner_stderr_tail
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
-from .session_host_launch_custody import _SessionHostLaunchCustodyMixin
+from .session_host_launch_custody import _SessionHostLaunchCustodyMixin, _spawn_unowned_launch
 from .session_host_launch_fence import LaunchFencePendingError, _SessionHostLaunchFenceMixin
 from .session_host_reattach import _SessionHostReattachMixin
 from .session_host_retirement import _RemoteRetirementMixin
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .acp_client import AcpClient
     from .hosted_transport_launch import HostedLaunchCustody
     from .local_launch_owner import LocalLaunchOwner
@@ -75,6 +77,7 @@ class _SessionHostConnectionMixin(
         suppress_replay: bool = True,
         keep_auto_approve: bool = False,
         session_cwd: str | None = None,
+        on_registered: Callable[[Any], None] | None = None,
     ) -> tuple[AcpClient, str]:
         """Spawn a child inside a survivable Session Host and drive ACP over the
         reattachable loopback endpoint (Session-Host mode).
@@ -89,6 +92,14 @@ class _SessionHostConnectionMixin(
         ``hosted_launch`` hosts a prepared command transport process instead of
         a local copilot launch; ``privileged_session`` binds the elevated
         relay's source context after ACP ``initialize``.
+
+        A launch no owner holds but this caller (no ``hosted_launch``,
+        ``acquisition_launch`` or ``recovery_operation``) is reaped when its
+        spawn, connection setup or ACP start fails or is cancelled; a local
+        spawn's Host is kept through a cancellation until it can be.
+        ``on_registered`` receives such a launch's index record (``None``
+        without an index) once it is registered, so a caller can retire
+        exactly that launch if it fails later.
         """
         from .session_host.acp_adapter import open_acp_streams
         self = cast("SessionManager", self)
@@ -244,9 +255,16 @@ class _SessionHostConnectionMixin(
                 host_options["acquisition_launch"] = acquisition_launch
             if recovery_operation is not None:
                 host_options["recovery_operation"] = recovery_operation
-            spawned = await step("session-host-start", spawner.spawn(
+            unowned = hosted_launch is None and acquisition_launch is None and (
+                recovery_operation is None
+            )  # No owner holds this launch but its caller.
+            spawning = spawner.spawn(
                 args, cwd=work_dir, env=child_env, session_id=session_id,
                 **host_options,
+            )
+            spawned = await step("session-host-start", (
+                _spawn_unowned_launch(self, spawner, spawning, session_id, parity_fault_result)
+                if unowned and getattr(spawner, "boundary", None) == "local" else spawning
             ))
             timing.add("host_spawn", time.monotonic() - step_started)
             # The start tokens a hosted record carries are the ones its custody
@@ -255,40 +273,50 @@ class _SessionHostConnectionMixin(
                 dict(cast("HostedLaunchCustody", spawner).launch_identity(spawned))
                 if hosted_launch is not None else {}
             )
-            # Retain a remote-boundary forward so reattach can refresh it and
-            # teardown can cancel it.
-            if getattr(spawned, "forward", None) is not None:
-                self._forwards[session_id] = spawned.forward
-            relays = getattr(spawned, "relay", None)
-            if relays is not None:
-                if not isinstance(relays, (list, tuple, set)):
-                    relays = [relays]
-                relays = list(relays)
-                if relays:
-                    self._relays[session_id] = relays
-            step_started = time.monotonic()
-            sock = await step(
-                "session-host-connect", SessionHostClient.connect(port=spawned.local_port),
-            )
-            if hosted_launch is not None:  # Its custody closes it on any failure.
-                cast("HostedLaunchCustody", spawner).retain_connection(sock)
-            if acquisition_launch is not None:
-                acquisition_launch._socket = sock
-            if recovery_operation is not None:
-                recovery_operation.socket = sock
-            timing.add("host_connect", time.monotonic() - step_started)
-            step_started = time.monotonic()
-            hello = await step("session-host-attach", sock.attach(0, nonce=spawned.nonce.encode()))
-            timing.add("host_attach", time.monotonic() - step_started)
-            step_started = time.monotonic()
-            streams = await step("session-host-streams", open_acp_streams(sock))
-            if hosted_launch is not None:
-                cast("HostedLaunchCustody", spawner).retain_connection(streams)
-            if acquisition_launch is not None:
-                acquisition_launch._streams = streams
-            if recovery_operation is not None:
-                recovery_operation.streams = streams
-            timing.add("host_streams", time.monotonic() - step_started)
+            sock = streams = None
+            try:
+                # Retain a remote-boundary forward so reattach can refresh it and
+                # teardown can cancel it.
+                if getattr(spawned, "forward", None) is not None:
+                    self._forwards[session_id] = spawned.forward
+                relays = getattr(spawned, "relay", None)
+                if relays is not None:
+                    if not isinstance(relays, (list, tuple, set)):
+                        relays = [relays]
+                    relays = list(relays)
+                    if relays:
+                        self._relays[session_id] = relays
+                step_started = time.monotonic()
+                sock = await step(
+                    "session-host-connect", SessionHostClient.connect(port=spawned.local_port),
+                )
+                if hosted_launch is not None:  # Its custody closes it on any failure.
+                    cast("HostedLaunchCustody", spawner).retain_connection(sock)
+                if acquisition_launch is not None:
+                    acquisition_launch._socket = sock
+                if recovery_operation is not None:
+                    recovery_operation.socket = sock
+                timing.add("host_connect", time.monotonic() - step_started)
+                step_started = time.monotonic()
+                hello = await step(
+                    "session-host-attach", sock.attach(0, nonce=spawned.nonce.encode()),
+                )
+                timing.add("host_attach", time.monotonic() - step_started)
+                step_started = time.monotonic()
+                streams = await step("session-host-streams", open_acp_streams(sock))
+                if hosted_launch is not None:
+                    cast("HostedLaunchCustody", spawner).retain_connection(streams)
+                if acquisition_launch is not None:
+                    acquisition_launch._streams = streams
+                if recovery_operation is not None:
+                    recovery_operation.streams = streams
+                timing.add("host_streams", time.monotonic() - step_started)
+            except BaseException as exc:
+                if unowned:
+                    await self._unowned_setup_failed(
+                        exc, spawner, spawned, sock, streams, session_id, parity_fault_result,
+                    )
+                raise
 
             async def _closer() -> None:
                 await streams.aclose()
@@ -378,9 +406,7 @@ class _SessionHostConnectionMixin(
                         timing.add("session_new_total", time.monotonic() - step_started)
                     log.info("ACP launch timing: result=ok %s", timing.summary())
                 except asyncio.CancelledError:
-                    if hosted_launch is None and acquisition_launch is None and (
-                        recovery_operation is None
-                    ):  # No owner holds this launch but its cancelled caller.
+                    if unowned:  # No owner holds this launch but its cancelled caller.
                         await self._abandon_unowned_launch(
                             None, spawner, spawned, sock, streams, session_id,
                             parity_fault_result,
@@ -507,6 +533,8 @@ class _SessionHostConnectionMixin(
                     spawner, spawned, sock, streams, session_id, extra, parity_fault_result,
                 )
             )
+            if on_registered is not None and hosted_launch is None:
+                on_registered(record)
         if hosted_launch is not None:
             # A transport child is not a local copilot: no local privileged
             # launch evidence or worktree bridge lock describes it.

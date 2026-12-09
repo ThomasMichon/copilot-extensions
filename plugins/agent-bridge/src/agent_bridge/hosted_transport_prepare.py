@@ -284,9 +284,12 @@ def spawner_stderr_tail(spawner: Any) -> str:
 
 
 # Failed launches whose reap did not finish, by session: a start that failed
-# before its index record existed and whose cleanup hold could not be written
-# has no other obligation, so the next launch of the session settles it first.
-_UNSETTLED: dict[str, HostedLaunchCustody] = {}
+# before its index record existed and whose cleanup hold could not be written,
+# or a relaunch whose retirement failed before its retiring marker, has no
+# other obligation, so the next launch of the session settles it first. Each
+# holder is an ``async reap(manager, session_id, reason)`` with ``reaped``
+# left ``None`` until nothing more is owed.
+_UNSETTLED: dict[str, Any] = {}
 
 
 async def _settle_unsettled(manager: Any, session_id: str) -> None:

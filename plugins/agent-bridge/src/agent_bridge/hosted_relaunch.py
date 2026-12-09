@@ -23,8 +23,11 @@ A relaunch decides before it changes anything, in two steps:
 
 A hosted client's shutdown only detaches from its Host, which never stops on
 its own under the ``acp`` lifetime policy. A round that fails, or is
-cancelled, after its launch connected therefore retires that launch through
-:class:`RelaunchRound`, so no Host outlives the attempt that started it.
+cancelled, after its launch started therefore retires that launch through
+:class:`RelaunchRound`, so no Host outlives the attempt that started it. The
+round retires only the launch it started, never one another bridge indexed for
+the session meanwhile, and keeps a retirement that did not finish as the
+session's unsettled launch until one does.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ from .hosted_transport_prepare import (
     prepare_hosted_launch,
     spawner_stderr_tail,
 )
+from .session_host_launch_fence import LaunchFencePendingError
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -93,17 +97,67 @@ async def prepare_relaunch(
     return PreparedLaunch(target, hosted)
 
 
+class _LocalRetirement:
+    """Retire the one local launch a round registered, through the launch fence.
+
+    The record it holds pins that launch's identity and owner generation, so
+    a launch another writer indexed for the session meanwhile -- another
+    bridge's relaunch, or an adoption by another generation -- is refused as
+    superseded and left alone. Like a command launch's custody, it reports
+    :attr:`reaped` once nothing more is owed: the launch is retired, no longer
+    this round's, or its committed ``retiring`` marker holds the obligation.
+    ``None`` until then, so :func:`~.hosted_transport_prepare._settle_unsettled`
+    can keep and retry it.
+    """
+
+    def __init__(self, record: Any) -> None:
+        self.record = record
+        self.reaped: dict[str, Any] | None = None
+
+    async def reap(self, manager: SessionManager, session_id: str, reason: str) -> None:
+        if self.reaped is not None:
+            return
+        if self.record is None:  # No index: nothing was registered to retire.
+            self.reaped = {"retired": False}
+            return
+        session = manager._sessions.get(session_id)
+        # As before any relaunch: a background reap of this session not under
+        # the caller's launch lock is waited out first.
+        await manager._await_hosted_reap(
+            session_id, getattr(session, "_lifecycle_lock", None),
+        )
+        try:
+            await manager._reap_launch(self.record, reason)
+        except LaunchFencePendingError as exc:
+            if exc.superseded:
+                log.info("Relaunched launch of session %s is no longer indexed as this "
+                         "round's (%s); leaving it to its owner", session_id, exc.reason)
+                self.reaped = {"retired": False, "superseded": exc.reason}
+                return
+            if exc.signalled:  # The committed retiring marker now owns the stop.
+                self.reaped = {"retired": False, "pending": exc.reason}
+            raise
+        self.reaped = {"retired": True}
+
+
 class RelaunchRound:
     """One relaunch attempt: the launch it started, retired if the attempt fails.
 
-    ``started`` is ``"local"`` (a local agent under a Session Host indexed for
-    the session), ``"command"`` (a command transport under :attr:`custody`)
-    or ``None`` (nothing connected; a failed connect cleaned up after itself).
+    ``started`` is ``"local"`` (a local agent under a Session Host, set once
+    its launch is indexed for the session and held by :attr:`local`),
+    ``"command"`` (a command transport under :attr:`custody`, set once it
+    connected) or ``None`` (nothing to retire; a failed connect cleaned up
+    after itself).
     """
 
     def __init__(self, manager: SessionManager) -> None:
         self.custody: HostedLaunchCustody = manager._hosted_launch_custody()
+        self.local: _LocalRetirement | None = None
         self.started: str | None = None
+
+    def _registered(self, record: Any) -> None:
+        self.local = _LocalRetirement(record)
+        self.started = "local"
 
     async def stderr_tail(self) -> str:
         """The command transport's captured stderr tail (``""`` for any other)."""
@@ -112,32 +166,35 @@ class RelaunchRound:
     async def retire(self, manager: SessionManager, session: Session, reason: str) -> None:
         """Stop and retire the launch this round started, if any.
 
-        A command launch is reaped through its custody; one whose reap does not
-        finish stays unsettled for the session, so its next launch settles it
-        first. A local launch is retired like any indexed launch before a
-        relaunch; an exit that is not confirmed raises and leaves its record
-        marked ``retiring``, which refuses the next launch until it is.
+        A command launch is reaped through its custody; a local launch is
+        retired through the fence as the record this round registered, so a
+        launch another writer indexed since is left alone. One whose
+        retirement does not finish -- before a durable ``retiring`` marker
+        took the obligation over -- stays unsettled for the session, so its
+        next launch settles it first and is refused while it cannot.
         """
         started, self.started = self.started, None
         if started is None:
             return
         sid = session.session_id
-        if started == "command":
-            try:
-                await self.custody.reap(manager, sid, reason)
-            finally:
-                if self.custody.spawned is not None and self.custody.reaped is None:
-                    _UNSETTLED[sid] = self.custody
-            return
-        await manager._retire_before_owned_spawn(session, reason=reason)
+        holder: Any = self.custody if started == "command" else self.local
+        try:
+            await holder.reap(manager, sid, reason)
+        finally:
+            owed = holder.reaped is None and (
+                started == "local" or self.custody.spawned is not None
+            )
+            if owed:
+                _UNSETTLED[sid] = holder
 
     async def retire_owned(self, manager: SessionManager, session: Session, reason: str) -> bool:
         """:meth:`retire`, finished through a cancellation; whether one landed meanwhile.
 
         The round is the launch's only holder, so a cancellation of the caller
         is held until the retirement ends and reported (``True``) for the
-        caller to re-raise. A failure is logged; the retirement's durable state
-        refuses a relaunch beside a launch that may still run.
+        caller to re-raise. A failure is logged; the session's unsettled
+        launch, or the retirement's durable state, refuses a relaunch beside
+        a launch that may still run.
         """
         if self.started is None:
             return False
@@ -165,8 +222,9 @@ async def relaunch_hosted(
     The caller holds the session's lifecycle lock. A launch an earlier failure
     left unsettled, or a previous launch whose processes may still run,
     refuses before anything is retired. ``load_session_id`` loads that native
-    session; ``None`` creates a new one. ``relaunch.started`` is set only once
-    the new launch connected.
+    session; ``None`` creates a new one. ``relaunch.started`` is set once a
+    local launch is indexed (so a later failure of its connect retires it) or
+    a command launch connected (its custody reaps a failed connect).
     """
     from .connect import ConnectTracker
     from .session_manager import _venue_workspace_cwd
@@ -186,7 +244,7 @@ async def relaunch_hosted(
             mcp_servers=session.mcp_servers, load_session_id=load_session_id,
             model=session.model_override, effort=session.effort_override,
             suppress_replay=suppress_replay, keep_auto_approve=keep_auto_approve,
-            session_cwd=cwd,
+            session_cwd=cwd, on_registered=relaunch._registered,
         )
     else:
         result = await manager._connect_owned_host(
@@ -195,6 +253,6 @@ async def relaunch_hosted(
             suppress_replay=suppress_replay, keep_auto_approve=keep_auto_approve,
             session_cwd=cwd, custody=relaunch.custody,
         )
-    relaunch.started = prepared.kind
+        relaunch.started = "command"
     log.info("Relaunched session %s under a local Session Host (%s)", sid, prepared.kind)
     return result

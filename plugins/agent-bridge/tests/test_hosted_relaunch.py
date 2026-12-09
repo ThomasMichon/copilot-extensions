@@ -4,7 +4,8 @@
 resync yet; these tests pin its contract: selection and preparation leave the
 session's launch in place, a pending cleanup refuses before the retirement,
 the retirement precedes the connect, and a round retires only a launch it
-started.
+started -- the one it registered, never a replacement another writer indexed --
+keeping a retirement that did not finish unsettled until one does.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_bridge import hosted_cleanup_pending, hosted_relaunch
+from agent_bridge import hosted_cleanup_pending, hosted_relaunch, hosted_transport_prepare
 from agent_bridge.hosted_relaunch import (
     PreparedLaunch,
     RelaunchRound,
@@ -25,6 +26,7 @@ from agent_bridge.hosted_relaunch import (
     relaunch_hosted,
 )
 from agent_bridge.hosted_transport_prepare import _UNSETTLED, HostedLaunch
+from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.transport import SpawnTarget
 
 _SID = "relaunch-session"
@@ -48,10 +50,16 @@ class _Custody:
 
 
 class _Manager:
-    def __init__(self, *, connect_error: BaseException | None = None) -> None:
+    def __init__(
+        self, *, connect_error: BaseException | None = None, registers: bool = True,
+    ) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.custody = _Custody()
         self._connect_error = connect_error
+        self._registers = registers
+        self.record = SimpleNamespace(session_id=_SID, boundary="local", nonce="round")
+        self.reap_error: BaseException | None = None
+        self._sessions: dict[str, Any] = {}
 
     def _hosted_launch_custody(self) -> _Custody:
         return self.custody
@@ -61,8 +69,18 @@ class _Manager:
     ) -> None:
         self.calls.append(("retire", (spawn_target, reason)))
 
+    async def _await_hosted_reap(self, session_id: str, own_lock: Any) -> None:
+        pass
+
+    async def _reap_launch(self, rec: Any, reason: str) -> None:
+        self.calls.append(("reap", (rec, reason)))
+        if self.reap_error is not None:
+            raise self.reap_error
+
     async def _connect_via_session_host(self, target: Any, **kwargs: Any) -> tuple[str, str]:
         self.calls.append(("connect-local", kwargs))
+        if self._registers:  # The launch is indexed before its connect can fail.
+            kwargs["on_registered"](self.record)
         if self._connect_error is not None:
             raise self._connect_error
         return "client", "acp-local"
@@ -193,8 +211,10 @@ async def test_a_local_relaunch_retires_the_indexed_launch_before_connecting(
     assert [name for name, _ in manager.calls] == ["retire", "connect-local"]
     assert manager.calls[0][1] == (target, "replaced by a hosted relaunch")
     assert manager.calls[1][1]["load_session_id"] == "native-1"
+    assert manager.calls[1][1]["on_registered"] == relaunch._registered
     assert result == ("client", "acp-local")
     assert relaunch.started == "local"
+    assert relaunch.local is not None and relaunch.local.record is manager.record
 
 
 @pytest.mark.asyncio
@@ -239,7 +259,7 @@ async def test_a_pending_cleanup_refuses_before_the_launch_is_retired(
 
 @pytest.mark.asyncio
 async def test_a_failed_connect_leaves_the_round_nothing_to_retire() -> None:
-    manager: Any = _Manager(connect_error=RuntimeError("connect failed"))
+    manager: Any = _Manager(connect_error=RuntimeError("connect failed"), registers=False)
     relaunch = RelaunchRound(manager)
 
     with pytest.raises(RuntimeError, match="connect failed"):
@@ -259,17 +279,113 @@ async def test_a_failed_connect_leaves_the_round_nothing_to_retire() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_connect_failing_after_registration_retires_that_launch() -> None:
+    """4851579100: the launch indexed for this round, not whatever is indexed later."""
+    manager: Any = _Manager(connect_error=RuntimeError("connect failed"))
+    relaunch = RelaunchRound(manager)
+
+    with pytest.raises(RuntimeError, match="connect failed"):
+        await relaunch_hosted(
+            manager, _session(), prepared=PreparedLaunch(SpawnTarget(type="local")),
+            on_acp_event=None, permission_callback=None, load_session_id=None, relaunch=relaunch,
+        )
+    assert relaunch.started == "local"
+
+    assert await relaunch.retire_owned(manager, _session(), "round failed") is False
+    assert manager.calls[-1] == ("reap", (manager.record, "round failed"))
+    assert [name for name, _ in manager.calls] == ["retire", "connect-local", "reap"]
+    assert relaunch.started is None and _SID not in _UNSETTLED
+
+
+@pytest.mark.asyncio
 async def test_a_round_retires_its_local_launch_through_the_fence() -> None:
     manager: Any = _Manager()
     relaunch = RelaunchRound(manager)
-    relaunch.started = "local"
+    record = SimpleNamespace(session_id=_SID, boundary="local")
+    relaunch._registered(record)
 
     await relaunch.retire(manager, _session(), "round failed")
 
-    assert manager.calls == [("retire", (None, "round failed"))]
+    assert manager.calls == [("reap", (record, "round failed"))]
     assert relaunch.started is None
     await relaunch.retire(manager, _session(), "again")
     assert len(manager.calls) == 1
+    assert _SID not in _UNSETTLED
+
+
+@pytest.mark.asyncio
+async def test_a_round_without_an_index_has_no_local_launch_to_retire() -> None:
+    manager: Any = _Manager()
+    relaunch = RelaunchRound(manager)
+    relaunch._registered(None)
+
+    await relaunch.retire(manager, _session(), "round failed")
+
+    assert manager.calls == []
+    assert relaunch.started is None and _SID not in _UNSETTLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["superseded", "retiring"])
+async def test_a_launch_no_longer_indexed_as_the_rounds_is_left_to_its_owner(
+    reason: str,
+) -> None:
+    """4851579100: the fence refuses a replacement; the round owes nothing more."""
+    manager: Any = _Manager()
+    manager.reap_error = LaunchFencePendingError(_SID, reason)
+    relaunch = RelaunchRound(manager)
+    relaunch._registered(manager.record)
+
+    await relaunch.retire(manager, _session(), "round failed")
+
+    assert relaunch.local is not None and relaunch.local.reaped == {
+        "retired": False, "superseded": reason,
+    }
+    assert _SID not in _UNSETTLED
+
+
+@pytest.mark.asyncio
+async def test_a_signalled_stop_is_left_to_its_committed_retiring_marker() -> None:
+    manager: Any = _Manager()
+    manager.reap_error = LaunchFencePendingError(_SID, "exit", signalled=True)
+    relaunch = RelaunchRound(manager)
+    relaunch._registered(manager.record)
+
+    with pytest.raises(LaunchFencePendingError):
+        await relaunch.retire(manager, _session(), "round failed")
+
+    assert _SID not in _UNSETTLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    LaunchFencePendingError(_SID, "lock"),
+    LaunchFencePendingError(_SID, "read"),
+    LaunchFencePendingError(_SID, "flush"),
+    OSError("index unavailable"),
+], ids=["lock", "read", "flush", "os-error"])
+async def test_a_local_retirement_failing_before_its_marker_stays_unsettled(
+    error: BaseException,
+) -> None:
+    """4851579173: nothing durable owns the stop yet, so the session still owes it."""
+    manager: Any = _Manager()
+    manager.reap_error = error
+    relaunch = RelaunchRound(manager)
+    relaunch._registered(manager.record)
+
+    with pytest.raises(type(error)):
+        await relaunch.retire(manager, _session(), "round failed")
+    assert relaunch.started is None
+    assert _UNSETTLED[_SID] is relaunch.local
+
+    # The next launch of the session settles it first, refusing while it cannot.
+    with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+        await hosted_transport_prepare._settle_unsettled(manager, _SID)
+    assert _UNSETTLED[_SID] is relaunch.local
+    manager.reap_error = None
+    await hosted_transport_prepare._settle_unsettled(manager, _SID)
+    assert _SID not in _UNSETTLED
+    assert [args[0] for name, args in manager.calls if name == "reap"] == [manager.record] * 3
 
 
 @pytest.mark.asyncio
@@ -302,14 +418,14 @@ async def test_a_cancelled_caller_still_finishes_the_round_retirement() -> None:
     manager: Any = _Manager()
     retired: list[str] = []
 
-    async def retire(session: Any, spawn_target: Any = None, *, reason: str = "") -> None:
+    async def reap(rec: Any, reason: str) -> None:
         began.set()
         await gate.wait()
         retired.append(reason)
 
-    manager._retire_before_owned_spawn = retire
+    manager._reap_launch = reap
     relaunch = RelaunchRound(manager)
-    relaunch.started = "local"
+    relaunch._registered(manager.record)
 
     task = asyncio.create_task(relaunch.retire_owned(manager, _session(), "cancelled"))
     await began.wait()
@@ -319,4 +435,4 @@ async def test_a_cancelled_caller_still_finishes_the_round_retirement() -> None:
 
     assert await task is True
     assert retired == ["cancelled"]
-    assert relaunch.started is None
+    assert relaunch.started is None and _SID not in _UNSETTLED
