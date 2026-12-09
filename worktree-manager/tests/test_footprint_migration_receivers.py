@@ -646,7 +646,7 @@ def test_a_census_root_with_spaces_keeps_its_argument_boundaries(tmp_path: Path)
         return lifecycle.configuration_prefix([ProcessInfo(7, 1, None, cmdline, None, argv)])
 
     expected = ("--configuration-root", str(root))
-    assert prefix(cast(str, command), argv) == expected
+    assert prefix(command, argv) == expected
     assert prefix(f"python3 -m agent_vault --configuration-root {root} service run") == expected
     assert prefix(f"python3 -m agent_vault --configuration-root={root} --foreground") == expected
     missing = tmp_path / "gone repo"
