@@ -1,0 +1,9 @@
+{
+  "comment": "Reduce promotion unit packet audit, context, verification, and AST overhead",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
