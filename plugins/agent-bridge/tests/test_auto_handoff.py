@@ -214,9 +214,21 @@ class TestPromptTriggeredHandoff:
         self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
         _patch_acp: MagicMock, mock_acp_client: MagicMock,
     ) -> None:
-        mock_acp_client.send_prompt = AsyncMock(return_value={
-            "response_text": "## Objective\nX", "stop_reason": "end_turn",
-        })
+        # Hold the successor's seed turn (the second prompt, after the
+        # predecessor's brief) so the successor is still warm when the user's
+        # prompt arrives, as it is in practice; an instant mock seed could
+        # settle before admission and make the outcome depend on scheduling.
+        release_seed = asyncio.Event()
+        calls = 0
+
+        async def send_prompt(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                await release_seed.wait()
+            return {"response_text": "## Objective\nX", "stop_reason": "end_turn"}
+
+        mock_acp_client.send_prompt = AsyncMock(side_effect=send_prompt)
         sm = _sm(tmp_db, enabled=True)
         pred = await sm.start_session(spawn_target, caller_id="wt-1")
         pred._crossed_thresholds.add("critical")  # already saturated
@@ -236,6 +248,11 @@ class TestPromptTriggeredHandoff:
         # The result names the session that took the prompt, so a caller acting
         # on "its" session afterwards (a cooperative stop) can follow it.
         assert result["session_id"] == succ.session_id
+        assert calls == 2  # the user's prompt waits behind the held seed
+
+        release_seed.set()
+        assert succ._prompt_task is not None
+        await succ._prompt_task
 
     @pytest.mark.asyncio
     async def test_prompt_without_optin_is_normal_delivery(

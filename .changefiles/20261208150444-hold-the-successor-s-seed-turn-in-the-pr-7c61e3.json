@@ -1,0 +1,9 @@
+{
+  "comment": "Hold the successor's seed turn in the prompt-triggered handoff test, so its queued-delivery check no longer depends on how many scheduler turns the predecessor's stop takes.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
