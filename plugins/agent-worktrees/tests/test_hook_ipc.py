@@ -4134,6 +4134,33 @@ def test_native_tool_client_forwards_caller_policy_not_resident_env(
         assert "callerElevated" not in metadata and "toolResult" not in sent
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_native_tool_client_selects_agent_home_monitor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: bool,
+) -> None:
+    def answer(name: str) -> Callable[[str, dict[str, Any], float], dict[str, Any]]:
+        return lambda kind, payload, deadline: {"additionalContext": name}
+
+    servers = {name: HookIpcServer(answer(name)) for name in ("profile", "selected")}
+    profile, selected = tmp_path / "profile", tmp_path / "profile" / "registry"
+    for server in servers.values():
+        server.start()
+    try:
+        _serve_lock(profile, servers["profile"])
+        _serve_lock(selected, servers["selected"])
+        monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+        monkeypatch.setattr(hook_client.Path, "home", classmethod(lambda cls: profile))
+        monkeypatch.setenv("AGENT_HOME", "registry" if relative else str(selected))
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
+        payload = {"toolName": "powershell", "toolArgs": {"command": "git status"}, "cwd": str(tmp_path)}
+        assert hook_client.decide("postToolUse", dict(payload)) == {"additionalContext": "selected"}
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: False)
+        assert hook_client.decide("postToolUse", dict(payload)) == {"additionalContext": "profile"}
+    finally:
+        for server in servers.values():
+            server.close()
+
+
 def test_native_tool_client_skips_resident_without_native_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

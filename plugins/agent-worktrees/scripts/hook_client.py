@@ -13,7 +13,7 @@ import time
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import TypedDict, cast
+from typing import cast
 
 Payload = dict[str, object]
 
@@ -23,10 +23,6 @@ def __getattr__(name: str) -> ModuleType:  # Tool hooks skip lifecycle-only impo
         return cast(ModuleType, globals().setdefault(name, importlib.import_module(name)))
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-
-class _ProcessGroupOptions(TypedDict, total=False):
-    start_new_session: bool
-    creationflags: int
 
 _CONNECT_TIMEOUT_S = 0.5
 _SESSION_START_TIMEOUT_S = 12.0
@@ -119,6 +115,13 @@ def _native_tool_transport() -> bool:
     # Windows tool hooks reach this client only through the exec entry, which
     # replaced the PowerShell native-policy request it must keep honoring.
     return os.name == "nt"
+
+
+def _tool_home(kind: str) -> Path:
+    # The Windows PowerShell tool hooks this entry replaced selected AGENT_HOME.
+    override = os.environ.get("AGENT_HOME", "").strip()
+    native = override and _native_tool_transport() and kind in {"preToolUse", "postToolUse"}
+    return Path.home() / override if native else Path.home()
 
 
 def _caller_elevated() -> bool:
@@ -614,108 +617,13 @@ def _fallback_legacy_session_start(
     payload: Payload, *, skip_reconcile: bool = False, report_only: bool = False,
 ) -> Payload:
     """Run non-install hooks; the legacy skip argument has no remaining install work."""
-    shutil, signal, subprocess = map(__getattr__, ("shutil", "signal", "subprocess"))
-    scripts = Path(__file__).resolve().parent
-    if os.name == "nt":
-        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
-        suffix = ".ps1"
-        prefix = [shell, "-NoLogo", "-NoProfile", "-File"] if shell else []
-    else:
-        shell = shutil.which("bash")
-        suffix = ".sh"
-        prefix = [shell] if shell else []
-    if not prefix:
-        return {}
-    specs = (
-        ("project-hooks", ()),
-        ("register-nudge", ("--side-effect-only",)),
-        ("register-session", ("--side-effect-only",)),
-        ("anchor-hygiene-check", ()),
-        ("provision-check", ()),
-    )
-    encoded = json.dumps(payload, separators=(",", ":"))
-    processes = []
-    diagnostics = []
-    environment = {**os.environ, "PYTHONPATH": ""}
-    python = _runtime_python(Path.home())
-    if python is not None:
-        _RUNTIME.configure_python_cache_environment(python, environment)
-    group_kwargs: _ProcessGroupOptions = (
-        {"start_new_session": True}
-        if os.name == "posix"
-        else {
-            "creationflags": getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            ) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        }
-    )
-    for name, extra in specs:
-        if report_only and name != "provision-check":
-            continue
-        script = scripts / f"{name}{suffix}"
-        if not script.is_file():
-            continue
-        if name == "provision-check":
-            try:
-                with script.open("rb") as stream:
-                    header = stream.read(512)
-            except OSError:
-                header = b""
-            if b"# Report-only compatibility contract: provision-status-v1" not in header:
-                diagnostics.append("[agent-worktrees] Report-only provisioning status helper unavailable; no legacy provisioning attempted.\n")
-                continue
-        try:
-            processes.append(
-                subprocess.Popen(
-                    [*prefix, str(script), *extra],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    env=environment,
-                    **group_kwargs,
-                )
-            )
-        except OSError:
-            continue
-    deadline = time.monotonic() + _SESSION_START_TIMEOUT_S
-    result: Payload = {}
-    for process in processes:
-        try:
-            stdout, stderr = process.communicate(
-                encoded,
-                timeout=max(0.1, deadline - time.monotonic()),
-            )
-        except subprocess.TimeoutExpired:
-            try:
-                if os.name == "posix":
-                    getattr(os, "killpg")(getattr(os, "getpgid")(process.pid), getattr(signal, "SIGKILL"))
-                else:
-                    process.send_signal(getattr(signal, "CTRL_BREAK_EVENT"))
-            except (OSError, ProcessLookupError):
-                process.kill()
-            try:
-                stdout, stderr = process.communicate(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                stdout, stderr = "", ""
-                if process.stdout:
-                    process.stdout.close()
-                if process.stderr:
-                    process.stderr.close()
-        if stderr:
-            diagnostics.append(stderr)
-        try:
-            value = json.loads(stdout.strip() or "{}")
-        except ValueError:
-            if stdout:
-                diagnostics.append(stdout)
-            continue
-        if isinstance(value, dict) and value.get("additionalContext"):
-            result = value
-    if diagnostics:
-        result["_stderr"] = "".join(diagnostics)
-    return result
+    helper = _load_sibling("hook_lifecycle_runtime.py")
+    if helper is None:
+        return {"_stderr": "[agent-worktrees] Lifecycle transport is unavailable.\n"}
+    return cast(Payload, helper.run_legacy_start(
+        payload, Path(__file__).resolve().parent, _runtime_python(Path.home()), _RUNTIME,
+        timeout=_SESSION_START_TIMEOUT_S, report_only=report_only,
+    ))
 
 
 def _external_update_driver_active(home: Path, python: Path) -> bool:
@@ -926,7 +834,7 @@ def _managed_session_admitted(payload: object, home: Path | None = None) -> bool
 def decide(
     kind: str, payload: Payload, *, home: Path | None = None, require_policy: bool = False,
 ) -> Payload:
-    home = home or Path.home()
+    home = home or _tool_home(kind)
     contextual = bool(os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
     if kind == "preToolUse" and not isinstance(payload, dict):
         return _pre_unavailable("event payload is not an object")
@@ -1039,10 +947,10 @@ def main(argv: list[str] | None = None) -> int:
         elif kind == "sessionEnd":
             payload = _enrich_session_end_payload(payload)
         if kind == "postToolUse" and "--local-fallback" in argv[1:]:
-            result = _fallback_post(payload, Path.home())
+            result = _fallback_post(payload, _tool_home(kind))
         elif strict_policy:
             result = (
-                _fallback_pre(payload, Path.home(), require_policy=True, initial_decision=initial, only_observations=True)
+                _fallback_pre(payload, _tool_home(kind), require_policy=True, initial_decision=initial, only_observations=True)
                 if initial is not None else decide(kind, payload, require_policy=True)
             )
         else:
