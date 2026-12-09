@@ -6,17 +6,18 @@ import json
 import argparse
 import subprocess
 import types
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 from ssh_manager import SSHConfig
 
 from agent_containers.__main__ import main
-from agent_containers.config import ContainersConfig
+from agent_containers.config import ContainersConfig, FleetConfig
 
 
 @pytest.mark.parametrize("detached", [False, True])
-def test_no_plugin_flags_keep_empty_preparation_selection(detached):
+def test_no_plugin_flags_keep_empty_preparation_selection(detached: bool) -> None:
     from agent_containers.copilot_venue import add_copilot_subparser
     from agent_containers.plugin_preparation import prepare_plugins
 
@@ -31,7 +32,9 @@ def test_no_plugin_flags_keep_empty_preparation_selection(detached):
 
 
 @pytest.mark.parametrize("available", [True, False])
-def test_namespace_list_empty_inventory_is_not_a_failed_query(capsys, available):
+def test_namespace_list_empty_inventory_is_not_a_failed_query(
+    capsys: pytest.CaptureFixture[str], available: bool,
+) -> None:
     with (
         patch("agent_containers.resolver.load_config", return_value=ContainersConfig()),
         patch(
@@ -54,8 +57,8 @@ def test_namespace_list_empty_inventory_is_not_a_failed_query(capsys, available)
         assert "daemon is running and accessible" in captured.err
 
 
-def test_namespace_list_json(capsys):
-    async def _list_specs(self):
+def test_namespace_list_json(capsys: pytest.CaptureFixture[str]) -> None:
+    async def _list_specs(self: object) -> list[dict[str, str]]:
         return [{"name": "example-web-1", "display_name": "example-web-1 (example-web)",
                  "description": "Local dev container", "icon": "container",
                  "state": "running"}]
@@ -66,8 +69,8 @@ def test_namespace_list_json(capsys):
     assert json.loads(capsys.readouterr().out)[0]["name"] == "example-web-1"
 
 
-def test_namespace_resolve_json(capsys):
-    async def _spec(self, name):
+def test_namespace_resolve_json(capsys: pytest.CaptureFixture[str]) -> None:
+    async def _spec(self: object, name: str) -> dict[str, Any]:
         return {
             "type": "command",
             "spawn_command": ["docker", "exec", name],
@@ -87,27 +90,31 @@ def test_namespace_resolve_json(capsys):
     assert d["venue"]["target_id"] == "container:example-web-1"
 
 
-def test_namespace_resolve_not_found_exit3(capsys):
-    async def _spec(self, name):
+def test_namespace_resolve_not_found_exit3(capsys: pytest.CaptureFixture[str]) -> None:
+    async def _spec(self: object, name: str) -> dict[str, Any]:
         raise KeyError(name)
 
     with patch("agent_containers.resolver.ContainerResolver.resolve_spec", _spec):
         assert main(["namespace-resolve", "nope"]) == 3
 
 
-def test_namespace_target_repo_is_empty(capsys):
+def test_namespace_target_repo_is_empty(capsys: pytest.CaptureFixture[str]) -> None:
     with patch("agent_containers.resolver.ContainerResolver.target_repo", return_value=None):
         assert main(["namespace-target-repo", "example-web-1"]) == 0
     assert capsys.readouterr().out.strip() == ""
 
 
-def test_namespace_target_repo_exposes_provider_owned_selection_identity(capsys):
+def test_namespace_target_repo_exposes_provider_owned_selection_identity(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     with patch("agent_containers.resolver.ContainerResolver.target_repo", return_value="example/project"):
         assert main(["namespace-target-repo", "synthetic"]) == 0
     assert capsys.readouterr().out.strip() == "example/project"
 
 
-def test_namespace_resolve_carries_related_sources_over_the_process_boundary(capsys):
+def test_namespace_resolve_carries_related_sources_over_the_process_boundary(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     with patch("agent_containers.resolver.ContainerResolver.resolve_spec", return_value={
         "type": "command", "spawn_command": ["provider"], "container": {"name": "synthetic"},
     }):
@@ -117,7 +124,7 @@ def test_namespace_resolve_carries_related_sources_over_the_process_boundary(cap
     ]
 
 
-def test_namespace_resolve_preserves_disabled_and_literal_sources(capsys):
+def test_namespace_resolve_preserves_disabled_and_literal_sources(capsys: pytest.CaptureFixture[str]) -> None:
     with patch("agent_containers.resolver.ContainerResolver.resolve_spec", return_value={
         "type": "command", "spawn_command": ["provider"], "container": {"name": "synthetic"},
     }):
@@ -133,21 +140,21 @@ def test_namespace_resolve_preserves_disabled_and_literal_sources(capsys):
     ]
 
 
-def test_namespace_ensure_ready_ok_and_fail(capsys):
-    async def _ok(self, name):
+def test_namespace_ensure_ready_ok_and_fail(capsys: pytest.CaptureFixture[str]) -> None:
+    async def _ok(self: object, name: str) -> None:
         return None
 
     with patch("agent_containers.resolver.ContainerResolver.ensure_ready", _ok):
         assert main(["namespace-ensure-ready", "example-web-1"]) == 0
 
-    async def _fail(self, name):
+    async def _fail(self: object, name: str) -> None:
         raise RuntimeError("not found")
 
     with patch("agent_containers.resolver.ContainerResolver.ensure_ready", _fail):
         assert main(["namespace-ensure-ready", "example-web-1"]) == 1
 
 
-def test_namespace_recreate_emits_identity_change(capsys):
+def test_namespace_recreate_emits_identity_change(capsys: pytest.CaptureFixture[str]) -> None:
     result = {
         "name": "example-web-1",
         "old_container_id": "a" * 64,
@@ -170,8 +177,8 @@ def test_namespace_recreate_emits_identity_change(capsys):
     recreate.assert_called_once()
 
 
-def test_namespace_recreate_reports_post_removal_failure(capsys):
-    from agent_containers.fleet import RecreateMemberError
+def test_namespace_recreate_reports_post_removal_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    from agent_containers.fleet_results import RecreateMemberError
 
     with patch(
         "agent_containers.fleet.recreate_member",
@@ -195,7 +202,9 @@ def test_namespace_recreate_reports_post_removal_failure(capsys):
 
 
 @pytest.mark.parametrize("wrapper", [False, True])
-def test_session_host_prepare_returns_only_env_backed_launch_data(capsys, wrapper, monkeypatch):
+def test_session_host_prepare_returns_only_env_backed_launch_data(
+    capsys: pytest.CaptureFixture[str], wrapper: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr("agent_containers.hosting_policy.require_container_hosting", lambda *a, **k: None)
     from agent_containers.session_host_context import TrustedContext
 
@@ -217,7 +226,10 @@ def test_session_host_prepare_returns_only_env_backed_launch_data(capsys, wrappe
     with (
         patch(
             "agent_containers.__main__._trusted_session_host_context",
-            return_value=TrustedContext(config, fleet, "vscode", "/workspaces/example", "instance-fixture"),
+            return_value=TrustedContext(
+                cast(ContainersConfig, config), cast(FleetConfig, fleet),
+                "vscode", "/workspaces/example", "instance-fixture",
+            ),
         ),
         patch("agent_containers.__main__.prepare_ssh_config", return_value=ssh),
         patch("agent_containers.__main__.cleanup_remote_envs"),
@@ -269,7 +281,9 @@ def test_session_host_prepare_returns_only_env_backed_launch_data(capsys, wrappe
     deploy.assert_called_once_with("instance-fixture", ado=True)
 
 
-def test_session_host_prepare_uses_process_auth_not_host_environment(capsys, monkeypatch):
+def test_session_host_prepare_uses_process_auth_not_host_environment(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr("agent_containers.hosting_policy.require_container_hosting", lambda *a, **k: None)
     from agent_containers.session_host_context import TrustedContext
 
@@ -289,7 +303,10 @@ def test_session_host_prepare_uses_process_auth_not_host_environment(capsys, mon
     with (
         patch(
             "agent_containers.__main__._trusted_session_host_context",
-            return_value=TrustedContext(config, fleet, "vscode", "/workspaces/example", "instance-fixture"),
+            return_value=TrustedContext(
+                cast(ContainersConfig, config), cast(FleetConfig, fleet),
+                "vscode", "/workspaces/example", "instance-fixture",
+            ),
         ),
         patch("agent_containers.__main__.prepare_ssh_config", return_value=ssh),
         patch("agent_containers.__main__.cleanup_remote_envs"),
@@ -341,7 +358,9 @@ def test_session_host_prepare_uses_process_auth_not_host_environment(capsys, mon
     )
 
 
-def test_session_host_prepare_fails_closed_with_no_matching_copilot_cli_login(capsys, monkeypatch):
+def test_session_host_prepare_fails_closed_with_no_matching_copilot_cli_login(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr("agent_containers.hosting_policy.require_container_hosting", lambda *a, **k: None)
     """A configured copilot_cli_account with no live host login must abort
     the launch entirely -- never silently fall back to GH_TOKEN's identity."""
@@ -363,7 +382,10 @@ def test_session_host_prepare_fails_closed_with_no_matching_copilot_cli_login(ca
     with (
         patch(
             "agent_containers.__main__._trusted_session_host_context",
-            return_value=TrustedContext(config, fleet, "vscode", "/workspaces/example", "instance-fixture"),
+            return_value=TrustedContext(
+                cast(ContainersConfig, config), cast(FleetConfig, fleet),
+                "vscode", "/workspaces/example", "instance-fixture",
+            ),
         ),
         patch("agent_containers.__main__.prepare_ssh_config", return_value=ssh),
         patch("agent_containers.__main__.cleanup_remote_envs"),
@@ -388,7 +410,7 @@ def test_session_host_prepare_fails_closed_with_no_matching_copilot_cli_login(ca
     assert "copilot-login" in capsys.readouterr().err
 
 
-def test_session_host_state_is_non_waking(capsys):
+def test_session_host_state_is_non_waking(capsys: pytest.CaptureFixture[str]) -> None:
     with (
         patch(
             "agent_containers.lifecycle.inspect_container",
@@ -397,6 +419,7 @@ def test_session_host_state_is_non_waking(capsys):
                 "State": {"Status": "running", "StartedAt": "now"},
             },
         ),
+        patch("agent_containers.session_host_state._engine_id", return_value="ENGINE-1"),
     ):
         assert main(["session-host-state", "example-web-1"]) == 0
     assert json.loads(capsys.readouterr().out) == {
@@ -405,15 +428,16 @@ def test_session_host_state_is_non_waking(capsys):
         "running": True,
         "container_id": "abc123",
         "started_at": "now",
+        "status": "running",
+        "pid_mode": None,
     }
 
 
 @pytest.mark.parametrize("live_profile", [None, "unexpected", "restricted"])
 def test_session_host_context_requires_exact_trusted_live_profile(
-    monkeypatch, live_profile
-):
+    monkeypatch: pytest.MonkeyPatch, live_profile: str | None,
+) -> None:
     from agent_containers import __main__ as cli
-    from agent_containers.config import ContainersConfig, FleetConfig
     import agent_containers.lifecycle as lifecycle
 
     config = ContainersConfig()
@@ -427,7 +451,7 @@ def test_session_host_context_requires_exact_trusted_live_profile(
             state="running",
         ),
     )
-    labels = {}
+    labels: dict[str, str] = {}
     if live_profile is not None:
         labels["agent-containers.security-profile"] = live_profile
     monkeypatch.setattr(

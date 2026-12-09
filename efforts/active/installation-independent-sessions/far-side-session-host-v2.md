@@ -2,26 +2,9 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 3.7, approved. Two design critiques have been folded in
-(Appendix A and A.2), followed by an author consistency pass (A.3). The
-open questions in section 18 are decided. Revision 3.1 records those
-decisions. Revision 3.2 changes how the Host looks up the peer's uid
-(section 7, from F1a's review). Revision 3.3 folds in the next reviews
-(Appendix A.4): it corrects what the handshake claims (sections 3 and 7),
-puts all of shutdown under one deadline (section 7.1), splits v1
-retirement into F7a and F7b (sections 12 and 14), and keeps the v1 launch
-path until F7b (section 13). Revision 3.4 folds in the second review of
-the landed note (Appendix A.5): a v1 launch that never reached readiness
-is released by P3 only when P3 also excludes delayed execution, and a v1
-record must settle before a resume starts v2 (sections 12 and 14).
-Revision 3.5 (Appendix A.6) keeps the provider's legacy reply fields for
-mixed-version deployments (sections 8.1 and 14). Revision 3.6 (Appendix
-A.7) stops launch admission from treating an unreadable foreign entry as
-absent (sections 5.4, 6.1, 10.5 and 14). Revision
-3.7 (Appendix A.8) refuses session dirs on network filesystems,
-where the session lock cannot exclude Hosts across machines (sections 2,
-3, 5.3, 10.5 and 14). The design is otherwise
-unchanged from revision 3.
+Status: approved, revision 3.8. The open questions in section 18 are
+decided. Revision history and the design-review findings are in
+Appendix A.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
 SSH afterwards) and the driver-core Session Host they run.
 
@@ -679,14 +662,21 @@ Containers:
   `engine_id`, `started_at`, `status` and `pid_mode`, and `container_id`
   becomes the full 64-hex id, which still satisfies the older prefix match.
   The provider reads the engine `info`, then `inspect`, then `info` again,
-  and fails if the two engine IDs differ, so the reply describes one
-  engine. A new bridge treats a reply without the new fields (an older
-  provider) as `unknown`, never as a proof.
+  and fails if both reads answer with different engine IDs, so the reply
+  describes one engine. The two `info` reads share one short time budget,
+  so they add at most a few seconds to the inspect's 30 s bound and cannot
+  push the reply past the bridge's 45 s provider deadline by themselves. A
+  read that fails, times out or does not fit the budget leaves `engine_id`
+  out, which makes the reply `unknown`; it never fails the reply. A new bridge treats a reply without the new
+  fields (an older provider) as `unknown`, never as a proof.
 - At launch the bridge records the engine ID, the full container id,
   `State.StartedAt` and `HostConfig.PidMode`, read before and after
   `--prepare-launch` and again after the handshake (section 6.1, steps 3
   and 7). `PidMode` feeds
   `instance_scope` (section 5.1).
+- A container that a runtime driver owns, rather than the Docker engine,
+  has no pinned engine query. Its reply carries no `engine_id`, so it is
+  `unknown`.
 - Queries go to the same engine endpoint, by the recorded full id, never by
   name. A response counts only if its engine ID equals the recorded one.
 - `stopped`: status `exited` or `dead` with the recorded `StartedAt`.
@@ -704,13 +694,21 @@ CodeSpaces:
   user id from the codespace API.
 - Queries use only the account that launched the codespace. The existing
   `_read_state` fallback to other keyring accounts after a 401, 403 or 404
-  is not used for P3. A response counts only if it names the recorded
-  numeric id and if the authenticated user and the codespace owner in that
-  same response both equal the recorded owner.
+  is not used for P3. The query reads the authenticated user's own
+  codespace endpoint (`/user/codespaces/<name>`), so it answers only for a
+  codespace that user owns; any other account gets a 404, which is
+  `unknown`. A response counts only if it names the recorded numeric id
+  and its owner equals the recorded owner.
 - `stopped`: `Shutdown` or `Archived`. `removed`: `Deleted`.
 - Never a proof: `ShuttingDown`, `Rebuilding`, `Unavailable`, `Failed`,
   `Moved`, `Starting`, `Provisioning`, any other state, a 404, absence from
   a list, or an answer for a different account. These are `unknown`.
+
+A v1 launch has no `--prepare-launch` and no handshake. From F4a it reads
+the identity before its launch command and again after readiness, and
+records it only when both reads return the same complete identity. The
+reads around `--prepare-launch` and after the handshake arrive with the v2
+launch (F3a).
 
 P3 holds for `stopped`, `removed` and `restarted`. Recovery must not wake a
 stopped runtime just to look (existing `can_inspect_without_wake`).
@@ -722,8 +720,14 @@ and `missing` to `_apply_absent`, which fences, retires and releases the
 container and CodeSpace locks. `missing` means "the far-side authority
 file was not found", so on dev a missing file releases a reservation.
 
-- F4a changes the v1 mapping: `missing` becomes pending. The v1 `dead`
-  path (the verified stop from #15677) keeps releasing until F6.
+- F6 changes the v1 mapping: `missing` becomes pending, together with
+  `dead` (the verified stop from #15677), which keeps releasing until
+  then. They change together because a pending v1 record needs a
+  settlement route, pinned P3 or `forget`, and neither exists before F6.
+  The v1 failed-launch rollback also deletes the authority file after its
+  own verified stop. Until F6 makes that rollback pending (section 13), a
+  later `missing` for a session with no index row is often that verified
+  stop's result, and holding it would strand the session.
 - v2 records get their own outcome type, which has no `missing` member:
 
   ```text
@@ -914,6 +918,15 @@ The index file is already written with mkstemp (0600) and `os.replace`. F3a
 adds tests that the secret never appears in `repr`, status JSON or log
 records, and that the index directory is 0700.
 
+Until F3a adds these fields, F4a carries a v1 launch's `runtime_identity`
+in `HostRecord.extra`. The index does not type-check that entry, so each
+reader validates it as a complete pinned identity first, and an invalid
+one is `unknown`. A record rebuilt from the far side cannot know the pin,
+so the index keeps it with the rest of the launch posture: a replacement
+for the same nonempty nonce keeps the pin, and a different launch, or one
+with no nonce, never inherits it. F3a's dedicated fields follow the same
+rule.
+
 The selector `far_side_protocol` (`1` or `2`) is a plugin setting, with an
 environment override for tests only (Q3). It chooses the protocol for new
 launches only. Each record carries its own `protocol_version`, and every
@@ -923,8 +936,9 @@ far-side code path dispatches on the record, not on the selector.
 
 - F1 to F5 land with the selector defaulting to `1`. v2 is reachable by
   opting in through the setting, and in tests.
-- F4a also changes v1: `missing` becomes pending (section 8.2), and new v1
-  launches start recording the pinned runtime identity (section 8.1).
+- F4a also changes v1: new v1 launches start recording the pinned runtime
+  identity (section 8.1). v1 `missing` keeps its dev mapping until F6
+  (section 8.2).
 - F6 flips the default to `2` and, in the same PR, retires the v1
   negative-release decision paths (section 13), after F5 has landed. Doing
   both together leaves no window in which v2 is the default while the v1
@@ -1045,6 +1059,8 @@ Deleted in F6:
     A v1 launch that fails before ready stays pending (section 12);
   - the shell `/proc` and boot-id probe and the stop verdict in
     `recover_record`;
+- in `session_host_recovery_outcomes.py`, the v1 `dead` and `missing`
+  releases: both outcomes become pending (section 8.2);
 - the matching tests (`test_hosted_remote_stop.py`, and the verdict parts
   of the remote retirement tests).
 
@@ -1088,10 +1104,10 @@ Estimates are changed lines including tests.
 | F2b | driver-core: `--launch-v2` (instance check, bounded stdin secret, single fork and `setsid`, session lock, claim by the child, environment marker, registration, ready line); wires the drain-complete callback to file removal | survival after the launching process group and stdio close; `getsid(host_pid) == host_pid`; ready-line contract; a fenced launch never starts; a second launch while a Host holds `host.lock` reports `busy` without a claim; on a non-local filesystem `--launch-v2` refuses before the lock or claim (combined T7/T8: a delayed launch onto a network-filesystem home never starts); a delayed launch with a stale `init_start` or boot id refuses; a noisy startup file still yields the ready line; a stdin-consuming startup file fails with `bad-secret` | ~500 |
 | F3a | bridge: v2 client (`far_side_v2.py`: one strict parser per contract, handshake client); HostRecord v2 fields; selector; intent-before-effect launch in the spawner | end to end against the real bundle through a local subprocess transport (no ssh); the secret never in argv, environment, repr or logs; crash between intent and launch | ~750 |
 | F3b | bridge: reattach and rediscovery (10.2, and the live and launching adopt paths of 10.3) | drop the forward mid-session, then ATTACH replay; bridge restart from the index; a `launching` record adopted from a hint; a hint from another instance ignored | ~600 |
-| F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended additively (legacy `name`, `running` and `container_id` kept; `engine_id`, full `container_id`, `started_at`, `status` and `pid_mode` added) with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation; mixed versions: an older bridge's `is_running()` against the new provider reply still reports a running container, and a new bridge against an older provider reply gets `unknown` | ~600 |
+| F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended additively (legacy `name`, `running` and `container_id` kept; `engine_id`, full `container_id`, `started_at`, `status` and `pid_mode` added) with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; a slow or failing engine-ID read omits `engine_id` and still returns the inspect result within the provider deadline; mixed versions: an older bridge's `is_running()` against the new provider reply still reports a running container, and a new bridge against an older provider reply gets `unknown` | ~600 |
 | F4b | bridge: `Decision` type, proofs P1 to P4, the settle flow (10.4), stop, abort and recovery v2 branches, `reap_far_side_host` v2 dispatch (same signature), tombstones, unknown-launch blocking (10.5) | per-proof release; a property test that injects every failure at every step and asserts no release without a proof; no registration plus an unreachable target stays pending; a weak-scope `launching` record needs P4; a record with `p3_eligible = false` is never released by P3; a `busy` launch is fenced and the session stays reserved and blocked; shared home after index loss: an unreadable foreign claim or an incomplete listing blocks the new launch | ~750 |
 | F5 | driver-core: `host_census.py` and `--census`; bridge: settle step 4 and the 10.5 census case | zombie Host, exited-but-unreaped member, start-tick mismatch, environment-marker member, `hidepid` or `EACCES` gives `unknown`, disagreeing scans, instance mismatch | ~400 |
-| F6 | selector default becomes v2; delete the section 13 F6 items (v1 negative-release decisions only); legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3, and a never-ready v1 record only on CodeSpace `Deleted` (a v1 container launch failing before ready stays pending under `stopped`, `restarted` and `removed`); a pending v1 record blocks new launches for its session; lost TERMINATE: resume refused until P3 or `forget`; selector-1 launch test (launch, v1 readiness, v1 ATTACH, stop pending until P3) | deletion-heavy; added lines ~300 |
+| F6 | selector default becomes v2; delete the section 13 F6 items (v1 negative-release decisions only); legacy fail-closed v1 handling, including v1 `dead` and `missing` becoming pending (8.2); `doctor` v1 counts; docs | existing suites under the v2 default; the v1 missing-file case keeps the reservation; legacy release only on pinned P3, and a never-ready v1 record only on CodeSpace `Deleted` (a v1 container launch failing before ready stays pending under `stopped`, `restarted` and `removed`); a pending v1 record blocks new launches for its session; lost TERMINATE: resume refused until P3 or `forget`; selector-1 launch test (launch, v1 readiness, v1 ATTACH, stop pending until P3) | deletion-heavy; added lines ~300 |
 | F7a | bridge: refuse new v1 far-side launches (selector `1` and the fallback for a far side without v2); `doctor` lists retained v1 records with their settlement route | a selector-1 launch is refused with no far-side effect; a far side without v2 is refused; a retained v1 record still reattaches, stops and settles by P3 or `forget`; migration with a lost TERMINATE: resume refused while the v1 record is pending, v2 launch only after settlement | ~200 |
 | F7b | remove the v1 far-side client, the section 13 items kept until F7b, and far-side v1 auth; only under the three conditions in section 12 | retained-session compatibility: a leftover v1 record loads, is reported, stays reserved and blocks new launches until `forget` | deletion-heavy; small additions |
 
@@ -1291,3 +1307,30 @@ declined.
 | # | Finding | Resolution | Sections |
 |---|---|---|---|
 | 8-1 | After index loss on a shared NFS home, a complete enumeration can miss a launch command still in flight to machine A, so machine B starts a Host and the delayed command later starts another on A. A's instance check passes, and `flock` on a `nolock` mount excludes nothing across machines. | Accepted, fail-closed. Cross-kernel shared homes become a declared non-goal with detection: `--prepare-launch` and `--launch-v2` accept only a session dir on a kernel-local filesystem type (allowlist) and otherwise answer `unsupported-filesystem` before any lock or claim. The launcher's check runs in the same exec that takes the lock, so a delayed launch onto a network home refuses too. Same-kernel sharing (sibling containers) stays covered by `flock`. F2a and F2b test the refusal, including the combined T7/T8 case. | 2, 3, 5.3, 10.5, 14 |
+
+### A.9 Revision 3.8: F4a implementation
+
+| # | Change | Sections |
+|---|---|---|
+| 9-1 | A v1 launch reads the pinned runtime identity before its launch command and after readiness, and records it only when both reads agree. The v2 reads arrive with F3a. | 8.1 |
+| 9-2 | The CodeSpace query reads the authenticated user's own codespace endpoint, so the owner check compares the reply's owner with the recorded owner; another account's reply is a 404 (`unknown`). | 8.1 |
+| 9-3 | A driver-owned container has no pinned engine query, so its reply has no `engine_id` and is `unknown`. | 8.1 |
+| 9-4 | Until F3a adds the dedicated `HostRecord` fields, the v1 `runtime_identity` lives in `HostRecord.extra` and every reader validates it. | 11 |
+| 9-5 | v1 `missing` becoming pending moves from F4a to F6. Before F6 there is no settlement route for a pending v1 record (pinned P3 has no consumer and `forget` does not exist), and the v1 failed-launch rollback deletes the authority file after its own verified stop. Holding `missing` in F4a would therefore strand a session whose resume attempts all failed with confirmed cleanup, with no route out. F6 makes `dead` and `missing` pending together, with P3 and `forget` in place. | 8.2, 12, 13, 14 |
+| 9-6 | The provider's two engine-ID reads share one short budget and are optional: an unanswered read omits `engine_id` instead of failing the reply, so a slow `docker info` cannot push the reply past the bridge's provider deadline and hide a successful inspect. | 8.1 |
+| 9-7 | A same-launch recovery keeps the launch-time pin. Startup recovery replaces the record with one rebuilt from the far side, which has no `runtime_identity`; the index now carries the pin forward for the same nonempty nonce, as it does for the other launch posture, and never to a different launch. | 11 |
+
+### A.10 Revision history
+
+| Revision | Change | Findings |
+|---|---|---|
+| 2 | First critique folded in. | A |
+| 3 | Second critique and author consistency pass folded in. | A.2, A.3 |
+| 3.1 | Open questions in section 18 decided. | 18 |
+| 3.2 | The Host looks up the peer's uid differently (from F1a's review). | 7 |
+| 3.3 | Handshake claims corrected; shutdown under one deadline; v1 retirement split into F7a and F7b; v1 launch path kept until F7b. | A.4 |
+| 3.4 | A never-ready v1 launch is released by P3 only when P3 also excludes delayed execution; a v1 record settles before a resume starts v2. | A.5 |
+| 3.5 | The provider keeps its legacy reply fields for mixed-version deployments. | A.6 |
+| 3.6 | Launch admission no longer treats an unreadable foreign entry as absent. | A.7 |
+| 3.7 | Session dirs on network filesystems are refused. | A.8 |
+| 3.8 | F4a implementation notes; v1 `missing` becomes pending in F6, not F4a. | A.9 |

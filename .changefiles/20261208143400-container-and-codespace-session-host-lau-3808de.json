@@ -1,0 +1,13 @@
+{
+  "comment": "Container and CodeSpace Session Host launches now record the pinned runtime identity, and agent-containers' session-host-state reply gains engine-pinned fields additively.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    }
+  ]
+}

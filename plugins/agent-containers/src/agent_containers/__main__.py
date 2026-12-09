@@ -227,6 +227,7 @@ def _main(argv: list[str] | None = None) -> int:
     host_state.add_argument("name", help="Container name")
     host_state.add_argument("--expected-instance", default=None)
     host_state.add_argument("--expected-runtime", default=None)
+    host_state.add_argument("--expected-container-id", default=None)
     host_cleanup = sub.add_parser(
         "session-host-cleanup",
         help="Remove one launch-only trusted-container environment file",
@@ -558,31 +559,9 @@ def _cmd_session_host_prepare(args: argparse.Namespace) -> int:
 
 def _cmd_session_host_state(args: argparse.Namespace) -> int:
     """Emit lifecycle state without starting or attaching to the container."""
-    from .lifecycle import inspect_container
+    from .session_host_state import run
 
-    drivers = _runtime_drivers()
-    drivers.discover(load_config(), member=args.name)
-    try:
-        handle = args.expected_instance and drivers.prepared_handle(  # runtime checked first
-            args.name, args.expected_instance, args.expected_runtime)
-        details = (drivers.inspect_pinned(args.name, args.expected_instance)
-                   or inspect_container(handle or args.name))
-    except drivers.RetiredIncarnation:
-        details = {}  # the prepared member is gone; its id now names another
-    except RuntimeError as exc:
-        detail = str(exc)
-        if "No such object" not in detail and "No such container" not in detail:
-            raise
-        details = {}
-    state = str((details.get("State") or {}).get("Status") or "").lower()
-    print(json.dumps({
-        "name": args.name,
-        "state": state or "missing",
-        "running": state == "running",
-        "container_id": details.get("Id") or None,
-        "started_at": (details.get("State") or {}).get("StartedAt") or None,
-    }))
-    return 0
+    return run(args, _runtime_drivers(), load_config())
 
 
 def _cmd_session_host_cleanup(args: argparse.Namespace) -> int:
