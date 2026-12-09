@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -119,19 +120,31 @@ def _bin(directory: Path, executable: Path | None = None, *, broken: bool = Fals
 
 def _case(tmp_path: Path, plugin: str) -> tuple[Path, Path, dict[str, bytes]]:
     original = SOURCE / "plugins" / plugin
-    payload = tmp_path / "source" / "plugins" / plugin
+    fixture_source = tmp_path / "source"
+    payload = fixture_source / "plugins" / plugin
     shutil.copytree(
         original / "scripts", payload / "scripts", ignore=shutil.ignore_patterns("__pycache__")
     )
     shutil.copytree(
         SOURCE / "libs/installer-engine",
-        tmp_path / "source/libs/installer-engine",
+        fixture_source / "libs/installer-engine",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     for name in ("plugin.json", "pyproject.toml", "payload-invocation.json"):
         source = original / name
         if source.is_file():
             shutil.copyfile(source, payload / name)
+    previous = sys.path[:]
+    try:
+        sys.path.insert(0, str(SOURCE / "tools"))
+        owner = runpy.run_path(str(SOURCE / "tools/materialize_installer_engine.py"))
+        for source, target in owner["derived_file_pairs"](
+            SOURCE, fixture_source, copied_consumer=(original, payload),
+        ):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+    finally:
+        sys.path[:] = previous
     helper = payload / "scripts/installer_engine_uninstall.py"
     spec = importlib.util.spec_from_file_location("candidate_fixture_engine", helper)
     assert spec and spec.loader
@@ -306,6 +319,29 @@ def test_real_candidate_failures_do_not_abort_or_accept_unsupported_python(
     assert _python(root / ".venv").is_file()
 
 
+@pytest.mark.parametrize("plugin", tuple(FILES))
+def test_fixture_materializes_canonical_uninstall_support_and_resolves_engine(
+    tmp_path: Path,
+    plugin: str,
+) -> None:
+    payload, _root, _durable = _case(tmp_path, plugin)
+    helper = payload / "scripts/installer_engine_uninstall.py"
+    canonical = payload.parents[1] / "libs/installer-engine/installer_engine_uninstall.py"
+    assert helper.read_bytes() == canonical.read_bytes()
+    spec = importlib.util.spec_from_file_location(
+        f"_candidate_dep_{plugin.replace('-', '_')}", helper
+    )
+    assert spec and spec.loader
+    engine = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = engine
+    try:
+        spec.loader.exec_module(engine)
+        resolved = engine._dependency(payload, "installer-engine.ps1")
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert resolved.is_file()
+
+
 @pytest.mark.parametrize("shell", HOSTS)
 @pytest.mark.parametrize("plugin", tuple(FILES))
 def test_supported_selection_runs_real_finite_metadata_cleanup_and_preserves_state(
@@ -362,7 +398,8 @@ def test_actual_finite_admission_invoker_recovers_from_process_start_failure(
     scripts = payload / "scripts"
     if plugin == "agent-index":
         definitions = (
-            "$script:InstallerDependencyPolicy=Join-Path $Scripts 'installer_dependency_policy.py'\n"
+            "$script:InstallerDependencyPolicy="
+            "Join-Path $Scripts 'installer_dependency_policy.py'\n"
             "function Get-BootstrapPython { param([switch]$ExternalOnly) "
             + f"return {_q(Path(sys.executable))} }}"
             + "\n"

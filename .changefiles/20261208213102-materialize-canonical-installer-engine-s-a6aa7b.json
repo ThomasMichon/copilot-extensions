@@ -1,0 +1,9 @@
+{
+  "comment": "Materialize canonical installer-engine support in Windows uninstall candidate fixture",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "dev"
+    }
+  ]
+}
