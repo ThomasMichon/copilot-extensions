@@ -1,0 +1,13 @@
+{
+  "comment": "footprint migrate activation defers the dispatch supervisor and the bridge daemon until the switch commits, so undoing a failed switch never strands writers it cannot stop; stage and plan refuse a footprint whose dispatch or bridge cannot defer (ThomasMichon/copilot-extensions#15930 E4/E7)",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

@@ -547,6 +547,38 @@ def test_candidates_remain_retained_through_setup_and_release_on_settlement(
             assert removable
 
 
+def test_activation_environment_reaches_only_its_own_applications_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FOOTPRINT_TEST_KNOB", raising=False)
+    source = application_set(tmp_path, [
+        ("consumer", "2.0", ["provider"]), ("provider", "1.0", []),
+    ])
+    applications = footprints.plan(source, tmp_path / "installed")
+    prepared = footprints._preflight(applications)
+    installer, _shell = prepared
+    seen: dict[tuple[str, bool], str | None] = {}
+
+    def setup(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        current = next(app for app in applications if app.root == options["runtime_root"])
+        environment = options["env"]
+        assert isinstance(environment, dict)
+        seen[(current.name, "--stage" in command)] = environment.get("FOOTPRINT_TEST_KNOB")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer.engine, "run_owned", setup)
+    footprints.install(
+        applications, stage=False, deadline=time.monotonic() + 30, prepared=prepared,
+        activation={"provider": {"FOOTPRINT_TEST_KNOB": "1"}},
+    )
+
+    assert seen == {
+        ("consumer", True): None, ("provider", True): None,
+        ("consumer", False): None, ("provider", False): "1",
+    }
+    assert "FOOTPRINT_TEST_KNOB" not in os.environ
+
+
 def test_cli_plan_never_submits_or_loads_worktrees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

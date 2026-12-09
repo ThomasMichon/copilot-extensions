@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, NoReturn
@@ -263,6 +264,32 @@ def test_startup_uses_one_captured_supervisor_plan(
     monkeypatch.setattr(source_start, "ensure_supervisor", ensure_supervisor)
     assert source_start.command(argparse.Namespace(json=True)) == 0
     assert calls == ["preflight", "coordinator", ("supervisor", plan)]
+
+
+def test_a_footprint_switch_defers_supervisors_until_it_commits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import coordinator_cli, source_start
+
+    calls: list[str] = []
+    inherited: list[str | None] = []
+
+    def cutover(*_args: Any, **kwargs: Any) -> int:
+        calls.append("coordinator")
+        inherited.append(kwargs["source_environment"].get(source_start.DEFER_SUPERVISOR_ENV))
+        inherited.append(os.environ.get(source_start.DEFER_SUPERVISOR_ENV))
+        return 0
+
+    monkeypatch.setenv(source_start.DEFER_SUPERVISOR_ENV, "1")
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(source_start, "supervisor_plan", lambda *_a, **_k: calls.append("preflight"))
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", cutover)
+    monkeypatch.setattr(source_start, "ensure_supervisor", lambda *_a, **_k: calls.append("supervisor"))
+
+    assert source_start.command(argparse.Namespace(json=True)) == 0
+    assert calls == ["coordinator"]
+    # The coordinator outlives activation: it must not carry the deferral.
+    assert inherited == [None, None]
 
 
 @pytest.mark.parametrize("kind", ["primary-read", "primary-directory", "profiles-file", "profiles-list", "profile-read", "profile-malformed"])

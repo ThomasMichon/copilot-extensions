@@ -473,6 +473,28 @@ def test_a_kept_switch_keeps_forwarding(home: Path) -> None:
     assert "unforward" not in result
 
 
+def test_a_kept_failed_switch_stays_rollbackable_through_its_front_doors(home: Path) -> None:
+    # Activation published app-footprint doors, then undo failed: the kept
+    # footprint must still plan its way back to the recorded legacy doors.
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    _fence_aware_doors(home)
+    steps = ActivatingSteps(
+        home, problems=({"reason": "launcher-missing"},),
+        unswitch_error=RuntimeError("incoming writers still running after their stop: 1"),
+    )
+
+    kept = run(migration.apply, home, steps)
+
+    assert kept["outcome"] == "failed", kept
+    assert selector(home) == "new\n"
+    assert (services.bin_dir(home) / "agent-worktrees.ps1").read_bytes() == GENERIC
+    plan = migration.plan(home, ActivatingSteps(home))
+    assert plan["direction"] == "new-to-legacy"
+    assert plan["refusals"] == [], plan
+
+
 def test_verify_fails_while_a_legacy_resolver_ignores_the_move(home: Path) -> None:
     legacy_profile(home)
     _legacy_resolvers(home)
