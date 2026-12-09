@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
@@ -470,8 +470,13 @@ def _preflight(applications: tuple[Application, ...]) -> tuple[Any, str]:
 def install(
     applications: tuple[Application, ...], *, stage: bool, deadline: float,
     prepared: tuple[Any, str] | None = None,
+    activation: Mapping[str, Mapping[str, str]] | None = None,
 ) -> None:
-    """App setup owns environment construction, selection and actual readiness."""
+    """App setup owns environment construction, selection and actual readiness.
+
+    ``activation`` adds environment to the named application's activation setup
+    only; no other application's setup inherits it.
+    """
     from update_driver import participant_environment
     from .application_install_phase import run_phase
 
@@ -532,6 +537,8 @@ def install(
                 }
                 environment.update(roots)
                 environment.update(participant_environment())
+                if not staging:
+                    environment.update((activation or {}).get(application.name, {}))
 
                 def invoke() -> subprocess.CompletedProcess[str]:
                     return cast(subprocess.CompletedProcess[str], process.run_owned(

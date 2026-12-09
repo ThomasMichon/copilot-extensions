@@ -1574,7 +1574,7 @@ def test_setup_runs_without_the_hosting_sessions_pinned_roots(
     seen: list[dict[str, Any]] = []
     monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_k: ["planned"])
 
-    def install(applications: list[str], *, stage: bool, deadline: float) -> None:
+    def install(applications: list[str], *, stage: bool, deadline: float, **_options: Any) -> None:
         seen.append({"apps": applications, "stage": stage,
                      "root": os.environ.get("WORKTREE_MANAGER_ROOT"),
                      "context": os.environ.get("AGENT_CONFIGURATION_CONTEXT")})
@@ -1592,14 +1592,17 @@ def test_setup_runs_without_the_hosting_sessions_pinned_roots(
 def test_activation_defers_what_undoing_a_failed_switch_cannot_stop(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for variable in lifecycle.ACTIVATION_DEFERRALS:
+    variables = {"AGENT_DISPATCH_DEFER_SUPERVISOR", "AGENT_BRIDGE_NO_ENSURE"}
+    for variable in variables:
         monkeypatch.delenv(variable, raising=False)
-    seen: dict[bool, dict[str, str | None]] = {}
+    seen: dict[bool, Any] = {}
     monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_k: ["planned"])
 
-    def install(applications: list[str], *, stage: bool, deadline: float) -> None:
-        seen[stage] = {variable: os.environ.get(variable)
-                       for variable in lifecycle.ACTIVATION_DEFERRALS}
+    def install(
+        applications: list[str], *, stage: bool, deadline: float,
+        activation: dict[str, dict[str, str]] | None = None,
+    ) -> None:
+        seen[stage] = (activation, {variable: os.environ.get(variable) for variable in variables})
 
     monkeypatch.setattr(application_footprints, "install", install)
 
@@ -1608,12 +1611,14 @@ def test_activation_defers_what_undoing_a_failed_switch_cannot_stop(
             home / "footprint", home / "apps", ("agent-dispatch",), stage=stage, deadline=1.0,
         )
 
-    assert set(lifecycle.ACTIVATION_DEFERRALS) == {
-        "AGENT_DISPATCH_DEFER_SUPERVISOR", "AGENT_BRIDGE_NO_ENSURE",
-    }
-    assert seen[False] == dict.fromkeys(lifecycle.ACTIVATION_DEFERRALS, "1")
-    assert seen[True] == dict.fromkeys(lifecycle.ACTIVATION_DEFERRALS)
-    assert not set(lifecycle.ACTIVATION_DEFERRALS) & set(os.environ)
+    # Scoped to each application's own activation: nothing else, nor anything
+    # either leaves running (a coordinator, a later Bridge client), inherits one.
+    assert seen[False] == ({
+        "agent-dispatch": {"AGENT_DISPATCH_DEFER_SUPERVISOR": "1"},
+        "agent-bridge": {"AGENT_BRIDGE_NO_ENSURE": "1"},
+    }, dict.fromkeys(variables))
+    assert seen[True] == (None, dict.fromkeys(variables))
+    assert not variables & set(os.environ)
 
 
 def staged_start(source: Path, *, deferring: bool) -> str:
@@ -1690,7 +1695,7 @@ def test_setup_output_goes_to_the_log_never_the_result_stream(
 ) -> None:
     monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_k: ["planned"])
 
-    def install(applications: list[str], *, stage: bool, deadline: float) -> None:
+    def install(applications: list[str], *, stage: bool, deadline: float, **_options: Any) -> None:
         print("setup record")
         print("setup warning", file=sys.stderr)
 

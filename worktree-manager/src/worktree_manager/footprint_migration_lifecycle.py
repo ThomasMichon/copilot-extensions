@@ -33,7 +33,7 @@ _DEFERRALS = {
     "agent-dispatch": ("agent_dispatch/source_start.py", "AGENT_DISPATCH_DEFER_SUPERVISOR"),
     "agent-bridge": ("agent_bridge/source_start.py", "AGENT_BRIDGE_NO_ENSURE"),
 }
-ACTIVATION_DEFERRALS = {variable: "1" for _module, variable in _DEFERRALS.values()}
+ACTIVATION_DEFERRALS = {app: {variable: "1"} for app, (_module, variable) in _DEFERRALS.items()}
 
 
 def admission_env() -> str:

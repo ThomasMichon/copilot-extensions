@@ -170,11 +170,13 @@ class RealFootprints:
         saved = dict(os.environ)
         os.environ.clear()
         os.environ.update(services.scrubbed_environment(saved))
-        if not stage:
-            os.environ.update(lifecycle.ACTIVATION_DEFERRALS)
+        # Each deferral reaches only its own application's activation setup.
+        activation = None if stage else lifecycle.ACTIVATION_DEFERRALS
         try:
             with _output_to(log):
-                application_footprints.install(applications, stage=stage, deadline=deadline)
+                application_footprints.install(
+                    applications, stage=stage, deadline=deadline, activation=activation,
+                )
         finally:
             os.environ.clear()
             os.environ.update(saved)
