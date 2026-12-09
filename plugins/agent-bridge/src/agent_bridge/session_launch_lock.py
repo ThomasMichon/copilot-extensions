@@ -20,6 +20,8 @@ import sys
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
+from .session_owner.context import clear_step
+
 __all__ = [
     "SessionLaunchLock", "deadline_scope", "detached_context", "end_lock_scope",
     "launch_lock_epoch", "launch_lock_held", "launch_lock_scope",
@@ -71,10 +73,12 @@ def detached_context() -> contextvars.Context:
     """A copy of the current context that holds no launch lock.
 
     For a task that outlives the operation spawning it: it must take the
-    session lock itself rather than inherit its spawner's hold.
+    session lock itself rather than inherit its spawner's hold. Nor is it part
+    of the session owner step that spawned it, if any.
     """
     ctx = contextvars.copy_context()
     ctx.run(_HELD.set, frozenset())
+    ctx.run(clear_step)
     return ctx
 
 
