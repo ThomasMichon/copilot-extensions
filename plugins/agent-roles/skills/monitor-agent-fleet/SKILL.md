@@ -42,8 +42,16 @@ agents, and assigns or transfers duties. When one agent is blocked, the monitor
 diagnoses and repairs that agent; a fault shared by a host or tool release goes
 to the maintainer. Agent recovery after a crash, planned lifecycle and duty
 handoff closure belong to the monitor (see section 7).
-Do not merge these roles: an agent can make useful progress on older tooling,
-and healthy infrastructure does not prove that an agent is pursuing its goal.
+Do not merge these roles into one flat playbook: an agent can make useful
+progress on older tooling, and healthy infrastructure does not prove that an
+agent is pursuing its goal. When an operator wants one conversational front
+door, a standing **hub-and-spoke coordinator** may pair this monitor playbook
+with on-demand bounded sub-agents (delta sweep collector, per-target analyst,
+topology/dispatch planner, and self-improvement worker) per
+[hub-and-spoke coordination](references/hub-and-spoke-ledger.md), while keeping
+dedicated standing specialists (infrastructure maintainer, independent reviewer)
+in separate worktrees and never absorbing direct coding or finite multi-PR
+campaign execution onto the coordinator's own worktree.
 
 ## Existing owners
 
@@ -73,7 +81,7 @@ source-change authority.
 | G2 | **Keep every target on-charter and drive it to resolution**: correct detours, tangents and loops, and move completion charters toward finalization | A disposition per live head (running, required wait, productive wait or waste); for every waste, a steer within scope or a recorded reason not to send one (in read-only mode, the recommended steer); for every non-indefinite target, its [path to finalization](references/path-to-finalization.md) (remaining acceptance, next step, owner, blocker, ending complete or park, with park conditional on the native PR, effort-transfer and obligation gates); an exploratory target's path is owned by the operator (next step: set a goal with the operator, or conclude), and the monitor sends that agent no steer; for every infrastructure blocker, its repair rung or recommendation |
 | G3 | **Find weak points in guidance, efforts and charters** that let agents drift, and propose fixes | Each new finding mapped to a [weak-point catalogue](assets/WEAK-POINTS.md) pattern with a proposed fix, or "no new pattern" |
 | G4 | **Find weak points in this monitor's own charter, skill and readers**, and recommend improvements | Reader corrections and monitor blind spots captured per [self-improvement](references/self-improvement.md), or "none" |
-| G5 | **Recur until confident** every target works under optimum guidance (recorded recurring assignments only) | Current cadence and consecutive healthy-sweep count; the confidence cadence relaxes only after the charter's required healthy sweeps (default two), a sweep with a coverage gap or unknown target earns no healthy credit, and any waste finding returns it to the confidence cadence |
+| G5 | **Recur until confident** every target works under optimum guidance (recorded recurring assignments only) | Current cadence and consecutive healthy-sweep count; the confidence cadence relaxes only after the charter's required healthy sweeps (default two), any waste finding returns it to the confidence cadence, and under strict all-venue charters a coverage gap or unknown target earns no healthy credit. When the charter enables the [G5a/G5b split](references/hub-and-spoke-ledger.md#g5a-observed-health-vs-g5b-coverage-debt), **G5a (Observed Health)** drives cadence relaxation across reachable, in-scope targets while **G5b (Coverage Debt)** tracks known gaps and operator-paused venues separately on a slower backoff |
 | G6 | **Keep a current outcome-goal charter for every target**, and keep each agent maintaining its own | Per target: charter kind with evidence, last reconciliation, divergence from the agent's own charter, and goal-establishment or backfill status; for every set-to-work target, also its outcome-shaped root goal and source, alignment of recent work, projected progress and delivery evidence (source-only progress is reported as such), plus whether its title names the outcome (exploratory targets may have none); for a recurring assignment, the fleet's churn |
 
 Cadences and the healthy-sweep count are charter parameters; a consumer's
@@ -380,17 +388,25 @@ No daemon, cron entry, automatic joining, or background service is supplied.
 The monitor's standing charter is committed source: this skill plus any
 consumer adapter in the consuming repository. Re-read both from their current
 committed source at the start of each cycle, not from a copy remembered in the
-session or note, so merged guidance changes take effect on the next sweep. The
+session or note, so merged guidance changes take effect on the next sweep; use
+revision-gated lazy loading to check committed revisions first and load
+specialized references (`repair-escalation.md`, `dormant-correction.md`,
+`path-to-finalization.md`) only when triggered or changed, and keep steady-state
+sweeps delta-only (one turn, no sub-agents when nothing changed; see
+[hub-and-spoke ledger](references/hub-and-spoke-ledger.md)). The
 supervisory note holds only tactical, per-target state about active charters;
 durable learnings belong in source through the self-improvement flow below,
 never only in the note or agent memory.
 
-Keep the supervisory note compact: targets, root pointers, coverage cursor,
-last delta, current blocker, outstanding steer, next observation and pointers
-to the thread register and the per-target charter summaries. Do not copy
-every worker's plan: a charter summary indexes the plan rather than
-duplicating it. Do not require a PR for every observation. Bound the
-audit's own reads and delegated work; disclose incomplete coverage rather than
+Prefer a queryable [structured per-worktree ledger](references/hub-and-spoke-ledger.md#structured-per-worktree-ledger-contract)
+(`worktrees`, `grants_holds`, `threads`, `steers`, `sweeps`, `charter`) persisted
+outside any single session window so per-target lookups are O(1) and `checkpoint.md`
+stays under 2 KB across context rollovers. Keep the supervisory note compact:
+targets, root pointers, coverage cursor, last delta, current blocker, outstanding
+steer, next observation and pointers to the thread register and the per-target
+charter summaries. Do not copy every worker's plan: a charter summary indexes the
+plan rather than duplicating it. Do not require a PR for every observation. Bound
+the audit's own reads and delegated work; disclose incomplete coverage rather than
 spending indefinitely reconstructing low-value history. The monitor must not
 become a second busy loop or consume the coordinator it is supporting.
 

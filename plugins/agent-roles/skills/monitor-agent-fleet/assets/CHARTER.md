@@ -46,13 +46,24 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
   Cadence and wake source: <existing scheduler/event; required for recurring>
   Confidence cadence: <tight cadence used until confident, e.g. 15 minutes;
     recurring only>
+  G5a/G5b split: <enabled | strict all-venue (default); when enabled, G5a
+    observed health across reachable in-scope targets drives cadence relaxation
+    while G5b tracks known coverage gaps and operator-paused venues on a slower
+    backoff; see references/hub-and-spoke-ledger.md>
+  Paused venues: <explicitly operator-paused hosts tracked as G5b debt, or none>
   Healthy sweeps to relax: <consecutive healthy sweeps before leaving the
     confidence cadence, default 2; a sweep is healthy only when every target
-    was read and classified with no waste disposition. A coverage gap or
-    unknown target earns no healthy-sweep credit (unreadable state is never
-    healthy) unless the charter explicitly excludes that venue; the
-    unknown-state limit governs reporting, not health. Any waste finding
-    returns to the confidence cadence>
+    was read and classified with no waste disposition. Under strict all-venue
+    accounting this rule is absolute. A coverage gap or unknown target earns no healthy-sweep credit
+    (unreadable state is never healthy) unless the charter explicitly excludes
+    that venue; the unknown-state limit governs reporting, not health. Any
+    waste finding returns to the confidence cadence>
+  Coordinator topology: <standalone monitor | hub-and-spoke front-door (delegates
+    delta collection, target analysis, topology planning and self-improvement to
+    ephemeral sub-agents; never absorbs direct coding or finite campaign execution)>
+  Structured ledger: <path/command for persistent per-worktree ledger
+    (worktrees, grants_holds, threads, steers, sweeps, charter) so checkpoint.md
+    stays < 2 KB; or flat supervisory notes>
   Active and parked cadences: <e.g. 30 minutes active, 2 hours parked>
   Adaptive cadence: <granted | not granted; when granted, switch by fleet
     health by replacing the single owned schedule, never running two>

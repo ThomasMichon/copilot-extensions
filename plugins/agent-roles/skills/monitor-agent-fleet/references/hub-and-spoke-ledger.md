@@ -1,0 +1,96 @@
+# Hub-and-spoke front-door coordinator and structured ledger
+
+Back to [Monitor agent fleet](../SKILL.md).
+
+This reference defines the optional **hub-and-spoke front-door** operating
+model, **revision-gated lazy loading**, **G5a/G5b health accounting**, and the
+**structured per-worktree ledger contract** for sustained fleet supervision.
+It keeps role playbooks distinct while letting an operator converse with one
+standing front-door coordinator without collapsing guidance or overflowing
+context windows.
+
+## Hub-and-spoke front-door topology
+
+`monitor-agent-fleet`, `managing-agent-topology`, and
+`maintain-agent-infrastructure` remain separate, composable playbooks with
+single-owner effects. An operator may charter one standing **front-door
+coordinator** that holds the conversational interface (status queries, new
+requests, operator decision packets, and grant/hold capture) and delegates
+heavy analysis, planning, and maintenance through bounded ephemeral sub-agents
+or separate standing specialists:
+
+| Delegate / specialist | Loaded scope | What it returns |
+|---|---|---|
+| **Delta Sweep Collector** (ephemeral sub-agent) | Read-only host/project roster and result snapshots | Changes only: newly idle heads, new `input_required`, PR/merge transitions, overdue steers/revisits, and coverage deltas |
+| **Target Analyst / Ramp-Up** (ephemeral sub-agent) | One changed, idle, or blocked workspace's history, effort, and PRs | Compact structured row update (`disposition`, `root_goal`, `blocker`, `last_rampup_cursor`, `brief`) plus standalone decision-packet fields |
+| **Topology / Dispatch Planner** (ephemeral sub-agent) | `managing-agent-topology` playbook on demand when work arrives or a slot frees | Capacity/admission check, placement proposal, and complete bootstrap charter for a dedicated worker workspace |
+| **Hygiene / Self-Improvement Worker** (ephemeral sub-agent) | Off-tick `self-improvement.md` fold and read-only claim-sweep planning | One rolling guidance change and conservative claim-sweep plan |
+| **Standing specialists** (separate worktrees) | Host infrastructure maintainer; independent PR reviewer | Independent execution behind the front door to preserve blast-radius and review-independence boundaries |
+
+**Hard boundary:** the front-door coordinator never absorbs direct coding or
+finite multi-PR campaign execution onto its own worktree. Finite tasks and
+multi-PR campaigns are dispatched to dedicated worker worktrees on arrival,
+preserving the coordinator's light conversational context.
+
+## Revision-gated lazy loading and delta-only sweeps
+
+Re-reading every full reference file on every sweep burns context without
+adding signal. At the start of each recurring cycle:
+
+1. **Check committed source revisions** (for example via `git rev-parse` /
+   diff on committed role and adapter paths) to confirm whether the skill or
+   consumer adapter changed since the last cycle; re-read changed files in full.
+2. **Lazy-load specialized references** (`repair-escalation.md`,
+   `dormant-correction.md`, `path-to-finalization.md`, `pending-input.md`)
+   only when that trigger fires or its committed revision changed.
+3. **Run delta-only steady-state sweeps.** When the Delta Sweep Collector
+   reports zero state transitions, zero new `input_required` prompts, and zero
+   overdue steers or threads, record one compact sweep observation row and
+   finish the tick in one turn without spawning analyst sub-agents.
+
+## G5a (Observed Health) vs G5b (Coverage Debt)
+
+Requiring 100 percent gap-free coverage across every declared host before
+earning any healthy-sweep credit causes a single offline roaming machine or an
+unavailable reader to pin adaptive cadence at zero forever. A recurring charter
+may enable the **G5a/G5b split**:
+
+- **G5a — Observed Health:** tracks consecutive waste-free sweeps across all
+  reachable, in-scope targets. Once G5a reaches the charter's required streak
+  (default two), adaptive cadence may relax from confidence to active or parked.
+  Any waste finding on a reachable target resets G5a to `0` and returns to the
+  confidence cadence.
+- **G5b — Coverage Debt:** tracks unreachable hosts, unavailable readers, and
+  explicitly operator-paused venues separately on a slower retry/re-check
+  backoff. Coverage debt stays visible in every sweep report and never counts
+  as empty or healthy, but known G5b debt does not permanently block G5a
+  cadence relaxation.
+
+Charters that require strict all-venue completeness before relaxing cadence
+leave `G5a/G5b split: strict all-venue`, preserving the default rule that any
+coverage gap earns no healthy-sweep credit.
+
+## Structured per-worktree ledger contract
+
+Maintaining five flat Markdown files (`CHARTER.md`, `fleet-register.md`,
+`thread-register.md`, per-target `charter.md`, and an operator-goal register)
+forces O(N) re-reading on every query and causes silent middle-truncation at
+artifact read limits. A sustained coordinator should instead store operational
+state in a queryable structured ledger (such as a local SQLite database
+persisted outside any single session window) keyed by `worktree_id`:
+
+| Table | Key columns | Purpose |
+|---|---|---|
+| `worktrees` | `worktree_id`, `host`, `charter_kind`, `root_goal`, `root_source`, `effort_ref`, `delivery_bar`, `disposition`, `wait_class`, `blocker`, `active_prs_json`, `last_delta_at`, `last_rampup_cursor`, `brief` | O(1) per-worktree status lookup, sub-agent partial updates, and standalone decision packets |
+| `grants_holds` | `id`, `target_or_class`, `kind`, `verbatim_text`, `origin_ref`, `created_at`, `status`, `superseded_by` | Verbatim authority and hold lineage without silent overwrites |
+| `threads` | `id`, `kind`, `origin`, `owner`, `status`, `next_check`, `exit_criterion` | Durable thread register walked at cycle start |
+| `steers` | `id`, `worktree_id`, `issue_key`, `msg_id`, `sent_at`, `delivery_stage`, `adopted_at`, `status` | Deduplicated outbound steer tracking (at most one open steer per target + issue) |
+| `sweeps` | `id`, `at`, `host_coverage_json`, `deltas_json`, `healthy_streak`, `coverage_gaps_count`, `waste_count`, `cadence` | G5a observed-health streak, G5b coverage debt, and delta history |
+| `charter` | `owner_worktree_id`, `mode`, `posture`, `wake_handle`, `cadences`, `charter_json`, `revision` | Consolidated canonical coordinator charter |
+
+**Compact rollover checkpoint (`< 2 KB`):** keep `checkpoint.md` strictly under
+2 KB — storing only the ledger location, charter revision, open thread IDs,
+active alerts/waste/overdue steers, and the single next action. Full state
+stays in the structured ledger and is queried on demand in O(1) per target.
+Rolling external status summaries should likewise enforce a hard byte ceiling
+(for example `< 15 KB`) rather than appending unbounded history into one comment.

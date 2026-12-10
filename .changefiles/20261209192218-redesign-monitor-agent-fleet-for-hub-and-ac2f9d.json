@@ -1,0 +1,9 @@
+{
+  "comment": "Redesign monitor-agent-fleet for hub-and-spoke front-door coordination, G5a/G5b health split, and structured per-worktree ledger",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "minor"
+    }
+  ]
+}
