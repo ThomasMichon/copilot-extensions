@@ -22,7 +22,11 @@ exit at six transition boundaries and cold recovery without import or effects.
 The selected historical source-closure packet below qualifies three legacy-home
 families on Windows. Released installations, governed entry and complete
 supported-window qualification remain open.
-Native Linux exchange/interruption qualification remains open.
+Contained native Linux exchange/interruption and six-snapshot historical-source
+qualification pass under `test_watch_sealing.py` and
+`test_watch_historical_linux_sealing.py`; actual POSIX kernel-boot crossing,
+a Linux execution-domain provider, governed entry and complete historical-window
+qualification remain open.
 
 **Scope:** Historical-root admission, one recoverable state authority and
 P/V/G5947-3/4 prerequisites. No service stop, installation, reboot, rollout,
@@ -694,6 +698,19 @@ its mutation/readiness fence after both success and uncertain failure.
 Ordinary adoption, callbacks and persistence cannot bypass it. Legacy
 subscription bytes remain the sole authority, and neither isolated state nor
 callback effects are produced by sealing.
+
+Contained native Linux controls in `test_watch_sealing.py` and
+`test_watch_historical_linux_sealing.py` exercise real `renameat2(RENAME_EXCHANGE)`,
+abrupt controller `os._exit` at `prepared`, `staged`, `exchanged` and `sealed`
+boundaries, unsupported-exchange errnos (`EINVAL`, `ENOSYS`, `EOPNOTSUPP`) leaving
+the original lock untouched, and all six pinned historical source closures
+(including the three promoted payload bundles) with pre-opened delayed callers and
+cold callers on both sides of the atomic exchange. They prove no missing
+historical pathname, at most one successful historical writer, preserved delayed
+legacy writes, cold `serve`/`restart` refusal at the installed directory barrier
+and zero fetch/notify/isolated-state effects. Actual kernel-boot crossing, a Linux
+execution-domain provider, governed entry and complete released-install
+qualification remain separate open gates.
 
 ### Internal Windows sealing and recovery
 
