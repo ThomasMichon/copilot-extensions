@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from test_footprint_migration_receivers import (
     World,
     dispatch_profile,
 )
+
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_registration_backends as backends
 from worktree_manager import footprint_migration_registrations as regs
@@ -514,3 +516,95 @@ def test_failed_switch_keep_keeps_legacy_held_and_enables_incoming(
     assert backend.items["scheduled-task:\\Agent Bridge"].enabled is False
     assert backend.items["run-value:agent-dispatch"].enabled is False
     assert backend.items[new_reg.key].enabled is True
+
+
+def test_windows_backend_timeout_and_disabled_running_task(home: Path) -> None:
+    def timed_out(_script: str, _env: Mapping[str, str]) -> tuple[int, str, str]:
+        raise subprocess.TimeoutExpired(cmd="powershell", timeout=30)
+
+    backend = backends.WindowsBackend(powershell=timed_out, registry=FakeWinreg())
+    with pytest.raises(RegistrationError, match="listing scheduled tasks failed"):
+        backend.scan()
+    described = regs.Registrations(home, backend, windows=True).describe()
+    assert "registrationScanError" in described
+
+    tasks = [{
+        "path": "\\", "name": "Agent Bridge", "state": "Running", "enabled": False,
+        "actions": [{"execute": "powershell.exe", "arguments": str(home / ".agent-bridge")}],
+    }]
+
+    def fake_ps(_script: str, _env: Mapping[str, str]) -> tuple[int, str, str]:
+        return 0, json.dumps(tasks), ""
+
+    scanned = backends.WindowsBackend(powershell=fake_ps, registry=FakeWinreg()).scan()
+    assert len(scanned) == 1
+    assert scanned[0].enabled is False
+    assert scanned[0].running is True
+
+
+def test_systemd_backend_active_query_failure_raises_registration_error(home: Path) -> None:
+    unit_dir = home / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    write(unit_dir / "agent-logger.timer", "[Timer]\nOnBootSec=1m\n")
+
+    def timed_out(_args: Sequence[str]) -> tuple[int, str]:
+        raise subprocess.TimeoutExpired(cmd="systemctl", timeout=30)
+
+    with pytest.raises(RegistrationError, match="is-active failed"):
+        backends.SystemdBackend(unit_dir, systemctl=timed_out).scan()
+
+    def truncated(_args: Sequence[str]) -> tuple[int, str]:
+        return 1, ""
+
+    with pytest.raises(RegistrationError, match="returned 0 states for 1 units"):
+        backends.SystemdBackend(unit_dir, systemctl=truncated).scan()
+
+
+def test_active_boot_disabled_systemd_timer_held_and_retried_after_start_failure(
+    home: Path,
+) -> None:
+    unit_dir = home / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    write(
+        unit_dir / "agent-logger.service",
+        f"[Service]\nExecStart={home.as_posix()}/.agent-logger/venv/bin/python\n",
+    )
+    write(unit_dir / "agent-logger.timer", "[Timer]\nOnBootSec=1m\nUnit=agent-logger.service\n")
+    active = {"agent-logger.timer": True, "agent-logger.service": False}
+    fail_start = {"once": True}
+    calls: list[list[str]] = []
+
+    def fake_systemctl(args: Sequence[str]) -> tuple[int, str]:
+        calls.append(list(args))
+        if args[0] == "is-active":
+            return 0, "\n".join("active" if active.get(n) else "inactive" for n in args[1:])
+        if args[0] == "stop":
+            active[args[1]] = False
+            return 0, ""
+        if args[0] == "start":
+            if fail_start["once"]:
+                fail_start["once"] = False
+                return 1, "transient start failure"
+            active[args[1]] = True
+            return 0, ""
+        return 0, ""
+
+    backend = backends.SystemdBackend(unit_dir, systemctl=fake_systemctl)
+    controller = regs.Registrations(home, backend, windows=False)
+    # Boot-disabled (no wants symlink) but active timer must still be held and stopped.
+    held = controller.hold("m1", "legacy")
+    assert held["held"] == ["systemd-unit:agent-logger.timer"]
+    assert active["agent-logger.timer"] is False
+    # First align tries to restart the timer and fails -> ledger entry must stay!
+    _result, errors = controller.align("m1", "legacy")
+    assert len(errors) == 1
+    assert "systemd-unit:agent-logger.timer" in regs.read_ledger(home)
+    # Second align retries because active obligation is still unmet -> succeeds and clears ledger.
+    result2, errors2 = controller.align("m1", "legacy")
+    assert errors2 == []
+    assert result2["enabled"] == ["systemd-unit:agent-logger.timer"]
+    assert active["agent-logger.timer"] is True
+    assert regs.read_ledger(home) == {}
+    # Boot enablement was NOT changed (no symlink created).
+    assert not (unit_dir / "timers.target.wants").exists()
+

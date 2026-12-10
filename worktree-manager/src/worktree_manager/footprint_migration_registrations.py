@@ -30,7 +30,11 @@ from typing import Any, Protocol
 from . import footprint_migration_registration_backends as backends
 from . import footprint_migration_state as states
 from .footprint_migration_copy import write_json_private
-from .footprint_migration_registration_backends import Registration, RegistrationError
+from .footprint_migration_registration_backends import (
+    SYSTEMD_UNIT,
+    Registration,
+    RegistrationError,
+)
 
 LEDGER_SCHEMA = "copilot-extensions.footprint-migration-registrations"
 LEGACY, NEW, MIXED = "legacy", "new", "mixed"
@@ -144,6 +148,27 @@ def _failure(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _needs_hold(registration: Registration) -> bool:
+    """True when the registration can start a writer — enabled, or an active systemd activator."""
+    return registration.enabled or (
+        registration.kind == SYSTEMD_UNIT
+        and bool(registration.running)
+        and registration.name.endswith((".timer", ".socket", ".path"))
+    )
+
+
+def _already_restored(registration: Registration, restore: Mapping[str, Any]) -> bool:
+    """True when every obligation recorded at hold time (links/enablement and active state) holds."""
+    needs_enable = (
+        bool(restore["links"]) if (registration.kind == SYSTEMD_UNIT and "links" in restore)
+        else True
+    )
+    needs_start = bool(restore.get("active"))
+    return (not needs_enable or registration.enabled) and (
+        not needs_start or bool(registration.running)
+    )
+
+
 def _record(registration: Registration, match: Match) -> dict[str, Any]:
     return {
         "kind": registration.kind, "name": registration.name, "side": match.side,
@@ -209,7 +234,7 @@ class Registrations:
         done: list[tuple[Registration, dict[str, Any] | None]] = []
         try:
             for registration, match in self._matched():
-                if not registration.enabled:
+                if not _needs_hold(registration):
                     continue
                 done.append((registration, held.get(registration.key)))
                 restore_on = selected if match.side == MIXED else match.side
@@ -254,7 +279,7 @@ class Registrations:
         matched = self._matched()
         result: dict[str, Any] = {"held": [], "enabled": [], "missing": [], "changed": []}
         for registration, match in matched:
-            if registration.enabled and match.side not in (selected, MIXED):
+            if _needs_hold(registration) and match.side not in (selected, MIXED):
                 self._hold_one(held, registration, match, migration_id, match.side)
                 result["held"].append(registration.key)
         current = {registration.key: registration for registration, _match in matched}
@@ -263,16 +288,17 @@ class Registrations:
             if entry.get("restoreOn") != selected:
                 continue
             found = current.get(key)
+            restore = entry.get("restore") or {}
             if found is None:
                 result["missing"].append(key)
                 held.pop(key)
             elif found.command != entry.get("command"):
                 result["changed"].append(key)
-            elif found.enabled:
+            elif _already_restored(found, restore):
                 held.pop(key)
             else:
                 try:
-                    self.backend.enable(found, entry.get("restore") or {})
+                    self.backend.enable(found, restore)
                 except Exception as error:  # noqa: BLE001 - every other one is still restored
                     errors.append(f"{key} not re-enabled: {_failure(error)}")
                     continue

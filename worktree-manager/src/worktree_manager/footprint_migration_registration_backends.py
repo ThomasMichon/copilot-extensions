@@ -93,6 +93,7 @@ _LIST_TASKS = _UTF8 + r"""$ErrorActionPreference = 'Stop'
 $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' } | ForEach-Object {
     [pscustomobject]@{
         path = [string]$_.TaskPath; name = [string]$_.TaskName; state = [string]$_.State
+        enabled = [bool]$_.Settings.Enabled
         actions = @($_.Actions | ForEach-Object {
             [pscustomobject]@{
                 execute = [string]$_.Execute; arguments = [string]$_.Arguments
@@ -139,7 +140,10 @@ class WindowsBackend:
         return [*self._tasks(), *self._run_values()]
 
     def _tasks(self) -> list[Registration]:
-        code, out, err = self.powershell(_LIST_TASKS, {})
+        try:
+            code, out, err = self.powershell(_LIST_TASKS, {})
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RegistrationError(f"listing scheduled tasks failed: {error}") from error
         if code != 0:
             raise RegistrationError(f"listing scheduled tasks exited {code}: {err.strip()}")
         try:
@@ -149,7 +153,10 @@ class WindowsBackend:
         return [
             Registration(
                 TASK, f"{task['path']}{task['name']}", _task_command(task.get("actions") or []),
-                enabled=task.get("state") != "Disabled", running=task.get("state") == "Running",
+                enabled=(
+                    bool(task["enabled"]) if "enabled" in task else task.get("state") != "Disabled"
+                ),
+                running=task.get("state") == "Running",
             )
             for task in tasks if isinstance(task, dict)
         ]
@@ -187,9 +194,15 @@ class WindowsBackend:
 
     def _toggle_task(self, registration: Registration, verb: str) -> None:
         path, _, name = registration.name.rpartition("\\")
-        code, _out, err = self.powershell(
-            _TOGGLE_TASK.format(verb=verb), {"FM_TASK_PATH": f"{path}\\", "FM_TASK_NAME": name},
-        )
+        try:
+            code, _out, err = self.powershell(
+                _TOGGLE_TASK.format(verb=verb),
+                {"FM_TASK_PATH": f"{path}\\", "FM_TASK_NAME": name},
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RegistrationError(
+                f"{verb.lower()} scheduled task {registration.name} failed: {error}",
+            ) from error
         if code != 0:
             hint = ""
             if verb == "Disable" and "denied" in err.casefold():
@@ -289,12 +302,15 @@ class SystemdBackend:
         if not names:
             return {}
         try:
-            _code, out = self.systemctl(["is-active", *names])
-        except (OSError, subprocess.SubprocessError):
-            return {}
+            code, out = self.systemctl(["is-active", *names])
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RegistrationError(f"systemctl --user is-active failed: {error}") from error
         states = out.split()
         if len(states) != len(names):
-            return {}
+            raise RegistrationError(
+                f"systemctl --user is-active returned {len(states)} states for {len(names)} "
+                f"units (exit {code}): {out.strip()}",
+            )
         return {name: state == "active" for name, state in zip(names, states)}
 
     def scan(self) -> list[Registration]:
