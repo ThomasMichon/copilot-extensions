@@ -1,0 +1,9 @@
+{
+  "comment": "footprint migrate's forward plan also refuses a stray agent-worktrees.sh front door without the fence marker and an agent-worktrees.cmd that does not hand off to the fence-aware .ps1, so no installed CLI door can write state during the copy (ThomasMichon/copilot-extensions#15943)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

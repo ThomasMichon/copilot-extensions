@@ -178,6 +178,33 @@ def test_an_installed_front_door_that_predates_the_fence_blocks_the_migration(
     assert not follow.fence_active(home)
 
 
+@pytest.mark.parametrize("name", ["agent-worktrees.sh", "agent-worktrees.cmd"])
+def test_an_installed_door_variant_that_skips_the_fence_blocks_the_migration(
+    home: Path, name: str,
+) -> None:
+    # A stray .sh (a legacy profile has none) or a .cmd that runs a slot directly
+    # instead of the fence-aware .ps1 beside it would write mid-copy.
+    legacy_profile(home)
+    _legacy_resolvers(home)
+    _staged_slot(home)
+    doors = _fence_aware_doors(home)
+    assert migration.plan(home, StagingSteps(home))["ready"] is True
+
+    (services.bin_dir(home) / name).write_bytes(GENERIC)
+    plan = migration.plan(home, StagingSteps(home))
+    refusal = next(r for r in plan["refusals"] if r["reason"] == "front-door-not-fence-aware")
+    assert refusal["paths"] == [str(services.bin_dir(home) / name)]
+    steps = StagingSteps(home)
+    result = run(migration.apply, home, steps)
+    assert result["outcome"] == "refused", result
+    assert steps.calls == ["preflight"] and not follow.fence_active(home)
+
+    # A fence-aware variant (or none) is accepted.
+    fixed = doors["agent-worktrees"] if name.endswith(".sh") else doors[name]
+    (services.bin_dir(home) / name).write_bytes(fixed)
+    assert migration.plan(home, StagingSteps(home))["ready"] is True
+
+
 # The app footprint's own launcher: it runs <root>/current-version's slot
 # directly and never consults a resolver or the fence.
 GENERIC = b"$slot = Join-Path $root (Get-Content current-version)\r\n& $slot @args\r\n"
