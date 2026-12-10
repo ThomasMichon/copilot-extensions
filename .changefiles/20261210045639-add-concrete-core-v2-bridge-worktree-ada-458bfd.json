@@ -1,0 +1,9 @@
+{
+  "comment": "Add concrete core_v2 bridge/worktree adapters and opt-in runtime wiring",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

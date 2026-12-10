@@ -1,0 +1,707 @@
+"""Tests for V2-6b concrete ``agent-bridge`` HTTP and ``agent-worktrees`` adapters and runtime wiring."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import subprocess
+import threading
+import urllib.parse
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_dispatch.core_v2 import (
+    BridgeAdapterError,
+    HttpKeyedBridgeClient,
+    TaskStatusV2,
+    WorkspaceAdapterError,
+    WorktreesWorkspaceAuthority,
+    build_authorization_header,
+    core_v2_enabled_from_env,
+    create_supervisor_v2,
+    resolve_bridge_config_dir,
+    run_supervisor_v2_loop,
+)
+from agent_dispatch.core_v2.bridge_adapter import (
+    WORKSPACE_CREATION_PROTOCOL_VERSION,
+    workspace_creation_caller_id,
+)
+
+
+class _MiniBridgeState:
+    def __init__(self, expected_token: str) -> None:
+        self.expected_token = expected_token
+        self.lock = threading.Lock()
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.by_creation_key: dict[str, str] = {}
+        self.turns: dict[str, list[str]] = {}
+        self.requests: list[tuple[str, str]] = []
+        self.seen_auth_headers: list[str] = []
+        self.fail_get_status: int | None = None
+        self.protocol_version: int | None = WORKSPACE_CREATION_PROTOCOL_VERSION
+        self.min_protocol_version: int = 1
+        self.create_delay_s = 0.0
+        self._seq = 0
+
+    def create_atomic(self, body: dict[str, Any]) -> dict[str, Any]:
+        creation_key = str(body.get("creation_key") or "")
+        agent = body.get("agent")
+        prompt = body.get("creation_prompt")
+        with self.lock:
+            if creation_key and creation_key in self.by_creation_key:
+                existing_sid = self.by_creation_key[creation_key]
+                existing = self.sessions.get(existing_sid)
+                if existing is not None and existing.get("status") != "ended":
+                    return existing
+            if self.create_delay_s > 0.0:
+                import time as _t
+
+                _t.sleep(self.create_delay_s)
+            self._seq += 1
+            sid = f"br-{self._seq}"
+            allocated_wt_id = body.get("worktree_id") or f"wt-bridge-alloc-{self._seq}"
+            # Reproduce Bridge's actual workspace_creation.py caller_id and nested receipt!
+            real_caller_id = workspace_creation_caller_id("my-project", creation_key)
+            sess = {
+                "session_id": sid,
+                "name": sid,
+                "status": "running" if prompt else "idle",
+                "caller_id": real_caller_id,
+                "agent_name": agent,
+                "turn_count": 1 if prompt else 0,
+                "creation": {
+                    "version": 1,
+                    "status": "complete",
+                    "worktree": {"id": allocated_wt_id, "repo": "my-project"},
+                },
+            }
+            self.sessions[sid] = sess
+            if creation_key:
+                self.by_creation_key[creation_key] = sid
+            self.turns[sid] = [str(prompt)] if prompt else []
+            return sess
+
+
+def _start_mini_bridge(state: _MiniBridgeState) -> tuple[http.server.ThreadingHTTPServer, str]:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return None
+
+        def _send_json(self, code: int, payload: Any | None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if payload is not None:
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+        def _check_auth(self) -> bool:
+            hdr = self.headers.get("Authorization", "")
+            state.seen_auth_headers.append(hdr)
+            expected = build_authorization_header(state.expected_token)
+            if hdr != expected:
+                self._send_json(401, {"detail": "unauthorized"})
+                return False
+            return True
+
+        def _read_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+            return dict(parsed) if isinstance(parsed, dict) else {}
+
+        def do_GET(self) -> None:  # noqa: N802
+            state.requests.append(("GET", self.path))
+            if not self._check_auth():
+                return
+            if self.path == "/health":
+                payload: dict[str, Any] = {"status": "ok"}
+                if state.protocol_version is not None:
+                    payload["protocol_version"] = state.protocol_version
+                    payload["min_protocol_version"] = state.min_protocol_version
+                self._send_json(200, payload)
+                return
+            if self.path == "/api/v1/sessions":
+                self._send_json(200, {"sessions": list(state.sessions.values())})
+                return
+            if self.path.startswith("/api/v1/sessions/"):
+                if state.fail_get_status is not None:
+                    self._send_json(state.fail_get_status, {"detail": "injected error"})
+                    return
+                sid = urllib.parse.unquote(self.path.split("/api/v1/sessions/", 1)[1])
+                sess = state.sessions.get(sid)
+                if sess is None:
+                    self._send_json(404, {"detail": "not found"})
+                    return
+                self._send_json(200, sess)
+                return
+            self._send_json(404, {"detail": "unknown"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            state.requests.append(("POST", self.path))
+            if not self._check_auth():
+                return
+            body = self._read_body()
+            if self.path == "/api/v1/sessions/workspace-creations":
+                sess = state.create_atomic(body)
+                self._send_json(201, sess)
+                return
+            self._send_json(404, {"detail": "unknown"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            state.requests.append(("DELETE", self.path))
+            if not self._check_auth():
+                return
+            base_path = self.path.split("?", 1)[0]
+            if base_path.startswith("/api/v1/sessions/"):
+                sid = urllib.parse.unquote(base_path.split("/api/v1/sessions/", 1)[1])
+                if sid not in state.sessions:
+                    self._send_json(404, {"detail": "not found"})
+                    return
+                state.sessions.pop(sid, None)
+                self._send_json(204, None)
+                return
+            self._send_json(404, {"detail": "unknown"})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}"
+
+
+def test_authorization_header_integrity_discovery_and_http_bridge_adapter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import concurrent.futures
+
+    # Regression guard verifying the constructed Authorization header value is never masked.
+    tok = "tok-v2-6b-secret-check"
+    hdr = build_authorization_header(tok)
+    assert hdr.startswith("B") and hdr.endswith(tok)
+    assert "*" not in hdr
+    assert len(hdr) == 7 + len(tok)
+
+    # R1 #1: Non-default discovery honors explicit config_dir, AGENT_BRIDGE_CONFIG_DIR override,
+    # and COPILOT_EXTENSIONS_CONTEXT scoped peer resolution!
+    explicit_dir = tmp_path / "explicit-bridge"
+    assert resolve_bridge_config_dir(explicit_dir) == explicit_dir
+    env_dir = tmp_path / "env-bridge"
+    assert resolve_bridge_config_dir(environ={"AGENT_BRIDGE_CONFIG_DIR": str(env_dir)}) == env_dir
+    scoped_dir = tmp_path / "scoped-bridge"
+    monkeypatch.setattr(
+        "agent_dispatch.peer_launch._resolve_peer",
+        lambda *_a, **_kw: ({}, {"AGENT_BRIDGE_CONFIG_DIR": str(scoped_dir)}, Path("python")),
+    )
+    assert (
+        resolve_bridge_config_dir(environ={"COPILOT_EXTENSIONS_CONTEXT": "/receipt.json"})
+        == scoped_dir
+    )
+
+    state = _MiniBridgeState(tok)
+    server, base_url = _start_mini_bridge(state)
+    try:
+        client = HttpKeyedBridgeClient(base_url=base_url, token=tok, timeout_s=5.0)
+
+        # R1 #3: Anonymous session (target=None) with worktree_id is refused before launching!
+        with pytest.raises(ValueError, match="worktree_id"):
+            client.ensure_session(
+                dedup_key="dispatch:anon:attempt:1",
+                target=None,
+                worktree_id="wt-anon",
+                prompt="must not launch in cwd",
+                task_id="anon",
+            )
+        assert state.requests == []
+
+        # R2 #1: Old/unversioned Bridge daemon is refused BEFORE any POST /workspace-creations!
+        state.protocol_version = 33
+        old_client = HttpKeyedBridgeClient(base_url=base_url, token=tok, timeout_s=5.0)
+        with pytest.raises(BridgeAdapterError, match="protocol 34"):
+            old_client.ensure_session(
+                dedup_key="dispatch:old:attempt:1",
+                target="worker-a",
+                worktree_id=None,
+                prompt="should refuse old peer",
+                task_id="old",
+            )
+        state.protocol_version = None
+        unver_client = HttpKeyedBridgeClient(base_url=base_url, token=tok, timeout_s=5.0)
+        with pytest.raises(BridgeAdapterError, match="protocol 34"):
+            unver_client.ensure_session(
+                dedup_key="dispatch:unver:attempt:1",
+                target="worker-a",
+                worktree_id=None,
+                prompt="should refuse unversioned peer",
+                task_id="unver",
+            )
+        assert not any(m == "POST" for m, _p in state.requests)
+        state.protocol_version = WORKSPACE_CREATION_PROTOCOL_VERSION
+
+        # R2 #2: Receiver-allocated workspace returned in nested creation.worktree.id is captured
+        # even when no input worktree_id was supplied!
+        ref_alloc = client.ensure_session(
+            dedup_key="dispatch:alloc:attempt:1",
+            target="worker-a",
+            worktree_id=None,
+            prompt="allocate worktree on bridge",
+            task_id="alloc",
+        )
+        assert ref_alloc.session_id == "br-1"
+        assert ref_alloc.worktree_id == "wt-bridge-alloc-1"
+        client.stop_session("br-1", dedup_key="stop-alloc")
+
+        # R1 #2: Overlapping concurrent creation + delayed retry after fast completion converge
+        # on ONE session and ONE prompt via atomic creation_key + creation_prompt!
+        state.create_delay_s = 0.05
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(
+                client.ensure_session,
+                dedup_key="dispatch:t1:attempt:1",
+                target="worker-a",
+                worktree_id="wt-1",
+                prompt="implement feature",
+                task_id="t1",
+            )
+            f2 = pool.submit(
+                client.ensure_session,
+                dedup_key="dispatch:t1:attempt:1",
+                target="worker-a",
+                worktree_id="wt-1",
+                prompt="implement feature",
+                task_id="t1",
+            )
+            ref1, ref2 = f1.result(), f2.result()
+        state.create_delay_s = 0.0
+        assert ref1.session_id == ref2.session_id == "br-2"
+        assert ref1.worktree_id == "wt-1"
+        assert state.turns["br-2"] == ["implement feature"]
+        # Simulate fast completion (status becomes idle) then a delayed retry: still 1 turn!
+        state.sessions["br-2"]["status"] = "idle"
+        ref3 = client.ensure_session(
+            dedup_key="dispatch:t1:attempt:1",
+            target="worker-a",
+            worktree_id="wt-1",
+            prompt="implement feature",
+            task_id="t1",
+        )
+        assert ref3.session_id == "br-2"
+        assert state.turns["br-2"] == ["implement feature"]
+        assert state.seen_auth_headers and all("*" not in h for h in state.seen_auth_headers)
+
+        # 2. get_session_status returns live status, None on 404, raises on 503 outage!
+        st = client.get_session_status("br-2")
+        assert st is not None and st.session_id == "br-2" and st.state == "idle"
+        assert client.get_session_status("missing-sid") is None
+        state.fail_get_status = 503
+        with pytest.raises(BridgeAdapterError, match="503"):
+            client.get_session_status("br-2")
+        state.fail_get_status = None
+
+        # R2 #3: Bridge stamps caller_id = acquisition:creation:<digest>; without owner-supported
+        # lookup, stop_session_by_dedup_key MUST return False (retain obligation), and with lookup
+        # it stops the matching session and returns True!
+        client.ensure_session(
+            dedup_key="dispatch:t2:attempt:1",
+            target="worker-a",
+            worktree_id="wt-2",
+            prompt="second task",
+            task_id="t2",
+        )
+        assert client.stop_session_by_dedup_key(
+            "dispatch:t2:attempt:1", stop_dedup_key="stop-t2"
+        ) is False
+        assert "br-3" in state.sessions
+
+        client_with_lookup = HttpKeyedBridgeClient(
+            base_url=base_url,
+            token=tok,
+            timeout_s=5.0,
+            session_key_lookup=lambda dk: state.by_creation_key.get(dk),
+        )
+        assert client_with_lookup.stop_session_by_dedup_key(
+            "dispatch:t2:attempt:1", stop_dedup_key="stop-t2"
+        ) is True
+        assert "br-3" not in state.sessions
+
+        # 4. stop_session is idempotent (succeeds on live and on already-absent 404)!
+        client.stop_session("br-2", dedup_key="stop-t1")
+        assert "br-2" not in state.sessions
+        client.stop_session("br-2", dedup_key="stop-t1")
+
+        # R2 #5 & R3 #1/#2: Discovery caching watches active.json (not active-endpoint.json),
+        # invalidates on route replacement within TTL, and follows routing with settle grace on 404!
+        disc_dir = tmp_path / "disc-cache"
+        disc_dir.mkdir()
+        auth_file = disc_dir / "auth.yaml"
+        active_file = disc_dir / "active.json"
+        auth_file.write_text(f"token: {tok}\n", encoding="utf-8")
+        active_file.write_text(json.dumps({"base_url": base_url}), encoding="utf-8")
+
+        state2 = _MiniBridgeState(tok)
+        state2.sessions["live-on-new"] = {
+            "session_id": "live-on-new",
+            "status": "running",
+            "caller_id": "c-new",
+        }
+        server2, base_url2 = _start_mini_bridge(state2)
+        try:
+            active_url_box = [base_url]
+            disc_calls = 0
+
+            def _fake_discover(_cfg_dir: Path) -> tuple[str, str]:
+                nonlocal disc_calls
+                disc_calls += 1
+                return active_url_box[0], tok
+
+            monkeypatch.setattr(
+                "agent_dispatch.core_v2.bridge_adapter._discover_bridge_connection",
+                _fake_discover,
+            )
+            now_box = [100.0]
+            sleeps: list[float] = []
+
+            flip_on_sleep = [False]
+
+            def _settle_sleep(sec: float) -> None:
+                sleeps.append(sec)
+                if flip_on_sleep[0]:
+                    # Simulate active.json flipping to successor Bridge #2 during settle grace!
+                    active_url_box[0] = base_url2
+                    active_file.write_text(json.dumps({"base_url": base_url2}), encoding="utf-8")
+
+            cached_client = HttpKeyedBridgeClient(
+                config_dir=disc_dir,
+                discovery_ttl_s=30.0,
+                cutover_settle_s=0.25,
+                clock_fn=lambda: now_box[0],
+                sleep_fn=_settle_sleep,
+            )
+            # R4 #1: 5 repeated 404s for the same absent session on an unchanged route settle ONCE
+            # (1 sleep, 3 discoveries on first 404, 0 extra sleeps/discoveries on subsequent 404s)!
+            for _ in range(5):
+                assert cached_client.get_session_status("missing-sid") is None
+            assert len(sleeps) == 1
+            disc_after_settled = disc_calls
+            assert cached_client.get_session_status("missing-sid") is None
+            assert len(sleeps) == 1
+            assert disc_calls == disc_after_settled
+
+            # Reset to retiring Bridge #1 with cutover enabled -> first 404 settles and follows Bridge #2!
+            flip_on_sleep[0] = True
+            active_url_box[0] = base_url
+            cached_client._invalidate_connection()
+            disc_before_route_flip = disc_calls
+            assert cached_client.get_session_status("live-on-new") is not None
+            # Retiring Bridge #1 returned 404 -> settle grace flipped route to Bridge #2 -> found live!
+            assert sleeps and sleeps[-1] == 0.25
+            assert disc_calls > disc_before_route_flip
+
+            # Verify active.json mtime change within TTL invalidates cache immediately!
+            disc_before_mtime = disc_calls
+            active_file.write_text(json.dumps({"base_url": base_url2, "gen": 2}), encoding="utf-8")
+            import os as _os
+
+            new_ns = active_file.stat().st_mtime_ns + 5_000_000_000
+            _os.utime(active_file, ns=(new_ns, new_ns))
+            st_new = cached_client.get_session_status("live-on-new")
+            assert st_new is not None and st_new.state == "running"
+            assert disc_calls == disc_before_mtime + 1
+            # 5 subsequent polls within TTL reuse the cached connection (0 extra discoveries)!
+            for _ in range(5):
+                assert cached_client.get_session_status("live-on-new") is not None
+            assert disc_calls == disc_before_mtime + 1
+
+            # Verify DELETE 404 on retiring Bridge #1 follows cutover to Bridge #2 and stops live-on-new!
+            active_url_box[0] = base_url
+            cached_client._invalidate_connection()
+            cached_client.stop_session("live-on-new", dedup_key="stop-cutover")
+            assert "live-on-new" not in state2.sessions
+        finally:
+            server2.shutdown()
+            server2.server_close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worktrees_workspace_authority_project_mapping_finalize_contract_and_keyed_lookup() -> None:
+    seen_argvs: list[list[str]] = []
+    worktrees: dict[str, dict[str, Any]] = {}
+    key_index: dict[tuple[str, str], str] = {}
+    refuse_finalize_ids: set[str] = set()
+
+    def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        seen_argvs.append(cmd)
+        if "repos" in cmd and "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "version": 1,
+                    "repos": [
+                        {
+                            "name": "my-project",
+                            "class": "worktree",
+                            "remote": "https://github.com/org/repo.git",
+                        }
+                    ],
+                }),
+                "",
+            )
+        if "create" in cmd:
+            proj = cmd[cmd.index("-p") + 1]
+            # R1 #4 & R2 #6: -p receives registered project name and --no-owner avoids CWD inheritance!
+            assert "/" not in proj and proj == "my-project"
+            assert "--no-owner" in cmd or "--owner-ref" in cmd
+            ck = cmd[cmd.index("--creation-key") + 1]
+            if (proj, ck) in key_index:
+                wt_id = key_index[(proj, ck)]
+                out = f"Reusing worktree...\n{json.dumps({'version': 1, 'worktree': {'id': wt_id}})}"
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            wt_id = f"wt-{len(worktrees) + 1}"
+            # Real list schema does NOT carry creation_key.
+            worktrees[wt_id] = {"id": wt_id, "status": "active", "project": proj}
+            key_index[(proj, ck)] = wt_id
+            out = f"Creating worktree...\n{json.dumps({'version': 1, 'worktree': {'id': wt_id}})}"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        if "finalize" in cmd:
+            # R1 #5 & #6: MUST include -p <project> and NEVER pass --abandon or --dispatch-task-id!
+            assert "-p" in cmd and cmd[cmd.index("-p") + 1] == "my-project"
+            assert "--abandon" not in cmd
+            assert "--dispatch-task-id" not in cmd
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            if wt_id not in worktrees:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({"success": False, "error": "worktree_not_found"}),
+                    f"worktree not found: {wt_id}",
+                )
+            if wt_id in refuse_finalize_ids:
+                # R2 #4: Include misleading 'not found' / 'already finalized' filenames in refusal!
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({"success": False, "error": "unmerged_commits"}),
+                    "refused: dirty file 'not found.txt' and 'already finalized.md'",
+                )
+            worktrees[wt_id]["status"] = "finalized"
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"success": True, "status": "finalized"}), ""
+            )
+        return subprocess.CompletedProcess(cmd, 1, "", "unexpected command")
+
+    # Without keyed_lookup: release_workspace_by_dedup_key returns False (retains obligation)!
+    auth_no_lookup = WorktreesWorkspaceAuthority(launch_prefix=["agent-worktrees"], runner=_runner)
+    wt1 = auth_no_lookup.ensure_workspace(repo="org/repo", task_id="t1", dedup_key="dk-1")
+    # R2 #6: Replay from a different working directory produces identical ownerless create command!
+    wt1_retry = auth_no_lookup.ensure_workspace(repo="org/repo", task_id="t1", dedup_key="dk-1")
+    assert wt1 == wt1_retry == "wt-1"
+    create_cmds = [c for c in seen_argvs if "create" in c]
+    assert len(create_cmds) == 2 and create_cmds[0] == create_cmds[1] and "--no-owner" in create_cmds[0]
+    assert auth_no_lookup.release_workspace_by_dedup_key("dk-1", task_id="t1", repo="org/repo") is False
+    assert worktrees["wt-1"]["status"] == "active"
+
+    # R2 #4: Safe finalize refusal with misleading filenames ('not found.txt') MUST return False!
+    refuse_finalize_ids.add("wt-1")
+    assert auth_no_lookup.release_workspace("wt-1", task_id="t1", repo="org/repo") is False
+    refuse_finalize_ids.discard("wt-1")
+    assert auth_no_lookup.release_workspace("wt-1", task_id="t1", repo="org/repo") is True
+    # Structured worktree_not_found error confirms absence -> True.
+    assert auth_no_lookup.release_workspace("wt-gone", task_id="t1", repo="org/repo") is True
+
+    # R1 #7: With owner-supported keyed_lookup, resolves and finalizes matching worktree!
+    auth_with_lookup = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=_runner,
+        keyed_lookup=lambda proj, dk: key_index.get((proj, dk)),
+    )
+    wt2 = auth_with_lookup.ensure_workspace(repo="org/repo", task_id="t2", dedup_key="dk-2")
+    assert wt2 == "wt-2"
+    assert auth_with_lookup.release_workspace_by_dedup_key("dk-2", task_id="t2", repo="org/repo") is True
+    assert worktrees["wt-2"]["status"] == "finalized"
+    # Inconclusive lookup (returns None) retains obligation (False)!
+    assert auth_with_lookup.release_workspace_by_dedup_key("dk-unknown", task_id="t9", repo="org/repo") is False
+
+    # Missing repo/project fails explicitly instead of falling back to CWD!
+    with pytest.raises(WorkspaceAdapterError, match="without an owning repo/project"):
+        auth_no_lookup.release_workspace("wt-1", task_id="t1", repo=None)
+
+    # Unregistered slash repo fails cleanly instead of passing slash to -p!
+    failing_auth = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=lambda argv, _t: subprocess.CompletedProcess(
+            list(argv), 0, json.dumps({"repos": []}), ""
+        ),
+    )
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        failing_auth.ensure_workspace(repo="unknown/repo", task_id="t3", dedup_key="dk-3")
+
+
+def test_runtime_wiring_env_bounded_memory_and_full_supervisor_v2_loop(tmp_path: Path) -> None:
+    assert core_v2_enabled_from_env({}) is False
+    assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "0"}) is False
+    assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "1"}) is True
+    assert core_v2_enabled_from_env({"AGENT_DISPATCH_CORE_V2": "true"}) is True
+
+    tok = "loop-secret-token"
+    state = _MiniBridgeState(tok)
+    server, base_url = _start_mini_bridge(state)
+    worktrees: dict[str, dict[str, Any]] = {}
+    finalize_projects: list[str] = []
+
+    def _wt_runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if "repos" in cmd and "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "repos": [{"name": "my-project", "remote": "https://github.com/org/repo.git"}]
+                }),
+                "",
+            )
+        if "create" in cmd:
+            wt_id = f"wt-loop-{len(worktrees) + 1}"
+            worktrees[wt_id] = {"id": wt_id, "status": "active"}
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"worktree": {"id": wt_id}}), ""
+            )
+        if "finalize" in cmd:
+            finalize_projects.append(cmd[cmd.index("-p") + 1])
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            worktrees[wt_id]["status"] = "finalized"
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"success": True, "status": "finalized"}), ""
+            )
+        return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+    store, sup = create_supervisor_v2(
+        db_path=tmp_path / "dispatch.db",
+        supervisor_id="sup-v2",
+        repo="org/repo",
+        target="worker-a",
+        max_concurrent=2,
+        lease_seconds=60.0,
+        bridge_base_url=base_url,
+        bridge_token=tok,
+        workspaces=WorktreesWorkspaceAuthority(launch_prefix=["aw"], runner=_wt_runner),
+    )
+    try:
+        t = store.create_task(
+            repo="org/repo",
+            prompt="run end-to-end",
+            target="worker-a",
+            now=100.0,
+        ).task
+        reports = run_supervisor_v2_loop(
+            sup,
+            poll_interval=0.05,
+            max_cycles=1,
+            sleep_fn=lambda _s: None,
+            clock_fn=lambda: 100.0,
+        )
+        assert len(reports) == 1
+        assert reports[0].dispatched == [t.id]
+        att = store.active_attachment(t.id)
+        assert att is not None
+        assert att.bridge_session_id in state.sessions
+        # R5 #1: Bare venue 'worker-a' is qualified with the task's resolved Worktrees project!
+        assert state.sessions[att.bridge_session_id]["agent_name"] == "my-project@worker-a"
+        assert att.worktree_id is not None and worktrees[att.worktree_id]["status"] == "active"
+
+        # Already-qualified target preserves its explicit project without double-@!
+        direct_client = HttpKeyedBridgeClient(base_url=base_url, token=tok, timeout_s=5.0)
+        ref_q = direct_client.ensure_session(
+            dedup_key="dispatch:qual:attempt:1",
+            target="explicit-proj@worker-a",
+            worktree_id="wt-q",
+            prompt="already qualified",
+            task_id="t-qual",
+            project="my-project",
+        )
+        assert state.sessions[ref_q.session_id]["agent_name"] == "explicit-proj@worker-a"
+        direct_client.stop_session(ref_q.session_id, dedup_key="stop-qual")
+
+        # Complete task -> next loop cycle ends bridge session and finalizes worktree with -p my-project!
+        store.complete_task(t.id, worker="sup-v2", now=110.0)
+        reports2 = run_supervisor_v2_loop(
+            sup,
+            poll_interval=0.05,
+            max_cycles=1,
+            sleep_fn=lambda _s: None,
+            clock_fn=lambda: 115.0,
+        )
+        assert reports2[0].cleaned_attachments == [t.id]
+        assert att.bridge_session_id not in state.sessions
+        assert worktrees[att.worktree_id]["status"] == "finalized"
+        assert finalize_projects == ["my-project"]
+        done = store.get_task(t.id)
+        assert done is not None and done.status is TaskStatusV2.COMPLETED
+
+        # R1 #9: Continuous loop (max_cycles=None) retains ONLY the latest CycleReport (O(1) memory)!
+        stop_ev = threading.Event()
+        ticks = 0
+
+        def _clock() -> float:
+            nonlocal ticks
+            ticks += 1
+            if ticks >= 3:
+                stop_ev.set()
+            return 200.0 + ticks
+
+        cont_reports = run_supervisor_v2_loop(
+            sup,
+            poll_interval=0.05,
+            max_cycles=None,
+            stop_event=stop_ev,
+            clock_fn=_clock,
+        )
+        assert ticks >= 3
+        assert len(cont_reports) == 1
+    finally:
+        store.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_worktree_default_runner_terminates_descendant_tree_on_timeout(tmp_path: Path) -> None:
+    """R6 #1: Timed-out Worktrees commands kill the full descendant tree via run_background_capture."""
+    import os
+    import sys
+    import time
+
+    from agent_dispatch.core_v2.worktree_adapter import _default_runner
+
+    pid_file = tmp_path / "grandchild.pid"
+    helper = tmp_path / "spawn_child.py"
+    helper.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkspaceAdapterError, match="timed out"):
+        _default_runner([sys.executable, str(helper)], timeout_s=0.4)
+
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    if sys.platform != "win32":
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"grandchild PID {grandchild_pid} survived runner timeout!"
+
