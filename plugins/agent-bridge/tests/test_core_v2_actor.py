@@ -1017,3 +1017,81 @@ def test_post_launch_unreachable_attach_starts_background_reconnect(tmp_path: Pa
         await engine.shutdown()
 
     asyncio.run(_run())
+
+
+def test_concurrent_pending_stop_retries_do_not_stop_replacement_host(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.operations import OperationStore
+
+    async def _run() -> None:
+        db_path = tmp_path / "engine.db"
+        transport = _FakeVenueTransport()
+
+        async def fake_attach(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            return _FakeDriver()
+
+        engine1 = SessionEngine(
+            db_path,
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor1 = engine1.register_session(session_id="sess-pstop-race", transport=transport, secret_hex=_SECRET_A)
+        snap1 = await actor1.ensure()
+        assert snap1.launch_id is not None
+        await engine1.shutdown()
+
+        with OperationStore(db_path) as store:
+            store.acquire(scope="session:sess-pstop-race", dedup_key="stop-k", kind="stop", payload={})
+
+        engine2 = SessionEngine(
+            db_path,
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor2 = engine2.register_session(
+            session_id="sess-pstop-race",
+            transport=transport,
+            secret_hex=_SECRET_A,
+            launch_id=snap1.launch_id,
+        )
+
+        # Gate retry #2 right AFTER it reads PENDING from SQLite, while retry #1 finishes stopping
+        # Host #1 and a fresh ensure() launches replacement Host #2.
+        retry2_read_pending = threading.Event()
+        release_retry2 = threading.Event()
+        orig_acquire = engine2._store.acquire
+        acquire_calls = 0
+
+        def staged_acquire(**kwargs: Any) -> Any:
+            nonlocal acquire_calls
+            res = orig_acquire(**kwargs)
+            if kwargs.get("dedup_key") == "stop-k":
+                acquire_calls += 1
+                if acquire_calls == 2:
+                    retry2_read_pending.set()
+                    release_retry2.wait(timeout=5.0)
+            return res
+
+        engine2._store.acquire = staged_acquire  # type: ignore[method-assign]
+        t_stop1 = asyncio.create_task(actor2.stop(dedup_key="stop-k"))
+        t_stop2 = asyncio.create_task(actor2.stop(dedup_key="stop-k"))
+        await asyncio.to_thread(retry2_read_pending.wait, 5.0)
+        await t_stop1
+        assert transport.stops == 1
+
+        # Launch replacement Host #2 before retry #2 resumes with its stale PENDING snapshot.
+        engine2._store.acquire = orig_acquire  # type: ignore[method-assign]
+        replacement = await actor2.ensure()
+        assert replacement.state is SessionState.IDLE
+        assert transport.launches == 2
+
+        release_retry2.set()
+        await t_stop2
+        # Replacement Host #2 must remain alive and untouched.
+        assert transport.stops == 1
+        assert actor2.snapshot().state is SessionState.IDLE
+        assert actor2.snapshot().launch_id == replacement.launch_id
+        await engine2.shutdown()
+
+    asyncio.run(_run())
