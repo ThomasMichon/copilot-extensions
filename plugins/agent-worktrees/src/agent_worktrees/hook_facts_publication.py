@@ -8,7 +8,9 @@ import stat
 import tempfile
 import threading
 import uuid
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 from .worktree_data_contract import segment, store_identity
 
@@ -47,7 +49,9 @@ class HookFactsPublisher:
     """Own only this process generation's optional files, never tracking state."""
 
     def __init__(
-        self, runtime_root: Path, runtime_generation: str | None, *, project_root, context=None,
+        self, runtime_root: Path, runtime_generation: str | None, *,
+        project_root: Callable[[str], Path | str],
+        context: dict[str, Any] | None = None,
     ) -> None:
         if not runtime_root.is_absolute():
             raise ValueError("hook fact runtime root must be absolute")
@@ -87,7 +91,10 @@ class HookFactsPublisher:
             _child(home, directory=True)
         return home
 
-    def _encode(self, project: str, row: dict, projection: dict, record_heads) -> bytes | None:
+    def _encode(
+        self, project: str, row: dict[str, Any], projection: dict[str, Any],
+        record_heads: dict[str, dict[str, Any]] | None,
+    ) -> bytes | None:
         provenance = (row.get("fact_provenance") or {}).get("record") or {}
         if (
             provenance.get("quality") != "current" or row.get("id") == "@anchor"
@@ -100,7 +107,7 @@ class HookFactsPublisher:
         worktree = segment(row.get("id"), "hook fact worktree")
         nonce = segment(row.get("creation_nonce"), "hook fact incarnation")
         workspace = _text(row.get("path"), required=True)
-        if not Path(workspace).is_absolute():
+        if workspace is None or not Path(workspace).is_absolute():
             raise ValueError("hook fact workspace must be absolute")
         yielded = row.get("head_yielded")
         if yielded is not None and type(yielded) is not bool:
@@ -128,7 +135,7 @@ class HookFactsPublisher:
             "revision": revision,
             "facts": {
                 **{field: _text(row.get(field)) for field in _TEXT_FACTS},
-                **({"record_head_session": _text(head["head_session"])} if head_known else {}),
+                **({"record_head_session": _text(head["head_session"])} if head_known and head is not None else {}),
                 "head_yielded": yielded,
             },
         }
@@ -173,12 +180,106 @@ class HookFactsPublisher:
             for project in tuple(self._files):
                 self.withdraw(project)
 
-    def publish(self, project: str, publication: dict, *, record_heads=None) -> None:
+    def publish(
+        self, project: str, publication: dict[str, Any], *,
+        record_heads: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         with self._lock:
             if self._active:
                 self._publish(project, publication, record_heads)
 
-    def _publish(self, project: str, publication: dict, record_heads) -> None:
+    def publish_incremental(
+        self, project: str, changed_publication: dict[str, Any], *,
+        removed_ids: Iterable[str] = (),
+        record_heads: dict[str, dict[str, Any]] | None = None,
+    ) -> bool:
+        """Update hook-fact files for only changed/removed worktrees; return False to fall back."""
+        with self._lock:
+            if not self._active:
+                return True
+            if self.error is not None or project not in self._files:
+                return False
+            return self._publish_incremental(project, changed_publication, removed_ids, record_heads)
+
+    def _write_fact(self, root: Path, worktree: str, raw: bytes, retained: dict[Path, bytes]) -> Path:
+        home = self._home(root, worktree, create=True)
+        path = home / f"{self.generation}.json"
+        previous = retained.get(path)
+        unchanged = previous == raw
+        if previous is not None and not unchanged:
+            before, after = json.loads(previous), json.loads(raw)
+            before.pop("revision")
+            after.pop("revision")
+            unchanged = before == after
+        if unchanged and path.exists():
+            _child(path, directory=False)
+            return path
+        try:
+            _child(path, directory=False)
+        except FileNotFoundError:
+            pass
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=home, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(raw)
+            self._home(root, worktree, create=False)
+            try:
+                _child(path, directory=False)
+            except FileNotFoundError:
+                pass
+            os.replace(temporary, path)
+            retained[path] = raw
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return path
+
+    def _publish_incremental(
+        self, project: str, changed_publication: dict[str, Any],
+        removed_ids: Iterable[str],
+        record_heads: dict[str, dict[str, Any]] | None,
+    ) -> bool:
+        try:
+            segment(project, "hook fact project")
+            rows = changed_publication["worktrees"]
+            projection = changed_publication["projection"]
+            if projection["quality"] != "current" or projection.get("roster_count", len(rows)) > MAX_VIEWS:
+                raise ValueError("hook fact roster is unavailable or exceeds its bound")
+            retained = self._files[project]
+            retained_by_wt = {path.parent.parent.name: path for path in retained}
+            desired: dict[str, bytes] = {}
+            drop_wts: set[str] = set()
+            for raw_removed in removed_ids:
+                drop_wts.add(segment(raw_removed, "hook fact worktree"))
+            for row in rows:
+                wt = segment(row["id"], "hook fact worktree")
+                raw = self._encode(project, row, projection, record_heads)
+                if raw is not None:
+                    desired[wt] = raw
+                    drop_wts.discard(wt)
+                else:
+                    drop_wts.add(wt)
+            to_remove = [retained_by_wt[wt] for wt in drop_wts if wt in retained_by_wt]
+            if not desired and not to_remove:
+                return True
+            root = self._root(project)
+            for worktree, raw in desired.items():
+                self._write_fact(root, worktree, raw, retained)
+            for path in to_remove:
+                self._remove(root, path)
+                retained.pop(path, None)
+            self.error = None
+            return True
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.withdraw(project)
+            self.error = type(error).__name__
+            return True
+
+    def _publish(
+        self, project: str, publication: dict[str, Any],
+        record_heads: dict[str, dict[str, Any]] | None,
+    ) -> None:
         try:
             segment(project, "hook fact project")
             rows = publication["worktrees"]
@@ -191,41 +292,13 @@ class HookFactsPublisher:
                 if raw is not None:
                     desired[segment(row["id"], "hook fact worktree")] = raw
             retained = self._files.setdefault(project, {})
-            root = self._root(project) if desired or retained else None
+            if not desired and not retained:
+                self.error = None
+                return
+            root = self._root(project)
             wanted = set()
             for worktree, raw in desired.items():
-                home = self._home(root, worktree, create=True)
-                path = home / f"{self.generation}.json"
-                wanted.add(path)
-                previous = retained.get(path)
-                unchanged = previous == raw
-                if previous is not None and not unchanged:
-                    before, after = json.loads(previous), json.loads(raw)
-                    before.pop("revision")
-                    after.pop("revision")
-                    unchanged = before == after
-                if unchanged and path.exists():
-                    _child(path, directory=False)
-                    continue
-                try:
-                    _child(path, directory=False)
-                except FileNotFoundError:
-                    pass
-                temporary = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=home, delete=False) as stream:
-                        temporary = Path(stream.name)
-                        stream.write(raw)
-                    self._home(root, worktree, create=False)
-                    try:
-                        _child(path, directory=False)
-                    except FileNotFoundError:
-                        pass
-                    os.replace(temporary, path)
-                    retained[path] = raw
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
+                wanted.add(self._write_fact(root, worktree, raw, retained))
             for path in set(retained) - wanted:
                 self._remove(root, path)
                 del retained[path]

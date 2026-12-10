@@ -42,6 +42,7 @@ class RosterPublishCadence:
         self._clock = clock
         self._lock = threading.Lock()
         self._published_at: dict[str, float] = {}
+        self._full_published_at: dict[str, float] = {}
         self._attempted_at: dict[str, float] = {}
         self._observed_projects: set[str] = set()
         self._woke_early = False
@@ -51,17 +52,20 @@ class RosterPublishCadence:
     def reset(self) -> None:
         with self._lock:
             self._published_at.clear()
+            self._full_published_at.clear()
             self._attempted_at.clear()
             self._observed_projects.clear()
             self._woke_early = False
             self._sweep_selected = None
             self._sweep_interval = 0.0
 
-    def record_published(self, project: str, now: float | None = None) -> None:
+    def record_published(self, project: str, now: float | None = None, *, full: bool = True) -> None:
         ts = self._clock() if now is None else now
         with self._lock:
             self._published_at[project] = ts
-            self._attempted_at[project] = ts
+            if full:
+                self._full_published_at[project] = ts
+                self._attempted_at[project] = ts
 
     def record_attempted(self, project: str, now: float | None = None) -> None:
         ts = self._clock() if now is None else now
@@ -77,6 +81,23 @@ class RosterPublishCadence:
             return pub
         return max(pub, att)
 
+    def _last_full_touch_locked(self, project: str) -> float | None:
+        full = self._full_published_at.get(project)
+        att = self._attempted_at.get(project)
+        if full is None:
+            return att
+        if att is None:
+            return full
+        return max(full, att)
+
+    def incremental_allowed(self, project: str, *, now: float | None = None) -> bool:
+        """True when ``project`` has a fresh full publication and is not due for backstop."""
+        ts = self._clock() if now is None else now
+        with self._lock:
+            interval = self._sweep_interval
+            full_at = self._full_published_at.get(project)
+            return full_at is not None and interval > 0 and (ts - full_at) < interval
+
     def should_publish(self, project: str, *, now: float | None = None) -> bool:
         ts = self._clock() if now is None else now
         with self._lock:
@@ -85,7 +106,7 @@ class RosterPublishCadence:
             interval = self._sweep_interval
             if selected is None or project in selected:
                 return True
-            last = self._last_touch_locked(project)
+            last = self._last_full_touch_locked(project)
             return last is None or (ts - last) >= interval
 
     def publish_active(self, publish_fn: Callable[[], int]) -> int:
@@ -94,6 +115,7 @@ class RosterPublishCadence:
         project = cfg.project_name()
         if not self.should_publish(project):
             return 0
+        allow_inc = self.incremental_allowed(project)
         succeeded = False
         try:
             count = publish_fn()
@@ -101,7 +123,7 @@ class RosterPublishCadence:
             return count
         finally:
             if succeeded:
-                self.record_published(project)
+                self.record_published(project, full=not allow_inc)
             else:
                 self.record_attempted(project)
 
@@ -120,6 +142,8 @@ class RosterPublishCadence:
             keep = external | changed | pending_refreshes | self._observed_projects
             for stale in [p for p in self._published_at if p not in keep]:
                 self._published_at.pop(stale, None)
+            for stale in [p for p in self._full_published_at if p not in keep]:
+                self._full_published_at.pop(stale, None)
             for stale in [p for p in self._attempted_at if p not in keep]:
                 self._attempted_at.pop(stale, None)
             # Repopulated during this sweep by active publish_active() checks so
@@ -131,7 +155,7 @@ class RosterPublishCadence:
             else:
                 due = {
                     proj for proj in external
-                    if (last := self._last_touch_locked(proj)) is None or (ts - last) >= interval
+                    if (last := self._last_full_touch_locked(proj)) is None or (ts - last) >= interval
                 }
                 selected = changed | pending_refreshes | due
             self._sweep_selected = set(selected)
@@ -148,7 +172,7 @@ class RosterPublishCadence:
                 return interval
             earliest_due: float | None = None
             for proj in tracked:
-                last = self._last_touch_locked(proj)
+                last = self._last_full_touch_locked(proj)
                 due_at = ts if last is None else last + interval
                 if earliest_due is None or due_at < earliest_due:
                     earliest_due = due_at

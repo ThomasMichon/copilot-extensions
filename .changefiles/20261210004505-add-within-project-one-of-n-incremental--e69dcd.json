@@ -1,0 +1,9 @@
+{
+  "comment": "Add within-project one-of-N incremental roster publication for targeted wakes and point refreshes while preserving periodic full backstops",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
