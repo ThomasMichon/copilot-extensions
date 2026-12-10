@@ -128,6 +128,7 @@ class SessionActor:
         self._next_submit_seq = 0
         self._pending_admissions: dict[int, str | None] = {}
         self._admit_event = asyncio.Event()
+        self._keyed_submits: set[asyncio.Task[Any]] = set()
         self._drain_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._ensure_lock = asyncio.Lock()
@@ -438,23 +439,32 @@ class SessionActor:
             self._ensure_drain_running()
             return await fut
 
-        try:
-            if dedup_key is not None:
-                res = await self._coordinator.run(
-                    scope=f"session:{self.session_id}",
-                    dedup_key=dedup_key,
-                    kind="submit",
-                    payload={"prompt": prompt},
-                    fn=_enqueue_and_wait,
-                    retry_failed=retry_failed,
-                )
-                self._finish_admission(seq)
-                if res.record.status is OperationStatus.FAILED:
-                    raise RuntimeError(res.record.error or "submit failed")
-                if res.record.status is OperationStatus.PENDING:
-                    return {"status": "pending", "dedup_key": dedup_key}
-                return dict(res.record.result or {})
+        if dedup_key is not None:
 
+            async def _run_keyed() -> dict[str, Any]:
+                try:
+                    res = await self._coordinator.run(
+                        scope=f"session:{self.session_id}",
+                        dedup_key=dedup_key,
+                        kind="submit",
+                        payload={"prompt": prompt},
+                        fn=_enqueue_and_wait,
+                        retry_failed=retry_failed,
+                    )
+                    if res.record.status is OperationStatus.FAILED:
+                        raise RuntimeError(res.record.error or "submit failed")
+                    if res.record.status is OperationStatus.PENDING:
+                        return {"status": "pending", "dedup_key": dedup_key}
+                    return dict(res.record.result or {})
+                finally:
+                    self._finish_admission(seq)
+
+            submit_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_run_keyed())
+            self._keyed_submits.add(submit_task)
+            submit_task.add_done_callback(self._keyed_submits.discard)
+            return await asyncio.shield(submit_task)
+
+        try:
             return await _enqueue_and_wait()
         finally:
             self._finish_admission(seq)
@@ -591,6 +601,12 @@ class SessionActor:
         self._closing = True
         self._stop_generation += 1
         await self._cancel_reconnect_task()
+        if self._keyed_submits:
+            keyed = list(self._keyed_submits)
+            for t in keyed:
+                t.cancel()
+            await asyncio.gather(*keyed, return_exceptions=True)
+            self._keyed_submits.clear()
         if self._drain_task is not None and not self._drain_task.done():
             self._drain_task.cancel()
             await asyncio.gather(self._drain_task, return_exceptions=True)

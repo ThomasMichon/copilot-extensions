@@ -834,7 +834,41 @@ def test_submit_preserves_fifo_order_across_delayed_key_acquisition_and_mixed_un
         )
         assert r1_dup == r1
         assert r4["turn"] == 4
+
+        # Cancelling a keyed submit waiter while SQLite acquisition is blocked still keeps its FIFO slot
+        # ahead of a later unkeyed submit because the underlying coordinator operation is shielded.
+        cancel_acq_entered = threading.Event()
+        release_cancel_acq = threading.Event()
+
+        def delayed_cancel_acquire(**kwargs: Any) -> Any:
+            if kwargs.get("dedup_key") == "k-cancelled-waiter":
+                cancel_acq_entered.set()
+                release_cancel_acq.wait(timeout=5.0)
+            return orig_acquire(**kwargs)
+
+        engine._store.acquire = delayed_cancel_acquire  # type: ignore[method-assign]
+        t_cancel = asyncio.create_task(actor.submit("fifth-cancelled-waiter", dedup_key="k-cancelled-waiter"))
+        await asyncio.to_thread(cancel_acq_entered.wait, 5.0)
+        t_cancel.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancel
+
+        t_sixth = asyncio.create_task(actor.submit("sixth-after-cancel"))
+        await asyncio.sleep(0.03)
         assert driver.turns == ["first-keyed", "second-unkeyed", "third-fast-keyed", "fourth-unkeyed"]
+
+        release_cancel_acq.set()
+        r6 = await asyncio.wait_for(t_sixth, timeout=5.0)
+        assert r6["turn"] == 6
+        assert driver.turns == [
+            "first-keyed",
+            "second-unkeyed",
+            "third-fast-keyed",
+            "fourth-unkeyed",
+            "fifth-cancelled-waiter",
+            "sixth-after-cancel",
+        ]
+        engine._store.acquire = orig_acquire  # type: ignore[method-assign]
         await engine.shutdown()
 
     asyncio.run(_run())
