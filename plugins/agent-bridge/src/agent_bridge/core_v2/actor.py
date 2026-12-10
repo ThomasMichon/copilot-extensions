@@ -81,6 +81,7 @@ class SessionSnapshot:
 
 @dataclass
 class _QueuedPrompt:
+    seq: int
     prompt: str
     dedup_key: str | None
     future: asyncio.Future[dict[str, Any]]
@@ -124,6 +125,9 @@ class SessionActor:
         self._registration: HostRegistration | None = None
         self._last_error: str | None = None
         self._queue: deque[_QueuedPrompt] = deque()
+        self._next_submit_seq = 0
+        self._pending_admissions: dict[int, str | None] = {}
+        self._admit_event = asyncio.Event()
         self._drain_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._ensure_lock = asyncio.Lock()
@@ -184,8 +188,50 @@ class SessionActor:
             return
         self._drain_task = asyncio.create_task(self._drain_loop())
 
+    def _insert_queued(self, item: _QueuedPrompt) -> None:
+        if not self._queue or self._queue[-1].seq <= item.seq:
+            self._queue.append(item)
+            return
+        ordered = sorted((*self._queue, item), key=lambda q: q.seq)
+        self._queue = deque(ordered)
+
+    def _finish_admission(self, seq: int) -> None:
+        if seq in self._pending_admissions:
+            self._pending_admissions.pop(seq, None)
+            self._admit_event.set()
+
+    def _claim_key_admission_seq(self, seq: int, dedup_key: str | None) -> int:
+        """Return the earliest pending admission seq for ``dedup_key`` and release duplicates.
+
+        Prevents a duplicate keyed caller that obtained a lower ``seq`` (but lost
+        acquisition to a later caller with the same key) from blocking the winner
+        in ``_drain_loop``.
+        """
+        effective_seq = seq
+        if dedup_key is not None:
+            matching = [s for s, k in self._pending_admissions.items() if k == dedup_key]
+            if matching:
+                effective_seq = min(min(matching), seq)
+                for s in matching:
+                    self._pending_admissions.pop(s, None)
+                self._admit_event.set()
+        self._finish_admission(seq)
+        return effective_seq
+
     async def _drain_loop(self) -> None:
         while not self._closing and self._queue and self._driver is not None:
+            head_seq = self._queue[0].seq
+            while not self._closing and any(p < head_seq for p in self._pending_admissions):
+                self._admit_event.clear()
+                if not any(p < head_seq for p in self._pending_admissions):
+                    break
+                await self._admit_event.wait()
+                if not self._queue or self._driver is None:
+                    return
+                head_seq = self._queue[0].seq
+            if self._closing or not self._queue or self._driver is None:
+                return
+
             item = self._queue.popleft()
             if item.future.cancelled():
                 continue
@@ -372,6 +418,9 @@ class SessionActor:
         if self._stopping or self._state is SessionState.STOPPED:
             raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
         admitted_gen = self._stop_generation
+        seq = self._next_submit_seq
+        self._next_submit_seq += 1
+        self._pending_admissions[seq] = dedup_key
 
         async def _enqueue_and_wait() -> dict[str, Any]:
             if (
@@ -380,29 +429,35 @@ class SessionActor:
                 or self._state is SessionState.STOPPED
                 or self._stop_generation != admitted_gen
             ):
+                self._finish_admission(seq)
                 raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-            self._queue.append(_QueuedPrompt(prompt=prompt, dedup_key=dedup_key, future=fut))
+            effective_seq = self._claim_key_admission_seq(seq, dedup_key)
+            self._insert_queued(_QueuedPrompt(seq=effective_seq, prompt=prompt, dedup_key=dedup_key, future=fut))
             self._ensure_drain_running()
             return await fut
 
-        if dedup_key is not None:
-            res = await self._coordinator.run(
-                scope=f"session:{self.session_id}",
-                dedup_key=dedup_key,
-                kind="submit",
-                payload={"prompt": prompt},
-                fn=_enqueue_and_wait,
-                retry_failed=retry_failed,
-            )
-            if res.record.status is OperationStatus.FAILED:
-                raise RuntimeError(res.record.error or "submit failed")
-            if res.record.status is OperationStatus.PENDING:
-                return {"status": "pending", "dedup_key": dedup_key}
-            return dict(res.record.result or {})
+        try:
+            if dedup_key is not None:
+                res = await self._coordinator.run(
+                    scope=f"session:{self.session_id}",
+                    dedup_key=dedup_key,
+                    kind="submit",
+                    payload={"prompt": prompt},
+                    fn=_enqueue_and_wait,
+                    retry_failed=retry_failed,
+                )
+                self._finish_admission(seq)
+                if res.record.status is OperationStatus.FAILED:
+                    raise RuntimeError(res.record.error or "submit failed")
+                if res.record.status is OperationStatus.PENDING:
+                    return {"status": "pending", "dedup_key": dedup_key}
+                return dict(res.record.result or {})
 
-        return await _enqueue_and_wait()
+            return await _enqueue_and_wait()
+        finally:
+            self._finish_admission(seq)
 
     async def interrupt(self) -> None:
         """Forward an interrupt to the currently running turn, if any."""

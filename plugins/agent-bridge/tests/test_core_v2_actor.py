@@ -775,3 +775,66 @@ def test_engine_shutdown_sweeps_tunnels_retained_by_cancelled_keyed_attach(tmp_p
         assert tunnels[0].close_calls == 2
 
     asyncio.run(_run())
+
+
+def test_submit_preserves_fifo_order_across_delayed_key_acquisition_and_mixed_unkeyed(tmp_path: Path) -> None:
+    async def _run() -> None:
+        transport = _FakeVenueTransport()
+        driver = _FakeDriver()
+        slow_acquire_entered = threading.Event()
+        release_slow_acquire = threading.Event()
+
+        async def fake_attach(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            return driver
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor = engine.register_session(session_id="sess-order", transport=transport, secret_hex=_SECRET_A)
+        await actor.ensure()
+
+        orig_acquire = engine._store.acquire
+
+        def delayed_acquire(**kwargs: Any) -> Any:
+            if kwargs.get("dedup_key") == "k-first":
+                slow_acquire_entered.set()
+                release_slow_acquire.wait(timeout=5.0)
+            return orig_acquire(**kwargs)
+
+        engine._store.acquire = delayed_acquire  # type: ignore[method-assign]
+
+        # 1) Keyed submit arrives first but blocks in SQLite acquisition.
+        t_first = asyncio.create_task(actor.submit("first-keyed", dedup_key="k-first"))
+        await asyncio.to_thread(slow_acquire_entered.wait, 5.0)
+
+        # 2) Unkeyed submit and a faster keyed submit arrive afterward.
+        t_second = asyncio.create_task(actor.submit("second-unkeyed"))
+        t_third = asyncio.create_task(actor.submit("third-fast-keyed", dedup_key="k-third"))
+        await asyncio.sleep(0.03)
+
+        # Neither later prompt may leapfrog the earlier admitted keyed prompt.
+        assert driver.turns == []
+
+        release_slow_acquire.set()
+        r1, r2, r3 = await asyncio.gather(t_first, t_second, t_third)
+        assert driver.turns == ["first-keyed", "second-unkeyed", "third-fast-keyed"]
+        assert r1["turn"] == 1
+        assert r2["turn"] == 2
+        assert r3["turn"] == 3
+
+        # Duplicate replay of k-first does not block later unkeyed submits or replay a turn.
+        engine._store.acquire = orig_acquire  # type: ignore[method-assign]
+        r1_dup, r4 = await asyncio.gather(
+            actor.submit("first-keyed", dedup_key="k-first"),
+            actor.submit("fourth-unkeyed"),
+        )
+        assert r1_dup == r1
+        assert r4["turn"] == 4
+        assert driver.turns == ["first-keyed", "second-unkeyed", "third-fast-keyed", "fourth-unkeyed"]
+        await engine.shutdown()
+
+    asyncio.run(_run())
