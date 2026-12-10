@@ -498,13 +498,7 @@ def _forward(context: Context, version: str | None) -> None:
 
 
 def _fence(context: Context) -> None:
-    """Hold live hook and CLI writers from before the copy until the selector settles.
-
-    The fence stays up through switch, verify and any compensation, and comes down
-    only when the migration ends. Fenced writers wait (bounded) and then use
-    whichever footprint is selected, so they never write the outgoing side after
-    the drain looked at it, nor either side while the selector may still change.
-    """
+    """Hold live hook and CLI writers from before the copy until the selector settles."""
     seconds = _fence_window(context)
     # Lifecycle verbs this process runs go through the same resolvers: never fence them.
     os.environ[follow.FENCE_OWNER_ENV] = context.migration_id
