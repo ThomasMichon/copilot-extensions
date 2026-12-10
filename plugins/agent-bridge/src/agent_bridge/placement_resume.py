@@ -58,7 +58,10 @@ def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]
             "WHERE target_type = 'local' AND target_dir IS NOT NULL "
             "AND ("
             "(status != 'ended' "
-            "AND (successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle'))) "
+            "AND (successor_id IS NULL "
+            "OR status IN ('created', 'starting', 'running', 'idle') "
+            "OR (json_valid(config_json) = 1 "
+            "AND json_extract(config_json, '$.placement_reactivated') = 1))) "
             "OR runtime_custody_json IS NOT NULL "
             f"OR ({retained_pred}) "
             "OR EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id "
@@ -312,6 +315,28 @@ def restore_placement_ownership_for_resume(
                 "UPDATE sessions SET status='starting', pid=NULL, updated_at=? WHERE id=?",
                 (ts, session.session_id),
             )
+        cur_row = conn.execute(
+            "SELECT successor_id, config_json FROM sessions WHERE id=?",
+            (session.session_id,),
+        ).fetchone()
+        if cur_row is not None and cur_row["successor_id"]:
+            cfg_dict: dict[str, Any] = {}
+            raw_cfg = cur_row["config_json"]
+            if isinstance(raw_cfg, str) and raw_cfg:
+                try:
+                    parsed_cfg = _json.loads(raw_cfg)
+                    if isinstance(parsed_cfg, dict):
+                        cfg_dict = parsed_cfg
+                except ValueError:
+                    cfg_dict = {}
+            cfg_dict["placement_reactivated"] = True
+            cfg_dict["placement_assigned"] = True
+            if canonical_dir and not cfg_dict.get("placement_dir"):
+                cfg_dict["placement_dir"] = canonical_dir
+            conn.execute(
+                "UPDATE sessions SET config_json=?, updated_at=? WHERE id=?",
+                (_json.dumps(cfg_dict), ts, session.session_id),
+            )
         if not allow_additional:
             fence_stale_live_sessions_in_tx(
                 conn,
@@ -342,8 +367,14 @@ class _ResumePlacementGuard:
         self._manager = manager
         self._session = session
         self._prior_status = getattr(session, "status", None)
+        self._had_prior_row = False
+        self._prior_config_json: str | None = None
 
     def __enter__(self) -> _ResumePlacementGuard:
+        prior_row = self._manager.db.get_session(self._session.session_id)
+        if prior_row is not None:
+            self._had_prior_row = True
+            self._prior_config_json = prior_row.get("config_json")
         restore_placement_ownership_for_resume(self._manager, self._session)
         return self
 
@@ -365,6 +396,14 @@ class _ResumePlacementGuard:
                     self._manager.db.release_worktree_ownership(session_id=self._session.session_id)
                 except Exception:
                     pass
+                if self._had_prior_row:
+                    try:
+                        self._manager.db.execute_write(
+                            "UPDATE sessions SET config_json=? WHERE id=?",
+                            (self._prior_config_json, self._session.session_id),
+                        )
+                    except Exception:
+                        pass
                 restore_st = (
                     self._prior_status
                     if isinstance(self._prior_status, SessionStatus)

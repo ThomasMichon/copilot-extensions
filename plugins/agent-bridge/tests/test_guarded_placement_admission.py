@@ -2404,6 +2404,42 @@ def test_active_resumed_predecessor_with_successor_id_still_blocks_placement_cre
         assert blocked.value.code == "placement_assigned"
         assert blocked.value.extra.get("existing_session_id") == sess_a.session_id
 
+        # Stopping reactivated A MUST keep its assignment across GC and daemon restart!
+        await manager.stop_session(sess_a.session_id)
+        future = time.time() + 10 * 86400
+        assert sess_a.session_id not in tmp_db.gc_eligible_session_ids(["stopped", "ended"], future)
+        assert sess_a.session_id not in manager.gc(now=future)["pruned"]
+        with pytest.raises(PlacementAdmissionError) as blocked_stopped:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert blocked_stopped.value.code == "placement_assigned"
+        assert blocked_stopped.value.extra.get("existing_session_id") == sess_a.session_id
+
+        # Simulate daemon restart: reloaded A still blocks new creates and resists GC.
+        from agent_bridge.models import RetentionConfig
+
+        restarted = SessionManager(tmp_db, retention=RetentionConfig(vacuum=False))
+        assert restarted.get_session(sess_a.session_id, exact=True) is not None
+        assert sess_a.session_id not in restarted.gc(now=future)["pruned"]
+        with pytest.raises(PlacementAdmissionError) as blocked_restart:
+            await restarted.start_session(
+                SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert blocked_restart.value.code == "placement_assigned"
+        assert blocked_restart.value.extra.get("existing_session_id") == sess_a.session_id
+
+        # Explicitly ending A finally releases the placement and allows fresh creation.
+        await restarted.end_session(sess_a.session_id)
+        assert tmp_db.get_session(sess_a.session_id) is None
+        fresh = await restarted.start_session(
+            SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+            agent_name=None,
+        )
+        assert fresh.session_id != sess_a.session_id
+
     asyncio.run(exercise())
 
 

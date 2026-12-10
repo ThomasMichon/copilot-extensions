@@ -68,3 +68,97 @@ def test_legacy_subdir_anchor_custody_blocks_both_break_glass_scopes(
         )
     assert refused.value.code == "anchor_custody_held"
     assert refused.value.detail()["existing_session_id"] == "legacy-anchor-pred"
+
+
+def test_anchor_lookup_filters_remote_agent_configs_and_preserves_local_anchor(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Real AgentConfig entries without a `type` field must filter remote SSH/command targets."""
+    from types import SimpleNamespace
+
+    from agent_bridge.agent_registry_common import AgentConfig
+    from agent_bridge.placement_admission import check_placement_before_start
+    from agent_bridge.session_manager import SessionManager
+
+    local_dir = tmp_path / "shared-path"
+    local_dir.mkdir()
+    loopback_dir = tmp_path / "loopback-anchor"
+    loopback_dir.mkdir()
+
+    # 1. Remote-only SSH AgentConfig at the same path must NOT block a local create.
+    remote_only_cfg = AgentConfig(
+        name="remote-repo",
+        host="remote-box",
+        cwd=str(local_dir),
+        project="remote-repo",
+        supports_worktrees=True,
+    )
+    remote_only_resolver = SimpleNamespace(
+        agents={"remote-repo": remote_only_cfg},
+        inventory_sources={},
+        _is_local_loopback_agent=lambda cfg: cfg.host == "this-box",
+    )
+    manager = SessionManager(tmp_db)
+    manager._resolver = remote_only_resolver
+    check_placement_before_start(
+        manager,
+        SpawnTarget(type="local", cwd=str(local_dir), explicit_cwd=True),
+    )
+
+    # 2. Overlapping remote (supports_worktrees=False) and command entries listed BEFORE
+    #    a genuine local anchor (supports_worktrees=True) must NOT mask the local anchor.
+    remote_shadow_cfg = AgentConfig(
+        name="remote-shadow",
+        host="remote-box",
+        cwd=str(local_dir),
+        project="shared-repo",
+        supports_worktrees=False,
+    )
+    command_shadow_cfg = AgentConfig(
+        name="cmd-shadow",
+        spawn_command=["docker", "exec", "ctr"],
+        cwd=str(local_dir),
+        project="shared-repo",
+        supports_worktrees=False,
+    )
+    local_anchor_cfg = AgentConfig(
+        name="local-anchor",
+        host=None,
+        cwd=str(local_dir),
+        project="shared-repo",
+        supports_worktrees=True,
+    )
+    loopback_anchor_cfg = AgentConfig(
+        name="loopback-anchor",
+        host="this-box",
+        cwd=str(loopback_dir),
+        project="loopback-repo",
+        supports_worktrees=True,
+    )
+    overlap_resolver = SimpleNamespace(
+        agents={
+            "remote-shadow": remote_shadow_cfg,
+            "cmd-shadow": command_shadow_cfg,
+            "local-anchor": local_anchor_cfg,
+            "loopback-anchor": loopback_anchor_cfg,
+        },
+        inventory_sources={},
+        _is_local_loopback_agent=lambda cfg: cfg.host == "this-box",
+    )
+    manager_overlap = SessionManager(tmp_db)
+    manager_overlap._resolver = overlap_resolver
+    with pytest.raises(PlacementAdmissionError) as refused_local:
+        check_placement_before_start(
+            manager_overlap,
+            SpawnTarget(type="local", cwd=str(local_dir), explicit_cwd=True),
+        )
+    assert refused_local.value.code == "anchor_direct_requires_break_glass"
+
+    # 3. Loopback host AgentConfig (where _is_local_loopback_agent returns True) IS local.
+    with pytest.raises(PlacementAdmissionError) as refused_loopback:
+        check_placement_before_start(
+            manager_overlap,
+            SpawnTarget(type="local", cwd=str(loopback_dir), explicit_cwd=True),
+        )
+    assert refused_loopback.value.code == "anchor_direct_requires_break_glass"
+

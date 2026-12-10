@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json as _json
 import os
 import socket
 import sqlite3
@@ -32,11 +33,27 @@ _DIR_OWNERSHIP_PREFIX = "dir:"
 
 _ACTIVE_SESSION_STATUSES = frozenset({"created", "starting", "running", "idle"})
 _ACTIVE_OR_UNSUPERSEDED_SQL = (
-    "(successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle'))"
+    "(successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle') "
+    "OR (json_valid(config_json) = 1 AND json_extract(config_json, '$.placement_reactivated') = 1))"
 )
 _JOIN_ACTIVE_OR_UNSUPERSEDED_SQL = (
-    "(s.successor_id IS NULL OR s.status IN ('created', 'starting', 'running', 'idle'))"
+    "(s.successor_id IS NULL OR s.status IN ('created', 'starting', 'running', 'idle') "
+    "OR (json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_reactivated') = 1))"
 )
+
+
+def _is_reactivated_row(row: Mapping[str, Any] | None) -> bool:
+    """Return True if persisted ``config_json`` marks a reactivated predecessor assignment."""
+    if not row:
+        return False
+    raw = row.get("config_json")
+    if not isinstance(raw, str) or "placement_reactivated" not in raw:
+        return False
+    try:
+        parsed = _json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and bool(parsed.get("placement_reactivated"))
 
 
 class PlacementAdmissionError(ValueError):
@@ -308,13 +325,32 @@ def _iter_anchor_configs(resolver: Any) -> list[Any]:
     return out
 
 
+def _is_local_agent_config(resolver: Any, cfg: Any) -> bool:
+    """Return True iff ``cfg`` represents a local target (not command or remote SSH)."""
+    explicit_type = getattr(cfg, "type", None)
+    if explicit_type is not None and explicit_type != "local":
+        return False
+    if getattr(cfg, "spawn_command", None):
+        return False
+    host = getattr(cfg, "host", None)
+    if host:
+        is_loopback = getattr(resolver, "_is_local_loopback_agent", None)
+        if callable(is_loopback):
+            try:
+                return bool(is_loopback(cfg))
+            except Exception:
+                return False
+        return False
+    return True
+
+
 def _find_anchor_by_repo(resolver: Any, repo_name: str) -> tuple[Any | None, str | None]:
     configs = _iter_anchor_configs(resolver)
     if not configs:
         return None, None
     want = _normalize_repo_basename(repo_name)
     for cfg in configs:
-        if getattr(cfg, "type", "local") != "local":
+        if not _is_local_agent_config(resolver, cfg):
             continue
         names = {getattr(cfg, "name", None), getattr(cfg, "project", None)}
         if any(isinstance(n, str) and _normalize_repo_basename(n) == want for n in names):
@@ -333,13 +369,13 @@ def _find_anchor_agent(
     target_paths = {p for p in (norm_path(target.cwd), checkout_root(target.cwd)) if p}
     if agent_name and isinstance(agents, dict) and agent_name in agents:
         cfg = agents[agent_name]
-        if getattr(cfg, "type", "local") == "local":
+        if _is_local_agent_config(resolver, cfg):
             cfg_norm = norm_path(getattr(cfg, "cwd", None))
             if cfg_norm and cfg_norm in target_paths:
                 return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None) or agent_name
     if target_paths:
         for cfg in configs:
-            if getattr(cfg, "type", "local") != "local":
+            if not _is_local_agent_config(resolver, cfg):
                 continue
             cfg_norm = norm_path(getattr(cfg, "cwd", None))
             if cfg_norm and cfg_norm in target_paths:
@@ -727,7 +763,6 @@ def check_placement_before_start(
             if (
                 existing.session_id in exclude
                 or ex_status == "ended"
-                or (getattr(existing, "successor_id", None) is not None and not ex_active)
                 or existing.target.type != "local"
             ):
                 continue
@@ -747,16 +782,20 @@ def check_placement_before_start(
             )
             if not matches_wt and not matches_dir:
                 continue
-            # Consult persisted succession in case lineage was linked outside
-            # this Session object; never skip a still-active resumed predecessor.
+            # Consult persisted succession and reactivation: never skip an active
+            # or explicitly reactivated predecessor whose historical successor_id is set.
             db_row = manager.db.get_session(existing.session_id)
             if (
                 not ex_active
-                and db_row is not None
-                and db_row.get("successor_id")
-                and db_row.get("status") not in _ACTIVE_SESSION_STATUSES
+                and (
+                    getattr(existing, "successor_id", None) is not None
+                    or (db_row is not None and db_row.get("successor_id"))
+                )
+                and (db_row is None or db_row.get("status") not in _ACTIVE_SESSION_STATUSES)
+                and not _is_reactivated_row(db_row)
             ):
-                existing.successor_id = db_row["successor_id"]
+                if db_row is not None and db_row.get("successor_id"):
+                    existing.successor_id = db_row["successor_id"]
                 continue
             if matches_wt:
                 raise PlacementAdmissionError(

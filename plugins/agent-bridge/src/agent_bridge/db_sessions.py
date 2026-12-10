@@ -465,8 +465,10 @@ class _SessionsMixin:
         """
         self = cast("Database", self)
         self.execute_write(
-            "UPDATE sessions SET successor_id=?, handoff_at=?, updated_at=? "
-            "WHERE id=?",
+            "UPDATE sessions SET successor_id=?, handoff_at=?, "
+            "config_json=CASE WHEN json_valid(config_json)=1 "
+            "THEN json_remove(config_json, '$.placement_reactivated') ELSE config_json END, "
+            "updated_at=? WHERE id=?",
             (successor_id, now, now, predecessor_id),
         )
         self.execute_write(
