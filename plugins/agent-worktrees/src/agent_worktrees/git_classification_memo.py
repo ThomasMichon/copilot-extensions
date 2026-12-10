@@ -72,6 +72,7 @@ _UNSAFE = ("@{", "..", "^", "~", ":", "?", "*", "[", "\\", " ", "\t")
 #: Git trims only ASCII whitespace; ref names may contain Unicode whitespace.
 _WS = " \t\r\n"
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_INCLUDE_SECTION = re.compile(r"\[\s*include(?:if\b|[^\]\n]*\])", re.IGNORECASE)
 _PACKED_REFS_MAX_CHARS = 2_000_000
 _CONFIG_ENV = frozenset({
     "GIT_ATTR_NOSYSTEM", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
@@ -327,6 +328,31 @@ def fetch_backed_off(fetch_key: FetchKey | None) -> bool:
         return True
 
 
+def _config_has_untracked_include(path: Path, stamp: Any) -> bool:
+    """True when an existing Git config file contains ``include``/``includeIf`` or cannot be read."""
+    if stamp is None:
+        return False
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return any(
+        _INCLUDE_SECTION.search(line) is not None
+        for line in text.splitlines()
+        if not line.lstrip().startswith(("#", ";"))
+    )
+
+
+def _inherited_has_include(inherited: tuple[tuple[str, str], ...]) -> bool:
+    for name, value in inherited:
+        lower = value.lower()
+        if name == "GIT_CONFIG_PARAMETERS" and "include" in lower:
+            return True
+        if name.startswith("GIT_CONFIG_KEY_") and lower.startswith(("include.", "includeif.")):
+            return True
+    return False
+
+
 def _fetch_context(
     worktree_path: str | None, remote: str, default_branch: str,
 ) -> tuple[str, Key] | None:
@@ -334,7 +360,7 @@ def _fetch_context(
     if not worktree_path:
         return None
     inherited = _inherited_config()
-    if inherited is None:
+    if inherited is None or _inherited_has_include(inherited):
         return None
     dirs = _git_dirs(Path(worktree_path))
     if dirs is None:
@@ -347,12 +373,18 @@ def _fetch_context(
     except RuntimeError:
         return None
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
-    config_stamps = (
-        _stamp(common / "config"),
-        _stamp(git_dir / "config.worktree"),
-        _stamp(xdg / "config"),
-        _stamp(Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig")),
+    config_files = (
+        common / "config",
+        git_dir / "config.worktree",
+        xdg / "config",
+        Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
     )
+    config_stamps = tuple(_stamp(target) for target in config_files)
+    if any(
+        _config_has_untracked_include(target, stamp)
+        for target, stamp in zip(config_files, config_stamps, strict=True)
+    ):
+        return None
     packed = _packed_refs(common)
     if packed is None:
         return None
@@ -405,10 +437,14 @@ def note_fetch_succeeded(
         if fetch_key is not None
         else None
     )
+    common_key_opt: str | None = ctx[0] if ctx is not None else None
+    if common_key_opt is None and worktree_path:
+        dirs = _git_dirs(Path(worktree_path))
+        if dirs is not None:
+            common_key_opt = os.path.normcase(os.path.normpath(str(dirs[1])))
     if fetch_key is not None:
         fetched = _SWEEP_FETCHED.get()
         if fetched is not None:
-            common_key_opt = ctx[0] if ctx is not None else None
             if common_key_opt is not None:
                 # A conflicting sibling (e.g. different config.worktree remote) shares
                 # the repository's refs/remotes/* namespace; evict other keys for it.
@@ -423,14 +459,15 @@ def note_fetch_succeeded(
     with _lock:
         if fetch_key is not None:
             _fetch_backoff.pop(fetch_key, None)
-            if ctx is not None:
-                common_key, fp = ctx
+            if common_key_opt is not None:
                 for other in [
                     k for k, v in _recent_fetches.items()
                     if k != fetch_key and k[1] == fetch_key[1] and k[2] == fetch_key[2]
-                    and v[1] == common_key
+                    and v[1] == common_key_opt
                 ]:
                     _recent_fetches.pop(other, None)
+            if ctx is not None:
+                common_key, fp = ctx
                 _recent_fetches[fetch_key] = (now, common_key, fp)
                 _recent_fetches.move_to_end(fetch_key)
                 while len(_recent_fetches) > MAX_ENTRIES:

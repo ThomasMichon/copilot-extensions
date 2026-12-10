@@ -472,6 +472,29 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
             )
             assert not res_a5.fetch_failed and len(fetch_args) == 13
             assert remote_ref.read_text(encoding="utf-8").strip() == commit_a
+
+        # 6. Included Git config files disable cross-tick reuse so changing only
+        # an included remote file never reuses a stale successful fetch.
+        included = wt_b_git / "remote.conf"
+        included.write_text("[remote \"origin\"]\n\turl = https://example.invalid/one.git\n", encoding="utf-8")
+        (wt_b_git / "config.worktree").write_text(f"[include]\n\tpath = {included}\n", encoding="utf-8")
+        git_classification_memo.clear()
+        clock[0] = 3000.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_inc1 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_inc1.fetch_failed and len(fetch_args) == 14
+        # Change only the included file (config.worktree and remote_ref unchanged).
+        included.write_text("[remote \"origin\"]\n\turl = https://example.invalid/two.git\n", encoding="utf-8")
+        clock[0] += 10.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_inc2 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_inc2.fetch_failed and len(fetch_args) == 15
     finally:
         git_classification_memo.clear()
 
