@@ -5,7 +5,7 @@
   and a common ACP-compatible broker for headless and headed sessions.
 - **Scope:** leaf (a concrete provider within the agent fabric)
 - **Status:** Active
-- **Last revised:** 2026-11-25
+- **Last revised:** 2026-12-09
 - **Reality docs:** [Remote Driver](../../../plugins/agent-remote-driver/README.md) ·
   [Bridge hosting](../../../plugins/agent-bridge/docs/architecture.md) ·
   [Worktrees mux support](../../../plugins/agent-worktrees/docs/mux.md)
@@ -141,8 +141,9 @@ on the target. Global enablement and launch-scoped receiving are complementary
 installation modes of the same connector, not duplicate session drivers.
 Mux presentation and hosted ACP execution both appear under their exact native
 identities and support authorized remote enumeration, input and output reads.
-Native consumption is distinct from transport or SDK acceptance; an uncertain
-handoff is retained and never automatically resent.
+Native consumption is distinct from transport or SDK acceptance; retries rely
+on caller-supplied deduplication keys and live rediscovery of target
+registration files rather than cross-network proof chains.
 
 ### attributable-launch-result
 
@@ -235,9 +236,10 @@ session custody; an incompatible requirement is refused before effects.
 
 ### prompt-and-permission-honesty
 
-Initial prompts retain their exact content and acceptance identity. Uncertain
-acceptance is never solved by automatic replay. Scoped extension trust and
-broker access do not waive native permissions, repository hosting policy or
+Initial prompts retain their exact content and caller-supplied deduplication
+identity so retries converge cleanly without duplicating turns, rather than
+requiring cross-network positive proofs before recovery. Scoped extension trust
+and broker access do not waive native permissions, repository hosting policy or
 the authority required for consequential actions.
 
 ## Non-Goals / Boundaries
@@ -272,6 +274,10 @@ the authority required for consequential actions.
 
 ## Provenance
 
+- **2026-12-09** - Aligned `machine-wide-session-visibility` and
+  `prompt-and-permission-honesty` with the suite-wide distributed pragmatism
+  invariant: retries converge via caller-supplied deduplication keys and live
+  registration-file rediscovery rather than cross-network positive proofs.
 - **2026-11-25** - Made Driver-owned mux handling independent of Manager and
   stated retirement of the Bridge-specific session extension in favor of the
   Driver connector, preserving Bridge's coordination role.
