@@ -24,10 +24,12 @@ Tiers follow demand: a live or unobservable session, an attached multiplexer
 client or recent activity is ``HOT`` (60-second dirty backstop, no upstream
 grace); idle records cool to ``WARM`` and ``DORMANT``. Point-refreshed
 records bypass reuse and discard their entries before recomputing, and anything this reader
-cannot model (detached or ambiguous names, reftable, replace refs, grafts,
-inherited repository selectors) is simply not memoized. Neither is an answer
-the classification memo refuses: a failed probe or a patch-ID-only
-``COMPLETED``.
+cannot model (corrupt or ambiguous names, detached checkouts whose recorded
+branch cannot be unambiguously resolved, reftable, replace refs, grafts,
+inherited repository selectors) is simply not memoized. Failed probes are
+never stored; patch-ID-only ``COMPLETED`` and capped ``git cherry`` fallbacks
+remain refused by the authoritative branch memo and are stored here only as
+bounded provisional display entries.
 
 Validating a stored answer re-reads each common directory's ``packed-refs``.
 Inside one scope that read is shared across worktrees while the file's
@@ -112,11 +114,13 @@ class _Record(Protocol):
 
 
 class _PackedReads:
-    """``packed-refs`` reads shared by one scope's stamp validations."""
+    """Repository-level ref/settings reads shared by one scope's stamp validations."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._reads: dict[str, tuple[tuple[int, ...], dict[str, str], bool]] = {}
+        self._upstream: dict[tuple[str, int, str], tuple[tuple[str, str] | None, tuple[int, int] | None]] = {}
+        self._common_settings: dict[str, tuple[Any, ...]] = {}
         self._closed = False
 
     def get(self, common: Path) -> dict[str, str] | None:
@@ -147,10 +151,68 @@ class _PackedReads:
                     self._reads[key] = (before, packed, replaced)
         return packed, replaced
 
+    def resolve_upstream(
+        self, name: str, git_dir: Path, common: Path, packed: dict[str, str],
+    ) -> tuple[str, str] | None:
+        """Resolve an upstream ref once per common dir inside one display sweep."""
+        if not name.startswith("refs/") and (git_dir / name).exists():
+            return None
+        cache_key = (os.path.normcase(os.path.normpath(common)), id(packed), name)
+        with self._lock:
+            cached = None if self._closed else self._upstream.get(cache_key)
+        if cached is not None:
+            resolved, loose_stamp = cached
+            if resolved is not None and (
+                loose_stamp is None or _refs._stamp(common / resolved[0]) == loose_stamp
+            ):
+                return resolved
+        resolved = _refs._resolve(name, git_dir, common, packed)
+        loose_stamp = _refs._stamp(common / resolved[0]) if resolved is not None else None
+        with self._lock:
+            if not self._closed:
+                self._upstream[cache_key] = (resolved, loose_stamp)
+        return resolved
+
+    def shared_settings(self, git_dir: Path, common: Path) -> tuple[Any, ...] | None:
+        """``_refs._settings(git_dir, common)``, sharing repo/user-global stats per sweep."""
+        common_key = os.path.normcase(os.path.normpath(common))
+        with self._lock:
+            cached = None if self._closed else self._common_settings.get(common_key)
+        if cached is None:
+            try:
+                home = Path.home()
+            except RuntimeError:
+                return None
+            xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
+            xdg_attr = xdg / "attributes"
+            xdg_cfg = xdg / "config"
+            global_cfg = Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig")
+            cached = (
+                _refs._stamp(common / "info" / "attributes"),
+                _refs._stamp(common / "config"),
+                (str(xdg_attr), _refs._stamp(xdg_attr)),
+                (str(xdg_cfg), _refs._stamp(xdg_cfg)),
+                (str(global_cfg), _refs._stamp(global_cfg)),
+            )
+            with self._lock:
+                if not self._closed:
+                    self._common_settings[common_key] = cached
+        wt_cfg = git_dir / "config.worktree"
+        return (
+            (str(common / "info" / "attributes"), cached[0]),
+            (str(common / "config"), cached[1]),
+            (str(wt_cfg), _refs._stamp(wt_cfg)),
+            cached[2],
+            cached[3],
+            cached[4],
+        )
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._reads.clear()
+            self._upstream.clear()
+            self._common_settings.clear()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -360,7 +422,8 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
             _refs.clear_cherry_backoff(worktree_path)
         else:
             hit = _lookup(
-                memo_key, selected, lambda: _classify_stamp(path, active, upstream, packed_reads),
+                memo_key, selected,
+                lambda: _classify_stamp(path, active, upstream, packed_reads, branch=branch),
                 dirty_count=None if active else (
                     lambda: _dirty_count(path, options.get("observation_deadline"))
                 ),
@@ -368,14 +431,14 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
             if isinstance(hit, WorktreeStateInfo):
                 return dataclasses.replace(hit)
         _discard(memo_key)
-        before = _classify_stamp(path, active, upstream)
+        before = _classify_stamp(path, active, upstream, branch=branch)
         with _refs.reuse_verdict() as verdict:
             info = compute()
         if (
             (verdict.reusable or verdict.provisional_ttl is not None)
             and before is not None and info.state in _STORABLE
             and before.short is not _UNMODELLED and info.current_branch == before.short
-            and _classify_stamp(path, active, upstream) == before
+            and _classify_stamp(path, active, upstream, branch=branch) == before
         ):
             _store(
                 memo_key, before, dataclasses.replace(info),
@@ -538,7 +601,8 @@ def _layout(
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip(_refs._WS)
     except (OSError, UnicodeDecodeError):
         return None
-    if require_branch and not isinstance(_short(head), str):
+    short = _short(head)
+    if short is _UNMODELLED or (require_branch and not isinstance(short, str)):
         return None
     if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
         return None
@@ -556,14 +620,20 @@ def _layout(
 
 def _short(head: str) -> object:
     if not head.startswith("ref:"):
-        return None
+        return None if _refs._is_object_id(head) else _UNMODELLED
     refname = head[len("ref:"):].strip(_refs._WS)
     return refname[len(_HEADS):] if refname.startswith(_HEADS) else _UNMODELLED
 
 
-def _content(path: Path, git_dir: Path, common: Path) -> tuple[Any, ...] | None:
+def _content(
+    path: Path, git_dir: Path, common: Path, packed_reads: _PackedReads | None = None,
+) -> tuple[Any, ...] | None:
     """Stamps of the files ``git status`` reads before walking the tree."""
-    settings = _refs._settings(git_dir, common)
+    settings = (
+        packed_reads.shared_settings(git_dir, common)
+        if packed_reads is not None
+        else _refs._settings(git_dir, common)
+    )
     if settings is None:
         return None
     try:
@@ -589,11 +659,16 @@ def _content(path: Path, git_dir: Path, common: Path) -> tuple[Any, ...] | None:
 
 
 def _classify_stamp(
-    path: Path, active: bool, upstream: str, packed_reads: _PackedReads | None = None,
+    path: Path,
+    active: bool,
+    upstream: str,
+    packed_reads: _PackedReads | None = None,
+    *,
+    branch: str | None = None,
 ) -> _Stamp | None:
     inherited = _refs._inherited_config()
     layout = (
-        _layout(path, packed_reads, require_branch=not active)
+        _layout(path, packed_reads, require_branch=not active and not branch)
         if inherited is not None else None
     )
     if layout is None:
@@ -602,20 +677,25 @@ def _classify_stamp(
     short = _short(head)
     if active:
         return _Stamp((head, inherited), None, short)
-    if not isinstance(short, str):
+    target_branch = short if isinstance(short, str) else branch
+    if not isinstance(target_branch, str) or not target_branch:
         return None
     # Probes name the branch by its short name, so it must resolve as Git would.
-    branch = _refs._resolve(short, git_dir, common, packed)
-    content = _content(path, git_dir, common)
-    if branch is None or branch[0] != _HEADS + short or content is None:
+    resolved_branch = _refs._resolve(target_branch, git_dir, common, packed)
+    content = _content(path, git_dir, common, packed_reads)
+    if resolved_branch is None or resolved_branch[0] != _HEADS + target_branch or content is None:
         return None
     # An ambiguous or missing upstream resolves to nothing, so its moves would
     # be invisible to the stamp.
-    resolved_upstream = _refs._resolve(upstream, git_dir, common, packed)
+    resolved_upstream = (
+        packed_reads.resolve_upstream(upstream, git_dir, common, packed)
+        if packed_reads is not None
+        else _refs._resolve(upstream, git_dir, common, packed)
+    )
     if resolved_upstream is None:
         return None
     local = (
-        head, inherited, branch, _refs._stamp(common / "logs" / branch[0]),
+        head, inherited, resolved_branch, _refs._stamp(common / "logs" / resolved_branch[0]),
         _refs._stamp(common / "shallow"), content,
     )
     return _Stamp(local, resolved_upstream, short)
@@ -635,7 +715,7 @@ def _snapshot_stamp(path: Path, packed_reads: _PackedReads | None = None) -> _St
         branch = _refs._resolve(_HEADS + short, git_dir, common, packed)
         if branch is None:
             return None
-    content = _content(path, git_dir, common)
+    content = _content(path, git_dir, common, packed_reads)
     if content is None:
         return None
     return _Stamp((head, inherited, branch, content), None, short)

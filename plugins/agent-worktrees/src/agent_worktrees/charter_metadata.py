@@ -19,12 +19,16 @@ from typing import Any
 
 import yaml
 
-from . import tracking
+from . import config_cache, tracking
 
 VALID_CHARTER_KINDS: tuple[str, ...] = ("completion", "standing", "exploratory")
 MAX_CHARTER_TEXT = 512
 _SAFE_WORKTREE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _resolve_dir(path: Path) -> Path:
+    return path.resolve()
 
 
 @dataclass(frozen=True)
@@ -77,8 +81,11 @@ def charter_path(tracking_dir: Path, worktree_id: str) -> Path:
     wid = worktree_id.strip()
     if (wid != tracking.ANCHOR_ID and not _SAFE_WORKTREE_ID.fullmatch(wid)) or wid in (".", ".."):
         raise ValueError(f"invalid worktree_id for charter sidecar: {worktree_id!r}")
-    root = tracking_dir.resolve()
-    candidate = (root / f"{wid}.charter").resolve()
+    root = config_cache.memoize_in_scope(_resolve_dir, tracking_dir)
+    raw = root / f"{wid}.charter"
+    if not os.path.lexists(raw):
+        return raw
+    candidate = raw.resolve()
     if candidate.parent != root:
         raise ValueError(f"charter path escaped tracking dir: {worktree_id!r}")
     return candidate

@@ -272,56 +272,106 @@ class IncrementalPublicationState:
             self._targets.pop(project, None)
 
 
+_ReverseMaps = tuple[
+    dict[str, frozenset[str]], dict[str, set[str]], dict[str, set[str]],
+    dict[str, set[str]], dict[str, set[str]], dict[str, set[str]], dict[str, set[str]],
+]
+
+
+def _cow_edge(
+    mapping: dict[str, set[str]], copied: set[str], key: str, member: str, *, add: bool,
+) -> None:
+    bucket = mapping.get(key)
+    if add:
+        if bucket is None:
+            mapping[key] = {member}
+            copied.add(key)
+            return
+        if member in bucket:
+            return
+    elif bucket is None or member not in bucket:
+        return
+    if key not in copied:
+        bucket = set(bucket)
+        mapping[key] = bucket
+        copied.add(key)
+    if add:
+        bucket.add(member)
+    else:
+        bucket.discard(member)
+        if not bucket:
+            del mapping[key]
+            copied.discard(key)
+
+
+def _apply_reverse_edges(
+    project: str,
+    wid: str,
+    rec: tracking.WorktreeRecord,
+    maps: _ReverseMaps,
+    copied: tuple[set[str], ...],
+    *,
+    add: bool,
+) -> None:
+    in_proj, claims, delegates, pairs, owners, ctrls, ctrl_sids = maps
+    targets = _in_project_claim_targets(project, rec) if add else in_proj.pop(wid, frozenset())
+    if add and targets:
+        in_proj[wid] = targets
+    for target_wid in targets:
+        _cow_edge(claims, copied[0], target_wid, wid, add=add)
+    caller_id = _caller_target_id(project, rec)
+    if caller_id:
+        _cow_edge(delegates, copied[1], caller_id, wid, add=add)
+    pair_id = getattr(rec, "pair_id", None)
+    if isinstance(pair_id, str) and pair_id:
+        _cow_edge(pairs, copied[2], pair_id, wid, add=add)
+    owner_wid = _owner_ref_target_id(project, rec)
+    if owner_wid:
+        _cow_edge(owners, copied[3], owner_wid, wid, add=add)
+    c_wids, c_sids = _controller_targets(project, rec)
+    for ctrl_wid in c_wids:
+        _cow_edge(ctrls, copied[4], ctrl_wid, wid, add=add)
+    for ctrl_sid in c_sids:
+        _cow_edge(ctrl_sids, copied[5], ctrl_sid, wid, add=add)
+
+
+def _update_reverse_maps(
+    project: str,
+    snapshot: ProjectPublishSnapshot,
+    records_by_id: Mapping[str, tracking.WorktreeRecord],
+    changed_ids: frozenset[str],
+    removed_ids: frozenset[str],
+) -> _ReverseMaps:
+    maps: _ReverseMaps = (
+        dict(snapshot.in_project_claim_targets),
+        dict(snapshot.claim_parents),
+        dict(snapshot.delegate_children),
+        dict(snapshot.pair_siblings),
+        dict(snapshot.owner_ref_dependents),
+        dict(snapshot.controller_dependents),
+        dict(snapshot.controller_session_dependents),
+    )
+    copied: tuple[set[str], ...] = tuple(set() for _ in range(6))
+    for wid in changed_ids | removed_ids:
+        prev = snapshot.records.get(wid)
+        if prev is not None:
+            _apply_reverse_edges(project, wid, prev, maps, copied, add=False)
+    for wid in changed_ids:
+        rec = records_by_id.get(wid)
+        if rec is not None:
+            _apply_reverse_edges(project, wid, rec, maps, copied, add=True)
+    return maps
+
+
 def _rebuild_reverse_maps(
     project: str,
     records: Mapping[str, tracking.WorktreeRecord],
-) -> tuple[
-    dict[str, frozenset[str]],
-    dict[str, set[str]],
-    dict[str, set[str]],
-    dict[str, set[str]],
-    dict[str, set[str]],
-    dict[str, set[str]],
-    dict[str, set[str]],
-]:
-    in_project_targets: dict[str, frozenset[str]] = {}
-    claim_parents: dict[str, set[str]] = {}
-    delegate_children: dict[str, set[str]] = {}
-    pair_siblings: dict[str, set[str]] = {}
-    owner_ref_dependents: dict[str, set[str]] = {}
-    controller_dependents: dict[str, set[str]] = {}
-    controller_session_dependents: dict[str, set[str]] = {}
-
+) -> _ReverseMaps:
+    maps: _ReverseMaps = ({}, {}, {}, {}, {}, {}, {})
+    copied: tuple[set[str], ...] = tuple(set() for _ in range(6))
     for wid, rec in records.items():
-        targets = _in_project_claim_targets(project, rec)
-        if targets:
-            in_project_targets[wid] = targets
-            for target_wid in targets:
-                claim_parents.setdefault(target_wid, set()).add(wid)
-        caller_id = _caller_target_id(project, rec)
-        if caller_id:
-            delegate_children.setdefault(caller_id, set()).add(wid)
-        pair_id = getattr(rec, "pair_id", None)
-        if isinstance(pair_id, str) and pair_id:
-            pair_siblings.setdefault(pair_id, set()).add(wid)
-        owner_wid = _owner_ref_target_id(project, rec)
-        if owner_wid:
-            owner_ref_dependents.setdefault(owner_wid, set()).add(wid)
-        ctrl_wids, ctrl_sids = _controller_targets(project, rec)
-        for ctrl_wid in ctrl_wids:
-            controller_dependents.setdefault(ctrl_wid, set()).add(wid)
-        for ctrl_sid in ctrl_sids:
-            controller_session_dependents.setdefault(ctrl_sid, set()).add(wid)
-
-    return (
-        in_project_targets,
-        claim_parents,
-        delegate_children,
-        pair_siblings,
-        owner_ref_dependents,
-        controller_dependents,
-        controller_session_dependents,
-    )
+        _apply_reverse_edges(project, wid, rec, maps, copied, add=True)
+    return maps
 
 
 def build_snapshot(
@@ -459,7 +509,7 @@ def update_snapshot(
         owner_ref_dependents,
         controller_dependents,
         controller_session_dependents,
-    ) = _rebuild_reverse_maps(project, records_by_id)
+    ) = _update_reverse_maps(project, snapshot, records_by_id, dirty_ids, removed_ids)
     return ProjectPublishSnapshot(
         generation=snapshot.generation,
         revision=revision,
@@ -638,30 +688,10 @@ def expand_dependents(
     """Close ``seed_ids`` over in-project cross-row dependencies whose inputs changed."""
     dirty = set(seed_ids) & records_by_id.keys()
     # Include newly added/changed records' own claim/delegate/pair/owner/controller edges too.
-    new_claim_parents: dict[str, set[str]] = {}
-    new_delegate_children: dict[str, set[str]] = {}
-    new_pair_siblings: dict[str, set[str]] = {}
-    new_owner_dependents: dict[str, set[str]] = {}
-    new_controller_dependents: dict[str, set[str]] = {}
-    new_controller_session_dependents: dict[str, set[str]] = {}
-    for wid in dirty:
-        rec = records_by_id[wid]
-        for target_wid in _in_project_claim_targets(project, rec):
-            new_claim_parents.setdefault(target_wid, set()).add(wid)
-        caller_id = _caller_target_id(project, rec)
-        if caller_id:
-            new_delegate_children.setdefault(caller_id, set()).add(wid)
-        pair_id = getattr(rec, "pair_id", None)
-        if isinstance(pair_id, str) and pair_id:
-            new_pair_siblings.setdefault(pair_id, set()).add(wid)
-        owner_wid = _owner_ref_target_id(project, rec)
-        if owner_wid:
-            new_owner_dependents.setdefault(owner_wid, set()).add(wid)
-        ctrl_wids, ctrl_sids = _controller_targets(project, rec)
-        for ctrl_wid in ctrl_wids:
-            new_controller_dependents.setdefault(ctrl_wid, set()).add(wid)
-        for ctrl_sid in ctrl_sids:
-            new_controller_session_dependents.setdefault(ctrl_sid, set()).add(wid)
+    (
+        _, new_claim_parents, new_delegate_children, new_pair_siblings,
+        new_owner_dependents, new_controller_dependents, new_controller_session_dependents,
+    ) = _rebuild_reverse_maps(project, {wid: records_by_id[wid] for wid in dirty})
 
     queue = list(dirty | removed_ids)
     visited = set(queue)
