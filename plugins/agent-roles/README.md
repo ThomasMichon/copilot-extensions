@@ -26,7 +26,15 @@ native Task session, a Bridge peer, or an `agent-dispatch` task/recipe.
 | Topology dispatcher | [`managing-agent-topology`](skills/managing-agent-topology/SKILL.md) | [charter](skills/managing-agent-topology/assets/CHARTER.md) | Durable complete assignments, native worktree/current-head routing, eligible placement, temporary work separation and qualified minimum role coverage |
 
 **Agent progress vs infrastructure health vs topology.** These are separate
-roles, not synonyms or candidates for skill consolidation. Do not merge these roles:
+playbooks with single-owner effects, not synonyms or candidates for skill
+consolidation. Do not merge these roles into one flat playbook; where an
+operator prefers a single conversational point of contact, `monitor-agent-fleet`
+sanctions an optional **hub-and-spoke front-door** coordinator
+(`references/hub-and-spoke-ledger.md`) that invokes bounded ephemeral sub-agents
+(including on-demand topology planning) and backs state with a queryable
+per-worktree ledger, while keeping dedicated standing specialists (infrastructure
+maintainer, independent reviewer) in separate worktrees and never absorbing
+direct coding or finite campaign execution:
 
 | | `managing-agent-topology` | `monitor-agent-fleet` | `maintain-agent-infrastructure` |
 |---|---|---|---|

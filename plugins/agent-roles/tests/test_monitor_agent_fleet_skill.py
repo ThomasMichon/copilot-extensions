@@ -269,8 +269,9 @@ def test_recurring_watch_re_resolves_roster_each_cycle() -> None:
         "Readiness failures never authorize provisioning, connecting or "
         "repairing a venue",
         "Each cycle begins with the roster refresh above.",
-        "Re-read both from their current committed source at the start of "
-        "each cycle",
+        "check both committed source revisions",
+        "re-read the skill or adapter in full on initial assignment, when "
+        "missing from context, or when its committed revision changed",
         "The supervisory note holds only tactical, per-target state",
     ):
         assert requirement in skill, requirement
@@ -694,3 +695,55 @@ def test_fleet_targets_worktrees_with_path_to_finalization() -> None:
     assert "Path to finalization" in register and "`unobserved`" in register
     charter = flat(SKILL / "assets" / "CHARTER.md")
     assert "Done state:" in charter and "Dormant resume order:" in charter
+
+
+def test_hub_and_spoke_g5_split_and_structured_ledger() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    skill = flat(SKILL / "SKILL.md")
+    ref = flat(SKILL / "references" / "hub-and-spoke-ledger.md")
+    charter = flat(SKILL / "assets" / "CHARTER.md")
+    readme = flat(PLUGIN / "README.md")
+
+    assert "(references/hub-and-spoke-ledger.md)" in _read(SKILL / "SKILL.md")
+    assert "hub-and-spoke" in skill
+    assert "never absorbing direct coding or finite multi-PR campaign execution" in skill
+    assert "lazy-load specialized references" in skill
+    assert "delta-only" in skill
+    assert "G5a (Observed Health)" in skill
+    assert "G5b (Coverage Debt)" in skill
+    assert "under 2 KB" in skill
+
+    for term in (
+        "Delta Sweep Collector",
+        "Target Analyst / Ramp-Up",
+        "Topology / Dispatch Planner",
+        "Hygiene / Self-Improvement Worker",
+        "never absorbs direct coding or finite multi-PR campaign execution",
+        "Evaluate watchdog triggers before taking the delta-only fast path",
+        "G5a — Observed Health",
+        "G5b — Coverage Debt",
+        "`worktrees`",
+        "`grants_holds`",
+        "`threads`",
+        "`steers`",
+        "`sweeps`",
+        "`charter`",
+        "< 2 KB",
+        "< 15 KB",
+    ):
+        assert term in ref, term
+
+    for field in ("G5a/G5b split:", "Paused venues:", "Coordinator topology:", "Structured ledger:"):
+        assert field in charter, field
+    assert "G5a health is evaluated over all reachable, in-scope targets" in charter
+    assert "hub-and-spoke front-door" in readme
+
+    scenarios = json.loads(_read(SKILL / "assets" / "scenarios.json"))
+    assert {
+        "hub-and-spoke-campaign-delegation",
+        "g5a-g5b-observed-health-cadence",
+        "delta-only-steady-state-sweep",
+        "unchanged-snapshot-watchdog-trigger",
+    } <= {case["id"] for case in scenarios["cases"]}
