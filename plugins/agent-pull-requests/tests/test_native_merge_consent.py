@@ -192,6 +192,17 @@ def test_native_merge_direct_dry_run_forwards_now_and_dry_run_and_validates_enve
         (["--consent"], _consent_summary(action="apply", apply=True, applied=False)),
         (["--consent"], _consent_summary(action="apply", apply=True, applied=True, failed=1)),
         (["--consent"], {**_consent_summary(action="apply", apply=True, applied=True), "failed": False}),
+        (["--consent"], {**_consent_summary(action="apply", apply=True, applied=True), "applied": 0}),
+        (["--consent"], {**_consent_summary(action="apply", apply=True, applied=True), "applied": True}),
+        (["--consent"], {**_consent_summary(action="already", apply=True, applied=False), "applied": 1}),
+        (["--consent"], _consent_summary(action="already", apply=True, applied=True)),
+        (
+            ["--consent"],
+            {
+                **_consent_summary(action="already", apply=True, applied=False),
+                "decisions": [{"pr": 42, "action": "already", "applied": 1}],
+            },
+        ),
         (["--consent", "--dry-run"], _consent_summary(action="apply", apply=True, applied=False)),
         (["--consent", "--dry-run"], _consent_summary(action="apply", apply=False, applied=True)),
         (["--consent", "--dry-run"], _consent_summary(action="apply", apply=False, applied=False, failed=1)),
