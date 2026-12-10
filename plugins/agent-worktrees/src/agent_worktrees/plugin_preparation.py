@@ -64,8 +64,31 @@ def _source_options(descriptor: dict, base: Path, kind: str) -> dict:
     return options
 
 
-def _selection(project: Path, home: Path, include_tool_profile: bool):
-    declared = current_declarations(home=home, project_root=project)
+def _resolve_copilot_root(home: Path | None) -> tuple[Path, Path]:
+    """Resolve ``(user_home, copilot_home)``.
+
+    When ``home`` is omitted (normal CLI usage), an absolute ``COPILOT_HOME``
+    override (such as a Dev Drive location) selects the native Copilot home.
+    When ``home`` is explicitly provided, ``COPILOT_HOME`` must match
+    ``home / ".copilot"`` so isolated callers cannot cross inventory owners.
+    """
+    explicit = home is not None
+    resolved_home = (home or Path.home()).resolve()
+    raw_override = os.environ.get("COPILOT_HOME", "").strip()
+    if explicit:
+        copilot_root = (resolved_home / ".copilot").resolve()
+        if raw_override and Path(raw_override).resolve() != copilot_root:
+            raise PreparationError("Native Copilot home differs from the selected inventory owner.")
+        return resolved_home, copilot_root
+    if raw_override and os.path.isabs(raw_override):
+        return resolved_home, Path(raw_override).resolve()
+    return resolved_home, (resolved_home / ".copilot").resolve()
+
+
+def _selection(
+    project: Path, home: Path, copilot_root: Path, include_tool_profile: bool,
+):
+    declared = current_declarations(home=home, copilot_home=copilot_root, project_root=project)
     if declared.authority is ScanAuthority.INDETERMINATE:
         raise PreparationError("Plugin declarations are incomplete or invalid.")
     if not include_tool_profile:
@@ -97,7 +120,7 @@ def _selection(project: Path, home: Path, include_tool_profile: bool):
                 != {key: value for key, value in previous_definition.items() if key != "source"}
             ):
                 raise PreparationError("Tool profile conflicts with a declared marketplace source.")
-            context._get_declarations(name, home / ".copilot", project)
+            context._get_declarations(name, copilot_root, project)
         marketplaces[name] = definition
         bases[name] = project
     settings = RepoPluginSettings(enabled=enabled, marketplaces=marketplaces)
@@ -111,9 +134,9 @@ def _selection(project: Path, home: Path, include_tool_profile: bool):
     ), binding, isolated
 
 
-def _prepared_home(home: Path, source: str, definition: dict) -> Path:
-    root = _installation_home(home / ".copilot" / "prepared-payloads", source, definition)
-    profile._safe_path((home / ".copilot").resolve(), root)
+def _prepared_home(copilot_root: Path, source: str, definition: dict) -> Path:
+    root = _installation_home(copilot_root / "prepared-payloads", source, definition)
+    profile._safe_path(copilot_root.resolve(), root)
     return root
 
 
@@ -150,14 +173,13 @@ def observe(
     project: Path, *, home: Path | None = None, include_tool_profile: bool = False,
 ) -> dict:
     """Availability is source-qualified; no acquisition or self-provisioning."""
-    home = (home or Path.home()).resolve()
-    native_home = os.environ.get("COPILOT_HOME")
-    if native_home and Path(native_home).resolve() != (home / ".copilot").resolve():
-        raise PreparationError("Native Copilot home differs from the selected inventory owner.")
+    resolved_home, copilot_root = _resolve_copilot_root(home)
     project = project.resolve(strict=True)
     if not project.is_dir():
         raise PreparationError("Payload preparation requires an existing project directory.")
-    declared, binding, isolated = _selection(project, home, include_tool_profile)
+    declared, binding, isolated = _selection(
+        project, resolved_home, copilot_root, include_tool_profile,
+    )
     sources = sorted(declared.settings.enabled_sources())
     if len(sources) > 256:
         raise PreparationError("Enabled plugin selection exceeds its bound.")
@@ -165,9 +187,11 @@ def observe(
         enabled={source: on for source, on in declared.settings.enabled.items() if source not in isolated},
         marketplaces=declared.settings.marketplaces,
     ))
-    roots = declared_payload_roots(ordinary, home=home)
+    roots = declared_payload_roots(ordinary, home=resolved_home, copilot_home=copilot_root)
     active_marketplaces = (
-        current_declarations(home=home, project_root=project).settings.marketplaces
+        current_declarations(
+            home=resolved_home, copilot_home=copilot_root, project_root=project,
+        ).settings.marketplaces
         if include_tool_profile else declared.settings.marketplaces
     )
     rows = []
@@ -182,10 +206,11 @@ def observe(
             descriptor, declared.marketplace_bases[marketplace],
         )
         native_home = (
-            _prepared_home(home, source, definition) if source in isolated else home / ".copilot"
+            _prepared_home(copilot_root, source, definition)
+            if source in isolated else copilot_root
         )
         if source not in isolated and marketplace in active_marketplaces:
-            context._get_declarations(marketplace, home / ".copilot", project)
+            context._get_declarations(marketplace, copilot_root, project)
         expected = context.source_identity(normalized, marketplace)["fingerprint"]
         row = {
             "source": source, "sourceFingerprint": expected, "state": "needed",
@@ -215,23 +240,23 @@ def observe(
                 raise PreparationError("Unavailable authored local payload requires source-owner reconciliation.")
             row["reason"] = "missing-remote-payload"
         rows.append(row)
-    current = _selection(project, home, include_tool_profile)
+    current = _selection(project, resolved_home, copilot_root, include_tool_profile)
     if current != (declared, binding, isolated):
         raise PreparationError("Plugin declarations changed during observation.")
     selection = {
         "projectRoot": str(project),
-        "copilotHome": str((home / ".copilot").resolve()),
+        "copilotHome": str(copilot_root.resolve()),
         "enabled": declared.settings.enabled,
         "marketplaces": declared.settings.marketplaces,
         "bases": {name: str(base) for name, base in declared.marketplace_bases.items()},
     }
     if include_tool_profile:
         selection["toolProfile"] = binding
-    pending = activation_preservation_pending(home / ".copilot")
+    pending = activation_preservation_pending(copilot_root)
     if include_tool_profile:
         pending = pending or any(
             activation_preservation_pending(_prepared_home(
-                home, source, declared.settings.marketplaces[split_source(source)[1]],
+                copilot_root, source, declared.settings.marketplaces[split_source(source)[1]],
             ))
             for source in isolated
         )
@@ -251,7 +276,7 @@ def prepare(
     include_tool_profile: bool = False,
 ) -> dict:
     """Acquire missing payloads only; readiness/installation stay with their owners."""
-    home = (home or Path.home()).resolve()
+    resolved_home, copilot_root = _resolve_copilot_root(home)
     project = project.resolve(strict=True)
     initial = observe(project, home=home, include_tool_profile=include_tool_profile)
     if not expected_digest or initial["planDigest"] != expected_digest:
@@ -271,12 +296,14 @@ def prepare(
 
     try:
         if initial["activationPending"]:
-            with activation_custody(home / ".copilot"):
+            with activation_custody(copilot_root):
                 pass
-            declared, _, isolated = _selection(project, home, include_tool_profile)
+            declared, _, isolated = _selection(
+                project, resolved_home, copilot_root, include_tool_profile,
+            )
             for source in sorted(isolated):
                 with activation_custody(_prepared_home(
-                    home, source, declared.settings.marketplaces[split_source(source)[1]],
+                    copilot_root, source, declared.settings.marketplaces[split_source(source)[1]],
                 )):
                     pass
             result = revalidate()
@@ -296,17 +323,19 @@ def prepare(
                 )["state"] != "needed":
                     raise PreparationError("Payload availability changed before acquisition.")
 
-            declared, _, isolated = _selection(project, home, include_tool_profile)
+            declared, _, isolated = _selection(
+                project, resolved_home, copilot_root, include_tool_profile,
+            )
             if source in isolated:
                 status = update_acquisition.acquire_prepared(
                     source, declared.settings.marketplaces[marketplace], copilot,
-                    cwd=project, staging=home / ".copilot" / "prepared-payloads",
+                    cwd=project, staging=copilot_root / "prepared-payloads",
                     revalidate=still_missing,
                 )
             else:
                 status = update_acquisition.acquire_missing(
                     name, marketplace, copilot, cwd=project, revalidate=still_missing,
-                    copilot_home=home / ".copilot",
+                    copilot_home=copilot_root,
                 )
             outcomes.append({"source": source, "status": status})
             result = revalidate()
