@@ -84,7 +84,9 @@ than inferring a Vault/SSH dependency from the example.
   to a **local folder** holding a valid promoted footprint (either a checkout
   of a promoted ref or a directory updated atomically with local promotion
   snapshots). Without that override, bootstrap and update resolve the remote
-  promoted ref and pull pre-built wheels from GitHub Releases; with that
+  promoted ref and pull pre-built wheels from GitHub Releases (preserving
+  governed client-source assembly from those verified promoted inputs when
+  release assets are unavailable); with that
   override, they install from the local folder and consume the locally-produced
   wheels emitted alongside it. Keeping that local folder refreshed (e.g.
   periodically promoting a local `dev` checkout and then running update) is the

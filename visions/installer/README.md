@@ -712,7 +712,9 @@ promoted footprint is a valid install-source.
 
 Without a machine-local override, bootstrap and update resolve a remote
 promoted ref (`main`, a `main` ancestor, or a branch carrying a promotion
-snapshot) and pull verified pre-built wheels from published releases. A
+snapshot) and pull verified pre-built wheels from published releases (while
+preserving [runtime-assembly's governed client-source fallback](../plugin-services/runtime-assembly/README.md#governed-client-source-fallback)
+from those verified promoted inputs when release assets are unavailable). A
 machine-local override (uncommitted, per-machine) can instead redirect the
 install-source to a local folder holding a valid promoted footprint — whether
 a local checkout of a promoted ref or a directory periodically updated by the

@@ -22,9 +22,12 @@ An installed version stands on the exact prepared inputs that produced it.
   source footprint is input to promotion, never a direct install-source.
 - **Promoted footprint:** the output produced by running promotion on a source
   footprint — wholly-copyable application directories plus their declared
-  dependency/version inputs (either a remote promoted ref paired with published
-  release wheels, or a local promoted folder carrying its locally-produced
-  wheels). A promoted footprint is the **only** valid install-source.
+  dependency/version inputs. A remote promoted ref uses verified published
+  release wheels when available (preserving
+  [runtime-assembly's governed client-source fallback](../../plugin-services/runtime-assembly/README.md#governed-client-source-fallback)
+  from those verified promoted inputs when release assets are unavailable); a
+  local promoted-footprint folder carries its locally-produced wheels alongside
+  the promoted tree. A promoted footprint is the **only** valid install-source.
 - **Machine-local promoted-footprint override:** an uncommitted per-machine
   setting (or explicit bootstrap invocation input) that redirects the suite
   install-source to a local folder holding a valid promoted footprint instead
@@ -66,7 +69,9 @@ installation contract:
 
 - **Remote promoted ref:** `main`, an ancestor of `main`, or another branch
   that received a promotion snapshot. Bootstrap and update check out that
-  promoted ref and pull its verified pre-built wheels from published releases.
+  promoted ref and pull its verified pre-built wheels from published releases
+  (preserving governed client-source assembly from those verified promoted
+  inputs when release assets are unavailable).
 - **Local promoted-footprint folder:** a local directory holding a valid
   promoted footprint — either a checkout of a promoted ref or a directory into
   which the machine owner periodically publishes local promotion snapshots from
@@ -130,8 +135,10 @@ moving every existing repository or repurposing marketplace delivery identity.
   promoted-footprint folders converge on one promoted-footprint contract;
   raw source footprints are refused before installation.
 - **Consistent wheel resolution:** Remote promoted refs consume verified
-  pre-built wheels from published releases; local promoted-footprint folders
-  consume the locally-produced wheels emitted alongside them.
+  pre-built wheels from published releases when available (retaining governed
+  client-source assembly from verified promoted inputs when release assets are
+  unavailable); local promoted-footprint folders consume the locally-produced
+  wheels emitted alongside them.
 - **Atomic local publication:** Updating a local promoted-footprint folder
   publishes complete snapshots atomically so concurrent bootstrap or update
   runs never read a half-written footprint.
