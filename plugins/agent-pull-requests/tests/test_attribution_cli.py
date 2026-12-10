@@ -120,7 +120,7 @@ def test_cli_attribution_sweep_and_decode_delegate_to_explicit_worktrees_command
         "prs": [],
     }
 
-    def fake_run(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def fake_run(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
         if argv[1] == "pr-sweep":
             return subprocess.CompletedProcess(argv, 0, json.dumps(fake_sweep), "")
@@ -214,7 +214,7 @@ def test_human_output_escapes_control_chars_and_handles_launch_timeout_and_unsup
     }
     monkeypatch.setattr(
         attribution_cli, "_run_peer",
-        lambda argv, *, timeout: subprocess.CompletedProcess(argv, 0, json.dumps(payload), ""),
+        lambda argv, *, timeout, **_k: subprocess.CompletedProcess(argv, 0, json.dumps(payload), ""),
     )
     args = cli.build_parser().parse_args([
         "attribution", "sweep", "--repo", "example/widgets", "--worktrees-command", wt_cmd,
@@ -225,7 +225,7 @@ def test_human_output_escapes_control_chars_and_handles_launch_timeout_and_unsup
     assert "\\x1b[2J\\rspoof\\u202ehidden" in out
 
     # Launch failure (OSError) -> clean JSON error, no traceback
-    def fail_os(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def fail_os(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
         raise OSError("missing binary")
 
     monkeypatch.setattr(attribution_cli, "_run_peer", fail_os)
@@ -236,7 +236,7 @@ def test_human_output_escapes_control_chars_and_handles_launch_timeout_and_unsup
     assert "missing binary" in json.loads(capsys.readouterr().out)["error"]
 
     # TimeoutExpired -> clean JSON error, no traceback
-    def fail_timeout(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def fail_timeout(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(argv, timeout)
 
     monkeypatch.setattr(attribution_cli, "_run_peer", fail_timeout)
@@ -249,7 +249,7 @@ def test_human_output_escapes_control_chars_and_handles_launch_timeout_and_unsup
     # Unsupported --match-patch-id and unsupported identity-github return exit 2 + unsupported: true
     monkeypatch.setattr(
         attribution_cli, "_run_peer",
-        lambda argv, *, timeout: subprocess.CompletedProcess(argv, 2, "", "unrecognized arguments: --match-patch-id"),
+        lambda argv, *, timeout, **_k: subprocess.CompletedProcess(argv, 2, "", "unrecognized arguments: --match-patch-id"),
     )
     args_mp = cli.build_parser().parse_args([
         "attribution", "sweep", "--repo", "example/widgets", "--worktrees-command", wt_cmd,
@@ -349,7 +349,7 @@ def test_real_agent_worktrees_parser_and_decode_boundary(
         {"cell": "host-a/linux", "local": True, "available": True, "shell": "", "alias": ""},
     ])
 
-    def run_real_sweep(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def run_real_sweep(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
         assert argv[1] == "pr-sweep"
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -409,7 +409,7 @@ def test_powershell_launch_owned_cleanup_and_multibatch_sweep_budget(
         assert "PowerShell 7.3" in json.loads(capsys.readouterr().err)["error"]
 
     # 2. Delayed caller-owned cleanup (NativeCommandUnavailable) -> clean JSON error
-    def fail_cleanup(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def fail_cleanup(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
         raise native_command.NativeCommandUnavailable("native read cleanup was delayed")
 
     monkeypatch.setattr(native_command, "run_observation_command", fail_cleanup)
@@ -433,7 +433,7 @@ def test_powershell_launch_owned_cleanup_and_multibatch_sweep_budget(
     )
     seen_timeouts: list[float] = []
 
-    def capture_sweep(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def capture_sweep(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
         seen_timeouts.append(timeout)
         return subprocess.CompletedProcess(
             argv, 0,
@@ -489,7 +489,7 @@ def test_powershell_launch_owned_cleanup_and_multibatch_sweep_budget(
     managed_prefix = [sys.executable, "-I", "managed-peer.py"]
     managed_calls: list[list[str]] = []
 
-    def capture_managed(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def capture_managed(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
         managed_calls.append(list(argv))
         if "identity-github" in argv:
             return subprocess.CompletedProcess(argv, 0, '{"machine":"managed-box"}', "")
@@ -522,3 +522,79 @@ def test_powershell_launch_owned_cleanup_and_multibatch_sweep_budget(
     assert json.loads(capsys.readouterr().out)["machine"] == "managed-box"
     assert managed_calls[1][:3] == managed_prefix
     assert stale_hint not in managed_calls[1]
+
+
+def test_large_fleet_sweep_output_over_1mib_succeeds_with_configurable_capture_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fleet pr-sweep responses carrying thousands of cell roots/claims exceed 1 MiB;
+    attribution sweep must configure run_observation_command with >1 MiB capture."""
+    import sys
+    from agent_procutil.owned_process import run_caller_owned as real_run
+    from agent_pull_requests import native_command
+
+    # Build a real > 1.2 MiB JSON payload emitted by a real child Python process
+    large_payload = {
+        "schema": attribution_cli.SWEEP_SCHEMA, "version": 1, "repo": "example/widgets",
+        "complete": True, "provider": {"status": "ok"},
+        "cells": [{
+            "cell": "host-a/linux", "status": "ok",
+            "observation": {
+                "roots": [
+                    {"project": "widgets", "worktree_id": f"wt-{i:04d}", "codename": "brisk-anvil", "status": "active", "pad": "x" * 200}
+                    for i in range(4500)
+                ],
+                "claims": [], "errors": [],
+            },
+        }],
+        "summary": {},
+        "prs": [{
+            "number": 77, "url": "https://github.com/example/widgets/pull/77",
+            "title": "Large fleet PR", "author": "alice", "claimants": [], "candidates": [],
+            "signals": [{"evidence": "decrypted-identity", "machine": "work-box", "worktree_id": "wt-0001"}],
+            "ambiguous_matches": [], "attributed": True,
+        }],
+    }
+    raw_json = json.dumps(large_payload)
+    assert len(raw_json.encode("utf-8")) > 1_048_576
+    payload_file = tmp_path / "large-sweep.json"
+    payload_file.write_text(raw_json, encoding="utf-8")
+
+    # Exercise the REAL native_command.run_observation_command -> run_caller_owned path!
+    seen_limits: list[int] = []
+
+    def spy_caller_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_limits.append(int(kwargs.get("max_stdout_bytes", 0)))
+        return real_run(
+            [sys.executable, "-c", f"from pathlib import Path; print(Path({str(payload_file)!r}).read_text(encoding='utf-8'))"],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(native_command, "run_caller_owned", spy_caller_owned)
+    wt_cmd = str((tmp_path / "agent-worktrees").resolve())
+    args = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets",
+        "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert args.handler(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["summary"]["attributed_count"] == 1
+    assert out["prs"][0]["resolved_owner"]["machine"] == "work-box"
+    assert seen_limits[-1] == attribution_cli._DEFAULT_SWEEP_MAX_STDOUT_BYTES
+
+    # Explicit --max-output-bytes passes through; non-positive fails cleanly with exit 2
+    args_custom = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets",
+        "--max-output-bytes", str(4 * 1024 * 1024),
+        "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert args_custom.handler(args_custom) == 0
+    capsys.readouterr()
+    assert seen_limits[-1] == 4 * 1024 * 1024
+
+    args_bad = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets",
+        "--max-output-bytes", "0", "--worktrees-command", wt_cmd,
+    ])
+    assert args_bad.handler(args_bad) == 2
+    assert "--max-output-bytes" in capsys.readouterr().err

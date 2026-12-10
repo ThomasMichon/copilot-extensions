@@ -26,6 +26,7 @@ ATTR_SCHEMA = "agent-pull-requests.attribution-sweep"
 _PEER_BATCH_SIZE = 8
 _DEFAULT_FLEET_BATCHES = 4
 _PROVIDER_AND_LOCAL_HEADROOM_SECONDS = 60.0
+_DEFAULT_SWEEP_MAX_STDOUT_BYTES = 32 * 1024 * 1024
 
 _MARKER_RE = re.compile(r"<!--\s*agent-worktrees:source\s+(?P<fields>.*?)\s*-->", re.DOTALL)
 _FIELD_RE = re.compile(r"(\w+)=(\S+)")
@@ -281,8 +282,12 @@ def _overall_sweep_timeout(
     return batches * per_cell_timeout + _PROVIDER_AND_LOCAL_HEADROOM_SECONDS
 
 
-def _run_peer(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-    return native_command.run_observation_command(argv, timeout=timeout)
+def _run_peer(
+    argv: list[str], *, timeout: float, max_stdout_bytes: int = 1_048_576,
+) -> subprocess.CompletedProcess[str]:
+    return native_command.run_observation_command(
+        argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes,
+    )
 
 
 def _cmd_parse(args: argparse.Namespace) -> int:
@@ -335,6 +340,10 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     ):
         _print_human("attribution sweep: --overall-timeout must be finite and positive", file=sys.stderr)
         return 2
+    max_output_bytes = getattr(args, "max_output_bytes", _DEFAULT_SWEEP_MAX_STDOUT_BYTES)
+    if not isinstance(max_output_bytes, int) or isinstance(max_output_bytes, bool) or max_output_bytes <= 0:
+        _print_human("attribution sweep: --max-output-bytes must be a positive integer", file=sys.stderr)
+        return 2
     try:
         prefix = _resolve_peer_prefix(args)
     except ValueError as exc:
@@ -365,7 +374,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         overall_timeout=args.overall_timeout,
     )
     try:
-        proc = _run_peer(peer_argv, timeout=overall_budget)
+        proc = _run_peer(peer_argv, timeout=overall_budget, max_stdout_bytes=max_output_bytes)
     except subprocess.TimeoutExpired:
         return _emit_sweep_error("selected worktrees pr-sweep timed out", as_json=args.json)
     except (
@@ -496,6 +505,10 @@ def add_parser(
     sweep_p.add_argument(
         "--overall-timeout", type=float, default=None,
         help="Overall wrapper timeout budget in seconds (defaults to batch-scaled budget for --fleet)",
+    )
+    sweep_p.add_argument(
+        "--max-output-bytes", type=int, default=_DEFAULT_SWEEP_MAX_STDOUT_BYTES,
+        help="Maximum stdout bytes captured from worktrees pr-sweep (default: 32 MiB)",
     )
     sweep_p.add_argument("--json", action="store_true")
     sweep_p.set_defaults(handler=_cmd_sweep, prefix_factory=prefix_factory)
