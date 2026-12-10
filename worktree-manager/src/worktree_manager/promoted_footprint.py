@@ -350,35 +350,34 @@ def _main_tip(checkout: Path, run_git: Callable[..., str]) -> str:
     )
 
 
-def _main_promoted_by_dev_head(
-    checkout: Path, main_tip: str, stop_at: str, run_git: Callable[..., str],
-) -> dict[str, list[str]]:
-    """Map ``last_promotion.dev_head`` -> Main commit(s) from ``main_tip`` through ``stop_at``."""
-    by_dev: dict[str, list[str]] = {}
-    current = main_tip
-    for _ in range(65):
-        entries = _parse_ls_tree(run_git(checkout, "ls-tree", "-z", current, "--", PIPELINE_STATE_PATH))
+def _main_commits_for_dev_head(
+    checkout: Path, main_tip: str, stop_at: str, dev_head: str, run_git: Callable[..., str],
+) -> list[str]:
+    """Locate first-parent ``main`` commits from ``stop_at``..``main_tip`` recording ``dev_head``."""
+    listed = run_git(
+        checkout, "log", "--first-parent", "-S", dev_head, "--format=%H",
+        f"{stop_at}..{main_tip}", "--", PIPELINE_STATE_PATH,
+    ).splitlines()
+    candidates = list(dict.fromkeys([*listed, stop_at]))
+    matched: list[str] = []
+    for candidate in candidates:
+        if _SHA40.fullmatch(candidate) is None:
+            continue
+        entries = _parse_ls_tree(run_git(checkout, "ls-tree", "-z", candidate, "--", PIPELINE_STATE_PATH))
         entry = entries.get(PIPELINE_STATE_PATH)
-        if entry is not None:
-            try:
-                parsed = _validate_pipeline_state(
-                    _read_commit_json(checkout, run_git, entry, PIPELINE_STATE_PATH)
-                )
-            except _DeadlineExceeded:
-                raise
-            except PromotedFootprintError:
-                pass
-            else:
-                by_dev.setdefault(parsed["last_promotion"]["dev_head"], []).append(current)
-        if current == stop_at:
-            return by_dev
-        parents = run_git(checkout, "show", "-s", "--format=%P", current).split()
-        if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
-            break
-        current = parents[0]
-    raise PromotedFootprintError(
-        f"Promoted main lineage between {stop_at[:12]} and {main_tip[:12]} exceeds its validation bound"
-    )
+        if entry is None:
+            continue
+        try:
+            parsed = _validate_pipeline_state(
+                _read_commit_json(checkout, run_git, entry, PIPELINE_STATE_PATH)
+            )
+        except _DeadlineExceeded:
+            raise
+        except PromotedFootprintError:
+            continue
+        if parsed["last_promotion"]["dev_head"] == dev_head:
+            matched.append(candidate)
+    return matched
 
 
 def _verify_candidate_apps_binding(
@@ -436,20 +435,20 @@ def _validate_pipeline_history(
             raise PromotedFootprintError(
                 f"Commit {commit[:12]} main_before {parent[:12]} is not on promoted main ({main_tip[:12]})"
             )
-        promoted_by_dev = _main_promoted_by_dev_head(checkout, main_tip, parent, run_git)
         dev_head = promotion["dev_head"]
         if dev_head == commit:
             raise PromotedFootprintError(
                 f"Commit {commit[:12]} cannot self-reference as its own promoted dev_head"
             )
+        main_matches = _main_commits_for_dev_head(checkout, main_tip, parent, dev_head, run_git)
         if actual_content_tree is None:
             actual_content_tree = _pipeline_content_tree(checkout, commit, deadline=deadline)
-        if dev_head in promoted_by_dev:
+        if main_matches:
             # Recognize unchanged squash-landed promotion snapshots by exact content-tree parity
             # against the landed Main commit, while refusing any source-edited amendment.
             if any(
                 _pipeline_content_tree(checkout, main_commit, deadline=deadline) == actual_content_tree
-                for main_commit in promoted_by_dev[dev_head]
+                for main_commit in main_matches
             ):
                 _verify_candidate_apps_binding(checkout, commit, dev_head, run_git)
                 return state

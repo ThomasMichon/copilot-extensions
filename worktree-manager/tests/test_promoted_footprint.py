@@ -415,3 +415,37 @@ def test_resolve_registered_promoted_folder_uses_exact_registry_platform_keys(
     monkeypatch.setattr(harness_state, "_platform_key", lambda: "macos")
     folder_mac, _meta_mac = pf.resolve_registered_promoted_folder("linux-only", registry)
     assert folder_mac == linux_folder
+
+
+def test_validate_promoted_commit_admits_squash_landed_snapshot_beyond_64_main_commits(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "deep-main-repo"
+    _init_repo(repo)
+    main_before = _commit_all(repo, "initial main")
+    state_file = repo / pf.PIPELINE_STATE_PATH
+    state_file.parent.mkdir(parents=True)
+    dev_head = "1" * 40
+    (repo / "payload.txt").write_text("promoted content\n", encoding="utf-8")
+    state_file.write_text(json.dumps(_pipeline_state(dev_head=dev_head, main_before=main_before)), encoding="utf-8")
+    _git(repo, "add", "-A")
+    candidate_tree = _git(repo, "write-tree")
+    candidate_sha = _git(repo, "commit-tree", candidate_tree, "-p", main_before, "-m", "candidate snapshot")
+    # Squash-land the exact same tree on main with a distinct commit SHA, then advance main 70 commits.
+    landed = _git(repo, "commit-tree", candidate_tree, "-p", main_before, "-m", "squash-landed on main")
+    current = landed
+    for idx in range(70):
+        current = _git(repo, "commit-tree", candidate_tree, "-p", current, "-m", f"later main {idx}")
+    _git(repo, "update-ref", "refs/heads/main", current)
+
+    observed = pf.validate_promoted_commit(repo, candidate_sha)
+    assert observed["kind"] == "promoted-commit"
+    assert observed["commit"] == candidate_sha
+
+    # An amended candidate with altered content stays refused even 70+ commits behind main.
+    (repo / "payload.txt").write_text("tampered content\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    tampered_tree = _git(repo, "write-tree")
+    tampered_sha = _git(repo, "commit-tree", tampered_tree, "-p", main_before, "-m", "amended candidate")
+    with pytest.raises(pf.PromotedFootprintError, match="amended promoted commits are refused"):
+        pf.validate_promoted_commit(repo, tampered_sha)
