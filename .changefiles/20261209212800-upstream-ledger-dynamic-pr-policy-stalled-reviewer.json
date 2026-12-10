@@ -1,0 +1,9 @@
+{
+  "comment": "Upstream portable SQLite fleet steward ledger CLI (with outbound/inbound claims-show support, PowerShell-safe @file/stdin JSON args, and --append-notes), add dynamic PR policy discovery, and generalize stalled-reviewer escalation in agent-roles:monitor-agent-fleet.",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "minor"
+    }
+  ]
+}

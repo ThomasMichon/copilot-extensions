@@ -190,3 +190,26 @@ current state and any remaining operator decision. A repair that does not
 restore consumption or progress is reported once, with its evidence and the
 next rung it would need. Map the cause to a [weak point](self-improvement.md)
 so that the fleet's tooling or guidance can prevent its recurrence.
+
+## Stalled-reviewer detection and escalation
+
+A slow or queued PR review is an ordinary `required_wait`, not an author-side
+error. Distinguish a healthy queue from a genuinely stalled review service
+before escalating:
+
+1. **Preserve author non-interference:** PR authors wait through `pr-watch` (or
+   the repo's documented bounded check-and-backoff / nudge protocol) and never
+   inspect shared reviewer internals, reviewer queues, or service logs, and
+   never request or perform an admin bypass for their own stuck PR.
+2. **Detect queue-wide stalls centrally:** treat the review service as
+   potentially stalled only when passive observation shows multiple review-ready
+   PRs (or one PR well past the repository's normal review SLA) with zero
+   reviewer verdicts or progress across repeated sweep cycles.
+3. **Escalate once with cooldown to the owning specialist:** route the symptom
+   and affected PR list once to the designated reviewer-service / infrastructure
+   maintainer or operator-authorized backup-reviewer coordinator (respecting a
+   cooldown so the owner is never spammed). Do not self-deputize as a reviewer
+   or restart shared reviewer daemons without explicit authority.
+4. **Reserve admin force-merge strictly for authorized recovery:** an admin
+   bypass is never routine friction relief; escalate to the operator if the
+   review path itself is deadlocked and requires explicit recovery routing.
