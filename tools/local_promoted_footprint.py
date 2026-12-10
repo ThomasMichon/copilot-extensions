@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
-import ctypes
 from datetime import datetime, timezone
 import errno
 import hashlib
@@ -18,7 +17,7 @@ import importlib.util
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -28,16 +27,25 @@ import time
 from typing import Any, Protocol, cast
 import uuid
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 _TOOLS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _TOOLS_DIR.parent
-if str(_TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(_TOOLS_DIR))
+_VERSIONED_RUNTIME_DIR = _REPO_ROOT / "libs" / "versioned-runtime"
+for _path_entry in (str(_TOOLS_DIR), str(_VERSIONED_RUNTIME_DIR)):
+    if _path_entry not in sys.path:
+        sys.path.insert(0, _path_entry)
 
 import application_roster
 import local_install_source
 import prepare_runtime_source as preparation
+import published_application
 from source_preparation_process import procutil_module
 from standalone_python_artifacts import COMPONENTS
+import versioned_runtime_publication as runtime_publication
 
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 _SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -49,8 +57,8 @@ _LOCAL_KIND = "local-promotion"
 _INSTALL_SOURCE_NAME = "install-source.json"
 _WHEELS_DIR = "wheels"
 _SOURCE_DIR = "source"
-_AT_FDCWD = -100
-_RENAME_EXCHANGE = 2
+_GENERATIONS_DIR = "generations"
+_WIN_LOCK_OFFSET = 1 << 30
 
 
 class LocalPromotionError(RuntimeError):
@@ -59,6 +67,8 @@ class LocalPromotionError(RuntimeError):
 
 class _PromotedFootprintModule(Protocol):
     PromotedFootprintError: type[Exception]
+
+    def validate_local_manifest(self, manifest: dict[str, Any]) -> dict[str, Any]: ...
 
     def validate_promoted_directory(
         self, directory: Path, *, deadline: float | None = None,
@@ -216,6 +226,28 @@ def discover_commit_roster(
         return selected_apps, closure_components, sources
 
 
+def _lock_windows_fd(fd: int, *, msvcrt_mod: Any, deadline: float) -> None:
+    """Lock 1 byte past EOF on Windows without writing to the lockfile."""
+    while True:
+        preparation._remaining(deadline)
+        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+        try:
+            msvcrt_mod.locking(fd, msvcrt_mod.LK_NBLCK, 1)
+            return
+        except OSError as error:
+            if (
+                not isinstance(error, PermissionError)
+                and error.errno not in {errno.EACCES, errno.EDEADLK, errno.EAGAIN}
+            ):
+                raise
+            time.sleep(min(0.1, preparation._remaining(deadline)))
+
+
+def _unlock_windows_fd(fd: int, *, msvcrt_mod: Any) -> None:
+    os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+    msvcrt_mod.locking(fd, msvcrt_mod.LK_UNLCK, 1)
+
+
 @contextmanager
 def _promotion_lock(lock_path: Path, *, deadline: float) -> Iterator[None]:
     _ordinary(lock_path)
@@ -229,19 +261,8 @@ def _promotion_lock(lock_path: Path, *, deadline: float) -> Iterator[None]:
         if sys.platform == "win32":
             import msvcrt
 
-            if info.st_size == 0:
-                os.write(fd, b"\0")
-            while True:
-                preparation._remaining(deadline)
-                os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    acquired = True
-                    break
-                except OSError as error:
-                    if error.errno not in {errno.EACCES, errno.EDEADLK, errno.EAGAIN}:
-                        raise
-                    time.sleep(min(0.1, preparation._remaining(deadline)))
+            _lock_windows_fd(fd, msvcrt_mod=msvcrt, deadline=deadline)
+            acquired = True
         else:
             import fcntl
 
@@ -262,8 +283,7 @@ def _promotion_lock(lock_path: Path, *, deadline: float) -> Iterator[None]:
                 if sys.platform == "win32":
                     import msvcrt
 
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    _unlock_windows_fd(fd, msvcrt_mod=msvcrt)
                 else:
                     import fcntl
 
@@ -273,13 +293,90 @@ def _promotion_lock(lock_path: Path, *, deadline: float) -> Iterator[None]:
         os.close(fd)
 
 
+def _relative_member(root: Path, relative: Any, *, label: str) -> Path:
+    if (
+        not isinstance(relative, str)
+        or not relative
+        or relative != relative.strip()
+        or relative.startswith(("/", "\\"))
+        or "\\" in relative
+        or ":" in relative
+    ):
+        raise LocalPromotionError(f"{label} must be a footprint-relative POSIX path: {relative!r}")
+    parts = PurePosixPath(relative).parts
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise LocalPromotionError(f"{label} must not traverse parents: {relative!r}")
+    member = root / relative
+    _ordinary(member)
+    if not member.resolve().is_relative_to(root.resolve()):
+        raise LocalPromotionError(f"{label} resolves outside promoted footprint: {relative!r}")
+    return member
+
+
+def _verify_directory_identity(
+    directory: Path,
+    *,
+    plugin: str,
+    source_commit: str,
+    source_tree: str,
+    deadline: float,
+    expected_document: dict[str, Any] | None = None,
+) -> None:
+    """Verify canonical source identity, assembly digest, and absence of uncovered files."""
+    preparation._remaining(deadline)
+    _ordinary(directory)
+    if not directory.is_dir():
+        raise LocalPromotionError(f"Promoted payload directory is missing: {directory}")
+    _ordinary_tree(directory, deadline=deadline)
+    owner, fingerprints = published_application._identity_owner()
+    try:
+        published_application._refuse_uncovered(plugin, directory, owner)
+        pyproject = directory / "pyproject.toml"
+        runtime_source = directory / "runtime-source.json"
+        if not pyproject.is_file():
+            raise LocalPromotionError(f"Promoted payload {plugin} is missing pyproject.toml")
+        if not runtime_source.is_file():
+            raise LocalPromotionError(f"Promoted payload {plugin} is missing runtime-source.json")
+        metadata = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        project_table = metadata.get("project")
+        version = project_table.get("version") if isinstance(project_table, dict) else None
+        if not isinstance(version, str) or not version:
+            raise LocalPromotionError(f"Promoted payload {plugin} pyproject.toml lacks [project].version")
+        document = json.loads(runtime_source.read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            raise LocalPromotionError(f"Promoted payload {plugin} runtime-source.json is not a JSON object")
+        if expected_document is not None and document != expected_document:
+            raise LocalPromotionError(
+                f"Promoted payload {plugin} runtime-source.json differs from install-source.json"
+            )
+        identity = owner.parse_source_identity(document, package_version=version, plugin=plugin)
+        if (identity.source_commit, identity.source_tree) != (source_commit, source_tree):
+            raise LocalPromotionError(
+                f"Promoted payload {plugin} does not bind to {source_commit[:12]}"
+            )
+        digest = owner.assembly_hash(
+            directory,
+            native_path=fingerprints.native_path,
+            fingerprint=fingerprints.fingerprint_source,
+        )
+    except LocalPromotionError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise LocalPromotionError(
+            f"Promoted payload {plugin} failed source-identity verification: {error}"
+        ) from error
+    if digest != identity.assembly_hash:
+        raise LocalPromotionError(
+            f"Promoted payload {plugin} assembly digest mismatch: {digest} != {identity.assembly_hash}"
+        )
+
+
 def _verify_install_source_wheels(
     root: Path, install_source: dict[str, Any], *, deadline: float,
 ) -> None:
     projects = install_source.get("projects")
     if not isinstance(projects, dict) or not projects:
         raise LocalPromotionError("install-source.json has no built projects")
-    resolved_root = root.resolve()
     for key, project in projects.items():
         preparation._remaining(deadline)
         if not isinstance(project, dict):
@@ -299,18 +396,82 @@ def _verify_install_source_wheels(
                 or _SHA256_DIGEST.fullmatch(row["sha256"]) is None
             ):
                 raise LocalPromotionError(f"install-source.json project {key!r} has invalid wheel row")
-            wheel_path = root / wheels_rel / row["filename"]
-            _ordinary(wheel_path)
-            if (
-                not wheel_path.is_file()
-                or not wheel_path.resolve().is_relative_to(resolved_root)
-            ):
+            wheel_path = _relative_member(
+                root, f"{wheels_rel}/{row['filename']}", label=f"wheel {row['filename']}",
+            )
+            if not wheel_path.is_file():
                 raise LocalPromotionError(f"Missing promoted wheel: {wheel_path}")
             actual = _sha256_file(wheel_path, deadline=deadline)
             if actual != row["sha256"]:
                 raise LocalPromotionError(
                     f"Promoted wheel digest mismatch for {row['filename']}: {actual} != {row['sha256']}"
                 )
+
+
+def _verify_generation_contents(
+    gen_root: Path,
+    *,
+    selected_apps: tuple[str, ...],
+    source_commit: str,
+    source_tree: str,
+    deadline: float,
+) -> dict[str, Any]:
+    """Verify source/, every declared project payload, copied apps/<app>/, and all wheels."""
+    preparation._remaining(deadline)
+    for forbidden in (gen_root / ".changefiles", gen_root / _SOURCE_DIR / ".changefiles"):
+        if os.path.lexists(forbidden):
+            raise LocalPromotionError(
+                f"Promoted footprint unexpectedly contains .changefiles: {forbidden}"
+            )
+    source_dir = gen_root / _SOURCE_DIR
+    _ordinary(source_dir)
+    if not source_dir.is_dir():
+        raise LocalPromotionError(f"Promoted footprint is missing source directory: {source_dir}")
+    install_source_path = gen_root / _INSTALL_SOURCE_NAME
+    _ordinary(install_source_path)
+    if not install_source_path.is_file():
+        raise LocalPromotionError(f"Promoted footprint is missing {_INSTALL_SOURCE_NAME}")
+    try:
+        install_source = json.loads(install_source_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise LocalPromotionError(f"Invalid {_INSTALL_SOURCE_NAME}: {error}") from error
+    if (
+        not isinstance(install_source, dict)
+        or install_source.get("source_commit") != source_commit
+        or install_source.get("source_tree") != source_tree
+    ):
+        raise LocalPromotionError(f"{_INSTALL_SOURCE_NAME} does not match {source_commit[:12]}")
+    _verify_install_source_wheels(gen_root, install_source, deadline=deadline)
+    projects = install_source["projects"]
+    for key, project in projects.items():
+        if key == "composition:core":
+            continue
+        payload_dir = _relative_member(
+            gen_root, project.get("payload"), label=f"project {key!r} payload",
+        )
+        source_doc = project.get("source")
+        if not isinstance(source_doc, dict):
+            raise LocalPromotionError(
+                f"{_INSTALL_SOURCE_NAME} project {key!r} is missing source identity metadata"
+            )
+        component = key.split(":", 1)[1] if key.startswith("standalone:") else key
+        _verify_directory_identity(
+            payload_dir,
+            plugin=component,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            deadline=deadline,
+            expected_document=source_doc,
+        )
+    for app in selected_apps:
+        _verify_directory_identity(
+            gen_root / "apps" / app,
+            plugin=app,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            deadline=deadline,
+        )
+    return install_source
 
 
 def _assert_safe_replace_target(output: Path) -> None:
@@ -370,6 +531,9 @@ def _existing_matches(
     manifest = validated.get("manifest")
     if not isinstance(manifest, dict):
         return None
+    gen_dir = manifest.get("generation_dir")
+    if not isinstance(gen_dir, str) or not gen_dir:
+        return None
     if (
         manifest.get("source_commit") != source_commit
         or manifest.get("source_tree") != source_tree
@@ -377,84 +541,60 @@ def _existing_matches(
         or manifest.get("apps") != list(selected_apps)
         or manifest.get("source_policy") != source_policy
         or manifest.get("min_age_days") != min_age_days
-        or manifest.get("install_source") != _INSTALL_SOURCE_NAME
-        or manifest.get("wheels_dir") != _WHEELS_DIR
+        or manifest.get("install_source") != f"{gen_dir}/{_INSTALL_SOURCE_NAME}"
+        or manifest.get("wheels_dir") != f"{gen_dir}/{_WHEELS_DIR}"
+        or manifest.get("source_dir") != f"{gen_dir}/{_SOURCE_DIR}"
     ):
         return None
-    install_source_path = output / _INSTALL_SOURCE_NAME
     try:
-        _ordinary(install_source_path)
-        if not install_source_path.is_file():
-            return None
-        install_source = json.loads(install_source_path.read_text(encoding="utf-8"))
-        if (
-            not isinstance(install_source, dict)
-            or install_source.get("source_commit") != source_commit
-            or install_source.get("source_tree") != source_tree
-        ):
-            return None
-        _verify_install_source_wheels(output, install_source, deadline=deadline)
-        for app in selected_apps:
-            runtime_source = output / "apps" / app / "runtime-source.json"
-            _ordinary(runtime_source)
-            if not runtime_source.is_file():
-                return None
-            binding = json.loads(runtime_source.read_text(encoding="utf-8"))
-            if (
-                not isinstance(binding, dict)
-                or binding.get("source_commit") != source_commit
-                or binding.get("source_tree") != source_tree
-            ):
-                return None
-    except (OSError, ValueError, LocalPromotionError):
+        gen_root = _relative_member(output, gen_dir, label="generation_dir")
+        validator.validate_promoted_directory(gen_root, deadline=deadline)
+        _verify_generation_contents(
+            gen_root,
+            selected_apps=selected_apps,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            deadline=deadline,
+        )
+    except (OSError, ValueError, LocalPromotionError, validator.PromotedFootprintError):
+        preparation._remaining(deadline)
         return None
     return manifest
-
-
-def _try_linux_exchange(staged: Path, output: Path) -> bool:
-    if sys.platform != "linux":
-        return False
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = getattr(libc, "renameat2", None)
-        if renameat2 is None:
-            return False
-        renameat2.argtypes = [
-            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
-        ]
-        renameat2.restype = ctypes.c_int
-        rc = int(renameat2(
-            _AT_FDCWD, os.fsencode(staged), _AT_FDCWD, os.fsencode(output), _RENAME_EXCHANGE,
-        ))
-        return rc == 0
-    except OSError:
-        return False
 
 
 def _rename_directory(source: Path, destination: Path, *, deadline: float | None) -> None:
     preparation._rename_prepared(source, destination, deadline=deadline)
 
 
-def _publish_staged_directory(staged: Path, output: Path, *, deadline: float) -> None:
-    if not os.path.lexists(output):
-        _rename_directory(staged, output, deadline=deadline)
-        return
-    if _try_linux_exchange(staged, output):
-        # ``staged`` now holds the previous footprint; remove it best-effort.
-        shutil.rmtree(staged, ignore_errors=True)
-        return
-    backup = output.parent / f".{output.name}.previous-{uuid.uuid4().hex[:12]}"
-    _rename_directory(output, backup, deadline=deadline)
-    try:
-        _rename_directory(staged, output, deadline=deadline)
-    except BaseException:
-        try:
-            if not os.path.lexists(output) and os.path.lexists(backup):
-                _rename_directory(backup, output, deadline=None)
-        except OSError:
-            pass
-        raise
-    shutil.rmtree(backup, ignore_errors=True)
+def _replace_selector(source: Path, destination: Path) -> None:
+    runtime_publication.replace_selector(source, destination)
+
+
+def _prune_inactive_entries(output: Path, *, active_generation: str) -> None:
+    """Best-effort cleanup of retired generations and legacy flat files after selector flip."""
+    generations_root = output / _GENERATIONS_DIR
+    if generations_root.is_dir() and not generations_root.is_symlink():
+        for entry in list(generations_root.iterdir()):
+            if entry.name == active_generation:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+    for legacy_name in ("apps", _WHEELS_DIR, _SOURCE_DIR, _INSTALL_SOURCE_NAME):
+        legacy = output / legacy_name
+        if not os.path.lexists(legacy):
+            continue
+        if legacy.is_dir() and not legacy.is_symlink():
+            shutil.rmtree(legacy, ignore_errors=True)
+        else:
+            try:
+                legacy.unlink()
+            except OSError:
+                pass
 
 
 def _copy_published_apps(
@@ -466,27 +606,13 @@ def _copy_published_apps(
     for app in selected_apps:
         preparation._remaining(deadline)
         emitted = staged / _SOURCE_DIR / "apps" / app
-        _ordinary(emitted)
-        if not emitted.is_dir():
-            raise LocalPromotionError(
-                f"Composed promoted tree is missing published application directory: apps/{app}"
-            )
-        _ordinary_tree(emitted, deadline=deadline)
-        runtime_source = emitted / "runtime-source.json"
-        if not runtime_source.is_file():
-            raise LocalPromotionError(
-                f"Published application apps/{app} is missing runtime-source.json"
-            )
-        binding = json.loads(runtime_source.read_text(encoding="utf-8"))
-        if (
-            not isinstance(binding, dict)
-            or binding.get("source_commit") != source_commit
-            or binding.get("source_tree") != source_tree
-        ):
-            raise LocalPromotionError(
-                f"Published application apps/{app} runtime-source.json does not bind to "
-                f"{source_commit[:12]}"
-            )
+        _verify_directory_identity(
+            emitted,
+            plugin=app,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            deadline=deadline,
+        )
         shutil.copytree(emitted, apps_root / app, symlinks=False)
 
 
@@ -496,6 +622,22 @@ def _project_key_for_component(component: str) -> str:
     if component in COMPONENTS:
         return f"standalone:{component}"
     return component
+
+
+def _write_selector_temp(output: Path, manifest: dict[str, Any]) -> Path:
+    temp_path = output / f".{_MANIFEST_NAME}.{uuid.uuid4().hex[:12]}.tmp"
+    encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(temp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+    return temp_path
 
 
 def promote_local(
@@ -582,7 +724,26 @@ def promote_local(
             f"standalone:{component}" if component in COMPONENTS else component
             for component in closure_components
         )
-        staged = target.parent / f".{target.name}.staging-{uuid.uuid4().hex[:12]}"
+        created_target = not os.path.lexists(target)
+        if created_target:
+            preparation._private_output_directory(target)
+        generations_root = target / _GENERATIONS_DIR
+        _ordinary(generations_root)
+        if not os.path.lexists(generations_root):
+            generations_root.mkdir(mode=0o700)
+        elif not generations_root.is_dir():
+            raise LocalPromotionError(f"Generations path is not a directory: {generations_root}")
+        # Sweep any abandoned staging dirs from earlier interrupted runs under the producer lock.
+        for leftover in list(generations_root.iterdir()):
+            if leftover.name.startswith(".staging-"):
+                shutil.rmtree(leftover, ignore_errors=True)
+
+        gen_id = f"{resolved_commit[:12]}-{uuid.uuid4().hex[:12]}"
+        generation_rel = f"{_GENERATIONS_DIR}/{gen_id}"
+        staged = generations_root / f".staging-{uuid.uuid4().hex[:12]}"
+        generation_path = generations_root / gen_id
+        temp_manifest: Path | None = None
+        published = False
         try:
             record = local_install_source.compose(
                 repository,
@@ -614,12 +775,6 @@ def promote_local(
             if os.path.lexists(build_tools):
                 shutil.rmtree(build_tools)
 
-            for forbidden in (staged / ".changefiles", staged / _SOURCE_DIR / ".changefiles"):
-                if os.path.lexists(forbidden):
-                    raise LocalPromotionError(
-                        f"Promoted footprint unexpectedly contains .changefiles: {forbidden}"
-                    )
-
             _copy_published_apps(
                 staged,
                 selected_apps,
@@ -627,9 +782,9 @@ def promote_local(
                 source_tree=source_tree,
                 deadline=effective_deadline,
             )
-            _verify_install_source_wheels(staged, built_record, deadline=effective_deadline)
 
-            applications_meta: dict[str, dict[str, str]] = {}
+            gen_applications: dict[str, dict[str, str]] = {}
+            root_applications: dict[str, dict[str, str]] = {}
             built_projects = built_record.get("projects", {})
             for app in selected_apps:
                 component = sources[app].component
@@ -638,14 +793,21 @@ def promote_local(
                     raise LocalPromotionError(
                         f"Built install-source.json is missing project {project_key!r} for app {app!r}"
                     )
-                applications_meta[app] = {
+                gen_applications[app] = {
                     "component": component,
                     "project_key": project_key,
                     "app_dir": f"apps/{app}",
                     "wheels_dir": f"{_WHEELS_DIR}/{component}",
                 }
+                root_applications[app] = {
+                    "component": component,
+                    "project_key": project_key,
+                    "app_dir": f"{generation_rel}/apps/{app}",
+                    "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}/{component}",
+                }
 
-            manifest: dict[str, Any] = {
+            promoted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            common_fields: dict[str, Any] = {
                 "schema": _MANIFEST_SCHEMA,
                 "version": _MANIFEST_VERSION,
                 "kind": _LOCAL_KIND,
@@ -653,33 +815,66 @@ def promote_local(
                 "source_tree": source_tree,
                 "main_seed": resolved_main_seed,
                 "composition_tree": composition_tree,
-                "promoted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "promoted_at": promoted_at,
                 "source_policy": source_policy,
                 "apps": list(selected_apps),
                 "components": list(closure_components),
+            }
+            if min_age_days is not None:
+                common_fields["min_age_days"] = min_age_days
+
+            gen_manifest: dict[str, Any] = {
+                **common_fields,
                 "wheels_dir": _WHEELS_DIR,
                 "install_source": _INSTALL_SOURCE_NAME,
                 "source_dir": _SOURCE_DIR,
-                "applications": applications_meta,
+                "applications": gen_applications,
             }
-            if min_age_days is not None:
-                manifest["min_age_days"] = min_age_days
-
             (staged / _MANIFEST_NAME).write_text(
-                json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                json.dumps(gen_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8",
             )
             validator = _promoted_footprint()
             validator.validate_promoted_directory(staged, deadline=effective_deadline)
+            _verify_generation_contents(
+                staged,
+                selected_apps=selected_apps,
+                source_commit=resolved_commit,
+                source_tree=source_tree,
+                deadline=effective_deadline,
+            )
 
-            _publish_staged_directory(staged, target, deadline=effective_deadline)
+            _rename_directory(staged, generation_path, deadline=effective_deadline)
+
+            root_manifest: dict[str, Any] = {
+                **common_fields,
+                "generation_dir": generation_rel,
+                "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}",
+                "install_source": f"{generation_rel}/{_INSTALL_SOURCE_NAME}",
+                "source_dir": f"{generation_rel}/{_SOURCE_DIR}",
+                "applications": root_applications,
+            }
+            validator.validate_local_manifest(root_manifest)
+            temp_manifest = _write_selector_temp(target, root_manifest)
+            _replace_selector(temp_manifest, target / _MANIFEST_NAME)
+            temp_manifest = None
+            published = True
+
+            validator.validate_promoted_directory(target, deadline=effective_deadline)
+            _prune_inactive_entries(target, active_generation=gen_id)
             return {
                 "action": "promoted",
                 "output": str(target),
-                "manifest": manifest,
+                "manifest": root_manifest,
             }
         finally:
+            if temp_manifest is not None:
+                temp_manifest.unlink(missing_ok=True)
             if os.path.lexists(staged):
                 shutil.rmtree(staged, ignore_errors=True)
+            if not published and os.path.lexists(generation_path):
+                shutil.rmtree(generation_path, ignore_errors=True)
+            if not published and created_target and os.path.lexists(target):
+                shutil.rmtree(target, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

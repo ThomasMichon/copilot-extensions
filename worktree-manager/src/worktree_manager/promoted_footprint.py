@@ -154,21 +154,26 @@ def _validate_pipeline_state(state: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-def _validate_relative_wheels_dir(wheels_dir: Any) -> str:
+def _validate_relative_path(value: Any, *, field: str) -> str:
     if (
-        not isinstance(wheels_dir, str)
-        or not wheels_dir
-        or wheels_dir != wheels_dir.strip()
-        or wheels_dir.startswith(("/", "\\"))
-        or "\\" in wheels_dir
-        or ":" in wheels_dir
-        or PurePosixPath(wheels_dir).is_absolute()
-        or PureWindowsPath(wheels_dir).is_absolute()
-        or bool(PureWindowsPath(wheels_dir).drive)
-        or ".." in PurePosixPath(wheels_dir).parts
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or value.startswith(("/", "\\"))
+        or "\\" in value
+        or ":" in value
+        or PurePosixPath(value).is_absolute()
+        or PureWindowsPath(value).is_absolute()
+        or bool(PureWindowsPath(value).drive)
+        or not PurePosixPath(value).parts
+        or any(part in {".", ".."} for part in PurePosixPath(value).parts)
     ):
-        raise PromotedFootprintError("Promoted-footprint manifest has an invalid wheels_dir")
-    return wheels_dir
+        raise PromotedFootprintError(f"Promoted-footprint manifest has an invalid {field}")
+    return value
+
+
+def _validate_relative_wheels_dir(wheels_dir: Any) -> str:
+    return _validate_relative_path(wheels_dir, field="wheels_dir")
 
 
 def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -194,6 +199,11 @@ def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         or len(set(apps)) != len(apps)
     ):
         raise PromotedFootprintError("Promoted-footprint manifest requires a bounded unique apps list")
+    generation_dir = manifest.get("generation_dir")
+    if generation_dir is not None:
+        if kind != "local-promotion":
+            raise PromotedFootprintError("Only local-promotion manifests may specify generation_dir")
+        _validate_relative_path(generation_dir, field="generation_dir")
     wheels_dir = manifest.get("wheels_dir")
     if kind == "local-promotion":
         if wheels_dir is None:
@@ -642,16 +652,36 @@ def validate_promoted_directory(
                 f"Directory {target} uses unsupported manifest kind {manifest['kind']!r}; "
                 "local promoted-footprint folders require kind='local-promotion'"
             )
+        content_root = target
+        generation_rel = manifest.get("generation_dir")
+        if generation_rel is not None:
+            gen_path = target / generation_rel
+            _ordinary(gen_path)
+            if (
+                not gen_path.is_dir()
+                or not gen_path.resolve().is_relative_to(target.resolve())
+                or gen_path.resolve() == target.resolve()
+            ):
+                raise PromotedFootprintError(
+                    f"Promoted-footprint generation directory is missing or outside footprint: {gen_path}"
+                )
+            gen_changefiles = gen_path / ".changefiles"
+            if gen_changefiles.exists() or gen_changefiles.is_symlink():
+                raise PromotedFootprintError(
+                    f"Generation directory {gen_path} is a raw source footprint (.changefiles present); "
+                    "only promoted footprints are valid install-sources"
+                )
+            content_root = gen_path
         wheels_rel = manifest.get("wheels_dir")
         if wheels_rel is not None:
             wheels_path = target / wheels_rel
             _ordinary(wheels_path)
-            if not wheels_path.is_dir() or not wheels_path.resolve().is_relative_to(target.resolve()):
+            if not wheels_path.is_dir() or not wheels_path.resolve().is_relative_to(content_root.resolve()):
                 raise PromotedFootprintError(
                     f"Promoted-footprint wheels directory is missing or outside footprint: {wheels_path}"
                 )
         for app in manifest["apps"]:
-            candidates = (target / "apps" / app, target / "footprint" / "apps" / app)
+            candidates = (content_root / "apps" / app, content_root / "footprint" / "apps" / app)
             found = None
             for candidate in candidates:
                 if candidate.exists() or candidate.is_symlink():
@@ -666,6 +696,7 @@ def validate_promoted_directory(
         return {
             "kind": manifest["kind"],
             "root": str(target),
+            **({"generation_root": str(content_root)} if generation_rel is not None else {}),
             "marker": LOCAL_MANIFEST_NAME,
             "manifest": manifest,
         }

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +25,7 @@ for _entry in (str(_TOOLS_DIR), str(_WM_SRC)):
 
 import local_install_source
 import local_promoted_footprint as producer
+import published_application
 from worktree_manager import promoted_footprint
 
 _CREATION_FLAGS: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
@@ -29,14 +33,19 @@ _CREATION_FLAGS: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.pl
 
 @pytest.fixture(autouse=True)
 def _clean_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.upper().startswith("GIT_"):
+            monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
 
 
 def _git(repo: Path, *args: str) -> str:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     result = subprocess.run(
         ["git", "-C", str(repo), *args],
-        capture_output=True, text=True, check=False, creationflags=_CREATION_FLAGS,
+        capture_output=True, text=True, env=env, check=False, creationflags=_CREATION_FLAGS,
     )
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr}")
@@ -89,6 +98,30 @@ def _make_repo(tmp_path: Path, *, create_main: bool = True) -> tuple[Path, str, 
     return repo, main_commit, dev_commit
 
 
+def _bind_canonical_identity(
+    directory: Path, *, plugin: str, version: str, commit: str, tree: str,
+) -> dict[str, Any]:
+    owner, fingerprints = published_application._identity_owner()
+    digest = owner.assembly_hash(
+        directory,
+        native_path=fingerprints.native_path,
+        fingerprint=fingerprints.fingerprint_source,
+    )
+    identity = owner.SourceIdentity(
+        plugin,
+        version,
+        commit,
+        tree,
+        digest,
+        owner.runtime_version(version, commit, digest),
+    )
+    document: dict[str, Any] = identity.document()
+    (directory / "runtime-source.json").write_text(
+        json.dumps(document, sort_keys=True) + "\n", encoding="utf-8",
+    )
+    return document
+
+
 def _install_fake_pipeline(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -126,24 +159,20 @@ def _install_fake_pipeline(
             component = project.removeprefix("standalone:")
             if component == omit_published_app:
                 continue
-            app_dir = source_dir / "apps" / component
-            app_dir.mkdir(parents=True, mode=0o700)
-            (app_dir / "pyproject.toml").write_text(
-                f'[project]\nname = "{component}"\nversion = "0.1.0"\n',
-                encoding="utf-8",
-            )
-            (app_dir / "runtime-source.json").write_text(
-                json.dumps(
-                    {
-                        "plugin": component,
-                        "package_version": "0.1.0",
-                        "source_commit": commit,
-                        "source_tree": source_tree,
-                    },
-                    sort_keys=True,
-                ) + "\n",
-                encoding="utf-8",
-            )
+            for relative_dir in (Path("apps") / component, Path("plugins") / component):
+                app_dir = source_dir / relative_dir
+                pkg_dir = app_dir / "src" / component.replace("-", "_")
+                pkg_dir.mkdir(parents=True, mode=0o700)
+                (pkg_dir / "__init__.py").write_text(
+                    f'COMMIT = "{commit}"\n', encoding="utf-8",
+                )
+                (app_dir / "pyproject.toml").write_text(
+                    f'[project]\nname = "{component}"\nversion = "0.1.0"\n',
+                    encoding="utf-8",
+                )
+                _bind_canonical_identity(
+                    app_dir, plugin=component, version="0.1.0", commit=commit, tree=source_tree,
+                )
         comp_tree = hashlib.sha1(f"{commit}:{main_head}".encode("utf-8")).hexdigest()
         return {
             "schema": "copilot-extensions.install-source",
@@ -178,6 +207,8 @@ def _install_fake_pipeline(
         for project in projects or ():
             component = project.removeprefix("standalone:")
             key = "worktree-manager" if project == "standalone:worktree-manager" else project
+            payload_dir = output / "source" / "plugins" / component
+            source_doc = json.loads((payload_dir / "runtime-source.json").read_text(encoding="utf-8"))
             wheel_dir = output / "wheels" / component
             wheel_dir.mkdir(parents=True, exist_ok=True)
             wheel_name = f"{component.replace('-', '_')}-0.1.0-py3-none-any.whl"
@@ -189,6 +220,7 @@ def _install_fake_pipeline(
             built_projects[key] = {
                 "payload": f"source/plugins/{component}",
                 "wheels": f"wheels/{component}",
+                "source": source_doc,
                 "artifact": {
                     "version": "0.1.0",
                     "wheels": [{"filename": wheel_name, "sha256": sha}],
@@ -228,21 +260,26 @@ def test_promote_local_creates_validated_layout_and_cleans_build_tools(
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["kind"] == "local-promotion"
     manifest = validated["manifest"]
+    gen_dir = manifest["generation_dir"]
+    gen_root = output / gen_dir
+    assert validated["generation_root"] == str(gen_root)
     assert manifest["source_commit"] == dev_commit
     assert manifest["source_tree"] == _git(repo, "rev-parse", f"{dev_commit}^{{tree}}")
     assert manifest["main_seed"] == main_commit
     assert manifest["apps"] == ["beta-app", "demo-app"]
-    assert manifest["wheels_dir"] == "wheels"
-    assert manifest["install_source"] == "install-source.json"
-    assert manifest["applications"]["demo-app"]["app_dir"] == "apps/demo-app"
-    assert manifest["applications"]["demo-app"]["wheels_dir"] == "wheels/demo-app"
+    assert manifest["wheels_dir"] == f"{gen_dir}/wheels"
+    assert manifest["install_source"] == f"{gen_dir}/install-source.json"
+    assert manifest["source_dir"] == f"{gen_dir}/source"
+    assert manifest["applications"]["demo-app"]["app_dir"] == f"{gen_dir}/apps/demo-app"
+    assert manifest["applications"]["demo-app"]["wheels_dir"] == f"{gen_dir}/wheels/demo-app"
 
-    assert (output / "install-source.json").is_file()
-    assert (output / "apps" / "demo-app" / "runtime-source.json").is_file()
-    assert (output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
-    assert not (output / "build-tools").exists()
+    assert (gen_root / "install-source.json").is_file()
+    assert (gen_root / "apps" / "demo-app" / "runtime-source.json").is_file()
+    assert (gen_root / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
+    assert not (gen_root / "build-tools").exists()
     assert not (output / ".changefiles").exists()
-    assert not (output / "source" / ".changefiles").exists()
+    assert not (gen_root / ".changefiles").exists()
+    assert not (gen_root / "source" / ".changefiles").exists()
     assert tracked_toml.read_text(encoding="utf-8") == original_toml
 
 
@@ -272,9 +309,10 @@ def test_promote_local_idempotent_noop_and_force_rebuild(
     )
     assert forced["action"] == "promoted"
     assert len(calls) == 4
+    assert forced["manifest"]["generation_dir"] != first["manifest"]["generation_dir"]
 
 
-def test_promote_local_rebuilds_when_wheel_corrupted_or_missing(
+def test_promote_local_rebuilds_when_wheel_or_payload_damaged_or_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, dev_commit = _make_repo(tmp_path)
@@ -282,18 +320,41 @@ def test_promote_local_rebuilds_when_wheel_corrupted_or_missing(
     _install_fake_pipeline(monkeypatch, calls=calls)
     output = tmp_path / "promoted"
 
-    producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert len(calls) == 2
+    gen_root = output / first["manifest"]["generation_dir"]
 
-    wheel = output / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl"
+    # 1. Corrupting a wheel invalidates reuse and triggers repair.
+    wheel = gen_root / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl"
     wheel.write_bytes(b"corrupted")
     rebuilt = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert rebuilt["action"] == "promoted"
     assert len(calls) == 4
-    assert wheel.read_bytes() == f"wheel:demo-app:{dev_commit}\n".encode("utf-8")
+    gen_root = output / rebuilt["manifest"]["generation_dir"]
+    new_wheel = gen_root / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl"
+    assert new_wheel.read_bytes() == f"wheel:demo-app:{dev_commit}\n".encode("utf-8")
+
+    # 2. Modifying a file inside apps/<app>/ invalidates reuse via assembly-digest check.
+    app_init = gen_root / "apps" / "demo-app" / "src" / "demo_app" / "__init__.py"
+    app_init.write_text('COMMIT = "tampered"\n', encoding="utf-8")
+    repaired_app = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert repaired_app["action"] == "promoted"
+    assert len(calls) == 6
+    gen_root = output / repaired_app["manifest"]["generation_dir"]
+    assert (gen_root / "apps" / "demo-app" / "src" / "demo_app" / "__init__.py").read_text(
+        encoding="utf-8",
+    ) == f'COMMIT = "{dev_commit}"\n'
+
+    # 3. Deleting source/ (or a project payload under source/) invalidates reuse and repairs.
+    shutil.rmtree(gen_root / "source")
+    repaired_source = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert repaired_source["action"] == "promoted"
+    assert len(calls) == 8
+    gen_root = output / repaired_source["manifest"]["generation_dir"]
+    assert (gen_root / "source" / "plugins" / "demo-app" / "src" / "demo_app" / "__init__.py").is_file()
 
 
-def test_promote_local_advancing_commit_atomically_replaces_output(
+def test_promote_local_advancing_commit_atomically_replaces_selector_and_prunes_old_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, dev1 = _make_repo(tmp_path)
@@ -303,6 +364,7 @@ def test_promote_local_advancing_commit_atomically_replaces_output(
     first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
     assert first["action"] == "promoted"
     assert first["manifest"]["source_commit"] == dev1
+    first_gen = first["manifest"]["generation_dir"]
 
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 3\n")
     dev2 = _commit(repo, "Advance dev commit")
@@ -310,46 +372,41 @@ def test_promote_local_advancing_commit_atomically_replaces_output(
     second = producer.promote_local(repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
     assert second["action"] == "promoted"
     assert second["manifest"]["source_commit"] == dev2
+    second_gen = second["manifest"]["generation_dir"]
+    assert second_gen != first_gen
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev2
-    leftovers = [
-        p.name for p in output.parent.iterdir()
-        if ".staging-" in p.name or ".previous-" in p.name
-    ]
-    assert leftovers == []
+    assert not (output / first_gen).exists()
+    assert [p.name for p in (output / "generations").iterdir()] == [Path(second_gen).name]
 
 
-def test_promote_local_rolls_back_previous_output_on_swap_failure(
+def test_promote_local_preserves_live_output_when_selector_replace_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, dev1 = _make_repo(tmp_path)
     _install_fake_pipeline(monkeypatch)
     output = tmp_path / "promoted"
 
-    producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    first_gen = Path(first["manifest"]["generation_dir"]).name
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 4\n")
-    dev2 = _commit(repo, "Second commit whose swap fails")
+    dev2 = _commit(repo, "Second commit whose selector flip fails")
 
-    monkeypatch.setattr(producer, "_try_linux_exchange", lambda _staged, _output: False)
-    real_rename = producer._rename_directory
-    rename_calls = 0
+    def fail_selector(_source: Path, _destination: Path) -> None:
+        assert output.is_dir()
+        assert (output / "promoted-footprint.json").is_file()
+        raise OSError("simulated selector failure")
 
-    def fail_on_staged_swap(source: Path, destination: Path, *, deadline: float | None) -> None:
-        nonlocal rename_calls
-        rename_calls += 1
-        if rename_calls == 2:
-            raise OSError("simulated swap failure")
-        real_rename(source, destination, deadline=deadline)
+    monkeypatch.setattr(producer, "_replace_selector", fail_selector)
 
-    monkeypatch.setattr(producer, "_rename_directory", fail_on_staged_swap)
-
-    with pytest.raises(OSError, match="simulated swap failure"):
+    with pytest.raises(OSError, match="simulated selector failure"):
         producer.promote_local(repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
 
-    # Previous valid promoted footprint must be restored intact and staging cleaned up.
+    # Output was never moved/deleted; previous promoted footprint remains live and unpublished staging is cleaned.
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev1
-    assert not any(".staging-" in p.name or ".previous-" in p.name for p in output.parent.iterdir())
+    assert [p.name for p in (output / "generations").iterdir()] == [first_gen]
+    assert not any(p.name.endswith(".tmp") for p in output.iterdir())
 
 
 def test_promote_local_preserves_existing_output_on_validation_failure(
@@ -358,7 +415,8 @@ def test_promote_local_preserves_existing_output_on_validation_failure(
     repo, _main_commit, dev1 = _make_repo(tmp_path)
     _install_fake_pipeline(monkeypatch)
     output = tmp_path / "promoted"
-    producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    first_gen = Path(first["manifest"]["generation_dir"]).name
 
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 5\n")
     dev2 = _commit(repo, "Commit with bad wheel digest")
@@ -369,7 +427,35 @@ def test_promote_local_preserves_existing_output_on_validation_failure(
 
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev1
-    assert not any(".staging-" in p.name for p in output.parent.iterdir())
+    assert [p.name for p in (output / "generations").iterdir()] == [first_gen]
+
+
+def test_windows_lock_waits_without_initializing_empty_lockfile(tmp_path: Path) -> None:
+    lock_path = tmp_path / ".promoted.promote.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    attempts = 0
+    seen_offsets: list[int] = []
+
+    def fake_locking(target_fd: int, mode: int, nbytes: int) -> None:
+        nonlocal attempts
+        assert target_fd == fd
+        assert nbytes == 1
+        seen_offsets.append(os.lseek(target_fd, 0, os.SEEK_CUR))
+        if mode == 2:
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError(errno.EACCES, "already locked by peer")
+
+    fake_msvcrt = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=fake_locking)
+    try:
+        producer._lock_windows_fd(fd, msvcrt_mod=fake_msvcrt, deadline=time.monotonic() + 10.0)
+        producer._unlock_windows_fd(fd, msvcrt_mod=fake_msvcrt)
+        assert os.fstat(fd).st_size == 0
+    finally:
+        os.close(fd)
+
+    assert attempts == 2
+    assert seen_offsets == [producer._WIN_LOCK_OFFSET] * 3
 
 
 def test_promote_local_refuses_unsafe_targets_and_invalid_inputs(
