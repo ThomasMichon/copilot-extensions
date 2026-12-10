@@ -47,7 +47,7 @@ import secrets
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from . import tracking
@@ -128,37 +128,207 @@ def identity_key_path() -> Path | None:
     return default_identity_key_path()
 
 
-def load_identity_key() -> bytes | None:
-    """Load the shared owner key from an explicit file or vault cache.
+def is_encrypted_identity_required() -> bool:
+    """True when strict encrypted PR attribution enforcement is configured."""
+    from . import identity_github
 
-    A nonempty explicit file override wins; otherwise a configured vault
-    source uses cache-only retrieval without unlocking. The same logical
-    key must serve every owner machine; this reader never creates one.
-    Configured source failures return None with sanitized diagnostics.
-    Without explicit sources, legacy shared-file discovery remains available.
+    return identity_github.require_encrypted_configured()
+
+
+def preflight_codename_encryption(
+    record: tracking.WorktreeRecord | None,
+    *,
+    effective_attribution: object,
+    source_attribution_configured: bool,
+    allow_missing_codename: bool = False,
+) -> str | None:
+    """Preflight strict encrypted attribution before any push/create side effects.
+
+    Returns an error string when strict encryption is enabled and codename-mode
+    publication cannot produce ``enc=``, or ``None`` when publication may proceed.
+    Explicit anonymous opt-out (``effective_attribution is False``) and raw
+    internal attribution (``True``) are unaffected.
     """
-    from .identity_vault import ARGV_ENV, load_cached_vault_key
-    from .identity_vault_settings import configured
+    if effective_attribution != "codename" or not is_encrypted_identity_required():
+        return None
+    if record is None:
+        return (
+            "Encrypted PR attribution is required, but no managed worktree record "
+            "is available."
+        )
+    from . import codename as codename_mod
+    from .providers import attribution as attr
 
-    if not os.environ.get(KEY_ENV_VAR) and (ARGV_ENV in os.environ or configured()):
-        return load_cached_vault_key()
+    if record.codename or not allow_missing_codename:
+        if not isinstance(record.codename, str) or not codename_mod.is_valid_handle(record.codename):
+            return (
+                "Encrypted PR attribution is required, but this worktree has no valid "
+                "publishable codename."
+            )
+        if not attr.may_publish_codename(
+            codename_source=record.codename_source,
+            source_attribution_configured=source_attribution_configured,
+        ):
+            return (
+                "Encrypted PR attribution is required, but this worktree's codename "
+                "provenance is not authorized for publication."
+            )
+    key = load_identity_key()
+    if key is None:
+        return (
+            "Encrypted PR attribution is required, but no shared identity key is available. "
+            "Run `agent-worktrees identity-github refresh` (or `identity-vault setup`)."
+        )
+    try:
+        _aesgcm(key).encrypt(b"\x00" * NONCE_BYTES, b"{}", None)
+    except Exception:
+        return (
+            "Encrypted PR attribution is required, but the encryption backend is unavailable."
+        )
+    return None
+
+
+def preflight_pr_encryption(
+    record: tracking.WorktreeRecord | None,
+    target_pr: tracking.PRRecord | None,
+    *,
+    live_attribution: object,
+    source_attribution_configured: bool,
+    allow_missing_codename: bool = False,
+) -> str | None:
+    """Preflight strict encrypted attribution using frozen PR policy when present."""
+    if target_pr is not None and target_pr.attribution_mode:
+        mode_map: dict[str, object] = {"codename": "codename", "true": True, "false": False}
+        effective = mode_map.get(target_pr.attribution_mode, False)
+        explicit = target_pr.attribution_explicit
+    else:
+        effective = live_attribution
+        explicit = source_attribution_configured
+    return preflight_codename_encryption(
+        record,
+        effective_attribution=effective,
+        source_attribution_configured=explicit,
+        allow_missing_codename=allow_missing_codename,
+    )
+
+
+_UNSET_TARGET = object()
+
+
+def preflight_create_encryption(
+    record: tracking.WorktreeRecord | None,
+    *,
+    new: bool,
+    branch: str | None,
+    live_attribution: object,
+    source_attribution_configured: bool,
+    target_pr: tracking.PRRecord | None | object = _UNSET_TARGET,
+) -> str | None:
+    """Resolve any live reused PR target and preflight its effective encryption policy."""
+    from . import tracking as _tracking
+
+    existing: tracking.PRRecord | None = None
+    if target_pr is not _UNSET_TARGET:
+        if isinstance(target_pr, _tracking.PRRecord) and not _tracking._pr_is_terminal(target_pr):
+            existing = target_pr
+    elif not new and record is not None:
+        if branch:
+            existing = next(
+                (p for p in record.prs if p.branch == branch and not _tracking._pr_is_terminal(p)),
+                None,
+            )
+            if (
+                existing is None
+                and record.pr is not None
+                and record.pr.branch == branch
+                and not _tracking._pr_is_terminal(record.pr)
+            ):
+                existing = record.pr
+        else:
+            cand = record.active_pr() or record.pr
+            if cand is not None and not _tracking._pr_is_terminal(cand):
+                existing = cand
+    # Only fresh/unopened PRs run initial-open codename backfill; already-numbered
+    # PRs update via refresh_source_attribution() and require a codename upfront.
+    allow_missing_codename = existing is None or existing.number is None
+    return preflight_pr_encryption(
+        record, existing,
+        live_attribution=live_attribution,
+        source_attribution_configured=source_attribution_configured,
+        allow_missing_codename=allow_missing_codename,
+    )
+
+
+def preflight_push_attribution(
+    worktree_id: str,
+    feature: str,
+    config: Any,
+    record: tracking.WorktreeRecord,
+    pushed_pr: tracking.PRRecord | None,
+) -> str | None:
+    """Validate branch leak policy and strict encrypted attribution before pushing."""
+    from .providers.attribution import BranchLeakError, validate_effective_head
+
+    prcfg = config.default_repo.pr
+    try:
+        validate_effective_head(
+            feature, worktree_id=worktree_id,
+            machine=(config.machine, record.machine, record.execution_machine),
+            source_attribution=prcfg.source_attribution,
+        )
+    except BranchLeakError as exc:
+        return str(exc)
+    return preflight_pr_encryption(
+        record, pushed_pr,
+        live_attribution=prcfg.source_attribution,
+        source_attribution_configured=prcfg.source_attribution_configured,
+    )
+
+
+def load_identity_keys() -> tuple[bytes, ...]:
+    """Load all usable shared owner keys (active key first, then prior keys).
+
+    Precedence:
+    1. Explicit ``AGENT_WORKTREES_IDENTITY_KEY`` file override (raw key or keyring JSON).
+    2. Configured private GitHub repo cache (``identity-github.json``); fails closed
+       rather than falling back to an unrelated source.
+    3. Configured vault cache (``identity-vault.json`` / ``AGENT_WORKTREES_IDENTITY_VAULT_ARGV``);
+       fails closed rather than falling back to an unrelated source.
+    4. Legacy OneDrive shared file discovery.
+    """
+    from . import identity_github
+    from .identity_vault import ARGV_ENV, load_cached_vault_key
+    from .identity_vault_settings import configured as vault_configured
+
+    explicit = os.environ.get(KEY_ENV_VAR)
+    if not explicit:
+        if identity_github.configured():
+            cached = identity_github.load_cached_github_keyring()
+            return identity_github.ordered_keys(*cached) if cached is not None else ()
+        if ARGV_ENV in os.environ or vault_configured():
+            key = load_cached_vault_key()
+            return (key,) if key is not None else ()
     path = identity_key_path()
     if path is None:
-        return None
+        return ()
     try:
         with path.open("rb") as stream:
-            encoded = stream.read(1025).strip()
-        if len(encoded) > 1024:
+            raw_bytes = stream.read(identity_github.MAX_REMOTE_BYTES + 1)
+        if len(raw_bytes) > identity_github.MAX_REMOTE_BYTES:
             raise ValueError("oversized key")
-        raw = base64.b64decode(encoded, validate=True)
-        if len(raw) != KEY_BYTES:
-            raise ValueError("wrong key length")
+        active_kid, keys = identity_github.parse_keyring_bytes(raw_bytes)
+        return identity_github.ordered_keys(active_kid, keys)
     except FileNotFoundError:
-        return None
-    except (OSError, ValueError, binascii.Error):
+        return ()
+    except (OSError, ValueError, binascii.Error, UnicodeError):
         log.warning("Encrypted PR attribution omitted: identity key is unreadable or invalid.")
-        return None
-    return raw
+        return ()
+
+
+def load_identity_key() -> bytes | None:
+    """Load the active shared owner key from the configured carrier or file."""
+    keys = load_identity_keys()
+    return keys[0] if keys else None
 
 
 def generate_identity_key(path: Path | None = None, *, force: bool = False) -> Path:
@@ -171,9 +341,15 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
     since overwriting silently would strand every marker already published
     under the old key (they would stop decrypting, with no warning).
     """
+    from . import identity_github
     from .identity_vault import ARGV_ENV
     from .identity_vault_settings import configured
 
+    if identity_github.configured():
+        raise IdentityMarkerError(
+            "GitHub-backed identity uses one shared private-repo keyring; "
+            "provision it with `agent-worktrees identity-github setup`, not a machine file"
+        )
     if ARGV_ENV in os.environ or configured():
         raise IdentityMarkerError(
             "vault-backed identity uses one shared owner key; provision it in the vault, "
@@ -211,13 +387,13 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
     return target
 
 
-def _aesgcm(key: bytes):
+def _aesgcm(key: bytes) -> Any:
     if os.name == "nt":
         from .identity_crypto_windows import WindowsAESGCM
 
         return WindowsAESGCM(key)
     try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
     except ImportError as exc:
         raise IdentityMarkerError(
             "the 'cryptography' package is required for the encrypted "
@@ -234,7 +410,7 @@ def build_identity_payload(
     head: str = "",
     project: str = "",
     origin: OriginIdentity | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Build the full-identity payload dict (operator-confirmed Piece 2
     scope: the raw marker's identity fields plus project and UTC timestamp,
     destined for encryption instead of plaintext exposure). Only
@@ -243,7 +419,7 @@ def build_identity_payload(
     matching :func:`agent_worktrees.providers.attribution.build_marker`'s own
     conditional-field convention.
     """
-    payload: dict = {
+    payload: dict[str, Any] = {
         "v": PAYLOAD_VERSION,
         "worktree_id": worktree_id,
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -261,52 +437,71 @@ def build_identity_payload(
     return payload
 
 
-def encrypt_identity_payload(payload: dict, key: bytes | None = None) -> str | None:
+def encrypt_identity_payload(
+    payload: dict[str, Any], key: bytes | None = None, *, require_key: bool = False,
+) -> str | None:
     """Encrypt *payload* (a JSON-serializable dict) under the resolved
     identity key (or the explicit candidate key); returns base64 of
     ``MAGIC || nonce || ciphertext+tag``. Explicit keys support a readiness
     probe before publishing new source configuration.
 
-    Returns ``None`` (never raises) when no key is configured or
-    ``cryptography`` is unavailable -- this sits on the PR-publish hot path
-    and must degrade to "omit this optional layer", exactly like a
-    codename-resolution failure already does for the ``root=`` field.
+    Returns ``None`` when no key is configured or ``cryptography`` is
+    unavailable unless *require_key* (or strict encrypted attribution
+    enforcement) is active, in which case :class:`IdentityMarkerError` is
+    raised to fail closed.
     """
-    key = key if key is not None else load_identity_key()
-    if key is None:
+    strict = require_key or (key is None and is_encrypted_identity_required())
+    resolved = key if key is not None else load_identity_key()
+    if resolved is None:
+        if strict:
+            raise IdentityMarkerError(
+                "Encrypted PR attribution is required, but no shared identity key is available. "
+                "Run `agent-worktrees identity-github refresh` (or `identity-vault setup`)."
+            )
         return None
     try:
         plaintext = json.dumps(
             payload, separators=(",", ":"), sort_keys=True
         ).encode("utf-8")
         nonce = secrets.token_bytes(NONCE_BYTES)
-        ciphertext = _aesgcm(key).encrypt(nonce, plaintext, None)
+        ciphertext = _aesgcm(resolved).encrypt(nonce, plaintext, None)
         return base64.b64encode(MARKER_MAGIC + nonce + ciphertext).decode("ascii")
-    except (IdentityMarkerError, TypeError, ValueError):
+    except (IdentityMarkerError, TypeError, ValueError) as exc:
+        if strict:
+            raise IdentityMarkerError("Encrypted PR attribution is required, but encryption failed.") from exc
         log.warning("Encrypted PR attribution omitted: identity encryption failed.")
         return None
 
 
-def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict:
+def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[str, Any]:
     """Reverse :func:`encrypt_identity_payload`.
 
-    This is the operator-invoked reverse-lookup path, so it RAISES
-    :class:`IdentityMarkerError` (never silently degrades) on a missing key,
-    malformed token, or a failed authentication tag (wrong key / tampered
-    data).
+    Tries the supplied *key* or every key in :func:`load_identity_keys` (active
+    key first, then historical rotated keys). Raises :class:`IdentityMarkerError`
+    on a missing key, malformed token, or failed authentication tag.
     """
+    invalid_tag: type[Exception]
     if os.name == "nt":
-        from .identity_crypto_windows import IdentityCryptoError as InvalidTag
+        from .identity_crypto_windows import IdentityCryptoError
+
+        invalid_tag = IdentityCryptoError
     else:
         try:
-            from cryptography.exceptions import InvalidTag
+            from cryptography.exceptions import InvalidTag as _CryptoInvalidTag  # type: ignore[import-not-found]
         except ImportError as exc:
             raise IdentityMarkerError("identity decoding requires the cryptography package") from exc
-    resolved_key = key if key is not None else load_identity_key()
-    if resolved_key is None:
+        invalid_tag = _CryptoInvalidTag
+    candidate_keys = (key,) if key is not None else load_identity_keys()
+    if not candidate_keys:
+        from . import identity_github
         from .identity_vault import ARGV_ENV
         from .identity_vault_settings import configured
 
+        if not os.environ.get(KEY_ENV_VAR) and identity_github.configured():
+            raise IdentityMarkerError(
+                "configured GitHub identity key unavailable -- run "
+                "`agent-worktrees identity-github refresh` to populate the local cache"
+            )
         if not os.environ.get(KEY_ENV_VAR) and (ARGV_ENV in os.environ or configured()):
             if ARGV_ENV not in os.environ:
                 raise IdentityMarkerError(
@@ -321,7 +516,7 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict:
             )
         raise IdentityMarkerError(
             "no identity key configured -- set "
-            f"{KEY_ENV_VAR} or place one at {identity_key_path()}"
+            f"{KEY_ENV_VAR}, configure `identity-github setup`, or place one at {identity_key_path()}"
         )
     try:
         if len(token_b64) > 16384:
@@ -335,8 +530,16 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict:
     if len(body) < NONCE_BYTES + 16:
         raise IdentityMarkerError("identity-marker token too short")
     nonce, ciphertext = body[:NONCE_BYTES], body[NONCE_BYTES:]
+    plaintext: bytes | None = None
+    for candidate in candidate_keys:
+        try:
+            plaintext = _aesgcm(candidate).decrypt(nonce, ciphertext, None)
+            break
+        except invalid_tag:
+            continue
+    if plaintext is None:
+        raise IdentityMarkerError("invalid identity payload, wrong key, or tampered data")
     try:
-        plaintext = _aesgcm(resolved_key).decrypt(nonce, ciphertext, None)
         payload = json.loads(plaintext.decode("utf-8"))
         if (
             not isinstance(payload, dict)
@@ -363,7 +566,7 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict:
         return payload
     except IdentityMarkerError:
         raise
-    except (InvalidTag, ValueError, UnicodeError, TypeError) as exc:
+    except (ValueError, UnicodeError, TypeError) as exc:
         raise IdentityMarkerError("invalid identity payload, wrong key, or tampered data") from exc
 
 

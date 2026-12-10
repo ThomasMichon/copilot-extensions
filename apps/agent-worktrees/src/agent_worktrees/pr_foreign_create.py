@@ -25,6 +25,8 @@ not a full tracked-PR record.
 """
 from __future__ import annotations
 
+from typing import Any
+
 from . import claim_history, config as cfg, obligations, pr_config, pr_ops, tracking
 from .codename import is_valid_handle
 from .providers import attribution as attr
@@ -55,7 +57,7 @@ def create_foreign_pr_from_branch(
     publication_labels: tuple[str, ...] = (),
     source_workspace: str | None = None,
     expected_head: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Open a PR on ``target_repo`` from ``from_branch`` (already pushed
     there by some other process) and claim it onto ``worktree_id``'s own
     ledger. Returns a result dict shaped like ``create_pr``'s own
@@ -100,6 +102,14 @@ def create_foreign_pr_from_branch(
         }
 
     repo_cfg = resolution.repo_config
+    if repo_cfg is None:
+        return {
+            "error": (
+                f"'{target_repo}' is not a registered repo this machine can "
+                "resolve a PR binding for"
+            ),
+            "repo": target_repo,
+        }
     prcfg = repo_cfg.pr
     if origin is not None:
         try:
@@ -154,25 +164,27 @@ def create_foreign_pr_from_branch(
         prcfg.source_attribution if attribution is None else attribution
     )
     if effective_attribution == "codename":
-        # Same provenance gate the local path's codename-mode branch
-        # applies (`attribution.may_publish_codename`): a codename from a
-        # CUSTOM wordlist only publishes when this repo has explicitly
-        # opted into source attribution (`source_attribution_configured`);
-        # the bare implicit default never does, closing exactly the
-        # custom-vocabulary-leak case that check exists to prevent. This
-        # lean no-checkout path never attempts a live codename BACKFILL on
-        # a missing/invalid codename (unlike the local path) -- it
-        # degrades to no marker rather than guessing or crashing.
-        if is_valid_handle(codename) and attr.may_publish_codename(
-            codename_source=(
-                getattr(pre_record, "codename_source", None) if pre_record else None
-            ),
+        from . import identity_marker
+
+        strict_err = identity_marker.preflight_codename_encryption(
+            pre_record,
+            effective_attribution=effective_attribution,
+            source_attribution_configured=prcfg.source_attribution_configured,
+            allow_missing_codename=False,
+        )
+        if strict_err:
+            return {"error": strict_err, "repo": target_repo}
+        if pre_record is not None and is_valid_handle(codename) and attr.may_publish_codename(
+            codename_source=getattr(pre_record, "codename_source", None),
             source_attribution_configured=prcfg.source_attribution_configured,
         ):
             from . import root_chain
-            marker = root_chain.build_codename_marker_with_root(
-                codename, pre_record, config,
-            )
+            try:
+                marker = root_chain.build_codename_marker_with_root(
+                    codename, pre_record, config,
+                )
+            except identity_marker.IdentityMarkerError as exc:
+                return {"error": str(exc), "repo": target_repo}
             full_body = attr.append_marker(body or "", marker)
         else:
             full_body = attr.strip_marker(body or "")
@@ -245,7 +257,7 @@ def create_foreign_pr_from_branch(
                     ),
                     "repo": target_repo,
                 }
-            if source_workspace:
+            if source_workspace and expected_head is not None:
                 from . import pr_foreign_checks
                 try:
                     evidence = pr_foreign_checks.qualify(
@@ -257,16 +269,16 @@ def create_foreign_pr_from_branch(
             creation_attempted = True
             pull = provider.create_pull(scope, token=token)
     except (providers.ProviderError, OSError) as e:
-        result = {"error": str(e), "repo": target_repo}
+        err_result: dict[str, Any] = {"error": str(e), "repo": target_repo}
         if creation_attempted:
-            result.update(
+            err_result.update(
                 publication_state="unknown", head=from_branch, base=base_branch,
                 recovery="Reconcile the existing source PR before retrying; do not force a new PR.",
             )
-        return result
+        return err_result
 
     normalized_state = _OPEN_STATE_ALIASES.get(pull.state, pull.state) or "open"
-    result: dict = {
+    result: dict[str, Any] = {
         "repo": target_repo,
         "url": pull.url,
         "number": pull.number,

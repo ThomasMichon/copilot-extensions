@@ -138,6 +138,14 @@ apply; never copy their procedures into this skill.
    converging between sessions. Only declare/install it when the operator
    confirms; a full setup pass is not implicit consent.
 
+7. **Check Windows Dev Drive placement for Copilot state (Windows only).**
+   Review any `storage_advisories` from `<agent-machines catalog argv[0]> doctor`.
+   When `COPILOT_HOME` or `COPILOT_CACHE_HOME` resides on a standard NTFS
+   volume instead of a Windows Dev Drive (ReFS), recommend creating or using a
+   Dev Drive and migrating both paths with operator confirmation (creating a
+   Dev Drive and changing user environment variables are human-gated system
+   changes).
+
 ## Human Gates
 
 Stop for explicit operator action or confirmation when required by the owning

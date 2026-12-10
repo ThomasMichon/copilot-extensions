@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 _NO_PROJECT_COMMANDS = {
+    "identity-github",
     "identity-vault",
     "dev-status",
     "dev-release",

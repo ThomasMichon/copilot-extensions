@@ -16,6 +16,7 @@ import uuid
 import copy
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from .watch_contract import Baseline, PRSnapshot, advance_baseline, compute_transitions
 from .watch_notification import ACKNOWLEDGED_NOTIFICATIONS, event_payload
@@ -46,20 +47,22 @@ class Subscriber:
 
     subscriber_id: str
     until: tuple[str, ...]
-    notify: dict
+    notify: dict[str, Any]
     baseline: Baseline | None = None
     deadline: float | None = None  # time.monotonic() epoch; None = no timeout
     registered_at: float = field(default_factory=time.monotonic)
     acknowledged: bool = False
     registration_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    pending: dict | None = None
+    pending: dict[str, Any] | None = None
     deadline_at: float | None = None
     continuous: bool = False
-    queued: dict | None = None
+    queued: dict[str, Any] | None = None
     terminal_observed: bool = False
     target_id: str = ""
     registered_revision: int = 0
     delivery_mode: str = "callback"
+    storage_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    callback_context: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,7 +72,7 @@ class FiredEvent:
     transitions: tuple[str, ...]
     snapshot: PRSnapshot | None
     timed_out: bool = False
-    frozen_payload: dict | None = None
+    frozen_payload: dict[str, Any] | None = None
 
 
 class WatchRegistry(RegistryState):
@@ -90,13 +93,14 @@ class WatchRegistry(RegistryState):
         subscriber_id: str,
         *,
         until: tuple[str, ...],
-        notify: dict,
+        notify: dict[str, Any],
         timeout: float | None = None,
         acknowledged: bool = False,
         continuous: bool = False,
         target_id: str = "",
         baseline: Baseline | None = None,
         delivery_mode: str = "callback",
+        callback_context: bool = False,
     ) -> Subscriber:
         """Add (or replace, same id) a subscriber. Returns the stored record."""
         if delivery_mode not in {"callback", "pull"} or (
@@ -112,6 +116,7 @@ class WatchRegistry(RegistryState):
             target_id=target_id,
             baseline=baseline,
             delivery_mode=delivery_mode,
+            callback_context=callback_context,
         )
         with self._lock:
             self._subscribers.setdefault(key, {})[subscriber_id] = sub
@@ -138,6 +143,14 @@ class WatchRegistry(RegistryState):
         with self._lock:
             return self._subscribers.get(key, {}).get(subscriber_id)
 
+    def storage_id_for(
+        self, repo: str, number: int, subscriber_id: str, worktrees_command: str = "",
+    ) -> str | None:
+        key = WatchKey(repo=repo, number=number, worktrees_command=worktrees_command)
+        with self._lock:
+            sub = self._subscribers.get(key, {}).get(subscriber_id)
+            return None if sub is None else sub.storage_id
+
     def admit_terminal(
         self, key: WatchKey, subscriber_id: str, snap: PRSnapshot,
     ) -> FiredEvent | None:
@@ -160,8 +173,8 @@ class WatchRegistry(RegistryState):
             return self._fire(FiredEvent(key, sub, transitions, snap), bucket)
 
     def restore_admission(
-        self, key: WatchKey, sub: Subscriber, pending: dict | None,
-        queued: dict | None, terminal_observed: bool,
+        self, key: WatchKey, sub: Subscriber, pending: dict[str, Any] | None,
+        queued: dict[str, Any] | None, terminal_observed: bool,
     ) -> None:
         with self._lock:
             if self._subscribers.get(key, {}).get(sub.subscriber_id) is sub:
@@ -201,7 +214,7 @@ class WatchRegistry(RegistryState):
                 for sub in self._subscribers.get(key, {}).values()
             )
 
-    def status(self) -> dict:
+    def status(self) -> dict[str, list[str]]:
         with self._lock:
             return {
                 str(key): sorted(bucket.keys()) for key, bucket in self._subscribers.items()
@@ -234,7 +247,7 @@ class WatchRegistry(RegistryState):
             )
         )
 
-    def _fire(self, event: FiredEvent, bucket: dict) -> FiredEvent:
+    def _fire(self, event: FiredEvent, bucket: dict[str, Subscriber]) -> FiredEvent:
         self._revision += 1
         sub = event.subscriber
         if sub.continuous and event.timed_out:
@@ -281,7 +294,7 @@ class WatchRegistry(RegistryState):
                     del self._subscribers[event.key]
                 self._revision += 1
 
-    def acknowledged_state(self, event: FiredEvent) -> list[dict]:
+    def acknowledged_state(self, event: FiredEvent) -> list[dict[str, Any]]:
         """Prepare the successor state without acknowledging anything in memory."""
         entries = self.snapshot_state()
         sub = event.subscriber

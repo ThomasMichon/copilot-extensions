@@ -116,6 +116,7 @@ def add_claims(row: dict[str, Any], record: Any, entries: list[dict[str, Any]], 
 def materialize(
     records: Iterable[WorktreeRecord], *, serialize: Callable[..., dict[str, Any]], observed_at: float, state_map: dict[str, Any],
     mux_map: dict[str, Any], session_ctx: Any, bare_orphan_wts: Any, bridge_live_wts: Any,
+    claim_records: dict[tuple[str, str, str], WorktreeRecord] | None = None,
 ) -> list[dict[str, Any]]:
     """Reuse engine semantics without admitting historical collections.
 
@@ -124,11 +125,12 @@ def materialize(
     """
     rows = []
     records = list(records)
-    claim_records: dict[tuple[str, str, str], WorktreeRecord] = {
-        (record.execution_machine, record.repo, record.worktree_id): record
-        for record in records
-        if hasattr(record, "machine") and hasattr(record, "repo")
-    }
+    if claim_records is None:
+        claim_records = {
+            (record.execution_machine, record.repo, record.worktree_id): record
+            for record in records
+            if hasattr(record, "machine") and hasattr(record, "repo")
+        }
     for record in records:
         wid = record.worktree_id
         row = serialize(

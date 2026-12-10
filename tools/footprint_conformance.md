@@ -16,13 +16,14 @@ reuses the existing owners rather than a parallel engine:
 The harness is a specialized multi-process integration suite. It is **never** a
 required check and never a promotion or publication prerequisite: required
 pull-request and promotion testing stay unit-only (CONTRIBUTING.md, "Test
-Portfolio Discipline"). `.github/workflows/footprint-conformance.yml` runs it
-in two non-blocking lanes:
+Portfolio Discipline"). `.github/workflows/footprint-conformance.yml` is
+currently manual `workflow_dispatch`-only (automatic `pull_request` and
+`schedule` triggers are disabled pending rearchitecture to avoid saturating the
+shared GitHub-hosted runner pool):
 
 | Lane | Trigger | Applications | Bytes under test |
 |------|---------|--------------|------------------|
-| T1a | `pull_request` to `dev`, path-filtered | those whose sources changed (at most 4; the rest are listed as truncated in the run summary) | the PR head, composed as a frozen candidate |
-| T1b | daily `schedule` and `workflow_dispatch` | the full roster (or the dispatched `apps`) | Main's exact promoted `apps/` bytes, or a dispatched `ref` |
+| T1 (manual) | `workflow_dispatch` | the full roster (or the dispatched `apps`) | Main's exact promoted `apps/` bytes, or a dispatched `ref` |
 
 `select` maps changed paths to applications through each
 `application-source.json` and the `apps/` projections. Changes only under shared

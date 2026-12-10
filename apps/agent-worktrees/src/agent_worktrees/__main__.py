@@ -5312,15 +5312,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease-seconds", type=int, default=_EXECUTION_LEG_RESERVATION_DEFAULT_SECONDS)
     p.add_argument("--json", action="store_true")
 
-    from . import attribution_prepare_cli
+    from . import attribution_prepare_cli, identity_github_cli, identity_vault_cli
     attribution_prepare_cli.add_parsers(sub)
-    from . import identity_vault_cli
+    identity_github_cli.add_parsers(sub)
     identity_vault_cli.add_parsers(sub)
     finalize_cli.add_parsers(sub)
     pr_state_cli.add_parsers(sub)
-
     status_cli.add_parsers(sub)
-
     status_bar_cli.add_parsers(sub)
     status_updater_cli.add_parsers(sub)
     status_monitor_cli.add_parsers(sub)
@@ -5495,6 +5493,7 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'anchor-check': ('maintenance_cli', 'cmd_anchor_check'),
     'attribution-audit': ('finalize_cli', 'cmd_attribution_audit'),
     'attribution-prepare': ('attribution_prepare_cli', 'cmd_attribution_prepare'),
+    'identity-github': ('identity_github_cli', 'cmd_identity_github'),
     'identity-vault': ('identity_vault_cli', 'cmd_identity_vault'),
     'backfill-sessions': ('maintenance_cli', 'cmd_backfill_sessions'),
     'bind-nudge': ('session_binding_cli', 'cmd_bind_nudge'),
@@ -6039,6 +6038,7 @@ def _load_full_command_surface() -> None:
         "pr-create": cmd_create_pr,  # pr-* family alias (also rewritten pre-argparse)
         "attribution-audit": cmd_attribution_audit,
         "attribution-prepare": __import__(f"{__package__}.attribution_prepare_cli", fromlist=["cmd_attribution_prepare"]).cmd_attribution_prepare,
+        "identity-github": __import__(f"{__package__}.identity_github_cli", fromlist=["cmd_identity_github"]).cmd_identity_github,
         "identity-vault": __import__(f"{__package__}.identity_vault_cli", fromlist=["cmd_identity_vault"]).cmd_identity_vault,
         "set-pr": cmd_set_pr,
         "pr-ready": cmd_pr_ready,

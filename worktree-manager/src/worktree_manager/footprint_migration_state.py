@@ -396,6 +396,18 @@ def walk(
                 yield rel, path
 
 
+def staged_apps(home: Path) -> list[dict[str, Any]]:
+    apps = suite_root(home) / "apps"
+    result: list[dict[str, Any]] = []
+    if apps.is_dir():
+        for entry in sorted(apps.iterdir()):
+            current = entry / "current-version"
+            if current.is_file():
+                version = current.read_text(encoding="utf-8", errors="replace").strip()
+                result.append({"app": entry.name, "currentVersion": version})
+    return result
+
+
 def read_journals(home: Path) -> list[dict[str, Any]]:
     """Every journal, oldest first; an unreadable journal raises rather than vanishing.
 
@@ -662,6 +674,21 @@ def _latest_applied(journals: list[dict[str, Any]]) -> dict[str, Any] | None:
     return applied[-1] if applied else None
 
 
+def _owed_journals(home: Path, *, forward: bool, current: str) -> list[dict[str, Any]]:
+    journals = [journal for journal in read_journals(home) if journal.get("migrationId") != current]
+    applied = _latest_applied(journals)
+    if applied is None:
+        return []
+    if forward:
+        return [
+            journal for journal in journals
+            if journal.get("direction") == "new-to-legacy"
+            and journal.get("revertsMigrationId") == applied.get("migrationId")
+            and journal.get("state") != "rolled-back"
+        ]
+    return [applied]
+
+
 def owed_starts(home: Path, *, forward: bool, current: str) -> list[str]:
     """Services an earlier kept failure left down, which the next switch owes a start.
 
@@ -669,21 +696,26 @@ def owed_starts(home: Path, *, forward: bool, current: str) -> list[str]:
     reads; a kept rollback names them in its own journal, which reverts that applied
     migration without rolling it back, and which the next apply reads.
     """
-    journals = [journal for journal in read_journals(home) if journal.get("migrationId") != current]
-    applied = _latest_applied(journals)
-    if applied is None:
-        return []
-    if forward:
-        owed = [
-            app for journal in journals
-            if journal.get("direction") == "new-to-legacy"
-            and journal.get("revertsMigrationId") == applied.get("migrationId")
-            and journal.get("state") != "rolled-back"
-            for app in journal.get("restart", ())
-        ]
-    else:
-        owed = list(applied.get("restart", ()))
+    owed = [
+        app for journal in _owed_journals(home, forward=forward, current=current)
+        for app in journal.get("restart", ())
+    ]
     return sorted({app for app in owed if isinstance(app, str)})
+
+
+def owed_start_options(home: Path, *, forward: bool, current: str) -> dict[str, tuple[str, ...]]:
+    """Persisted per-service lifecycle options (e.g. vault ``--configuration-root``)."""
+    result: dict[str, tuple[str, ...]] = {}
+    for journal in _owed_journals(home, forward=forward, current=current):
+        raw = journal.get("restartOptions")
+        if not isinstance(raw, dict):
+            continue
+        for app, opts in raw.items():
+            if isinstance(app, str) and isinstance(opts, list) and all(
+                isinstance(item, str) for item in opts
+            ):
+                result[app] = tuple(opts)
+    return result
 
 
 def _root_of(entry: dict[str, Any], side: str) -> Path:
