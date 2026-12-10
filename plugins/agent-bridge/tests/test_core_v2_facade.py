@@ -731,7 +731,13 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     )
 
     # Positional SpawnTarget + structured options are forwarded and serialized cleanly (Thread 9).
-    target = SpawnTarget(type="local", cwd="/ws/project", worktree_id="wt-1", project="demo")
+    target = SpawnTarget(
+        type="local",
+        cwd="/ws/project",
+        explicit_cwd=True,
+        worktree_id="wt-1",
+        project="demo",
+    )
     perm_cb = object()
     v2_view = await facade1.start_session(
         target,
@@ -1113,7 +1119,7 @@ async def test_drain_runs_legacy_even_when_v2_interrupt_raises(tmp_path: Path) -
 
         # Even though v2 interrupt raises, legacy.drain() STILL runs and the error propagates (Thread 19).
         with pytest.raises(RuntimeError, match="v2 interrupt boom"):
-            await facade.drain()
+            await facade.drain(timeout=0.05, poll=0.01)
         assert legacy.drain_calls == 1
         assert legacy.is_draining is True
         turn_gate.set()

@@ -107,6 +107,8 @@ class CoreV2SessionView:
         pid: int | None = None,
         event_log: EventLog | None = None,
         client: Any = None,
+        prompt_task: Any = None,
+        progress: dict[str, Any] | None = None,
     ) -> None:
         self.session_id = session_id
         self.name = name
@@ -136,7 +138,21 @@ class CoreV2SessionView:
         self.subscriber_count = 0
         self.event_log = event_log if event_log is not None else EventLog()
         self.client = client
+        self._prompt_task = prompt_task
+        self.progress: dict[str, Any] = dict(progress or {})
         self.engine_kind = "core_v2"
+
+    @property
+    def active_background_tasks(self) -> list[str]:
+        if self.client is not None:
+            tasks = getattr(self.client, "active_background_tasks", None)
+            if isinstance(tasks, list):
+                return list(tasks)
+        return []
+
+    @property
+    def has_active_background_tasks(self) -> bool:
+        return bool(self.active_background_tasks)
 
     @property
     def context_pct(self) -> float | None:
@@ -172,6 +188,8 @@ def build_session_view(
     client: Any = None,
     pid: int | None = None,
     pending_queue_count: int = 0,
+    prompt_task: Any = None,
+    progress: dict[str, Any] | None = None,
 ) -> CoreV2SessionView:
     """Build a ``CoreV2SessionView`` from durable record + optional live actor snapshot."""
     meta = record.metadata
@@ -214,6 +232,8 @@ def build_session_view(
         pid=pid,
         event_log=event_log,
         client=client,
+        prompt_task=prompt_task,
+        progress=progress,
     )
 
 
@@ -288,6 +308,18 @@ class SessionRegistryStore:
                 turn_index INTEGER NOT NULL,
                 created_at REAL NOT NULL,
                 PRIMARY KEY (session_id, dedup_key)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_turns (
+                session_id TEXT NOT NULL,
+                turn_index INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                dedup_key TEXT,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (session_id, turn_index)
             )
             """
         )
@@ -496,31 +528,99 @@ class SessionRegistryStore:
             ).fetchone()
             return int(row["cnt"]) if row is not None else 0
 
-    def pop_next_pending_prompt(self, session_id: str) -> dict[str, Any] | None:
+    def peek_next_pending_prompt(self, session_id: str) -> dict[str, Any] | None:
+        """Read the oldest queued prompt without deleting it."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, session_id, caller_id, prompt, dedup_key, created_at "
+                "FROM v2_pending_prompts WHERE session_id = ? ORDER BY id ASC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": int(row["id"]),
+                "session_id": str(row["session_id"]),
+                "caller_id": str(row["caller_id"]) if row["caller_id"] is not None else None,
+                "prompt": str(row["prompt"]),
+                "dedup_key": str(row["dedup_key"]) if row["dedup_key"] is not None else None,
+                "created_at": float(row["created_at"]),
+            }
+
+    def commit_pending_prompt_as_turn(
+        self,
+        session_id: str,
+        queue_id: int,
+        *,
+        prompt: str,
+        dedup_key: str | None = None,
+        payload_hash: str | None = None,
+    ) -> tuple[int, bool] | None:
+        """Atomically transfer a queued row into ``v2_turns`` and remove it from the queue.
+
+        Returns ``None`` if the queued row was already removed/cleared concurrently;
+        otherwise returns ``(turn_index, is_new)``.
+        """
+        now = time.time()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                queued_row = self._conn.execute(
+                    "SELECT id FROM v2_pending_prompts WHERE session_id = ? AND id = ?",
+                    (session_id, int(queue_id)),
+                ).fetchone()
+                if queued_row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                if dedup_key is not None:
+                    existing = self._conn.execute(
+                        "SELECT payload_hash, turn_index FROM v2_turn_keys "
+                        "WHERE session_id = ? AND dedup_key = ?",
+                        (session_id, dedup_key),
+                    ).fetchone()
+                    if existing is not None:
+                        if payload_hash is not None and str(existing["payload_hash"]) != payload_hash:
+                            raise OperationConflictError(
+                                scope=f"session:{session_id}",
+                                dedup_key=dedup_key,
+                                existing_kind="submit",
+                                requested_kind="submit",
+                            )
+                        self._conn.execute(
+                            "DELETE FROM v2_pending_prompts WHERE session_id = ? AND id = ?",
+                            (session_id, int(queue_id)),
+                        )
+                        self._conn.execute("COMMIT")
+                        return int(existing["turn_index"]), False
                 row = self._conn.execute(
-                    "SELECT id, session_id, caller_id, prompt, dedup_key, created_at "
-                    "FROM v2_pending_prompts WHERE session_id = ? ORDER BY id ASC LIMIT 1",
+                    "SELECT turn_count FROM v2_sessions WHERE session_id = ?",
                     (session_id,),
                 ).fetchone()
                 if row is None:
-                    self._conn.execute("COMMIT")
-                    return None
+                    raise KeyError(f"Session {session_id} not found")
+                turn_index = int(row["turn_count"] or 0)
                 self._conn.execute(
-                    "DELETE FROM v2_pending_prompts WHERE id = ?",
-                    (int(row["id"]),),
+                    "UPDATE v2_sessions SET turn_count = ?, updated_at = ? WHERE session_id = ?",
+                    (turn_index + 1, now, session_id),
+                )
+                self._conn.execute(
+                    "INSERT INTO v2_turns (session_id, turn_index, prompt, dedup_key, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (session_id, turn_index, prompt, dedup_key, now),
+                )
+                if dedup_key is not None:
+                    self._conn.execute(
+                        "INSERT INTO v2_turn_keys "
+                        "(session_id, dedup_key, payload_hash, turn_index, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (session_id, dedup_key, payload_hash or "", turn_index, now),
+                    )
+                self._conn.execute(
+                    "DELETE FROM v2_pending_prompts WHERE session_id = ? AND id = ?",
+                    (session_id, int(queue_id)),
                 )
                 self._conn.execute("COMMIT")
-                return {
-                    "id": int(row["id"]),
-                    "session_id": str(row["session_id"]),
-                    "caller_id": str(row["caller_id"]) if row["caller_id"] is not None else None,
-                    "prompt": str(row["prompt"]),
-                    "dedup_key": str(row["dedup_key"]) if row["dedup_key"] is not None else None,
-                    "created_at": float(row["created_at"]),
-                }
+                return turn_index, True
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")

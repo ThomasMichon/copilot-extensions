@@ -36,6 +36,9 @@ class AcpDriverConfig:
     on_acp_event: Callable[[str, dict[str, Any]], None] | None = None
     on_acp_session_id: Callable[[str], None] | None = None
     permission_callback: Any | None = None
+    auto_approve: bool = True
+    model_override: str | None = None
+    effort_override: str | None = None
     suppress_replay: bool = True
     initial_last_acked: int = 0
 
@@ -72,10 +75,20 @@ def _default_acp_client_factory(
     *,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
     permission_callback: Any | None = None,
+    auto_approve: bool = True,
+    model_override: str | None = None,
+    effort_override: str | None = None,
 ) -> Any:
     from agent_bridge.acp_client import AcpClient
 
-    return AcpClient(on_event=on_event, on_permission=permission_callback)
+    client = AcpClient(
+        on_event=on_event,
+        on_permission=permission_callback,
+        model_override=model_override,
+        effort_override=effort_override,
+    )
+    client.auto_approve = bool(auto_approve)
+    return client
 
 
 class AcpSessionDriver:
@@ -174,8 +187,8 @@ class AcpSessionDriver:
             except Exception:
                 log.debug("on_child_exit callback raised", exc_info=True)
 
-    async def connect(self) -> str:
-        """Initialize ACP streams and create/load the ACP conversation idempotently."""
+    async def connect(self, *, adopt: bool = False) -> str:
+        """Initialize ACP streams and create, load, or adopt the ACP conversation idempotently."""
         async with self._connect_lock:
             if self._closed:
                 raise RuntimeError("AcpSessionDriver is closed")
@@ -196,6 +209,9 @@ class AcpSessionDriver:
                 client = self._acp_client_factory(
                     on_event=self._config.on_acp_event,
                     permission_callback=self._config.permission_callback,
+                    auto_approve=self._config.auto_approve,
+                    model_override=self._config.model_override,
+                    effort_override=self._config.effort_override,
                 )
                 self._connecting_client = client
                 hello = getattr(self._connected.attachment, "hello", None)
@@ -217,12 +233,16 @@ class AcpSessionDriver:
                     else None
                 )
                 if self._acp_session_id is not None:
-                    await client.load_session(
-                        cwd=self._config.cwd,
-                        session_id=self._acp_session_id,
-                        suppress_replay=self._config.suppress_replay,
-                        mcp_servers=mcp_list,
-                    )
+                    adopt_fn = getattr(client, "adopt_session", None)
+                    if adopt and callable(adopt_fn):
+                        adopt_fn(self._acp_session_id)
+                    else:
+                        await client.load_session(
+                            cwd=self._config.cwd,
+                            session_id=self._acp_session_id,
+                            suppress_replay=self._config.suppress_replay,
+                            mcp_servers=mcp_list,
+                        )
                 else:
                     created_id = await client.new_session(
                         cwd=self._config.cwd,

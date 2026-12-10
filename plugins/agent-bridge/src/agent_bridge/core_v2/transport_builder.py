@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from collections.abc import Mapping
 from typing import Any
 
@@ -12,6 +13,47 @@ from .driver_transport import DriverRemoteVenueTransport
 from .local_driver_transport import LocalDriverVenueTransport
 from .session_view import deserialize_spawn_target
 from .transports import VenueCapabilities, VenueTransport
+
+_LEGACY_ONLY_START_KWARGS = frozenset({
+    "creation_session_id",
+    "creation_before_launch",
+    "worktree_writer",
+    "dispatch_origin",
+    "parity_fault",
+    "prepared_local_launch",
+    "acquisition_launch",
+})
+
+
+def supports_core_v2_target(
+    target: SpawnTarget | None,
+    *,
+    extra_kwargs: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return whether ``target`` and launch kwargs are supported natively by ``core_v2``.
+
+    Unsupported shapes (``remote-acp`` peer links, elevated subdaemons,
+    unresolved project/worktree targets requiring ``uses_worktree_owner``, and
+    retained workspace-creation/parity callbacks) delegate to the legacy
+    ``SessionManager`` instead of silently changing execution venue.
+    """
+    if extra_kwargs:
+        for key in _LEGACY_ONLY_START_KWARGS:
+            if extra_kwargs.get(key) is not None:
+                return False
+    if target is None:
+        return True
+    if target.type == "remote-acp" or target.elevated:
+        return False
+    if target.uses_worktree_owner:
+        return False
+    if target.type == "ssh" and not target.host:
+        return False
+    if isinstance(target.codespace, dict) and target.codespace.get("name"):
+        return True
+    if isinstance(target.container, dict) and target.container.get("name"):
+        return isinstance(target.container.get("ssh"), dict)
+    return target.type in {"local", "command", "ssh"}
 
 
 def _merged_env(target: SpawnTarget, metadata: Mapping[str, Any]) -> dict[str, str]:
@@ -23,18 +65,49 @@ def _merged_env(target: SpawnTarget, metadata: Mapping[str, Any]) -> dict[str, s
     return merged
 
 
-def _merged_child_argv(target: SpawnTarget, metadata: Mapping[str, Any]) -> list[str]:
+def _extra_copilot_args(target: SpawnTarget, metadata: Mapping[str, Any]) -> list[str]:
+    extra: list[str] = list(target.copilot_args)
+    raw_extra = metadata.get("copilot_args")
+    if isinstance(raw_extra, list):
+        extra.extend(str(item) for item in raw_extra)
+    return extra
+
+
+def _parse_guest_acp_command(raw_cmd: Any) -> list[str] | None:
+    if isinstance(raw_cmd, list) and raw_cmd:
+        return [str(item) for item in raw_cmd]
+    if isinstance(raw_cmd, str) and raw_cmd.strip():
+        return shlex.split(raw_cmd)
+    return None
+
+
+def _remote_guest_argv(
+    target: SpawnTarget,
+    metadata: Mapping[str, Any],
+    *,
+    provider_meta: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Build guest-side argv without using bridge-side ``spawn_command`` wrappers."""
+    guest_cmd = _parse_guest_acp_command(
+        provider_meta.get("acp_command") if provider_meta is not None else None
+    )
+    if guest_cmd is not None:
+        base = guest_cmd
+    elif target.copilot_path:
+        base = [str(target.copilot_path), "--acp"]
+    else:
+        base = ["copilot", "--acp"]
+    return [*base, *_extra_copilot_args(target, metadata)]
+
+
+def _local_child_argv(target: SpawnTarget, metadata: Mapping[str, Any]) -> list[str]:
     if target.spawn_command:
         base = [str(item) for item in target.spawn_command]
     elif target.copilot_path:
         base = [str(target.copilot_path), "--acp"]
     else:
         base = ["copilot", "--acp"]
-    extra: list[str] = list(target.copilot_args)
-    raw_extra = metadata.get("copilot_args")
-    if isinstance(raw_extra, list):
-        extra.extend(str(item) for item in raw_extra)
-    return [*base, *extra]
+    return [*base, *_extra_copilot_args(target, metadata)]
 
 
 def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> VenueTransport:
@@ -46,7 +119,11 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
     """
     fallback_cwd = str(metadata.get("cwd") or os.getcwd())
     target = deserialize_spawn_target(metadata.get("target"), fallback_cwd)
-    child_argv = _merged_child_argv(target, metadata)
+    if not supports_core_v2_target(target):
+        raise ValueError(
+            f"Unsupported core_v2 target shape (type={target.type!r}, "
+            f"elevated={target.elevated!r}, uses_worktree_owner={target.uses_worktree_owner!r})"
+        )
     merged_env = _merged_env(target, metadata)
 
     if isinstance(target.codespace, dict) and target.codespace.get("name"):
@@ -58,8 +135,9 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         return DriverRemoteVenueTransport(
             remote,
             venue_id=f"codespace:{cs_name}",
-            child_argv=child_argv,
+            child_argv=_remote_guest_argv(target, metadata, provider_meta=target.codespace),
             cwd=target.cwd,
+            base_env=merged_env or None,
             capabilities=VenueCapabilities(
                 allow_passive_probe=True,
                 allow_wake_on_reconcile=False,
@@ -83,8 +161,9 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         return DriverRemoteVenueTransport(
             remote_c,
             venue_id=f"container:{c_name}",
-            child_argv=child_argv,
+            child_argv=_remote_guest_argv(target, metadata, provider_meta=target.container),
             cwd=target.cwd,
+            base_env=merged_env or None,
             capabilities=VenueCapabilities(
                 allow_passive_probe=True,
                 allow_wake_on_reconcile=True,
@@ -98,8 +177,9 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         return DriverRemoteVenueTransport(
             remote_ssh,
             venue_id=f"ssh:{target.host}",
-            child_argv=child_argv,
+            child_argv=_remote_guest_argv(target, metadata),
             cwd=target.cwd,
+            base_env=merged_env or None,
             capabilities=VenueCapabilities(
                 allow_passive_probe=True,
                 allow_wake_on_reconcile=True,
@@ -107,7 +187,7 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         )
 
     return LocalDriverVenueTransport(
-        child_argv=child_argv,
+        child_argv=_local_child_argv(target, metadata),
         venue_id="local",
         cwd=target.cwd,
         base_env=merged_env or None,

@@ -359,6 +359,7 @@ class DriverRemoteVenueTransport:
         policy_context: str | None = None,
         remote_dir: str | None = None,
         login_shell: str | None = None,
+        base_env: Mapping[str, str] | None = None,
         capabilities: VenueCapabilities | None = None,
         bundle_builder: BundleBuilder | None = None,
         forward_factory: ForwardFactory | None = None,
@@ -378,6 +379,8 @@ class DriverRemoteVenueTransport:
         self._cwd = cwd
         self._policy_context = policy_context
         self._remote_dir = remote_dir.rstrip("/") if remote_dir else None
+        self._base_env: dict[str, str] = dict(base_env or {})
+        _validate_env_overrides(self._base_env or None)
         raw_shell = (
             login_shell
             if login_shell is not None
@@ -839,7 +842,12 @@ class DriverRemoteVenueTransport:
             stdin = far_side_v2.launch_input(secret_hex)
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid launch secret: {exc.code}") from None
-        _validate_env_overrides(env)
+        merged_env: dict[str, str] | None = (
+            {**self._base_env, **(dict(env) if env else {})}
+            if (self._base_env or env)
+            else None
+        )
+        _validate_env_overrides(merged_env)
 
         bundle = await self._ensure_bundle()
         try:
@@ -872,7 +880,7 @@ class DriverRemoteVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
 
-        env_cmd = _prefix_posix_env(raw_launch_cmd, env)
+        env_cmd = _prefix_posix_env(raw_launch_cmd, merged_env)
         launch_cmd = (
             wrap_login_shell(env_cmd, shell=self._login_shell)
             if self._login_shell is not None
