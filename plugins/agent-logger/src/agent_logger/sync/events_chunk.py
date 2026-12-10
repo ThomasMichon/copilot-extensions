@@ -262,7 +262,6 @@ def chunk_session(
     # ------------------------------------------------------------------
     # Pass 1: bounded-memory streaming scan + exact sequential packing check
     # ------------------------------------------------------------------
-    sha_before = hashlib.sha256()
     new_history_lines = 0
     new_history_bytes = 0
 
@@ -420,7 +419,6 @@ def chunk_session(
             if idx >= prefix_lines:
                 new_history_lines += 1
                 new_history_bytes += raw_len
-                sha_before.update(raw)
                 if packing_error is None:
                     seg_overhead = (
                         (probe_link_len + len(seg_checkpoint_start_bytes))
@@ -657,6 +655,19 @@ def chunk_session(
                 result.reason = "events.jsonl changed before acquiring session ownership"
                 return result
 
+            if verify:
+                # Capture the full reader-visible history (including existing
+                # predecessors) through journal_chain.iter_session_history before
+                # mutating, so post-commit verification proves reader parity.
+                chain_sha_before = hashlib.sha256()
+                chain_lines_before = 0
+                for hline in journal_chain.iter_session_history(resolved_dir):
+                    chain_sha_before.update(hline.encode("utf-8"))
+                    chain_lines_before += 1
+            else:
+                chain_sha_before = None
+                chain_lines_before = 0
+
             if backup_root is not None:
                 try:
                     result.backup = create_events_backup(
@@ -768,33 +779,38 @@ def chunk_session(
 
             # Conservatively mark publication attempted BEFORE os.replace so even
             # an interrupt arriving immediately after the rename completes never
-            # deletes archived segments referenced by the new head.
+            # deletes archived segments referenced by the new head. If the rename
+            # itself raises OSError and head_tmp still exists, publication did not
+            # occur, so clear head_published to let cleanup remove moved_segments.
             head_published = True
-            os.replace(head_tmp, events_path)
+            try:
+                os.replace(head_tmp, events_path)
+            except OSError:
+                if head_tmp.exists():
+                    head_published = False
+                raise
 
             result.segments = [info for _, _, info in committed_segments]
             result.final_bytes = head_bytes
             result.new_head_lines = 1 + head_replay_count + (1 if prepend_start else 0)
 
-            # Verify conservation while still holding exclusive session ownership.
+            # Verify conservation end-to-end through journal_chain.iter_session_history
+            # while still holding exclusive session ownership.
             if verify:
-                sha_after = hashlib.sha256()
-                count_after = 0
-                for _, seg_final_path, info in committed_segments:
-                    skip = 2 if info.previous_file is not None else 0
-                    with open(seg_final_path, "rb") as sfh:
-                        for i, raw in enumerate(sfh):
-                            if i < skip:
-                                continue
-                            sha_after.update(raw)
-                            count_after += 1
+                assert chain_sha_before is not None
+                chain_sha_after = hashlib.sha256()
+                chain_lines_after = 0
+                for hline in journal_chain.iter_session_history(resolved_dir):
+                    chain_sha_after.update(hline.encode("utf-8"))
+                    chain_lines_after += 1
                 result.verified_conservation = (
-                    sha_after.hexdigest() == sha_before.hexdigest()
-                    and count_after == new_history_lines
+                    chain_sha_after.hexdigest() == chain_sha_before.hexdigest()
+                    and chain_lines_after == chain_lines_before
                 )
                 if not result.verified_conservation:
                     result.reason = (
-                        f"conservation mismatch: lines {count_after} vs {new_history_lines}"
+                        f"conservation mismatch via journal_chain: lines "
+                        f"{chain_lines_after} vs {chain_lines_before}"
                     )
                     return result
     except SessionOwnershipError as exc:

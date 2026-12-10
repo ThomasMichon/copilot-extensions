@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger import journal_chain
-from agent_logger.sync.events_chunk_schema import utc_now_iso
+from agent_logger.sync.events_chunk_schema import parse_existing_prefix, utc_now_iso
 from agent_logger.sync.events_prune import session_is_idle
 from agent_logger.sync.events_rotate import _INUSE_RE, _hold_in_use, _pid_alive
 from agent_logger.sync.provenance import is_link_or_reparse
@@ -545,6 +545,16 @@ def restore_events_backup(
 
             if written != expected_bytes or sha.hexdigest() != expected_sha:
                 result.reason = "restored events.jsonl failed SHA-256 verification"
+                return result
+
+            # Confirm the extracted head's actual journal_link predecessor matches
+            # the manifest so a mismatched manifest can never delete live predecessors.
+            extracted_prev, _ = parse_existing_prefix(tmp_events)
+            if extracted_prev != head_prev:
+                result.reason = (
+                    f"extracted head predecessor {extracted_prev!r} does not match "
+                    f"manifest head_previous_file {head_prev!r}"
+                )
                 return result
 
             # Predecessor validation already ran above while holding exclusive

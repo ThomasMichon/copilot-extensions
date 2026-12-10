@@ -827,3 +827,61 @@ def test_post_swap_interrupt_preserves_segments_and_reused_predecessor_rejected(
             assert stat.S_IMODE(seg.stat().st_mode) == 0o600
     assert "".join(journal_chain.iter_session_history(sdir2)).encode("utf-8") == original_bytes
     assert list(sdir2.glob("inuse.*")) == []
+
+
+def test_failed_head_rename_cleans_moved_segments_and_manifest_mismatch_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-rename-fail"
+    raw_lines, _ = _sample_history(sid, filler_count=10)
+    original_bytes = b"".join(raw_lines)
+    sdir = _make_session(state, sid, raw_lines)
+
+    # 1. Ordinary OSError on os.replace(head_tmp, events.jsonl) while head_tmp still exists
+    #    must clean up moved_segments so a retry succeeds cleanly.
+    orig_replace = os.replace
+
+    def _fail_head_replace(src: Any, dst: Any) -> None:
+        if Path(dst) == sdir / "events.jsonl":
+            raise PermissionError("simulated sharing violation")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_head_replace)
+    failed = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=None
+    )
+    monkeypatch.setattr(os, "replace", orig_replace)
+    assert failed.status == "failed"
+    assert "sharing violation" in failed.reason
+    assert list(sdir.glob("events.*.jsonl")) == []
+    assert (sdir / "events.jsonl").read_bytes() == original_bytes
+
+    # Retry succeeds now that no orphaned segments were left behind.
+    ok = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert ok.status == "chunked" and ok.verified_conservation
+
+    # 2. Backup with valid SHA-256 but inconsistent manifest (head_previous_file=None while
+    #    extracted head actually links to events.N.jsonl) must be rejected before swap/delete.
+    with open(sdir / "events.jsonl", "ab") as fh:
+        fh.write(_ev("user.message", {"content": "turn 2"}))
+    ok2 = chunk_session(
+        sdir, threshold_bytes=100, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert ok2.status == "chunked" and ok2.backup is not None
+    inconsistent_zip = tmp_path / "inconsistent.zip"
+    with zipfile.ZipFile(ok2.backup.path, "r") as zin, zipfile.ZipFile(inconsistent_zip, "w") as zout:
+        manifest = json.loads(zin.read("backup-manifest.json").decode("utf-8"))
+        manifest["head_previous_file"] = None
+        manifest["predecessor_digests"] = None
+        zout.writestr("backup-manifest.json", json.dumps(manifest))
+        zout.writestr("events.jsonl", zin.read("events.jsonl"))
+
+    segs_before = sorted(p.name for p in sdir.glob("events.*.jsonl"))
+    bad_restore = restore_events_backup(inconsistent_zip, sdir)
+    assert bad_restore.status == "failed"
+    assert "does not match manifest head_previous_file" in bad_restore.reason
+    assert sorted(p.name for p in sdir.glob("events.*.jsonl")) == segs_before
