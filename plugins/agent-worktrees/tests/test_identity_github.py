@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -32,8 +33,8 @@ class _FakeGitHubServer:
 
     def __call__(
         self, host: str, endpoint: str, *, env: dict[str, str],
-        method: str = "GET", payload: dict | None = None,
-    ) -> tuple[int, dict | None]:
+        method: str = "GET", payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
         self.calls.append((method, endpoint))
         if endpoint == f"repos/{self.full_name}" and method == "GET":
             return 200, {"private": self.private, "full_name": self.full_name}
@@ -78,7 +79,7 @@ def isolated_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return install_root
 
 
-def test_validation_rejects_invalid_repo_path_and_host():
+def test_validation_rejects_invalid_repo_path_and_host() -> None:
     with pytest.raises(ValueError):
         gh_id.validate_repo("../escape")
     with pytest.raises(ValueError):
@@ -91,7 +92,9 @@ def test_validation_rejects_invalid_repo_path_and_host():
         gh_id.validate_host("https://github.com")
 
 
-def test_verify_private_repo_refuses_public_repository(isolated_install, monkeypatch):
+def test_verify_private_repo_refuses_public_repository(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _FakeGitHubServer(private=False, full_name="octo/public-repo")
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
     with pytest.raises(gh_id.IdentityGitHubError, match="not private"):
@@ -99,8 +102,8 @@ def test_verify_private_repo_refuses_public_repository(isolated_install, monkeyp
 
 
 def test_setup_requires_explicit_first_owner_confirmation_and_creates_once(
-    isolated_install, monkeypatch,
-):
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
 
@@ -141,7 +144,9 @@ def test_setup_requires_explicit_first_owner_confirmation_and_creates_once(
     assert reused["active_kid"] == created["active_kid"]
 
 
-def test_key_rotation_preserves_old_token_decryption(isolated_install, monkeypatch):
+def test_key_rotation_preserves_old_token_decryption(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
     first = gh_id.setup_github_identity(
@@ -168,8 +173,8 @@ def test_key_rotation_preserves_old_token_decryption(isolated_install, monkeypat
 
 
 def test_configured_github_source_fails_closed_without_onedrive_fallback(
-    isolated_install, tmp_path, monkeypatch,
-):
+    isolated_install: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
     gh_id.setup_github_identity(
@@ -191,7 +196,9 @@ def test_configured_github_source_fails_closed_without_onedrive_fallback(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits test")
-def test_posix_cache_rejects_world_readable_permissions(isolated_install, monkeypatch):
+def test_posix_cache_rejects_world_readable_permissions(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
     gh_id.setup_github_identity(
@@ -202,8 +209,8 @@ def test_posix_cache_rejects_world_readable_permissions(isolated_install, monkey
 
 
 def test_require_encrypted_enforcement_blocks_silent_omission(
-    isolated_install, monkeypatch,
-):
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
     gh_id.setup_github_identity(
@@ -241,7 +248,9 @@ def test_require_encrypted_enforcement_blocks_silent_omission(
     assert "enc=" in marker
 
 
-def test_concurrent_initialize_422_and_legacy_raw_key_parsing(isolated_install, monkeypatch):
+def test_concurrent_initialize_422_and_legacy_raw_key_parsing(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
     fake.force_422 = True
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
@@ -256,14 +265,18 @@ def test_concurrent_initialize_422_and_legacy_raw_key_parsing(isolated_install, 
     assert parsed == {"legacy": raw_key}
 
 
-def test_env_require_encrypted_fails_closed_without_any_key(isolated_install, monkeypatch):
+def test_env_require_encrypted_fails_closed_without_any_key(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
     payload = identity_marker.build_identity_payload(worktree_id="wt-env-1", machine="host-a")
     with pytest.raises(identity_marker.IdentityMarkerError, match="Encrypted PR attribution is required"):
         identity_marker.encrypt_identity_payload(payload)
 
 
-def test_cli_setup_status_verify_decode_roundtrip(isolated_install, monkeypatch, capsys):
+def test_cli_setup_status_verify_decode_roundtrip(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
     monkeypatch.setattr(gh_id, "_gh_api_json", fake)
 

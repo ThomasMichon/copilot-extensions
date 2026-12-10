@@ -87,7 +87,7 @@ def _regenerate_lazy_dispatch_table() -> dict[str, tuple[str, str]]:
 
 
 @pytest.mark.guard
-def test_lazy_dispatch_table_matches_regenerated_scan():
+def test_lazy_dispatch_table_matches_regenerated_scan() -> None:
     """_LAZY_DISPATCH_TABLE must not silently drift from the real registrations.
 
     Marked ``guard``: cheap and deterministic (pure argparse introspection,
@@ -110,20 +110,25 @@ def test_lazy_dispatch_table_matches_regenerated_scan():
     assert regenerated == m._LAZY_DISPATCH_TABLE
 
 
-def test_fast_tracked_command_never_calls_build_parser(monkeypatch):
+def test_fast_tracked_command_never_calls_build_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     """The whole point of the fast path: never build the ~110-entry tree."""
     monkeypatch.delenv("WORKTREE_PROJECT", raising=False)
     monkeypatch.setattr(m, "_anchor_for_project", lambda name: None)
-    calls = []
+    calls: list[int] = []
     real_build_parser = m.build_parser
 
-    def _spy():
+    def _spy() -> object:
         calls.append(1)
         return real_build_parser()
 
     monkeypatch.setattr(m, "build_parser", _spy)
-    handler_calls = []
-    monkeypatch.setitem(m.COMMAND_MAP, "status", lambda args: handler_calls.append(1) or 0)
+    handler_calls: list[int] = []
+
+    def _fake_handler(args: object) -> int:
+        handler_calls.append(1)
+        return 0
+
+    monkeypatch.setitem(m.COMMAND_MAP, "status", _fake_handler)
 
     rc = m.main(["--project", "demo", "status", "--json"])
 
@@ -132,22 +137,27 @@ def test_fast_tracked_command_never_calls_build_parser(monkeypatch):
     assert calls == [], "a fast-tracked command must not call build_parser()"
 
 
-def test_non_fast_tracked_command_still_calls_build_parser(monkeypatch):
+def test_non_fast_tracked_command_still_calls_build_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     """A command NOT in _LAZY_DISPATCH_TABLE still uses the full, safe path."""
     assert "resolve" not in m._LAZY_DISPATCH_TABLE  # __main__-native handler
 
     monkeypatch.delenv("WORKTREE_PROJECT", raising=False)
     monkeypatch.setattr(m, "_anchor_for_project", lambda name: None)
-    calls = []
+    calls: list[int] = []
     real_build_parser = m.build_parser
 
-    def _spy():
+    def _spy() -> object:
         calls.append(1)
         return real_build_parser()
 
     monkeypatch.setattr(m, "build_parser", _spy)
-    handler_calls = []
-    monkeypatch.setitem(m.COMMAND_MAP, "resolve", lambda args: handler_calls.append(1) or 0)
+    handler_calls: list[int] = []
+
+    def _fake_handler(args: object) -> int:
+        handler_calls.append(1)
+        return 0
+
+    monkeypatch.setitem(m.COMMAND_MAP, "resolve", _fake_handler)
 
     rc = m.main(["--project", "demo", "resolve", "--dry-run"])
 
@@ -160,7 +170,9 @@ def test_non_fast_tracked_command_still_calls_build_parser(monkeypatch):
     "get", "status", "list", "history-digest", "launch-attempts", "prepare-plugin-payloads",
     "trust-repository-configuration",
 ])
-def test_fast_path_help_matches_full_parser_help(command, capsys):
+def test_fast_path_help_matches_full_parser_help(
+    command: str, capsys: pytest.CaptureFixture[str],
+) -> None:
     """A fast-tracked subcommand's own --help text must be byte-identical
     whether produced via the minimal single-command parser or the full
     ~110-entry build_parser() tree -- argparse subparsers are independent, so
@@ -180,7 +192,7 @@ def test_fast_path_help_matches_full_parser_help(command, capsys):
 
 
 @pytest.mark.guard
-def test_cluster_free_modules_matches_regenerated_scan():
+def test_cluster_free_modules_matches_regenerated_scan() -> None:
     """`_CLUSTER_FREE_MODULES` must not silently drift from the real
     `_core()` call-shapes in every dispatch-table module.
 
@@ -203,16 +215,18 @@ def test_cluster_free_modules_matches_regenerated_scan():
     """
     candidates = frozenset(modname for modname, _ in m._LAZY_DISPATCH_TABLE.values())
     regenerated = _core_cluster_scan.compute_cluster_free_modules(candidates)
-    assert regenerated == m._CLUSTER_FREE_MODULES
+    assert regenerated == getattr(m, "_CLUSTER_FREE_MODULES")
 
 
 @pytest.mark.parametrize("command", ["status", "claims", "reclaim"])
-def test_cluster_free_command_skips_cluster_load(command, monkeypatch):
+def test_cluster_free_command_skips_cluster_load(
+    command: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A `_CLUSTER_FREE_MODULES` command must genuinely never trigger
     `_ensure_cluster_loaded()` -- the actual mechanism Phase 1b adds, not
     just the classification `_CLUSTER_FREE_MODULES` itself lists."""
     module_name, _ = m._LAZY_DISPATCH_TABLE[command]
-    assert module_name in m._CLUSTER_FREE_MODULES
+    assert module_name in getattr(m, "_CLUSTER_FREE_MODULES")
 
     calls = []
     monkeypatch.setattr(m, "_ensure_cluster_loaded", lambda: calls.append(1))
@@ -245,7 +259,8 @@ def _deferred_only_global_names() -> frozenset[str]:
     func_start = func_end = -1
     for node in ast.walk(main_tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_load_full_command_surface":
-            func_start, func_end = node.lineno, node.end_lineno
+            func_start = node.lineno
+            func_end = node.end_lineno or node.lineno
     _cheap, heavy_owned, heavy_native = _core_cluster_scan.classify_main_names(main_tree, func_start, func_end)
     return frozenset(heavy_owned.keys()) | frozenset(heavy_native)
 
@@ -264,9 +279,12 @@ def _deferred_only_global_names() -> frozenset[str]:
     ],
 )
 def test_metadata_handlers_run_without_full_cluster(
-    argv, expected, tmp_path, monkeypatch, capfd,
-):
+    argv: list[str], expected: int, tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     import json
+    from pathlib import Path
+    assert isinstance(tmp_path, Path)
 
     from agent_worktrees import config as cfg
 
@@ -305,7 +323,10 @@ def test_metadata_handlers_run_without_full_cluster(
     assert not m._CLUSTER_LOADED
 
 
-def test_launch_update_bootstrap_handler_runs_without_full_cluster(monkeypatch, capsys):
+def test_launch_update_bootstrap_handler_runs_without_full_cluster(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from typing import Any
     from agent_worktrees import update_cli, update_driver_json_cli
 
     for name in _deferred_only_global_names():
@@ -317,9 +338,9 @@ def test_launch_update_bootstrap_handler_runs_without_full_cluster(monkeypatch, 
         lambda: pytest.fail("launch-update handler loaded the full CLI cluster"),
     )
     monkeypatch.setattr(update_cli, "plan_pre_launch", lambda: {"action": "none"})
-    requests = []
+    requests: list[tuple[Any, Any]] = []
 
-    def submit(kind, flags, args, execute):
+    def submit(kind: Any, flags: Any, args: Any, execute: Any) -> Any:
         requests.append((kind, flags))
         return execute(args)
 
@@ -359,7 +380,10 @@ def test_launch_update_bootstrap_handler_runs_without_full_cluster(monkeypatch, 
         ("picker-reconcile-local", ["picker-reconcile-local", "--json"]),
     ],
 )
-def test_cluster_free_command_handler_body_runs_without_cluster(command, argv, monkeypatch, capsys):
+def test_cluster_free_command_handler_body_runs_without_cluster(
+    command: str, argv: list[str], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Actually RUN each cluster-free command's real handler (not just
     `--help`, which only builds/prints the parser and never executes the
     handler body at all -- Copilot review correctly flagged that the
@@ -386,7 +410,7 @@ def test_cluster_free_command_handler_body_runs_without_cluster(command, argv, m
     and that the cluster never loads.
     """
     module_name, _ = m._LAZY_DISPATCH_TABLE[command]
-    assert module_name in m._CLUSTER_FREE_MODULES
+    assert module_name in getattr(m, "_CLUSTER_FREE_MODULES")
 
     # Force a genuinely fresh "never loaded" state: strip every deferred-only
     # global an earlier test's real _load_full_command_surface() call may
@@ -432,7 +456,9 @@ def test_cluster_free_command_handler_body_runs_without_cluster(command, argv, m
     assert calls == [], f"{command!r} ({module_name}) must not load the cluster"
 
 
-def test_worktree_status_audit_monitor_enabled_path_skips_cluster(monkeypatch):
+def test_worktree_status_audit_monitor_enabled_path_skips_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Copilot review on #3473: `worktree_status_audit`'s handler reaches
     `status_monitor_runtime._ensure_status_monitor()`, whose OWN body (when
     the resident monitor is enabled, the default) calls
@@ -444,7 +470,7 @@ def test_worktree_status_audit_monitor_enabled_path_skips_cluster(monkeypatch):
     from agent_worktrees import status_monitor_cutover, status_monitor_runtime
 
     module_name, _ = m._LAZY_DISPATCH_TABLE["worktree-status-audit"]
-    assert module_name in m._CLUSTER_FREE_MODULES
+    assert module_name in getattr(m, "_CLUSTER_FREE_MODULES")
 
     for name in _deferred_only_global_names():
         monkeypatch.delitem(m.__dict__, name, raising=False)
@@ -468,7 +494,7 @@ def test_worktree_status_audit_monitor_enabled_path_skips_cluster(monkeypatch):
     assert calls == [], "the monitor-enabled path must not load the cluster"
 
 
-def test_not_yet_decoupled_command_still_loads_cluster(monkeypatch):
+def test_not_yet_decoupled_command_still_loads_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
     """A command whose module is NOT in `_CLUSTER_FREE_MODULES` must still
     load the cluster -- the safe, unchanged Phase 1 behavior. Proves the
     differentiation `_dispatch_lazy()` makes is real (not vacuously
@@ -483,8 +509,9 @@ def test_not_yet_decoupled_command_still_loads_cluster(monkeypatch):
     """
     command = "cleanup"
     module_name, _ = m._LAZY_DISPATCH_TABLE[command]
-    assert module_name in m._CLUSTER_FREE_MODULES  # sanity: Stage D really did decouple it
-    monkeypatch.setattr(m, "_CLUSTER_FREE_MODULES", frozenset(m._CLUSTER_FREE_MODULES - {module_name}))
+    cluster_free = getattr(m, "_CLUSTER_FREE_MODULES")
+    assert module_name in cluster_free  # sanity: Stage D really did decouple it
+    monkeypatch.setattr(m, "_CLUSTER_FREE_MODULES", frozenset(cluster_free - {module_name}))
 
     calls = []
     monkeypatch.setattr(m, "_ensure_cluster_loaded", lambda: calls.append(1))

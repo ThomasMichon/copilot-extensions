@@ -6,12 +6,13 @@ import argparse
 import json
 import os
 import sys
+from typing import Any
 
 from . import identity_github as gh_id, identity_marker
 from .providers import attribution as attr
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     parser = sub.add_parser(
         "identity-github",
         help="Manage the shared private-GitHub-repo PR identity keyring",
@@ -72,7 +73,7 @@ def _extract_token(value: str) -> str:
     return text
 
 
-def _verify_roundtrip() -> dict:
+def _verify_roundtrip() -> dict[str, Any]:
     keys = identity_marker.load_identity_keys()
     if not keys:
         raise gh_id.IdentityGitHubError(

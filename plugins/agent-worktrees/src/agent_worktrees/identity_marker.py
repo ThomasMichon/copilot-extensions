@@ -47,7 +47,7 @@ import secrets
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from . import tracking
@@ -237,13 +237,13 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
     return target
 
 
-def _aesgcm(key: bytes):
+def _aesgcm(key: bytes) -> Any:
     if os.name == "nt":
         from .identity_crypto_windows import WindowsAESGCM
 
         return WindowsAESGCM(key)
     try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
     except ImportError as exc:
         raise IdentityMarkerError(
             "the 'cryptography' package is required for the encrypted "
@@ -260,7 +260,7 @@ def build_identity_payload(
     head: str = "",
     project: str = "",
     origin: OriginIdentity | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Build the full-identity payload dict (operator-confirmed Piece 2
     scope: the raw marker's identity fields plus project and UTC timestamp,
     destined for encryption instead of plaintext exposure). Only
@@ -269,7 +269,7 @@ def build_identity_payload(
     matching :func:`agent_worktrees.providers.attribution.build_marker`'s own
     conditional-field convention.
     """
-    payload: dict = {
+    payload: dict[str, Any] = {
         "v": PAYLOAD_VERSION,
         "worktree_id": worktree_id,
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -288,7 +288,7 @@ def build_identity_payload(
 
 
 def encrypt_identity_payload(
-    payload: dict, key: bytes | None = None, *, require_key: bool = False,
+    payload: dict[str, Any], key: bytes | None = None, *, require_key: bool = False,
 ) -> str | None:
     """Encrypt *payload* (a JSON-serializable dict) under the resolved
     identity key (or the explicit candidate key); returns base64 of
@@ -323,20 +323,24 @@ def encrypt_identity_payload(
         return None
 
 
-def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict:
+def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[str, Any]:
     """Reverse :func:`encrypt_identity_payload`.
 
     Tries the supplied *key* or every key in :func:`load_identity_keys` (active
     key first, then historical rotated keys). Raises :class:`IdentityMarkerError`
     on a missing key, malformed token, or failed authentication tag.
     """
+    invalid_tag: type[Exception]
     if os.name == "nt":
-        from .identity_crypto_windows import IdentityCryptoError as InvalidTag
+        from .identity_crypto_windows import IdentityCryptoError
+
+        invalid_tag = IdentityCryptoError
     else:
         try:
-            from cryptography.exceptions import InvalidTag
+            from cryptography.exceptions import InvalidTag as _CryptoInvalidTag  # type: ignore[import-not-found]
         except ImportError as exc:
             raise IdentityMarkerError("identity decoding requires the cryptography package") from exc
+        invalid_tag = _CryptoInvalidTag
     candidate_keys = (key,) if key is not None else load_identity_keys()
     if not candidate_keys:
         from . import identity_github
@@ -381,7 +385,7 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict:
         try:
             plaintext = _aesgcm(candidate).decrypt(nonce, ciphertext, None)
             break
-        except InvalidTag:
+        except invalid_tag:
             continue
     if plaintext is None:
         raise IdentityMarkerError("invalid identity payload, wrong key, or tampered data")

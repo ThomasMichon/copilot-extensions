@@ -27,6 +27,7 @@ import secrets
 import stat
 import subprocess
 import tempfile
+from typing import Any
 from urllib.parse import quote
 
 from agent_procutil import no_window_kwargs
@@ -94,7 +95,7 @@ def validate_host(value: object) -> str:
     return value.lower()
 
 
-def validate_settings(value: object) -> dict:
+def validate_settings(value: object) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {"version", "repo", "path", "host", "require_encrypted"}:
         raise ValueError("invalid GitHub identity configuration")
     if type(value["version"]) is not int or value["version"] != 1:
@@ -121,7 +122,7 @@ def configured() -> bool:
         return True
 
 
-def load_settings() -> dict | None:
+def load_settings() -> dict[str, Any] | None:
     path = settings_path()
     try:
         with path.open("rb") as stream:
@@ -136,7 +137,7 @@ def load_settings() -> dict | None:
         raise ValueError("GitHub identity configuration is unreadable") from exc
 
 
-def save_settings(settings: dict) -> None:
+def save_settings(settings: dict[str, Any]) -> None:
     validated = validate_settings(settings)
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,8 +239,9 @@ def _dpapi_protect(data: bytes) -> bytes:
     class _DataBlob(ctypes.Structure):
         _fields_ = [("cbData", w.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
-    crypt32 = ctypes.WinDLL("crypt32.dll")
-    kernel32 = ctypes.WinDLL("kernel32.dll")
+    win_dll_p: Any = getattr(ctypes, "WinDLL")
+    crypt32 = win_dll_p("crypt32.dll")
+    kernel32 = win_dll_p("kernel32.dll")
     crypt32.CryptProtectData.argtypes = [
         ctypes.POINTER(_DataBlob), w.LPCWSTR, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, w.DWORD, ctypes.POINTER(_DataBlob),
@@ -266,8 +268,9 @@ def _dpapi_unprotect(data: bytes) -> bytes:
     class _DataBlob(ctypes.Structure):
         _fields_ = [("cbData", w.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
-    crypt32 = ctypes.WinDLL("crypt32.dll")
-    kernel32 = ctypes.WinDLL("kernel32.dll")
+    win_dll_u: Any = getattr(ctypes, "WinDLL")
+    crypt32 = win_dll_u("crypt32.dll")
+    kernel32 = win_dll_u("kernel32.dll")
     crypt32.CryptUnprotectData.argtypes = [
         ctypes.POINTER(_DataBlob), ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, w.DWORD, ctypes.POINTER(_DataBlob),
@@ -288,7 +291,7 @@ def _dpapi_unprotect(data: bytes) -> bytes:
 
 
 def write_protected_cache(
-    settings: dict, active_kid: str, keys: dict[str, bytes],
+    settings: dict[str, Any], active_kid: str, keys: dict[str, bytes],
 ) -> None:
     """Persist fetched keys into the local protected cache atomically."""
     validated = validate_settings(settings)
@@ -330,7 +333,7 @@ def write_protected_cache(
 
 
 def load_cached_github_keyring(
-    settings: dict | None = None,
+    settings: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, bytes]] | None:
     """Read the protected local key cache without touching the network."""
     try:
@@ -397,19 +400,12 @@ def ordered_keys(active_kid: str, keys: dict[str, bytes]) -> tuple[bytes, ...]:
 
 def _github_env(repo: str, host: str) -> dict[str, str]:
     """Resolve the repository-scoped GitHub auth environment (never ambient switch)."""
-    from . import providers
-
     env = os.environ.copy()
     remote_url = f"https://{host}/{repo}"
     expected = repo_accounts.account_for_remote(remote_url)
     if expected:
-        token = providers.github.token_for_account(expected, host=host) if hasattr(
-            providers.github, "token_for_account"
-        ) else None
-        if not token:
-            res = run_cli(["gh", "auth", "token", "--hostname", host, "--user", expected])
-            if res.returncode == 0 and res.stdout.strip():
-                token = res.stdout.strip()
+        res = run_cli(["gh", "auth", "token", "--hostname", host, "--user", expected])
+        token = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
         if token:
             for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
                 env[var] = token
@@ -418,8 +414,8 @@ def _github_env(repo: str, host: str) -> dict[str, str]:
 
 def _gh_api_json(
     host: str, endpoint: str, *, env: dict[str, str],
-    method: str = "GET", payload: dict | None = None,
-) -> tuple[int, dict | None]:
+    method: str = "GET", payload: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any] | None]:
     argv = ["gh", "api", "--hostname", host, "-X", method, endpoint]
     input_bytes: str | None = None
     if payload is not None:
@@ -448,7 +444,9 @@ def _gh_api_json(
     return 200, parsed if isinstance(parsed, dict) else None
 
 
-def verify_private_repo(repo: str, host: str = DEFAULT_HOST, *, env: dict[str, str] | None = None) -> dict:
+def verify_private_repo(
+    repo: str, host: str = DEFAULT_HOST, *, env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Confirm the configured repository exists and is strictly ``private: true``."""
     repo = validate_repo(repo)
     host = validate_host(host)
@@ -527,7 +525,7 @@ def setup_github_identity(
     repo: str, *, path: str = DEFAULT_KEY_PATH, host: str = DEFAULT_HOST,
     require_encrypted: bool = False, initialize: bool = False,
     confirm_first_owner: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Configure, fetch (or create-only initialize), cache, and verify a private-repo keyring."""
     if initialize != confirm_first_owner:
         raise IdentityGitHubError(
@@ -576,7 +574,7 @@ def setup_github_identity(
     }
 
 
-def refresh_github_identity() -> dict:
+def refresh_github_identity() -> dict[str, Any]:
     """Refresh the protected local cache from the configured private GitHub repo."""
     settings = load_settings()
     if settings is None:
@@ -598,7 +596,7 @@ def refresh_github_identity() -> dict:
     }
 
 
-def rotate_github_identity() -> dict:
+def rotate_github_identity() -> dict[str, Any]:
     """Add a new active key while retaining all previous keys for decrypting old PRs."""
     settings = load_settings()
     if settings is None:
