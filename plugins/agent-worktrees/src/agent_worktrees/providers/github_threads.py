@@ -69,7 +69,8 @@ def _graphql_page(
         from . import github_report_capture
 
         fields: dict[str, Any] = {**string_fields, **(int_fields or {})}
-        captured_payload, captured_err = github_report_capture.threads(
+        capture_threads: Any = github_report_capture.threads
+        captured_payload, captured_err = capture_threads(
             provider._report_capture, query, fields,
         )
         return dict(captured_payload) if isinstance(captured_payload, dict) else {}, str(captured_err)
