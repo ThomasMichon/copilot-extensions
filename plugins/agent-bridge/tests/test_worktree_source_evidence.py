@@ -297,3 +297,169 @@ async def test_fast_legacy_source_ages_while_a_peer_remains_pending(
     assert evidence["slow"]["freshness"] == "fresh"
     assert cache.get_all()["fast"][0].id == "fast"
     await cache.stop()
+
+
+@pytest.mark.parametrize("classify", [False, True])
+async def test_failed_mux_list_falls_back_to_passive_without_certifying_stale_rows(
+    monkeypatch: pytest.MonkeyPatch, classify: bool,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    resolver = cache._resolver = resolver_for("local", project="sample")
+    calls: list[list[str]] = []
+    stale_doc = envelope(
+        availability={"status": "stale", "reason": "project cleanup pending"},
+        worktrees=[{"id": "wt-local", "last_session_id": "native-1", "session_lock_live": True}],
+    )
+
+    async def source(project: str, args: list[str], **_kwargs: object) -> tuple[str | None, str]:
+        calls.append(list(args))
+        if "--passive" in args:
+            return json.dumps(stale_doc), ""
+        return None, "timed out waiting for current roster: project cleanup pending"
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        cache._sync_sources(resolver)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=classify)
+        rows = cache.get_all()["local"]
+        assert [row.id for row in rows] == ["wt-local"]
+        assert rows[0].last_session_id == "native-1"
+        evidence = cache._refresh.metadata()["sources"]["local"]
+        assert evidence["diagnostic"] == "source-degraded"
+        assert evidence["freshness"] == "unknown"
+        assert evidence["completeness"] == "incomplete"
+        assert calls[-1] == ["list", "--json", "--passive"]
+    finally:
+        await cache.stop()
+
+
+async def test_passive_fallback_caches_unsupported_option_and_skips_fresh_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    resolver = cache._resolver = resolver_for("local", project="sample")
+    calls: list[list[str]] = []
+
+    async def source(project: str, args: list[str], **_kwargs: object) -> tuple[str | None, str]:
+        calls.append(list(args))
+        if "--passive" in args:
+            return None, "usage: sample list\nerror: unrecognized arguments: --passive"
+        return None, "timed out waiting for current roster"
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        cache._sync_sources(resolver)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False)
+        assert "local" in cache._passive_unsupported
+        assert cache._refresh.metadata()["sources"]["local"]["diagnostic"] == "source-read-failed"
+        assert calls == [["list", "--json", "--mux-details"], ["list", "--json", "--passive"]]
+
+        calls.clear()
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False)
+        assert calls == [["list", "--json", "--mux-details"]]
+
+        cache._passive_unsupported.clear()
+        calls.clear()
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False, fresh=True)
+        assert calls == [["list", "--json", "--mux-details", "--fresh"]]
+    finally:
+        await cache.stop()
+
+
+async def test_passive_unsupported_cache_clears_on_source_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    original = resolver_for("local", project="old-project")
+    replaced = resolver_for("local", project="new-project")
+    calls: list[tuple[str, list[str]]] = []
+    stale_doc = envelope(
+        availability={"status": "stale", "reason": "project cleanup pending"},
+        worktrees=[{"id": "wt-replaced"}],
+    )
+
+    async def source(project: str, args: list[str], **_kwargs: object) -> tuple[str | None, str]:
+        calls.append((project, list(args)))
+        if project == "old-project" and "--passive" in args:
+            return None, "usage: sample list\nerror: unrecognized arguments: --passive"
+        if project == "new-project" and "--passive" in args:
+            return json.dumps(stale_doc), ""
+        return None, "timed out waiting for current roster"
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        cache._sync_sources(original)
+        await cache._do_crawl(original, epoch=cache._refresh.epoch, classify=False)
+        assert "local" in cache._passive_unsupported
+
+        calls.clear()
+        cache._sync_sources(replaced)
+        assert "local" not in cache._passive_unsupported
+        await cache._do_crawl(replaced, epoch=cache._refresh.epoch, classify=False)
+        assert [row.id for row in cache.get_all()["local"]] == ["wt-replaced"]
+        assert calls == [
+            ("new-project", ["list", "--json", "--mux-details"]),
+            ("new-project", ["list", "--json", "--passive"]),
+        ]
+    finally:
+        await cache.stop()
+
+
+async def test_first_paint_passive_fallback_respects_single_base_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(wt, "time", SimpleNamespace(monotonic=lambda: clock.now, time=time.time))
+    cache = wt.WorktreeDiscoveryCache()
+    resolver = cache._resolver = resolver_for("local", project="sample")
+    seen: list[tuple[list[str], float | None]] = []
+
+    async def slow_source(
+        project: str, args: list[str], *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        seen.append((list(args), timeout))
+        if "--passive" not in args:
+            clock.now += wt._CMD_TIMEOUT
+            return None, "timed out waiting for current roster"
+        return json.dumps(envelope(worktrees=[{"id": "wt-bg"}])), ""
+
+    monkeypatch.setattr(wt, "_run_local_ex", slow_source)
+    try:
+        cache._sync_sources(resolver)
+        # Cold first paint (classify=False): first attempt used the full base budget,
+        # so passive fallback must not add another 30s wait.
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False)
+        assert seen == [(["list", "--json", "--mux-details"], None)]
+        assert cache._refresh.metadata()["sources"]["local"]["diagnostic"] == "source-read-failed"
+
+        # Fast failure during first paint passes only the remaining base budget.
+        seen.clear()
+        async def fast_fail_then_passive(
+            project: str, args: list[str], *, timeout: float | None = None,
+        ) -> tuple[str | None, str]:
+            seen.append((list(args), timeout))
+            if "--passive" not in args:
+                clock.now += 6.0
+                return None, "resident unavailable"
+            return json.dumps(envelope(
+                availability={"status": "stale", "reason": "cleanup pending"},
+                worktrees=[{"id": "wt-fast"}],
+            )), ""
+
+        monkeypatch.setattr(wt, "_run_local_ex", fast_fail_then_passive)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False)
+        assert seen == [
+            (["list", "--json", "--mux-details"], None),
+            (["list", "--json", "--passive"], wt._CMD_TIMEOUT - 6.0),
+        ]
+        assert [row.id for row in cache.get_all()["local"]] == ["wt-fast"]
+
+        # Background recovery (classify=True) still retries passive with full base timeout.
+        seen.clear()
+        monkeypatch.setattr(wt, "_run_local_ex", slow_source)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=True)
+        assert seen[-1] == (["list", "--json", "--passive"], None)
+        assert [row.id for row in cache.get_all()["local"]] == ["wt-bg"]
+    finally:
+        await cache.stop()
+

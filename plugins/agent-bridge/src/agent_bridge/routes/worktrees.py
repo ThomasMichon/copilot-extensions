@@ -93,6 +93,7 @@ class WorktreeDiscoveryCache:
         # per-source `use_classify` caching (picker_tui.data_ssh).
         self._classify_unsupported: set[str] = set()
         self._fresh_unsupported: set[str] = set()
+        self._passive_unsupported: set[str] = set()
         # Coalesce concurrent same-id archived probes onto one in-flight
         # task instead of an N-agent stampede per call.
         self._archive_probe_inflight: dict[
@@ -175,7 +176,11 @@ class WorktreeDiscoveryCache:
 
     def _sync_sources(self, resolver: AgentResolver | None) -> None:
         self._cache = self._refresh.sync_sources(
-            resolver, self._cache, self._classify_unsupported, self._fresh_unsupported,
+            resolver,
+            self._cache,
+            self._classify_unsupported,
+            self._fresh_unsupported,
+            self._passive_unsupported,
         )
 
     def render_snapshot(self) -> dict[str, Any]:
@@ -389,15 +394,30 @@ class WorktreeDiscoveryCache:
                 timeout=timeout,
             )
 
+        async def _fallback_passive(*, timeout: float | None = None) -> str | None:
+            if fresh or inventory_only or agent_name in self._passive_unsupported:
+                return None
+            if timeout is not None and timeout <= 0:
+                return None
+            passive_raw, passive_stderr = await _run(["list", "--json", "--passive"], timeout=timeout)
+            if passive_raw is None and is_option_unsupported(passive_stderr, "--passive"):
+                if self._refresh.current(epoch):
+                    self._passive_unsupported.add(agent_name)
+            return passive_raw
+
         legacy_args = ["list", "--json", *(["--passive"] if inventory_only else ["--mux-details"]), *(["--fresh"] if fresh else [])]
         if not classify or inventory_only or agent_name in self._classify_unsupported:
+            first_paint_deadline = time.monotonic() + _CMD_TIMEOUT
             raw, stderr = await _run(legacy_args)
             if raw is None:
                 if fresh and is_option_unsupported(stderr, "--fresh"):
                     if self._refresh.current(epoch):
                         self._fresh_unsupported.add(agent_name)
                     raise DiscoveryReadError("source-refresh-unsupported")
-                raise DiscoveryReadError("source-read-failed")
+                remaining_budget = None if classify else first_paint_deadline - time.monotonic()
+                raw = await _fallback_passive(timeout=remaining_budget)
+                if raw is None:
+                    raise DiscoveryReadError("source-read-failed")
             return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=True)
 
         # worktree-finality-and-obligations (Phase 5): --classify is included
@@ -442,7 +462,9 @@ class WorktreeDiscoveryCache:
                 if self._refresh.current(epoch):
                     self._fresh_unsupported.add(agent_name)
                 raise DiscoveryReadError("source-refresh-unsupported")
-            raise DiscoveryReadError("source-read-failed")
+            raw = await _fallback_passive()
+            if raw is None:
+                raise DiscoveryReadError("source-read-failed")
 
         return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=True)
 
