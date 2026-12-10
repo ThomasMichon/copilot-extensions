@@ -15,13 +15,39 @@ on `PATH` or a package version is not a capability response.
 <PR command> wait --repo project/repository --number 42 --timeout 600 --worktrees-command <Worktrees command> --json
 ```
 
-The claimant remains the invoking managed worktree. The explicit registered
+The claimant remains the invoking managed worktree, or an explicit
+`--claimant-dir <abs-path>` pointing at that tracked worktree when invoking
+from an arbitrary working directory. The explicit registered
 target selects provider, endpoint, credentials, configured base and publication
 policy; it never inherits the caller's unrelated merge rights. New author
 operations are advertised individually by `pr-author-capabilities` schema 1.
 The frontend checks that actual response before the dependent operation.
 Missing or older peers refuse: no raw forge fallback, automatic update,
 credential workaround or silent switch to GitHub.
+
+## Arbitrary-CWD claimant custody (`--claimant-dir`)
+
+Native `author-capabilities`, `create`, `update`, `push`, `ready`, `nudge`,
+`resolve-thread`, `reopen-thread`, and `merge` accept
+`--claimant-dir <abs-path>`. `author-capabilities` advertises this frontend
+support via `frontend.claimant-dir: true`.
+
+Before any capability probe or Worktrees dispatch, the frontend validates that
+`--claimant-dir` is an absolute path to an existing directory without control
+characters; invalid paths refuse locally while preserving each command's
+versioned `not-attempted` failure envelope. When valid, the frontend anchors
+any relative caller file/workspace paths (`--body-file`, `--source-workspace`,
+`--workspace`, `--config`) against the caller's original working directory,
+strips inherited `GIT_*` repository selector environment variables (`GIT_DIR`,
+`GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_PREFIX`), and spawns the selected
+Worktrees runtime inside `cwd=<claimant-dir>` so Worktrees resolves claimant
+custody and project policy strictly from that directory. Passing a non-worktree
+directory still refuses inside Worktrees with no CWD fallback.
+
+Local source reconciliation (`complete`) and unpublished-creation cancellation
+(`cancel-creation`) remain CWD-bound per their contracts and reject
+`--claimant-dir`.
 
 ## GitHub and Gitea title and description updates
 

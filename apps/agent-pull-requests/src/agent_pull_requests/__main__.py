@@ -256,13 +256,6 @@ def _github_create(
 def _cmd_create(args: argparse.Namespace) -> int:
     raw_claimant_dir = getattr(args, "claimant_dir", None)
     if args.worktrees_command is not None:
-        if raw_claimant_dir is not None:
-            message = (
-                "--claimant-dir is not supported with --worktrees-command; "
-                "run native create from the claimant worktree"
-            )
-            print(json.dumps({"error": message, "repo": args.repo})) if args.json else print(message, file=sys.stderr)
-            return 2
         return _cmd_native(args)
     if (
         any(getattr(args, field, None) for field in ("source_workspace", "expected_head", "body_file"))
@@ -344,6 +337,16 @@ def _github_merge(
 def _cmd_merge(args: argparse.Namespace) -> int:
     if args.worktrees_command is not None:
         return _cmd_native(args)
+    if getattr(args, "claimant_dir", None) is not None:
+        message = (
+            "--claimant-dir on merge requires --worktrees-command; "
+            "legacy GitHub merge does not use a claimant worktree"
+        )
+        if args.json:
+            print(json.dumps({"error": message, "repo": args.repo, "number": args.number}))
+        else:
+            print(f"agent-pull-requests: {message}", file=sys.stderr)
+        return 2
     try:
         result = _github_merge(args.repo, args.number, args.method, args.auto, args.delete_branch)
     except RuntimeError as exc:
@@ -806,6 +809,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     merge.add_argument(
         "--delete-branch", action="store_true", help="delete the head branch after merging"
+    )
+    merge.add_argument(
+        "--claimant-dir",
+        default=None,
+        help="absolute path to the tracked claimant worktree when running native merge from an arbitrary directory",
     )
     merge.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     merge.set_defaults(handler=_cmd_merge)
