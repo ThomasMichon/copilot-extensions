@@ -546,3 +546,93 @@ def test_oversized_active_journal_refuses_before_creating_isolated_dir(
         assert not paths.isolated_subscriptions.parent.exists()
     finally:
         owner.close(timeout=3)
+
+
+@pytest.mark.parametrize(
+    ("boundary", "loss"),
+    [
+        ("candidate", "authority"),
+        ("candidate", "custody"),
+        ("commit", "authority"),
+        ("commit", "custody"),
+    ],
+)
+def test_final_guards_recheck_admission_and_custody_after_source_and_candidate_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, loss: str,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=b"[]\n")
+    owner = _writer(tmp_path)
+    real_legacy = watch_transition_import._read_final_legacy
+    real_inspect = watch_transition_import._inspect_isolated_dir
+    legacy_calls = 0
+
+    def revoke() -> None:
+        if loss == "authority":
+            def deny(_operation: str) -> None:
+                raise PermissionError("authority revoked during final read")
+
+            owner.authorize = deny
+        else:
+            owner._lease.release()
+
+    def racing_legacy(target_paths: Any) -> Any:
+        nonlocal legacy_calls
+        legacy_calls += 1
+        result = real_legacy(target_paths)
+        # Call 1 is initial read; call 2 is inside before_candidate_replace.
+        if boundary == "candidate" and legacy_calls == 2:
+            revoke()
+        return result
+
+    def racing_inspect(target_paths: Any, **kwargs: Any) -> Any:
+        result = real_inspect(target_paths, **kwargs)
+        # Active commit inspects with require_present=True after candidate write.
+        if boundary == "commit" and kwargs.get("require_present") and legacy_calls == 3:
+            revoke()
+        return result
+
+    monkeypatch.setattr(watch_transition_import, "_read_final_legacy", racing_legacy)
+    monkeypatch.setattr(watch_transition_import, "_inspect_isolated_dir", racing_inspect)
+    try:
+        with pytest.raises(PermissionError):
+            owner.import_sealed_state_transition(timeout=3)
+        assert json.loads(paths.journal.read_bytes())["phase"] == "sealed-legacy"
+        if boundary == "candidate":
+            assert not paths.isolated_subscriptions.exists()
+        assert not owner.read_ready and not owner.daemon.effects_enabled
+    finally:
+        owner.close(timeout=3)
+
+
+def test_empty_unprotected_isolated_dir_recovers_while_nonempty_unprotected_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=b"[]\n")
+
+    # Simulate interruption right after mkdir() before directory protection completes.
+    paths.isolated_subscriptions.parent.mkdir(mode=0o755)
+    paths.isolated_subscriptions.parent.chmod(0o755)
+
+    # Non-empty unprotected directory must refuse before acquiring writer.lock.
+    stray = paths.isolated_subscriptions.parent / "subscriptions.json"
+    stray.write_bytes(b"{}")
+    blocked = _writer(tmp_path)
+    try:
+        with pytest.raises(PermissionError, match="owner-private"):
+            blocked.import_sealed_state_transition(timeout=3)
+        assert not blocked.writer_held
+    finally:
+        blocked.close(timeout=3)
+    stray.unlink()
+
+    # Empty unprotected directory is re-protected under writer.lock and completes import.
+    owner = _writer(tmp_path)
+    try:
+        active = owner.import_sealed_state_transition(timeout=3)
+        assert active["phase"] == "active"
+        assert (paths.isolated_subscriptions.parent.lstat().st_mode & 0o777) == 0o700
+        assert paths.isolated_subscriptions.is_file()
+    finally:
+        owner.close(timeout=3)

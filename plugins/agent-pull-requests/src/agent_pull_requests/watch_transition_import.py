@@ -121,7 +121,8 @@ def _is_staging_tmp(paths: WatchStatePaths, entry: Path) -> bool:
 
 
 def _inspect_isolated_dir(
-    paths: WatchStatePaths, *, require_present: bool, allow_staging_tmp: bool = False,
+    paths: WatchStatePaths, *, require_present: bool,
+    allow_staging_tmp: bool = False, allow_unprotected_empty: bool = False,
 ) -> bytes | None:
     directory = paths.isolated_subscriptions.parent
     try:
@@ -132,11 +133,19 @@ def _inspect_isolated_dir(
         return None
     if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
         raise PermissionError("watch isolated state directory must be a plain directory")
-    if sys.platform == "win32":
-        _windows_private(directory, protect=False)
-    elif info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise PermissionError("watch isolated state directory must be owner-private")
     entries = list(directory.iterdir())
+    if sys.platform == "win32":
+        try:
+            _windows_private(directory, protect=False)
+        except PermissionError:
+            if not (allow_unprotected_empty and not require_present and not entries):
+                raise
+    elif info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        if not (
+            allow_unprotected_empty and not require_present and not entries
+            and info.st_uid == os.getuid()
+        ):
+            raise PermissionError("watch isolated state directory must be owner-private")
     for entry in entries:
         if entry == paths.isolated_subscriptions:
             continue
@@ -252,7 +261,7 @@ def _validate_windows_barrier(root: Path, document: Document) -> None:
 
 def _read_import_state(
     root: Path, installation: WatchInstallation | None, guard: CutoverLock | None, *,
-    allow_staging_tmp: bool = False,
+    allow_staging_tmp: bool = False, allow_unprotected_empty: bool = False,
 ) -> tuple[Document, bytes]:
     _require_windows_import()
     if not root.is_absolute() or root.resolve(strict=True) != root:
@@ -313,7 +322,11 @@ def _read_import_state(
         if _sha256_hex(isolated_raw) != provenance["candidateDigest"]:
             raise PermissionError("watch active isolated subscriptions digest differs")
     else:
-        _inspect_isolated_dir(paths, require_present=False, allow_staging_tmp=allow_staging_tmp)
+        _inspect_isolated_dir(
+            paths, require_present=False,
+            allow_staging_tmp=allow_staging_tmp,
+            allow_unprotected_empty=allow_unprotected_empty,
+        )
 
     require_private(paths.journal)
     if _regular_bytes(paths.journal) != raw:
@@ -321,21 +334,43 @@ def _read_import_state(
     return cast(Document, document), raw
 
 
-def _write_isolated_candidate(
-    root: Path, paths: WatchStatePaths, candidate: Document, *,
-    before_replace: Callable[[], None],
-) -> bytes:
+def _protect_isolated_dir(root: Path, paths: WatchStatePaths) -> None:
     directory = paths.isolated_subscriptions.parent
     created = False
     if not os.path.lexists(directory):
         directory.mkdir(mode=0o700)
         created = True
     if sys.platform == "win32":
-        _windows_private(directory, protect=created)
-    elif created:
-        _sync_directory(directory)
-        _sync_directory(root)
-    _inspect_isolated_dir(paths, require_present=False, allow_staging_tmp=False)
+        needs_protect = created
+        if not needs_protect:
+            try:
+                _windows_private(directory, protect=False)
+            except PermissionError:
+                if list(directory.iterdir()):
+                    raise
+                needs_protect = True
+        _windows_private(directory, protect=needs_protect)
+    else:
+        info = directory.lstat()
+        if (
+            not created and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) != 0o700 and not list(directory.iterdir())
+        ):
+            directory.chmod(0o700)
+            _sync_directory(directory)
+        elif created:
+            _sync_directory(directory)
+            _sync_directory(root)
+    _inspect_isolated_dir(
+        paths, require_present=False, allow_staging_tmp=False, allow_unprotected_empty=False,
+    )
+
+
+def _write_isolated_candidate(
+    root: Path, paths: WatchStatePaths, candidate: Document, *,
+    before_replace: Callable[[], None],
+) -> bytes:
+    _protect_isolated_dir(root, paths)
     write_private(
         paths.isolated_subscriptions, candidate,
         before_publish=before_replace, create_parent=False,
@@ -358,7 +393,7 @@ def import_sealed(
 
     validate()
     prior, original_bytes = _read_import_state(
-        root, installation, guard, allow_staging_tmp=True,
+        root, installation, guard, allow_staging_tmp=True, allow_unprotected_empty=True,
     )
     paths = watch_state_paths(root)
     identity = _record_identity(prior["lease"])
@@ -399,9 +434,10 @@ def import_sealed(
         raise ValueError("watch active transition journal exceeds its bounded size")
 
     validate()
-    allow_tmp = prior["phase"] == "sealed-legacy"
+    allow_incomplete = prior["phase"] == "sealed-legacy"
     if _read_import_state(
-        root, installation, guard, allow_staging_tmp=allow_tmp,
+        root, installation, guard,
+        allow_staging_tmp=allow_incomplete, allow_unprotected_empty=allow_incomplete,
     )[1] != original_bytes:
         raise PermissionError("watch import journal changed before barrier acquisition")
     check_deadline()
@@ -413,18 +449,27 @@ def import_sealed(
         ):
             raise PermissionError("watch import native barrier custody changed")
 
-    def check_journal(expected: bytes, *, allow_staging_tmp: bool = False) -> None:
+    def check_journal(
+        expected: bytes, *,
+        allow_staging_tmp: bool = False, allow_unprotected_empty: bool = False,
+    ) -> None:
         validate()
         custody()
         _, current_bytes = _read_import_state(
-            root, installation, guard, allow_staging_tmp=allow_staging_tmp,
+            root, installation, guard,
+            allow_staging_tmp=allow_staging_tmp,
+            allow_unprotected_empty=allow_unprotected_empty,
         )
         if current_bytes != expected:
             raise PermissionError("watch import journal changed before boundary")
         custody()
         check_deadline()
 
-    check_journal(original_bytes, allow_staging_tmp=allow_tmp)
+    check_journal(
+        original_bytes,
+        allow_staging_tmp=allow_incomplete,
+        allow_unprotected_empty=allow_incomplete,
+    )
     _confirm_pin(root, identity)
 
     if prior["phase"] == "active":
@@ -443,14 +488,13 @@ def import_sealed(
         raise PermissionError("watch sealed import candidate is unavailable")
 
     _cleanup_abandoned_staging(paths)
-    check_journal(original_bytes, allow_staging_tmp=False)
+    check_journal(original_bytes, allow_staging_tmp=False, allow_unprotected_empty=True)
 
     def before_candidate_replace() -> None:
-        check_journal(original_bytes, allow_staging_tmp=True)
         current_legacy, _, _ = _read_final_legacy(paths)
         if current_legacy != legacy_raw:
             raise PermissionError("watch final legacy source changed during import")
-        check_deadline()
+        check_journal(original_bytes, allow_staging_tmp=True)
 
     written = _write_isolated_candidate(
         root, paths, candidate_doc, before_replace=before_candidate_replace,
@@ -459,7 +503,6 @@ def import_sealed(
         raise PermissionError("watch written isolated candidate digest differs")
 
     def before_active_commit() -> None:
-        check_journal(original_bytes, allow_staging_tmp=False)
         current_legacy, _, _ = _read_final_legacy(paths)
         if current_legacy != legacy_raw:
             raise PermissionError("watch final legacy source changed during import")
@@ -469,7 +512,7 @@ def import_sealed(
         _validate_isolated_subscriptions(isolated_raw)
         if _sha256_hex(isolated_raw) != candidate_digest:
             raise PermissionError("watch isolated candidate changed before active commit")
-        check_deadline()
+        check_journal(original_bytes, allow_staging_tmp=False)
 
     write_private(
         paths.journal, target, create_parent=False, before_publish=before_active_commit,
