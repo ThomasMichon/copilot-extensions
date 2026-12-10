@@ -1,0 +1,9 @@
+{
+  "comment": "Refuse ambiguous GitHub account selection when duplicate slug registrations or case-folded account_map keys conflict",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
