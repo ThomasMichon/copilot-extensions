@@ -416,9 +416,17 @@ class WatchDaemon:
                         return {"error": "watch restart requires a compatible executor generation"}
                     if self._persist_enabled:
                         try:
-                            self._read_state()
+                            state_entries = self._read_state()
                         except (OSError, ValueError):
                             return {"error": "watch restart state admission refused"}
+                        if (
+                            isinstance(state_entries, VersionedSubscriptions)
+                            and state_entries.engine_generation is not None
+                            and requester < state_entries.engine_generation
+                        ):
+                            return {
+                                "error": "watch restart requires a compatible executor generation",
+                            }
                 with self._admission:
                     self._accepting_mutations = False
                     self._lifecycle_shutdown_event.set()

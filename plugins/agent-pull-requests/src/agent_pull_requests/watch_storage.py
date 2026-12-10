@@ -19,6 +19,9 @@ _SUBSCRIPTIONS_SCHEMA = "agent-pull-requests.watch-subscriptions"
 # An ordered admission epoch of this executing implementation, not a payload
 # stamp or package version. Advance when older executors must not reactivate.
 WATCH_ENGINE_GENERATION = 1
+# Admission epoch persisted when isolated activeStateVersion == 2 map state is
+# enabled so prior v1-only executors cannot stop or reactivate a map owner.
+WATCH_MAP_ENGINE_GENERATION = 2
 TransitionPhase = Literal["absent", "prepared", "sealed-legacy", "import-ready", "active"]
 _TRANSITION_PHASES = {"prepared", "sealed-legacy", "import-ready", "active"}
 _REPARSE_POINT = 0x400
@@ -61,12 +64,14 @@ class VersionedSubscriptions(list[dict[str, Any]]):
         *,
         storage_ids: tuple[str, ...] | None = None,
         allow_callback_cwd: bool = False,
+        engine_generation: int | None = None,
     ) -> None:
         super().__init__(entries)
         if storage_ids is not None and len(storage_ids) != len(self):
             raise ValueError("versioned subscription storage identities must match entries")
         self.storage_ids = storage_ids
         self.allow_callback_cwd = allow_callback_cwd
+        self.engine_generation = engine_generation
 
 
 class StateWriteRefused(OSError):

@@ -43,6 +43,7 @@ from .watch_storage import (
     _REPARSE_POINT,
     _SUBSCRIPTIONS_SCHEMA,
     WATCH_ENGINE_GENERATION,
+    WATCH_MAP_ENGINE_GENERATION,
     StateCommitUncertain,
     StateWriteRefused,
     VersionedSubscriptions,
@@ -160,8 +161,6 @@ def _parse_isolated_envelope(
         generation = data["engineGeneration"]
         if type(generation) is not int or generation <= 0:
             raise ValueError("invalid persisted watch subscriptions engine generation")
-        if generation > WATCH_ENGINE_GENERATION:
-            raise ValueError("persisted watch subscriptions require a newer engine generation")
         if generation < min_engine_generation:
             raise ValueError("watch isolated subscriptions lowered engine generation")
         versions = data["stateByVersion"]
@@ -174,9 +173,15 @@ def _parse_isolated_envelope(
         if type(active) is not int or active not in (1, 2):
             raise ValueError("unsupported persisted watch subscriptions active state version")
         if active == 1:
+            if generation > WATCH_ENGINE_GENERATION:
+                raise ValueError("persisted watch subscriptions require a newer engine generation")
             selected_list = _subscription_entries(data)
-            versioned = VersionedSubscriptions(selected_list)
+            versioned = VersionedSubscriptions(selected_list, engine_generation=generation)
         else:
+            if generation < WATCH_MAP_ENGINE_GENERATION:
+                raise ValueError("watch isolated v2 map requires updated engine generation")
+            if generation > WATCH_MAP_ENGINE_GENERATION:
+                raise ValueError("persisted watch subscriptions require a newer engine generation")
             partition = versions.get("2")
             if not isinstance(partition, dict) or not isinstance(
                 partition.get("subscriptions"), dict,
@@ -193,7 +198,10 @@ def _parse_isolated_envelope(
                 keys.append(key)
                 values.append(value)
             versioned = VersionedSubscriptions(
-                values, storage_ids=tuple(keys), allow_callback_cwd=True,
+                values,
+                storage_ids=tuple(keys),
+                allow_callback_cwd=True,
+                engine_generation=generation,
             )
         WatchRegistry().restore_state(versioned, strict=True)
     except ValueError as error:
@@ -450,6 +458,9 @@ def write_active_subscriptions(
                     "persisted watch subscriptions version 2 partition is incompatible",
                 )
             envelope["activeStateVersion"] = 2
+            envelope["engineGeneration"] = max(
+                int(envelope["engineGeneration"]), WATCH_MAP_ENGINE_GENERATION,
+            )
 
         def check_before_publish() -> None:
             current_raw, _ = read_checked()

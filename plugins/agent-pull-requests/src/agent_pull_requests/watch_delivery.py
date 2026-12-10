@@ -49,6 +49,7 @@ class Deliveries:
         self.unsettled_cleanups: list[OwnedCleanupError] = []
         self.registration_cleanups: dict[str, OwnedCleanupError] = {}
         self._cleanup_in_progress: set[int] = set()
+        self._cleanup_cursor = 0
         if retained_legacy is not None:
             with retained_legacy.lock:
                 if any(thread.is_alive() for thread in retained_legacy._native_threads):
@@ -99,8 +100,14 @@ class Deliveries:
     def _settle_unsettled_cleanups(self, deadline: float) -> bool:
         """Attempt bounded settlement of retained cleanup scopes without holding locks."""
         with self.lock:
+            total = len(self.unsettled_cleanups)
+            if not total:
+                return False
+            start = self._cleanup_cursor % total
+            self._cleanup_cursor = (start + 1) % total
+            rotated = self.unsettled_cleanups[start:] + self.unsettled_cleanups[:start]
             candidates = [
-                item for item in self.unsettled_cleanups
+                item for item in rotated
                 if id(item) not in self._cleanup_in_progress
             ]
             for item in candidates:
@@ -109,11 +116,17 @@ class Deliveries:
             return False
         settled: list[OwnedCleanupError] = []
         try:
-            for cleanup_error in candidates:
-                if time.monotonic() >= deadline:
+            count = len(candidates)
+            for idx, cleanup_error in enumerate(candidates):
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
                     break
+                # Slice remaining budget fairly across candidates so one slow scope cannot starve
+                # recoverable siblings within the same pass.
+                item_deadline = now + (remaining / (count - idx))
                 try:
-                    cleanup_error.retry_cleanup(deadline=deadline)
+                    cleanup_error.retry_cleanup(deadline=item_deadline)
                 except Exception:
                     continue
                 settled.append(cleanup_error)

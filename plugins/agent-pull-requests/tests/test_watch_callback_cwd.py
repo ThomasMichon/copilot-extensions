@@ -319,6 +319,7 @@ def test_v2_subscription_map_preserves_storage_ids_partitions_and_never_downgrad
 
         disk_v2 = json.loads(paths.isolated_subscriptions.read_bytes())
         assert disk_v2["activeStateVersion"] == 2
+        assert disk_v2["engineGeneration"] == watch_storage.WATCH_MAP_ENGINE_GENERATION
         assert disk_v2["envelopeExtension"] == {"retained": True}
         assert disk_v2["stateByVersion"]["1"] == initial_v1["stateByVersion"]["1"]
         assert disk_v2["stateByVersion"]["3"] == {"futureOpaque": {"keep": 1}}
@@ -334,8 +335,8 @@ def test_v2_subscription_map_preserves_storage_ids_partitions_and_never_downgrad
         assert legacy_entry["notify"]["cwd"] == str(dir_a)
         assert "registration_id" not in legacy_entry and "pending" not in legacy_entry
 
-        # Older v1-only storage parser must refuse activeStateVersion == 2.
-        with pytest.raises(ValueError, match="active state version"):
+        # Older v1-only storage parser must refuse the advanced engineGeneration.
+        with pytest.raises(ValueError, match="newer engine generation"):
             watch_storage._subscription_entries(disk_v2)
     finally:
         first.close(timeout=3)
@@ -368,6 +369,7 @@ def test_v2_subscription_map_preserves_storage_ids_partitions_and_never_downgrad
         })["unregistered"] is True
         after_empty = json.loads(paths.isolated_subscriptions.read_bytes())
         assert after_empty["activeStateVersion"] == 2
+        assert after_empty["engineGeneration"] == watch_storage.WATCH_MAP_ENGINE_GENERATION
         assert after_empty["stateByVersion"]["2"]["subscriptions"] == {}
         assert after_empty["stateByVersion"]["1"] == initial_v1["stateByVersion"]["1"]
         assert after_empty["stateByVersion"]["3"] == {"futureOpaque": {"keep": 1}}
@@ -811,6 +813,171 @@ def test_unsettled_cleanups_count_against_max_workers_and_settle_during_normal_o
         )
     finally:
         owner.close(timeout=3)
+
+
+def test_v2_map_advances_engine_generation_and_refuses_prior_restart_populated_and_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "state"
+    sub_dir = tmp_path / "sub-dir"
+    root.mkdir()
+    sub_dir.mkdir()
+    paths = watch_state_paths(root)
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+
+    owner = _active_writer(root, poll_interval=30.0)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.activate(timeout=3)
+        assert owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 7,
+            "subscriber_id": "map-epoch-sub",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(sub_dir)},
+        })["registered"] is True
+        disk = json.loads(paths.isolated_subscriptions.read_bytes())
+        assert disk["activeStateVersion"] == 2
+        assert disk["engineGeneration"] == watch_storage.WATCH_MAP_ENGINE_GENERATION
+
+        # Populated map must refuse prior-generation restart request without stopping owner.
+        refused_pop = owner.compute(
+            "shutdown", {"restart_engine_generation": watch_storage.WATCH_ENGINE_GENERATION},
+        )
+        assert "error" in refused_pop and not refused_pop.get("shutting_down")
+        assert owner.daemon.effects_enabled
+
+        # Empty map retains the advanced epoch and still refuses prior-generation restart.
+        assert owner.compute("unregister", {
+            "repo": "owner/repo", "number": 7, "subscriber_id": "map-epoch-sub",
+        })["unregistered"] is True
+        disk_empty = json.loads(paths.isolated_subscriptions.read_bytes())
+        assert disk_empty["activeStateVersion"] == 2
+        assert disk_empty["engineGeneration"] == watch_storage.WATCH_MAP_ENGINE_GENERATION
+        assert disk_empty["stateByVersion"]["2"]["subscriptions"] == {}
+
+        refused_empty = owner.compute(
+            "shutdown", {"restart_engine_generation": watch_storage.WATCH_ENGINE_GENERATION},
+        )
+        assert "error" in refused_empty and not refused_empty.get("shutting_down")
+        assert owner.daemon.effects_enabled
+
+        # Compatible map-generation restart request succeeds cleanly.
+        accepted = owner.compute(
+            "shutdown",
+            {"restart_engine_generation": watch_storage.WATCH_MAP_ENGINE_GENERATION},
+        )
+        assert accepted == {"shutting_down": True}
+    finally:
+        owner.close(timeout=3)
+
+    # Downgrading engineGeneration back to 1 on an activeStateVersion == 2 envelope must refuse.
+    tampered = json.loads(paths.isolated_subscriptions.read_bytes())
+    tampered["engineGeneration"] = watch_storage.WATCH_ENGINE_GENERATION
+    write_private(paths.isolated_subscriptions, tampered, create_parent=False)
+    cold = _active_writer(root)
+    try:
+        with pytest.raises(PermissionError, match="updated engine generation"):
+            cold.adopt_active_state_transition(timeout=3)
+        assert not cold.writer_held
+    finally:
+        cold.close(timeout=3)
+
+
+def test_unsettled_cleanup_rotation_prevents_deadline_hog_from_starving_recoverable_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_pull_requests import watch_notification
+
+    root = tmp_path / "state"
+    sub_dir = tmp_path / "sub-dir"
+    root.mkdir()
+    sub_dir.mkdir()
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+
+    release_hog = False
+    hog_attempts = 0
+    recoverable_settled = False
+    third_launched = 0
+
+    def hog_retry(deadline: float) -> None:
+        nonlocal hog_attempts
+        hog_attempts += 1
+        if release_hog:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(remaining + 0.01, 0.3))
+        raise OSError("slow cleanup consumed its entire deadline")
+
+    def recoverable_retry(_deadline: float) -> None:
+        nonlocal recoverable_settled
+        recoverable_settled = True
+
+    hog_error = OwnedCleanupError(None, cleanup_retry=hog_retry)
+    recoverable_error = OwnedCleanupError(None, cleanup_retry=recoverable_retry)
+
+    def controlled_owned(argv: list[str], **_kwargs: Any) -> Any:
+        nonlocal third_launched
+        script = argv[-1]
+        if script == "hog.py":
+            raise hog_error
+        if script == "recoverable.py":
+            raise recoverable_error
+        third_launched += 1
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(watch_notification, "run_owned", controlled_owned)
+
+    snapshots = {
+        1: PRSnapshot(pr_state="open", merged=False, head_sha="a" * 40),
+        2: PRSnapshot(pr_state="open", merged=False, head_sha="b" * 40),
+        3: PRSnapshot(pr_state="open", merged=False, head_sha="c" * 40),
+    }
+    owner = _active_writer(root, fetch=lambda _r, n: snapshots[n], poll_interval=0.02)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.daemon._deliveries.max_workers = 2
+        owner.activate(timeout=3)
+        for num, sub_id, script in (
+            (1, "hog-sub", "hog.py"),
+            (2, "rec-sub", "recoverable.py"),
+            (3, "third-sub", "third.py"),
+        ):
+            assert owner.compute("register", {
+                "repo": "owner/repo",
+                "number": num,
+                "subscriber_id": sub_id,
+                "until": [MERGED],
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                "notify": {"argv": [sys.executable, script], "cwd": str(sub_dir)},
+            })["registered"] is True
+
+        # Trigger hog first, then recoverable second, then third while capacity=2 is full.
+        snapshots[1] = PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40)
+        _wait_until(
+            lambda: hog_error in owner.daemon._deliveries.unsettled_cleanups,
+            timeout=5.0,
+        )
+        snapshots[2] = PRSnapshot(pr_state="closed", merged=True, head_sha="b" * 40)
+        snapshots[3] = PRSnapshot(pr_state="closed", merged=True, head_sha="c" * 40)
+
+        # Even while hog keeps consuming its deadline, rotation + fair slicing settles
+        # recoverable_error promptly, freeing 1 capacity slot so third-sub launches.
+        _wait_until(
+            lambda: recoverable_settled and third_launched == 1,
+            timeout=6.0,
+        )
+        assert hog_attempts >= 1
+        assert owner.daemon._deliveries.unsettled_cleanups == [hog_error]
+    finally:
+        release_hog = True
+        owner.close(timeout=5)
 
 
 def test_poll_loop_persist_refusal_rolls_back_legacy_cwd_with_original_storage_id(
