@@ -79,7 +79,13 @@ class TenantConfigError(ValueError):
 
 
 def _aw_home(aw_home: Path | None = None) -> Path:
-    return aw_home or (Path.home() / ".agent-worktrees")  # marketplace-isolation: allow registry
+    if aw_home is not None:
+        return aw_home
+    from .repo_trust import application_registry
+
+    return application_registry() or (
+        Path.home() / ".agent-worktrees"  # marketplace-isolation: allow registry
+    )
 
 
 def current_platform() -> str:
@@ -92,7 +98,7 @@ def current_platform() -> str:
     return "linux"
 
 
-def _read_yaml(path: Path) -> dict:
+def _read_yaml(path: Path) -> dict[str, Any]:
     """Read a YAML mapping, gracefully returning ``{}`` when missing/unreadable."""
     if not path.is_file():
         return {}
@@ -103,7 +109,7 @@ def _read_yaml(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _resolve_repo_path(name: str, entry: dict, srcroot: dict, plat: str) -> Path | None:
+def _resolve_repo_path(name: str, entry: dict[str, Any], srcroot: dict[str, Any], plat: str) -> Path | None:
     """Resolve a repo checkout path from its ``repos.yaml`` entry (see
     agent-machines' ``discover.resolve_repo_path``). ``~`` shorthands are
     expanded so an unexpanded home never silently drops a repo."""
@@ -195,7 +201,7 @@ def _as_str_list(value: Any, location: str) -> list[str]:
     return [s for s in items if s]
 
 
-def parse_tenant_block(data: dict, *, source: str, default_id: str) -> dict | None:
+def parse_tenant_block(data: dict[str, Any], *, source: str, default_id: str) -> dict[str, Any] | None:
     """Validate and normalize a repo's ``tenant`` block.
 
     Returns the normalized block, or ``None`` when the file carries no tenant
@@ -362,7 +368,7 @@ class ResolvedTenant:
         }
 
 
-def _machine_supplement(home: Path, tenant_id: str) -> dict:
+def _machine_supplement(home: Path, tenant_id: str) -> dict[str, Any]:
     """Read the uncommitted machine-local per-tenant supplement (transport +
     secrets). Absent -> ``{}``."""
     path = home / TENANT_SUPPLEMENT_DIR / f"{tenant_id}.yaml"
@@ -370,7 +376,7 @@ def _machine_supplement(home: Path, tenant_id: str) -> dict:
 
 
 def resolve_tenant(
-    block: dict,
+    block: dict[str, Any],
     *,
     repo_name: str,
     repo_path: Path,
@@ -383,8 +389,8 @@ def resolve_tenant(
     roles = list(block["roles"])
     enabled = block["enabled"]
 
-    sync: dict = dict(block.get("sync") or {})
-    chronicle: dict = dict(block.get("chronicle") or {})
+    sync: dict[str, Any] = dict(block.get("sync") or {})
+    chronicle: dict[str, Any] = dict(block.get("chronicle") or {})
 
     advisories: list[str] = []
     if block.get("future_schema"):

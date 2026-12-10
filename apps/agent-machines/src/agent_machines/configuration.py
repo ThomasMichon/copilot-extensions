@@ -9,6 +9,9 @@ from typing import Any
 
 from agent_procutil.owned_process import run_caller_owned
 from configuration_context import context_from_owner, delivered_context, read_owner_context, ready_owner_prefix
+from configuration_context.footprint import (
+    application_root, retained_runtime_sdk, same_owner, worktrees_runtime_root,
+)
 from configuration_context.runtime import deployed_runtime_python
 from configuration_layers import ConfigurationError, Layer, compose
 
@@ -18,7 +21,32 @@ from .manifest import ManifestError, RequirementPackage, resolve_for_machine
 FIELDS = {"model", "effortLevel"}
 
 
+def _app_owner_prefix(application: Path) -> list[str] | None:
+    """The sibling Worktrees application, resolved through this slot's retained helper."""
+    peer = worktrees_runtime_root(application)
+    path = retained_runtime_sdk()
+    if not peer.is_dir():
+        return None
+    if (peer / ".installation-ownership.json").exists():
+        raise _peer_launch.ContextRefused("legacy configuration owner has installation-cell ownership")
+    if path is None:
+        return None
+    from configuration_context.readiness import qualify_resolver
+
+    qualify_resolver(path, "agent-machines", "agent_machines")
+    resolver = _peer_launch._load_primitive(path, "_machines_configuration_runtime")
+    return ready_owner_prefix(peer, "agent_worktrees", resolver=resolver.resolve_python)
+
+
 def _legacy_report(root: Path) -> dict[str, Any] | None:
+    environment = _peer_launch.legacy_peer_environment(dict(os.environ))
+    environment.pop("AGENT_CONFIGURATION_CONTEXT", None)
+    application = application_root("agent-machines", origin=__file__)
+    if application is not None:
+        prefix = _app_owner_prefix(application)
+        if not prefix:
+            return None
+        return read_owner_context(prefix, root, environment=environment)
     legacy = Path.home() / ".agent-machines"
     own_root = Path(os.environ.get("AGENT_RT_ROOT") or legacy)
     peer = Path.home() / ".agent-worktrees"
@@ -26,8 +54,6 @@ def _legacy_report(root: Path) -> dict[str, Any] | None:
         return None
     if (peer / ".installation-ownership.json").exists():
         raise _peer_launch.ContextRefused("legacy configuration owner has installation-cell ownership")
-    environment = _peer_launch.legacy_peer_environment(dict(os.environ))
-    environment.pop("AGENT_CONFIGURATION_CONTEXT", None)
     path = own_root / "bin" / ("resolve-runtime.ps1" if os.name == "nt" else "resolve-runtime.sh")
     prefix = ready_owner_prefix(
         peer, "agent_worktrees",
@@ -73,10 +99,7 @@ def owner_report(root: Path) -> dict[str, Any] | None:
         if own is not None:
             return report
         fresh = _legacy_report(root)
-        if fresh is None or any(
-            context_from_owner(fresh)[key] != context_from_owner(report)[key]
-            for key in ("repository_id", "installation_cell")
-        ):
+        if fresh is None or not same_owner(context_from_owner(fresh), context_from_owner(report)):
             raise ConfigurationError("delivered configuration has no matching qualified owner")
         return fresh
     if own is None:
