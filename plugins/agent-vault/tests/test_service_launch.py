@@ -138,6 +138,67 @@ def test_ensure_waits_for_transition_without_spawning_a_duplicate(
     assert recorded_spawns == []
 
 
+def test_app_footprint_skips_legacy_systemd_unit_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-vault"
+    monkeypatch.setenv(config.HOME_ENV, str(app_root))
+    monkeypatch.delenv(config.SYSTEMD_UNIT_ENV, raising=False)
+    monkeypatch.delenv(config.BIND_PORT_ENV, raising=False)
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(
+        config, "resolve_context",
+        lambda: SimpleNamespace(port=19999, sources={"port": "default"}),
+    )
+    systemctl_calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        systemctl_calls.append(list(argv))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert cli.start_service() is True
+    assert systemctl_calls == []
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
+
+
+def test_app_footprint_honors_explicit_systemd_unit_and_legacy_keeps_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    systemctl_calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        systemctl_calls.append(list(argv))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True})
+
+    # Explicit AGENT_VAULT_SYSTEMD_UNIT still works on the application footprint.
+    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-vault"
+    monkeypatch.setenv(config.HOME_ENV, str(app_root))
+    monkeypatch.setenv(config.SYSTEMD_UNIT_ENV, "copilot-agent-vault.service")
+    assert cli._start_service_systemd() is True
+    assert systemctl_calls == [
+        ["systemctl", "--user", "is-enabled", "copilot-agent-vault.service"],
+        ["systemctl", "--user", "start", "copilot-agent-vault.service"],
+    ]
+
+    # Legacy footprint with no env override still falls back to agent-vault.service.
+    systemctl_calls.clear()
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path / ".agent-vault"))
+    monkeypatch.delenv(config.SYSTEMD_UNIT_ENV, raising=False)
+    assert cli._start_service_systemd() is True
+    assert systemctl_calls[0] == ["systemctl", "--user", "is-enabled", "agent-vault.service"]
+
+
+
 def test_windows_self_daemonize_launches_through_spawn_service(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: calls.append(list(args)))

@@ -1,0 +1,9 @@
+{
+  "comment": "Skip the legacy agent-vault.service systemd fallback on POSIX when running from the application footprint (<suite>/apps/agent-vault) with AGENT_VAULT_SYSTEMD_UNIT unset (ThomasMichon/copilot-extensions#15967)",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
