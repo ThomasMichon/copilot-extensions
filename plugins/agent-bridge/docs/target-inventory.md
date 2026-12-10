@@ -584,6 +584,35 @@ unstructured post-attempt server failures and transport drops retain
 unfinished ownership and report `native_end_unconfirmed` (502) without
 automatic retry.
 
+### Guarded placement admission and anchor break-glass
+
+The `guarded_placement_admission: 1` health capability enforces atomic
+active and last-assigned placement admission through `SessionManager` and
+SQLite `BEGIN IMMEDIATE` transactions:
+
+- Creating a new worktree starts a new session, while resuming an existing
+  worktree selects its prior native session and refuses when a legacy
+  handoff is pending.
+- A local worktree with any non-ended managed session (active, `stopped`,
+  `failed`, unknown launch, or rehydrated after daemon restart), active
+  `worktree_ownership`, or fresh live CLI session refuses another `create`
+  with HTTP 409 `placement_assigned` until explicit `end` releases the
+  assignment (without deleting Copilot native history or unrelated owners).
+  The ground-layer head guard cross-checks bridge IDs, native ACP IDs, and
+  fresh live CLI sessions so live/stopped heads are never treated as stale.
+- Anchor-root creation on a worktree-capable repository defaults to managed
+  worktree allocation. Direct anchor creation refuses with HTTP 409
+  `anchor_direct_requires_break_glass` unless explicit `--anchor`
+  (`anchor_direct: true`) and scoped `--break-glass direct-anchor` are
+  supplied; creating a second bridge on an already-assigned anchor requires
+  `--anchor --break-glass additional-anchor` (else HTTP 409
+  `anchor_additional_requires_break_glass`). Both break-glass modes verify
+  local repository eligibility, reject pending handoffs
+  (`worktree_head_pending`), and refuse retained runtime/recovery custody
+  (`anchor_custody_held`) before effects. Older daemons lacking
+  `guarded_placement_admission: 1` refuse `--anchor`/`--break-glass`
+  requests with HTTP 426 before POST.
+
 ### Ordinary selector defaults and legacy support
 
 The CLI contract `bridge-cli/ordinary-selectors/v2` makes plain `send ID PROMPT`,

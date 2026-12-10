@@ -592,6 +592,8 @@ def _resolve_target(
     target_dir: str | None = None,
     worktree_id: str | None = None,
     caller_id: str | None = None,
+    anchor_direct: bool = False,
+    anchor_break_glass: str | None = None,
 ) -> str:
     core = _core()
     from .client import BridgeClientError
@@ -664,6 +666,8 @@ def _resolve_target(
             worktree_id=worktree_id,
             agent_inventory=agents,
             caller_id=caller_id,
+            **({"anchor_direct": anchor_direct, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct or anchor_break_glass is not None else {}),
         ))
 
     try:
@@ -680,6 +684,8 @@ def _resolve_target(
             worktree_id=worktree_id,
             agent_inventory=agents,
             caller_id=caller_id,
+            **({"anchor_direct": anchor_direct, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct or anchor_break_glass is not None else {}),
         ))
     except BridgeClientError as exc:
         if exc.status != 404:
@@ -713,6 +719,21 @@ def _match_agents(target: str, agents: list[dict[str, Any]]) -> list[str]:
 
 
 def _cmd_create(args: argparse.Namespace) -> None:
+    anchor_direct = bool(getattr(args, "anchor_direct", False))
+    anchor_break_glass = getattr(args, "anchor_break_glass", None)
+    if anchor_direct and anchor_break_glass is None:
+        print("[FAIL] --anchor requires --break-glass (direct-anchor or additional-anchor)", file=sys.stderr)
+        sys.exit(2)
+    if anchor_break_glass is not None and not anchor_direct:
+        print("[FAIL] --break-glass requires explicit --anchor selection", file=sys.stderr)
+        sys.exit(2)
+    if anchor_direct and (
+        getattr(args, "cli", False)
+        or getattr(args, "creation_key", None) is not None
+        or getattr(args, "provider_instance", False)
+    ):
+        print("[FAIL] --anchor cannot combine with --cli, --creation-key, or --provider-instance", file=sys.stderr)
+        sys.exit(2)
     dispatch_origin = workspace_creation_cli.validate_origin_arguments(args)
     worktree_writer = workspace_creation_cli.validate_arguments(args)
     if getattr(args, "detach", False) and not getattr(args, "cli", False):
@@ -788,6 +809,8 @@ def _cmd_create(args: argparse.Namespace) -> None:
             target_dir=getattr(args, "target_dir", None),
             worktree_id=getattr(args, "worktree_id", None),
             caller_id=caller_id,
+            **({"anchor_direct": True, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct else {}),
         )
     except _AgentSessionConflict as conflict:
         sid = conflict.existing_session_id
@@ -953,6 +976,8 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     create_p.add_argument("--charter", dest="charter", default=None, metavar="AGENT", help="Optional .github/agents/<charter>.agent.md behavior overlay -- passed as Copilot's own --agent flag on the launched session, independent of TARGET (the venue this session spawns onto).")
     create_p.add_argument("--target-dir", dest="target_dir", default=None, metavar="PATH", help="Run this agent session in an existing checkout directory.")
     create_p.add_argument("--worktree-id", dest="worktree_id", default=None, metavar="ID", help="Bind the created session to an existing agent-worktrees worktree id.")
+    create_p.add_argument("--anchor", dest="anchor_direct", action="store_true", default=False, help="Explicitly target a repository anchor root instead of allocating a managed worktree (requires --break-glass).")
+    create_p.add_argument("--break-glass", dest="anchor_break_glass", choices=["direct-anchor", "additional-anchor"], default=None, help="Scoped break-glass for direct or additional anchor creation (requires --anchor).")
     workspace_creation_cli.add_arguments(create_p)
     create_p.add_argument("--cli", action="store_true", help="Deliver a live, human-attachable CLI-mode Copilot session on the venue TARGET names (codespace:<name>, container:<name>, or ssh:<name>) instead of an ordinary headless ACP session -- hands off entirely to that provider's own `copilot` verb, optionally seeded with the positional prompt as its first turn (agent-bridge-cli-mode-sessions Phase 4). Defaults to anchor mode on the venue (no worktree required). Refused for a bare/unprefixed TARGET -- use `agent-worktrees copilot` directly for a local session.")
     create_p.add_argument("--driver", default=None, metavar="LABEL", help="With --cli: forwarded to the remote `agent-worktrees copilot --driver` (stamps the 'driven by' banner).")

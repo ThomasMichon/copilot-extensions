@@ -101,6 +101,8 @@ class SessionStartClientMixin(_Base):
         remote_session_id: str | None = None,
         worktree_writer: dict[str, Any] | None = None,
         dispatch_origin: dict[str, Any] | None = None,
+        anchor_direct: bool = False,
+        anchor_break_glass: str | None = None,
     ) -> dict[str, Any]:
         """POST /api/v1/sessions
 
@@ -241,6 +243,17 @@ class SessionStartClientMixin(_Base):
             from .dispatch_origin import CAPABILITY as ORIGIN_CAPABILITY
 
             capabilities[ORIGIN_CAPABILITY] = 1
+        if anchor_direct or anchor_break_glass is not None:
+            from .placement_admission import CAPABILITY as PLACEMENT_CAPABILITY
+
+            if not anchor_direct or anchor_break_glass not in ("direct-anchor", "additional-anchor"):
+                raise ValueError(
+                    "anchor_direct and anchor_break_glass ('direct-anchor' or 'additional-anchor') "
+                    "must be supplied together",
+                )
+            body["anchor_direct"] = True
+            body["anchor_break_glass"] = anchor_break_glass
+            capabilities[PLACEMENT_CAPABILITY] = 1
         if capabilities:
             from .client_protocol_floor import protocol_floored_request
             from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION

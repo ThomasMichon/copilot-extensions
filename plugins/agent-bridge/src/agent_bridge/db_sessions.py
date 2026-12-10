@@ -67,6 +67,10 @@ class _SessionsMixin:
         background_recovery_enabled: bool = True,
         runtime_admission: RuntimeAdmission | None = None,
         _on_create: Callable[[sqlite3.Connection], None] | None = None,
+        placement_worktree_id: str | None = None,
+        placement_anchor_dir: str | None = None,
+        allow_additional_anchor: bool = False,
+        exclude_session_ids: tuple[str, ...] = (),
     ) -> None:
         self = cast("Database", self)
         statement = (
@@ -82,9 +86,31 @@ class _SessionsMixin:
              status, config_json, target_json,
              int(background_recovery_enabled and runtime_admission is None),
              now, now, acp_session_id, admission_document(runtime_admission))
+        if _on_create is not None and runtime_admission is not None:
+            raise ValueError("Ordinary native import cannot borrow runtime admission")
+        if placement_worktree_id is not None or placement_anchor_dir is not None:
+            from .placement_admission import assert_placement_free_in_tx
+
+            with self._runtime_transaction(
+                write=True,
+                full_sync=runtime_admission is not None or _on_create is not None,
+                membership=True,
+            ) as conn:
+                assert_placement_free_in_tx(
+                    conn,
+                    worktree_id=placement_worktree_id,
+                    anchor_dir=placement_anchor_dir,
+                    allow_additional_anchor=allow_additional_anchor,
+                    require_no_anchor_custody=placement_anchor_dir is not None,
+                    exclude_session_ids=(session_id, *exclude_session_ids),
+                    now=now,
+                    retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
+                )
+                conn.execute(statement, parameters)
+                if _on_create is not None:
+                    _on_create(conn)
+            return
         if _on_create is not None:
-            if runtime_admission is not None:
-                raise ValueError("Ordinary native import cannot borrow runtime admission")
             with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
                 conn.execute(statement, parameters)
                 _on_create(conn)

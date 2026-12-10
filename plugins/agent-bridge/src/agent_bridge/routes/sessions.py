@@ -493,12 +493,11 @@ def _enforce_worktree_head_guard(
     if not head.occupied:
         return
     if head.active and head.head_session and mgr is not None:
-        known_ids = {session.session_id for session in mgr.list_sessions()}
-        if head.head_session not in known_ids:
+        from ..placement_admission import known_worktree_session_ids
+
+        if head.head_session not in known_worktree_session_ids(mgr, worktree_id):
             log.warning(
-                "worktree %s head guard: asserted head session %s is absent "
-                "from agent-bridge's own session store; treating as stale "
-                "and permitting the create",
+                "worktree %s head guard: asserted head session %s is absent from agent-bridge; permitting create",
                 worktree_id, head.head_session,
             )
             return
@@ -721,35 +720,35 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
                 "container or CodeSpace target",
             )
 
-    # Per-session env overrides (e.g. BYOK provider selection) merge onto the
-    # agent's declared env, per-session winning (applied by the transport).
     request_env, source = apply_request_preferences(req, request.app.state, target)
-
+    from ..placement_admission import PlacementAdmissionError, enforce_anchor_policy
     from ..workspace_creation import start_request
+    try:
+        allow_additional_anchor, placement_anchor_dir = enforce_anchor_policy(req, target, resolver, mgr, agent_name=agent_name)
+    except PlacementAdmissionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
     creation = await start_request(req, mgr, target, agent_name=agent_name, env=request_env, source=source)
     if creation is not None:
         return creation
-
     try:
         session = await mgr.start_session(
             target, agent_name=agent_name, caller_id=req.caller_id,
             caller_session_id=req.caller_session_id, mcp_servers=req.mcp_servers,
-            copilot_args=req.copilot_args,
-            env_overrides=request_env or None,
-            caller_owner_ref=req.caller_owner_ref,
-            model=req.model, effort=req.effort,
-            parity_fault=req.parity_fault,
+            copilot_args=req.copilot_args, env_overrides=request_env or None,
+            caller_owner_ref=req.caller_owner_ref, model=req.model, effort=req.effort,
+            parity_fault=req.parity_fault, placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
         )
+    except PlacementAdmissionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
     except (DaemonDrainingError, LocalLaunchPreparationError) as exc:
         raise start_refusal(exc, agent_name=agent_name, target_dir=target.cwd, log=log) from exc
     except SessionConflictError as exc:
         raise HTTPException(
             status_code=409,
             detail={
-                "error": "session_conflict",
-                "message": str(exc),
-                "existing_session_id": exc.existing_session_id,
-                "agent_name": exc.agent_name,
+                "error": "session_conflict", "message": str(exc),
+                "existing_session_id": exc.existing_session_id, "agent_name": exc.agent_name,
             },
         )
 

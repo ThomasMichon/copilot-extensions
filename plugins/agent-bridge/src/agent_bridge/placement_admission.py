@@ -1,0 +1,385 @@
+"""Atomic placement admission and anchor-root break-glass enforcement."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from .agent_registry import _normalize_repo_basename
+from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
+from .singleton_anchor import anchor_session_key, repo_name_from_anchor_key
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
+    from .session_start_models import StartSessionRequest
+    from .transport import SpawnTarget
+
+CAPABILITY = "guarded_placement_admission"
+AnchorBreakGlass = Literal["direct-anchor", "additional-anchor"]
+
+
+class PlacementAdmissionError(ValueError):
+    """Structured 409 refusal for occupied placements or unapproved anchor use."""
+
+    def __init__(
+        self, code: str, message: str, *, status_code: int = 409, **extra: Any,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.extra = {k: v for k, v in extra.items() if v is not None}
+
+    def detail(self) -> dict[str, Any]:
+        return {"code": self.code, "message": self.message, **self.extra}
+
+
+def norm_path(raw: str | None) -> str | None:
+    """Normalize a local filesystem path for exact anchor comparisons."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return os.path.normcase(os.path.realpath(raw.strip()))
+
+
+def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
+    """Return managed bridge IDs, native ACP IDs, and fresh live CLI IDs known for worktree_id."""
+    known: set[str] = set()
+    for session in mgr.list_sessions():
+        sid = getattr(session, "session_id", None)
+        if sid:
+            known.add(sid)
+        acp_id = getattr(session, "acp_session_id", None)
+        if acp_id:
+            known.add(acp_id)
+    db = getattr(mgr, "db", None)
+    list_live = getattr(db, "list_fresh_live_sessions", None)
+    if callable(list_live):
+        for live in list_live(worktree_id, now=time.time()):
+            sid = live.get("session_id")
+            if isinstance(sid, str) and sid:
+                known.add(sid)
+    return known
+
+
+def _find_anchor_agent(
+    resolver: Any, agent_name: str | None, target: SpawnTarget,
+) -> tuple[Any | None, str | None]:
+    """Return ``(agent_config, repo_name)`` if ``target`` points to a registered anchor root."""
+    agents = getattr(resolver, "agents", None) if resolver is not None else None
+    if not isinstance(agents, dict):
+        return None, None
+    anchor_repo = repo_name_from_anchor_key(target.worktree_id or "")
+    target_norm = norm_path(target.cwd)
+    if anchor_repo:
+        want = _normalize_repo_basename(anchor_repo)
+        for cfg in agents.values():
+            if getattr(cfg, "type", "local") != "local":
+                continue
+            names = {getattr(cfg, "name", None), getattr(cfg, "project", None)}
+            if any(isinstance(n, str) and _normalize_repo_basename(n) == want for n in names):
+                return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None) or anchor_repo
+    if agent_name and agent_name in agents:
+        cfg = agents[agent_name]
+        if getattr(cfg, "type", "local") == "local":
+            cfg_norm = norm_path(getattr(cfg, "cwd", None))
+            if cfg_norm and target_norm and cfg_norm == target_norm:
+                return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None) or agent_name
+    if target_norm:
+        for cfg in agents.values():
+            if getattr(cfg, "type", "local") != "local":
+                continue
+            if norm_path(getattr(cfg, "cwd", None)) == target_norm:
+                return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None)
+    return None, None
+
+
+def _anchor_session_ids(
+    conn: sqlite3.Connection,
+    *,
+    anchor_dir: str,
+    anchor_key: str | None,
+    exclude: set[str],
+    now: float,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return ``([(session_id, status), ...], [live_session_id, ...])`` assigned to an anchor."""
+    managed: list[tuple[str, str]] = []
+    for row in conn.execute(
+        "SELECT id, status, target_dir, json_extract(target_json, '$.worktree_id') AS wid "
+        "FROM sessions WHERE status != 'ended' AND target_type = 'local'",
+    ).fetchall():
+        sid = row["id"]
+        if sid in exclude:
+            continue
+        if (anchor_key and row["wid"] == anchor_key) or (
+            row["target_dir"] and norm_path(row["target_dir"]) == anchor_dir
+        ):
+            managed.append((sid, row["status"]))
+    live: list[str] = []
+    for row in conn.execute(
+        "SELECT session_id, worktree_id, cwd, status, updated_at FROM live_sessions",
+    ).fetchall():
+        sid = row["session_id"]
+        if sid in exclude or not live_session_is_fresh(dict(row), now, LIVE_SESSION_STALE_SECONDS):
+            continue
+        if (anchor_key and row["worktree_id"] == anchor_key) or (
+            row["cwd"] and norm_path(row["cwd"]) == anchor_dir
+        ):
+            live.append(sid)
+    return managed, live
+
+
+def assert_placement_free_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    worktree_id: str | None = None,
+    anchor_dir: str | None = None,
+    allow_additional_anchor: bool = False,
+    require_no_anchor_custody: bool = False,
+    exclude_session_ids: tuple[str, ...] = (),
+    now: float | None = None,
+    retained_recovery_predicate: str | None = None,
+) -> None:
+    """Atomically verify placement availability and custody inside a SQLite write transaction."""
+    ts = time.time() if now is None else now
+    exclude = {sid for sid in exclude_session_ids if sid}
+
+    if require_no_anchor_custody and anchor_dir:
+        managed_anchor, _live_anchor = _anchor_session_ids(
+            conn,
+            anchor_dir=anchor_dir,
+            anchor_key=worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None,
+            exclude=exclude,
+            now=ts,
+        )
+        for sid, _status in managed_anchor:
+            pred = retained_recovery_predicate or "0"
+            held = conn.execute(
+                "SELECT 1 FROM sessions WHERE id=? AND "
+                f"(runtime_custody_json IS NOT NULL OR ({pred})) "
+                "UNION ALL SELECT 1 FROM turns WHERE session_id=? "
+                "AND runtime_custody_json IS NOT NULL",
+                (sid, sid),
+            ).fetchone()
+            if held is not None:
+                raise PlacementAdmissionError(
+                    "anchor_custody_held",
+                    "Retained runtime or recovery custody blocks anchor break-glass creation",
+                    existing_session_id=sid,
+                    worktree_id=worktree_id,
+                )
+
+    if allow_additional_anchor:
+        return
+
+    if worktree_id:
+        for row in conn.execute(
+            "SELECT id, status FROM sessions "
+            "WHERE status != 'ended' AND target_type = 'local' "
+            "AND json_extract(target_json, '$.worktree_id') = ?",
+            (worktree_id,),
+        ).fetchall():
+            if row["id"] not in exclude:
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Workspace {worktree_id} already has an assigned bridge ({row['id']}); "
+                    "resume it or explicitly end it before creating another",
+                    worktree_id=worktree_id,
+                    existing_session_id=row["id"],
+                    existing_status=row["status"],
+                )
+        for row in conn.execute(
+            "SELECT session_id FROM worktree_ownership WHERE worktree_id = ?",
+            (worktree_id,),
+        ).fetchall():
+            if row["session_id"] not in exclude:
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Workspace {worktree_id} is currently owned by session {row['session_id']}; "
+                    "resume it or explicitly end it before creating another",
+                    worktree_id=worktree_id,
+                    existing_session_id=row["session_id"],
+                )
+        for row in conn.execute(
+            "SELECT session_id, status, updated_at FROM live_sessions WHERE worktree_id = ?",
+            (worktree_id,),
+        ).fetchall():
+            if row["session_id"] not in exclude and live_session_is_fresh(
+                dict(row), ts, LIVE_SESSION_STALE_SECONDS,
+            ):
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Workspace {worktree_id} has a live session ({row['session_id']}); "
+                    "attach/resume it or end it before creating another",
+                    worktree_id=worktree_id,
+                    existing_session_id=row["session_id"],
+                )
+
+    if anchor_dir:
+        anchor_key = worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None
+        managed_anchor, live_anchor = _anchor_session_ids(
+            conn, anchor_dir=anchor_dir, anchor_key=anchor_key, exclude=exclude, now=ts,
+        )
+        if managed_anchor:
+            sid, status = managed_anchor[0]
+            raise PlacementAdmissionError(
+                "anchor_additional_requires_break_glass",
+                f"Anchor already has an assigned bridge ({sid}); resume or explicitly end it, "
+                "or pass --anchor --break-glass additional-anchor",
+                worktree_id=anchor_key,
+                existing_session_id=sid,
+                existing_status=status,
+                anchor_path=anchor_dir,
+            )
+        if live_anchor:
+            sid = live_anchor[0]
+            raise PlacementAdmissionError(
+                "anchor_additional_requires_break_glass",
+                f"Anchor already has a live session ({sid}); attach or end it, "
+                "or pass --anchor --break-glass additional-anchor",
+                worktree_id=anchor_key,
+                existing_session_id=sid,
+                anchor_path=anchor_dir,
+            )
+
+
+def check_placement_before_start(
+    manager: SessionManager,
+    target: SpawnTarget,
+    *,
+    exclude_session_ids: tuple[str, ...] = (),
+    placement_anchor_dir: str | None = None,
+    allow_additional_anchor: bool = False,
+) -> None:
+    """Fail fast before local plugin preparation or spawn side effects."""
+    if target.type != "local":
+        return
+    worktree_id = target.worktree_id
+    if not worktree_id and not placement_anchor_dir:
+        return
+    exclude = {sid for sid in exclude_session_ids if sid}
+    if not allow_additional_anchor and worktree_id:
+        for existing in manager._sessions.values():
+            if existing.session_id in exclude or existing.status.value == "ended":
+                continue
+            if existing.target.type == "local" and existing.target.worktree_id == worktree_id:
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Workspace {worktree_id} already has an assigned bridge "
+                    f"({existing.session_id}); resume it or explicitly end it before creating another",
+                    worktree_id=worktree_id,
+                    existing_session_id=existing.session_id,
+                    existing_status=existing.status.value,
+                )
+    with manager.db._write_lock:
+        conn = manager.db._get_conn()
+        assert_placement_free_in_tx(
+            conn,
+            worktree_id=worktree_id,
+            anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            require_no_anchor_custody=placement_anchor_dir is not None,
+            exclude_session_ids=exclude_session_ids,
+            retained_recovery_predicate=manager.db._retained_recovery_held_predicate(conn),
+        )
+
+
+def enforce_anchor_policy(
+    req: StartSessionRequest,
+    target: SpawnTarget,
+    resolver: Any,
+    mgr: SessionManager,
+    *,
+    agent_name: str | None = None,
+) -> tuple[bool, str | None]:
+    """Enforce default worktree allocation and explicit scoped break-glass for anchor roots.
+
+    Returns ``(allow_additional_anchor, placement_anchor_dir)``.
+    """
+    from .worktree_head import resolve_head
+
+    anchor_direct = bool(getattr(req, "anchor_direct", False))
+    break_glass = getattr(req, "anchor_break_glass", None)
+    resolved_agent = agent_name if agent_name is not None else req.agent
+    if target.type != "local":
+        if anchor_direct:
+            raise PlacementAdmissionError(
+                "anchor_eligibility_refused",
+                "Direct anchor creation requires a local repository target",
+            )
+        return False, None
+
+    if anchor_direct:
+        if target.worktree_id and repo_name_from_anchor_key(target.worktree_id) is None:
+            raise PlacementAdmissionError(
+                "anchor_eligibility_refused",
+                "Direct anchor break-glass cannot target a non-anchor worktree ID",
+                worktree_id=target.worktree_id,
+            )
+        if not target.cwd or not Path(target.cwd).is_dir():
+            raise PlacementAdmissionError(
+                "anchor_eligibility_refused",
+                "Direct anchor creation requires an existing local repository directory",
+                anchor_path=target.cwd,
+            )
+        if resolved_agent and resolver is not None:
+            cfg = getattr(resolver, "agents", {}).get(resolved_agent)
+            cfg_cwd = norm_path(getattr(cfg, "cwd", None)) if cfg is not None else None
+            if cfg_cwd and req.target_dir and norm_path(req.target_dir) != cfg_cwd:
+                raise PlacementAdmissionError(
+                    "anchor_eligibility_refused",
+                    "Requested --target-dir does not match the selected repository's anchor root",
+                    anchor_path=req.target_dir,
+                )
+
+    matched_cfg, matched_repo = _find_anchor_agent(resolver, resolved_agent, target)
+    if anchor_direct and matched_cfg is None:
+        raise PlacementAdmissionError(
+            "anchor_eligibility_refused",
+            "Direct anchor break-glass requires a registered local repository anchor",
+            anchor_path=target.cwd,
+        )
+    supports_worktrees = getattr(matched_cfg, "supports_worktrees", None) is True
+    explicit_anchor_key = repo_name_from_anchor_key(target.worktree_id or "") is not None
+    is_worktree_capable_anchor = bool(
+        supports_worktrees and (anchor_direct or explicit_anchor_key or (target.explicit_cwd and not target.worktree_id))
+    )
+
+    if is_worktree_capable_anchor and not anchor_direct:
+        anchor_key = anchor_session_key(matched_repo) if matched_repo else target.worktree_id
+        raise PlacementAdmissionError(
+            "anchor_direct_requires_break_glass",
+            "Anchor-root creation defaults to managed worktree allocation; omit --target-dir/"
+            "--anchor to allocate a worktree, or pass explicit --anchor with --break-glass direct-anchor",
+            anchor_path=target.cwd,
+            worktree_id=anchor_key,
+        )
+
+    if not anchor_direct:
+        return False, None
+
+    target.explicit_cwd = True
+    anchor_dir = norm_path(target.cwd)
+    anchor_key = (
+        target.worktree_id
+        or (anchor_session_key(matched_repo) if matched_repo else None)
+    )
+    if anchor_key:
+        head = resolve_head(anchor_key)
+        if head.occupied and not head.active:
+            raise PlacementAdmissionError(
+                "worktree_head_pending",
+                f"Anchor {anchor_key} has a pending handoff; resolve it before creating another session",
+                worktree_id=anchor_key,
+            )
+
+    allow_additional = break_glass == "additional-anchor"
+    check_placement_before_start(
+        mgr,
+        target,
+        placement_anchor_dir=anchor_dir,
+        allow_additional_anchor=allow_additional,
+    )
+    return allow_additional, anchor_dir
