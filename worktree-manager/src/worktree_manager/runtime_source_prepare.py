@@ -108,6 +108,50 @@ def prepare_footprint(
     return output / "footprint"
 
 
+def prepare_local_footprint(
+    tool: Path, local_folder: Path, output: Path, *,
+    commit: str, deadline: float, environment: dict[str, str] | None = None,
+    applications: tuple[str, ...] = (),
+) -> Path:
+    """Export a complete footprint from a validated local-promotion folder without GitHub calls."""
+    from .application_footprints import install_footprint
+    from .engine_environment import _engine_environment
+
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or not 0 < remaining <= 7200:
+        raise ValueError("Local application footprint preparation requires a live finite deadline")
+    provider = tool.parent / "bootstrap_manager_release.py"
+    if not provider.is_file() or not output.is_absolute():
+        raise ValueError("Manager local footprint preparation assets are unavailable")
+    engine = _runtime_installer().engine
+    native: Callable[[Path], str] = engine._native_retained_path
+    command = [
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        "--local-promoted-footprint", str(local_folder),
+        "--commit", commit,
+        "--output", native(output),
+        "--deadline", str(deadline),
+    ]
+    for name in applications:
+        command.extend(["--component", name])
+    if applications and install_footprint() == "new":
+        command.append("--published-applications")
+    result = engine.run_owned(
+        command, cwd=Path(provider.anchor) if os.name == "nt" else provider.parent,
+        env=_engine_environment(environment),
+        timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+    )
+    if (
+        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
+        or time.monotonic() >= deadline
+    ):
+        raise ValueError("Local application footprint preparation returned an over-budget receipt")
+    reported = result.stdout.strip()
+    if not reported or Path(native(Path(reported))) != Path(native(output / "footprint")):
+        raise ValueError("Local application footprint preparer returned a different output")
+    return output / "footprint"
+
+
 def prepare(tool: Path, resolved: ResolvedSource, name: str, output: Path) -> dict[str, Any]:
     from agent_procutil import no_window_kwargs
     from .engine_environment import _engine_environment

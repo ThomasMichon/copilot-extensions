@@ -853,3 +853,159 @@ def test_native_application_lock_remains_copyable(
         **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("mode", ["advance-config", "repeat-env", "dry-run", "raw-source-error"])
+def test_application_update_local_promoted_override_uses_local_wheels_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from worktree_manager import update_driver_cli
+
+    assert promoted_footprint.OVERRIDE_ENV in update_driver_cli._CONTEXT_KEYS
+
+    suite_root = tmp_path / "suite"
+    root = suite_root / "apps" / "worktree-manager"
+    previous = "2" if mode == "repeat-env" else "1"
+    selected = root / "versions" / previous
+    selected.mkdir(parents=True)
+    (selected / "application.json").write_text("{}")
+    (root / "current-version").write_text(previous)
+    source_config.set_source(repo=str(tmp_path / "upstream"), ref="main", root=root)
+
+    commit, tree = "a" * 40, "b" * 40
+    local_dir = tmp_path / "local-promoted"
+    if mode == "raw-source-error":
+        (local_dir / ".changefiles").mkdir(parents=True)
+    else:
+        gen = local_dir / "generations" / "gen-001"
+        (gen / "apps" / "worktree-manager").mkdir(parents=True)
+        (gen / "wheels").mkdir(parents=True)
+        (local_dir / "promoted-footprint.json").write_text(
+            json.dumps({
+                "schema": "copilot-extensions.promoted-footprint",
+                "version": 1,
+                "kind": "local-promotion",
+                "source_commit": commit,
+                "source_tree": tree,
+                "apps": ["worktree-manager"],
+                "generation_dir": "generations/gen-001",
+                "wheels_dir": "generations/gen-001/wheels",
+            }),
+            encoding="utf-8",
+        )
+
+    if mode == "repeat-env":
+        monkeypatch.setenv(promoted_footprint.OVERRIDE_ENV, str(local_dir))
+    else:
+        (suite_root / promoted_footprint.OVERRIDE_FILE_NAME).write_text(
+            json.dumps({
+                "schema": promoted_footprint.OVERRIDE_SCHEMA,
+                "version": promoted_footprint.OVERRIDE_VERSION,
+                "path": str(local_dir),
+            }),
+            encoding="utf-8",
+        )
+
+    # Local-promotion override must never need git or remote acquisition.
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: None)
+    monkeypatch.setattr(update, "acquire", lambda *_a, **_k: pytest.fail("unexpected remote acquire"))
+    monkeypatch.setattr(update, "prepare_footprint", lambda *_a, **_k: pytest.fail("unexpected remote prepare"))
+    monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
+
+    local_calls: list[tuple[Path, str]] = []
+
+    def fake_prepare_local(
+        tool: Path, folder: Path, output: Path, *, commit: str, deadline: float,
+        environment: dict[str, str] | None = None, applications: tuple[str, ...] = (),
+    ) -> Path:
+        assert tool == tmp_path / "trusted-tool"
+        local_calls.append((folder, commit))
+        return tmp_path / "local-footprint"
+
+    def fake_plan(footprint: Path, apps_root: Path, **options: Any) -> tuple[footprints.Application, ...]:
+        assert footprint == tmp_path / "local-footprint"
+        declaration = json.dumps({"construction": {"identity": {"runtime_source": {
+            "source_commit": commit, "source_tree": tree,
+        }}}}).encode()
+        return (footprints.Application(
+            "worktree-manager", "2", footprint / "apps" / "worktree-manager",
+            root.parent / "worktree-manager", "WORKTREE_MANAGER_ROOT", declaration, (),
+        ),)
+
+    def fake_install(apps: tuple[footprints.Application, ...], **options: Any) -> None:
+        (root / "current-version").write_text("2")
+
+    monkeypatch.setattr(update, "prepare_local_footprint", fake_prepare_local)
+    monkeypatch.setattr(footprints, "plan", fake_plan)
+    monkeypatch.setattr(footprints, "select_generation", lambda application, current, **options: application)
+    monkeypatch.setattr(footprints, "install", fake_install)
+
+    result = self_install.self_update(root=root, dry_run=mode == "dry-run")
+    if mode == "raw-source-error":
+        assert result.action == "error"
+        assert result.reason is not None and "raw source footprint" in result.reason
+        assert local_calls == []
+    else:
+        assert local_calls == [(local_dir, commit)]
+        assert result.version == "2"
+        if mode == "repeat-env":
+            assert result.action == "already-current"
+        else:
+            assert result.action == "updated"
+        assert (root / "current-version").read_text() == (previous if mode == "dry-run" else "2")
+
+
+def test_real_footprints_produce_routes_local_promoted_override_to_local_preparer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import footprint_migration_receivers as receivers
+
+    home = tmp_path / "user-home"
+    cfg_dir = home / ".copilot-extensions"
+    cfg_dir.mkdir(parents=True)
+    commit = "e" * 40
+    local_dir = tmp_path / "local-promoted"
+    gen = local_dir / "generations" / "gen-001"
+    (gen / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen / "wheels").mkdir(parents=True)
+    (local_dir / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": commit,
+            "source_tree": "f" * 40,
+            "apps": ["worktree-manager"],
+            "generation_dir": "generations/gen-001",
+            "wheels_dir": "generations/gen-001/wheels",
+        }),
+        encoding="utf-8",
+    )
+    (cfg_dir / promoted_footprint.OVERRIDE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": promoted_footprint.OVERRIDE_SCHEMA,
+            "version": promoted_footprint.OVERRIDE_VERSION,
+            "path": str(local_dir),
+        }),
+        encoding="utf-8",
+    )
+
+    seen: list[tuple[Path, str, tuple[str, ...]]] = []
+
+    def fake_prepare_local(
+        _tool: Path, folder: Path, out: Path, *, commit: str, deadline: float,
+        applications: tuple[str, ...] = (),
+    ) -> Path:
+        seen.append((folder, commit, applications))
+        return out / "footprint"
+
+    monkeypatch.setattr(preparation, "preparer", lambda: tmp_path / "trusted-tool")
+    monkeypatch.setattr(receivers, "footprint_applications", lambda _home: ("worktree-manager", "agent-worktrees"))
+    monkeypatch.setattr(preparation, "prepare_local_footprint", fake_prepare_local)
+    monkeypatch.setattr(acquisition, "acquire", lambda *_a, **_k: pytest.fail("unexpected remote acquire"))
+
+    out = tmp_path / "out" / "stage"
+    result = receivers.RealFootprints().produce(home, out, time.monotonic() + 60)
+    assert result == out / "footprint"
+    assert seen == [(local_dir, commit, ("worktree-manager", "agent-worktrees"))]
+

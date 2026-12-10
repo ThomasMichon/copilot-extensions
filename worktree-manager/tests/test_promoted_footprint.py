@@ -485,3 +485,139 @@ def test_validate_promoted_directory_generation_backed_layout(tmp_path: Path) ->
     with pytest.raises(pf.PromotedFootprintError, match="invalid generation_dir"):
         pf.validate_promoted_directory(root)
 
+
+def _make_local_promotion_dir(root: Path, *, commit: str = "a" * 40, gen_id: str | None = None) -> Path:
+    if gen_id is not None:
+        gen = root / "generations" / gen_id
+        (gen / "apps" / "worktree-manager").mkdir(parents=True)
+        (gen / "wheels").mkdir(parents=True)
+        manifest = _local_manifest(wheels_dir=f"generations/{gen_id}/wheels")
+        manifest["source_commit"] = commit
+        manifest["generation_dir"] = f"generations/{gen_id}"
+        (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    else:
+        (root / "apps" / "worktree-manager").mkdir(parents=True)
+        (root / "wheels").mkdir(parents=True)
+        manifest = _local_manifest()
+        manifest["source_commit"] = commit
+        (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_resolve_promoted_footprint_override_precedence_and_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    cfg_root = home / ".copilot-extensions"
+    cfg_root.mkdir()
+    from_file = _make_local_promotion_dir(home / "from-file", commit="1" * 40, gen_id="g1")
+    from_env = _make_local_promotion_dir(tmp_path / "from-env", commit="2" * 40)
+    from_cli = _make_local_promotion_dir(tmp_path / "from-cli", commit="3" * 40)
+
+    # Unconfigured returns None.
+    assert pf.resolve_promoted_footprint_override(root=cfg_root, env={}) is None
+
+    # Config file with ~ expansion resolves when explicit and env are unset.
+    (cfg_root / pf.OVERRIDE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": pf.OVERRIDE_SCHEMA,
+            "version": pf.OVERRIDE_VERSION,
+            "path": "~/from-file",
+        }),
+        encoding="utf-8",
+    )
+    resolved = pf.resolve_promoted_footprint_override(root=cfg_root, env={})
+    assert resolved is not None
+    folder, meta = resolved
+    assert folder == from_file
+    assert meta["manifest"]["source_commit"] == "1" * 40
+    assert pf.promoted_generation_root(folder, meta) == from_file / "generations" / "g1"
+
+    # Empty env value does not override config file.
+    resolved_empty_env = pf.resolve_promoted_footprint_override(
+        root=cfg_root, env={pf.OVERRIDE_ENV: ""},
+    )
+    assert resolved_empty_env is not None and resolved_empty_env[0] == from_file
+
+    # Env overrides config file.
+    resolved_env = pf.resolve_promoted_footprint_override(
+        root=cfg_root, env={pf.OVERRIDE_ENV: str(from_env)},
+    )
+    assert resolved_env is not None
+    assert resolved_env[0] == from_env
+    assert pf.promoted_generation_root(*resolved_env) == from_env
+
+    # Explicit CLI overrides env and config file.
+    resolved_cli = pf.resolve_promoted_footprint_override(
+        explicit=str(from_cli), root=cfg_root, env={pf.OVERRIDE_ENV: str(from_env)},
+    )
+    assert resolved_cli is not None
+    assert resolved_cli[0] == from_cli
+
+
+def test_resolve_promoted_footprint_override_fails_closed(tmp_path: Path) -> None:
+    cfg_root = tmp_path / "suite-root"
+    cfg_root.mkdir()
+    valid = _make_local_promotion_dir(tmp_path / "valid")
+
+    # Empty explicit string fails closed instead of falling through to env/config.
+    with pytest.raises(pf.PromotedFootprintError, match="nonempty path"):
+        pf.resolve_promoted_footprint_override(
+            explicit="", root=cfg_root, env={pf.OVERRIDE_ENV: str(valid)},
+        )
+
+    # Whitespace-only env value fails closed.
+    with pytest.raises(pf.PromotedFootprintError, match="nonempty path"):
+        pf.resolve_promoted_footprint_override(
+            root=cfg_root, env={pf.OVERRIDE_ENV: "   "},
+        )
+
+    # Relative path fails closed.
+    with pytest.raises(pf.PromotedFootprintError, match="absolute path"):
+        pf.resolve_promoted_footprint_override(explicit="relative/path", root=cfg_root, env={})
+
+    # Missing target directory fails closed.
+    with pytest.raises(pf.PromotedFootprintError, match="does not exist"):
+        pf.resolve_promoted_footprint_override(
+            explicit=str(tmp_path / "missing"), root=cfg_root, env={},
+        )
+
+    # Raw source directory (.changefiles) fails closed.
+    raw = tmp_path / "raw-source"
+    (raw / ".changefiles").mkdir(parents=True)
+    with pytest.raises(pf.PromotedFootprintError, match="raw source footprint"):
+        pf.resolve_promoted_footprint_override(explicit=str(raw), root=cfg_root, env={})
+
+    # Malformed config file fails closed.
+    override_file = cfg_root / pf.OVERRIDE_FILE_NAME
+    override_file.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(pf.PromotedFootprintError, match="Invalid"):
+        pf.resolve_promoted_footprint_override(root=cfg_root, env={})
+
+    # Wrong schema fails closed.
+    override_file.write_text(
+        json.dumps({"schema": "wrong.schema", "version": 1, "path": str(valid)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(pf.PromotedFootprintError, match="Unsupported"):
+        pf.resolve_promoted_footprint_override(root=cfg_root, env={})
+
+    # Symlinked override config fails closed.
+    override_file.unlink()
+    target_cfg = tmp_path / "real-override.json"
+    target_cfg.write_text(
+        json.dumps({"schema": pf.OVERRIDE_SCHEMA, "version": 1, "path": str(valid)}),
+        encoding="utf-8",
+    )
+    try:
+        override_file.symlink_to(target_cfg)
+    except OSError:
+        return
+    with pytest.raises(pf.PromotedFootprintError, match="linked paths"):
+        pf.resolve_promoted_footprint_override(root=cfg_root, env={})
+
+

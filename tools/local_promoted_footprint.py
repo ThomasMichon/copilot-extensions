@@ -460,6 +460,41 @@ def _copy_published_apps(
         shutil.copytree(emitted, apps_root / app, symlinks=False)
 
 
+def _copy_marketplace_metadata(
+    repository: Path, commit: str, staged: Path, *, deadline: float,
+) -> None:
+    """Export marketplace and plugin manifests from ``commit`` for offline roster planning."""
+    listed = preparation._git(repository, "ls-tree", "-r", "--name-only", commit, deadline=deadline)
+    candidates = [
+        path for path in listed.splitlines()
+        if path in {".github/plugin/marketplace.json", ".claude-plugin/marketplace.json"}
+        or (
+            path.startswith("plugins/")
+            and path.endswith("/plugin.json")
+            and path.count("/") in (2, 3)
+            and (
+                path.count("/") == 2
+                or path.split("/")[2] in {".claude-plugin", ".github"}
+            )
+        )
+        or (
+            path.startswith("plugins/")
+            and path.endswith("/.github/plugin/plugin.json")
+            and path.count("/") == 4
+        )
+    ]
+    if not any(path.endswith("/marketplace.json") for path in candidates):
+        return
+    market_root = staged / "marketplace"
+    market_root.mkdir(mode=0o700)
+    for relative in candidates:
+        preparation._remaining(deadline)
+        text = preparation._git(repository, "show", f"{commit}:{relative}", deadline=deadline)
+        destination = _fs.relative_member(market_root, relative, label=f"marketplace {relative}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(text, encoding="utf-8")
+
+
 def _selector_confirms_unpublished(target: Path, generation_rel: str) -> bool:
     """True only when on-disk selector state proves ``generation_rel`` is NOT live."""
     manifest_path = target / _MANIFEST_NAME
@@ -623,6 +658,9 @@ def promote_local(
             _copy_published_apps(
                 staged, selected_apps, source_commit=resolved_commit,
                 source_tree=source_tree, deadline=effective_deadline,
+            )
+            _copy_marketplace_metadata(
+                repository, resolved_commit, staged, deadline=effective_deadline,
             )
 
             gen_applications: dict[str, dict[str, str]] = {}

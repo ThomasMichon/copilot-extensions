@@ -1,7 +1,7 @@
 """Fail-closed validation of promoted footprints and refusal of raw source footprints."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import json
 import math
 import os
@@ -20,6 +20,11 @@ LOCAL_MANIFEST_NAME = "promoted-footprint.json"
 LOCAL_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
 LOCAL_MANIFEST_VERSION = 1
 MAX_METADATA_BYTES = 1 << 20
+OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+OVERRIDE_FILE_NAME = "promoted-footprint-override.json"
+OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
+OVERRIDE_VERSION = 1
+MAX_OVERRIDE_BYTES = 65536
 
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 APP_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -759,3 +764,114 @@ def resolve_registered_promoted_folder(
     folder = Path(raw_path).expanduser()
     metadata = validate_promoted_directory(folder, deadline=deadline)
     return folder, metadata
+
+
+def promoted_generation_root(directory: Path, metadata: dict[str, Any]) -> Path:
+    """Return the active generation directory for a validated promoted footprint."""
+    generation_root = metadata.get("generation_root")
+    if isinstance(generation_root, str) and generation_root:
+        return Path(generation_root)
+    return Path(directory)
+
+
+def default_override_root() -> Path:
+    """Return the default per-machine suite root storing promoted-footprint overrides."""
+    return Path.home() / ".copilot-extensions"
+
+
+def parse_promoted_footprint_path(raw: str | Path, *, source: str = "promoted-footprint") -> Path:
+    if isinstance(raw, Path):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise PromotedFootprintError(f"{source} promoted-footprint override must be a path")
+    if (
+        not text
+        or text != text.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in text)
+    ):
+        raise PromotedFootprintError(
+            f"{source} promoted-footprint override must be a nonempty path without control characters"
+        )
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        raise PromotedFootprintError(
+            f"{source} promoted-footprint override must resolve to an absolute path: {text!r}"
+        )
+    _ordinary(candidate)
+    return candidate
+
+
+def _read_override_config(path: Path) -> Path | None:
+    _ordinary(path)
+    try:
+        metadata = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} must be an ordinary regular file: {path}")
+    if metadata.st_size > MAX_OVERRIDE_BYTES:
+        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} exceeds its 64 KiB budget: {path}")
+    try:
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (metadata.st_dev, metadata.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} changed during validation: {path}")
+            content = stream.read(MAX_OVERRIDE_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    if len(content) > MAX_OVERRIDE_BYTES:
+        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} exceeds its 64 KiB budget: {path}")
+    try:
+        parsed = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object_pairs)
+    except (UnicodeError, ValueError) as error:
+        raise PromotedFootprintError(f"Invalid {OVERRIDE_FILE_NAME}: {error}") from error
+    if not isinstance(parsed, dict):
+        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} must be a JSON object")
+    if (
+        parsed.get("schema") != OVERRIDE_SCHEMA
+        or type(parsed.get("version")) is not int
+        or parsed["version"] != OVERRIDE_VERSION
+    ):
+        raise PromotedFootprintError(f"Unsupported {OVERRIDE_FILE_NAME} schema or version")
+    raw_path = parsed.get("path")
+    if not isinstance(raw_path, str):
+        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} requires a string path field")
+    return parse_promoted_footprint_path(raw_path, source=OVERRIDE_FILE_NAME)
+
+
+def resolve_promoted_footprint_override(
+    *,
+    explicit: str | Path | None = None,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Resolve and validate a machine-local promoted-footprint folder override.
+
+    Precedence: explicit CLI path > ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` env var
+    > ``<root>/promoted-footprint-override.json`` (default ``~/.copilot-extensions``).
+    Returns ``None`` when no override is configured; fails closed on any malformed,
+    missing, linked, or unvalidated override target.
+    """
+    _remaining(deadline)
+    candidate: Path | None = None
+    if explicit is not None:
+        candidate = parse_promoted_footprint_path(explicit, source="--promoted-footprint")
+    else:
+        environ = os.environ if env is None else env
+        raw_env = environ.get(OVERRIDE_ENV)
+        if raw_env is not None and raw_env != "":
+            candidate = parse_promoted_footprint_path(raw_env, source=OVERRIDE_ENV)
+        else:
+            config_root = default_override_root() if root is None else Path(root)
+            _ordinary(config_root)
+            candidate = _read_override_config(config_root / OVERRIDE_FILE_NAME)
+    if candidate is None:
+        return None
+    metadata = validate_promoted_directory(candidate, deadline=deadline)
+    return candidate, metadata

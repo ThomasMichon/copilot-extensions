@@ -2,6 +2,7 @@
 param(
     [string]$Repo = $env:HARNESS_REPO,
     [string]$KnowledgeRepo = $env:KNOWLEDGE_REPO,
+    [string]$PromotedFootprint = $env:COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT,
     [string]$SrcRoot = (Join-Path $HOME 'src'),
     [string]$Root = (Join-Path $HOME '.copilot-extensions'),
     [ValidatePattern('^(main|[0-9a-f]{40})$')][string]$BootstrapRevision = 'main',
@@ -58,6 +59,7 @@ if ((Get-FootprintMode) -ne 'new') {
 $argsForDriver = @('--root', $Root, '--srcroot', $SrcRoot)
 if ($Repo) { $argsForDriver += @('--repo', $Repo) }
 if ($KnowledgeRepo) { $argsForDriver += @('--knowledge-repo', $KnowledgeRepo) }
+if ($PromotedFootprint) { $argsForDriver += @('--promoted-footprint', $PromotedFootprint) }
 if ($Stage) { $argsForDriver += '--stage' }
 if ($ClearTrial) { $argsForDriver += '--clear-trial' }
 $temporary = $null

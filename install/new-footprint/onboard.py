@@ -68,6 +68,7 @@ def main() -> None:
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--repo")
     parser.add_argument("--knowledge-repo")
+    parser.add_argument("--promoted-footprint")
     parser.add_argument("--stage", action="store_true")
     args = parser.parse_args()
     root = args.root.absolute()
@@ -81,42 +82,78 @@ def main() -> None:
         default, anchors = registered_suite.registrations(root)
         drive = os.environ.get("OneDrive")
         selections = selected_companions(root, default, anchors, args.knowledge_repo, Path(drive) if drive else None)
-    selection = runtime_source_repository.read(anchor, default_repository=source_config.DEFAULT_REPO)
-    reference = promoted_footprint.validate_declared_reference(selection["reference"])
     deadline = time.monotonic() + 1200
-    if selection.get("repository_kind") == "registered":
-        if not (root / "registry").exists():
-            raise ValueError("Registered promoted-footprint repository requires an initialized registry")
-        folder, metadata = promoted_footprint.resolve_registered_promoted_folder(
-            selection["repository"], root / "registry", deadline=deadline,
-        )
-        if metadata["kind"] != "promoted-checkout":
-            raise ValueError(
-                f"Local promoted-footprint folder {folder} ({metadata['kind']}) requires local-wheel "
-                "consumption override support"
+    override = promoted_footprint.resolve_promoted_footprint_override(
+        explicit=args.promoted_footprint, root=root, deadline=deadline,
+    )
+    local_promoted_folder: Path | None = None
+    checkout: Path | None = None
+    url = ""
+    if override is not None:
+        folder, metadata = override
+        if metadata["kind"] == "local-promotion":
+            local_promoted_folder = folder
+            commit = metadata["manifest"]["source_commit"]
+            print(f"Selected local promoted footprint {folder} at {commit}", flush=True)
+        else:
+            origin = harness._git(folder, "remote", "get-url", "origin")
+            _, url = harness._github(origin)
+            checkout = args.workspace / "source"
+            harness._git(
+                args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", str(folder), str(checkout),
             )
-        origin = harness._git(folder, "remote", "get-url", "origin")
-        _, url = harness._github(origin)
-        checkout = args.workspace / "source"
-        harness._git(
-            args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", str(folder), str(checkout),
-        )
-        if selection.get("requested_reference") is None:
             validated_commit = metadata["commit"]
             harness._git(checkout, "fetch", "--no-tags", "--", str(folder), validated_commit)
             commit = harness._git(
                 checkout, "rev-parse", "--verify", "--end-of-options", validated_commit + "^{commit}",
             )
-        else:
-            commit = resolve_commit(checkout, reference)
-        harness._git(checkout, "remote", "set-url", "origin", url)
+            harness._git(checkout, "remote", "set-url", "origin", url)
+            promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
+            print(f"Selected {url} {validated_commit} from {folder}", flush=True)
     else:
-        _, url = harness._github(selection["repository"])
-        checkout = args.workspace / "source"
-        harness._git(args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", url, str(checkout))
-        commit = resolve_commit(checkout, reference)
-    promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
-    print(f"Selected {url} {reference} at {commit}", flush=True)
+        selection = runtime_source_repository.read(anchor, default_repository=source_config.DEFAULT_REPO)
+        reference = promoted_footprint.validate_declared_reference(selection["reference"])
+        if selection.get("repository_kind") == "registered":
+            if not (root / "registry").exists():
+                raise ValueError("Registered promoted-footprint repository requires an initialized registry")
+            folder, metadata = promoted_footprint.resolve_registered_promoted_folder(
+                selection["repository"], root / "registry", deadline=deadline,
+            )
+            if metadata["kind"] == "local-promotion":
+                requested = selection.get("requested_reference")
+                if requested is not None and requested not in {"main", metadata["manifest"]["source_commit"]}:
+                    raise ValueError(
+                        f"Registered local promoted-footprint folder {folder} is at "
+                        f"{metadata['manifest']['source_commit'][:12]}, not requested reference {requested!r}"
+                    )
+                local_promoted_folder = folder
+                commit = metadata["manifest"]["source_commit"]
+                print(f"Selected local promoted footprint {folder} at {commit}", flush=True)
+            else:
+                origin = harness._git(folder, "remote", "get-url", "origin")
+                _, url = harness._github(origin)
+                checkout = args.workspace / "source"
+                harness._git(
+                    args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", str(folder), str(checkout),
+                )
+                if selection.get("requested_reference") is None:
+                    validated_commit = metadata["commit"]
+                    harness._git(checkout, "fetch", "--no-tags", "--", str(folder), validated_commit)
+                    commit = harness._git(
+                        checkout, "rev-parse", "--verify", "--end-of-options", validated_commit + "^{commit}",
+                    )
+                else:
+                    commit = resolve_commit(checkout, reference)
+                harness._git(checkout, "remote", "set-url", "origin", url)
+                promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
+                print(f"Selected {url} {reference} at {commit}", flush=True)
+        else:
+            _, url = harness._github(selection["repository"])
+            checkout = args.workspace / "source"
+            harness._git(args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", url, str(checkout))
+            commit = resolve_commit(checkout, reference)
+            promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
+            print(f"Selected {url} {reference} at {commit}", flush=True)
 
     import bootstrap_manager_release
     from source_preparation_process import procutil_module
@@ -125,10 +162,17 @@ def main() -> None:
     uv = shutil.which("uv")
     if not uv:
         raise ValueError("uv is required")
-    footprint = bootstrap_manager_release.prepare(
-        checkout, commit, url.removeprefix("https://github.com/"),
-        args.workspace / "prepared", Path(uv), deadline,
-    )
+    if local_promoted_folder is not None:
+        footprint = bootstrap_manager_release.prepare_local(
+            local_promoted_folder, args.workspace / "prepared", Path(uv), deadline,
+            expected_commit=commit,
+        )
+    else:
+        assert checkout is not None
+        footprint = bootstrap_manager_release.prepare(
+            checkout, commit, url.removeprefix("https://github.com/"),
+            args.workspace / "prepared", Path(uv), deadline,
+        )
     # Keep the executor outside the copyable input. Its dependency source is
     # the same verified local wheel set the incoming application will use.
     executor = args.workspace / "executor"
@@ -152,9 +196,14 @@ def main() -> None:
         (app,) = json.loads((footprint / "footprint.json").read_bytes())["apps"]
         installed = root / "apps" / "worktree-manager" / "versions" / app["version"] / ".venv"
         interpreter = installed / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        source_flags = (
+            ["--local-promoted-footprint", str(local_promoted_folder)]
+            if local_promoted_folder is not None
+            else ["--source-checkout", str(checkout)]
+        )
         handoff = [str(interpreter), "-I", "-B", "-m", "worktree_manager.harness_onboarding",
-                   "--root", str(root), "--srcroot", str(args.srcroot), "--source-checkout",
-                   str(checkout), "--source-commit", commit]
+                   "--root", str(root), "--srcroot", str(args.srcroot), *source_flags,
+                   "--source-commit", commit]
         for project, knowledge_url in selections.items():
             name, remote = harness.repository_remote(knowledge_url)
             knowledge = harness.acquire_checkout(args.srcroot.absolute(), args.srcroot.absolute() / name, remote)

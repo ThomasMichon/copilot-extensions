@@ -132,14 +132,29 @@ class RealFootprints:
         from . import promoted_footprint, source_config, update_auth
         from .runtime_application_update import _acquisition_root, _selection
         from .runtime_source import acquire
-        from .runtime_source_prepare import prepare_footprint, preparer
+        from .runtime_source_config import RuntimeSource
+        from .runtime_source_prepare import prepare_footprint, prepare_local_footprint, preparer
 
-        manager = home / ".worktree-manager"
-        repo = self.repo or source_config.resolved_repo(manager)
-        selection = _selection(
-            source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
-        )
         output.parent.mkdir(parents=True, exist_ok=True)
+        override = promoted_footprint.resolve_promoted_footprint_override(
+            root=home / ".copilot-extensions", deadline=deadline,
+        )
+        if override is not None and override[1]["kind"] == "local-promotion":
+            folder, metadata = override
+            return prepare_local_footprint(
+                preparer(), folder, output,
+                commit=metadata["manifest"]["source_commit"], deadline=deadline,
+                applications=footprint_applications(home),
+            )
+        if override is not None:
+            folder, metadata = override
+            selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
+        else:
+            manager = home / ".worktree-manager"
+            repo = self.repo or source_config.resolved_repo(manager)
+            selection = _selection(
+                source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
+            )
         environment = update_auth.environment(selection.repo, cwd=output.parent)
         with _acquisition_root(output.parent, disposable=True) as root, acquire(
             selection, root=root, environment=environment, deadline=deadline, compact=True,

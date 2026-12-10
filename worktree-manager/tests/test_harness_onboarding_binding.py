@@ -171,6 +171,96 @@ class BindingTest(unittest.TestCase):
                     "--frozen-seeds", main_seed, dev_seed, *(["--published-applications"] if published else []),
                 ])
 
+    def test_local_promoted_footprint_onboarding_uses_local_producer_without_git(self) -> None:
+        commit = "a" * 40
+        roster = {"agent-dispatch": ["control"], "worktree-manager": ["control"]}
+        with TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            root, selector_path = tmp / "footprint", tmp / "install-footprint"
+            selector_path.write_bytes(b"new\n")
+            slot = root / "apps/worktree-manager/versions/slot"
+            slot.mkdir(parents=True)
+            (slot / "runtime-source.json").write_text(json.dumps({"source_commit": commit}), encoding="utf-8")
+            producer = tmp / "_runtime_assets/scripts/runtime-source-tools/tools/bootstrap_manager_release.py"
+            producer.parent.mkdir(parents=True)
+            producer.write_text("", encoding="utf-8")
+
+            local_dir = tmp / "local-promoted"
+            gen = local_dir / "generations" / "gen-001"
+            (gen / "apps" / "worktree-manager").mkdir(parents=True)
+            (gen / "wheels").mkdir(parents=True)
+            (local_dir / "promoted-footprint.json").write_text(
+                json.dumps({
+                    "schema": "copilot-extensions.promoted-footprint",
+                    "version": 1,
+                    "kind": "local-promotion",
+                    "source_commit": commit,
+                    "source_tree": "b" * 40,
+                    "apps": ["worktree-manager"],
+                    "generation_dir": "generations/gen-001",
+                    "wheels_dir": "generations/gen-001/wheels",
+                }),
+                encoding="utf-8",
+            )
+
+            producers: list[list[str]] = []
+
+            def run(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                producers.append(argv)
+                return subprocess.CompletedProcess(argv, 0)
+
+            with patch.object(sys, "prefix", str(tmp)), \
+                    patch.object(onboarding, "__file__", str(tmp / "harness_onboarding.py")), \
+                    patch.object(application_footprints, "_selector_path", return_value=selector_path), \
+                    patch.object(runtime_identity, "running_application_slot", return_value=slot), \
+                    patch.object(bootstrap_harness, "_git", side_effect=AssertionError("unexpected git")), \
+                    patch.object(onboarding, "_asset", return_value=ModuleType("writer")), \
+                    patch.object(registered_suite, "registrations", return_value=("control", {})), \
+                    patch.object(registered_suite, "required_applications", return_value=roster), \
+                    patch.object(registered_suite, "registered_plan", return_value=[]), \
+                    patch.object(onboarding, "install_prepared", return_value=0), \
+                    patch.object(subprocess, "run", side_effect=run):
+                code = onboarding.main([
+                    "--root", str(root), "--srcroot", str(tmp / "src"),
+                    "--local-promoted-footprint", str(local_dir),
+                    "--source-commit", commit, "--stage",
+                ])
+            self.assertEqual(code, 0)
+            marketplace, suite = producers
+            self.assertIn("--local-promoted-footprint", marketplace)
+            self.assertNotIn("--checkout", marketplace)
+            self.assertEqual(marketplace[-1], "--marketplace")
+            self.assertIn("--local-promoted-footprint", suite)
+            self.assertNotIn("--checkout", suite)
+            options = suite[suite.index("--output") + 2:]
+            self.assertEqual(options, [
+                "--component", "agent-dispatch", "--component", "worktree-manager",
+                "--published-applications",
+            ])
+
+            # Commit mismatch fails closed before any producer invocation.
+            (slot / "runtime-source.json").write_text(json.dumps({"source_commit": "c" * 40}), encoding="utf-8")
+            with patch.object(sys, "prefix", str(tmp)), \
+                    patch.object(onboarding, "__file__", str(tmp / "harness_onboarding.py")), \
+                    patch.object(application_footprints, "_selector_path", return_value=selector_path), \
+                    patch.object(runtime_identity, "running_application_slot", return_value=slot), \
+                    patch.object(subprocess, "run", side_effect=AssertionError("unexpected producer")):
+                with self.assertRaisesRegex(ValueError, "differs from incoming Manager commit"):
+                    onboarding.main([
+                        "--root", str(root), "--srcroot", str(tmp / "src"),
+                        "--local-promoted-footprint", str(local_dir),
+                        "--source-commit", "c" * 40,
+                    ])
+
+            # Mutually exclusive flags fail with exit code 2.
+            with self.assertRaises(SystemExit) as caught:
+                onboarding.main([
+                    "--root", str(root), "--srcroot", str(tmp / "src"),
+                    "--source-checkout", str(tmp), "--local-promoted-footprint", str(local_dir),
+                    "--source-commit", commit,
+                ])
+            self.assertEqual(caught.exception.code, 2)
+
     def test_registered_checkout_readback(self) -> None:
         with TemporaryDirectory() as directory:
             check_registered_checkout_readback(Path(directory), self)

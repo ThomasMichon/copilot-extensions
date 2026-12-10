@@ -162,8 +162,10 @@ def install_prepared(command: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for argument in ("root", "srcroot", "source-checkout"):
+    for argument in ("root", "srcroot"):
         parser.add_argument("--" + argument, type=Path, required=True)
+    parser.add_argument("--source-checkout", type=Path)
+    parser.add_argument("--local-promoted-footprint")
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--knowledge-repo")
     parser.add_argument("--knowledge-checkout", type=Path)
@@ -171,6 +173,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", action="store_true")
     parser.add_argument("--frozen-seeds", nargs=2, metavar=("MAIN", "DEV"))
     args = parser.parse_args(argv)
+    if bool(args.source_checkout) == bool(args.local_promoted_footprint):
+        parser.error("Provide exactly one of --source-checkout or --local-promoted-footprint")
+    if args.frozen_seeds and args.local_promoted_footprint is not None:
+        parser.error("--frozen-seeds cannot be combined with --local-promoted-footprint")
     if args.frozen_seeds and not args.stage:
         parser.error("explicit frozen preparation requires --stage")
     published_applications = application_footprints.install_footprint() == "new"
@@ -181,13 +187,35 @@ def main(argv: list[str] | None = None) -> int:
             or not Path(__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
             or json.loads((slot / "runtime-source.json").read_bytes())["source_commit"] != commit):
         raise ValueError("Onboarding requires the incoming Manager at the registered suite commit")
-    checkout = boot._anchor(args.source_checkout)
-    origin = boot._github(boot._git(checkout, "remote", "get-url", "origin"))[1]
-    if boot._git(checkout, "rev-parse", "--verify", commit + "^{commit}") != commit:
-        raise ValueError("Incoming source commit unavailable")
     deadline = time.monotonic() + 1500
-    if not args.frozen_seeds:
-        promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
+    checkout: Path | None = None
+    origin = ""
+    local_promoted_folder: Path | None = None
+    if args.local_promoted_footprint is not None:
+        local_promoted_folder = promoted_footprint.parse_promoted_footprint_path(
+            args.local_promoted_footprint, source="--local-promoted-footprint",
+        )
+        metadata = promoted_footprint.validate_promoted_directory(
+            local_promoted_folder, deadline=deadline,
+        )
+        if metadata.get("kind") != "local-promotion":
+            raise ValueError(
+                f"Local promoted-footprint onboarding requires kind='local-promotion', "
+                f"got {metadata.get('kind')!r}"
+            )
+        if metadata["manifest"]["source_commit"] != commit:
+            raise ValueError(
+                f"Local promoted-footprint commit {metadata['manifest']['source_commit'][:12]} "
+                f"differs from incoming Manager commit {commit[:12]}"
+            )
+    else:
+        assert args.source_checkout is not None
+        checkout = boot._anchor(args.source_checkout)
+        origin = boot._github(boot._git(checkout, "remote", "get-url", "origin"))[1]
+        if boot._git(checkout, "rev-parse", "--verify", commit + "^{commit}") != commit:
+            raise ValueError("Incoming source commit unavailable")
+        if not args.frozen_seeds:
+            promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
     default, anchors = registered_suite.registrations(root)
     selected_pairs: dict[str, tuple[str, Path]] = {}
     for name, url, path in args.project_companion:
@@ -200,12 +228,19 @@ def main(argv: list[str] | None = None) -> int:
         script = (kit / "tools/bootstrap_manager_release.py").resolve(strict=True)
         if not script.is_relative_to(Path(__file__).resolve().parent / "_runtime_assets"):
             raise ValueError("Producer must belong to this Manager")
+        if local_promoted_folder is not None:
+            source_args = ["--local-promoted-footprint", str(local_promoted_folder), "--commit", commit]
+        else:
+            assert checkout is not None
+            source_args = [
+                "--checkout", str(checkout), "--commit", commit, "--repository",
+                origin.removeprefix("https://github.com/"),
+            ]
         subprocess.run(
             [sys.executable, "-I", "-B", "-c",
              "import runpy,sys;from pathlib import Path;p=Path(sys.argv.pop(1));"
              "sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name='__main__')",
-             str(script), "--checkout", str(checkout), "--commit", commit, "--repository",
-             origin.removeprefix("https://github.com/"), "--output", str(output), *options],
+             str(script), *source_args, "--output", str(output), *options],
             executable=sys.executable, check=True, timeout=max(0.0, deadline - time.monotonic()),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -284,6 +319,8 @@ def main(argv: list[str] | None = None) -> int:
             options.extend(["--frozen-seeds", *args.frozen_seeds])
             if published_applications:
                 options.append("--published-applications")
+        elif local_promoted_folder is not None and published_applications:
+            options.append("--published-applications")
         with phase(root, "preparation"):
             produce(workspace / "suite", *options)
         footprint = workspace / "suite/footprint"

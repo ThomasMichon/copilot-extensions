@@ -243,3 +243,130 @@ def test_onboard_registered_detached_checkout_uses_validated_commit_not_main(tmp
 
     assert captured == [promoted_a]
     assert _git(workspace / "source", "remote", "get-url", "origin") == "https://github.com/example/suite"
+
+
+def _make_local_promoted(folder: Path, *, commit: str = "a" * 40) -> Path:
+    import json
+
+    gen = folder / "generations" / "gen-001"
+    (gen / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen / "wheels").mkdir(parents=True)
+    manifest = {
+        "schema": "copilot-extensions.promoted-footprint",
+        "version": 1,
+        "kind": "local-promotion",
+        "source_commit": commit,
+        "source_tree": "b" * 40,
+        "apps": ["worktree-manager"],
+        "generation_dir": "generations/gen-001",
+        "wheels_dir": "generations/gen-001/wheels",
+    }
+    (folder / "promoted-footprint.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return folder
+
+
+@pytest.mark.parametrize("mode", ["cli", "env", "config", "registered"])
+def test_onboard_local_promoted_footprint_skips_git_and_hands_off_local_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    import json
+    from worktree_manager import harness_state, promoted_footprint
+
+    commit = "a" * 40
+    local_dir = _make_local_promoted(tmp_path / "local-promoted", commit=commit)
+    root = tmp_path / "root"
+    root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    argv = ["onboard", "--root", str(root), "--workspace", str(workspace), "--srcroot", str(tmp_path)]
+
+    if mode == "cli":
+        argv.extend(["--promoted-footprint", str(local_dir)])
+    elif mode == "env":
+        monkeypatch.setenv(promoted_footprint.OVERRIDE_ENV, str(local_dir))
+    elif mode == "config":
+        (root / promoted_footprint.OVERRIDE_FILE_NAME).write_text(
+            json.dumps({
+                "schema": promoted_footprint.OVERRIDE_SCHEMA,
+                "version": promoted_footprint.OVERRIDE_VERSION,
+                "path": str(local_dir),
+            }),
+            encoding="utf-8",
+        )
+    elif mode == "registered":
+        registry = root / "registry"
+        registry.mkdir(parents=True)
+        platform_key = harness_state._exact_platform_key()
+        (registry / "repos.yaml").write_text(
+            json.dumps({"repos": {"suite-local": {"class": "reference", platform_key: str(local_dir)}}}),
+            encoding="utf-8",
+        )
+
+    fake_footprint = workspace / "fake-footprint"
+    (fake_footprint / "apps" / "worktree-manager").mkdir(parents=True)
+    (fake_footprint / "footprint.json").write_text(
+        json.dumps({"apps": [{"name": "worktree-manager", "version": "1.0.0"}]}),
+        encoding="utf-8",
+    )
+    prepare_calls: list[tuple[Path, str | None]] = []
+    handoff_cmds: list[list[str]] = []
+
+    def fake_prepare_local(
+        folder: Path, _out: Path, _uv: Path, _deadline: float, *, expected_commit: str | None = None,
+    ) -> Path:
+        prepare_calls.append((folder, expected_commit))
+        return fake_footprint
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "worktree_manager.harness_onboarding" in cmd:
+            handoff_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    selection = {
+        "repository": "suite-local" if mode == "registered" else "https://github.com/example/suite.git",
+        "repository_kind": "registered" if mode == "registered" else "remote",
+        "requested_reference": None,
+        "reference": "main",
+    }
+    with patch("sys.argv", argv), \
+            patch("worktree_manager.bootstrap_harness.refresh_registrations", return_value=tmp_path if mode == "cli" else None), \
+            patch("worktree_manager.registered_suite.registrations", return_value=("h", {"h": tmp_path})), \
+            patch.object(onboard, "selected_companions", return_value={}), \
+            patch("worktree_manager.runtime_source_repository.read", return_value=selection), \
+            patch("worktree_manager.bootstrap_harness._git", side_effect=AssertionError("unexpected git call")), \
+            patch("bootstrap_manager_release.prepare", side_effect=AssertionError("unexpected remote prepare")), \
+            patch("bootstrap_manager_release.prepare_local", side_effect=fake_prepare_local), \
+            patch.object(onboard, "require_onboarding"), \
+            patch("shutil.which", return_value="/usr/bin/uv"), \
+            patch.object(subprocess, "run", side_effect=fake_run):
+        if mode == "cli":
+            (root / "registry").mkdir(exist_ok=True)
+        onboard.main()
+
+    assert prepare_calls == [(local_dir, commit)]
+    if mode == "cli":
+        assert len(handoff_cmds) == 1
+        assert "--local-promoted-footprint" in handoff_cmds[0]
+        assert str(local_dir) in handoff_cmds[0]
+        assert "--source-checkout" not in handoff_cmds[0]
+        assert commit in handoff_cmds[0]
+
+
+def test_onboard_promoted_override_fails_closed_on_raw_source(tmp_path: Path) -> None:
+    from worktree_manager import promoted_footprint
+
+    raw = tmp_path / "raw-source"
+    (raw / ".changefiles").mkdir(parents=True)
+    root = tmp_path / "root"
+    root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    argv = [
+        "onboard", "--root", str(root), "--workspace", str(workspace),
+        "--srcroot", str(tmp_path), "--promoted-footprint", str(raw),
+    ]
+    with patch("sys.argv", argv), \
+            patch("worktree_manager.bootstrap_harness._git", side_effect=AssertionError("unexpected git call")), \
+            pytest.raises(promoted_footprint.PromotedFootprintError, match="raw source footprint"):
+        onboard.main()
+

@@ -360,3 +360,170 @@ def test_copied_snapshot_entry_recognizes_source_before_wheel_channel(tmp_path: 
     assert result.returncode == 3, result.stdout + result.stderr
     assert result.stdout == "" and "predates the published wheel channel" in result.stderr
     assert not (tmp_path / "output").exists()
+
+
+def _make_local_promoted_folder(
+    root: Path, *, commit: str = "a" * 40, tree: str = "b" * 40, gen_id: str = "gen-001",
+    with_marketplace: bool = True,
+) -> tuple[Path, Path]:
+    gen = root / "generations" / gen_id
+    (gen / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen / "wheels" / "worktree-manager").mkdir(parents=True)
+    (gen / "source" / ".github" / "plugin").mkdir(parents=True)
+    (gen / "source" / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": []}), encoding="utf-8",
+    )
+    if with_marketplace:
+        (gen / "marketplace" / ".github" / "plugin").mkdir(parents=True)
+        (gen / "marketplace" / ".github" / "plugin" / "marketplace.json").write_text(
+            json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+            encoding="utf-8",
+        )
+        (gen / "marketplace" / "plugins" / "efforts").mkdir(parents=True)
+        (gen / "marketplace" / "plugins" / "efforts" / "plugin.json").write_text(
+            json.dumps({"name": "efforts", "runtimeScope": "none"}), encoding="utf-8",
+        )
+    install_source = {
+        "schema": "copilot-extensions.install-source",
+        "version": 1,
+        "kind": "source",
+        "source_commit": commit,
+        "source_tree": tree,
+        "projects": {"standalone:worktree-manager": {"wheels": "wheels/worktree-manager"}},
+    }
+    (gen / "install-source.json").write_text(json.dumps(install_source), encoding="utf-8")
+    gen_manifest = {
+        "schema": "copilot-extensions.promoted-footprint",
+        "version": 1,
+        "kind": "local-promotion",
+        "source_commit": commit,
+        "source_tree": tree,
+        "apps": ["worktree-manager"],
+        "wheels_dir": "wheels",
+    }
+    (gen / "promoted-footprint.json").write_text(json.dumps(gen_manifest), encoding="utf-8")
+    root_manifest = {
+        **gen_manifest,
+        "generation_dir": f"generations/{gen_id}",
+        "wheels_dir": f"generations/{gen_id}/wheels",
+    }
+    (root / "promoted-footprint.json").write_text(json.dumps(root_manifest), encoding="utf-8")
+    return root, gen
+
+
+def test_local_promoted_footprint_consumes_local_wheels_without_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import application_footprint
+    import local_install_profile as profiles
+
+    commit = "1" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-promoted", commit=commit)
+    monkeypatch.setattr(
+        discovery, "discover_promoted_source",
+        lambda *_a, **_k: pytest.fail("local promoted footprint must not query GitHub releases"),
+    )
+    monkeypatch.setattr(
+        source, "compose",
+        lambda *_a, **_k: pytest.fail("local promoted footprint must not compose from Git"),
+    )
+    monkeypatch.setattr(
+        source.preparation, "_git",
+        lambda *_a, **_k: pytest.fail("local promoted footprint must not invoke Git"),
+    )
+
+    seen_profiles: list[tuple[Path, str, tuple[str, ...]]] = []
+
+    def fake_prepare_lock(
+        snapshot: Path, out: Path, *, uv: str, deadline: float,
+        prepare_profile: bool = False, component: str = "worktree-manager",
+        extras: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        assert snapshot == gen
+        assert prepare_profile is True
+        seen_profiles.append((snapshot, component, extras))
+        snap = out / "snapshot"
+        snap.mkdir(parents=True)
+        return {"snapshot": str(snap)}
+
+    monkeypatch.setattr(profiles, "prepare_registry_lock", fake_prepare_lock)
+    monkeypatch.setattr(
+        application_footprint, "export_prepared",
+        lambda snapshots, out, *, published_applications, deadline: out / "footprint",
+    )
+
+    # 1. --snapshot mode via CLI
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--component", "worktree-manager", "--snapshot",
+        "--output", str(tmp_path / "out-snap"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "snapshot": str(tmp_path / "out-snap" / "profile" / "snapshot"),
+    }
+
+    # 2. --component mode via CLI (with --published-applications)
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--component", "worktree-manager", "--published-applications",
+        "--output", str(tmp_path / "out-comp"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == str(tmp_path / "out-comp" / "footprint")
+
+    # 3. Default Manager footprint mode via CLI
+    assert release.main([
+        "--local-promoted-footprint", str(folder),
+        "--output", str(tmp_path / "out-default"), "--uv", str(tmp_path / "uv"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == str(tmp_path / "out-default" / "footprint")
+
+    # 4. --marketplace mode via CLI exports marketplace/ (including payload-only plugins)
+    assert release.main([
+        "--local-promoted-footprint", str(folder), "--commit", commit,
+        "--marketplace", "--output", str(tmp_path / "out-market"),
+        "--deadline", str(time.monotonic() + 60),
+    ]) == 0
+    assert (tmp_path / "out-market" / "plugins" / "efforts" / "plugin.json").is_file()
+    assert len(seen_profiles) == 3
+
+
+def test_local_promoted_footprint_rejects_mismatch_raw_source_and_conflicting_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-promoted", commit="1" * 40)
+
+    # Commit mismatch fails closed.
+    with pytest.raises(ValueError, match="differs from requested"):
+        release.prepare_local_snapshot(
+            folder, tmp_path / "out-mismatch", tmp_path / "uv", time.monotonic() + 60,
+            component="worktree-manager", expected_commit="2" * 40,
+        )
+
+    # Raw source directory fails closed.
+    raw = tmp_path / "raw-source"
+    (raw / ".changefiles").mkdir(parents=True)
+    with pytest.raises(ValueError, match="raw source footprint"):
+        release.prepare_local(
+            raw, tmp_path / "out-raw", tmp_path / "uv", time.monotonic() + 60,
+        )
+
+    # Missing install-source.json fails closed.
+    (gen / "install-source.json").unlink()
+    with pytest.raises(ValueError, match="missing install-source.json"):
+        release.prepare_local_snapshot(
+            folder, tmp_path / "out-missing-src", tmp_path / "uv", time.monotonic() + 60,
+            component="worktree-manager",
+        )
+
+    # Incompatible CLI combinations fail with usage error.
+    with pytest.raises(SystemExit) as caught:
+        release.main([
+            "--local-promoted-footprint", str(folder), "--checkout", str(tmp_path),
+            "--output", str(tmp_path / "out-conflict"),
+        ])
+    assert caught.value.code == 2
+    assert "cannot be combined" in capsys.readouterr().err
+
