@@ -23,6 +23,7 @@ from .github_contract import validate_repo_slug as _validate_repo_slug
 from .github_peer import (
     STATUS_QUERY as _STATUS_QUERY,
     WATCH_QUERY as _WATCH_QUERY,
+    claimant_subprocess_env as _claimant_subprocess_env,
     clean_gh_text as _clean_gh_text,
     create_pr_args as _create_pr_args,
     create_result_from_output as _create_result_from_output,
@@ -102,9 +103,9 @@ def _run_agent_worktrees_gh(
     proc = _run_agent_worktrees_gh_raw(
         repo, gh_args, **({"timeout": timeout} if timeout is not None else {}),
     )
-    _reject_ambient_auth_diagnostic(proc.stdout)
     _reject_ambient_auth_diagnostic(proc.stderr)
     if proc.returncode != 0:
+        _reject_ambient_auth_diagnostic(proc.stdout)
         detail = (proc.stderr or proc.stdout).strip() or "unknown gh failure"
         raise RuntimeError(detail)
     return _parse_gh_json(proc.stdout, stderr=proc.stderr)
@@ -170,16 +171,18 @@ def _run_agent_worktrees_raw(
     """Run a plain ``agent-worktrees <argv>`` call (NOT the ``repos gh``
     proxy -- this is agent-worktrees' own claim/identity surface, routed
     through the same-cell governed peer prefix when active)."""
-    return subprocess.run(
-        [*_agent_worktrees_prefix(), *argv],
-        cwd=str(cwd) if cwd is not None else None,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "check": False,
         **no_window_kwargs(),
-    )
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+        kwargs["env"] = _claimant_subprocess_env()
+    return subprocess.run([*_agent_worktrees_prefix(), *argv], **kwargs)
 
 
 def _resolve_claimant_worktree_id(*, claimant_dir: Path | None = None) -> str | None:

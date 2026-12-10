@@ -40,11 +40,16 @@ _UNSUPPORTED_MESSAGE = (
 _AMBIENT_REFUSAL_MESSAGE = (
     "agent-worktrees fell back to ambient GitHub authentication; refusing to continue"
 )
-_FALLBACK_PIN_REASONS = (
-    "pinning requires the peer-owned Python resolver",
-    "no immutable retention bootstrap",
-    "no build identity support",
-)
+_GIT_SELECTOR_ENV_VARS = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+})
 
 
 def has_require_account_descriptor(slot: Path) -> bool:
@@ -81,17 +86,23 @@ def has_require_account_descriptor(slot: Path) -> bool:
     )
 
 
-def _venv_slot_for_command(command: Path) -> Path | None:
-    """Return the enclosing venv slot if *command* lives in its bin/Scripts directory."""
+def _venv_slot_for_command(command: Path) -> tuple[Path, Path] | None:
+    """Return ``(slot, python)`` if *command* lives inside a venv bin/Scripts directory."""
     if command.parent.name not in ("bin", "Scripts"):
         return None
     slot = command.parent.parent
     try:
         if slot.is_symlink() or not (slot / "pyvenv.cfg").is_file():
             return None
+        scripts_dir = slot / ("Scripts" if os.name == "nt" else "bin")
+        python = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+        if not python.is_file():
+            return None
+        if python.parent.resolve(strict=True) != scripts_dir.resolve(strict=True):
+            return None
     except OSError:
         return None
-    return slot
+    return slot, python
 
 
 def _state_home() -> Path:
@@ -156,31 +167,16 @@ def _resolve_governed_prefix(invocation: WatchInvocation) -> list[str]:
     peer_launch = _load_snapshot_peer_launcher(invocation)
     owner_root = invocation.installation.plugin_root
     raw_context = str(invocation.installation.receipt)
-    prefix: list[str]
-    peer_python: Path | None
     try:
         pinned = peer_launch.pinned_launch_prefix(
             PLUGIN_ID, owner_root, raw_context, "agent-worktrees",
         )
         prefix, peer_python = cast(tuple[list[str], Path], pinned)
-        if "-B" not in prefix[1:3]:
-            prefix = [prefix[0], "-B", *prefix[1:]]
-    except ValueError as exc:
-        if not any(reason in str(exc) for reason in _FALLBACK_PIN_REASONS):
-            raise RuntimeError(str(exc)) from exc
-        try:
-            resolved = peer_launch._resolve_peer(
-                PLUGIN_ID, owner_root, raw_context, "agent-worktrees", allow_native=True,
-            )
-            peer_python = cast(Path | None, resolved[2])
-        except Exception as inner:
-            raise RuntimeError(str(inner)) from inner
-        prefix = invocation.peer_prefix(peer_launch)
     except Exception as exc:
-        raise RuntimeError(str(exc)) from exc
-    if peer_python is None or not has_require_account_descriptor(peer_python.parent.parent):
+        raise RuntimeError(f"{_UNSUPPORTED_MESSAGE}: {exc}") from exc
+    if not has_require_account_descriptor(peer_python.parent.parent):
         raise RuntimeError(_UNSUPPORTED_MESSAGE)
-    return prefix
+    return prefix if "-B" in prefix[1:3] else [prefix[0], "-B", *prefix[1:]]
 
 
 def resolve_strict_github_prefix(
@@ -188,15 +184,16 @@ def resolve_strict_github_prefix(
     invocation: WatchInvocation | None,
     command_resolver: Callable[[], str],
 ) -> list[str]:
-    """Return an ``agent-worktrees`` prefix proven to support ``repos gh --require-account``."""
+    """Return an isolated ``agent-worktrees`` prefix proven to support ``--require-account``."""
     if invocation is not None:
         return _resolve_governed_prefix(invocation)
     command = command_resolver()
-    slot = _venv_slot_for_command(Path(command))
-    if slot is not None:
+    venv_info = _venv_slot_for_command(Path(command))
+    if venv_info is not None:
+        slot, slot_python = venv_info
         if not has_require_account_descriptor(slot):
             raise RuntimeError(_UNSUPPORTED_MESSAGE)
-        return [command]
+        return [str(slot_python), "-I", "-B", "-X", "utf8", "-m", "agent_worktrees"]
     legacy = _standalone_legacy_slot()
     if legacy is not None:
         legacy_slot, slot_python = legacy
@@ -206,8 +203,18 @@ def resolve_strict_github_prefix(
     raise RuntimeError(_UNSUPPORTED_MESSAGE)
 
 
+def claimant_subprocess_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip inherited Git repository selectors so ``--claimant-dir`` stays authoritative."""
+    source = os.environ if base is None else base
+    return {
+        key: value
+        for key, value in source.items()
+        if key.upper() not in _GIT_SELECTOR_ENV_VARS
+    }
+
+
 def reject_ambient_auth_diagnostic(text: str) -> None:
-    """Refuse any output indicating ambient GitHub authentication was used."""
+    """Refuse any diagnostic text indicating ambient GitHub authentication was used."""
     if _AMBIENT_AUTH_MARKER in text.casefold():
         raise RuntimeError(_AMBIENT_REFUSAL_MESSAGE)
 
@@ -220,8 +227,11 @@ def clean_gh_text(stdout: str, *, stderr: str = "") -> str:
 
 
 def parse_gh_json(stdout: str, *, stderr: str = "") -> dict[str, Any]:
-    """Parse JSON from strict ``repos gh --require-account`` output, refusing ambient auth."""
-    reject_ambient_auth_diagnostic(stdout)
+    """Parse JSON from strict ``repos gh --require-account`` output, refusing ambient auth.
+
+    Inspects only stderr and out-of-band stdout text outside the JSON payload so
+    legitimate PR titles/bodies containing ``using ambient auth`` are accepted.
+    """
     reject_ambient_auth_diagnostic(stderr)
     stripped = stdout.strip()
     try:
@@ -233,9 +243,13 @@ def parse_gh_json(stdout: str, *, stderr: str = "") -> dict[str, Any]:
         while idx != -1:
             candidate = stripped[idx:]
             try:
-                return cast(dict[str, Any], json.loads(candidate))
+                parsed = cast(dict[str, Any], json.loads(candidate))
             except json.JSONDecodeError:
                 idx = stripped.rfind(marker, 0, idx)
+                continue
+            reject_ambient_auth_diagnostic(stripped[:idx])
+            return parsed
+    reject_ambient_auth_diagnostic(stdout)
     raise RuntimeError(
         "agent-worktrees repos gh returned non-JSON output: " + stripped[:200]
     )
@@ -358,6 +372,7 @@ def merge_result_from_output(
 __all__ = [
     "STATUS_QUERY",
     "WATCH_QUERY",
+    "claimant_subprocess_env",
     "clean_gh_text",
     "create_pr_args",
     "create_result_from_output",

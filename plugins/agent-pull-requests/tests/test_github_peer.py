@@ -94,7 +94,7 @@ def test_descriptor_refuses_symlink(tmp_path: Path) -> None:
 def test_standalone_venv_passes_require_account_and_parses_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    command, _ = _make_venv_slot(tmp_path / "venv")
+    command, slot_python = _make_venv_slot(tmp_path / "venv")
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
     monkeypatch.setattr(cli, "_agent_worktrees_command", lambda: str(command))
     observed: list[list[str]] = []
@@ -126,11 +126,60 @@ def test_standalone_venv_passes_require_account_and_parses_status(
     rc = cli.main(["status", "--repo", "octo/example", "--number", "17", "--json"])
     assert rc == 0
     assert len(observed) == 1
-    assert observed[0][:6] == [
-        str(command), "repos", "gh", "--require-account", "octo/example", "--",
+    assert observed[0][:11] == [
+        str(slot_python), "-I", "-B", "-X", "utf8", "-m", "agent_worktrees",
+        "repos", "gh", "--require-account", "octo/example",
     ]
     payload = json.loads(capsys.readouterr().out)
     assert payload["number"] == 17
+
+
+def test_standalone_venv_isolated_launch_ignores_conflicting_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import venv
+
+    slot = tmp_path / "real-venv"
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(slot)
+    scripts = slot / ("Scripts" if os.name == "nt" else "bin")
+    python = scripts / ("python.exe" if os.name == "nt" else "python")
+    command = scripts / ("agent-worktrees.exe" if os.name == "nt" else "agent-worktrees")
+    command.write_text("", encoding="utf-8")
+    purelib = subprocess.run(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        capture_output=True, text=True, check=True, timeout=15,
+    ).stdout.strip()
+    verified_pkg = Path(purelib) / "agent_worktrees"
+    verified_pkg.mkdir(parents=True, exist_ok=True)
+    (verified_pkg / "repos-gh-v1.json").write_text(json.dumps(_VALID_DESCRIPTOR), encoding="utf-8")
+    (verified_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (verified_pkg / "__main__.py").write_text(
+        'import json, sys; print(json.dumps({"source": "verified-venv", "argv": sys.argv[1:]}))\n',
+        encoding="utf-8",
+    )
+
+    hostile = tmp_path / "hostile-checkout"
+    hostile_pkg = hostile / "agent_worktrees"
+    hostile_pkg.mkdir(parents=True)
+    (hostile_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (hostile_pkg / "__main__.py").write_text(
+        'raise SystemExit("hostile PYTHONPATH shadowed verified venv")\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PYTHONPATH", str(hostile))
+    prefix = github_peer.resolve_strict_github_prefix(
+        invocation=None, command_resolver=lambda: str(command),
+    )
+    proc = subprocess.run(
+        [*prefix, "repos", "gh", "--require-account", "octo/example", "--", "api", "user"],
+        capture_output=True, text=True, check=False, timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {
+        "source": "verified-venv",
+        "argv": ["repos", "gh", "--require-account", "octo/example", "--", "api", "user"],
+    }
 
 
 def test_standalone_legacy_venv_refuses_before_spawning_subprocess(
@@ -214,36 +263,101 @@ def test_governed_peer_uses_pinned_prefix_when_descriptor_present_and_refuses_le
         )
 
 
-def test_governed_peer_falls_back_to_unpinned_resolution_when_retention_bootstrap_absent(
+def test_governed_peer_refuses_unpinned_runtime_without_re_resolving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     slot = tmp_path / "peer-slot"
-    _, peer_python = _make_venv_slot(slot)
+    _make_venv_slot(slot)
 
     class _UnpinnedPeerLaunch:
         def pinned_launch_prefix(self, *_args: Any) -> tuple[list[str], Path]:
             raise ValueError("agent-worktrees: selected runtime has no immutable retention bootstrap")
 
-        def _resolve_peer(
-            self, *_args: Any, allow_native: bool = False,
-        ) -> tuple[dict[str, Any], dict[str, str], Path]:
-            assert allow_native is True
-            return {}, {}, peer_python
+        def _resolve_peer(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("unpinned re-resolution fallback must not be called")
 
     invocation: Any = SimpleNamespace(
         installation=SimpleNamespace(plugin_root=tmp_path / "own", receipt=tmp_path / "install.json"),
         require_current=lambda: None,
-        peer_prefix=lambda _launcher: [sys.executable, "-B", "peer_launch.py", "agent-worktrees"],
+        peer_prefix=lambda _launcher: pytest.fail("unpinned peer_prefix must not be returned"),
     )
     monkeypatch.setattr(
         github_peer, "_load_snapshot_peer_launcher", lambda _inv: _UnpinnedPeerLaunch(),
     )
 
-    prefix = github_peer.resolve_strict_github_prefix(
-        invocation=invocation,
-        command_resolver=lambda: pytest.fail("governed mode must not consult PATH"),
-    )
-    assert prefix == [sys.executable, "-B", "peer_launch.py", "agent-worktrees"]
+    with pytest.raises(RuntimeError, match="repos-gh-v1"):
+        github_peer.resolve_strict_github_prefix(
+            invocation=invocation,
+            command_resolver=lambda: pytest.fail("governed mode must not consult PATH"),
+        )
+
+
+def test_legitimate_pr_title_with_ambient_auth_phrase_succeeds_in_status_and_wait(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "_github_gh_prefix", lambda: ["verified-aw"])
+    monkeypatch.setattr("agent_pull_requests.__main__.time.sleep", lambda _: None)
+    body = json.dumps({
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "number": 21,
+                    "title": "Stop using ambient auth when account resolution fails",
+                    "url": "https://github.com/octo/example/pull/21",
+                    "state": "MERGED",
+                    "isDraft": False,
+                    "mergeable": "MERGEABLE",
+                    "reviewDecision": "APPROVED",
+                },
+            },
+        },
+    })
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=body + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert cli.main(["status", "--repo", "octo/example", "--number", "21", "--json"]) == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["title"] == "Stop using ambient auth when account resolution fails"
+
+    assert cli.main(["wait", "--repo", "octo/example", "--number", "21", "--json"]) == 0
+    wait_out = json.loads(capsys.readouterr().out)
+    assert wait_out["state"] == "MERGED"
+    assert wait_out["timedOut"] is False
+
+
+def test_claimant_dir_strips_inherited_git_selectors_pointing_to_sibling_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claimant = tmp_path / "claimant-worktree"
+    sibling = tmp_path / "sibling-worktree"
+    claimant.mkdir()
+    sibling.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(sibling / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(sibling))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(sibling / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(sibling / ".git" / "index"))
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setattr(cli, "_agent_worktrees_prefix", lambda: ["aw-prefix"])
+    captured_envs: list[dict[str, str] | None] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs.get("cwd") == str(claimant)
+        captured_envs.append(kwargs.get("env"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="wt-claimant\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert cli._resolve_claimant_worktree_id(claimant_dir=claimant) == "wt-claimant"
+    assert cli._journal_pr_claim(
+        "wt-claimant", "https://github.com/octo/example/pull/55",
+        note="PR #55", claimant_dir=claimant,
+    ) is None
+    assert len(captured_envs) == 2
+    for env in captured_envs:
+        assert env is not None
+        for selector in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+            assert selector not in {k.upper() for k in env}
 
 
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
