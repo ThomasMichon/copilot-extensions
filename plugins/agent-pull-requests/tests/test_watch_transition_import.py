@@ -612,11 +612,25 @@ def test_empty_unprotected_isolated_dir_recovers_while_nonempty_unprotected_refu
     _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=b"[]\n")
 
     # Simulate interruption right after mkdir() before directory protection completes.
-    paths.isolated_subscriptions.parent.mkdir(mode=0o755)
-    paths.isolated_subscriptions.parent.chmod(0o755)
+    isolated_dir = paths.isolated_subscriptions.parent
+    isolated_dir.mkdir(mode=0o755)
+    windows_protected = False
+    if sys.platform == "win32":
+        def modeled_dacl(path: Path, *, protect: bool) -> None:
+            nonlocal windows_protected
+            if path != isolated_dir:
+                return
+            if protect:
+                windows_protected = True
+            elif not windows_protected:
+                raise PermissionError("watch isolated directory is not owner-private")
+
+        monkeypatch.setattr(watch_transition_import, "_windows_private", modeled_dacl)
+    else:
+        isolated_dir.chmod(0o755)
 
     # Non-empty unprotected directory must refuse before acquiring writer.lock.
-    stray = paths.isolated_subscriptions.parent / "subscriptions.json"
+    stray = isolated_dir / "subscriptions.json"
     stray.write_bytes(b"{}")
     blocked = _writer(tmp_path)
     try:
@@ -632,7 +646,10 @@ def test_empty_unprotected_isolated_dir_recovers_while_nonempty_unprotected_refu
     try:
         active = owner.import_sealed_state_transition(timeout=3)
         assert active["phase"] == "active"
-        assert (paths.isolated_subscriptions.parent.lstat().st_mode & 0o777) == 0o700
+        if sys.platform == "win32":
+            assert windows_protected
+        else:
+            assert (isolated_dir.lstat().st_mode & 0o777) == 0o700
         assert paths.isolated_subscriptions.is_file()
     finally:
         owner.close(timeout=3)
