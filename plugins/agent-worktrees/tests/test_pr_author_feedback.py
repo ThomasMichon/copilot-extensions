@@ -43,6 +43,7 @@ class _GitHubBackend:
         self.write_status: int | None = None
         self.write_error: str = "Forbidden"
         self.readback_corrupt: bool = False
+        self.readback_fail_once: bool = False
         self.drop_write_response: bool = False
 
     def runner(
@@ -54,16 +55,20 @@ class _GitHubBackend:
         payload = json.loads(input_text) if input_text else None
         if method == "GET" and path == "user":
             return subprocess.CompletedProcess(args, 0, _http(200, {"login": "reviewer-bot"}), "")
-        if method == "GET" and path == f"repos/{GH_REPO}/pulls/7":
+        if method == "GET" and path in (f"repos/{GH_REPO}/pulls/7", f"repos/{GH_REPO}/pulls/8"):
+            num = int(path.rsplit("/", 1)[1])
             return subprocess.CompletedProcess(args, 0, _http(200, {
-                "number": 7,
+                "number": num,
                 "state": self.state,
                 "merged": self.merged,
                 "merged_at": "2026-12-10T00:00:00Z" if self.merged else None,
                 "head": {"sha": self.head_sha},
                 "base": {"repo": {"id": 42, "full_name": GH_REPO}},
             }), "")
-        if method == "POST" and path == f"repos/{GH_REPO}/issues/7/comments":
+        if method == "POST" and path in (
+            f"repos/{GH_REPO}/issues/7/comments",
+            f"repos/{GH_REPO}/issues/8/comments",
+        ):
             self.writes.append((method, path, payload))
             if self.drop_write_response:
                 raise OSError("connection reset after write")
@@ -74,11 +79,12 @@ class _GitHubBackend:
             cid = self.next_id
             self.next_id += 1
             assert isinstance(payload, dict)
+            pr_num = int(path.split("/")[-2])
             row = {
                 "id": cid,
                 "node_id": f"IC_{cid}",
-                "html_url": f"https://github.com/{GH_REPO}/pull/7#issuecomment-{cid}",
-                "issue_url": f"https://api.github.com/repos/{GH_REPO}/issues/7",
+                "html_url": f"https://github.com/{GH_REPO}/pull/{pr_num}#issuecomment-{cid}",
+                "issue_url": f"https://api.github.com/repos/{GH_REPO}/issues/{pr_num}",
                 "body": payload["body"],
                 "user": {"login": "reviewer-bot"},
                 "created_at": "2026-12-10T20:00:00Z",
@@ -86,6 +92,9 @@ class _GitHubBackend:
             self.comments[cid] = row
             return subprocess.CompletedProcess(args, 0, _http(201, row), "")
         if method == "GET" and path.startswith(f"repos/{GH_REPO}/issues/comments/"):
+            if self.readback_fail_once:
+                self.readback_fail_once = False
+                return subprocess.CompletedProcess(args, 1, _http(503, {"message": "temporary outage"}), "")
             cid = int(path.rsplit("/", 1)[1])
             row = dict(self.comments[cid])
             if self.readback_corrupt:
@@ -139,6 +148,7 @@ class _GiteaBackend:
         self.writes: list[tuple[str, str, Any]] = []
         self.write_status: int | None = None
         self.readback_corrupt: bool = False
+        self.readback_fail_once: bool = False
 
     def curl(
         self, method: str, url: str, token: str, *, payload: dict[str, Any] | None = None,
@@ -146,9 +156,13 @@ class _GiteaBackend:
         assert token == "gitea-secret"
         if method == "GET" and url.endswith("/api/v1/user"):
             return 200, json.dumps({"login": "alice"})
-        if method == "GET" and url.endswith(f"/api/v1/repos/{GITEA_REPO}/pulls/9"):
+        if method == "GET" and (
+            url.endswith(f"/api/v1/repos/{GITEA_REPO}/pulls/9")
+            or url.endswith(f"/api/v1/repos/{GITEA_REPO}/pulls/10")
+        ):
+            num = int(url.rsplit("/", 1)[1])
             return 200, json.dumps({
-                "number": 9,
+                "number": num,
                 "state": self.state,
                 "merged": self.merged,
                 "head": {"sha": self.head_sha},
@@ -172,6 +186,9 @@ class _GiteaBackend:
             self.comments[cid] = row
             return 201, json.dumps(row)
         if method == "GET" and f"/api/v1/repos/{GITEA_REPO}/issues/comments/" in url:
+            if self.readback_fail_once:
+                self.readback_fail_once = False
+                return 503, json.dumps({"message": "temporary outage"})
             cid = int(url.rsplit("/", 1)[1])
             row = dict(self.comments[cid])
             if self.readback_corrupt:
@@ -196,6 +213,9 @@ class _GiteaBackend:
             self.reviews[rid] = row
             return 200, json.dumps(row)
         if method == "GET" and f"/api/v1/repos/{GITEA_REPO}/pulls/9/reviews/" in url:
+            if self.readback_fail_once:
+                self.readback_fail_once = False
+                return 503, json.dumps({"message": "temporary outage"})
             rid = int(url.rsplit("/", 1)[1])
             row = dict(self.reviews[rid])
             if self.readback_corrupt:
@@ -464,3 +484,173 @@ def test_cli_pr_author_comment_and_review_dispatch(
     assert payload2["ok"] is False
     assert payload2["reason"] == "invalid-input"
     assert payload2["actions"]["review"]["status"] == "not-attempted"
+
+
+def test_operation_id_conflict_across_actions_targets_and_providers(tmp_path: Path) -> None:
+    gh_backend = _GitHubBackend()
+    gt_backend = _GiteaBackend()
+    gh_prov = github_mod.GitHubProvider()
+    gt_prov = gitea_mod.GiteaProvider()
+
+    first = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="shared-op-1", body="First comment",
+        token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert first["ok"] is True
+    assert len(gh_backend.writes) == 1
+
+    # Cross-action reuse (comment -> review) on the same PR refuses with operation-conflict.
+    cross_action = github_feedback.submit_review(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="shared-op-1", event="APPROVED", body="",
+        token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert cross_action["ok"] is False
+    assert cross_action["reason"] == "operation-conflict"
+    assert cross_action["actions"]["review"]["status"] == "not-attempted"
+
+    # Cross-target reuse (PR #7 -> PR #8) on GitHub refuses with operation-conflict.
+    cross_target = github_feedback.post_comment(
+        gh_prov, GH_REPO, 8,
+        expected_head=HEAD_SHA, operation_id="shared-op-1", body="First comment",
+        token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert cross_target["ok"] is False
+    assert cross_target["reason"] == "operation-conflict"
+    assert cross_target["actions"]["comment"]["status"] == "not-attempted"
+
+    # Cross-provider reuse (GitHub -> Gitea) refuses with operation-conflict.
+    cross_provider = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="shared-op-1", body="First comment",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert cross_provider["ok"] is False
+    assert cross_provider["reason"] == "operation-conflict"
+    assert cross_provider["actions"]["comment"]["status"] == "not-attempted"
+
+    # Cross-action and cross-target reuse starting on Gitea also refuses.
+    gt_first = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="shared-op-2", body="Gitea comment",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert gt_first["ok"] is True
+    gt_cross_action = gitea_feedback.submit_review(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="shared-op-2", event="APPROVED", body="",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert gt_cross_action["reason"] == "operation-conflict"
+    gt_cross_target = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 10,
+        expected_head=HEAD_SHA, operation_id="shared-op-2", body="Gitea comment",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert gt_cross_target["reason"] == "operation-conflict"
+    assert len(gh_backend.writes) == 1
+    assert len(gt_backend.writes) == 1
+
+
+def test_temporary_readback_failure_recovers_read_only_on_replay_for_github_and_gitea(
+    tmp_path: Path,
+) -> None:
+    # GitHub comment: POST returns ID 100, initial GET returns 503 -> unknown with receipt,
+    # then replay reconciles read-only to confirmed with ZERO second POST.
+    gh_backend = _GitHubBackend()
+    gh_backend.readback_fail_once = True
+    gh_prov = github_mod.GitHubProvider()
+
+    gh_initial = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="gh-recover-1", body="Recover me",
+        token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert gh_initial["ok"] is False
+    assert gh_initial["actions"]["comment"]["status"] == "unknown"
+    assert gh_initial["receipt"]["id"] == 100
+    assert len(gh_backend.writes) == 1
+
+    gh_reconciled = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="gh-recover-1", body="Recover me",
+        token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert gh_reconciled["ok"] is True
+    assert gh_reconciled["reconciled"] is True
+    assert gh_reconciled["actions"]["comment"]["status"] == "confirmed"
+    assert gh_reconciled["receipt"]["id"] == 100
+    assert len(gh_backend.writes) == 1
+
+    # Gitea review: POST returns ID 500, initial GET returns 503 -> unknown with receipt,
+    # then replay reconciles read-only to confirmed with ZERO second POST.
+    gt_backend = _GiteaBackend()
+    gt_backend.readback_fail_once = True
+    gt_prov = gitea_mod.GiteaProvider()
+
+    gt_initial = gitea_feedback.submit_review(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="gt-recover-1", event="APPROVED", body="",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert gt_initial["ok"] is False
+    assert gt_initial["actions"]["review"]["status"] == "unknown"
+    assert gt_initial["receipt"]["id"] == 500
+    assert len(gt_backend.writes) == 1
+
+    gt_reconciled = gitea_feedback.submit_review(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="gt-recover-1", event="APPROVED", body="",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert gt_reconciled["ok"] is True
+    assert gt_reconciled["reconciled"] is True
+    assert gt_reconciled["actions"]["review"]["status"] == "confirmed"
+    assert gt_reconciled["receipt"]["id"] == 500
+    assert len(gt_backend.writes) == 1
+
+
+@pytest.mark.parametrize("mode", ["missing", "error"])
+def test_cli_feedback_returns_json_envelope_when_project_unavailable(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    if mode == "missing":
+        monkeypatch.setattr(cli, "_resolve_active_project", lambda _explicit=None: (None, False))
+    else:
+        def _boom(_explicit: Any = None) -> tuple[str | None, bool]:
+            raise RuntimeError("project registry unavailable")
+        monkeypatch.setattr(cli, "_resolve_active_project", _boom)
+
+    with output.capture_json_output() as cap_c:
+        rc_c = cli.main([
+            "pr-author-comment", "--repo", GH_REPO, "--number", "7",
+            "--expected-head", HEAD_SHA, "--operation-id", "proj-c1",
+            "--body", "hello", "--json",
+        ])
+    assert rc_c == 1
+    out_c = json.loads(cap_c.getvalue())
+    assert out_c["schema"] == pr_author_feedback.COMMENT_SCHEMA
+    assert out_c["ok"] is False
+    assert out_c["reason"] == "project-unavailable"
+    assert out_c["actions"]["comment"]["status"] == "not-attempted"
+
+    with output.capture_json_output() as cap_r:
+        rc_r = cli.main([
+            "pr-author-review", "--repo", GH_REPO, "--number", "7",
+            "--expected-head", HEAD_SHA, "--operation-id", "proj-r1",
+            "--event", "APPROVED", "--json",
+        ])
+    assert rc_r == 1
+    out_r = json.loads(cap_r.getvalue())
+    assert out_r["schema"] == pr_author_feedback.REVIEW_SCHEMA
+    assert out_r["ok"] is False
+    assert out_r["reason"] == "project-unavailable"
+    assert out_r["event"] == "APPROVED"
+    assert out_r["actions"]["review"]["status"] == "not-attempted"

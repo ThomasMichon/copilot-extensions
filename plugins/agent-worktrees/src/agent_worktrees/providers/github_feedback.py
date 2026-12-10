@@ -190,22 +190,54 @@ class _GitHubFeedbackExecutor:
             raise RemediationError(f"GitHub PR read failed (HTTP {status}): {detail}")
         return _extract_pull_info(self.repo, self.number, parsed)
 
-    def _consumed(self, prior: dict[str, Any], request_hash: str) -> dict[str, Any]:
+    def _consumed(
+        self, ledger_target: str, key: str, prior: dict[str, Any], request_hash: str,
+    ) -> dict[str, Any]:
         if prior["request_hash"] != request_hash:
             res = self.result(
                 reason="operation-conflict",
-                error="Operation ID already binds another target, actor, head or payload",
+                error="Operation ID already binds another target, actor, action, head or payload",
             )
             res["original_operation"] = deepcopy(prior.get("result"))
             return res
         original = prior.get("result")
+        post_receipt = prior.get("post_receipt")
+        if (
+            (not isinstance(original, dict) or not original.get("ok"))
+            and isinstance(post_receipt, dict)
+            and _positive_int(post_receipt.get("id")) is not None
+        ):
+            # Reconcile the previously returned native object read-only; never POST again.
+            try:
+                verified = (
+                    self._verify_review(post_receipt)
+                    if self.kind == "review"
+                    else self._verify_comment(post_receipt)
+                )
+                confirmed = self.result(
+                    status="confirmed",
+                    reason="submitted" if self.kind == "review" else "posted",
+                    receipt=verified,
+                )
+                with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
+                    ledger.update(
+                        key, state="verified", post_receipt=post_receipt, result=confirmed,
+                    )
+                res = deepcopy(confirmed)
+                res["reconciled"] = True
+                return res
+            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+                pass
         if not isinstance(original, dict):
             original = self.result(
                 status="unknown",
                 reason="operation-consumed",
                 error="Operation was consumed before interruption; reconcile without automatic replay",
+                receipt=deepcopy(post_receipt) if isinstance(post_receipt, dict) else None,
             )
         res = deepcopy(original)
+        if res.get("receipt") is None and isinstance(post_receipt, dict):
+            res["receipt"] = deepcopy(post_receipt)
         res["reconciled"] = True
         try:
             _, pr_state, merged, head_sha = self._read_pull()
@@ -217,7 +249,7 @@ class _GitHubFeedbackExecutor:
             pass
         return res
 
-    def _write_and_verify_comment(self) -> dict[str, Any]:
+    def _post_comment(self) -> dict[str, Any]:
         status, created, detail = _rest_json(
             self.provider, host=self.host, token=self.token,
             method="POST", path=f"repos/{self.repo}/issues/{self.number}/comments",
@@ -230,7 +262,20 @@ class _GitHubFeedbackExecutor:
         comment_id = _positive_int(created.get("id"))
         if comment_id is None:
             raise RemediationError("GitHub comment response lacks a valid native comment ID")
+        user = created.get("user")
+        author = str(user.get("login") or "") if isinstance(user, dict) else ""
+        return {
+            "id": comment_id,
+            "node_id": str(created.get("node_id") or ""),
+            "url": str(created.get("html_url") or ""),
+            "author": author,
+            "created_at": str(created.get("created_at") or ""),
+        }
 
+    def _verify_comment(self, post_receipt: dict[str, Any]) -> dict[str, Any]:
+        comment_id = _positive_int(post_receipt.get("id"))
+        if comment_id is None:
+            raise RemediationError("Stored GitHub comment receipt lacks a valid native ID")
         rb_status, readback, rb_detail = _rest_json(
             self.provider, host=self.host, token=self.token,
             method="GET", path=f"repos/{self.repo}/issues/comments/{comment_id}",
@@ -247,16 +292,16 @@ class _GitHubFeedbackExecutor:
         ):
             raise RemediationError("GitHub comment readback does not match the submitted comment")
         user = readback.get("user")
-        author = str(user.get("login") or "") if isinstance(user, dict) else ""
+        author = str(user.get("login") or "") if isinstance(user, dict) else str(post_receipt.get("author") or "")
         return {
             "id": comment_id,
-            "node_id": str(readback.get("node_id") or created.get("node_id") or ""),
-            "url": str(readback.get("html_url") or created.get("html_url") or ""),
+            "node_id": str(readback.get("node_id") or post_receipt.get("node_id") or ""),
+            "url": str(readback.get("html_url") or post_receipt.get("url") or ""),
             "author": author,
-            "created_at": str(readback.get("created_at") or created.get("created_at") or ""),
+            "created_at": str(readback.get("created_at") or post_receipt.get("created_at") or ""),
         }
 
-    def _write_and_verify_review(self) -> dict[str, Any]:
+    def _post_review(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "commit_id": self.expected_head,
             "event": _GITHUB_WRITE_EVENTS[self.event],
@@ -275,7 +320,22 @@ class _GitHubFeedbackExecutor:
         review_id = _positive_int(created.get("id"))
         if review_id is None:
             raise RemediationError("GitHub review response lacks a valid native review ID")
+        user = created.get("user")
+        author = str(user.get("login") or "") if isinstance(user, dict) else ""
+        return {
+            "id": review_id,
+            "node_id": str(created.get("node_id") or ""),
+            "url": str(created.get("html_url") or ""),
+            "author": author,
+            "commit_id": str(created.get("commit_id") or "").strip().lower(),
+            "state": str(created.get("state") or "").strip().upper(),
+            "submitted_at": str(created.get("submitted_at") or ""),
+        }
 
+    def _verify_review(self, post_receipt: dict[str, Any]) -> dict[str, Any]:
+        review_id = _positive_int(post_receipt.get("id"))
+        if review_id is None:
+            raise RemediationError("Stored GitHub review receipt lacks a valid native ID")
         rb_status, readback, rb_detail = _rest_json(
             self.provider, host=self.host, token=self.token,
             method="GET", path=f"repos/{self.repo}/pulls/{self.number}/reviews/{review_id}",
@@ -293,15 +353,15 @@ class _GitHubFeedbackExecutor:
         ):
             raise RemediationError("GitHub review readback does not match the submitted review")
         user = readback.get("user")
-        author = str(user.get("login") or "") if isinstance(user, dict) else ""
+        author = str(user.get("login") or "") if isinstance(user, dict) else str(post_receipt.get("author") or "")
         return {
             "id": review_id,
-            "node_id": str(readback.get("node_id") or created.get("node_id") or ""),
-            "url": str(readback.get("html_url") or created.get("html_url") or ""),
+            "node_id": str(readback.get("node_id") or post_receipt.get("node_id") or ""),
+            "url": str(readback.get("html_url") or post_receipt.get("url") or ""),
             "author": author,
             "commit_id": rb_commit,
             "state": rb_state,
-            "submitted_at": str(readback.get("submitted_at") or created.get("submitted_at") or ""),
+            "submitted_at": str(readback.get("submitted_at") or post_receipt.get("submitted_at") or ""),
         }
 
     def run(self) -> dict[str, Any]:
@@ -312,14 +372,15 @@ class _GitHubFeedbackExecutor:
         repo_id, pr_state, merged, head_sha = self._read_pull()
         self.observed_head = head_sha
         target = "github-" + digest([self.host, repo_id, self.number])
-        key = f"feedback-{self.kind}:" + digest(self.operation_id)
+        ledger_target = "feedback-operations"
+        key = "feedback:" + digest(self.operation_id)
         request_hash = digest([
-            target, actor, self.kind, self.expected_head, self.event, self.body,
+            "github", target, actor, self.kind, self.expected_head, self.event, self.body,
         ])
-        with Ledger(target, state_dir=self.state_dir).locked() as ledger:
+        with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
             prior = deepcopy(ledger.records.get(key))
         if prior is not None:
-            return self._consumed(prior, request_hash)
+            return self._consumed(ledger_target, key, prior, request_hash)
 
         if merged or pr_state != "open":
             return self.result(
@@ -337,31 +398,46 @@ class _GitHubFeedbackExecutor:
             reason="operation-consumed",
             error="Operation consumed; write completion is not yet confirmed",
         )
-        with Ledger(target, state_dir=self.state_dir).locked() as ledger:
+        with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
             raced = deepcopy(ledger.records.get(key))
             if raced is None:
                 self.consumed_write = True
                 ledger.consume(
                     key,
                     request_hash,
+                    target=target,
                     actor=actor,
                     expected_head=self.expected_head,
                     kind=self.kind,
                     result=pending,
                 )
         if raced is not None:
-            return self._consumed(raced, request_hash)
+            return self._consumed(ledger_target, key, raced, request_hash)
 
+        post_receipt: dict[str, Any] | None = None
         try:
-            receipt = (
-                self._write_and_verify_review()
+            post_receipt = (
+                self._post_review() if self.kind == "review" else self._post_comment()
+            )
+            post_pending = self.result(
+                status="unknown",
+                reason="readback-pending",
+                error="Write returned a native ID; readback verification is not yet confirmed",
+                receipt=post_receipt,
+            )
+            with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
+                ledger.update(
+                    key, state="in_flight", post_receipt=post_receipt, result=post_pending,
+                )
+            verified = (
+                self._verify_review(post_receipt)
                 if self.kind == "review"
-                else self._write_and_verify_comment()
+                else self._verify_comment(post_receipt)
             )
             res = self.result(
                 status="confirmed",
                 reason="submitted" if self.kind == "review" else "posted",
-                receipt=receipt,
+                receipt=verified,
             )
         except GitHubFeedbackRejected as exc:
             res = self.result(status="failed", reason="native-rejected", error=str(exc))
@@ -369,9 +445,18 @@ class _GitHubFeedbackExecutor:
             ValueError, TypeError, KeyError, AttributeError,
             OSError, RuntimeError, subprocess.SubprocessError,
         ) as exc:
-            res = self.result(status="unknown", reason="write-unconfirmed", error=str(exc))
-        with Ledger(target, state_dir=self.state_dir).locked() as ledger:
-            ledger.update(key, state="verified" if res["ok"] else "unknown", result=res)
+            res = self.result(
+                status="unknown", reason="write-unconfirmed",
+                error=str(exc), receipt=post_receipt,
+            )
+        with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
+            update_fields: dict[str, Any] = {
+                "state": "verified" if res["ok"] else "unknown",
+                "result": res,
+            }
+            if post_receipt is not None:
+                update_fields["post_receipt"] = post_receipt
+            ledger.update(key, **update_fields)
         return res
 
 

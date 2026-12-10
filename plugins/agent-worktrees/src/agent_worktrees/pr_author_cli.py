@@ -172,6 +172,14 @@ def readiness_project_unavailable(argv: list[str], message: str) -> int:
     elif args.command == "pr-author-nudge":
         from . import pr_reviewer_request
         result = pr_reviewer_request.outcome(args.repo, args.number, error=message)
+    elif args.command in ("pr-author-comment", "pr-author-review"):
+        from . import pr_author_feedback
+        result = pr_author_feedback.outcome(
+            "review" if args.command == "pr-author-review" else "comment",
+            args.repo, args.number, args.expected_head, args.operation_id,
+            event=str(getattr(args, "event", "")),
+            reason="project-unavailable", error=message,
+        )
     else:
         result = pr_readiness.outcome(args.repo, args.number, error=message)
     output._json_output(result) if args.json else print(result)
