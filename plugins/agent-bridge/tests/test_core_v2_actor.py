@@ -976,3 +976,44 @@ def test_stop_on_restored_actor_without_launch_id_during_rediscovery_terminates_
         await engine.shutdown()
 
     asyncio.run(_run())
+
+
+def test_post_launch_unreachable_attach_starts_background_reconnect(tmp_path: Path) -> None:
+    from agent_bridge.session_host import far_side_v2
+
+    async def _run() -> None:
+        transport = _FakeVenueTransport()
+        attempts = 0
+
+        async def flaky_attach(*_: Any) -> _FakeDriver:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise far_side_v2.FarSideError("unavailable")
+            return _FakeDriver()
+
+        async def fast_sleep(_delay: float) -> None:
+            await asyncio.sleep(0)
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=flaky_attach),
+        )
+        actor = engine.register_session(
+            session_id="sess-post-unreach",
+            transport=transport,
+            secret_hex=_SECRET_A,
+            reconnect_initial_backoff_s=0.01,
+            reconnect_max_backoff_s=0.05,
+            sleep_fn=fast_sleep,
+        )
+        with pytest.raises(TransportUnavailableError, match="unavailable"):
+            await actor.ensure()
+        assert actor.snapshot().state is SessionState.DISCONNECTED
+        res = await asyncio.wait_for(actor.submit("drains after reconnect"), timeout=5.0)
+        assert res["prompt"] == "drains after reconnect"
+        assert actor.snapshot().state is SessionState.IDLE
+        await engine.shutdown()
+
+    asyncio.run(_run())

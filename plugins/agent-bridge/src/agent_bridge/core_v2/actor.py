@@ -410,9 +410,12 @@ class SessionActor:
                         self._launch_id = reg.launch_id
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during attach")
             if attached.outcome is not ReconcileOutcome.RECONNECTED or attached.connected is None:
-                self._last_error = attached.reason or attached.outcome.value
+                reason = attached.reason or attached.outcome.value
+                self._last_error = reason
                 self._state = SessionState.DISCONNECTED
-                raise TransportUnavailableError(f"Launched SessionHost could not be attached: {self._last_error}")
+                if attached.outcome is ReconcileOutcome.UNREACHABLE:
+                    await self.on_disconnect(reason)
+                raise TransportUnavailableError(f"Launched SessionHost could not be attached: {reason}")
             self._bind_connected(attached.connected)
             return self.snapshot()
 
