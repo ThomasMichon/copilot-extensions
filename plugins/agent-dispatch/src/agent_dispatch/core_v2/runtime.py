@@ -1,0 +1,111 @@
+"""Opt-in runtime wiring for ``agent-dispatch`` ``core_v2`` (``AGENT_DISPATCH_CORE_V2``)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+from .bridge_adapter import HttpKeyedBridgeClient
+from .store import TaskStoreV2
+from .supervisor import CycleReport, KeyedBridgeClient, SupervisorV2, WorkspaceAuthority
+from .worktree_adapter import WorktreesWorkspaceAuthority
+
+log = logging.getLogger("agent-dispatch.core-v2.runtime")
+
+CORE_V2_ENV = "AGENT_DISPATCH_CORE_V2"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether ``AGENT_DISPATCH_CORE_V2`` opts into ``core_v2`` supervisor wiring."""
+    env = os.environ if environ is None else environ
+    raw = env.get(CORE_V2_ENV, "")
+    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY
+
+
+def create_supervisor_v2(
+    *,
+    db_path: Path | str,
+    supervisor_id: str,
+    repo: str | None = None,
+    target: str | None = None,
+    max_concurrent: int = 4,
+    lease_seconds: float = 900.0,
+    bridge: KeyedBridgeClient | None = None,
+    workspaces: WorkspaceAuthority | None = None,
+    with_workspaces: bool = True,
+    bridge_base_url: str | None = None,
+    bridge_token: str | None = None,
+    bridge_config_dir: Path | str | None = None,
+) -> tuple[TaskStoreV2, SupervisorV2]:
+    """Build a wired ``(TaskStoreV2, SupervisorV2)`` using concrete bridge and worktree adapters."""
+    store = TaskStoreV2(db_path)
+    eff_bridge: KeyedBridgeClient = (
+        bridge
+        if bridge is not None
+        else HttpKeyedBridgeClient(
+            base_url=bridge_base_url,
+            token=bridge_token,
+            config_dir=bridge_config_dir,
+        )
+    )
+    eff_workspaces: WorkspaceAuthority | None = (
+        workspaces
+        if workspaces is not None
+        else (WorktreesWorkspaceAuthority() if with_workspaces else None)
+    )
+    supervisor = SupervisorV2(
+        store=store,
+        bridge=eff_bridge,
+        workspaces=eff_workspaces,
+        supervisor_id=supervisor_id,
+        repo=repo,
+        target=target,
+        max_concurrent=max_concurrent,
+        lease_seconds=lease_seconds,
+    )
+    return store, supervisor
+
+
+def run_supervisor_v2_loop(
+    supervisor: SupervisorV2,
+    *,
+    poll_interval: float = 5.0,
+    max_cycles: int | None = None,
+    stop_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    clock_fn: Callable[[], float] = time.time,
+) -> list[CycleReport]:
+    """Drive ``supervisor.run_cycle()`` until ``stop_event`` is set or ``max_cycles`` completes."""
+    reports: list[CycleReport] = []
+    interval = max(0.05, float(poll_interval))
+    cycle = 0
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            break
+        if max_cycles is not None and cycle >= max_cycles:
+            break
+        try:
+            cycle_report = supervisor.run_cycle(now=clock_fn())
+        except Exception as exc:
+            log.warning("core_v2 supervisor cycle %d failed: %s", cycle, exc, exc_info=True)
+            cycle_report = CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"])
+        if max_cycles is None:
+            reports = [cycle_report]
+        else:
+            reports.append(cycle_report)
+        cycle += 1
+        if max_cycles is not None and cycle >= max_cycles:
+            break
+        if stop_event is not None:
+            if stop_event.wait(interval):
+                break
+        elif sleep_fn is not None:
+            sleep_fn(interval)
+        else:
+            time.sleep(interval)
+    return reports

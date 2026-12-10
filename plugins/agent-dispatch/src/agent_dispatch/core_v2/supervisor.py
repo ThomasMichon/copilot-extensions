@@ -14,10 +14,11 @@ liveness/proof-of-death layers:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .store import (
     CONCLUDED_STATUSES,
@@ -135,6 +136,32 @@ class SupervisorV2:
             target=self._target,
         )
 
+    def _release_workspace_scoped(
+        self,
+        worktree_id: str,
+        *,
+        task_id: str,
+        repo: str | None,
+    ) -> bool:
+        assert self._workspaces is not None
+        fn = self._workspaces.release_workspace
+        if "repo" in inspect.signature(fn).parameters:
+            return bool(fn(worktree_id, task_id=task_id, repo=repo))  # type: ignore[call-arg]
+        return bool(fn(worktree_id, task_id=task_id))
+
+    def _release_workspace_by_key_scoped(
+        self,
+        dedup_key: str,
+        *,
+        task_id: str,
+        repo: str | None,
+    ) -> bool:
+        assert self._workspaces is not None
+        fn = self._workspaces.release_workspace_by_dedup_key
+        if "repo" in inspect.signature(fn).parameters:
+            return bool(fn(dedup_key, task_id=task_id, repo=repo))  # type: ignore[call-arg]
+        return bool(fn(dedup_key, task_id=task_id))
+
     def run_cycle(self, *, now: float | None = None) -> CycleReport:
         """Execute one idempotent reconcile + dispatch cycle."""
         ts = time.time() if now is None else float(now)
@@ -142,21 +169,21 @@ class SupervisorV2:
 
         # 1a. Drain deferred workspace-cleanup obligations in scope via agent-worktrees.
         if self._workspaces is not None:
-            for wt_id, tid in self._store.list_workspace_cleanups(
+            for wt_id, tid, cleanup_repo in self._store.list_workspace_cleanups_with_repo(
                 repo=self._repo, target=self._target
             ):
                 try:
-                    if self._workspaces.release_workspace(wt_id, task_id=tid):
+                    if self._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
                         self._store.complete_workspace_cleanup(wt_id)
                         report.cleaned_attachments.append(tid)
                 except Exception as exc:
                     log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
                     report.errors.append(f"workspace_cleanup:{tid}:{exc}")
-            for ws_dk, tid in self._store.list_workspace_key_cleanups(
+            for ws_dk, tid, cleanup_repo in self._store.list_workspace_key_cleanups_with_repo(
                 repo=self._repo, target=self._target
             ):
                 try:
-                    if self._workspaces.release_workspace_by_dedup_key(ws_dk, task_id=tid):
+                    if self._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
                         self._store.complete_workspace_key_cleanup(ws_dk)
                         report.cleaned_attachments.append(tid)
                 except Exception as exc:
@@ -219,9 +246,10 @@ class SupervisorV2:
                         if self._workspaces is None:
                             # Retain attachment until a workspace authority can adjudicate release.
                             continue
-                        released = self._workspaces.release_workspace(
+                        released = self._release_workspace_scoped(
                             att.worktree_id,
                             task_id=task.id,
+                            repo=task.repo,
                         )
                         if not released:
                             continue
@@ -341,6 +369,11 @@ class SupervisorV2:
                         now=ts,
                     )
                     freshly_allocated_wt = None
+                workspace_project: str | None = None
+                if self._workspaces is not None:
+                    resolve_fn = getattr(self._workspaces, "resolve_project", None)
+                    if callable(resolve_fn):
+                        workspace_project = str(resolve_fn(claimed.repo))
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
@@ -348,12 +381,17 @@ class SupervisorV2:
                     now=ts,
                 )
                 launch_attempted = True
+                ensure_params = inspect.signature(self._bridge.ensure_session).parameters
+                ensure_kwargs: dict[str, Any] = {}
+                if "project" in ensure_params:
+                    ensure_kwargs["project"] = workspace_project
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,
                     worktree_id=worktree_id,
                     prompt=claimed.prompt,
                     task_id=claimed.id,
+                    **ensure_kwargs,
                 )
                 self._store.bind_attachment_and_start(
                     claimed.id,
