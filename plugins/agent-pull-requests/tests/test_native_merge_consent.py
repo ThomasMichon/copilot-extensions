@@ -194,6 +194,23 @@ def test_native_merge_direct_dry_run_forwards_now_and_dry_run_and_validates_enve
         (["--consent"], {**_consent_summary(action="apply", apply=True, applied=True), "failed": False}),
         (["--consent", "--dry-run"], _consent_summary(action="apply", apply=True, applied=False)),
         (["--consent", "--dry-run"], _consent_summary(action="apply", apply=False, applied=True)),
+        (["--consent", "--dry-run"], _consent_summary(action="apply", apply=False, applied=False, failed=1)),
+        (["--consent", "--dry-run"], {**_consent_summary(action="apply", apply=False, applied=False), "failed": False}),
+        (
+            ["--consent", "--dry-run"],
+            {k: v for k, v in _consent_summary(action="apply", apply=False, applied=False).items() if k != "failed"},
+        ),
+        (
+            ["--consent", "--dry-run"],
+            {
+                **_consent_summary(action="apply", apply=False, applied=False),
+                "decisions": [{"pr": 42, "action": "apply", "applied": 1}],
+            },
+        ),
+        (
+            ["--consent", "--dry-run"],
+            {**_consent_summary(action="apply", apply=False, applied=False), "applied": 1},
+        ),
         (["--dry-run"], {"repo": "org/app", "pr": 42, "action": "merge", "applied": True}),
     ],
 )

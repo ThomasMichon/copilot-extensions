@@ -68,10 +68,14 @@ def _validate_merge_payload(
             or action not in ("apply", "already")
         ):
             return False
-        if dry_run:
-            return row.get("applied") is not True
         if type(payload.get("failed")) is not int or payload["failed"] != 0:
             return False
+        if dry_run:
+            return (
+                ("applied" not in row or row["applied"] is False)
+                and type(payload.get("applied")) is int
+                and payload["applied"] == 0
+            )
         if action == "apply":
             return row.get("applied") is True
         return True
