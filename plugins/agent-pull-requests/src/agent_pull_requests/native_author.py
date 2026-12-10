@@ -12,6 +12,7 @@ from .native_command import run_command
 def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
     from .native_cli import validate_selector
     from .native_source_complete import add_parser as add_complete_parser
+    from .native_thread_resolution import parse_thread_id
 
     add_complete_parser(subparsers, repo_type, handler)
 
@@ -22,8 +23,8 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             "push": "publish a pinned admitted source workspace through Worktrees",
             "ready": "move an explicit native draft PR to ready without consent or hold release",
             "nudge": "request the target's configured automated reviewer without a comment",
-            "resolve-thread": "close one exact native ADO discussion through the selected Worktrees owner",
-            "reopen-thread": "reopen one exact native ADO discussion through the selected Worktrees owner",
+            "resolve-thread": "close one exact native discussion (ADO/GitHub) through the selected Worktrees owner",
+            "reopen-thread": "reopen one exact native discussion (ADO/GitHub) through the selected Worktrees owner",
         }[name], allow_abbrev=False)
         author.add_argument("--repo", required=True, type=repo_type)
         author.add_argument("--worktrees-command", required=True, type=validate_selector)
@@ -34,7 +35,7 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             continue
         if name in ("resolve-thread", "reopen-thread"):
             author.add_argument("--number", required=True, type=int)
-            author.add_argument("--thread", required=True, type=int)
+            author.add_argument("--thread", required=True, type=parse_thread_id)
             author.add_argument("--expected-candidate", required=True)
             author.add_argument("--expected-thread", required=True)
             author.add_argument("--operation-id", required=True)
@@ -93,7 +94,8 @@ def capability(args: Any, prefix: list[str], operation: str | None = None) -> di
             not isinstance(body.get("provider"), str) or not body["provider"].strip()
         )
         or operation == "reviewer-request" and body.get("provider") != "github"
-        or operation in ("thread-resolve", "thread-reopen") and body.get("provider") != "azure-devops"
+        or operation in ("thread-resolve", "thread-reopen")
+        and body.get("provider") not in ("azure-devops", "github")
         or options and body["operations"].get("worker-policy-config") is not True
     ):
         raise ValueError(

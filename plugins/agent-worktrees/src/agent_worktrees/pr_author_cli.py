@@ -40,6 +40,8 @@ def load_author_config(path: str | Path | None, repository: str, *,
 
 
 def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from .pr_thread_resolution import parse_thread_id
+
     for name in ("pr-author-capabilities", "pr-update", "pr-push", "pr-author-ready",
                  "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen"):
         parser = sub.add_parser(name, help={
@@ -48,8 +50,8 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             "pr-push": "Publish an admitted delegated source without managed branch renaming",
             "pr-author-ready": "Move an explicit native draft PR to ready without consent or hold release",
             "pr-author-nudge": "Request the explicit target's configured automated reviewer without a comment",
-            "pr-thread-resolve": "Close one native ADO discussion with exact candidate/thread expectations",
-            "pr-thread-reopen": "Reopen one native ADO discussion with exact candidate/thread expectations",
+            "pr-thread-resolve": "Close one native discussion (ADO/GitHub) with exact candidate/thread expectations",
+            "pr-thread-reopen": "Reopen one native discussion (ADO/GitHub) with exact candidate/thread expectations",
         }[name], allow_abbrev=False)
         parser.add_argument("--repo", required=True)
         parser.add_argument("--config")
@@ -58,7 +60,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             continue
         if name in ("pr-thread-resolve", "pr-thread-reopen"):
             parser.add_argument("--number", required=True, type=int)
-            parser.add_argument("--thread", required=True, type=int)
+            parser.add_argument("--thread", required=True, type=parse_thread_id)
             parser.add_argument("--expected-candidate", required=True)
             parser.add_argument("--expected-thread", required=True)
             parser.add_argument("--operation-id", required=True)
@@ -89,6 +91,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
         raise ValueError("Author target needs a registered repository PR binding")
     pr = resolution.repo_config.pr
     supported = pr.enabled and pr.provider == "azure-devops"
+    thread_supported = pr.enabled and pr.provider in ("azure-devops", "github")
     return {
         "schema": SCHEMA, "version": 1, "repo": repository, "provider": pr.provider,
         "operations": {
@@ -99,8 +102,8 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
             "worker-policy-export": True,
             "draft-ready": supported,
             "reviewer-request": pr.enabled and pr.provider == "github",
-            "thread-resolve": supported,
-            "thread-reopen": supported,
+            "thread-resolve": thread_supported,
+            "thread-reopen": thread_supported,
             "local-source-complete": pr.enabled and pr.provider in ("github", "gitea", "azure-devops"),
         },
         "source_adapter": "reachable-workspace" if supported else None,

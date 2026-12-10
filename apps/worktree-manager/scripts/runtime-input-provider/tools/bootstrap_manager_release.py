@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -19,11 +22,226 @@ sys.path[:0] = [
     str(ROOT / "libs/versioned-runtime"), str(ROOT / "libs/installation-context"),
 ]
 
+import _local_promoted_footprint_fs as _local_fs
 import artifact_release_discovery as discovery
 from artifact_attestation import verify_attestation_subject
 import local_install_profile as profiles
 import local_install_source as source
 from promotion_source_history import PIPELINE_STATE_PATH
+
+
+def _promoted_footprint() -> Any:
+    try:
+        from worktree_manager import promoted_footprint
+
+        return promoted_footprint
+    except ImportError:
+        manager_src = ROOT / "worktree-manager" / "src"
+        if manager_src.is_dir() and str(manager_src) not in sys.path:
+            sys.path.insert(0, str(manager_src))
+        from worktree_manager import promoted_footprint
+
+        return promoted_footprint
+
+
+@contextmanager
+def lease_local_generation(
+    local_folder: str | Path, *, deadline: float, expected_commit: str | None = None,
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Validate ``local_folder`` and hold a shared lease on its active generation."""
+    pf = _promoted_footprint()
+    folder = pf.parse_promoted_footprint_path(local_folder, source="--local-promoted-footprint")
+    last_error: Exception | None = None
+    for attempt in range(2):
+        validated = pf.validate_promoted_directory(folder, deadline=deadline)
+        if validated.get("kind") != "local-promotion":
+            raise ValueError(
+                f"Local wheel preparation requires kind='local-promotion', got {validated.get('kind')!r}"
+            )
+        manifest = validated["manifest"]
+        if expected_commit is not None and manifest["source_commit"] != expected_commit:
+            raise ValueError(
+                f"Local promoted footprint commit {manifest['source_commit'][:12]} "
+                f"differs from requested {expected_commit[:12]}"
+            )
+        generation_dir = manifest.get("generation_dir")
+        if generation_dir is None:
+            if folder.parent.name == _local_fs.GENERATIONS_DIR:
+                owner_root = folder.parent.parent
+                if (
+                    os.path.lexists(owner_root / _local_fs.MANIFEST_NAME)
+                    or os.path.lexists(owner_root / _local_fs.OWNER_MARKER_NAME)
+                ):
+                    direct_rel = f"{_local_fs.GENERATIONS_DIR}/{folder.name}"
+                    with _local_fs.hold_generation_lease(owner_root, direct_rel, deadline=deadline) as gen_root:
+                        gen_validated = pf.validate_promoted_directory(gen_root, deadline=deadline)
+                        if gen_validated.get("kind") != "local-promotion":
+                            raise ValueError("Selected local promotion generation has unexpected manifest kind")
+                        gen_manifest = gen_validated["manifest"]
+                        if expected_commit is not None and gen_manifest["source_commit"] != expected_commit:
+                            raise ValueError(
+                                f"Local promoted footprint commit {gen_manifest['source_commit'][:12]} "
+                                f"differs from requested {expected_commit[:12]}"
+                            )
+                        yield gen_root, gen_manifest
+                        return
+            yield folder, manifest
+            return
+        try:
+            with _local_fs.hold_generation_lease(folder, generation_dir, deadline=deadline) as gen_root:
+                gen_validated = pf.validate_promoted_directory(gen_root, deadline=deadline)
+                if gen_validated.get("kind") != "local-promotion":
+                    raise ValueError("Selected local promotion generation has unexpected manifest kind")
+                gen_manifest = gen_validated["manifest"]
+                if (
+                    gen_manifest["source_commit"] != manifest["source_commit"]
+                    or gen_manifest["source_tree"] != manifest["source_tree"]
+                ):
+                    raise ValueError("Local promoted generation manifest differs from root selector")
+                yield gen_root, gen_manifest
+                return
+        except _local_fs.LocalPromotionError as error:
+            last_error = error
+            if attempt == 0 and "Promoted generation is unavailable" in str(error):
+                continue
+            raise
+    assert last_error is not None
+    raise last_error
+
+
+_leased_local_generation = lease_local_generation
+
+
+def _resolve_local_component(name: str, manifest: dict[str, Any]) -> str:
+    """Translate an application name (e.g. ``agent-chat-service``) to its component name."""
+    applications = manifest.get("applications")
+    if isinstance(applications, dict):
+        entry = applications.get(name)
+        if isinstance(entry, dict):
+            component = entry.get("component")
+            if isinstance(component, str) and component:
+                return component
+    return name
+
+
+def _verify_local_install_source(
+    gen_root: Path, manifest: dict[str, Any], *, deadline: float,
+) -> dict[str, Any]:
+    source.preparation._remaining(deadline)
+    manifest_path = gen_root / source.MANIFEST
+    _local_fs.ordinary(manifest_path)
+    if not manifest_path.is_file():
+        raise ValueError(f"Local promoted footprint is missing {source.MANIFEST}: {gen_root}")
+    try:
+        record = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Invalid {source.MANIFEST} in local promoted footprint: {error}") from error
+    if (
+        not isinstance(record, dict)
+        or record.get("source_commit") != manifest["source_commit"]
+        or record.get("source_tree") != manifest["source_tree"]
+    ):
+        raise ValueError(
+            f"Local promoted footprint {source.MANIFEST} does not match manifest commit "
+            f"{manifest['source_commit'][:12]}"
+        )
+    return record
+
+
+def prepare_local_snapshot(
+    local_folder: Path, output: Path, uv: Path, deadline: float, *,
+    component: str, extras: tuple[str, ...] = (), expected_commit: str | None = None,
+) -> Path:
+    """Prepare one component snapshot using local promoted wheels, with zero GitHub calls."""
+    with _leased_local_generation(
+        local_folder, deadline=deadline, expected_commit=expected_commit,
+    ) as (gen_root, manifest):
+        _verify_local_install_source(gen_root, manifest, deadline=deadline)
+        resolved_component = _resolve_local_component(component, manifest)
+        output.mkdir(parents=True, exist_ok=False)
+        result = profiles.prepare_registry_lock(
+            gen_root, output / "profile", uv=str(uv), deadline=deadline,
+            prepare_profile=True, component=resolved_component, extras=extras,
+        )
+        return Path(result["snapshot"])
+
+
+def prepare_local(
+    local_folder: Path, output: Path, uv: Path, deadline: float, *,
+    components: tuple[str, ...] = ("worktree-manager",),
+    extras: dict[str, tuple[str, ...]] | None = None,
+    expected_commit: str | None = None,
+    published_applications: bool = False,
+) -> Path:
+    """Export an application footprint from one leased local-promotion generation."""
+    import application_footprint
+
+    if not components:
+        raise ValueError("Local promoted preparation requires at least one component")
+    selected_extras = extras or {}
+    with _leased_local_generation(
+        local_folder, deadline=deadline, expected_commit=expected_commit,
+    ) as (gen_root, manifest):
+        _verify_local_install_source(gen_root, manifest, deadline=deadline)
+        resolved_pairs: list[tuple[str, tuple[str, ...]]] = []
+        seen_components: set[str] = set()
+        for requested in components:
+            resolved_component = _resolve_local_component(requested, manifest)
+            if resolved_component in seen_components:
+                continue
+            seen_components.add(resolved_component)
+            component_extras = selected_extras.get(resolved_component)
+            if component_extras is None:
+                component_extras = selected_extras.get(requested, ())
+            resolved_pairs.append((resolved_component, component_extras))
+        output.mkdir(parents=True, exist_ok=False)
+        snapshots: dict[str, str] = {}
+        for name, component_extras in resolved_pairs:
+            profile_dir = output / name / "profile" if len(resolved_pairs) > 1 else output / "profile"
+            profile_dir.parent.mkdir(parents=True, exist_ok=True)
+            result = profiles.prepare_registry_lock(
+                gen_root, profile_dir, uv=str(uv), deadline=deadline,
+                prepare_profile=True, component=name, extras=component_extras,
+            )
+            snapshots[name] = str(result["snapshot"])
+        return application_footprint.export_prepared(
+            snapshots, output, published_applications=published_applications, deadline=deadline,
+        )
+
+
+def export_local_marketplace(
+    local_folder: Path, output: Path, deadline: float, *, expected_commit: str | None = None,
+) -> Path:
+    """Materialize the marketplace tree from a validated local promoted footprint."""
+    with _leased_local_generation(
+        local_folder, deadline=deadline, expected_commit=expected_commit,
+    ) as (gen_root, _manifest):
+        candidate = gen_root / "marketplace"
+        if os.path.lexists(candidate):
+            _local_fs.ordinary(candidate)
+            if not candidate.is_dir():
+                raise ValueError(f"Local promoted marketplace path is not a directory: {candidate}")
+            tree = candidate
+        else:
+            tree = gen_root / "source"
+            _local_fs.ordinary(tree)
+            if not tree.is_dir():
+                raise ValueError(f"Local promoted footprint is missing source directory: {tree}")
+        _local_fs.ordinary_tree(tree, deadline=deadline)
+        if os.path.lexists(tree / ".changefiles"):
+            raise ValueError(f"Local promoted footprint unexpectedly contains .changefiles: {tree}")
+
+        def _copy_regular(src: str, dst: str) -> str:
+            source.preparation._remaining(deadline)
+            info = os.lstat(src)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Local promoted marketplace contains a non-ordinary file: {src}")
+            with open(src, "rb") as reader, open(dst, "xb") as writer:
+                source.preparation._copy(reader, writer, deadline=deadline)
+            return dst
+
+        shutil.copytree(tree, output, symlinks=False, copy_function=_copy_regular)
+        return output
 
 
 class ReleaseInputsUnavailable(ValueError):
@@ -152,9 +370,10 @@ def prepare(checkout: Path, commit: str, repository: str, output: Path, uv: Path
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--checkout", type=Path, required=True)
-    parser.add_argument("--commit", required=True)
-    parser.add_argument("--repository", required=True)
+    parser.add_argument("--checkout", type=Path)
+    parser.add_argument("--commit")
+    parser.add_argument("--repository")
+    parser.add_argument("--local-promoted-footprint")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--marketplace", action="store_true")
     parser.add_argument("--component", action="append")
@@ -171,8 +390,21 @@ def main(argv: list[str] | None = None) -> int:
         help="frozen build-toolchain source; seasoned-public is for GitHub-hosted runners only",
     )
     args = parser.parse_args(argv)
-    if args.published_applications and not (args.frozen_seeds and args.component):
-        parser.error("--published-applications requires a component roster and --frozen-seeds")
+    if args.local_promoted_footprint is not None:
+        if args.checkout is not None or args.repository is not None:
+            parser.error("--local-promoted-footprint cannot be combined with --checkout or --repository")
+        if args.frozen_seeds or args.github_command is not None or args.toolchain_source != "governed":
+            parser.error(
+                "--local-promoted-footprint cannot be combined with --frozen-seeds, "
+                "--github-command, or --toolchain-source"
+            )
+    else:
+        if args.checkout is None or not args.commit or not args.repository:
+            parser.error("--checkout, --commit, and --repository are required unless --local-promoted-footprint is set")
+    if args.published_applications and not (
+        args.component and (args.frozen_seeds or args.local_promoted_footprint is not None)
+    ):
+        parser.error("--published-applications requires a component roster and --frozen-seeds or --local-promoted-footprint")
     if args.toolchain_source != "governed" and not (args.frozen_seeds and args.component):
         parser.error("--toolchain-source requires a component roster and --frozen-seeds")
     if args.toolchain_source != "governed" and not (
@@ -198,12 +430,46 @@ def main(argv: list[str] | None = None) -> int:
     extras: dict[str, tuple[str, ...]] = {"agent-index": ("server", "store")} if args.index_host else {}
     if args.chat_host:
         extras["chat-service"] = ("service",)
+    output = args.output.absolute()
+    deadline = args.deadline if args.deadline is not None else time.monotonic() + 1500
+    source.preparation._remaining(deadline)
+    if args.local_promoted_footprint is not None:
+        local_folder = _promoted_footprint().parse_promoted_footprint_path(
+            args.local_promoted_footprint, source="--local-promoted-footprint",
+        )
+        if args.marketplace:
+            if args.component:
+                parser.error("marketplace export takes no component selection")
+            export_local_marketplace(local_folder, output, deadline, expected_commit=args.commit)
+            return 0
+        uv = str(args.uv) if args.uv is not None else shutil.which("uv")
+        if not uv:
+            parser.error("Manager preparation requires uv")
+        if args.snapshot:
+            snapshot = prepare_local_snapshot(
+                local_folder, output, Path(uv), deadline,
+                component=args.component[0], extras=extras.get(args.component[0], ()),
+                expected_commit=args.commit,
+            )
+            print(json.dumps({"snapshot": str(snapshot)}, sort_keys=True))
+        elif args.component:
+            print(prepare_local(
+                local_folder, output, Path(uv), deadline,
+                components=tuple(args.component), extras=extras,
+                expected_commit=args.commit,
+                published_applications=args.published_applications,
+            ))
+        else:
+            print(prepare_local(
+                local_folder, output, Path(uv), deadline,
+                expected_commit=args.commit,
+            ))
+        return 0
     uv = str(args.uv) if args.uv is not None else shutil.which("uv")
     if not uv:
         parser.error("Manager preparation requires uv")
-    checkout, output = args.checkout.resolve(strict=True), args.output.absolute()
-    deadline = args.deadline if args.deadline is not None else time.monotonic() + 1500
-    source.preparation._remaining(deadline)
+    assert args.checkout is not None and isinstance(args.commit, str) and isinstance(args.repository, str)
+    checkout = args.checkout.resolve(strict=True)
     if args.snapshot:
         try:
             snapshot = prepare_snapshot(

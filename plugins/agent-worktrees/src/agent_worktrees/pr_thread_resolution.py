@@ -8,13 +8,31 @@ from typing import Any
 from .config import Config
 
 SCHEMA = "agent-worktrees.pr-thread-resolve"
+_SIGNED_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_GITHUB_NODE_ID_RE = re.compile(r"^[A-Za-z0-9_+/=-]{2,128}$")
 
 
-def outcome(repo: str, number: int, thread: int, operation_id: str,
+def parse_thread_id(raw: str) -> int | str:
+    """Parse CLI --thread values: integer literals stay int; opaque node IDs stay str."""
+    if _SIGNED_INT_RE.fullmatch(raw) is not None:
+        return int(raw)
+    return raw
+
+
+def is_valid_github_thread_id(value: object) -> bool:
+    """True for opaque GitHub GraphQL node IDs; rejects bare numeric display indexes."""
+    return (
+        isinstance(value, str)
+        and _GITHUB_NODE_ID_RE.fullmatch(value) is not None
+        and _SIGNED_INT_RE.fullmatch(value) is None
+    )
+
+
+def outcome(repo: str, number: int, thread: int | str, operation_id: str,
             expected_candidate: str, expected_thread: str, *, provider: str | None = None,
             actor: str | None = None, status: str = "not-attempted", reason: str = "admission-refused",
-            error: str = "", observed_candidate: dict | None = None,
-            observed_thread: dict | None = None, reopening: bool = False) -> dict[str, Any]:
+            error: str = "", observed_candidate: dict[str, Any] | None = None,
+            observed_thread: dict[str, Any] | None = None, reopening: bool = False) -> dict[str, Any]:
     """Keep the original selection and independent evidence on every outcome."""
     return {
         "schema": "agent-worktrees.pr-thread-reopen" if reopening else SCHEMA,
@@ -27,12 +45,25 @@ def outcome(repo: str, number: int, thread: int, operation_id: str,
     }
 
 
-def validate(repo: str, number: int, thread: int, operation_id: str,
-             expected_candidate: str, expected_thread: str) -> None:
+def validate(repo: str, number: int, thread: int | str, operation_id: str,
+             expected_candidate: str, expected_thread: str, *,
+             provider: str | None = None) -> None:
     """Reject bulk selection, display indexes and unbounded operation identities."""
-    if not isinstance(repo, str) or not repo.strip() or any(
-        type(value) is not int or not 0 < value <= 2**63 - 1 for value in (number, thread)
-    ):
+    valid_number = type(number) is int and 0 < number <= 2**63 - 1
+    valid_int_thread = type(thread) is int and 0 < thread <= 2**63 - 1
+    valid_gh_thread = is_valid_github_thread_id(thread)
+    if not isinstance(repo, str) or not repo.strip() or not valid_number:
+        raise ValueError("Selected resolution requires a target and positive native PR/thread IDs")
+    if provider == "azure-devops":
+        if not valid_int_thread:
+            raise ValueError("Azure DevOps selected resolution requires a positive numeric native thread ID")
+    elif provider == "github":
+        if not valid_gh_thread:
+            raise ValueError(
+                "GitHub selected resolution requires an opaque native GraphQL thread node ID, "
+                "not a numeric display index"
+            )
+    elif not (valid_int_thread or valid_gh_thread):
         raise ValueError("Selected resolution requires a target and positive native PR/thread IDs")
     if (
         not isinstance(operation_id, str)
@@ -43,7 +74,7 @@ def validate(repo: str, number: int, thread: int, operation_id: str,
         raise ValueError("Selected resolution requires exact fingerprints and a bounded operation ID")
 
 
-def resolve(config: Config, repo: str, number: int, thread: int, *, operation_id: str,
+def resolve(config: Config, repo: str, number: int, thread: int | str, *, operation_id: str,
             expected_candidate: str, expected_thread: str,
             reopening: bool = False) -> dict[str, Any]:
     """Use only the selected enabled target's optional provider operation."""
@@ -59,21 +90,38 @@ def resolve(config: Config, repo: str, number: int, thread: int, *, operation_id
     except ValueError as exc:
         return result(reason="invalid-input", error=str(exc))
     resolution = pr_config.resolve_repo_config_for_slug(config, repo)
-    if not resolution.resolved:
+    if not resolution.resolved or resolution.repo_config is None:
         return result(reason="target-unavailable",
                        error=resolution.error or "Selected resolution needs a registered PR target")
     policy = resolution.repo_config.pr
-    if not policy.enabled or policy.provider != "azure-devops":
+    if not policy.enabled or policy.provider not in ("azure-devops", "github"):
         return result(provider=policy.provider, reason="unsupported",
                       error=f"Selected target does not support {name}")
+    try:
+        validate(*fields, provider=policy.provider)
+    except ValueError as exc:
+        return result(provider=policy.provider, reason="invalid-input", error=str(exc))
     provider = providers.get_provider(policy.provider)
+    if policy.provider == "github":
+        from .providers.github import GitHubProvider
+        from .providers.github_thread_resolution import resolve as github_resolve
+
+        if not isinstance(provider, GitHubProvider) or not isinstance(thread, str):
+            return result(provider=policy.provider, reason="unsupported",
+                          error=f"Selected provider does not support {name}")
+        token = providers.account_token_for_slug(repo, policy)
+        return github_resolve(
+            provider, repo, number, thread, operation_id=operation_id,
+            expected_candidate=expected_candidate, expected_thread=expected_thread,
+            api_base=policy.api_base, token=token, reopening=reopening,
+        )
     operation = getattr(provider, "reopen_selected_thread" if reopening else "resolve_selected_thread", None)
     if not callable(operation):
         return result(provider=policy.provider, reason="unsupported",
                       error=f"Selected provider does not support {name}")
     token = providers.account_token_for_slug(repo, policy)
-    return operation(
+    return dict(operation(
         repo, number, thread, operation_id=operation_id,
         expected_candidate=expected_candidate, expected_thread=expected_thread,
         api_base=policy.api_base, token=token,
-    )
+    ))

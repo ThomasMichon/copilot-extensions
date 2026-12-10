@@ -112,12 +112,27 @@ class RealFootprints:
         self.ref = ref
 
     def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
+        from . import promoted_footprint
+
         refusals: list[dict[str, Any]] = []
         if shutil.which("pwsh" if os.name == "nt" else "sh") is None:
             refusals.append({"step": "switch", "reason": "setup-shell-unavailable"})
         if prepared:
             return refusals
-        if shutil.which("git") is None:
+        override_kind: str | None = None
+        try:
+            override = promoted_footprint.resolve_promoted_footprint_override(
+                root=home / ".copilot-extensions",
+            )
+            if override is not None:
+                override_kind = str(override[1]["kind"])
+        except promoted_footprint.PromotedFootprintError as error:
+            refusals.append({
+                "step": "stage", "reason": "stage-promoted-footprint-override-invalid",
+                "detail": str(error),
+            })
+            override_kind = "invalid"
+        if override_kind not in {"local-promotion", "invalid"} and shutil.which("git") is None:
             refusals.append({"step": "stage", "reason": "stage-git-unavailable"})
         try:
             from .runtime_source_prepare import preparer
@@ -132,14 +147,33 @@ class RealFootprints:
         from . import promoted_footprint, source_config, update_auth
         from .runtime_application_update import _acquisition_root, _selection
         from .runtime_source import acquire
-        from .runtime_source_prepare import prepare_footprint, preparer
-
-        manager = home / ".worktree-manager"
-        repo = self.repo or source_config.resolved_repo(manager)
-        selection = _selection(
-            source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
+        from .runtime_source_config import RuntimeSource
+        from .runtime_source_prepare import (
+            lease_local_footprint, prepare_footprint, prepare_local_footprint, preparer,
         )
+
         output.parent.mkdir(parents=True, exist_ok=True)
+        override = promoted_footprint.resolve_promoted_footprint_override(
+            root=home / ".copilot-extensions", deadline=deadline,
+        )
+        if override is not None and override[1]["kind"] == "local-promotion":
+            folder, metadata = override
+            tool = preparer()
+            with lease_local_footprint(tool, folder, metadata, deadline=deadline) as leased_target:
+                return prepare_local_footprint(
+                    tool, leased_target, output,
+                    commit=metadata["manifest"]["source_commit"], deadline=deadline,
+                    applications=footprint_applications(home),
+                )
+        if override is not None:
+            folder, metadata = override
+            selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
+        else:
+            manager = home / ".worktree-manager"
+            repo = self.repo or source_config.resolved_repo(manager)
+            selection = _selection(
+                source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
+            )
         environment = update_auth.environment(selection.repo, cwd=output.parent)
         with _acquisition_root(output.parent, disposable=True) as root, acquire(
             selection, root=root, environment=environment, deadline=deadline, compact=True,

@@ -1,6 +1,9 @@
 """Prepare and verify source payloads with the running Manager's trusted tools."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import agent_procutil
 
+from . import promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
 if TYPE_CHECKING:
@@ -105,6 +109,71 @@ def prepare_footprint(
         or Path(native(Path(record["footprint"]))) != Path(native(output / "footprint"))
     ):
         raise ValueError("Application footprint preparer returned a different output")
+    return output / "footprint"
+
+
+@contextmanager
+def lease_local_footprint(
+    tool: Path, local_folder: Path, metadata: dict[str, Any], *, deadline: float,
+) -> Iterator[Path]:
+    """Pin and lease the selected local-promotion generation through preparation."""
+    target = promoted_footprint.promoted_generation_root(local_folder, metadata)
+    manifest = metadata.get("manifest")
+    generation_dir = manifest.get("generation_dir") if isinstance(manifest, dict) else None
+    fs_helper = tool.parent / "_local_promoted_footprint_fs.py"
+    if isinstance(generation_dir, str) and generation_dir and fs_helper.is_file():
+        spec = importlib.util.spec_from_file_location("_manager_local_promoted_fs", fs_helper)
+        if spec is None or spec.loader is None:
+            raise ValueError(f"Local promotion lease helper is unavailable: {fs_helper}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with module.hold_generation_lease(local_folder, generation_dir, deadline=deadline) as gen_root:
+            yield gen_root
+            return
+    yield target
+
+
+def prepare_local_footprint(
+    tool: Path, local_folder: Path, output: Path, *,
+    commit: str, deadline: float, environment: dict[str, str] | None = None,
+    applications: tuple[str, ...] = (),
+) -> Path:
+    """Export a complete footprint from a validated local-promotion folder without GitHub calls."""
+    from .application_footprints import install_footprint
+    from .engine_environment import _engine_environment
+
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or not 0 < remaining <= 7200:
+        raise ValueError("Local application footprint preparation requires a live finite deadline")
+    provider = tool.parent / "bootstrap_manager_release.py"
+    if not provider.is_file() or not output.is_absolute():
+        raise ValueError("Manager local footprint preparation assets are unavailable")
+    engine = _runtime_installer().engine
+    native: Callable[[Path], str] = engine._native_retained_path
+    command = [
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        "--local-promoted-footprint", str(local_folder),
+        "--commit", commit,
+        "--output", native(output),
+        "--deadline", str(deadline),
+    ]
+    for name in applications:
+        command.extend(["--component", name])
+    if applications and install_footprint() == "new":
+        command.append("--published-applications")
+    result = engine.run_owned(
+        command, cwd=Path(provider.anchor) if os.name == "nt" else provider.parent,
+        env=_engine_environment(environment),
+        timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+    )
+    if (
+        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
+        or time.monotonic() >= deadline
+    ):
+        raise ValueError("Local application footprint preparation returned an over-budget receipt")
+    reported = result.stdout.strip()
+    if not reported or Path(native(Path(reported))) != Path(native(output / "footprint")):
+        raise ValueError("Local application footprint preparer returned a different output")
     return output / "footprint"
 
 

@@ -16,7 +16,7 @@
       "canonicalDir": "tools",
       "payloadDir": "scripts/project-manager-release/tools",
       "files": [
-        "bootstrap_manager_release.py", "local_install_source.py", "local_install_export.py",
+        "bootstrap_manager_release.py", "_local_promoted_footprint_fs.py", "local_install_source.py", "local_install_export.py",
         "local_install_hash.py", "local_install_profile.py", "local_install_closed_wheels.py",
         "source_preparation_process.py", "runtime_application_project.py", "daemon_lifecycle_assets.py",
         "application_sources.py", "python_project_inventory.py", "prepare_runtime_source.py",
