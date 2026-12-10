@@ -86,6 +86,28 @@ def _root_env_names(app: str, root_env: str | None = None) -> tuple[str, ...]:
 def _ps1_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
     declared = root_env or _default_root_env(app)
     envs = ", ".join(f"'{name}'" for name in _root_env_names(app, declared))
+    fence_guard = (
+        "$frontDoor = Join-Path (Join-Path (Join-Path $profileRoot '.local') 'bin') "
+        f"'{cmd}.ps1'\n"
+        "if ((Test-Path -LiteralPath $frontDoor -PathType Leaf) -and "
+        "-not ((Get-Content -LiteralPath $frontDoor -Raw -ErrorAction SilentlyContinue) "
+        f"-like '*{SHIM_MARKER}*')) {{\n"
+        "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+        "        (Get-Variable input -ValueOnly) | & $frontDoor @args\n"
+        "    } else {\n"
+        "        & $frontDoor @args\n"
+        "    }\n"
+        "    exit $LASTEXITCODE\n"
+        "}\n"
+        "$fenceFile = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') "
+        "'footprint-migration') 'fence.json'\n"
+        "if (Test-Path -LiteralPath $fenceFile -PathType Leaf) {\n"
+        "    [Console]::Error.WriteLine('Footprint migration write fence is active; refusing direct legacy shim entry.')\n"
+        "    exit 126\n"
+        "}\n"
+        if app == "agent-worktrees"
+        else ""
+    )
     return (
         f"# {SHIM_MARKER}\n"
         f"{PIPELINE_INPUT_CAPABILITY}\n"
@@ -113,6 +135,7 @@ def _ps1_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         "if ($engineArgv -and ($engineArgv -imatch '(^|[\\\\/\"'' ])\\.agent-worktrees([\\\\/]|$)')) {\n"
         "    [Environment]::SetEnvironmentVariable('WORKTREE_MANAGER_ENGINE_ARGV', $null)\n"
         "}\n"
+        f"{fence_guard}"
         "$verFile = Join-Path $newRoot 'current-version'\n"
         "if (-not (Test-Path -LiteralPath $verFile -PathType Leaf)) {\n"
         f"    throw \"Selected application '{app}' has no current-version at $verFile\"\n"
@@ -140,6 +163,18 @@ def _sh_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         "esac"
         for name in _root_env_names(app, declared)
     )
+    fence_guard = (
+        f'front_door="$profile/.local/bin/{cmd}"\n'
+        f'if [ -x "$front_door" ] && ! grep -qF "{SHIM_MARKER}" "$front_door" 2>/dev/null; then\n'
+        '    exec "$front_door" "$@"\n'
+        "fi\n"
+        'if [ -f "$profile/.copilot-extensions/footprint-migration/fence.json" ]; then\n'
+        '    echo "Footprint migration write fence is active; refusing direct legacy shim entry." >&2\n'
+        "    exit 126\n"
+        "fi\n"
+        if app == "agent-worktrees"
+        else ""
+    )
     return (
         "#!/bin/sh\n"
         f"# {SHIM_MARKER}\n"
@@ -154,6 +189,7 @@ def _sh_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         'case "${WORKTREE_MANAGER_ENGINE_ARGV:-}" in\n'
         '    *".agent-worktrees"*) unset WORKTREE_MANAGER_ENGINE_ARGV ;;\n'
         "esac\n"
+        f"{fence_guard}"
         'ver="$(tr -d \' \\t\\r\\n\' < "$new_root/current-version")"\n'
         f'exec "$new_root/versions/$ver/{cmd}.sh" "$@"\n'
     )
@@ -163,6 +199,22 @@ def _cmd_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
     declared = root_env or _default_root_env(app)
     env_vars = _root_env_names(app, declared)
     remap_calls = "".join(f"call :ce_remap {var}\r\n" for var in env_vars)
+    fence_guard = (
+        f'set "CE_FRONT_DOOR=%USERPROFILE%\\.local\\bin\\{cmd}.cmd"\r\n'
+        'if exist "%CE_FRONT_DOOR%" (\r\n'
+        f'    findstr /C:"{SHIM_MARKER}" "%CE_FRONT_DOOR%" >nul 2>nul\r\n'
+        "    if errorlevel 1 (\r\n"
+        '        call "%CE_FRONT_DOOR%" %*\r\n'
+        "        exit /b %ERRORLEVEL%\r\n"
+        "    )\r\n"
+        ")\r\n"
+        'if exist "%USERPROFILE%\\.copilot-extensions\\footprint-migration\\fence.json" (\r\n'
+        "    echo Footprint migration write fence is active; refusing direct legacy shim entry. 1>&2\r\n"
+        "    exit /b 126\r\n"
+        ")\r\n"
+        if app == "agent-worktrees"
+        else ""
+    )
     return (
         "@echo off\r\n"
         f"REM {SHIM_MARKER}\r\n"
@@ -175,6 +227,7 @@ def _cmd_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         '    echo "%WORKTREE_MANAGER_ENGINE_ARGV%" | findstr /I "\\.agent-worktrees" >nul'
         ' && set "WORKTREE_MANAGER_ENGINE_ARGV="\r\n'
         ")\r\n"
+        f"{fence_guard}"
         'set /p CE_VER=<"%CE_NEW_ROOT%\\current-version"\r\n'
         f'call "%CE_NEW_ROOT%\\versions\\%CE_VER%\\{cmd}.cmd" %*\r\n'
         "exit /b %ERRORLEVEL%\r\n"

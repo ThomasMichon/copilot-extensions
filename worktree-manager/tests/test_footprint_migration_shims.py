@@ -422,3 +422,80 @@ def test_e9_targets_refuse_pre_fix_engine_and_exclude_ssh_carriers_on_new_footpr
     assert runtime_source_update._targets(aware_inventory, []) == [
         "agent-logger", "agent-worktrees",
     ]
+
+
+def test_agent_worktrees_slot_shims_enforce_fence_in_all_shell_variants(
+    tmp_path: Path,
+) -> None:
+    """Worktrees slot/bin shims route through the fence-aware front door and refuse active fence."""
+    def _write(path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    home = tmp_path
+    _write(home / ".copilot-extensions" / "install-footprint", "new\n")
+    _write(home / ".copilot-extensions" / "apps" / "agent-worktrees" / "current-version", "2.0.0\n")
+    _write(home / ".agent-worktrees" / "current-version", "1.0.0\n")
+    _write(home / ".agent-worktrees" / "versions" / "1.0.0" / "agent-worktrees.ps1", "old")
+    shims.install(home)
+
+    slot = home / ".agent-worktrees" / "versions" / "1.0.0"
+    ps1_text = (slot / "agent-worktrees.ps1").read_text(encoding="utf-8")
+    sh_text = (slot / "agent-worktrees.sh").read_text(encoding="utf-8")
+    cmd_text = (slot / "agent-worktrees.cmd").read_text(encoding="utf-8")
+    for text in (ps1_text, sh_text, cmd_text):
+        assert "fence.json" in text
+        assert ".local" in text
+
+    # Raise a rollback write fence and verify real shim execution refuses with exit 126.
+    _write(home / ".copilot-extensions" / "footprint-migration" / "fence.json", '{"migrationId":"m1"}\n')
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    if os.name == "nt":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        assert shell is not None
+        res_ps1 = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(slot / "agent-worktrees.ps1")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        assert res_ps1.returncode == 126, res_ps1.stderr
+        res_cmd = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(slot / "agent-worktrees.cmd")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        assert res_cmd.returncode == 126, res_cmd.stderr
+        # When a fence-aware front door exists in .local/bin, the slot shim delegates to it.
+        _write(home / ".local" / "bin" / "agent-worktrees.ps1", "Write-Output 'front-door-hit'\nexit 0\n")
+        res_door = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(slot / "agent-worktrees.ps1")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        assert res_door.returncode == 0 and "front-door-hit" in res_door.stdout
+
+
+def test_failed_shim_restoration_during_switch_rollback_holds_maintenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If shims.remove() fails during forward-switch compensation, hold maintenance and do not resume."""
+    from _footprint_migration_fixtures import FakeSteps, isolate_home, legacy_profile, run
+    from worktree_manager import footprint_migration as migration
+
+    home = isolate_home(tmp_path, monkeypatch)
+    legacy_profile(home)
+
+    class FailingVerifySteps(FakeSteps):
+        def verify(self, context: Any) -> list[dict[str, Any]]:
+            return [{"reason": "forced-verify-failure"}]
+
+    steps = FailingVerifySteps(home)
+    monkeypatch.setattr(shims, "install", lambda _h: {"status": "installed", "installed": 1, "files": []})
+
+    def boom(_h: Path) -> dict[str, Any]:
+        raise OSError("injected shim restoration failure")
+
+    monkeypatch.setattr(shims, "remove", boom)
+
+    result = run(migration.apply, home, steps)
+    assert result["outcome"] == "failed", result
+    assert "resume" not in steps.calls, steps.calls
+    assert (home / ".copilot-extensions" / "maintenance").is_file()
+

@@ -780,7 +780,21 @@ def _switch_and_verify(
             journal["selectorObserved"] = observed
         context.switch_committed = False
         if incoming:
-            _run(context, "legacy-shims-remove", lambda: shims.remove(home))
+            try:
+                _run(context, "legacy-shims-remove", lambda: shims.remove(home))
+            except Exception as shim_error:  # noqa: BLE001 - hold maintenance on partial restore
+                context.uncertain, context.recover_to = "legacy-shims-uncertain", previous
+                journal.update(
+                    state="legacy-shims-uncertain",
+                    error=f"{type(error).__name__}: {error}",
+                    shimRemoveError=f"{type(shim_error).__name__}: {shim_error}",
+                    restart=_quiesced(context),
+                )
+                states.write_journal(home, journal)
+                raise RuntimeError(
+                    "legacy forwarding shims could not be restored after switch rollback; "
+                    "services stay stopped and maintenance stays held"
+                ) from shim_error
         try:
             _run(context, "handoff", lambda: steps.restored(context))
         except Exception as handoff:  # noqa: BLE001 - the outgoing services still resume
