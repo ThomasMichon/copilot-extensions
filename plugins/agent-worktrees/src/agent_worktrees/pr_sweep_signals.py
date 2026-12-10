@@ -196,7 +196,7 @@ def enrich_pr_rows_from_local_git(
     resolved = _find_local_anchor_for_slug(repo_slug, authority=authority)
     if resolved is None:
         return list(rows)
-    anchor, default_branch = resolved
+    anchor, default_branch, _ = resolved
     anchor_str = str(anchor)
     gd = _git_dir_args(anchor)
 
@@ -296,21 +296,32 @@ def _remote_authority(remote_url: str) -> str | None:
     url = (remote_url or "").strip()
     if "://" in url:
         parsed = urlsplit(url)
-        host = parsed.hostname or ""
+        try:
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+        except ValueError:
+            return None
         if not host:
             return None
-        netloc = f"{host}:{parsed.port}" if parsed.port else host
-        return canonical_authority(netloc)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "ssh":
+            if host == "ssh.github.com" and port == 443:
+                return "github.com"
+            if port == 22:
+                port = None
+        host_part = f"[{host}]" if ":" in host else host
+        netloc = f"{host_part}:{port}" if port is not None else host_part
+        return canonical_authority(f"{scheme}://{netloc}")
     head, sep, _ = url.partition(":")
     if sep and len(head) > 1 and "/" not in head and "\\" not in head:
-        host = head.rpartition("@")[2]
+        host = head.rpartition("@")[2].lower()
         return canonical_authority(host) if host else None
     return None
 
 
 def _find_local_anchor_for_slug(
     repo_slug: str, *, authority: str | None = None,
-) -> tuple[Path, str] | None:
+) -> tuple[Path, str, str | None] | None:
     """Resolve a registered local anchor checkout matching *repo_slug* and optional *authority*."""
     target = repo_slug.lower()
     expected_auth = authority.lower() if authority else None
@@ -324,16 +335,15 @@ def _find_local_anchor_for_slug(
         slug = git_ops.slug_from_url(entry.remote)
         if not slug or slug.lower() != target:
             continue
-        if expected_auth:
-            entry_auth = _remote_authority(entry.remote)
-            if not entry_auth or entry_auth.lower() != expected_auth:
-                continue
+        entry_auth = _remote_authority(entry.remote)
+        if expected_auth and (not entry_auth or entry_auth.lower() != expected_auth):
+            continue
         try:
             anchor = repos.registered_entry_root(entry)
         except Exception:
             continue
         if _is_git_repo_dir(anchor):
-            return anchor, entry.default_branch or "main"
+            return anchor, entry.default_branch or "main", entry_auth
     return None
 
 
@@ -355,7 +365,7 @@ def collect_local_git_signals(
     resolved = _find_local_anchor_for_slug(repo_slug, authority=authority)
     if resolved is None:
         return None
-    anchor, default_branch = resolved
+    anchor, default_branch, observed_authority = resolved
     anchor_str = str(anchor)
     gd = _git_dir_args(anchor)
     is_bare_anchor = bool(gd)
@@ -443,6 +453,7 @@ def collect_local_git_signals(
 
     return {
         "anchor": anchor_str,
+        "authority": observed_authority,
         "worktrees": worktrees,
         "local_refs": local_refs,
     }
@@ -459,6 +470,18 @@ def validate_git_signals(value: object) -> None:
         or not isinstance(value.get("local_refs"), list)
     ):
         raise ValueError("The selected cell returned invalid git_signals data")
+    if "authority" in value and value["authority"] is not None:
+        from .claims_find_cli import canonical_authority
+
+        auth = value["authority"]
+        if (
+            not isinstance(auth, str)
+            or not auth
+            or auth != auth.strip()
+            or "://" in auth
+            or canonical_authority(auth) is None
+        ):
+            raise ValueError("The selected cell returned invalid git_signals authority data")
     for wt in value["worktrees"]:
         if (
             not isinstance(wt, dict)
@@ -501,14 +524,22 @@ def correlate_pr_signals(
     cells: list[dict[str, Any]],
     *,
     identity_key: bytes | None | object = _UNRESOLVED_KEY,
+    authority: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     """Correlate one open PR against Tier-0 decrypted identity and all cell signals.
 
     Returns ``(signals, ambiguous_matches, decrypted_owner)``.
     """
+    from .claims_find_cli import canonical_authority
+
     signals: list[dict[str, Any]] = []
     ambiguous: list[dict[str, Any]] = []
     decrypted_owner: dict[str, Any] | None = None
+    expected_authority = (
+        canonical_authority(authority)
+        if isinstance(authority, str) and authority.strip()
+        else None
+    )
 
     raw_source = pr_row.get("source_attribution")
     source_attr: dict[str, Any] = raw_source if isinstance(raw_source, dict) else {}
@@ -561,10 +592,16 @@ def correlate_pr_signals(
             continue
         cell_name = cell.get("cell", "")
 
-        # 4. Local-only Git worktree and ref signals (require commit or content match --
-        # never attribute solely by branch name, which collides with fork PRs on e.g. `main`).
+        # 4. Local-only Git worktree and ref signals (require matching forge authority
+        # AND commit/content match -- never attribute across hosts or solely by branch name).
         git_sig = obs.get("git_signals")
-        if isinstance(git_sig, dict):
+        git_auth_raw = git_sig.get("authority") if isinstance(git_sig, dict) else None
+        git_auth = (
+            git_auth_raw.strip().lower()
+            if isinstance(git_auth_raw, str) and git_auth_raw.strip() and "://" not in git_auth_raw
+            else None
+        )
+        if isinstance(git_sig, dict) and expected_authority and git_auth == expected_authority.lower():
             for wt in git_sig.get("worktrees", ()):
                 reasons: list[str] = []
                 if head_sha and wt.get("head") == head_sha:

@@ -195,6 +195,7 @@ def test_local_git_signals_matches_local_worktree_and_excludes_remote_refs(
     sigs, amb, dec = pr_sweep_signals.correlate_pr_signals(
         pr_row,
         [{"cell": "host-a/linux", "status": "ok", "observation": {"roots": [], "git_signals": signals}}],
+        authority="github.com",
     )
     assert dec is None and amb == []
     assert any(s["evidence"] == "local-git-worktree" and "head-sha" in s["matched_by"] for s in sigs)
@@ -261,6 +262,7 @@ def test_correlate_matches_paired_and_multiword_handles_and_rejects_fork_branch_
             ],
             "git_signals": {
                 "anchor": "/tmp/widgets",
+                "authority": "github.com",
                 "worktrees": [{"path": "/tmp/widgets", "head": "1" * 40, "branch": "main"}],
                 "local_refs": [{"ref": "refs/heads/main", "sha": "1" * 40}],
             },
@@ -522,6 +524,7 @@ def test_bare_anchor_and_non_default_base_patch_id_and_empty_merge_base(
     sigs, _, _ = pr_sweep_signals.correlate_pr_signals(
         {**enriched[0], "url": f"https://github.com/{REPO}/pull/80", "author": "alice", "created_at": "2026-12-01T00:00:00Z"},
         [{"cell": "host-a/linux", "status": "ok", "observation": {"roots": [], "git_signals": git_sig}}],
+        authority="github.com",
     )
     assert any(s["evidence"] == "local-git-worktree" and "patch-id" in s["matched_by"] for s in sigs)
 
@@ -720,3 +723,100 @@ def test_authority_qualified_anchor_selection_and_failed_probe_raises(
     import pytest as _pt
     with _pt.raises(RuntimeError, match="git worktree list failed"):
         pr_sweep_signals.collect_local_git_signals(REPO, conf, authority="github.com")
+
+
+def test_ssh_remote_authority_normalization_and_cross_host_git_signals_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Default SSH port and GitHub's SSH-over-443 alias normalize to github.com;
+    # non-default SSH ports on other hosts remain distinct.
+    assert pr_sweep_signals._remote_authority(f"ssh://git@github.com:22/{REPO}.git") == "github.com"
+    assert pr_sweep_signals._remote_authority(f"ssh://git@ssh.github.com:443/{REPO}.git") == "github.com"
+    assert pr_sweep_signals._remote_authority(f"ssh://git@ghe.example:22/{REPO}.git") == "ghe.example"
+    assert pr_sweep_signals._remote_authority(f"ssh://git@ghe.example:2222/{REPO}.git") == "ghe.example:2222"
+    assert pr_sweep_signals._remote_authority(f"ssh://git@gitea.example:443/{REPO}.git") == "gitea.example:443"
+
+    # Both supported GitHub SSH remote forms resolve when authority="github.com"
+    anchor = tmp_path / "gh-ssh"
+    anchor.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(anchor)], check=True, capture_output=True)
+    for url in (
+        f"ssh://git@github.com:22/{REPO}.git",
+        f"ssh://git@ssh.github.com:443/{REPO}.git",
+    ):
+        entry = SimpleNamespace(name="widgets", remote=url, default_branch="main")
+        monkeypatch.setattr(repos, "list_repos", lambda e=entry: [e])
+        monkeypatch.setattr(repos, "registered_entry_root", lambda _e: anchor)
+        resolved = pr_sweep_signals._find_local_anchor_for_slug(REPO, authority="github.com")
+        assert resolved is not None and resolved[0] == anchor and resolved[2] == "github.com"
+
+    # validate_git_signals rejects malformed authority values
+    for bad_auth in ("", "   ", 123, "https://github.com"):
+        with pytest.raises(ValueError, match="authority"):
+            pr_sweep_signals.validate_git_signals({
+                "anchor": "/tmp/a", "authority": bad_auth, "worktrees": [], "local_refs": [],
+            })
+    pr_sweep_signals.validate_git_signals({
+        "anchor": "/tmp/a", "authority": "github.com", "worktrees": [], "local_refs": [],
+    })
+    pr_sweep_signals.validate_git_signals({
+        "anchor": "/tmp/a", "authority": None, "worktrees": [], "local_refs": [],
+    })
+
+    # Cross-host fleet regression: remote cells bound to ghe.example or missing
+    # authority MUST NOT attribute a github.com PR even with identical commit SHAs.
+    sha = "a" * 40
+    provider_doc = {
+        "status": "ok", "complete": True, "authority": "github.com",
+        "checked_utc": "2026-12-01T00:00:00Z",
+        "prs": [{
+            "number": 77, "url": f"https://github.com/{REPO}/pull/77", "author": "alice",
+            "head_sha": sha, "head_ref": "pr/feature",
+            "created_at": "2026-12-01T00:00:00Z", "title": "Cross-host collision test",
+        }],
+    }
+    foreign_cells = [
+        {
+            "cell": "host-ghe/linux", "status": "ok", "checked_utc": "2026-12-01T00:00:00Z",
+            "observation": {
+                "roots": [], "claims": [], "errors": [],
+                "git_signals": {
+                    "anchor": "/srv/ghe/widgets",
+                    "authority": "ghe.example",
+                    "worktrees": [{"path": "/srv/ghe/wt-1", "head": sha, "branch": "pr/feature"}],
+                    "local_refs": [{"ref": "refs/heads/pr/feature", "sha": sha}],
+                },
+            },
+        },
+        {
+            "cell": "host-unknown/linux", "status": "ok", "checked_utc": "2026-12-01T00:00:00Z",
+            "observation": {
+                "roots": [], "claims": [], "errors": [],
+                "git_signals": {
+                    "anchor": "/srv/unknown/widgets",
+                    "worktrees": [{"path": "/srv/unknown/wt-2", "head": sha, "branch": "pr/feature"}],
+                    "local_refs": [{"ref": "refs/heads/pr/feature", "sha": sha}],
+                },
+            },
+        },
+    ]
+    unmatched = pr_sweep.join_inventory(REPO, provider_doc, foreign_cells)
+    assert unmatched["prs"][0]["attributed"] is False
+    assert unmatched["prs"][0]["signals"] == []
+
+    # Adding a matching github.com cell attributes ONLY from that cell.
+    matching_cell = {
+        "cell": "host-gh/linux", "status": "ok", "checked_utc": "2026-12-01T00:00:00Z",
+        "observation": {
+            "roots": [], "claims": [], "errors": [],
+            "git_signals": {
+                "anchor": "/srv/gh/widgets",
+                "authority": "github.com",
+                "worktrees": [{"path": "/srv/gh/wt-3", "head": sha, "branch": "pr/feature"}],
+                "local_refs": [{"ref": "refs/heads/pr/feature", "sha": sha}],
+            },
+        },
+    }
+    matched = pr_sweep.join_inventory(REPO, provider_doc, [*foreign_cells, matching_cell])
+    assert matched["prs"][0]["attributed"] is True
+    assert {s["cell"] for s in matched["prs"][0]["signals"]} == {"host-gh/linux"}

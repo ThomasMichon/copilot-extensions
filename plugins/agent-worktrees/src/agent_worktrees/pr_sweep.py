@@ -328,7 +328,7 @@ def join_inventory(
                 and claim["evidence"] == "tracked-candidate"
             ]
             signals, ambiguous, decrypted_owner = pr_sweep_signals.correlate_pr_signals(
-                row, cells, identity_key=sweep_identity_key,
+                row, cells, identity_key=sweep_identity_key, authority=authority,
             )
             prs.append({
                 **row,
