@@ -146,3 +146,121 @@ def test_cli_attribution_sweep_and_decode_delegate_to_explicit_worktrees_command
     dec_out = json.loads(capsys.readouterr().out)
     assert dec_out["worktree_id"] == "wt-1"
     assert calls[1] == [wt_cmd, "identity-github", "decode", "QVdJMQAAAA", "--json"]
+
+
+def test_tracked_candidate_outranks_workflow_signal_and_matches_owner_machine() -> None:
+    sweep_payload: dict[str, Any] = {
+        "schema": attribution_cli.SWEEP_SCHEMA,
+        "version": 1,
+        "repo": "example/widgets",
+        "complete": True,
+        "provider": {"status": "ok"},
+        "cells": [{"cell": "host-a/linux", "status": "ok"}],
+        "summary": {"author_filter": None},
+        "prs": [{
+            "number": 10,
+            "url": "https://github.com/example/widgets/pull/10",
+            "title": "Tracked PR with workflow marker",
+            "author": "alice",
+            "claimants": [],
+            "candidates": [{"cell": "host-a/linux", "machine": "host-a", "project": "widgets", "worktree_id": "wt-10"}],
+            "signals": [{"evidence": "workflow-automation", "workflow": "sync-bot"}],
+            "ambiguous_matches": [],
+            "attributed": True,
+        }],
+    }
+    res = attribution_cli.summarize_sweep(sweep_payload, owner_machine="host-a")
+    assert len(res["prs"]) == 1
+    assert res["prs"][0]["resolved_owner"]["source"] == "tracked-candidate"
+    assert res["prs"][0]["resolved_owner"]["worktree_id"] == "wt-10"
+
+
+def test_legacy_peer_without_signals_is_marked_incomplete_and_peer_errors_are_preserved() -> None:
+    legacy_payload: dict[str, Any] = {
+        "schema": attribution_cli.SWEEP_SCHEMA,
+        "version": 1,
+        "repo": "example/widgets",
+        "complete": True,
+        "provider": {"status": "ok"},
+        "cells": [],
+        "summary": {"author_filter": None},
+        "prs": [{
+            "number": 5, "url": "https://github.com/example/widgets/pull/5",
+            "title": "Legacy row", "author": "alice", "claimants": [], "candidates": [],
+        }],
+    }
+    legacy_res = attribution_cli.summarize_sweep(legacy_payload)
+    assert legacy_res["complete"] is False
+    assert legacy_res["legacy_peer_signals_unavailable"] is True
+
+    error_payload = {"schema": attribution_cli.SWEEP_SCHEMA, "version": 1, "error": "bad config"}
+    with pytest.raises(ValueError, match="bad config"):
+        attribution_cli.summarize_sweep(error_payload)
+
+
+def test_human_output_escapes_control_chars_and_handles_launch_timeout_and_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    wt_cmd = str((tmp_path / "agent-worktrees").resolve())
+    spoof_title = "Safe\x1b[2J\rspoof\u202ehidden"
+    payload = {
+        "schema": attribution_cli.SWEEP_SCHEMA, "version": 1, "repo": "example/widgets",
+        "complete": True, "provider": {"status": "ok"}, "cells": [], "summary": {},
+        "prs": [{
+            "number": 9, "url": "https://github.com/example/widgets/pull/9",
+            "title": spoof_title, "author": "alice", "claimants": [], "candidates": [],
+            "signals": [], "ambiguous_matches": [], "attributed": False,
+        }],
+    }
+    monkeypatch.setattr(
+        attribution_cli, "_run_peer",
+        lambda argv, *, timeout: subprocess.CompletedProcess(argv, 0, json.dumps(payload), ""),
+    )
+    args = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets", "--worktrees-command", wt_cmd,
+    ])
+    assert args.handler(args) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\r" not in out and "\u202e" not in out
+    assert "\\x1b[2J\\rspoof\\u202ehidden" in out
+
+    # Launch failure (OSError) -> clean JSON error, no traceback
+    def fail_os(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        raise OSError("missing binary")
+
+    monkeypatch.setattr(attribution_cli, "_run_peer", fail_os)
+    args_j = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert args_j.handler(args_j) == 1
+    assert "missing binary" in json.loads(capsys.readouterr().out)["error"]
+
+    # TimeoutExpired -> clean JSON error, no traceback
+    def fail_timeout(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(attribution_cli, "_run_peer", fail_timeout)
+    dec_args = cli.build_parser().parse_args([
+        "attribution", "decode", "QVdJMQAAAA", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert dec_args.handler(dec_args) == 1
+    assert "timed out" in json.loads(capsys.readouterr().err)["error"]
+
+    # Unsupported --match-patch-id and unsupported identity-github return exit 2 + unsupported: true
+    monkeypatch.setattr(
+        attribution_cli, "_run_peer",
+        lambda argv, *, timeout: subprocess.CompletedProcess(argv, 2, "", "unrecognized arguments: --match-patch-id"),
+    )
+    args_mp = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets", "--worktrees-command", wt_cmd,
+        "--match-patch-id", "--json",
+    ])
+    assert args_mp.handler(args_mp) == 2
+    assert json.loads(capsys.readouterr().out)["unsupported"] is True
+
+    monkeypatch.setattr(
+        attribution_cli, "_run_peer",
+        lambda argv, *, timeout: subprocess.CompletedProcess(argv, 2, "", "invalid choice: 'identity-github'"),
+    )
+    assert dec_args.handler(dec_args) == 2
+    assert json.loads(capsys.readouterr().err)["unsupported"] is True

@@ -14,7 +14,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any
+from typing import Any, TextIO
+import unicodedata
 
 from agent_procutil import no_window_kwargs
 
@@ -25,6 +26,19 @@ ATTR_SCHEMA = "agent-pull-requests.attribution-sweep"
 
 _MARKER_RE = re.compile(r"<!--\s*agent-worktrees:source\s+(?P<fields>.*?)\s*-->", re.DOTALL)
 _FIELD_RE = re.compile(r"(\w+)=(\S+)")
+
+
+def _escape_terminal(message: str) -> str:
+    return "".join(
+        ch.encode("unicode_escape").decode("ascii")
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        else ch
+        for ch in message
+    )
+
+
+def _print_human(message: str, *, file: TextIO | None = None) -> None:
+    print(_escape_terminal(message), file=file)
 
 
 def parse_source_markers(text: str) -> list[dict[str, Any]]:
@@ -94,6 +108,7 @@ def _resolve_best_owner(pr: dict[str, Any]) -> dict[str, Any] | None:
             "worktree_id": str(first.get("worktree_id") or ""),
         }
     signals = pr.get("signals")
+    workflow_signal: dict[str, Any] | None = None
     if isinstance(signals, list) and signals:
         rank = {
             "decrypted-identity": 0,
@@ -105,10 +120,18 @@ def _resolve_best_owner(pr: dict[str, Any]) -> dict[str, Any] | None:
             "codename-session": 6,
             "root-codename-exact": 7,
             "session-binding": 8,
-            "workflow-automation": 9,
         }
+        non_workflow: list[dict[str, Any]] = []
+        for s in signals:
+            if not isinstance(s, dict):
+                continue
+            if s.get("evidence") == "workflow-automation":
+                if workflow_signal is None:
+                    workflow_signal = s
+            else:
+                non_workflow.append(s)
         ordered = sorted(
-            (s for s in signals if isinstance(s, dict)),
+            non_workflow,
             key=lambda s: rank.get(str(s.get("evidence") or ""), 99),
         )
         if ordered:
@@ -118,7 +141,7 @@ def _resolve_best_owner(pr: dict[str, Any]) -> dict[str, Any] | None:
                 "machine": str(top.get("machine") or top.get("cell") or ""),
                 "cell": str(top.get("cell") or ""),
                 "project": str(top.get("project") or ""),
-                "worktree_id": str(top.get("worktree_id") or top.get("path") or top.get("workflow") or ""),
+                "worktree_id": str(top.get("worktree_id") or top.get("path") or ""),
             }
     candidates = pr.get("candidates")
     if isinstance(candidates, list) and candidates:
@@ -129,6 +152,14 @@ def _resolve_best_owner(pr: dict[str, Any]) -> dict[str, Any] | None:
             "cell": str(first.get("cell") or ""),
             "project": str(first.get("project") or ""),
             "worktree_id": str(first.get("worktree_id") or ""),
+        }
+    if workflow_signal is not None:
+        return {
+            "source": "workflow-automation",
+            "machine": "",
+            "cell": "",
+            "project": "",
+            "worktree_id": str(workflow_signal.get("workflow") or ""),
         }
     return None
 
@@ -143,6 +174,8 @@ def summarize_sweep(
         or sweep.get("version") != 1
     ):
         raise ValueError("Selected worktrees peer did not return a valid pr-sweep v1 payload")
+    if sweep.get("error"):
+        raise ValueError(str(sweep["error"]))
     raw_prs = sweep.get("prs")
     if raw_prs is None:
         return {
@@ -154,6 +187,10 @@ def summarize_sweep(
             "prs": None,
             "summary": sweep.get("summary"),
         }
+    legacy_peer_signals_unavailable = bool(raw_prs) and any(
+        not isinstance(pr, dict) or "signals" not in pr or "attributed" not in pr
+        for pr in raw_prs
+    )
     items: list[dict[str, Any]] = []
     author_filter = (sweep.get("summary") or {}).get("author_filter")
     for pr in raw_prs:
@@ -181,11 +218,13 @@ def summarize_sweep(
             "resolved_owner": owner,
             "ambiguous_matches": pr.get("ambiguous_matches") or [],
         })
+    complete = bool(sweep.get("complete")) and not legacy_peer_signals_unavailable
     return {
         "schema": ATTR_SCHEMA,
         "version": 1,
         "repo": sweep.get("repo"),
-        "complete": bool(sweep.get("complete")),
+        "complete": complete,
+        "legacy_peer_signals_unavailable": legacy_peer_signals_unavailable,
         "provider": sweep.get("provider"),
         "cells": [
             {"cell": c.get("cell"), "status": c.get("status")}
@@ -229,21 +268,32 @@ def _cmd_parse(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         if not markers:
-            print("No source-attribution markers found.")
+            _print_human("No source-attribution markers found.")
         else:
             latest = markers[-1]
-            print(f"Found {len(markers)} marker(s); latest kind={latest['kind']}: {latest}")
+            _print_human(f"Found {len(markers)} marker(s); latest kind={latest['kind']}: {latest}")
     return 0
+
+
+def _emit_sweep_error(message: str, *, as_json: bool, unsupported: bool = False) -> int:
+    if as_json:
+        payload: dict[str, Any] = {"schema": ATTR_SCHEMA, "version": 1, "error": message}
+        if unsupported:
+            payload["unsupported"] = True
+        print(json.dumps(payload))
+    else:
+        _print_human(f"attribution sweep: {message}", file=sys.stderr)
+    return 2 if unsupported else 1
 
 
 def _cmd_sweep(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
-        print("attribution sweep: --timeout must be finite and positive", file=sys.stderr)
+        _print_human("attribution sweep: --timeout must be finite and positive", file=sys.stderr)
         return 2
     try:
         cmd = _validate_command(args.worktrees_command)
     except ValueError as exc:
-        print(f"attribution sweep: {exc}", file=sys.stderr)
+        _print_human(f"attribution sweep: {exc}", file=sys.stderr)
         return 2
     peer_argv = [cmd, "pr-sweep", args.repo, "--json", "--timeout", str(args.timeout)]
     if args.fleet:
@@ -259,59 +309,89 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     if args.match_patch_id:
         peer_argv.append("--match-patch-id")
 
-    proc = _run_peer(peer_argv, timeout=args.timeout + 30.0)
+    try:
+        proc = _run_peer(peer_argv, timeout=args.timeout + 30.0)
+    except subprocess.TimeoutExpired:
+        return _emit_sweep_error("selected worktrees pr-sweep timed out", as_json=args.json)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _emit_sweep_error(f"failed to launch selected worktrees command: {exc}", as_json=args.json)
+
+    if args.match_patch_id and proc.returncode == 2 and "--match-patch-id" in (proc.stderr or ""):
+        return _emit_sweep_error(
+            "selected worktrees runtime does not support --match-patch-id",
+            as_json=args.json,
+            unsupported=True,
+        )
     if not proc.stdout.strip():
         detail = proc.stderr.strip() or f"worktrees pr-sweep exited {proc.returncode}"
-        if args.json:
-            print(json.dumps({"schema": ATTR_SCHEMA, "version": 1, "error": detail}))
-        else:
-            print(f"attribution sweep: {detail}", file=sys.stderr)
-        return 1
+        return _emit_sweep_error(detail, as_json=args.json)
     try:
         raw = json.loads(proc.stdout.lstrip("\ufeff"))
         summary = summarize_sweep(
             raw, owner_machine=args.owner_machine, unattributed_only=args.unattributed_only,
         )
     except (ValueError, json.JSONDecodeError) as exc:
-        if args.json:
-            print(json.dumps({"schema": ATTR_SCHEMA, "version": 1, "error": str(exc)}))
-        else:
-            print(f"attribution sweep: {exc}", file=sys.stderr)
-        return 1
+        return _emit_sweep_error(str(exc), as_json=args.json)
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
         s = summary["summary"] or {}
-        print(
+        _print_human(
             f"{summary['repo']}: {s.get('attributed_count', 0)}/{s.get('matched_count', 0)} "
             f"attributed ({'complete' if summary['complete'] else 'partial'})"
         )
+        if summary.get("legacy_peer_signals_unavailable"):
+            _print_human(
+                "  Note: selected worktrees peer returned legacy claim-only data without multi-signal attribution."
+            )
         for item in summary["prs"] or []:
             owner = item["resolved_owner"]
             if owner:
                 who = f"{owner.get('machine') or owner.get('cell') or '?'}/{owner.get('worktree_id') or '?'}"
-                print(f"  #{item['number']} [{owner['source']}] {who} :: {item['title']}")
+                _print_human(f"  #{item['number']} [{owner['source']}] {who} :: {item['title']}")
             else:
                 amb_n = len(item.get("ambiguous_matches") or [])
                 extra = f" ({amb_n} ambiguous bare-codename candidate(s))" if amb_n else ""
-                print(f"  #{item['number']} [UNATTRIBUTED]{extra} :: {item['title']}")
+                _print_human(f"  #{item['number']} [UNATTRIBUTED]{extra} :: {item['title']}")
     return 0 if summary["complete"] else 1
+
+
+def _emit_decode_error(message: str, *, as_json: bool, unsupported: bool = False) -> int:
+    if as_json:
+        payload: dict[str, Any] = {"version": 1, "error": message}
+        if unsupported:
+            payload["unsupported"] = True
+        print(json.dumps(payload), file=sys.stderr)
+    else:
+        _print_human(f"attribution decode: {message}", file=sys.stderr)
+    return 2 if unsupported else 1
 
 
 def _cmd_decode(args: argparse.Namespace) -> int:
     try:
         cmd = _validate_command(args.worktrees_command)
     except ValueError as exc:
-        print(f"attribution decode: {exc}", file=sys.stderr)
+        _print_human(f"attribution decode: {exc}", file=sys.stderr)
         return 2
-    proc = _run_peer([cmd, "identity-github", "decode", args.token, "--json"], timeout=30.0)
+    try:
+        proc = _run_peer([cmd, "identity-github", "decode", args.token, "--json"], timeout=30.0)
+    except subprocess.TimeoutExpired:
+        return _emit_decode_error("selected worktrees decode timed out", as_json=args.json)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _emit_decode_error(f"failed to launch selected worktrees command: {exc}", as_json=args.json)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"decode exited {proc.returncode}"
-        if args.json:
-            print(json.dumps({"version": 1, "error": detail}), file=sys.stderr)
-        else:
-            print(f"attribution decode: {detail}", file=sys.stderr)
-        return 1
+        lower = detail.lower()
+        unsupported = proc.returncode == 2 and (
+            "invalid choice" in lower or "unrecognized" in lower or "unknown command" in lower
+        )
+        if unsupported:
+            return _emit_decode_error(
+                "selected worktrees runtime does not support 'identity-github decode'",
+                as_json=args.json,
+                unsupported=True,
+            )
+        return _emit_decode_error(detail, as_json=args.json)
     print(proc.stdout.strip())
     return 0
 
