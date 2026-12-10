@@ -1,0 +1,9 @@
+{
+  "comment": "Share bare-orphan and bridge-lock liveness scans per multi-project sweep and reuse display-scope checkout stamps and absent ref-dir checks",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
