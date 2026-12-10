@@ -1,0 +1,9 @@
+{
+  "comment": "Support arbitrary-CWD --claimant-dir custody across native PR author and merge commands",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

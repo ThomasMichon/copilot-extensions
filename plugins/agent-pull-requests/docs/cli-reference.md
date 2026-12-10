@@ -169,18 +169,25 @@ with exit 2 rather than silently opening an unowned PR when neither CWD nor
 `finalize` knows the cross-repo work is still outstanding; the result carries
 `claimed_by` (the worktree id) on success, or `claim_warning` when the
 journal step itself failed (the PR was still created -- that failure is
-never fatal to the create). `--claimant-dir` is rejected with
-`--worktrees-command` (native `create` retains its CWD-bound claimant contract).
+never fatal to the create). With `--worktrees-command`, `--claimant-dir`
+executes the native Worktrees capability probe and `pr-create` inside that
+validated directory with inherited `GIT_*` repository selectors stripped and
+relative caller paths (`--body-file`, `--source-workspace`, `--config`)
+anchored against the invoking directory first.
 
 ## `merge`
 
 ```text
 agent-pull-requests merge --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--json]
+agent-pull-requests merge --repo <registered-target> --number <n> --worktrees-command <Worktrees command> [--claimant-dir <abs-path>] [--json]
 ```
 
 Merges an existing pull request via `gh pr merge`. Defaults to `--squash`;
 `--auto` enables auto-merge instead of merging immediately; `--delete-branch`
-removes the head branch after a successful merge.
+removes the head branch after a successful merge. `--claimant-dir` is supported
+only with `--worktrees-command` (native merge delegates claimant checks to
+Worktrees); passing `--claimant-dir` on the legacy GitHub route refuses with
+exit 2.
 
 ## `wait`
 

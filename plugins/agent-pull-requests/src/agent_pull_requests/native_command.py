@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+from typing import cast
 
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
@@ -29,6 +30,8 @@ def run_command(
     timeout: float,
     budget: OwnedExecutionBudget | None = None,
     max_stdout_bytes: int = 1_048_576,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     input_text = None
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
@@ -61,10 +64,13 @@ def run_command(
         )
     if budget is not None and time.monotonic() >= budget.execution_deadline:
         raise NativeCommandNotStarted("native observation budget expired before process admission")
-    return run_caller_owned(
-        argv, timeout=timeout, input_text=input_text,
-        max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=65_536,
-        budget=budget,
+    return cast(
+        subprocess.CompletedProcess[str],
+        run_caller_owned(
+            argv, timeout=timeout, input_text=input_text,
+            max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=65_536,
+            cwd=cwd, env=env, budget=budget,
+        ),
     )
 
 
