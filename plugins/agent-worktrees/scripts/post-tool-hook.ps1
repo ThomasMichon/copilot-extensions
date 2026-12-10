@@ -257,11 +257,18 @@ function Request-SelectedResidentEnsure {
         }
         $python = Get-ManagedWorktreesPython
         if (-not $python) { return }
+        # Only the selected runtime slot's interpreter, and only when that slot declares support.
+        $slots = [IO.Path]::Combine($Runtime, 'versions') + '\'
+        if (-not $python.StartsWith($slots, [StringComparison]::OrdinalIgnoreCase)) { return }
+        $contract = [IO.Path]::Combine([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($python)),
+            'Lib\site-packages\agent_worktrees\_runtime_assets\scripts\hook-runtime-contract.json')
+        if (-not [IO.File]::Exists($contract) -or
+            -not [IO.File]::ReadAllText($contract).Contains('"resident-ensure-v1"')) { return }
         # WMI starts the request outside this hook's process tree and job.
         $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
         $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
             CommandLine = '"' + $python + '" -I -S -B "' + $client + '" residentEnsure "' + $Runtime.TrimEnd('\') + '"'
-            CurrentDirectory = $Runtime
+            CurrentDirectory = $env:SystemRoot
             ProcessStartupInformation = $startup
         } -ErrorAction Stop
     } catch {}

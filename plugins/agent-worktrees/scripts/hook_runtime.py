@@ -462,7 +462,7 @@ def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.ti
     argv = [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
     options: dict[str, object] = {
         "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-        "cwd": str(runtime), "close_fds": True,
+        "cwd": os.environ.get("SystemRoot", "C:\\Windows") if os.name == "nt" else "/", "close_fds": True,
     }
     if os.name == "nt":
         # Outlive a hook job when it allows breakaway; the monitor itself is launched durably.

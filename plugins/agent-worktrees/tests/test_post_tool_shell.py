@@ -2732,25 +2732,35 @@ def test_native_tool_hook_requests_ensure_for_absent_resident(
     escaped = str(admitted_protocol_script).replace("'", "''")
     marker = str(root / "status-monitor-ensure.requested").replace("'", "''")
     lock = str(root / "status-monitor.lock").replace("'", "''")
+    slot_python = root / "versions" / "1.0.0" / "Scripts" / "python.exe"
+    contract = root / "versions" / "1.0.0" / "Lib/site-packages/agent_worktrees/_runtime_assets/scripts"
+    contract.mkdir(parents=True)
+    (contract / "hook-runtime-contract.json").write_text(json.dumps({
+        "schema": "agent-worktrees.hook-runtime", "version": 1, "capabilities": ["resident-ensure-v1"],
+    }), encoding="utf-8")
     harness = tmp_path / "ensure.ps1"
     harness.write_text(
         f". '{str(admitted_protocol_script.with_name('managed-session.ps1')).replace(chr(39), chr(39) * 2)}'\n"
         f". '{escaped}'\n"
         "$script:launches = [Collections.Generic.List[string]]::new()\n"
+        "$script:python = 'C:\\elsewhere\\python.exe'\n"
+        "function Get-ManagedWorktreesPython { $script:python }\n"
         "function New-CimInstance { 'startup' }\n"
         "function Invoke-CimMethod { param($ClassName, $MethodName, $Arguments, $ErrorAction)\n"
         "  $script:launches.Add($Arguments.CommandLine) }\n"
         "function Invoke-Case {\n"
         "  try { $null = Invoke-SelectedResidentToolHook -Kind postToolUse -Raw '{}' } catch {}\n"
         "  $script:launches.Count }\n"
+        "$foreign = Invoke-Case\n"
+        f"$script:python = '{str(slot_python).replace(chr(39), chr(39) * 2)}'\n"
         "$missing = Invoke-Case\n"
         f"[IO.File]::WriteAllText('{marker}', '')\n"
         "$limited = Invoke-Case\n"
         f"[IO.File]::Delete('{marker}')\n"
         f"[IO.File]::WriteAllText('{lock}', '{stale}')\n"
         "$stale = Invoke-Case\n"
-        "[Console]::Out.Write((ConvertTo-Json @{missing=$missing; limited=$limited; stale=$stale;"
-        " commands=@($script:launches)} -Compress))\n",
+        "[Console]::Out.Write((ConvertTo-Json @{foreign=$foreign; missing=$missing; limited=$limited;"
+        " stale=$stale; commands=@($script:launches)} -Compress))\n",
         encoding="utf-8",
     )
     env = os.environ.copy()
@@ -2763,11 +2773,12 @@ def test_native_tool_hook_requests_ensure_for_absent_resident(
     )
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
-    assert (observed["missing"], observed["limited"], observed["stale"]) == (1, 1, 2)
+    # Only the selected slot's declared runtime is asked; then once per interval.
+    assert (observed["foreign"], observed["missing"], observed["limited"], observed["stale"]) == (0, 1, 1, 2)
     client = admitted_protocol_script.with_name("hook_client.py")
     for command in observed["commands"]:
+        assert command.startswith(f'"{slot_python}" -I -S -B ')
         assert command.endswith(f'"{client}" residentEnsure "{root}"')
-        assert " -I -S -B " in command
 
 
 @pytest.mark.portfolio_tier("T2")

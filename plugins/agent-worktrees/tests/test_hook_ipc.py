@@ -3407,7 +3407,7 @@ def test_absent_resident_tool_hook_requests_runtime_ensure_once(
         assert len(launches) == 1
         argv, kwargs = launches[0]
         assert argv == [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
-        assert kwargs["cwd"] == str(root)
+        assert kwargs["cwd"] != str(root)  # never hold the runtime directory open
         assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
     else:
         assert not launches
