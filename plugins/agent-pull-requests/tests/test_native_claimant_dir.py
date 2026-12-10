@@ -433,6 +433,32 @@ def test_anchor_caller_path_does_not_expand_empty_or_absolute_paths() -> None:
     assert native_author.anchor_caller_path("rel/path", has_claimant_dir=False) == "rel/path"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_anchor_caller_path_preserves_symlink_dotdot_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    (caller / "body.md").write_text("WRONG-CALLER-BODY", encoding="utf-8")
+
+    target = tmp_path / "target"
+    nested = target / "nested"
+    nested.mkdir(parents=True)
+    (target / "body.md").write_text("RIGHT-TARGET-BODY", encoding="utf-8")
+
+    (caller / "link").symlink_to(nested)
+    claimant = tmp_path / "claimant"
+    claimant.mkdir()
+
+    monkeypatch.chdir(caller)
+    anchored = native_author.anchor_caller_path("link/../body.md", has_claimant_dir=True)
+    assert Path(anchored).is_absolute()
+    # Even after changing directory to claimant, the anchored path still
+    # traverses the symlink and resolves to target/body.md, not caller/body.md.
+    monkeypatch.chdir(claimant)
+    assert Path(anchored).read_text(encoding="utf-8") == "RIGHT-TARGET-BODY"
+
+
 def test_complete_and_cancel_creation_still_reject_claimant_dir(tmp_path: Path) -> None:
     aw = _fake_worktrees_bin(tmp_path)
     claimant = tmp_path / "wt"

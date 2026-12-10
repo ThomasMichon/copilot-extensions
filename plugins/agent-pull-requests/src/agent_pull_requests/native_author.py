@@ -21,10 +21,10 @@ def claimant_run_kwargs(args: Any) -> dict[str, Any]:
 
 
 def anchor_caller_path(raw: str, *, has_claimant_dir: bool) -> str:
-    """Resolve relative caller paths before changing child CWD to ``--claimant-dir``."""
+    """Prefix caller CWD without lexically collapsing ``..`` across symlinks."""
     if not has_claimant_dir or not raw or "\0" in raw or Path(raw).is_absolute():
         return raw
-    return os.path.abspath(raw)
+    return os.path.join(os.getcwd(), raw)
 
 
 def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
