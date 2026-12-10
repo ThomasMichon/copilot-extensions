@@ -308,8 +308,11 @@ def cmd_review(args: argparse.Namespace) -> int:
 
 
 def _read_close_comment(args: argparse.Namespace) -> str | None:
-    if getattr(args, "comment_file", None):
-        return Path(args.comment_file).read_bytes().decode("utf-8")
+    comment_file = getattr(args, "comment_file", None)
+    if comment_file is not None:
+        if not isinstance(comment_file, str) or not comment_file or "\0" in comment_file:
+            raise ValueError("Explicit --comment-file must be a nonempty readable file path")
+        return Path(comment_file).read_bytes().decode("utf-8")
     raw = getattr(args, "comment", None)
     return None if raw is None else str(raw)
 

@@ -315,8 +315,9 @@ class _AzureCloseAdapter:
         self.project = project
         self.repository = repository
         self.endpoint = _normalize_ado_endpoint(api_base)
+        self.org_url = api_base.strip().rstrip("/")
         self.base_pr_url = (
-            f"{api_base.strip().rstrip('/')}/{quote(project, safe='')}/_apis/git/repositories/"
+            f"{self.org_url}/{quote(project, safe='')}/_apis/git/repositories/"
             f"{quote(repository, safe='')}/pullRequests/{number}"
         )
         self.token = token
@@ -332,8 +333,23 @@ class _AzureCloseAdapter:
         return self._auth
 
     def read_actor(self) -> str | None:
-        _ = self._auth_header()
-        return None
+        code, body = self.provider._rest_call(
+            "GET", f"{self.org_url}/_apis/connectionData?api-version=7.1-preview.1",
+            self._auth_header(),
+        )
+        if code != 200:
+            raise RemediationError(f"ADO authenticated principal lookup returned HTTP {code}")
+        data = _parse_json(body)
+        actor = data.get("authorizedUser") if isinstance(data, dict) else None
+        actor_id = actor.get("id") if isinstance(actor, dict) else None
+        if (
+            not isinstance(actor_id, str)
+            or not actor_id.strip()
+            or actor_id != actor_id.strip()
+            or any(ord(ch) < 32 for ch in actor_id)
+        ):
+            raise RemediationError("ADO authenticated principal ID (authorizedUser.id) is unavailable")
+        return actor_id
 
     def read_pull(self) -> _PullSnapshot:
         code, body = self.provider._rest_call("GET", f"{self.base_pr_url}?api-version=7.1", self._auth_header())
@@ -461,6 +477,16 @@ class _CloseExecutor:
                 comment_status=comment_status, close_status="unknown",
                 reason="write-unconfirmed",
                 error=f"PR #{self.number} read back state={after.state!r} after close write",
+                receipt=receipt,
+            )
+        if after.head_sha != self.expected_head:
+            return self.result(
+                comment_status=comment_status, close_status="unknown",
+                reason="candidate-changed",
+                error=(
+                    f"PR #{self.number} closed at head {after.head_sha}, "
+                    f"which differs from confirmed candidate {self.expected_head}"
+                ),
                 receipt=receipt,
             )
         return self.result(
@@ -654,8 +680,55 @@ class _CloseExecutor:
                 with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
                     ledger.update(key, state="unknown", result=res)
                 return res
+            comment_pending = self.result(
+                comment_status="confirmed", close_status="unknown",
+                reason="operation-consumed",
+                error="Close comment posted; PR close completion is not yet confirmed",
+                receipt={"comment": deepcopy(comment_receipt)},
+            )
             with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
-                ledger.update(key, comment_receipt=comment_receipt)
+                ledger.update(key, comment_receipt=comment_receipt, result=comment_pending)
+
+            # Revalidate open, nonmerged candidate immediately before closing so a
+            # concurrent push during comment posting cannot close an unconfirmed head.
+            reval_error: tuple[str, str] | None = None
+            try:
+                pull_after_comment = self.adapter.read_pull()
+                self.observed_head = pull_after_comment.head_sha
+                if pull_after_comment.merged:
+                    reval_error = ("already-merged", f"Selected PR #{self.number} merged before close")
+                elif pull_after_comment.state != "open":
+                    reval_error = (
+                        "already-closed",
+                        f"Selected PR #{self.number} is no longer open (state={pull_after_comment.state})",
+                    )
+                elif pull_after_comment.head_sha != self.expected_head:
+                    reval_error = (
+                        "candidate-changed",
+                        f"PR head moved during close comment (expected {self.expected_head}, observed {pull_after_comment.head_sha})",
+                    )
+                else:
+                    live_ref_after = self.adapter.verify_source_ref(pull_after_comment)
+                    if live_ref_after is not None and live_ref_after != self.expected_head:
+                        self.observed_head = live_ref_after
+                        reval_error = (
+                            "candidate-changed",
+                            f"PR source ref moved during close comment (expected {self.expected_head}, observed {live_ref_after})",
+                        )
+            except (
+                ValueError, TypeError, KeyError, AttributeError,
+                OSError, RuntimeError, subprocess.SubprocessError,
+            ) as exc:
+                reval_error = ("preflight-refused", f"Candidate revalidation before close failed: {exc}")
+            if reval_error is not None:
+                res = self.result(
+                    comment_status="confirmed", close_status="not-attempted",
+                    reason=reval_error[0], error=reval_error[1],
+                    receipt={"comment": deepcopy(comment_receipt)},
+                )
+                with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
+                    ledger.update(key, state="unknown", rejected=True, comment_receipt=comment_receipt, result=res)
+                return res
 
         comment_status = "skipped" if self.comment is None else "confirmed"
         close_write_ok = False

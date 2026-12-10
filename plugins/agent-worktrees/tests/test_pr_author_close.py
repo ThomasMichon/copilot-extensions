@@ -293,13 +293,15 @@ def test_gitea_close_and_readback_recovery(tmp_path: Path) -> None:
 
 def test_ado_abandon_with_comment_and_terminal_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     provider = ado_mod.AzureDevOpsProvider()
-    pr_state = {"status": "active", "head": HEAD_SHA}
+    pr_state = {"status": "active", "head": HEAD_SHA, "actor_id": "ado-user-alice"}
     writes: list[str] = []
 
     monkeypatch.setattr(provider, "_auth_header", lambda token: ("Basic test", ""))
 
     def fake_rest(method: str, url: str, auth: str, body: str | None = None) -> tuple[int, str]:
         _ = auth
+        if method == "GET" and "/_apis/connectionData" in url:
+            return 200, json.dumps({"authorizedUser": {"id": pr_state["actor_id"]}})
         if method == "GET" and "/pullRequests/33" in url:
             return 200, json.dumps({
                 "pullRequestId": 33,
@@ -328,9 +330,20 @@ def test_ado_abandon_with_comment_and_terminal_guards(tmp_path: Path, monkeypatc
     )
     assert res["ok"] is True
     assert res["provider"] == "azure-devops"
+    assert res["actor"] == "ado-user-alice"
     assert res["actions"] == {"comment": {"status": "confirmed"}, "close": {"status": "confirmed"}}
     assert res["receipt"]["comment"] == {"thread_id": 88}
     assert writes == ["comment", "abandon"]
+
+    # Switching ADO principal on the same operation_id must conflict, not replay Alice's receipt.
+    pr_state["actor_id"] = "ado-user-bob"
+    switched = pr_close_exec.close_azure_devops(
+        provider, ADO_REPO, 33, expected_head=HEAD_SHA, operation_id="op-ado-1",
+        comment="Abandoning per operator direction.", api_base=ADO_ORG, token="pat-bob", state_dir=tmp_path,
+    )
+    assert switched["ok"] is False
+    assert switched["reason"] == "operation-conflict"
+    pr_state["actor_id"] = "ado-user-alice"
 
     # Already-abandoned PR refuses with a fresh operation_id without writing.
     already = pr_close_exec.close_azure_devops(
@@ -437,4 +450,143 @@ def test_cross_provider_and_actor_mismatch_conflicts(tmp_path: Path) -> None:
     )
     assert actor_conflict["ok"] is False
     assert actor_conflict["reason"] == "operation-conflict"
+
+
+def test_readback_head_mismatch_refuses_confirmation_and_replay(tmp_path: Path) -> None:
+    provider = github_mod.GitHubProvider()
+    state = {"s": "open", "head": HEAD_SHA}
+    writes: list[str] = []
+
+    def pushed_during_patch(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(args)
+        if "graphql" in args:
+            return _proc(json.dumps({"data": {"viewer": {"login": "octocat"}}}))
+        if "/git/ref/heads/" in joined:
+            return _proc(json.dumps({"ref": "refs/heads/feat/x", "object": {"type": "commit", "sha": state["head"]}}))
+        if "PATCH" in args:
+            writes.append("close")
+            state["s"] = "closed"
+            state["head"] = OTHER_SHA
+            return _proc(_http(200, {"state": "closed", "html_url": "https://github.com/example-org/example-repo/pull/7"}))
+        return _proc(_http(200, {
+            "number": 7, "state": state["s"], "merged": False, "html_url": "https://github.com/example-org/example-repo/pull/7",
+            "base": {"repo": {"id": 99, "full_name": GH_REPO}},
+            "head": {"sha": state["head"], "ref": "feat/x", "repo": {"full_name": GH_REPO}},
+        }))
+
+    res = pr_close_exec.close_github(
+        provider, GH_REPO, 7, expected_head=HEAD_SHA, operation_id="op-rb-mismatch",
+        token="tok", state_dir=tmp_path, runner=pushed_during_patch,
+    )
+    assert res["ok"] is False
+    assert res["reason"] == "candidate-changed"
+    assert res["actions"]["close"]["status"] == "unknown"
+    assert res["receipt"]["closed_head"] == OTHER_SHA
+
+    # Replay must not promote the mismatched head to confirmed.
+    replay = pr_close_exec.close_github(
+        provider, GH_REPO, 7, expected_head=HEAD_SHA, operation_id="op-rb-mismatch",
+        token="tok", state_dir=tmp_path, runner=pushed_during_patch,
+    )
+    assert replay["ok"] is False
+    assert replay["reason"] == "candidate-changed"
+    assert writes == ["close"]
+
+
+def test_revalidation_after_comment_aborts_close_when_head_moves(tmp_path: Path) -> None:
+    provider = github_mod.GitHubProvider()
+    state = {"head": HEAD_SHA}
+    writes: list[str] = []
+
+    def head_moves_during_comment(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(args)
+        if "graphql" in args:
+            return _proc(json.dumps({"data": {"viewer": {"login": "octocat"}}}))
+        if "/git/ref/heads/" in joined:
+            return _proc(json.dumps({"ref": "refs/heads/feat/x", "object": {"type": "commit", "sha": state["head"]}}))
+        if "POST" in args and "/issues/7/comments" in joined:
+            writes.append("comment")
+            state["head"] = OTHER_SHA  # concurrent push lands while comment POST runs
+            return _proc(_http(201, {"id": 808, "html_url": "https://github.com/example-org/example-repo/pull/7#issuecomment-808"}))
+        if "PATCH" in args:
+            writes.append("close")
+            return _proc(_http(200, {"state": "closed"}))
+        return _proc(_http(200, {
+            "number": 7, "state": "open", "merged": False, "html_url": "https://github.com/example-org/example-repo/pull/7",
+            "base": {"repo": {"id": 99, "full_name": GH_REPO}},
+            "head": {"sha": state["head"], "ref": "feat/x", "repo": {"full_name": GH_REPO}},
+        }))
+
+    res = pr_close_exec.close_github(
+        provider, GH_REPO, 7, expected_head=HEAD_SHA, operation_id="op-reval-comment",
+        comment="Closing candidate A", token="tok", state_dir=tmp_path, runner=head_moves_during_comment,
+    )
+    assert res["ok"] is False
+    assert res["reason"] == "candidate-changed"
+    assert res["actions"] == {"comment": {"status": "confirmed"}, "close": {"status": "not-attempted"}}
+    assert res["receipt"]["comment"]["id"] == 808
+    assert writes == ["comment"]
+
+
+def test_interruption_after_comment_preserves_confirmed_comment_receipt_offline(tmp_path: Path) -> None:
+    provider = github_mod.GitHubProvider()
+
+    class _CrashDuringPatch(BaseException):
+        pass
+
+    def crash_on_patch(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(args)
+        if "graphql" in args:
+            return _proc(json.dumps({"data": {"viewer": {"login": "octocat"}}}))
+        if "/git/ref/heads/" in joined:
+            return _proc(json.dumps({"ref": "refs/heads/feat/x", "object": {"type": "commit", "sha": HEAD_SHA}}))
+        if "POST" in args and "/issues/7/comments" in joined:
+            return _proc(_http(201, {"id": 909, "html_url": "https://github.com/example-org/example-repo/pull/7#issuecomment-909"}))
+        if "PATCH" in args:
+            raise _CrashDuringPatch("simulated SIGKILL")
+        return _proc(_http(200, {
+            "number": 7, "state": "open", "merged": False, "html_url": "https://github.com/example-org/example-repo/pull/7",
+            "base": {"repo": {"id": 99, "full_name": GH_REPO}},
+            "head": {"sha": HEAD_SHA, "ref": "feat/x", "repo": {"full_name": GH_REPO}},
+        }))
+
+    with pytest.raises(_CrashDuringPatch):
+        pr_close_exec.close_github(
+            provider, GH_REPO, 7, expected_head=HEAD_SHA, operation_id="op-crash-after-comment",
+            comment="Closing before crash", token="tok", state_dir=tmp_path, runner=crash_on_patch,
+        )
+
+    offline = pr_close_exec.close_github(
+        provider, GH_REPO, 7, expected_head=HEAD_SHA, operation_id="op-crash-after-comment",
+        comment="Closing before crash", token=None, token_error="offline", state_dir=tmp_path,
+        runner=crash_on_patch,
+    )
+    assert offline["ok"] is False
+    assert offline["reconciled"] is True
+    assert offline["actions"] == {"comment": {"status": "confirmed"}, "close": {"status": "unknown"}}
+    assert offline["receipt"]["comment"]["id"] == 909
+
+
+def test_cli_cmd_close_rejects_explicit_empty_comment_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import pr_cli
+
+    monkeypatch.setattr(pr_cli, "require_claimant_worktree", lambda _verb: ("wt-1", ""))
+    monkeypatch.setattr(pr_author_cli, "load_author_config", lambda *_a, **_kw: _make_config())
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    pr_author_cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+    args = parser.parse_args([
+        "pr-author-close", "--repo", GH_REPO, "--number", "7",
+        "--expected-head", HEAD_SHA, "--operation-id", "op-empty-file",
+        "--confirm", "--comment-file", "", "--json",
+    ])
+    with output.capture_json_output() as cap:
+        rc = pr_author_cli.cmd_close(args)
+    assert rc == 1
+    payload = json.loads(cap.getvalue())
+    assert payload["ok"] is False
+    assert payload["actions"] == {"comment": {"status": "not-attempted"}, "close": {"status": "not-attempted"}}
+    assert "comment-file" in payload["error"]
+
 
