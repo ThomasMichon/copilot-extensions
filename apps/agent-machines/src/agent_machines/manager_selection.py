@@ -106,13 +106,21 @@ RETAINED_WINDOWS_SELECTION_STUB = (
     '-m worktree_manager %* & call exit /b %%errorlevel%%\r\n'
 )
 # Exact current owner renderings add external bytecode caches and terminal routing.
+# They also ignore an inherited app-footprint root pin after a rollback.
 CURRENT_RETAINED_SELECTION_DIGESTS = {
-    "posix": "6fcbee70bde487cf763063d6a2533721b4a10cabe6a19fe2a2c82108057d0ecc",
-    "nt": "d3b51a19396ab637da6bc48ddf6f8a050d011e8de4787b85b8394c9a5b3319da",
+    "posix": "0d441295c7d436c25c3aaabe1ff47faaf15af161839787716b99d915fc635727",
+    "nt": "62ae2e9623bc954609d976e16ecd32676cf50ece2d3f6f3f9f024e6d97e46620",
 }
+# Earlier owner renderings remain recognized until their owner republishes.
 _PREVIOUS_RETAINED_SELECTION_DIGESTS = {
-    "posix": "1d378d9461dcb0c892d1b64f443c8a38dee4ff666ca484db62697bb3424b2c65",
-    "nt": "60d75daa8101bfc8435426969fc4658b305067500cf3c57bfdbca0c3d8424b1b",
+    "posix": (
+        "6fcbee70bde487cf763063d6a2533721b4a10cabe6a19fe2a2c82108057d0ecc",
+        "1d378d9461dcb0c892d1b64f443c8a38dee4ff666ca484db62697bb3424b2c65",
+    ),
+    "nt": (
+        "d3b51a19396ab637da6bc48ddf6f8a050d011e8de4787b85b8394c9a5b3319da",
+        "60d75daa8101bfc8435426969fc4658b305067500cf3c57bfdbca0c3d8424b1b",
+    ),
 }
 BOOTSTRAP_FILES = (
     "runtime_launcher.py", "versioned_runtime.py", "versioned_runtime_leases.py",
@@ -294,7 +302,7 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
                 supported = {
                     hashlib.sha256(expected.encode("utf-8")).hexdigest(),
                     CURRENT_RETAINED_SELECTION_DIGESTS[os.name],
-                    _PREVIOUS_RETAINED_SELECTION_DIGESTS[os.name],
+                    *_PREVIOUS_RETAINED_SELECTION_DIGESTS[os.name],
                 }
             else:
                 expected = WINDOWS_SELECTION_STUB if os.name == "nt" else POSIX_SELECTION_STUB

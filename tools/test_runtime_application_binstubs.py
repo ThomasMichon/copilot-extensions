@@ -3254,6 +3254,144 @@ def test_global_forwards_to_slot_uv_and_preserves_failure(application: tuple[Pat
 
 
 @pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
+@pytest.mark.parametrize("inherited", [
+    "legacy", "legacy-trailing", "legacy-separators", "sibling-app", "explicit", "case-distinct",
+    pytest.param("sibling-spelling", marks=pytest.mark.skipif(os.name != "nt", reason="Windows spelling")),
+])
+def test_global_maps_inherited_footprint_root_to_baked_root(
+    application: tuple[Path, Path, Path, dict[str, str]], extension: str, inherited: str,
+) -> None:
+    root, slot, caller, environment = application
+    staged = invoke(slot / ("install" + extension), ["--stage"], caller, environment)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    home = Path(environment["HOME"])
+    selected = home / ".copilot-extensions" / "apps" / "fixture-app"
+    copied = selected / "versions" / slot.name
+    shutil.copytree(slot, copied)
+    (selected / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    legacy = home / ".fixture-app"
+    (legacy / "versions" / slot.name / "payload").mkdir(parents=True)
+    (legacy / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    (root / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    doors = root / "selected-global"
+    doors.mkdir()
+    for name, text in global_binstubs(
+        "fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=selected,
+    ).items():
+        path = doors / name
+        path.write_text(text, encoding="utf-8", newline="")
+        if path.suffix == ".sh" or not path.suffix:
+            path.chmod(0o700)
+    # Windows names one directory however a pin spells it; POSIX keeps a
+    # case-distinct directory as an explicit custom root.
+    distinct = home / ".FIXTURE-APP"
+    explicit = os.name != "nt" and inherited == "case-distinct"
+    if explicit:
+        if distinct.exists():
+            pytest.skip("case-insensitive POSIX file system")
+        distinct.symlink_to(root, target_is_directory=True)
+    environment["FIXTURE_APP_HOME"] = {
+        "legacy": str(legacy),
+        "legacy-trailing": str(legacy) + os.sep,
+        "legacy-separators": str(legacy).replace("\\", "/"),
+        "sibling-app": str(home / ".copilot-extensions" / "apps" / "other-app"),
+        "sibling-spelling": str(home).swapcase().replace("\\", "/") + "\\.Copilot-Extensions/APPS\\other-app",
+        "explicit": str(root),
+        "case-distinct": str(home).swapcase() + "\\.FIXTURE-APP\\" if os.name == "nt" else str(distinct),
+    }[inherited]
+    environment["UV_PYTHON"] = sys.executable
+    result = invoke(doors / ("fixture-app" + extension), ["--fail"], caller, environment)
+    assert result.returncode == 17, result.stdout + result.stderr
+    facts = json.loads(result.stdout)
+    explicit = explicit or inherited == "explicit"
+    expected_root, expected_slot = (root, slot) if explicit else (selected, copied)
+    assert Path(facts["prefix"]).samefile(expected_slot / ".venv")
+    assert facts["home"] and Path(facts["home"]).samefile(expected_root)
+
+
+def _posix_shell() -> tuple[Path, str]:
+    """A POSIX shell and the PATH tail that supplies its utilities."""
+    if os.name != "nt":
+        return Path("/bin/sh"), os.environ.get("PATH", "")
+    # Never invoke Windows' bash.exe alias (which launches WSL). Git's own
+    # bin\sh.exe launcher prepends its utilities, which would hide a PATH shim.
+    git = shutil.which("git")
+    utilities = Path(git).parent.parent / "usr" / "bin" if git else None
+    if utilities is None or not (utilities / "sh.exe").is_file():
+        pytest.skip("native Git Bash is unavailable")
+    return utilities / "sh.exe", str(utilities)
+
+
+@pytest.mark.parametrize("windows", [
+    pytest.param(True, id="windows"),
+    pytest.param(False, id="posix", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX spelling")),
+])
+@pytest.mark.parametrize(("inherited", "folds"), [
+    ("unset", 0), ("legacy", 0), ("legacy-trailing", 0), ("sibling-app", 0), ("custom", 0),
+    ("case-distinct", 1),
+])
+def test_global_shell_door_maps_inherited_root_without_per_profile_processes(
+    tmp_path: Path, windows: bool, inherited: str, folds: int,
+) -> None:
+    """Every launch runs the pin check, so canonical spellings spawn nothing and
+    other footprint-shaped Windows spellings fold once, not once per path."""
+    shell, utilities = _posix_shell()
+    home = tmp_path / "home"
+    selected = home / ".copilot-extensions" / "apps" / "fixture-app"
+    custom = tmp_path / "custom"
+    for root in (selected, custom):
+        (root / "versions" / "1").mkdir(parents=True)
+        (root / "current-version").write_text("1\n", encoding="utf-8")
+        script = root / "versions" / "1" / "fixture-app.sh"
+        script.write_text('#!/bin/sh\nprintf \'%s\\n\' "$FIXTURE_APP_HOME"\n', encoding="utf-8", newline="\n")
+        script.chmod(0o700)
+    door = tmp_path / "fixture-app.sh"
+    door.write_text(
+        global_binstubs("fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=selected)[door.name],
+        encoding="utf-8", newline="",
+    )
+    door.chmod(0o700)
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    log = tmp_path / "tr.log"
+    shim = shims / "tr"
+    shim.write_text('#!/bin/sh\necho tr >>"$TR_LOG"\nexec /usr/bin/tr "$@"\n', encoding="utf-8", newline="\n")
+    shim.chmod(0o700)
+    spelled = str(home).swapcase().replace("\\", "/")
+    distinct = home / ".FIXTURE-APP"
+    pin = {
+        "unset": "",
+        "legacy": str(home / ".fixture-app"),
+        "legacy-trailing": str(home / ".fixture-app") + os.sep,
+        "sibling-app": str(home / ".copilot-extensions" / "apps" / "other-app"),
+        "custom": str(custom),
+        "case-distinct": spelled + "\\.FIXTURE-APP\\" if windows else str(distinct),
+    }[inherited]
+    explicit = inherited == "custom"
+    if not windows and inherited == "case-distinct":
+        # POSIX keeps a case-distinct directory as an explicit custom root.
+        distinct.symlink_to(custom, target_is_directory=True)
+        explicit, folds = True, 0
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {"OS", "HOME", "USERPROFILE", "PATH", "FIXTURE_APP_HOME"}
+    }
+    environment.update(
+        PATH=str(shims) + os.pathsep + utilities, TR_LOG=str(log),
+        HOME=str(home), USERPROFILE=str(home), FIXTURE_APP_HOME=pin,
+    )
+    if windows:
+        environment["OS"] = "Windows_NT"
+    result = subprocess.run(
+        [str(shell), str(door)], env=environment, capture_output=True, text=True, timeout=30,
+        creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert Path(result.stdout.strip()).samefile(custom if explicit else selected)
+    assert (log.read_text(encoding="utf-8").count("tr") if log.exists() else 0) == folds
+
+
+@pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
 @pytest.mark.parametrize("version", ["..", "1/../../outside", "1 & echo unsafe"])
 def test_global_refuses_invalid_marker_without_invocation(application: tuple[Path, Path, Path, dict[str, str]], extension: str, version: str) -> None:
     root, _slot, caller, environment = application
