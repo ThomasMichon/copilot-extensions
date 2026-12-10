@@ -209,7 +209,7 @@ def test_shared_command_apps_with_distinct_roots_plan_individually_and_refuse_to
     for name in ("alpha-cli", "beta-cli"):
         declaration = source / "apps" / name / "application.json"
         record = json.loads(declaration.read_text(encoding="utf-8"))
-        record["commands"] = ["shared-cmd"]
+        record["commands"] = [name, "shared-cmd"]
         declaration.write_text(json.dumps(record), encoding="utf-8")
 
     target = tmp_path / "installed"
