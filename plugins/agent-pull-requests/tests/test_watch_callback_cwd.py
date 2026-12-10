@@ -575,11 +575,12 @@ def test_legacy_cwd_owned_cleanup_error_retains_custody_until_settled(
     _commit_active_root(root, monkeypatch, legacy_doc=[])
 
     retry_attempts = 0
+    allow_settle = False
 
     def retry_fn(_deadline: float) -> None:
         nonlocal retry_attempts
         retry_attempts += 1
-        if retry_attempts == 1:
+        if not allow_settle:
             raise OSError("child job still terminating")
 
     cleanup_error = OwnedCleanupError(None, cleanup_retry=retry_fn)
@@ -614,13 +615,14 @@ def test_legacy_cwd_owned_cleanup_error_retains_custody_until_settled(
         with pytest.raises(TimeoutError, match="unsettled-cleanup"):
             owner.drain_and_release(timeout=0.5)
         assert owner.writer_held
-        assert retry_attempts == 1
+        assert retry_attempts >= 1
         assert owner.daemon._deliveries.unsettled_cleanups == [cleanup_error]
 
         # Second drain settles the retained cleanup and releases custody cleanly.
+        allow_settle = True
         owner.drain_and_release(timeout=3.0)
         assert not owner.writer_held
-        assert retry_attempts == 2
+        assert retry_attempts >= 2
         assert owner.daemon._deliveries.unsettled_cleanups == []
     finally:
         owner.close(timeout=3)
@@ -717,6 +719,96 @@ def test_acknowledged_cwd_owned_cleanup_error_settles_before_launching_retry(
         assert retry_attempts >= 2
         assert owner.daemon._deliveries.registration_cleanups == {}
         assert owner.daemon._deliveries.unsettled_cleanups == []
+    finally:
+        owner.close(timeout=3)
+
+
+def test_unsettled_cleanups_count_against_max_workers_and_settle_during_normal_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_pull_requests import watch_notification
+
+    root = tmp_path / "state"
+    sub_dir = tmp_path / "sub-dir"
+    root.mkdir()
+    sub_dir.mkdir()
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+
+    retry_attempts = 0
+    allow_settle = False
+    second_launched = 0
+
+    def retry_fn(_deadline: float) -> None:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        if not allow_settle:
+            raise OSError("legacy child scope still unsettled")
+
+    cleanup_error = OwnedCleanupError(None, cleanup_retry=retry_fn)
+
+    def controlled_owned(argv: list[str], **_kwargs: Any) -> Any:
+        nonlocal second_launched
+        if argv[-1] == "first.py":
+            raise cleanup_error
+        second_launched += 1
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(watch_notification, "run_owned", controlled_owned)
+
+    snapshots = {
+        1: PRSnapshot(pr_state="open", merged=False, head_sha="a" * 40),
+        2: PRSnapshot(pr_state="open", merged=False, head_sha="b" * 40),
+    }
+    owner = _active_writer(root, fetch=lambda _r, n: snapshots[n], poll_interval=0.02)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.daemon._deliveries.max_workers = 1
+        owner.activate(timeout=3)
+        assert owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 1,
+            "subscriber_id": "first-sub",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "first.py"], "cwd": str(sub_dir)},
+        })["registered"] is True
+        assert owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 2,
+            "subscriber_id": "second-sub",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "second.py"], "cwd": str(sub_dir)},
+        })["registered"] is True
+
+        # Trigger first subscriber -> leaves 1 unsettled cleanup occupying max_workers=1.
+        snapshots[1] = PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40)
+        _wait_until(
+            lambda: owner.daemon._deliveries.unsettled_cleanups == [cleanup_error],
+            timeout=5.0,
+        )
+        # Trigger second subscriber while capacity is exhausted by the unsettled cleanup.
+        snapshots[2] = PRSnapshot(pr_state="closed", merged=True, head_sha="b" * 40)
+        # Scheduler must keep making bounded cleanup progress even at zero spare capacity,
+        # without launching the second subscriber yet.
+        _wait_until(lambda: retry_attempts >= 2, timeout=5.0)
+        assert second_launched == 0
+        assert owner.daemon._deliveries.unsettled_cleanups == [cleanup_error]
+
+        # Allowing cleanup settlement frees the capacity slot during normal operation
+        # and admits the queued second subscriber without needing close().
+        allow_settle = True
+        _wait_until(
+            lambda: (
+                second_launched == 1
+                and owner.daemon._deliveries.unsettled_cleanups == []
+            ),
+            timeout=5.0,
+        )
     finally:
         owner.close(timeout=3)
 

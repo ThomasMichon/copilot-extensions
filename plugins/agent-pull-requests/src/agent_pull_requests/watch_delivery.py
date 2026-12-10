@@ -48,6 +48,7 @@ class Deliveries:
         self.legacy_fenced = False
         self.unsettled_cleanups: list[OwnedCleanupError] = []
         self.registration_cleanups: dict[str, OwnedCleanupError] = {}
+        self._cleanup_in_progress: set[int] = set()
         if retained_legacy is not None:
             with retained_legacy.lock:
                 if any(thread.is_alive() for thread in retained_legacy._native_threads):
@@ -95,10 +96,51 @@ class Deliveries:
                     self.start_error = "worker_start_failed"
                     raise
 
+    def _settle_unsettled_cleanups(self, deadline: float) -> bool:
+        """Attempt bounded settlement of retained cleanup scopes without holding locks."""
+        with self.lock:
+            candidates = [
+                item for item in self.unsettled_cleanups
+                if id(item) not in self._cleanup_in_progress
+            ]
+            for item in candidates:
+                self._cleanup_in_progress.add(id(item))
+        if not candidates:
+            return False
+        settled: list[OwnedCleanupError] = []
+        try:
+            for cleanup_error in candidates:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    cleanup_error.retry_cleanup(deadline=deadline)
+                except Exception:
+                    continue
+                settled.append(cleanup_error)
+        finally:
+            with self.lock:
+                for item in candidates:
+                    self._cleanup_in_progress.discard(id(item))
+                if settled:
+                    settled_ids = {id(item) for item in settled}
+                    self.unsettled_cleanups = [
+                        item for item in self.unsettled_cleanups
+                        if id(item) not in settled_ids
+                    ]
+                    self.registration_cleanups = {
+                        reg_id: item for reg_id, item in self.registration_cleanups.items()
+                        if id(item) not in settled_ids
+                    }
+        return bool(settled)
+
     def _schedule(self) -> None:
         while not self.shutdown.is_set():
             self.changed.clear()
             start_failed = False
+            with self.lock:
+                has_unsettled = bool(self.unsettled_cleanups)
+            if has_unsettled:
+                self._settle_unsettled_cleanups(time.monotonic() + 0.25)
             with self.transaction:
                 pending = sorted(
                     (
@@ -113,7 +155,8 @@ class Deliveries:
                 if self.shutdown.is_set():
                     return
                 self._native_threads.intersection_update(threading.enumerate())
-                available = self.max_workers - len(self.workers)
+                occupied = len(self.workers) + len(self.unsettled_cleanups)
+                available = max(0, self.max_workers - occupied)
                 candidates: list[tuple[FiredEvent, Callable[[FiredEvent], None]]] = []
                 ready = deque(
                     event for event, next_attempt, identity in pending
@@ -159,9 +202,12 @@ class Deliveries:
                     if identity not in self.workers and next_attempt > time.time()
                     and self.registry.is_current(event)
                 ]
+                remaining_unsettled = bool(self.unsettled_cleanups)
             delay = min(60.0, max(0.0, min(future) - time.time())) if future else None
+            if remaining_unsettled:
+                delay = 0.25 if delay is None else min(delay, 0.25)
             if start_failed:
-                delay = 1.0
+                delay = 1.0 if delay is None else min(delay, 1.0)
             self.changed.wait(delay)
 
     def legacy(self, event: FiredEvent) -> None:
@@ -363,10 +409,11 @@ class Deliveries:
         if scheduler is not None:
             scheduler.join(max(0.0, deadline - time.monotonic()))
         while True:
+            self._settle_unsettled_cleanups(min(deadline, time.monotonic() + 0.25))
             with self.lock:
                 while (
                     self.legacy_queue and not self.legacy_fenced
-                    and len(self.workers) < self.max_workers
+                    and len(self.workers) + len(self.unsettled_cleanups) < self.max_workers
                     and (not bounded or time.monotonic() < deadline)
                 ):
                     event = self.legacy_queue.popleft()
@@ -387,8 +434,9 @@ class Deliveries:
                     if not bounded:
                         deadline = max(deadline, time.monotonic() + 35.0)
                 workers = list(self.workers.values())
-                queued = bool(self.legacy_queue)
-            if not workers or time.monotonic() >= deadline:
+                queued = bool(self.legacy_queue and not self.legacy_fenced)
+                unsettled = bool(self.unsettled_cleanups)
+            if (not workers and not (queued and unsettled)) or time.monotonic() >= deadline:
                 break
             if queued:
                 self.shutdown.wait(0.01)
@@ -403,23 +451,8 @@ class Deliveries:
             for worker in retained_threads:
                 if worker.ident is not None and worker is not threading.current_thread():
                     worker.join(max(0.0, deadline - time.monotonic()))
+        self._settle_unsettled_cleanups(deadline)
         with self.lock:
-            pending_cleanups = list(self.unsettled_cleanups)
-        still_unsettled: list[OwnedCleanupError] = []
-        for cleanup_error in pending_cleanups:
-            try:
-                cleanup_error.retry_cleanup(deadline=deadline)
-            except Exception:
-                still_unsettled.append(cleanup_error)
-        with self.lock:
-            self.unsettled_cleanups = [
-                item for item in self.unsettled_cleanups
-                if item not in pending_cleanups or item in still_unsettled
-            ]
-            self.registration_cleanups = {
-                reg_id: item for reg_id, item in self.registration_cleanups.items()
-                if item not in pending_cleanups or item in still_unsettled
-            }
             native = threading.enumerate()
             live = [worker.name for worker in self._native_threads if worker in native]
             self._native_threads.intersection_update(native)
