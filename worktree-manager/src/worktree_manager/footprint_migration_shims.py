@@ -343,9 +343,15 @@ def _resolve_runtime_ps1_shim() -> str:
         "$AgentRtPy = $null\n"
         "$AwPy = $null\n"
         "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
+        "$profileRoot = $profileRoot.TrimEnd('\\', '/')\n"
         "$_rtRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Join-Path $profileRoot '.agent-worktrees' }\n"
-        "$leaf = (Split-Path -Leaf $_rtRoot).TrimStart('.')\n"
-        "$candidate = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') $leaf\n"
+        "$_rtRoot = $_rtRoot.TrimEnd('\\', '/')\n"
+        "$_rtParent = (Split-Path -Parent $_rtRoot).TrimEnd('\\', '/')\n"
+        "$_rtLeaf = Split-Path -Leaf $_rtRoot\n"
+        "$candidate = $_rtRoot\n"
+        "if ($_rtLeaf.StartsWith('.') -and [string]::Equals($_rtParent.Replace('/', '\\'), $profileRoot.Replace('/', '\\'), [System.StringComparison]::OrdinalIgnoreCase)) {\n"
+        "    $candidate = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') $_rtLeaf.TrimStart('.')\n"
+        "}\n"
         "$verFile = Join-Path $candidate 'current-version'\n"
         "if (Test-Path -LiteralPath $verFile -PathType Leaf) {\n"
         "    $ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
@@ -370,10 +376,19 @@ def _resolve_runtime_sh_shim() -> str:
         'AGENT_RT_PY=""\n'
         'AW_PY=""\n'
         '_rt_profile="${HOME:-${USERPROFILE:-}}"\n'
+        '_rt_profile="${_rt_profile%/}"\n'
         '_rt_root="${AGENT_RT_ROOT:-$_rt_profile/.agent-worktrees}"\n'
-        '_rt_leaf="${_rt_root##*/}"\n'
-        '_rt_leaf="${_rt_leaf#.}"\n'
-        '_rt_app="$_rt_profile/.copilot-extensions/apps/$_rt_leaf"\n'
+        '_rt_root="${_rt_root%/}"\n'
+        '_rt_app="$_rt_root"\n'
+        'case "$_rt_root" in\n'
+        '    "$_rt_profile"/.*)\n'
+        '        _rt_leaf="${_rt_root#"$_rt_profile"/}"\n'
+        '        case "$_rt_leaf" in\n'
+        '            */*) ;;\n'
+        '            .*) _rt_app="$_rt_profile/.copilot-extensions/apps/${_rt_leaf#.}" ;;\n'
+        '        esac\n'
+        '        ;;\n'
+        'esac\n'
         'if [ -f "$_rt_app/current-version" ]; then\n'
         '    _rt_ver="$(tr -d \' \\t\\r\\n\' < "$_rt_app/current-version")"\n'
         '    _rt_slot="$_rt_app/versions/$_rt_ver"\n'
@@ -398,10 +413,18 @@ def _resolve_runtime_cmd_shim() -> str:
         f"REM {SHIM_MARKER}\r\n"
         'set "AGENT_RT_PY="\r\n'
         'set "AW_PY="\r\n'
-        'if defined AGENT_RT_ROOT (set "_CE_ROOT=%AGENT_RT_ROOT%") else (set "_CE_ROOT=%USERPROFILE%\\.agent-worktrees")\r\n'
-        'for %%I in ("%_CE_ROOT%") do set "_CE_LEAF=%%~nxI"\r\n'
-        'if "%_CE_LEAF:~0,1%"=="." set "_CE_LEAF=%_CE_LEAF:~1%"\r\n'
-        'set "_CE_APP=%USERPROFILE%\\.copilot-extensions\\apps\\%_CE_LEAF%"\r\n'
+        'set "_CE_PROF=%USERPROFILE%"\r\n'
+        'if "%_CE_PROF:~-1%"=="\\" set "_CE_PROF=%_CE_PROF:~0,-1%"\r\n'
+        'if defined AGENT_RT_ROOT (set "_CE_ROOT=%AGENT_RT_ROOT%") else (set "_CE_ROOT=%_CE_PROF%\\.agent-worktrees")\r\n'
+        'set "_CE_ROOT=%_CE_ROOT:/=\\%"\r\n'
+        'if "%_CE_ROOT:~-1%"=="\\" set "_CE_ROOT=%_CE_ROOT:~0,-1%"\r\n'
+        'for %%I in ("%_CE_ROOT%") do (\r\n'
+        '    set "_CE_DIR=%%~dpI"\r\n'
+        '    set "_CE_LEAF=%%~nxI"\r\n'
+        ")\r\n"
+        'if "%_CE_DIR:~-1%"=="\\" set "_CE_DIR=%_CE_DIR:~0,-1%"\r\n'
+        'set "_CE_APP=%_CE_ROOT%"\r\n'
+        'if /I "%_CE_DIR%"=="%_CE_PROF%" if "%_CE_LEAF:~0,1%"=="." set "_CE_APP=%_CE_PROF%\\.copilot-extensions\\apps\\%_CE_LEAF:~1%"\r\n'
         'if not exist "%_CE_APP%\\current-version" exit /b 0\r\n'
         'set /p _CE_VER=<"%_CE_APP%\\current-version"\r\n'
         'set "_CE_PY=%_CE_APP%\\versions\\%_CE_VER%\\.venv\\Scripts\\python.exe"\r\n'

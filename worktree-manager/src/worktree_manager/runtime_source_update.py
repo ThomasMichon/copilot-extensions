@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 import uuid
@@ -29,19 +30,28 @@ class PreparedSuite:
     engine_command: list[str] | None = None
 
 
+def _on_profile_new_footprint() -> bool:
+    return (
+        not os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+        and application_footprints.install_footprint() == "new"
+    )
+
+
 def effective_selection(selection: RuntimeSource) -> RuntimeSource | None:
     """Resolve the source selection for suite updates.
 
-    On the legacy footprint, ``marketplace`` delegates directly to the legacy
-    installers. On the ``new`` application footprint, ``marketplace`` prepares
-    application snapshots from ``RuntimeSource``'s independent ``main`` channel
-    (never inheriting Manager's ``[source]`` fork or synthesizing
-    ``allow_dev=True``) so ``agent-worktrees update`` reconciles ``apps/<app>``
-    rather than falling back to legacy ``~/.<app>`` roots.
+    On the legacy footprint (or for an explicitly selected
+    ``COPILOT_EXTENSIONS_CONTEXT`` cell), ``marketplace`` delegates directly
+    to the legacy installers. On the profile ``new`` application footprint,
+    ``marketplace`` prepares application snapshots from ``RuntimeSource``'s
+    independent ``main`` channel (never inheriting Manager's ``[source]`` fork
+    or synthesizing ``allow_dev=True``) so ``agent-worktrees update``
+    reconciles ``apps/<app>`` rather than falling back to legacy ``~/.<app>``
+    roots.
     """
     if selection.channel != "marketplace":
         return selection
-    if application_footprints.install_footprint() != "new":
+    if not _on_profile_new_footprint():
         return None
     return RuntimeSource("main", repo=selection.repo)
 
@@ -87,7 +97,7 @@ def _targets(inventory: dict[str, Any], arguments: list[str]) -> list[str]:
             "Selected engine lacks prepared runtime source support. No update was run; "
             "update that engine through its existing marketplace/setup flow first."
         )
-    on_new_footprint = application_footprints.install_footprint() == "new"
+    on_new_footprint = _on_profile_new_footprint()
     if on_new_footprint and capability.get("application_footprint_targeting") != 1:
         raise ValueError(
             "Selected engine lacks application-footprint targeting support. No update was run; "

@@ -857,3 +857,131 @@ def test_keep_new_after_shim_failure_with_incoming_writes_holds_or_completes_shi
     assert "resume" not in steps.calls, steps.calls
     assert (home / ".copilot-extensions" / "maintenance").is_file()
 
+
+def test_resolve_runtime_shims_preserve_custom_explicit_root(tmp_path: Path) -> None:
+    """Fallback resolve-runtime shims remap only the profile's ~/.<app> root, never custom roots."""
+    home = tmp_path / "home"
+    slot = _seed_new_app(home, "agent-worktrees", "0.9.16-dev1")
+    app_root = slot.parent.parent
+    app_py_win = slot / ".venv" / "Scripts" / "python.exe"
+    app_py_posix = slot / ".venv" / "bin" / "python"
+    app_py_win.parent.mkdir(parents=True, exist_ok=True)
+    app_py_win.write_text("", encoding="utf-8")
+    app_py_posix.parent.mkdir(parents=True, exist_ok=True)
+    app_py_posix.write_text("#!/bin/sh\n", encoding="utf-8")
+    if os.name != "nt":
+        app_py_posix.chmod(0o755)
+
+    custom_empty = tmp_path / "custom" / "agent-worktrees"
+    custom_empty.mkdir(parents=True)
+    custom_dot = tmp_path / "custom" / ".agent-worktrees"
+    custom_dot.mkdir(parents=True)
+
+    ps1 = tmp_path / "resolve-runtime.ps1"
+    sh = tmp_path / "resolve-runtime.sh"
+    cmd = tmp_path / "resolve-runtime.cmd"
+    ps1.write_text(shims._resolve_runtime_ps1_shim(), encoding="utf-8")
+    sh.write_text(shims._resolve_runtime_sh_shim(), encoding="utf-8")
+    cmd.write_text(shims._resolve_runtime_cmd_shim(), encoding="utf-8")
+
+    base_env = {k: v for k, v in os.environ.items() if k != "AGENT_RT_ROOT"}
+    base_env["USERPROFILE"] = str(home)
+    base_env["HOME"] = str(home)
+
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if pwsh:
+        for custom in (custom_empty, custom_dot):
+            env = {**base_env, "AGENT_RT_ROOT": str(custom)}
+            proc = subprocess.run(
+                [pwsh, "-NoProfile", "-Command", f". '{ps1}'; Write-Output \"PY=$AgentRtPy|ROOT=$env:AGENT_RT_ROOT\""],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            assert proc.stdout.strip() == f"PY=|ROOT={custom}", proc.stdout
+        env_leg = {**base_env, "AGENT_RT_ROOT": str(home / ".agent-worktrees")}
+        proc_leg = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", f". '{ps1}'; Write-Output \"PY=$AgentRtPy|ROOT=$env:AGENT_RT_ROOT\""],
+            env=env_leg, capture_output=True, text=True, check=True,
+        )
+        assert f"ROOT={app_root}" in proc_leg.stdout and str(app_py_win) in proc_leg.stdout, proc_leg.stdout
+
+    if os.name == "nt":
+        harness = tmp_path / "run_cmd.cmd"
+        harness.write_text(
+            "@echo off\r\n"
+            "setlocal enabledelayedexpansion\r\n"
+            f'call "{cmd}"\r\n'
+            "echo PY=!AGENT_RT_PY!^|ROOT=!AGENT_RT_ROOT!\r\n",
+            encoding="utf-8",
+        )
+        for custom in (custom_empty, custom_dot):
+            env = {**base_env, "AGENT_RT_ROOT": str(custom)}
+            proc = subprocess.run(
+                ["cmd.exe", "/c", str(harness)],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            assert proc.stdout.strip() == f"PY=|ROOT={custom}", proc.stdout
+        env_leg = {**base_env, "AGENT_RT_ROOT": str(home / ".agent-worktrees")}
+        proc_leg = subprocess.run(
+            ["cmd.exe", "/c", str(harness)],
+            env=env_leg, capture_output=True, text=True, check=True,
+        )
+        assert f"ROOT={app_root}" in proc_leg.stdout and str(app_py_win) in proc_leg.stdout, proc_leg.stdout
+
+    sh_bin = shutil.which("sh")
+    if sh_bin and os.name != "nt":
+        for custom in (custom_empty, custom_dot):
+            env = {**base_env, "AGENT_RT_ROOT": str(custom)}
+            proc = subprocess.run(
+                [sh_bin, "-c", f'. "{sh}"; printf "PY=%s|ROOT=%s" "$AGENT_RT_PY" "$AGENT_RT_ROOT"'],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            assert proc.stdout.strip() == f"PY=|ROOT={custom}", proc.stdout
+        env_leg = {**base_env, "AGENT_RT_ROOT": str(home / ".agent-worktrees")}
+        proc_leg = subprocess.run(
+            [sh_bin, "-c", f'. "{sh}"; printf "PY=%s|ROOT=%s" "$AGENT_RT_PY" "$AGENT_RT_ROOT"'],
+            env=env_leg, capture_output=True, text=True, check=True,
+        )
+        assert f"ROOT={app_root}" in proc_leg.stdout and str(app_py_posix) in proc_leg.stdout, proc_leg.stdout
+
+
+def test_context_bound_update_ignores_profile_new_footprint_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit COPILOT_EXTENSIONS_CONTEXT cells keep marketplace delegation and SSH targets even when profile selector=new."""
+    from worktree_manager import runtime_source_config, runtime_source_update
+
+    home = tmp_path / "home"
+    (home / ".copilot-extensions").mkdir(parents=True, exist_ok=True)
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell" / "context.json"))
+
+    assert runtime_source_update.effective_selection(
+        runtime_source_config.RuntimeSource("marketplace"),
+    ) is None
+
+    def _row(name: str) -> dict[str, Any]:
+        return {
+            "id": name,
+            "title": name,
+            "kind": "universal",
+            "enabled": "yes",
+            "installed": True,
+            "payload": "0.2.0",
+            "selected": "0.1.0",
+            "running": "no",
+            "source": "marketplace",
+            "updatable": True,
+            "limitation": "",
+        }
+
+    inventory = {
+        "contract": 1,
+        "runtime_sources": {"schema": runtime_source_update.SCHEMA, "version": runtime_source_update.CONTRACT},
+        "entries": [_row("agent-worktrees"), _row("agent-ssh"), _row("agent-logger")],
+    }
+    assert runtime_source_update._targets(inventory, []) == [
+        "agent-logger", "agent-ssh", "agent-worktrees",
+    ]
+
