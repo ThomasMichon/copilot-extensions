@@ -100,6 +100,7 @@ class WorktreesWorkspaceAuthority:
         default_project: str | None = None,
         project_map: dict[str, str] | None = None,
         keyed_lookup: KeyedLookup | None = None,
+        owner_ref: str | None = None,
     ) -> None:
         self._explicit_prefix = list(launch_prefix) if launch_prefix is not None else None
         self._runner = runner or _default_runner
@@ -108,6 +109,7 @@ class WorktreesWorkspaceAuthority:
         self._default_project = default_project
         self._project_map: dict[str, str] = dict(project_map or {})
         self._keyed_lookup = keyed_lookup
+        self._owner_ref = owner_ref
 
     def _prefix(self) -> list[str]:
         if self._explicit_prefix is not None:
@@ -177,6 +179,7 @@ class WorktreesWorkspaceAuthority:
             "create",
             "--creation-key",
             dedup_key,
+            *(["--owner-ref", self._owner_ref] if self._owner_ref else ["--no-owner"]),
             "--json",
         ]
         if self._no_pair:
@@ -232,9 +235,8 @@ class WorktreesWorkspaceAuthority:
                 "removed",
             }:
                 return True
-        combined = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
-        if "not found" in combined or "already finalized" in combined:
-            return True
+        # Accept absence ONLY through an authoritative structured result, never
+        # arbitrary output substring matching (dirty filenames can contain 'not found').
         if isinstance(payload, dict) and payload.get("error") in {
             "not_found",
             "worktree_not_found",

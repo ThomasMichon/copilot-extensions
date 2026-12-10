@@ -8,12 +8,16 @@ app names, slots, or routes are introduced.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +28,13 @@ from agent_dispatch import install_paths, peer_launch
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
 _DEFAULT_TIMEOUT_S = 30.0
+_DEFAULT_DISCOVERY_TTL_S = 30.0
+WORKSPACE_CREATION_PROTOCOL_VERSION = 34
 # Split the HTTP authorization scheme across literal fragments so upstream
 # credential-pattern redactors never corrupt the header expression.
 _AUTH_SCHEME = "Bear" + "er"
+
+SessionKeyLookup = Callable[[str], str | None]
 
 
 class BridgeAdapterError(RuntimeError):
@@ -36,6 +44,30 @@ class BridgeAdapterError(RuntimeError):
 def build_authorization_header(token: str) -> str:
     """Construct the HTTP Authorization header value for ``token``."""
     return f"{_AUTH_SCHEME} {token}"
+
+
+def workspace_creation_caller_id(project: str, creation_key: str) -> str:
+    """Compute Bridge's canonical ``acquisition:creation:<digest>`` caller_id for keyed creation."""
+    digest = hashlib.sha256(json.dumps([project, creation_key]).encode("utf-8")).hexdigest()
+    return f"acquisition:creation:{digest}"
+
+
+def _stat_mtime_ns(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+@dataclass(frozen=True)
+class _CachedConnection:
+    base_url: str
+    token: str
+    config_dir: Path | None
+    auth_mtime_ns: int | None
+    endpoint_mtime_ns: int | None
+    expires_at: float
+    creation_supported: bool = False
 
 
 def resolve_bridge_config_dir(
@@ -119,23 +151,64 @@ class HttpKeyedBridgeClient:
         token: str | None = None,
         config_dir: Path | str | None = None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
+        discovery_ttl_s: float = _DEFAULT_DISCOVERY_TTL_S,
         http_opener: HttpOpener | None = None,
+        session_key_lookup: SessionKeyLookup | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._explicit_base_url = base_url.rstrip("/") if base_url else None
         self._explicit_token = token
         self._explicit_config_dir = Path(config_dir).expanduser() if config_dir is not None else None
         self._timeout_s = max(1.0, float(timeout_s))
+        self._discovery_ttl_s = max(0.0, float(discovery_ttl_s))
         self._http_opener = http_opener or _default_http_opener
+        self._session_key_lookup = session_key_lookup
+        self._clock_fn = clock_fn
+        self._conn_lock = threading.Lock()
+        self._cached_conn: _CachedConnection | None = None
 
-    def _connection(self) -> tuple[str, str]:
-        if self._explicit_base_url is not None and self._explicit_token is not None:
-            return self._explicit_base_url, self._explicit_token
-        resolved_dir = resolve_bridge_config_dir(self._explicit_config_dir)
-        disc_url, disc_token = _discover_bridge_connection(resolved_dir)
-        return (
-            self._explicit_base_url if self._explicit_base_url is not None else disc_url,
-            self._explicit_token if self._explicit_token is not None else disc_token,
-        )
+    def _invalidate_connection(self) -> None:
+        with self._conn_lock:
+            self._cached_conn = None
+
+    def _connection(self) -> _CachedConnection:
+        now = self._clock_fn()
+        with self._conn_lock:
+            cached = self._cached_conn
+            if cached is not None and now < cached.expires_at:
+                if cached.config_dir is None:
+                    return cached
+                auth_m = _stat_mtime_ns(cached.config_dir / "auth.yaml")
+                ep_m = _stat_mtime_ns(cached.config_dir / "active-endpoint.json")
+                if auth_m == cached.auth_mtime_ns and ep_m == cached.endpoint_mtime_ns:
+                    return cached
+
+            if self._explicit_base_url is not None and self._explicit_token is not None:
+                conn = _CachedConnection(
+                    base_url=self._explicit_base_url,
+                    token=self._explicit_token,
+                    config_dir=None,
+                    auth_mtime_ns=None,
+                    endpoint_mtime_ns=None,
+                    expires_at=now + self._discovery_ttl_s,
+                )
+            else:
+                resolved_dir = resolve_bridge_config_dir(self._explicit_config_dir)
+                disc_url, disc_token = _discover_bridge_connection(resolved_dir)
+                conn = _CachedConnection(
+                    base_url=(
+                        self._explicit_base_url
+                        if self._explicit_base_url is not None
+                        else disc_url
+                    ),
+                    token=self._explicit_token if self._explicit_token is not None else disc_token,
+                    config_dir=resolved_dir,
+                    auth_mtime_ns=_stat_mtime_ns(resolved_dir / "auth.yaml"),
+                    endpoint_mtime_ns=_stat_mtime_ns(resolved_dir / "active-endpoint.json"),
+                    expires_at=now + self._discovery_ttl_s,
+                )
+            self._cached_conn = conn
+            return conn
 
     def _request_json(
         self,
@@ -144,12 +217,13 @@ class HttpKeyedBridgeClient:
         *,
         body: dict[str, Any] | None = None,
         allow_statuses: frozenset[int] = frozenset(),
+        retry_on_conn_refresh: bool = True,
     ) -> tuple[int, Any]:
-        base_url, token = self._connection()
-        url = f"{base_url}{path}"
+        conn = self._connection()
+        url = f"{conn.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Authorization", build_authorization_header(token))
+        req.add_header("Authorization", build_authorization_header(conn.token))
         req.add_header("Accept", "application/json")
         if data is not None:
             req.add_header("Content-Type", "application/json")
@@ -163,13 +237,66 @@ class HttpKeyedBridgeClient:
         except urllib.error.HTTPError as exc:
             code = int(exc.code)
             raw_err = exc.read() if hasattr(exc, "read") else b""
+            if code == 401:
+                self._invalidate_connection()
+                if retry_on_conn_refresh and method in {"GET", "DELETE"}:
+                    return self._request_json(
+                        method,
+                        path,
+                        body=body,
+                        allow_statuses=allow_statuses,
+                        retry_on_conn_refresh=False,
+                    )
             if code in allow_statuses:
                 return code, _decode_json_optional(raw_err)
             detail = _extract_error_detail(raw_err) or str(exc)
             raise BridgeAdapterError(f"agent-bridge {method} {path} failed ({code}): {detail}") from exc
         except (OSError, urllib.error.URLError) as exc:
+            self._invalidate_connection()
+            if retry_on_conn_refresh and method in {"GET", "DELETE"}:
+                return self._request_json(
+                    method,
+                    path,
+                    body=body,
+                    allow_statuses=allow_statuses,
+                    retry_on_conn_refresh=False,
+                )
             raise BridgeAdapterError(f"agent-bridge {method} {path} unreachable: {exc}") from exc
         return status, _decode_json_optional(raw)
+
+    def _require_workspace_creation_protocol(self) -> None:
+        """Verify the running Bridge daemon advertises protocol >= 34 before keyed creation."""
+        conn = self._connection()
+        if conn.creation_supported:
+            return
+        _code, health = self._request_json("GET", "/health")
+        if not isinstance(health, dict):
+            raise BridgeAdapterError(
+                "agent-bridge /health returned invalid payload; refusing keyed workspace creation"
+            )
+        raw_ver = health.get("protocol_version")
+        raw_min = health.get("min_protocol_version", 1)
+        if type(raw_ver) is not int or type(raw_min) is not int:
+            raise BridgeAdapterError(
+                "agent-bridge daemon does not advertise integer protocol versions; "
+                f"protocol {WORKSPACE_CREATION_PROTOCOL_VERSION} is required for keyed creation"
+            )
+        if not (raw_min <= WORKSPACE_CREATION_PROTOCOL_VERSION <= raw_ver):
+            raise BridgeAdapterError(
+                f"agent-bridge protocol {WORKSPACE_CREATION_PROTOCOL_VERSION} is required for "
+                f"keyed workspace creation (daemon advertises {raw_min}-{raw_ver})"
+            )
+        with self._conn_lock:
+            if self._cached_conn is conn:
+                self._cached_conn = _CachedConnection(
+                    base_url=conn.base_url,
+                    token=conn.token,
+                    config_dir=conn.config_dir,
+                    auth_mtime_ns=conn.auth_mtime_ns,
+                    endpoint_mtime_ns=conn.endpoint_mtime_ns,
+                    expires_at=conn.expires_at,
+                    creation_supported=True,
+                )
 
     def ensure_session(
         self,
@@ -180,12 +307,13 @@ class HttpKeyedBridgeClient:
         prompt: str,
         task_id: str,
     ) -> BridgeSessionRef:
-        """Atomically create/reuse one bridge session via receiver-enforced ``creation_key``."""
+        """Atomically create/reuse one bridge session via ``/api/v1/sessions/workspace-creations``."""
         if not target and worktree_id:
             raise ValueError(
                 f"Cannot bind worktree_id={worktree_id!r} without a target agent "
                 f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
             )
+        self._require_workspace_creation_protocol()
         payload: dict[str, Any] = {
             "caller_id": dedup_key,
             "creation_key": dedup_key,
@@ -198,12 +326,17 @@ class HttpKeyedBridgeClient:
         if prompt and prompt.strip():
             payload["creation_prompt"] = prompt
 
-        _status, created = self._request_json("POST", "/api/v1/sessions", body=payload)
+        _status, created = self._request_json(
+            "POST",
+            "/api/v1/sessions/workspace-creations",
+            body=payload,
+        )
         if not isinstance(created, dict) or not created.get("session_id"):
-            raise BridgeAdapterError("agent-bridge POST /api/v1/sessions returned no session_id")
+            raise BridgeAdapterError(
+                "agent-bridge POST /api/v1/sessions/workspace-creations returned no session_id"
+            )
         session_id = str(created["session_id"])
-        returned_wt = created.get("worktree_id")
-        resolved_wt = str(returned_wt) if isinstance(returned_wt, str) and returned_wt else worktree_id
+        resolved_wt = _extract_created_worktree_id(created) or worktree_id
         return BridgeSessionRef(session_id=session_id, worktree_id=resolved_wt)
 
     def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
@@ -236,20 +369,51 @@ class HttpKeyedBridgeClient:
         )
 
     def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:
-        """Find and end any session created with ``caller_id == dedup_key``."""
+        """Stop any session created for ``dedup_key`` via owner-supported lookup, failing closed.
+
+        Keyed workspace creation stamps ``caller_id = acquisition:creation:<digest>``
+        rather than the raw ``dedup_key``, so an empty ``GET /api/v1/sessions``
+        match is NOT proof of absence. Returns ``False`` unless an owner-supported
+        lookup conclusively resolves or confirms absence of the session.
+        """
+        if self._session_key_lookup is not None:
+            resolved_sid = self._session_key_lookup(dedup_key)
+            if resolved_sid is None:
+                return False
+            if resolved_sid == "":
+                return True
+            self.stop_session(resolved_sid, dedup_key=stop_dedup_key)
+            return True
+
         _code, body = self._request_json("GET", "/api/v1/sessions")
         if not isinstance(body, dict) or not isinstance(body.get("sessions"), list):
             raise BridgeAdapterError("agent-bridge GET /api/v1/sessions returned invalid payload")
+        matched = False
         for item in body["sessions"]:
             if not isinstance(item, dict):
                 continue
-            if str(item.get("caller_id") or "") != dedup_key:
+            item_caller = str(item.get("caller_id") or "")
+            item_key = str(item.get("creation_key") or "")
+            if item_caller != dedup_key and item_key != dedup_key:
                 continue
+            matched = True
             sid = str(item.get("session_id") or "")
             status = str(item.get("status") or "").lower()
             if sid and status != "ended":
                 self.stop_session(sid, dedup_key=stop_dedup_key)
-        return True
+        return matched
+
+
+def _extract_created_worktree_id(created: dict[str, Any]) -> str | None:
+    creation = created.get("creation")
+    if isinstance(creation, dict):
+        wt = creation.get("worktree")
+        if isinstance(wt, dict) and isinstance(wt.get("id"), str) and wt["id"].strip():
+            return str(wt["id"]).strip()
+    top = created.get("worktree_id")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    return None
 
 
 def _decode_json_optional(raw: bytes) -> Any:
