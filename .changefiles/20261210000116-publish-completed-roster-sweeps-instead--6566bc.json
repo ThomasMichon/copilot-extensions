@@ -1,0 +1,9 @@
+{
+  "comment": "Publish completed roster sweeps instead of aborting on mid-sweep changes while throttling follow-up sweeps, and only pass valid startup model/fusion/effort/context CLI flags",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

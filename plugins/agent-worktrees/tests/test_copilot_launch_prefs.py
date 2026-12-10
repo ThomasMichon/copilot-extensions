@@ -225,6 +225,62 @@ def test_explicit_fusion_tier_wins(
     ]
 
 
+@pytest.mark.parametrize("model", ["fusion", "FUSION"])
+def test_fusion_tier_allowed_for_fusion_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str,
+) -> None:
+    _write_settings(tmp_path, monkeypatch, {"fusionTier": "high"})
+    assert prefs.resolve_launch_pref_flags(["--model", model]) == ["--fusion-tier", "high"]
+
+
+@pytest.mark.parametrize("model", ["hydrafusion", "hydrafusion-max", "fusion-preview"])
+def test_fusion_tier_omitted_for_non_auto_fusion_like_model_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str,
+) -> None:
+    _write_settings(tmp_path, monkeypatch, {"model": model, "fusionTier": "high"})
+    assert prefs.resolve_launch_pref_flags([]) == ["--model", model]
+
+
+@pytest.mark.parametrize("conflict", [
+    ["--auto-tier", "intelligence"],
+    ["--auto-tier=intelligence"],
+    ["--acp"],
+    ["--headless"],
+    ["--server"],
+    ["--cloud"],
+    ["--connect", "env-1"],
+])
+def test_fusion_tier_omitted_when_conflicting_flag_is_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: list[str],
+) -> None:
+    _write_settings(tmp_path, monkeypatch, {"model": "auto", "fusionTier": "high"})
+    flags = prefs.resolve_launch_pref_flags(conflict)
+    assert "--fusion-tier" not in flags
+
+
+def test_invalid_enum_settings_values_are_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_settings(
+        tmp_path, monkeypatch,
+        {
+            "model": "auto",
+            "effortLevel": "turbo",
+            "fusionTier": "unmanaged",
+            "contextTier": "huge",
+        },
+    )
+    assert prefs.resolve_launch_pref_flags([]) == ["--model", "auto"]
+
+
+@pytest.mark.parametrize("effort_args", [["--effort", "low"], ["--effort=low"]])
+def test_effort_alias_prevents_duplicate_reasoning_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effort_args: list[str],
+) -> None:
+    _write_settings(tmp_path, monkeypatch, {"model": "gemini-4-neon", "effortLevel": "high"})
+    assert prefs.resolve_launch_pref_flags(effort_args) == ["--model", "gemini-4-neon"]
+
+
 def test_resume_leaves_model_and_effort_to_the_conversation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(
         tmp_path, monkeypatch,

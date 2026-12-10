@@ -524,10 +524,17 @@ def test_roster_publish_cadence_skips_unrelated_fresh_projects_on_targeted_early
     # Wait time schedules for proj-b's remaining backstop (25s), not a fresh 30s.
     assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(25.0)
 
-    # A newly demanded project is published immediately even on a targeted wake.
+    # A newly demanded project is published immediately even on a targeted wake,
+    # while proj-a (just published at t=105) is throttled until min_change_interval elapses.
     assert cadence.select_projects(
         external | {"proj-c"}, {"proj-a"}, set(), interval=30.0,
-    ) == {"proj-a", "proj-c"}
+    ) == {"proj-c"}
+    cadence.record_published("proj-c")
+    assert cadence.wait_seconds(external | {"proj-c"}, interval=30.0) == pytest.approx(5.0)
+    clock[0] = 110.0
+    assert cadence.select_projects(
+        external | {"proj-c"}, set(), set(), interval=30.0,
+    ) == {"proj-a"}
 
     # Untargeted early wake (e.g. handoffWake) still publishes every external project.
     assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a", "proj-b"}
@@ -541,6 +548,135 @@ def test_roster_publish_cadence_skips_unrelated_fresh_projects_on_targeted_early
     cadence.record_published("proj-b")
     cadence.reset()
     assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == {"proj-a", "proj-b"}
+
+
+def test_roster_publish_cadence_throttles_and_coalesces_mid_sweep_updates() -> None:
+    import threading
+
+    from agent_worktrees.status_monitor_roster_demand import RosterPublishCadence
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+    external = {"proj-a"}
+
+    # Initial sweep publishes immediately.
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+
+    # A mid-sweep update wakes the monitor right after publish: throttle defers it
+    # instead of spinning back-to-back, without dropping the pending change.
+    wake = threading.Event()
+    wake.set()
+    clock[0] = 100.5
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == set()
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(4.5)
+
+    # Another event arriving inside the throttle window coalesces cleanly.
+    clock[0] = 102.0
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == set()
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(3.0)
+
+    # Once the throttle elapses, one follow-up sweep runs even with no fresh change event.
+    clock[0] = 105.0
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(30.0)
+
+
+def test_roster_publish_cadence_throttles_pending_refresh_retries_after_mid_sweep_changes() -> None:
+    import threading
+
+    from agent_worktrees.status_monitor_roster_demand import RosterPublishCadence
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+    external = {"proj-a"}
+
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+
+    # A brand-new point-refresh runs promptly even inside the change throttle window.
+    wake = threading.Event()
+    wake.set()
+    clock[0] = 101.0
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, set(), {"proj-a"}, interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+
+    # If a mid-sweep change leaves that point-refresh pending and wakes immediately,
+    # subsequent retries are throttled instead of spinning back-to-back.
+    wake.set()
+    clock[0] = 101.5
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, {"proj-a"}, {"proj-a"}, interval=30.0) == set()
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(4.5)
+
+    clock[0] = 103.0
+    assert cadence.select_projects(external, {"proj-a"}, {"proj-a"}, interval=30.0) == set()
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(3.0)
+
+    # Once the throttle expires, the retry sweep runs for the pending refresh.
+    clock[0] = 106.0
+    assert cadence.select_projects(external, set(), {"proj-a"}, interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+
+    # After the pending refresh clears, a later new point-refresh runs promptly again.
+    clock[0] = 107.0
+    assert cadence.wait(
+        threading.Event(), external, interval=30.0, wait_fn=lambda _e, _s: False,
+    ) is False
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == set()
+    wake.set()
+    clock[0] = 107.5
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, set(), {"proj-a"}, interval=30.0) == {"proj-a"}
+
+
+def test_roster_publish_cadence_runs_consecutive_refresh_requests_promptly_by_id() -> None:
+    import threading
+
+    from agent_worktrees.status_monitor_roster_demand import RosterPublishCadence
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+    external = {"proj-a"}
+
+    assert cadence.select_projects(external, set(), {}, interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+
+    # Request A arrives at t=101.0 and runs promptly.
+    wake = threading.Event()
+    wake.set()
+    clock[0] = 101.0
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, set(), {"proj-a": {"req-a"}}, interval=30.0) == {
+        "proj-a",
+    }
+    cadence.record_published("proj-a")
+
+    # Request A completes, and a brand-new Request B arrives at t=101.5 with NO
+    # intervening empty-demand sweep: Request B must still run promptly.
+    wake.set()
+    clock[0] = 101.5
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, set(), {"proj-a": {"req-b"}}, interval=30.0) == {
+        "proj-a",
+    }
+    cadence.record_published("proj-a")
+
+    # If Request B remains pending after a mid-sweep change, retrying Request B
+    # is throttled until the cooldown elapses.
+    wake.set()
+    clock[0] = 102.0
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, {"proj-a"}, {"proj-a": {"req-b"}}, interval=30.0) == set()
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(4.5)
+
+    clock[0] = 106.5
+    assert cadence.select_projects(external, set(), {"proj-a": {"req-b"}}, interval=30.0) == {
+        "proj-a",
+    }
 
 
 def test_roster_publish_cadence_paces_failing_project_without_dragging_healthy_projects(
@@ -576,9 +712,14 @@ def test_roster_publish_cadence_paces_failing_project_without_dragging_healthy_p
         assert cadence.publish_active(lambda: 1) == 1
     assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(25.0)
 
-    # Periodic timeout at t=130 retries only broken; fresh healthy is not republished.
+    # Periodic timeout at t=130 retries broken and runs healthy's periodic full
+    # backstop (since the t=105 targeted refresh was incremental).
     clock[0] = 130.0
     assert cadence.wait(threading.Event(), external, interval=30.0, wait_fn=lambda _e, _s: False) is False
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"broken", "healthy"}
+    # Conversely, when healthy has a fresh full publication (t=105), a periodic
+    # retry for broken at t=130 does not drag healthy along.
+    cadence.record_published("healthy", now=105.0, full=True)
     assert cadence.select_projects(external, set(), set(), interval=30.0) == {"broken"}
 
     # A previously observed project that loses all mux sessions and external demand

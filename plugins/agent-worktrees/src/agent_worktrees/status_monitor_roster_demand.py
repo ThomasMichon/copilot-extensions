@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
 from . import status_monitor_runtime
@@ -29,6 +29,9 @@ def scheduled_roster_projects(
     return picker_projects | list_projects | runtime_projects | managed_roster_projects(cache)
 
 
+_DEFAULT_MIN_CHANGE_INTERVAL = 5.0
+
+
 class RosterPublishCadence:
     """Scope early-wake roster sweeps to changed, pending-refresh, or due projects.
 
@@ -36,15 +39,28 @@ class RosterPublishCadence:
     (``_attempted_at``) are tracked separately so a persistently failing project
     is neither marked current nor retried at 0.1 s intervals, and cannot drag
     healthy fresh projects into continuous sweeps.
+
+    Change-triggered sweeps are throttled per project by ``min_change_interval``
+    (capped to ``interval``) so concurrent updates noted during a sweep coalesce
+    into one follow-up sweep instead of spinning back-to-back.
     """
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        min_change_interval: float = _DEFAULT_MIN_CHANGE_INTERVAL,
+    ) -> None:
         self._clock = clock
+        self._min_change_interval = max(0.0, float(min_change_interval))
         self._lock = threading.Lock()
         self._published_at: dict[str, float] = {}
         self._full_published_at: dict[str, float] = {}
         self._attempted_at: dict[str, float] = {}
         self._observed_projects: set[str] = set()
+        self._deferred_changed: set[str] = set()
+        self._refresh_attempted: set[str] = set()
+        self._refresh_attempted_ids: dict[str, set[str]] = {}
         self._woke_early = False
         self._sweep_selected: set[str] | None = None
         self._sweep_interval: float = 0.0
@@ -55,9 +71,17 @@ class RosterPublishCadence:
             self._full_published_at.clear()
             self._attempted_at.clear()
             self._observed_projects.clear()
+            self._deferred_changed.clear()
+            self._refresh_attempted.clear()
+            self._refresh_attempted_ids.clear()
             self._woke_early = False
             self._sweep_selected = None
             self._sweep_interval = 0.0
+
+    def _change_throttle(self, interval: float) -> float:
+        if interval <= 0 or self._min_change_interval <= 0:
+            return 0.0
+        return min(self._min_change_interval, interval)
 
     def record_published(self, project: str, now: float | None = None, *, full: bool = True) -> None:
         ts = self._clock() if now is None else now
@@ -131,15 +155,25 @@ class RosterPublishCadence:
         self,
         external: set[str],
         changed: set[str],
-        pending_refreshes: set[str],
+        pending_refreshes: set[str] | Mapping[str, Collection[str]],
         *,
         interval: float,
         now: float | None = None,
     ) -> set[str]:
         ts = self._clock() if now is None else now
+        throttle = self._change_throttle(interval)
+        if isinstance(pending_refreshes, Mapping):
+            pending_by_id: dict[str, set[str]] | None = {
+                proj: set(ids) for proj, ids in pending_refreshes.items() if ids
+            }
+            pending_projects = set(pending_by_id)
+        else:
+            pending_by_id = None
+            pending_projects = set(pending_refreshes)
         with self._lock:
             woke_early = self._woke_early
-            keep = external | changed | pending_refreshes | self._observed_projects
+            all_changed = set(changed) | self._deferred_changed
+            keep = external | all_changed | pending_projects | self._observed_projects
             for stale in [p for p in self._published_at if p not in keep]:
                 self._published_at.pop(stale, None)
             for stale in [p for p in self._full_published_at if p not in keep]:
@@ -150,14 +184,50 @@ class RosterPublishCadence:
             # projects that lose all mux sessions and external demand stop
             # constraining wait_seconds().
             self._observed_projects.clear()
-            if woke_early and not (changed or pending_refreshes):
-                selected = external | changed | pending_refreshes
+
+            # Allow the first sweep for each newly pending point-refresh promptly,
+            # but throttle subsequent retries of the same pending request(s)
+            # (e.g., after mid-sweep changes defer receipt completion) so continuous
+            # changes cannot spin back-to-back full-roster sweeps.
+            fresh_refreshes: set[str] = set()
+            retry_refreshes: set[str] = set()
+            if pending_by_id is not None:
+                self._refresh_attempted.clear()
+                next_attempted: dict[str, set[str]] = {}
+                for proj, current_ids in pending_by_id.items():
+                    seen_ids = self._refresh_attempted_ids.get(proj, set()) & current_ids
+                    if current_ids - seen_ids:
+                        fresh_refreshes.add(proj)
+                        next_attempted[proj] = set(current_ids)
+                    else:
+                        retry_refreshes.add(proj)
+                        next_attempted[proj] = seen_ids
+                self._refresh_attempted_ids = next_attempted
+            else:
+                self._refresh_attempted_ids.clear()
+                self._refresh_attempted &= pending_projects
+                fresh_refreshes = pending_projects - self._refresh_attempted
+                retry_refreshes = pending_projects & self._refresh_attempted
+                self._refresh_attempted.update(fresh_refreshes)
+
+            ready_throttled: set[str] = set()
+            still_deferred: set[str] = set()
+            for proj in all_changed | retry_refreshes:
+                last = self._last_touch_locked(proj)
+                if last is None or throttle <= 0.0 or (ts - last) >= throttle:
+                    ready_throttled.add(proj)
+                else:
+                    still_deferred.add(proj)
+            self._deferred_changed = still_deferred - fresh_refreshes
+
+            if woke_early and not (all_changed or pending_projects):
+                selected = set(external)
             else:
                 due = {
                     proj for proj in external
                     if (last := self._last_full_touch_locked(proj)) is None or (ts - last) >= interval
                 }
-                selected = changed | pending_refreshes | due
+                selected = ready_throttled | fresh_refreshes | due
             self._sweep_selected = set(selected)
             self._sweep_interval = interval
             return selected
@@ -166,14 +236,19 @@ class RosterPublishCadence:
         self, external: set[str], *, interval: float, now: float | None = None,
     ) -> float:
         ts = self._clock() if now is None else now
+        throttle = self._change_throttle(interval)
         with self._lock:
-            tracked = external | self._observed_projects
+            tracked = external | self._observed_projects | self._deferred_changed
             if interval <= 0 or not tracked:
                 return interval
             earliest_due: float | None = None
             for proj in tracked:
-                last = self._last_full_touch_locked(proj)
-                due_at = ts if last is None else last + interval
+                if proj in self._deferred_changed:
+                    last = self._last_touch_locked(proj)
+                    due_at = ts if last is None else last + throttle
+                else:
+                    last = self._last_full_touch_locked(proj)
+                    due_at = ts if last is None else last + interval
                 if earliest_due is None or due_at < earliest_due:
                     earliest_due = due_at
         if earliest_due is None:

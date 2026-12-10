@@ -877,7 +877,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     picker_projects=roster_cadence.select_projects(
                         external_projects,
                         worktrees_runtime.take_changed_projects(fast_project_resolver),
-                        worktrees_runtime.refreshes.pending_projects(),
+                        worktrees_runtime.refreshes.pending_request_ids(),
                         interval=interval,
                     ),
                     catalog_observer=reconciler.observe_mux, pane_observer=pane_reconciler.observe,
@@ -891,7 +891,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         managed_mux_cache=managed_mux_runtime.cache, on_progress=presentation_progress,
                         content_cache=segment_cache, content_admitted=lambda: not lifecycle_priority.is_set(),
                         content_recheck=lambda: core._status_monitor_recheck(governance, "pre-mutation:render-status"),
-                        publication_lock=state_lock, retry_epoch_conflicts=2,
+                        publication_lock=state_lock,
                         publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
                         allow_incremental=roster_cadence.incremental_allowed(core.cfg.project_name()),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
