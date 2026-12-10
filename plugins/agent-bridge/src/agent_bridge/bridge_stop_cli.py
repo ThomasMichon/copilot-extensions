@@ -7,6 +7,8 @@ from http.client import HTTPException
 import sys
 from typing import Any, NoReturn
 
+_STOP_TIMEOUT_SECONDS = 30.0
+
 
 def selected(args: argparse.Namespace) -> bool:
     """Enable exact stop only on explicit ``--bridge`` while production stop writes stay gated."""
@@ -34,7 +36,7 @@ def stop(args: argparse.Namespace) -> None:
     from . import __main__ as core
     from .bridge_listing_cli import _scope
     from .client import BridgeClientError, BridgeConnectionError
-    from .client_read_budget import ReadDeadlineExpired
+    from .client_read_budget import ReadDeadlineExpired, command_deadline, remaining
 
     target = args.session_id
     identity: dict[str, Any] = {"requested_target": target}
@@ -48,20 +50,27 @@ def stop(args: argparse.Namespace) -> None:
 
     try:
         scope = _scope(args)
-        client = core._get_client(ensure=False, propagate_errors=True)
-        row = client.resolve_bridge(target, local_only=True, **scope)["bridge"]
-        native = row.get("session_id")
-        managed = row.get("managed_session_id")
-        if not isinstance(native, str) or not native:
-            fail("bridge_stop_unavailable", "Selected bridge has no exact native conversation identity")
-        identity["native_session_id"] = native
-        if not isinstance(managed, str) or not managed:
-            fail(
-                "bridge_stop_unavailable",
-                "Selected bridge has no local managed stop owner (CLI/mux sessions are not managed-stopped)",
+        with command_deadline(_STOP_TIMEOUT_SECONDS):
+            client = core._get_client(ensure=False, propagate_errors=True)
+            row = client.resolve_bridge(target, local_only=True, **scope)["bridge"]
+            native = row.get("session_id")
+            managed = row.get("managed_session_id")
+            if not isinstance(native, str) or not native:
+                fail(
+                    "bridge_stop_unavailable",
+                    "Selected bridge has no exact native conversation identity",
+                )
+            identity["native_session_id"] = native
+            if not isinstance(managed, str) or not managed:
+                fail(
+                    "bridge_stop_unavailable",
+                    "Selected bridge has no local managed stop owner "
+                    "(CLI/mux sessions are not managed-stopped)",
+                )
+            identity["session_id"] = managed
+            result = client.stop_managed_exact(
+                managed, native, request_timeout=remaining(),
             )
-        identity["session_id"] = managed
-        result = client.stop_managed_exact(managed, native)
     except BridgeClientError as exc:
         detail = exc.detail
         reason = (
@@ -84,12 +93,25 @@ def register(parser: argparse.ArgumentParser) -> None:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--bridge", action="store_true", default=False,
-        help="Resolve via the exact project-scoped bridge selector and call the negotiated exact stop provider",
+        help=(
+            "Resolve via the exact project-scoped bridge selector and call "
+            "the negotiated exact stop provider"
+        ),
     )
     selection.add_argument(
         "--legacy-selector", action="store_false", dest="bridge",
-        help="Use the original managed session stop selector (default while exact stop writes are gated)",
+        help=(
+            "Use the original managed session stop selector "
+            "(default while exact stop writes are gated)"
+        ),
     )
-    parser.add_argument("--all-projects", action="store_true", help="Select across projects (requires --bridge)")
-    parser.add_argument("--machine", help="Filter the conversation's machine (requires --bridge)")
-    parser.add_argument("--namespace", help="Filter the conversation's namespace (requires --bridge)")
+    parser.add_argument(
+        "--all-projects", action="store_true",
+        help="Select across projects (requires --bridge)",
+    )
+    parser.add_argument(
+        "--machine", help="Filter the conversation's machine (requires --bridge)",
+    )
+    parser.add_argument(
+        "--namespace", help="Filter the conversation's namespace (requires --bridge)",
+    )

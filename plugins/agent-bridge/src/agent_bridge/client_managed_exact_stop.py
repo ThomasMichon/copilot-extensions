@@ -28,7 +28,10 @@ def stop(
 
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("exact managed stop requires an exact managed session ID")
-    if not isinstance(native_session_id, str) or _NATIVE_ID_PATTERN.fullmatch(native_session_id) is None:
+    if (
+        not isinstance(native_session_id, str)
+        or _NATIVE_ID_PATTERN.fullmatch(native_session_id) is None
+    ):
         raise ValueError("exact managed stop requires an exact native session ID")
     attempted = False
 

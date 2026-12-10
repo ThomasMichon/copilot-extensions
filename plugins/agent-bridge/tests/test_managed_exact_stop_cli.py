@@ -143,7 +143,10 @@ def test_cli_stop_bridge_resolves_and_respects_writer_gate(
             "status": "stopped",
             "host_reclaimed": False,
         }
-        assert posts == [(f"/api/v1/sessions/{session.session_id}/stop/exact", {"native_session_id": "native-original"})]
+        assert posts == [(
+            f"/api/v1/sessions/{session.session_id}/stop/exact",
+            {"native_session_id": "native-original"},
+        )]
 
 
 def test_cli_stop_bridge_rejects_incompatible_flags_and_preserves_legacy_default(
@@ -162,4 +165,77 @@ def test_cli_stop_bridge_rejects_incompatible_flags_and_preserves_legacy_default
     mock_client = Mock()
     monkeypatch.setattr(cli, "_get_client", lambda **_kw: mock_client)
     cli.main(["stop", "legacy-session-1"])
-    mock_client.stop_session.assert_called_once_with("legacy-session-1", force=False, reap_host=False)
+    mock_client.stop_session.assert_called_once_with(
+        "legacy-session-1", force=False, reap_host=False,
+    )
+
+
+def test_cli_stop_bridge_enforces_shared_command_deadline_across_phases(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_bridge import bridge_stop_cli, client_read_budget
+
+    clock = SimpleNamespace(now=500.0)
+    monkeypatch.setattr(client_read_budget.time, "monotonic", lambda: clock.now)
+
+    # Case 1: slow resolution exhausts the entire budget before stop POST is sent.
+    stop_called: list[Any] = []
+    slow_client = Mock()
+
+    def slow_resolve(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        clock.now += bridge_stop_cli._STOP_TIMEOUT_SECONDS + 1.0
+        return {
+            "bridge": {
+                "session_id": "native-original",
+                "managed_session_id": "managed-original",
+            },
+        }
+
+    slow_client.resolve_bridge.side_effect = slow_resolve
+    slow_client.stop_managed_exact.side_effect = lambda *a, **kw: stop_called.append((a, kw))
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: slow_client)
+    monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+    monkeypatch.setattr(cli, "_PROJECT_ROUTED", False)
+    monkeypatch.delenv("AGENT_WORKTREES_PROJECT_ROUTED", raising=False)
+    with pytest.raises(SystemExit) as expired:
+        cli.main(["--json", "--project", "example", "stop", "--bridge", "native-original"])
+    assert expired.value.code == 1
+    assert stop_called == []
+    expired_payload = json.loads(capsys.readouterr().out)
+    assert expired_payload["reason"] == "bridge_stop_unavailable"
+    assert "deadline" in str(expired_payload["error"]).lower()
+
+    # Case 2: resolution uses 12s; stop_managed_exact receives only the remaining 18s.
+    seen_timeouts: list[float | None] = []
+    partial_client = Mock()
+
+    def partial_resolve(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        clock.now += 12.0
+        return {
+            "bridge": {
+                "session_id": "native-original",
+                "managed_session_id": "managed-original",
+            },
+        }
+
+    def record_stop(
+        session_id: str, native_session_id: str, *, request_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        seen_timeouts.append(request_timeout)
+        return {
+            "session_id": session_id,
+            "native_session_id": native_session_id,
+            "status": "stopped",
+            "host_reclaimed": False,
+        }
+
+    partial_client.resolve_bridge.side_effect = partial_resolve
+    partial_client.stop_managed_exact.side_effect = record_stop
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: partial_client)
+    cli.main(["--json", "--project", "example", "stop", "--bridge", "native-original"])
+    assert seen_timeouts == [bridge_stop_cli._STOP_TIMEOUT_SECONDS - 12.0]
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["status"] == "stopped"
