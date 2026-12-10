@@ -212,11 +212,24 @@ def collect_local(
     import subprocess
     from . import git_ops
 
+    resolved_authority: str | None = None
+    try:
+        res = pr_config.resolve_repo_config_for_slug(config, repo)
+        if res.resolved and res.repo_config is not None:
+            binding = res.repo_config.pr
+            owner = providers.get_provider(binding.provider or "github")
+            resolved_authority = claims_find_cli.canonical_authority(
+                owner.authority_endpoint(binding.api_base or ""),
+            )
+    except Exception:
+        resolved_authority = None
+
     try:
         git_signals = pr_sweep_signals.collect_local_git_signals(
             repo, config, match_patch_id=match_patch_id, base_refs=base_refs,
+            authority=resolved_authority,
         )
-    except (OSError, subprocess.SubprocessError, git_ops.GitError, ValueError) as error:
+    except (OSError, subprocess.SubprocessError, git_ops.GitError, RuntimeError, ValueError) as error:
         git_signals = None
         errors.append({"repo": repo, "error": f"local git signal collection failed: {error}"})
     payload: dict[str, Any] = {

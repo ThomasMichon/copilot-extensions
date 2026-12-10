@@ -278,9 +278,10 @@ def _run_pr_sweep(argv: list[str]) -> int:
                 provider["prs"],
                 match_patch_id=args.match_patch_id,
                 has_root_sessions=has_root_sessions,
+                authority=provider.get("authority"),
             )
             provider = {**provider, "prs": enriched_prs}
-        except (OSError, subprocess.SubprocessError, git_ops.GitError, ValueError):
+        except (OSError, subprocess.SubprocessError, git_ops.GitError, RuntimeError, ValueError):
             pass
     result = pr_sweep.join_inventory(args.repo, provider, resolved_observations, args.author)
     if args.json:

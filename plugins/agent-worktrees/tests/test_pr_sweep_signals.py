@@ -684,3 +684,39 @@ def test_git_dir_isolation_unresolved_base_ref_bare_refs_and_no_bare_codename_pr
     assert pr_sweep_signals._matches_suffixed_handle(
         "quiet-dead", "host-a-20260101-000000-" + "a" * 32, "quiet-dead",
     ) is False
+
+
+def test_authority_qualified_anchor_selection_and_failed_probe_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh_anchor = tmp_path / "gh-widgets"
+    ghe_anchor = tmp_path / "ghe-widgets"
+    for p in (gh_anchor, ghe_anchor):
+        p.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(p)], check=True, capture_output=True)
+
+    entries = [
+        SimpleNamespace(name="ghe-w", remote=f"https://ghe.example/{REPO}.git", default_branch="main"),
+        SimpleNamespace(name="gh-w", remote=f"https://github.com/{REPO}.git", default_branch="main"),
+    ]
+    monkeypatch.setattr(repos, "list_repos", lambda: entries)
+    monkeypatch.setattr(
+        repos, "registered_entry_root",
+        lambda entry: ghe_anchor if entry.name == "ghe-w" else gh_anchor,
+    )
+    resolved_gh = pr_sweep_signals._find_local_anchor_for_slug(REPO, authority="github.com")
+    resolved_ghe = pr_sweep_signals._find_local_anchor_for_slug(REPO, authority="ghe.example")
+    assert resolved_gh is not None and resolved_gh[0] == gh_anchor
+    assert resolved_ghe is not None and resolved_ghe[0] == ghe_anchor
+
+    # Nonzero git worktree probe exit must raise so collect_local records a coverage error
+    from agent_worktrees import git_ops
+
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *args, **kwargs: subprocess.CompletedProcess(list(args), 128, "", "fatal: corrupt"),
+    )
+    conf = cfg.Config(srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="gh-w")
+    import pytest as _pt
+    with _pt.raises(RuntimeError, match="git worktree list failed"):
+        pr_sweep_signals.collect_local_git_signals(REPO, conf, authority="github.com")

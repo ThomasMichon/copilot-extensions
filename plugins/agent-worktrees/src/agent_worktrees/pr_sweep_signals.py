@@ -182,6 +182,7 @@ def enrich_pr_rows_from_local_git(
     *,
     match_patch_id: bool = False,
     has_root_sessions: bool = True,
+    authority: str | None = None,
 ) -> list[dict[str, Any]]:
     """Populate PR-side ``commit_sessions`` and optional ``patch_id`` from local git objects.
 
@@ -192,7 +193,7 @@ def enrich_pr_rows_from_local_git(
     """
     if not rows or (not has_root_sessions and not match_patch_id):
         return list(rows)
-    resolved = _find_local_anchor_for_slug(repo_slug)
+    resolved = _find_local_anchor_for_slug(repo_slug, authority=authority)
     if resolved is None:
         return list(rows)
     anchor, default_branch = resolved
@@ -287,9 +288,32 @@ def enrich_pr_rows_from_local_git(
     return enriched
 
 
-def _find_local_anchor_for_slug(repo_slug: str) -> tuple[Path, str] | None:
-    """Resolve a registered local anchor checkout matching *repo_slug*."""
+def _remote_authority(remote_url: str) -> str | None:
+    """Extract canonical forge host/authority from a Git remote URL."""
+    from urllib.parse import urlsplit
+    from .claims_find_cli import canonical_authority
+
+    url = (remote_url or "").strip()
+    if "://" in url:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if not host:
+            return None
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        return canonical_authority(netloc)
+    head, sep, _ = url.partition(":")
+    if sep and len(head) > 1 and "/" not in head and "\\" not in head:
+        host = head.rpartition("@")[2]
+        return canonical_authority(host) if host else None
+    return None
+
+
+def _find_local_anchor_for_slug(
+    repo_slug: str, *, authority: str | None = None,
+) -> tuple[Path, str] | None:
+    """Resolve a registered local anchor checkout matching *repo_slug* and optional *authority*."""
     target = repo_slug.lower()
+    expected_auth = authority.lower() if authority else None
     try:
         entries = repos.list_repos()
     except Exception:
@@ -298,13 +322,18 @@ def _find_local_anchor_for_slug(repo_slug: str) -> tuple[Path, str] | None:
         if not entry.remote:
             continue
         slug = git_ops.slug_from_url(entry.remote)
-        if slug and slug.lower() == target:
-            try:
-                anchor = repos.registered_entry_root(entry)
-            except Exception:
+        if not slug or slug.lower() != target:
+            continue
+        if expected_auth:
+            entry_auth = _remote_authority(entry.remote)
+            if not entry_auth or entry_auth.lower() != expected_auth:
                 continue
-            if _is_git_repo_dir(anchor):
-                return anchor, entry.default_branch or "main"
+        try:
+            anchor = repos.registered_entry_root(entry)
+        except Exception:
+            continue
+        if _is_git_repo_dir(anchor):
+            return anchor, entry.default_branch or "main"
     return None
 
 
@@ -314,6 +343,7 @@ def collect_local_git_signals(
     *,
     match_patch_id: bool = False,
     base_refs: tuple[str, ...] = (),
+    authority: str | None = None,
 ) -> dict[str, Any] | None:
     """Collect local-only Git worktree and ref ownership signals for *repo_slug*.
 
@@ -322,7 +352,7 @@ def collect_local_git_signals(
     upstream PR branches on other machines never false-positive as local
     ownership.
     """
-    resolved = _find_local_anchor_for_slug(repo_slug)
+    resolved = _find_local_anchor_for_slug(repo_slug, authority=authority)
     if resolved is None:
         return None
     anchor, default_branch = resolved
@@ -334,8 +364,10 @@ def collect_local_git_signals(
         *gd, "worktree", "list", "--porcelain",
         cwd=anchor_str, check=False, timeout=15, isolated_repository=True,
     )
+    if wt_proc.returncode != 0:
+        raise RuntimeError(f"git worktree list failed with exit {wt_proc.returncode}")
     worktrees: list[dict[str, Any]] = []
-    if wt_proc.returncode == 0 and wt_proc.stdout:
+    if wt_proc.stdout:
         current: dict[str, str] = {}
         raw_wts: list[dict[str, str]] = []
         for line in wt_proc.stdout.splitlines():
@@ -400,8 +432,10 @@ def collect_local_git_signals(
         *ref_namespaces,
         cwd=anchor_str, check=False, timeout=15, isolated_repository=True,
     )
+    if ref_proc.returncode != 0:
+        raise RuntimeError(f"git for-each-ref failed with exit {ref_proc.returncode}")
     local_refs: list[dict[str, str]] = []
-    if ref_proc.returncode == 0 and ref_proc.stdout:
+    if ref_proc.stdout:
         for line in ref_proc.stdout.splitlines():
             sha, sep, ref = line.partition(" ")
             if sep and sha and ref:
