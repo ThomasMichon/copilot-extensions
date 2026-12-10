@@ -1678,6 +1678,31 @@ def test_plan_refuses_a_prepared_footprint_whose_activation_would_start_supervis
     assert "activation-deferral-unsupported" not in reasons(report)
 
 
+def test_rollback_never_requires_the_legacy_applications_to_defer_activation(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    applied = run(migration.apply, home, world.steps(FakeFootprints(home, DISPATCH)),
+                  enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    # The legacy applications a rollback returns to predate the deferral, as
+    # does a footprint the operator passes again.
+    staged_start(home / ".agent-dispatch" / "versions" / "0.2.0", deferring=False)
+    footprint = home.parent / "footprint"
+    staged_start(footprint / "apps" / "agent-dispatch", deferring=False)
+    steps = world.steps(FakeFootprints(home, DISPATCH), footprint)
+
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+
+    assert report["direction"] == migration.BACKWARD
+    assert "activation-deferral-unsupported" not in reasons(report)
+    rolled = run(migration.rollback, home, steps, enumerator=world.enumerate)
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert world.side("agent-dispatch") == "legacy"
+
+
 def test_an_empty_install_request_never_plans_every_published_application(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
