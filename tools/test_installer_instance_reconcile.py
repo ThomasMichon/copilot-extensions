@@ -628,3 +628,107 @@ def test_wsl_vbs_invokes_installed_owner_with_literal_arguments_without_launchin
     assert argv[argv.index("-Distro") + 1] == distro
     assert argv[argv.index("-Service") + 1] == "ssh"
     assert "wsl.exe" not in argv
+
+
+def test_windows_reconcile_strips_extended_length_prefixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert adapter._windows_shell_path(r"\\?\D:\a\_temp\ce-root\h.ps1") == r"D:\a\_temp\ce-root\h.ps1"
+    assert adapter._windows_shell_path(r"\\?\UNC\server\share\dir\h.ps1") == r"\\server\share\dir\h.ps1"
+    assert adapter._windows_shell_path(r"\\?\unc\server\share\dir\h.ps1") == r"\\server\share\dir\h.ps1"
+    assert adapter._windows_shell_path(r"\\?\Volume{00000000}\foo") == r"\\?\Volume{00000000}\foo"
+    assert adapter._windows_shell_path(r"C:\normal\path\h.ps1") == r"C:\normal\path\h.ps1"
+
+    class _FakeExtendedPath:
+        def __init__(self, raw: str) -> None:
+            self._raw = raw
+
+        @property
+        def parent(self) -> "_FakeExtendedPath":
+            return _FakeExtendedPath(self._raw.rsplit("\\", 1)[0])
+
+        def resolve(self) -> "_FakeExtendedPath":
+            return self
+
+        def __truediv__(self, other: str) -> "_FakeExtendedPath":
+            return _FakeExtendedPath(f"{self._raw}\\{other}")
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_file(self) -> bool:
+            return True
+
+        def __str__(self) -> str:
+            return self._raw
+
+    captured: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        captured.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(adapter.os, "name", "nt")
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(adapter, "__file__", r"\\?\D:\a\_temp\ce-root\versions\slot\installer_instance_reconcile.py")
+    monkeypatch.setattr(adapter, "Path", lambda value: _FakeExtendedPath(str(value)))
+    monkeypatch.setattr(adapter.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(adapter.subprocess, "run", fake_run)
+
+    ok = adapter.reconcile_installer_instances(
+        _FakeExtendedPath(r"\\?\D:\a\_temp\ce-root\versions\slot"),
+        registry_root=_FakeExtendedPath(r"\\?\UNC\fileserver\share\registry"),
+        runtime_root=_FakeExtendedPath(r"\\?\D:\a\_temp\ce-root\apps\worktree-manager"),
+    )
+    assert ok is True
+    assert len(captured) == 1
+    command = captured[0][captured[0].index("-Command") + 1]
+    assert "\\\\?\\" not in command
+    assert r". 'D:\a\_temp\ce-root\versions\slot\installer-instance-reconcile.ps1';" in command
+    assert r"-HelperRoot 'D:\a\_temp\ce-root\versions\slot'" in command
+    assert r"-RuntimeRoot 'D:\a\_temp\ce-root\apps\worktree-manager'" in command
+    assert r"-RegistryRoot '\\fileserver\share\registry'" in command
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 extended-length dot-source")
+def test_windows_reconcile_from_extended_length_path_under_unrestricted_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter_dir = tmp_path / "slot"
+    adapter_dir.mkdir()
+    copied = adapter_dir / "installer_instance_reconcile.py"
+    shutil.copyfile(ENGINE / "installer_instance_reconcile.py", copied)
+    marker = tmp_path / "reconciled.txt"
+    (adapter_dir / "installer-instance-reconcile.ps1").write_text(
+        "function Invoke-InstallerInstanceReconcile {\n"
+        "    param([string]$HelperRoot, [string]$RuntimeRoot, [string]$RegistryRoot)\n"
+        f"    Set-Content -LiteralPath '{str(marker).replace(chr(39), chr(39) * 2)}' "
+        '-Value "$HelperRoot|$RuntimeRoot|$RegistryRoot"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    extended_adapter = Path("\\\\?\\" + str(copied.resolve()))
+    spec = importlib.util.spec_from_file_location("extended_reconcile_test", extended_adapter)
+    assert spec and spec.loader
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+
+    real_run = subprocess.run
+
+    def run_unrestricted(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        idx = argv.index("-Command")
+        patched = [*argv[:idx], "-ExecutionPolicy", "Unrestricted", *argv[idx:]]
+        return real_run(patched, **kwargs)
+
+    monkeypatch.setattr(loaded.subprocess, "run", run_unrestricted)
+    runtime_root = tmp_path / "runtime"
+    registry_root = tmp_path / "registry"
+    runtime_root.mkdir()
+    registry_root.mkdir()
+    assert loaded.reconcile_installer_instances(
+        Path("\\\\?\\" + str(adapter_dir.resolve())),
+        registry_root=Path("\\\\?\\" + str(registry_root.resolve())),
+        runtime_root=Path("\\\\?\\" + str(runtime_root.resolve())),
+    )
+    recorded = marker.read_text(encoding="utf-8").strip().split("|")
+    assert recorded == [str(adapter_dir.resolve()), str(runtime_root.resolve()), str(registry_root.resolve())]

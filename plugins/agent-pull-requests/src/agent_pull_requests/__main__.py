@@ -337,10 +337,18 @@ def _github_merge(
 def _cmd_merge(args: argparse.Namespace) -> int:
     if args.worktrees_command is not None:
         return _cmd_native(args)
+    native_only: list[str] = []
     if getattr(args, "claimant_dir", None) is not None:
+        native_only.append("--claimant-dir")
+    if getattr(args, "consent", False):
+        native_only.append("--consent")
+    if getattr(args, "dry_run", False):
+        native_only.append("--dry-run")
+    if native_only:
+        flags = ", ".join(native_only)
         message = (
-            "--claimant-dir on merge requires --worktrees-command; "
-            "legacy GitHub merge does not use a claimant worktree"
+            f"{flags} on merge requires --worktrees-command; "
+            "legacy GitHub merge does not support native claimant, consent, or dry-run modes"
         )
         if args.json:
             print(json.dumps({"error": message, "repo": args.repo, "number": args.number}))
@@ -809,6 +817,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     merge.add_argument(
         "--delete-branch", action="store_true", help="delete the head branch after merging"
+    )
+    merge.add_argument(
+        "--consent", action="store_true",
+        help="signal merge consent or auto-complete instead of direct --now merge (native --worktrees-command only)",
+    )
+    merge.add_argument(
+        "--dry-run", action="store_true",
+        help="preview native merge or consent eligibility without mutating the PR (native --worktrees-command only)",
     )
     merge.add_argument(
         "--claimant-dir",
