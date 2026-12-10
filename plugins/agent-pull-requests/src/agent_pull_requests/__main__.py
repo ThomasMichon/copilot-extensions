@@ -844,6 +844,8 @@ def build_parser() -> argparse.ArgumentParser:
     cast(Callable[..., None], add_diff_parser)(
         subparsers, repo_type=_validate_repo_slug, handler=_cmd_native,
     )
+    from .native_associations import add_parser as add_associations_parser
+    add_associations_parser(subparsers, handler=_cmd_native)
 
     watch = subparsers.add_parser(
         "watch", help="non-blocking subscription against the shared watch daemon"
