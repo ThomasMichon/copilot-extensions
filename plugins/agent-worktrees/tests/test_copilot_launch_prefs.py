@@ -169,3 +169,33 @@ def test_resume_leaves_model_and_effort_to_the_conversation(tmp_path: Path, monk
     assert prefs.resolve_launch_pref_flags(
         ["--model=fusion", "--fusion-tier=max", "--context=default"], resuming=True,
     ) == []
+
+
+@pytest.mark.parametrize("model", ["gemini-4-neon", "claude-sonnet-5", "gpt-6.1-sol"])
+def test_fusion_tier_is_omitted_when_settings_model_is_non_fusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str,
+) -> None:
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": model, "effortLevel": "high", "fusionTier": "fusion-high", "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags([]) == [
+        "--model", model, "--reasoning-effort", "high", "--context", "long_context",
+    ]
+
+
+def test_fusion_tier_is_omitted_when_caller_or_seed_overrides_to_non_fusion_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.session_model_state import SessionModelSelection
+
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags(["--model", "claude-sonnet-5"]) == [
+        "--reasoning-effort", "medium", "--context", "long_context",
+    ]
+    assert prefs.resolve_launch_pref_flags(
+        [], persisted_selection=SessionModelSelection(model="gemini-4-neon"),
+    ) == ["--model", "gemini-4-neon", "--reasoning-effort", "medium", "--context", "long_context"]

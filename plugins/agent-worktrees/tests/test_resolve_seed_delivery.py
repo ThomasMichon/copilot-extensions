@@ -182,7 +182,7 @@ def test_json_resume_selects_model_policy_before_building_the_native_command(
     home = tmp_path / "home"
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text(json.dumps({
-        "model": "gpt-6.1-sol", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
+        "model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
     }), encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert resolve_cli.cmd_resolve(_args(

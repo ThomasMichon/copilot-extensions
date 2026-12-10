@@ -1,0 +1,9 @@
+{
+  "comment": "Omit --fusion-tier on fresh launch when effective model is non-Fusion",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
