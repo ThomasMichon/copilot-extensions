@@ -306,6 +306,8 @@ def _read_import_state(
     origin_phase = origin.get("phase")
     if origin_phase not in ("prepared", "sealed-legacy"):
         raise PermissionError("watch import origin phase is invalid")
+    if origin_phase == "sealed-legacy" and "seal" not in origin:
+        raise PermissionError("watch import sealed origin is missing its seal evidence")
     _validate_record(
         {key: value for key, value in origin.items() if key != "seal"},
         origin["binding"],

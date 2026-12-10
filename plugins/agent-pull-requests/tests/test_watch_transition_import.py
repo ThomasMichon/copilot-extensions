@@ -653,3 +653,33 @@ def test_empty_unprotected_isolated_dir_recovers_while_nonempty_unprotected_refu
         assert paths.isolated_subscriptions.is_file()
     finally:
         owner.close(timeout=3)
+
+
+def test_sealed_origin_requires_seal_while_prepared_origin_may_omit_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    journal, _ = _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=b"[]\n")
+
+    # Malformed sealed-legacy origin missing its seal must refuse before acquisition.
+    bad_origin = {key: val for key, val in journal["origin"].items() if key != "seal"}
+    write_private(paths.journal, {**journal, "origin": bad_origin}, create_parent=False)
+    blocked = _writer(tmp_path)
+    try:
+        with pytest.raises(PermissionError, match="missing its seal"):
+            blocked.import_sealed_state_transition(timeout=3)
+        assert not blocked.writer_held
+        assert not paths.isolated_subscriptions.parent.exists()
+    finally:
+        blocked.close(timeout=3)
+
+    # Prepared origin without a seal remains valid when outer seal is installed.
+    prepared_origin = {**bad_origin, "phase": "prepared"}
+    write_private(paths.journal, {**journal, "origin": prepared_origin}, create_parent=False)
+    owner = _writer(tmp_path)
+    try:
+        active = owner.import_sealed_state_transition(timeout=3)
+        assert active["phase"] == "active"
+        assert active["origin"] == prepared_origin
+    finally:
+        owner.close(timeout=3)

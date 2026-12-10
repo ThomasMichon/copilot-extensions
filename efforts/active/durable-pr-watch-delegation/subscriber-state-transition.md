@@ -667,7 +667,7 @@ isolated state refuses without falling back to `watch-subscriptions.json` or
 removing the barrier. Ordinary CLI/startup entry, authority selection, read
 readiness, callback effects and map/cwd writes remain unchanged and fenced.
 Actor-free and native-POSIX controls pass in `test_watch_transition_import.py`
-(34 cases); native Windows import execution, actual kernel-boot crossing,
+(35 cases); native Windows import execution, actual kernel-boot crossing,
 ordinary authority selection and governed entry remain open gates.
 
 The contained Windows historical-source packet merged in #13681 exercises both
