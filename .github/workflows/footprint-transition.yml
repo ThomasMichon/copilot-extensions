@@ -98,6 +98,7 @@ jobs:
         if: steps.enabled.outputs.run == 'true'
         with:
           version: "0.13.7"
+          enable-cache: true
       - name: Install harness tooling
         if: steps.enabled.outputs.run == 'true'
         run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml

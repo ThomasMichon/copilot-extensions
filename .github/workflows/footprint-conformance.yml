@@ -54,9 +54,11 @@ permissions:
 
 jobs:
   select:
-    name: Select applications
+    name: Select applications and self-test
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
     outputs:
       sha: ${{ steps.source.outputs.sha }}
       mode: ${{ steps.source.outputs.mode }}
@@ -85,6 +87,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+          enable-cache: true
+      - name: Install test tooling
+        run: python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" packaging pyyaml
+      - name: Guard, selection and verdict logic
+        run: python -m pytest -q tools/test_footprint_conformance.py tools/test_footprint_transition.py
       - id: select
         name: Map changes or inputs to applications
         env:
@@ -109,30 +121,6 @@ jobs:
             cat "$RUNNER_TEMP/selection.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-  self-test:
-    name: Harness self-test
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version-file: .python-version
-      - name: Pin uv to .python-version
-        uses: ./.github/actions/pin-uv-python
-      - uses: astral-sh/setup-uv@v9.0.0
-        with:
-          version: "0.13.7"
-      - name: Install test tooling
-        run: python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" packaging pyyaml
-      - name: Guard, selection and verdict logic
-        run: python -m pytest -q tools/test_footprint_conformance.py tools/test_footprint_transition.py
 
   conformance-windows:
     name: Conformance (Windows) - ${{ matrix.shard }}
@@ -166,6 +154,7 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.13.7"
+          enable-cache: true
       - name: Install harness tooling
         run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml
       # A step runs inside a system unit, so a Linux resident starts in its own

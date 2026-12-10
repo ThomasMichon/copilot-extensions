@@ -23,11 +23,8 @@ on:
       - tools/artifact_release_discovery.py
       - tools/bootstrap_manager_release.py
       - tools/seasoned_uv.py
-      - worktree-manager/src/worktree_manager/application_footprints.py
-      - worktree-manager/src/worktree_manager/application_install_phase.py
       - worktree-manager/src/worktree_manager/bootstrap_harness.py
       - worktree-manager/src/worktree_manager/bootstrap_pairing.py
-      - worktree-manager/src/worktree_manager/harness_onboarding.py
       - worktree-manager/src/worktree_manager/onboarding_failure.py
       - worktree-manager/src/worktree_manager/registered_suite.py
       - worktree-manager/src/worktree_manager/runtime_source_repository.py
@@ -61,6 +58,7 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+          enable-cache: true
       - name: Record exact qualification source
         run: >-
           python -c "import os,subprocess; actual=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(); assert actual == os.environ['QUALIFICATION_SHA']; print('source='+actual)"
