@@ -18,7 +18,9 @@ import uuid
 from . import application_footprints, promoted_footprint, runtime_identity
 from .runtime_source import SourceAcquisitionError, acquire
 from .runtime_source_config import RuntimeSource
-from .runtime_source_prepare import prepare_footprint, prepare_local_footprint, preparer
+from .runtime_source_prepare import (
+    lease_local_footprint, prepare_footprint, prepare_local_footprint, preparer,
+)
 
 if TYPE_CHECKING:
     from .self_install import SelfUpdateResult
@@ -97,10 +99,14 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                 local_folder, metadata = override
                 expected_commit = metadata["manifest"]["source_commit"]
                 expected_tree = metadata["manifest"]["source_tree"]
-                footprint = prepare_local_footprint(
-                    preparer(), local_folder, output,
-                    commit=expected_commit, deadline=deadline,
-                )
+                tool = preparer()
+                with lease_local_footprint(
+                    tool, local_folder, metadata, deadline=deadline,
+                ) as leased_target:
+                    footprint = prepare_local_footprint(
+                        tool, leased_target, output,
+                        commit=expected_commit, deadline=deadline,
+                    )
             else:
                 if override is not None:
                     folder, metadata = override

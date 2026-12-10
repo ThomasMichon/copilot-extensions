@@ -148,7 +148,9 @@ class RealFootprints:
         from .runtime_application_update import _acquisition_root, _selection
         from .runtime_source import acquire
         from .runtime_source_config import RuntimeSource
-        from .runtime_source_prepare import prepare_footprint, prepare_local_footprint, preparer
+        from .runtime_source_prepare import (
+            lease_local_footprint, prepare_footprint, prepare_local_footprint, preparer,
+        )
 
         output.parent.mkdir(parents=True, exist_ok=True)
         override = promoted_footprint.resolve_promoted_footprint_override(
@@ -156,11 +158,13 @@ class RealFootprints:
         )
         if override is not None and override[1]["kind"] == "local-promotion":
             folder, metadata = override
-            return prepare_local_footprint(
-                preparer(), folder, output,
-                commit=metadata["manifest"]["source_commit"], deadline=deadline,
-                applications=footprint_applications(home),
-            )
+            tool = preparer()
+            with lease_local_footprint(tool, folder, metadata, deadline=deadline) as leased_target:
+                return prepare_local_footprint(
+                    tool, leased_target, output,
+                    commit=metadata["manifest"]["source_commit"], deadline=deadline,
+                    applications=footprint_applications(home),
+                )
         if override is not None:
             folder, metadata = override
             selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])

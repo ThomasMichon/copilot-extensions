@@ -946,13 +946,97 @@ def test_application_update_local_promoted_override_uses_local_wheels_only(
         assert result.reason is not None and "raw source footprint" in result.reason
         assert local_calls == []
     else:
-        assert local_calls == [(local_dir, commit)]
+        assert local_calls == [(local_dir / "generations" / "gen-001", commit)]
         assert result.version == "2"
         if mode == "repeat-env":
             assert result.action == "already-current"
         else:
             assert result.action == "updated"
         assert (root / "current-version").read_text() == (previous if mode == "dry-run" else "2")
+
+
+def test_application_update_pins_selected_generation_when_selector_advances_before_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite"
+    root = suite_root / "apps" / "worktree-manager"
+    selected = root / "versions" / "1"
+    selected.mkdir(parents=True)
+    (selected / "application.json").write_text("{}")
+    (root / "current-version").write_text("1")
+    source_config.set_source(repo=str(tmp_path / "upstream"), ref="main", root=root)
+
+    commit_a, tree_a = "a" * 40, "b" * 40
+    commit_b, tree_b = "c" * 40, "d" * 40
+    local_dir = tmp_path / "local-promoted"
+    gen_a = local_dir / "generations" / "gen-a"
+    (gen_a / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen_a / "wheels").mkdir(parents=True)
+    gen_a_manifest = {
+        "schema": "copilot-extensions.promoted-footprint", "version": 1, "kind": "local-promotion",
+        "source_commit": commit_a, "source_tree": tree_a, "apps": ["worktree-manager"],
+        "wheels_dir": "wheels",
+    }
+    (gen_a / "promoted-footprint.json").write_text(json.dumps(gen_a_manifest), encoding="utf-8")
+    (local_dir / "promoted-footprint.json").write_text(
+        json.dumps({**gen_a_manifest, "generation_dir": "generations/gen-a", "wheels_dir": "generations/gen-a/wheels"}),
+        encoding="utf-8",
+    )
+    (suite_root / promoted_footprint.OVERRIDE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": promoted_footprint.OVERRIDE_SCHEMA,
+            "version": promoted_footprint.OVERRIDE_VERSION,
+            "path": str(local_dir),
+        }),
+        encoding="utf-8",
+    )
+
+    real_tools = Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.setattr(update, "preparer", lambda: real_tools / "prepare_runtime_source.py")
+
+    orig_resolve = promoted_footprint.resolve_promoted_footprint_override
+
+    def resolve_then_advance(*args: Any, **kwargs: Any) -> tuple[Path, dict[str, Any]] | None:
+        resolved = orig_resolve(*args, **kwargs)
+        # Advance the root selector to gen-b AFTER override resolution and BEFORE lease acquisition.
+        gen_b = local_dir / "generations" / "gen-b"
+        (gen_b / "apps" / "worktree-manager").mkdir(parents=True)
+        (gen_b / "wheels").mkdir(parents=True)
+        gen_b_manifest = {**gen_a_manifest, "source_commit": commit_b, "source_tree": tree_b}
+        (gen_b / "promoted-footprint.json").write_text(json.dumps(gen_b_manifest), encoding="utf-8")
+        (local_dir / "promoted-footprint.json").write_text(
+            json.dumps({**gen_b_manifest, "generation_dir": "generations/gen-b", "wheels_dir": "generations/gen-b/wheels"}),
+            encoding="utf-8",
+        )
+        return resolved
+
+    monkeypatch.setattr(promoted_footprint, "resolve_promoted_footprint_override", resolve_then_advance)
+    seen_targets: list[tuple[Path, str]] = []
+
+    def fake_prepare_local(
+        _tool: Path, folder: Path, _out: Path, *, commit: str, deadline: float,
+        environment: dict[str, str] | None = None, applications: tuple[str, ...] = (),
+    ) -> Path:
+        seen_targets.append((folder, commit))
+        return tmp_path / "fp-a"
+
+    def fake_plan(footprint: Path, apps_root: Path, **options: Any) -> tuple[footprints.Application, ...]:
+        declaration = json.dumps({"construction": {"identity": {"runtime_source": {
+            "source_commit": commit_a, "source_tree": tree_a,
+        }}}}).encode()
+        return (footprints.Application(
+            "worktree-manager", "2", footprint / "apps" / "worktree-manager",
+            root.parent / "worktree-manager", "WORKTREE_MANAGER_ROOT", declaration, (),
+        ),)
+
+    monkeypatch.setattr(update, "prepare_local_footprint", fake_prepare_local)
+    monkeypatch.setattr(footprints, "plan", fake_plan)
+    monkeypatch.setattr(footprints, "select_generation", lambda app, current, **options: app)
+    monkeypatch.setattr(footprints, "install", lambda apps, **options: (root / "current-version").write_text("2"))
+
+    result = self_install.self_update(root=root, dry_run=False)
+    assert result.action == "updated"
+    assert seen_targets == [(gen_a, commit_a)]
 
 
 def test_real_footprints_produce_routes_local_promoted_override_to_local_preparer(
@@ -1007,7 +1091,7 @@ def test_real_footprints_produce_routes_local_promoted_override_to_local_prepare
     out = tmp_path / "out" / "stage"
     result = receivers.RealFootprints().produce(home, out, time.monotonic() + 60)
     assert result == out / "footprint"
-    assert seen == [(local_dir, commit, ("worktree-manager", "agent-worktrees"))]
+    assert seen == [(local_dir / "generations" / "gen-001", commit, ("worktree-manager", "agent-worktrees"))]
 
     # Preflight on a host without git admits a valid local-promotion override.
     monkeypatch.setattr(

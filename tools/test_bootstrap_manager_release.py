@@ -575,3 +575,24 @@ def test_local_promoted_footprint_translates_standalone_service_app_names(
     )
     assert prepared_components == [("worktree-manager", ()), ("chat-service", ("service",))]
 
+
+def test_direct_generation_lease_blocks_concurrent_pruning(tmp_path: Path) -> None:
+    import _local_promoted_footprint_fs as local_fs
+
+    commit = "7" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-promoted", commit=commit, gen_id="gen-a")
+    (folder / "generations" / ".gen-a.retired").write_text("0.0\n", encoding="utf-8")
+
+    with release.lease_local_generation(gen, deadline=time.monotonic() + 60, expected_commit=commit) as (
+        leased_root, manifest,
+    ):
+        assert leased_root == gen
+        assert manifest["source_commit"] == commit
+        # Concurrent pruning with expired retention cannot delete the leased direct generation.
+        local_fs.prune_inactive_entries(folder, active_generation="gen-other", retain_retired_seconds=0.0)
+        assert gen.is_dir()
+
+    # After the lease is released, pruning removes the expired generation.
+    local_fs.prune_inactive_entries(folder, active_generation="gen-other", retain_retired_seconds=0.0)
+    assert not gen.exists()
+

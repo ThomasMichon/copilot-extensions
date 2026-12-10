@@ -66,6 +66,25 @@ def lease_local_generation(
             )
         generation_dir = manifest.get("generation_dir")
         if generation_dir is None:
+            if folder.parent.name == _local_fs.GENERATIONS_DIR:
+                owner_root = folder.parent.parent
+                if (
+                    os.path.lexists(owner_root / _local_fs.MANIFEST_NAME)
+                    or os.path.lexists(owner_root / _local_fs.OWNER_MARKER_NAME)
+                ):
+                    direct_rel = f"{_local_fs.GENERATIONS_DIR}/{folder.name}"
+                    with _local_fs.hold_generation_lease(owner_root, direct_rel, deadline=deadline) as gen_root:
+                        gen_validated = pf.validate_promoted_directory(gen_root, deadline=deadline)
+                        if gen_validated.get("kind") != "local-promotion":
+                            raise ValueError("Selected local promotion generation has unexpected manifest kind")
+                        gen_manifest = gen_validated["manifest"]
+                        if expected_commit is not None and gen_manifest["source_commit"] != expected_commit:
+                            raise ValueError(
+                                f"Local promoted footprint commit {gen_manifest['source_commit'][:12]} "
+                                f"differs from requested {expected_commit[:12]}"
+                            )
+                        yield gen_root, gen_manifest
+                        return
             yield folder, manifest
             return
         try:

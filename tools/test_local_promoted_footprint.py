@@ -464,6 +464,45 @@ def test_promote_local_rebuilds_when_closure_project_and_artifacts_deleted(
     assert (new_gen / "wheels" / "beta-app" / "beta_app-0.1.0-py3-none-any.whl").is_file()
 
 
+def test_promote_local_rebuilds_when_marketplace_metadata_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, _dev_commit = _make_repo(tmp_path)
+    (repo / ".github" / "plugin").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+        encoding="utf-8",
+    )
+    (repo / "plugins" / "efforts").mkdir(parents=True, exist_ok=True)
+    (repo / "plugins" / "efforts" / "plugin.json").write_text(
+        json.dumps({"name": "efforts", "runtimeScope": "none"}), encoding="utf-8",
+    )
+    dev_commit = _commit(repo, "Add marketplace and payload-only plugin manifest")
+
+    calls: list[str] = []
+    _install_fake_pipeline(monkeypatch, calls=calls)
+    output = tmp_path / "promoted"
+
+    first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
+    first_gen = output / first["manifest"]["generation_dir"]
+    assert (first_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
+
+    # Complete marketplace passes reuse validation.
+    unchanged = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert unchanged["action"] == "unchanged"
+
+    # Removing an exported payload-only plugin manifest invalidates reuse and publishes a NEW generation
+    # without mutating the old generation in place.
+    (first_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").unlink()
+    rebuilt = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert rebuilt["action"] == "promoted"
+    assert rebuilt["manifest"]["generation_dir"] != first["manifest"]["generation_dir"]
+    second_gen = output / rebuilt["manifest"]["generation_dir"]
+    assert (second_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
+    assert not (first_gen / "marketplace" / "plugins" / "efforts" / "plugin.json").exists()
+
+
 def test_promote_local_reader_lease_blocks_pruning_even_with_zero_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

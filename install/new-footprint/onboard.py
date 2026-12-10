@@ -102,7 +102,7 @@ def main() -> None:
     if override is not None:
         folder, metadata = override
         if metadata["kind"] == "local-promotion":
-            local_promoted_folder = folder
+            local_promoted_folder = promoted_footprint.promoted_generation_root(folder, metadata)
             commit = metadata["manifest"]["source_commit"]
             print(f"Selected local promoted footprint {folder} at {commit}", flush=True)
         else:
@@ -136,7 +136,7 @@ def main() -> None:
                         f"Registered local promoted-footprint folder {folder} is at "
                         f"{metadata['manifest']['source_commit'][:12]}, not requested reference {requested!r}"
                     )
-                local_promoted_folder = folder
+                local_promoted_folder = promoted_footprint.promoted_generation_root(folder, metadata)
                 commit = metadata["manifest"]["source_commit"]
                 print(f"Selected local promoted footprint {folder} at {commit}", flush=True)
             else:

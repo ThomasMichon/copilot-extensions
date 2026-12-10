@@ -311,3 +311,48 @@ def test_self_install_participant_applies_toolchain_before_candidate(
     assert calls == ([] if conflict else ["candidate"])
     if conflict:
         assert not pip.exists() and not uv.exists()
+
+
+@pytest.mark.parametrize("capability", [
+    None, {}, {"schema": "wrong", "version": 1},
+    {"schema": "copilot-extensions.promoted-footprint-request-context", "version": True},
+])
+def test_promoted_footprint_handoff_refuses_downlevel_engine_before_effect(
+    monkeypatch: pytest.MonkeyPatch, capability: Any,
+) -> None:
+    from worktree_manager.engine_toolchain_context import require_context
+
+    monkeypatch.setattr(
+        engine_client, "run_json",
+        lambda *_a, **_k: {"promoted_footprint_request_context": capability},
+    )
+    with pytest.raises(engine_client.EngineError, match="lacks promoted-footprint request context v1"):
+        require_context(
+            None, ["update", "--no-manager"], ["selected-engine"],
+            {"COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT": "/local/promoted"},
+        )
+
+
+def test_queued_manager_to_worktrees_round_trip_preserves_promoted_footprint_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    worktrees_src = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "src"
+    monkeypatch.syspath_prepend(str(worktrees_src))
+    worktrees_boundary = importlib.import_module("agent_worktrees.update_driver_cli")
+
+    for key in update_driver_cli._SUPPORTED_CONTEXT_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    override_path = str(tmp_path / "promoted-local")
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", override_path)
+
+    captured = update_driver_cli.request_context()
+    assert captured["COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"] == override_path
+
+    # Worktrees receiver accepts Manager's queued context without raising unsupported-context.
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    with worktrees_boundary._execution_context(captured):
+        assert os.environ["COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"] == override_path
+    assert "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT" not in os.environ

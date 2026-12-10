@@ -370,9 +370,10 @@ def _verify_generation_contents(
 
 
 def _existing_matches(
-    output: Path, *, source_commit: str, source_tree: str, main_seed: str,
+    output: Path, *, repository: Path, source_commit: str, source_tree: str, main_seed: str,
     selected_apps: tuple[str, ...], closure_components: tuple[str, ...],
     expected_project_keys: frozenset[str],
+    expected_marketplace_paths: list[str],
     source_policy: str, min_age_days: int | None, deadline: float,
 ) -> dict[str, Any] | None:
     if not os.path.lexists(output):
@@ -414,6 +415,9 @@ def _existing_matches(
             source_commit=source_commit,
             source_tree=source_tree,
             deadline=deadline,
+        )
+        _verify_marketplace_metadata(
+            gen_root, repository, source_commit, expected_marketplace_paths, deadline=deadline,
         )
     except (OSError, ValueError, LocalPromotionError, validator.PromotedFootprintError):
         preparation._remaining(deadline)
@@ -460,10 +464,10 @@ def _copy_published_apps(
         shutil.copytree(emitted, apps_root / app, symlinks=False)
 
 
-def _copy_marketplace_metadata(
-    repository: Path, commit: str, staged: Path, *, deadline: float,
-) -> None:
-    """Export marketplace and plugin manifests from ``commit`` for offline roster planning."""
+def _marketplace_manifest_paths(
+    repository: Path, commit: str, *, deadline: float,
+) -> list[str]:
+    """Return all marketplace and plugin manifest paths declared in ``commit``."""
     listed = preparation._git(repository, "ls-tree", "-r", "--name-only", commit, deadline=deadline)
     candidates = [
         path for path in listed.splitlines()
@@ -484,10 +488,47 @@ def _copy_marketplace_metadata(
         )
     ]
     if not any(path.endswith("/marketplace.json") for path in candidates):
+        return []
+    return sorted(candidates)
+
+
+def _verify_marketplace_metadata(
+    gen_root: Path, repository: Path, commit: str, expected_paths: list[str], *, deadline: float,
+) -> None:
+    """Verify ``gen_root/marketplace`` contains every committed marketplace/plugin manifest."""
+    if not expected_paths:
+        return
+    market_root = gen_root / "marketplace"
+    _fs.ordinary(market_root)
+    if not market_root.is_dir():
+        raise LocalPromotionError(f"Promoted generation is missing marketplace directory: {market_root}")
+    _fs.ordinary_tree(market_root, deadline=deadline)
+    actual_files = sorted(
+        path.relative_to(market_root).as_posix()
+        for path in market_root.rglob("*")
+        if path.is_file()
+    )
+    if actual_files != expected_paths:
+        raise LocalPromotionError(
+            "Promoted generation marketplace manifests differ from commit inventory"
+        )
+    for relative in expected_paths:
+        preparation._remaining(deadline)
+        expected_text = preparation._git(repository, "show", f"{commit}:{relative}", deadline=deadline)
+        dest = _fs.relative_member(market_root, relative, label=f"marketplace {relative}")
+        if dest.read_text(encoding="utf-8") != expected_text:
+            raise LocalPromotionError(f"Promoted generation marketplace file differs: {relative}")
+
+
+def _copy_marketplace_metadata(
+    repository: Path, commit: str, staged: Path, expected_paths: list[str], *, deadline: float,
+) -> None:
+    """Export marketplace and plugin manifests from ``commit`` for offline roster planning."""
+    if not expected_paths:
         return
     market_root = staged / "marketplace"
     market_root.mkdir(mode=0o700)
-    for relative in candidates:
+    for relative in expected_paths:
         preparation._remaining(deadline)
         text = preparation._git(repository, "show", f"{commit}:{relative}", deadline=deadline)
         destination = _fs.relative_member(market_root, relative, label=f"marketplace {relative}")
@@ -591,6 +632,9 @@ def promote_local(
     expected_project_keys = frozenset(
         _project_key_for_component(component) for component in closure_components
     )
+    expected_marketplace_paths = _marketplace_manifest_paths(
+        repository, resolved_commit, deadline=effective_deadline,
+    )
 
     lock_path = target.parent / f".{target.name}.promote.lock"
     with _fs.promotion_lock(lock_path, deadline=effective_deadline):
@@ -598,12 +642,14 @@ def promote_local(
         if not force:
             existing = _existing_matches(
                 target,
+                repository=repository,
                 source_commit=resolved_commit,
                 source_tree=source_tree,
                 main_seed=resolved_main_seed,
                 selected_apps=selected_apps,
                 closure_components=closure_components,
                 expected_project_keys=expected_project_keys,
+                expected_marketplace_paths=expected_marketplace_paths,
                 source_policy=source_policy,
                 min_age_days=min_age_days,
                 deadline=effective_deadline,
@@ -660,7 +706,8 @@ def promote_local(
                 source_tree=source_tree, deadline=effective_deadline,
             )
             _copy_marketplace_metadata(
-                repository, resolved_commit, staged, deadline=effective_deadline,
+                repository, resolved_commit, staged, expected_marketplace_paths,
+                deadline=effective_deadline,
             )
 
             gen_applications: dict[str, dict[str, str]] = {}
