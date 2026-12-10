@@ -376,6 +376,229 @@ def test_e10_side_launcher_resolves_legacy_dispatch_runtime_gate(home: Path) -> 
         assert "gate-ok:_stop-coordinator" in completed.stdout
 
 
+def test_e13_side_environment_populates_payload_root_from_launcher_or_installed_plugin(
+    home: Path,
+) -> None:
+    """E13: side_environment populates <PREFIX>_PAYLOAD_ROOT for legacy bin/runtime-gate."""
+    # 1. Extracted from global PowerShell front-door launcher (including doubled apostrophe).
+    launcher_payload = home / "o'brien payloads" / "agent-dispatch"
+    ps1_escaped = str(launcher_payload).replace("'", "''")
+    write(launcher_payload / "plugin.json", '{"name":"agent-dispatch"}\n')
+    write(
+        home / ".local" / "bin" / "agent-dispatch.ps1",
+        "$env:PYTHONUTF8 = '1'\n"
+        "$env:AGENT_DISPATCH_COMMAND_MODULE = 'agent_dispatch'\n"
+        f"$env:AGENT_DISPATCH_PAYLOAD_ROOT = '{ps1_escaped}'\n"
+        "& (Join-Path 'C:\\Users\\x\\.agent-dispatch' 'bin\\runtime-gate.ps1') @args\n",
+    )
+    env_dispatch = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=True,
+    )
+    assert env_dispatch["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(launcher_payload)
+
+    # 2. Extracted from POSIX launcher with Bash %q backslash-escaped spaces for agent-vault.
+    vault_payload = home / "payload tree" / "agent-vault"
+    write(vault_payload / "plugin.json", '{"name":"agent-vault"}\n')
+    posix_escaped = vault_payload.as_posix().replace(" ", r"\ ")
+    write(
+        home / ".local" / "bin" / "agent-vault",
+        f"#!/bin/sh\nexport AGENT_VAULT_PAYLOAD_ROOT={posix_escaped}\n"
+        'exec bash "$AGENT_VAULT_PAYLOAD_ROOT/scripts/runtime-gate.sh" "$@"\n',
+    )
+    env_vault = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-vault", "legacy", pin_root=True,
+    )
+    assert Path(env_vault["AGENT_VAULT_PAYLOAD_ROOT"]) == vault_payload
+
+    # 2b. Bash %q escaped semicolon and trailing command delimiter on the same line.
+    semi_payload = home / "payload;semi tree" / "agent-vault"
+    semi_payload.mkdir(parents=True)
+    semi_escaped = semi_payload.as_posix().replace(" ", r"\ ").replace(";", r"\;")
+    write(
+        home / ".local" / "bin" / "agent-vault",
+        f"#!/bin/sh\nexport AGENT_VAULT_PAYLOAD_ROOT={semi_escaped}; exec /bin/true\n",
+    )
+    env_semi = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-vault", "legacy", pin_root=True,
+    )
+    assert Path(env_semi["AGENT_VAULT_PAYLOAD_ROOT"]) == semi_payload
+
+    # 2c. Bash C-locale ANSI-C $'...' octal-escaped non-ASCII path (LC_ALL=C printf '%q').
+    unicode_payload = home / "payload-été" / "agent-vault"
+    unicode_payload.mkdir(parents=True)
+    ansi_c_path = unicode_payload.as_posix().replace("é", r"\303\251")
+    write(
+        home / ".local" / "bin" / "agent-vault",
+        f"#!/bin/sh\nexport AGENT_VAULT_PAYLOAD_ROOT=$'{ansi_c_path}'\n",
+    )
+    env_ansi = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-vault", "legacy", pin_root=True,
+    )
+    assert Path(env_ansi["AGENT_VAULT_PAYLOAD_ROOT"]) == unicode_payload
+
+    # 3. Fallback to ~/.copilot/installed-plugins/copilot-extensions/<app> when no launcher/payload-dir.
+    installed_payload = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-bridge"
+    write(installed_payload / "plugin.json", '{"name":"agent-bridge"}\n')
+    env_bridge = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-bridge", "legacy", pin_root=True,
+    )
+    assert env_bridge["AGENT_BRIDGE_PAYLOAD_ROOT"] == str(installed_payload)
+
+    # 4. payload-dir with snapshot-provenance.json wins over launcher and installed-plugins.
+    snapshot_payload = home / ".agent-dispatch" / "snapshots" / "0.5.3"
+    write(snapshot_payload / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-dispatch" / "payload-dir", f"{snapshot_payload}\n")
+    env_snap = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=True,
+    )
+    assert env_snap["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(snapshot_payload)
+
+
+def test_e13_dispatch_runtime_gate_ps1_handles_empty_payload_root(tmp_path: Path) -> None:
+    """E13: invoking legacy bin/runtime-gate.ps1 with empty PAYLOAD_ROOT does not crash Join-Path."""
+    import shutil
+
+    pwsh = shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    real_gate = repo_root / "plugins" / "agent-dispatch" / "scripts" / "runtime-gate.ps1"
+    assert real_gate.is_file()
+
+    legacy_root = tmp_path / ".agent-dispatch"
+    bin_dir = legacy_root / "bin"
+    bin_dir.mkdir(parents=True)
+    gate = bin_dir / "runtime-gate.ps1"
+    shutil.copy2(real_gate, gate)
+
+    write(
+        bin_dir / "installation-context" / "installation-context.ps1",
+        f"""param([string]$Action, [string]$PayloadRoot, [string]$PluginId, [string]$LegacyRoot)
+@{{
+    status = 'ready'
+    actualMode = 'legacy'
+    desiredMode = 'legacy'
+    installGeneration = 'g1'
+    legacy = @{{ root = '{legacy_root}' }}
+}} | ConvertTo-Json -Compress
+exit 0
+""",
+    )
+    write(
+        bin_dir / "resolve-runtime.ps1",
+        f"# Trace contract: normal/read-only/ready-v1\n$AgentRtPy = '{sys.executable}'\n",
+    )
+    write(
+        bin_dir / "_bootstrap_python" / "bootstrap-uv.ps1",
+        """function Resolve-UvRuntimePython {
+    param([string]$ExpectedPython, [scriptblock]$InvokeCaptured)
+    return [pscustomobject]@{ Status = 'selected'; Python = $ExpectedPython }
+}
+""",
+    )
+    write(bin_dir / "_bootstrap_python" / "bootstrap-capture.ps1", "# stub\n")
+    write(bin_dir / "_bootstrap_python" / "versioned_runtime_native.ps1", "# stub\n")
+
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.upper().startswith("AGENT_DISPATCH_")
+        and k.upper() != "COPILOT_EXTENSIONS_CONTEXT"
+    }
+    env["USERPROFILE"] = str(tmp_path)
+    env["HOME"] = str(tmp_path)
+    completed = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(gate), "--help"],
+        env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    combined = (completed.stdout or "") + "\n" + (completed.stderr or "")
+    assert "Cannot bind argument to parameter 'Path' because it is an empty string" not in combined, combined
+    assert "command evidence support unavailable; original command continues." in combined, combined
+
+
+def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: Path) -> None:
+    """E14: footprint migrate --status and --plan are excluded as migration-observer, never holders."""
+    from worktree_manager import footprint_migration_processes as processes
+
+    root = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    slot = root / "versions" / "0.10.1-dev1"
+    launcher_py = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+
+    status_poller = ProcessInfo(
+        pid=5001, parent=1,
+        exe=r"C:\Python311\python.exe",
+        cmdline=f'python.exe "{launcher_py}" -m worktree_manager footprint migrate --status',
+    )
+    plan_reader = ProcessInfo(
+        pid=5002, parent=1,
+        exe=r"C:\Python311\python.exe",
+        cmdline=f'python.exe "{launcher_py}" -m worktree_manager footprint migrate --plan --json',
+    )
+    pwsh_status = ProcessInfo(
+        pid=5003, parent=1,
+        exe=r"C:\Program Files\PowerShell\7\pwsh.exe",
+        cmdline=f'pwsh.exe -NoProfile -File "{slot / "worktree-manager.ps1"}" footprint migrate --status',
+    )
+    mutating_apply = ProcessInfo(
+        pid=5004, parent=1,
+        exe=r"C:\Python311\python.exe",
+        cmdline=f'python.exe "{launcher_py}" -m worktree_manager footprint migrate --apply',
+    )
+    wrapped_status = ProcessInfo(
+        pid=5005, parent=1,
+        exe=r"C:\Python311\python.exe",
+        cmdline=f'python.exe "{launcher_py}" -m agent_worktrees run -- worktree-manager footprint migrate --status',
+    )
+    bundled_bash_inline = ProcessInfo(
+        pid=5006, parent=1,
+        exe="/bin/bash",
+        cmdline=(
+            f"bash -lc '{slot / 'worktree-manager.sh'} footprint migrate --status; "
+            f"python {root}/writer.py'"
+        ),
+    )
+    spaced_root = home / "spaced dir" / ".copilot-extensions" / "apps" / "worktree-manager"
+    spaced_launcher = spaced_root / "versions" / "0.10.1-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    linux_raw = b"\0".join([
+        b"/usr/bin/python3",
+        str(spaced_launcher).encode("utf-8"),
+        b"-m", b"worktree_manager", b"footprint", b"migrate", b"--status",
+    ]) + b"\0"
+    linux_cmdline, linux_argv = processes.linux_command(linux_raw)
+    linux_spaced_status = ProcessInfo(
+        pid=5007, parent=1,
+        exe="/usr/bin/python3",
+        cmdline=linux_cmdline,
+        argv=linux_argv,
+    )
+    bash_errexit_plan = ProcessInfo(
+        pid=5008, parent=1,
+        exe="/bin/bash",
+        cmdline=f"bash -e {slot / 'worktree-manager.sh'} footprint migrate --plan",
+    )
+
+    result = processes.census(
+        [root, spaced_root],
+        enumerator=lambda: [
+            status_poller, plan_reader, pwsh_status,
+            mutating_apply, wrapped_status, bundled_bash_inline,
+            linux_spaced_status, bash_errexit_plan,
+        ],
+        self_pid=9999,
+    )
+    excluded_reasons = {proc.pid: reason for reason, proc in result.excluded}
+    holder_pids = {proc.pid for proc in result.holders}
+    assert excluded_reasons[5001] == "migration-observer"
+    assert excluded_reasons[5002] == "migration-observer"
+    assert excluded_reasons[5003] == "migration-observer"
+    assert excluded_reasons[5007] == "migration-observer"
+    assert excluded_reasons[5008] == "migration-observer"
+    assert 5004 in holder_pids
+    assert 5005 in holder_pids
+    assert 5006 in holder_pids
+
+
 def test_e12_rollback_plan_refuses_when_incoming_service_is_already_running(home: Path) -> None:
     """E12: an already-running legacy Dispatch coordinator blocks rollback before copy_back()."""
     dispatch_profile(home)

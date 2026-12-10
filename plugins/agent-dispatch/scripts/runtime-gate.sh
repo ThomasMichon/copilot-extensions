@@ -203,7 +203,7 @@ run_runtime() {
         exec "$AGENT_RT_PY" -I -B -X utf8 "$PAYLOAD_ROOT/scripts/versioned_runtime_probe.py" --plugin agent-dispatch --module "$MODULE" -- "$@"
     fi
     local evidence_scripts="$SCRIPT_DIR"
-    if [[ "$GLOBAL" == 1 ]]; then evidence_scripts="$PAYLOAD_ROOT/scripts"; fi
+    if [[ "$GLOBAL" == 1 && -n "${PAYLOAD_ROOT:-}" ]]; then evidence_scripts="$PAYLOAD_ROOT/scripts"; fi
     if [[ -f "$evidence_scripts/command-errors.pyz" ]]; then
         launch_runtime "$AGENT_RT_PY" "$evidence_scripts/command-errors.pyz" run agent-dispatch agent-dispatch-runtime "$MODULE" -- "$@"
     fi

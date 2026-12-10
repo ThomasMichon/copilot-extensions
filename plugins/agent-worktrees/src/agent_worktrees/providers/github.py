@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable
-from urllib.parse import urlparse
-from urllib.parse import quote
+from typing import Any
+from urllib.parse import quote, urlparse
 
-from ..pr_contract import Comment, CommentThread, PRDiff, PRSnapshot, Review, ReviewNudgeResult, ThreadsResult
+from ..pr_bar import Snapshot as BarSnapshot
+from ..pr_contract import Comment, CommentThread, PRDiff, PRSnapshot, RepoPolicy, Review, ReviewNudgeResult, ThreadsResult
 from ..pr_checks import ChecksReport
 from .base import ProviderError, PRScope, PullResult, reject_copilot_mention, run_cli
 from .pr_source import github_source, pull_payload, source_text
@@ -83,12 +84,12 @@ class GitHubProvider:
 
     name = "github"
 
-    def __init__(self, *, report_capture=None):
+    def __init__(self, *, report_capture: Any = None) -> None:
         self._report_capture = report_capture
 
-    def confirm_no_pull_by_head_v1(self, repo, head, *, api_base="", token=None) -> bool:
+    def confirm_no_pull_by_head_v1(self, repo: str, head: str, *, api_base: str = "", token: str | None = None) -> bool:
         from .github_head_absence import confirm
-        return confirm(self, repo, head, api_base=api_base, token=token)
+        return bool(confirm(self, repo, head, api_base=api_base, token=token))
 
     def authority_endpoint(self, api_base: str = "") -> str:
         configured = (api_base or "").strip()
@@ -100,8 +101,9 @@ class GitHubProvider:
                 endpoint = parsed.hostname.lower()
                 if parsed.port is not None:
                     endpoint = f"{endpoint}:{parsed.port}"
-                return endpoint
-        return (os.environ.get("GH_HOST") or "github.com").strip().lower()
+                return "github.com" if endpoint in ("api.github.com", "api.github.com:443") else endpoint
+        host = (os.environ.get("GH_HOST") or "github.com").strip().lower()
+        return "github.com" if host in ("api.github.com", "api.github.com:443") else host
 
     def _env(self, token: str | None, *, host: str = "") -> dict[str, str]:
         env: dict[str, str] = {}
@@ -130,7 +132,11 @@ class GitHubProvider:
             args.append("--draft")
         for label in scope.labels:
             args += ["--label", label]
-        proc = run_cli(args, env=self._env(token))
+        host = self.authority_endpoint(scope.api_base)
+        env = self._env(token, host=host)
+        if token and host != "github.com":
+            env["GH_ENTERPRISE_TOKEN"] = token
+        proc = run_cli(args, env=env)
         if proc.returncode != 0:
             raise ProviderError(
                 f"gh pr create failed for {scope.repo} "
@@ -146,7 +152,7 @@ class GitHubProvider:
         tail = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
         return int(tail) if tail.isdigit() else None
 
-    def get_publication_labels(self, repo, number, *, api_base="", token=None):
+    def get_publication_labels(self, repo: str, number: int, *, api_base: str = "", token: str | None = None) -> tuple[str, ...]:
         args = ["gh", "api", f"repos/{repo}/issues/{number}/labels", "--paginate", "--slurp"]
         proc = run_cli(args, env=self._env(token, host=self.authority_endpoint(api_base)))
         if proc.returncode:
@@ -160,7 +166,7 @@ class GitHubProvider:
             raise ProviderError("Malformed publication-label response")
         return tuple(item["name"] for item in data)
 
-    def add_publication_labels(self, repo, number, labels, *, api_base="", token=None):
+    def add_publication_labels(self, repo: str, number: int, labels: tuple[str, ...], *, api_base: str = "", token: str | None = None) -> None:
         args = ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels"]
         for label in labels:
             args.extend(["-f", f"labels[]={label}"])
@@ -188,6 +194,7 @@ class GitHubProvider:
         # gh reports state as OPEN | CLOSED | MERGED; "merged" is the
         # authoritative landed signal.
         state = str(data.get("state", "open")).lower() or "open"
+        source = github_source(data)
         return PullResult(
             url=str(data.get("url", "")),
             number=int(data.get("number", number)),
@@ -198,22 +205,23 @@ class GitHubProvider:
             # null or non-string identity.
             head_sha=source_text(data, "headRefOid"),
             base_ref=source_text(data, "baseRefName"),
-            **github_source(data),
+            head_ref=source["head_ref"],
+            head_url=source["head_url"],
         )
 
-    def observe_head(
-        self, repo: str, number: int, *, api_base: str = "", token: str | None = None
-    ) -> PullResult:
+    def observe_head(self, repo: str, number: int, *, api_base: str = "", token: str | None = None) -> PullResult:
         """Read the exact head and GitHub's HTTP ``Date`` in one response."""
-        from .github_observation import observe_head
-        return observe_head(self, repo, number, api_base=api_base, token=token, run=run_cli)
+        from . import github_observation
+        obs_head: Any = github_observation.observe_head
+        res: PullResult = obs_head(self, repo, number, api_base=api_base, token=token, run=run_cli)
+        return res
 
-    def observe_branch(self, repo, branch, *, api_base="", token=None):
+    def observe_branch(self, repo: str, branch: str, *, api_base: str = "", token: str | None = None) -> dict[str, str]:
         """Read an exact authoritative remote branch tip, never local Git state."""
-        from .github_observation import observe_branch
-        return observe_branch(
-            self, repo, branch, api_base=api_base, token=token, run=run_cli,
-        )
+        from . import github_observation
+        obs_branch: Any = github_observation.observe_branch
+        res: dict[str, str] = obs_branch(self, repo, branch, api_base=api_base, token=token, run=run_cli)
+        return res
 
     def publish_source_marker(
         self,
@@ -407,13 +415,14 @@ class GitHubProvider:
         self, repo: str, number: int, token: str | None, *,
         host: str = "github.com",
         credential_env: Callable[[], dict[str, str]] | None = None,
-        api_base: str = "", native_read: Callable | None = None,
+        api_base: str = "", native_read: Callable[..., Any] | None = None,
     ) -> tuple[Review, ...]:
         from .github_review_pages import read_reviews
+        invoke_cli: Any = native_read or run_cli
         return read_reviews(
             repo, number, host=host, is_transient=_gh_detail_is_transient,
             sanitized_errors=credential_env is not None,
-            invoke=lambda argv: (native_read or run_cli)(
+            invoke=lambda argv: invoke_cli(
                 github_request(argv, api_base),
                 env=credential_env() if credential_env is not None else self._env(token),
                 **({"max_stdout_bytes": 1_048_576} if credential_env is not None else {}),
@@ -430,12 +439,13 @@ class GitHubProvider:
     def _checks_report(
         self, repo: str, sha: str, token: str | None, *, host: str = "github.com",
         credential_env: Callable[[], dict[str, str]] | None = None,
-        api_base: str = "", native_read: Callable | None = None,
+        api_base: str = "", native_read: Callable[..., Any] | None = None,
     ) -> ChecksReport:
         from .github_checks import read_checks
+        invoke_cli: Any = native_read or run_cli
 
-        def read(argv):
-            proc = (native_read or run_cli)(
+        def read(argv: list[str]) -> Any:
+            proc = invoke_cli(
                 github_request(argv, api_base),
                 env=credential_env() if credential_env is not None else self._env(token),
                 **({"max_stdout_bytes": 1_048_576} if credential_env is not None else {}),
@@ -470,7 +480,7 @@ class GitHubProvider:
     def list_open_pull_records(
         self, repo: str, *, api_base: str = "", token: str | None = None,
         expected_login: str | None = None,
-    ) -> tuple[dict, ...]:
+    ) -> tuple[dict[str, Any], ...]:
         from .repository_inventory import github_open_pulls
         return github_open_pulls(self, repo, api_base=api_base, token=token, expected_login=expected_login)
 
@@ -693,10 +703,12 @@ class GitHubProvider:
         """Resolve only a configured automated-reviewer binding."""
         return self._REVIEWER_BOT_LOGINS.get((reviewer or "").strip().lower(), "")
 
-    def request_review_target(self, repo, number, *, reviewer="", api_base="", token=None):
+    def request_review_target(self, repo: str, number: int, *, reviewer: str = "", api_base: str = "", token: str | None = None) -> dict[str, Any]:
         """Request one explicit active PR through the existing review transport."""
-        from .github_review_request import target
-        return target(self, repo, number, reviewer=reviewer, api_base=api_base, token=token, run=run_cli)
+        from . import github_review_request
+        req_target: Any = github_review_request.target
+        res: dict[str, Any] = req_target(self, repo, number, reviewer=reviewer, api_base=api_base, token=token, run=run_cli)
+        return res
 
     def request_review(
         self, repo: str, number: int, *, reviewer: str = "", api_base: str = "",
@@ -730,22 +742,8 @@ class GitHubProvider:
     def get_repo_policy(
         self, repo: str, *, default_branch: str = "", api_base: str = "",
         token: str | None = None,
-    ):
-        """Read GitHub repo settings + branch protection into a ``RepoPolicy``.
-
-        Two reads: ``gh api repos/<repo>`` (merge methods, native auto-merge,
-        delete-branch-on-merge) and, best-effort, the default branch's
-        protection (required approving reviews, required status checks,
-        ``dismiss_stale_reviews`` -- copilot-extensions#2060). Both target
-        ``authority_endpoint(api_base)`` rather than gh's ambient default
-        host -- required for ``viewer_permission`` to describe the acting
-        identity's access on *this* repo's real host. Never raises: a failed
-        settings read yields ``RepoPolicy(supported=False, error=...)``; an
-        unreadable protection response leaves those fields ``None`` (a
-        confirmed-absent protection reports ``dismiss_stale_reviews=False``).
-        """
-        from ..pr_contract import RepoPolicy
-
+    ) -> RepoPolicy:
+        """Read GitHub repo settings + branch protection into a ``RepoPolicy``."""
         host = self.authority_endpoint(api_base)
         proc = run_cli(
             ["gh", "api", "--hostname", host, f"repos/{repo}"],
@@ -762,7 +760,7 @@ class GitHubProvider:
         except json.JSONDecodeError as exc:
             return RepoPolicy(supported=False, error=f"non-JSON repo payload: {exc}")
 
-        def _b(key):
+        def _b(key: str) -> bool | None:
             v = data.get(key)
             return bool(v) if isinstance(v, bool) else None
 
@@ -887,12 +885,14 @@ class GitHubProvider:
         owner, name = repo.split("/", 1)
         return owner, name
 
-    def _graphql(self, query: str, token: str | None, **fields) -> tuple[dict, str]:
+    def _graphql(self, query: str, token: str | None, **fields: Any) -> tuple[dict[str, Any], str]:
         if self._report_capture is not None:
             if query != self._THREADS_QUERY:
                 raise ProviderError("scoped report transport only supports thread reads")
-            from .github_report_capture import threads
-            return threads(self._report_capture, query, fields)
+            from . import github_report_capture
+            cap_threads: Any = github_report_capture.threads
+            captured, cap_err = cap_threads(self._report_capture, query, fields)
+            return (dict(captured) if isinstance(captured, dict) else {}), str(cap_err)
         args = ["gh", "api", "graphql", "-f", f"query={query}"]
         for k, v in fields.items():
             # -F coerces ints/bools; string node ids also pass fine via -F.
@@ -905,7 +905,7 @@ class GitHubProvider:
         except json.JSONDecodeError as exc:
             return {}, f"bad GraphQL JSON: {exc}"
 
-    def get_bar_snapshot(self, repo: str, number: int, *, api_base: str = "", token: str | None = None):
+    def get_bar_snapshot(self, repo: str, number: int, *, api_base: str = "", token: str | None = None) -> BarSnapshot:
         from .github_bar import read_bar  # every list paged to its end, fail closed (pr bar)
         return read_bar(repo, number, host=self.authority_endpoint(api_base), token=token)
 
@@ -993,8 +993,10 @@ class GitHubProvider:
     ) -> PRDiff:
         """Return the PR's current unified diff via ``gh pr diff``."""
         if self._report_capture is not None:
-            from .github_report_capture import diff
-            return diff(self._report_capture, repo, number)
+            from . import github_report_capture
+            cap_diff: Any = github_report_capture.diff
+            res: PRDiff = cap_diff(self._report_capture, repo, number)
+            return res
         try:
             if api_base:
                 configured = api_base.strip()
@@ -1015,7 +1017,7 @@ class GitHubProvider:
             )})
         proc = run_cli(
             ["gh", "pr", "diff", str(number), "--repo", repo],
-            env=env, **({"preserve_line_endings": True} if preserve_line_endings else {}),
+            env=env, preserve_line_endings=preserve_line_endings,
         )
         if proc.returncode != 0:
             return PRDiff(

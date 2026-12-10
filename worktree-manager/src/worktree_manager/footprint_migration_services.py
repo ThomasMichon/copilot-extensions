@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -443,6 +444,174 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
     return launcher(home, app), False
 
 
+_PAYLOAD_PS1_SINGLE = r"\$env:{prefix}_PAYLOAD_ROOT\s*=\s*'((?:''|[^'\r\n])*)'"
+_PAYLOAD_PS1_DOUBLE = r'\$env:{prefix}_PAYLOAD_ROOT\s*=\s*"([^"\r\n$]*)"'
+_PAYLOAD_SH_ASSIGN = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=([^\r\n]+)"
+
+_ANSI_C_SIMPLE = {
+    "a": b"\a", "b": b"\b", "e": b"\x1b", "E": b"\x1b",
+    "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t",
+    "v": b"\v", "\\": b"\\", "'": b"'", '"': b'"', "?": b"?",
+}
+
+
+def _existing_dir(text: str) -> Path | None:
+    cleaned = text.strip()
+    if not cleaned or cleaned.startswith("$"):
+        return None
+    candidate = Path(cleaned)
+    return candidate if candidate.is_absolute() and candidate.is_dir() else None
+
+
+def _decode_ansi_c_literal(raw: str) -> str | None:
+    """Decode a leading Bash ANSI-C ``$'...'`` token (including octal/hex escapes)."""
+    out = bytearray()
+    i = 2
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "'":
+            return out.decode("utf-8", errors="surrogateescape")
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            return None
+        esc = raw[i]
+        if esc in _ANSI_C_SIMPLE:
+            out.extend(_ANSI_C_SIMPLE[esc])
+            i += 1
+        elif esc in "01234567":
+            end = i + 1
+            while end < min(i + 3, n) and raw[end] in "01234567":
+                end += 1
+            out.append(int(raw[i:end], 8) & 0xFF)
+            i = end
+        elif esc == "x":
+            end = i + 1
+            while end < min(i + 3, n) and raw[end] in "0123456789abcdefABCDEF":
+                end += 1
+            if end == i + 1:
+                return None
+            out.append(int(raw[i + 1 : end], 16))
+            i = end
+        elif esc in ("u", "U"):
+            width = 4 if esc == "u" else 8
+            end = i + 1
+            while end < min(i + 1 + width, n) and raw[end] in "0123456789abcdefABCDEF":
+                end += 1
+            if end == i + 1:
+                return None
+            out.extend(chr(int(raw[i + 1 : end], 16)).encode("utf-8"))
+            i = end
+        else:
+            out.extend(("\\" + esc).encode("utf-8"))
+            i += 1
+    return None
+
+
+def _decode_posix_assignment(rhs: str) -> str | None:
+    """Decode a single POSIX shell value (including Bash %q / $'...' escapes) without executing."""
+    raw = rhs.lstrip()
+    if not raw:
+        return None
+    if raw.startswith("$'"):
+        return _decode_ansi_c_literal(raw)
+    if raw.startswith("$"):
+        return None
+    if raw.startswith('"'):
+        end = 1
+        while end < len(raw):
+            if raw[end] == "\\" and end + 1 < len(raw):
+                end += 2
+                continue
+            if raw[end] == "$":
+                return None
+            if raw[end] == '"':
+                break
+            end += 1
+        if end >= len(raw):
+            return None
+        raw = raw[: end + 1]
+    lexer = shlex.shlex(raw, posix=True, punctuation_chars=";")
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        token = lexer.get_token()
+    except ValueError:
+        return None
+    if not token or token == ";":
+        return None
+    return None if token.startswith("$") else token
+
+
+def _launcher_payload_root(home: Path, app: str, prefix: str) -> Path | None:
+    """Extract ``<PREFIX>_PAYLOAD_ROOT`` from ``app``'s global launcher, if it sets a literal dir."""
+    escaped = re.escape(prefix)
+    ps1_single = re.compile(_PAYLOAD_PS1_SINGLE.format(prefix=escaped), re.IGNORECASE)
+    ps1_double = re.compile(_PAYLOAD_PS1_DOUBLE.format(prefix=escaped), re.IGNORECASE)
+    sh_assign = re.compile(_PAYLOAD_SH_ASSIGN.format(prefix=escaped))
+    for path in launcher_files(home, (app,)):
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        match = ps1_single.search(content)
+        if match is not None:
+            found = _existing_dir(match.group(1).replace("''", "'"))
+            if found is not None:
+                return found
+        match = ps1_double.search(content)
+        if match is not None:
+            found = _existing_dir(match.group(1))
+            if found is not None:
+                return found
+        for sh_match in sh_assign.finditer(content):
+            decoded = _decode_posix_assignment(sh_match.group(1))
+            if decoded is None:
+                continue
+            found = _existing_dir(decoded)
+            if found is not None:
+                return found
+    return None
+
+
+def _side_payload_root(home: Path, app: str, side: str) -> Path | None:
+    """Resolve ``<PREFIX>_PAYLOAD_ROOT`` for ``app``'s side-local ``runtime-gate`` door."""
+    root = install_root(home, app, side)
+    prefix = app.upper().replace("-", "_")
+    pointer_dir: Path | None = None
+    pointer = root / "payload-dir"
+    if pointer.is_file():
+        try:
+            pointer_dir = _existing_dir(pointer.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pointer_dir = None
+        if pointer_dir is not None and (
+            (pointer_dir / "snapshot-provenance.json").is_file()
+            or (pointer_dir / "plugin.json").is_file()
+        ):
+            return pointer_dir
+    from_launcher = _launcher_payload_root(home, app, prefix)
+    if from_launcher is not None:
+        return from_launcher
+    installed_base = home / ".copilot" / "installed-plugins"
+    preferred = installed_base / "copilot-extensions" / app
+    if (preferred / "plugin.json").is_file():
+        return preferred
+    if installed_base.is_dir():
+        try:
+            for marketplace in sorted(installed_base.iterdir()):
+                candidate = marketplace / app
+                if (candidate / "plugin.json").is_file():
+                    return candidate
+        except OSError:
+            pass
+    return pointer_dir
+
+
 def side_environment(
     environment: Mapping[str, str], home: Path, app: str, side: str, *, pin_root: bool,
 ) -> dict[str, str]:
@@ -456,6 +625,9 @@ def side_environment(
     child[f"{prefix}_ROOT"] = root
     child[f"{prefix}_HOME"] = root
     child[f"{prefix}_COMMAND_MODULE"] = app.replace("-", "_")
+    payload = _side_payload_root(home, app, side)
+    if payload is not None:
+        child[f"{prefix}_PAYLOAD_ROOT"] = str(payload)
     child.setdefault("PYTHONUTF8", "1")
     return child
 
