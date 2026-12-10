@@ -122,6 +122,7 @@ def test_workspace_metadata_invalidates_on_modify_replace_and_delete(
     _settle(ws)
     assert session_dir_cache.read_workspace_metadata(ws) == session_dir_cache.WorkspaceMetadata(
         has_mapping=True, cwd="/repo/one", updated_at="", display_text="one",
+        started_at_raw="", raw_summary="one",
     )
 
     replacement = tmp_path / "workspace.yaml.tmp"

@@ -2851,13 +2851,15 @@ def _pending_handoff_retire_requests(
     worktree_id = getattr(record, "worktree_id", None)
     if not worktree_id:
         return []
-    # The rolling activity.jsonl log is bounded (age + a 64-event read cap); a worktree
-    # with more than 64 later cutovers -- or one revisited well past the log's retention
-    # window -- can silently drop an older handoff's spawn/retire evidence right out of
-    # view. Both "handoff_cutover_spawn" and "handoff_predecessor_retire" are stage-mapped
-    # (HANDOFF_STAGE_MAP stages 8 and 11), so they also land in the durable, unrotated per-
-    # project trace store (handoff_trace.py, Phase 3) -- merge it in as the completeness
-    # backstop the bounded log can't be.
+    candidates = [
+        h for h in (getattr(record, "handoffs", None) or ())
+        if getattr(h, "state", None) != "cancelled"
+        and str(getattr(h, "token", "") or "").strip()
+        and str(getattr(h, "successor", None) or getattr(h, "candidate", None) or "").strip()
+    ]
+    if not candidates:
+        return []
+    # Merge durable handoff_trace with rolling activity.jsonl (64-event cap).
     trace_events: list[dict[str, Any]] = []
     project = cfg.active_project()
     if project:
@@ -2950,16 +2952,13 @@ def _pending_handoff_retire_requests(
         )
         retired.add(token)
     requests: list[dict[str, Any]] = []
-    candidates = [h for h in record.handoffs if getattr(h, "state", None) != "cancelled"]
     for handoff in reversed(sorted(candidates, key=lambda h: getattr(h, "ordinal", 0))):
         token = str(getattr(handoff, "token", "") or "").strip()
-        if not token or token in retired:
+        if token in retired:
             continue
         successor_session = str(
             getattr(handoff, "successor", None) or getattr(handoff, "candidate", None) or ""
         ).strip()
-        if not successor_session:
-            continue
         spawn = spawned.get(token)
         if not spawn:
             continue
@@ -3468,20 +3467,20 @@ def _monitor_sweep(
                     with config_scope:
                         records = tracking.list_records(cfg.tracking_dir(), copy_records=False) if getattr(tracking.list_records, "__module__", "").endswith(".tracking") else tracking.list_records(cfg.tracking_dir())
                         for record in records:
+                            if not record.pending_handoffs and not any(
+                                getattr(h, "state", None) != "cancelled"
+                                for h in (getattr(record, "handoffs", None) or ())
+                            ):
+                                continue
                             worktree_path = getattr(record, "worktree_path", None)
                             if worktree_path:
                                 try:
-                                    if (
-                                        os.path.normcase(os.path.realpath(worktree_path))
-                                        in served_path_keys
-                                    ):
+                                    if os.path.normcase(os.path.realpath(worktree_path)) in served_path_keys:
                                         continue
                                 except (OSError, ValueError):
                                     pass
-                            if not record.pending_handoffs:
-                                retire_request = _monitor_pending_handoff_predecessor_retire(record)
-                                if retire_request is None:
-                                    continue
+                            if not record.pending_handoffs and _monitor_pending_handoff_predecessor_retire(record) is None:
+                                continue
                             try:
                                 if not sessions.has_mux_session(record.worktree_id):
                                     continue
