@@ -467,7 +467,7 @@ def adopt_active(
     validate()
     prior, original_bytes, pre_isolated_raw = _validate_active_root(
         root, installation=installation, guard=guard, verify_authority=verify_authority,
-        check_scope=True, allow_staging_tmp=True,
+        check_scope=True, allow_staging_tmp=True, retry_concurrent_replace=True,
     )
     _parse_isolated_envelope(
         pre_isolated_raw, min_engine_generation=prior["import"]["engineGeneration"],

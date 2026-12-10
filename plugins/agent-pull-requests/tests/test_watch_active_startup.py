@@ -539,30 +539,65 @@ def test_preflight_retries_concurrent_isolated_publication_while_adoption_stays_
 
     from agent_pull_requests.watch_storage import _regular_bytes as real_regular_bytes
 
-    calls = 0
+    real_preflight_read = watch_transition_active._read_preflight_isolated_bytes
+    preflight_calls = 0
 
-    def racing_read(path: Path, *, max_bytes: int | None = 1_048_576) -> bytes | None:
-        nonlocal calls
-        if path == paths.isolated_subscriptions:
-            calls += 1
-            if calls <= 2:
-                raise PermissionError("watch journal metadata changed during its bounded read")
-        return real_regular_bytes(path, max_bytes=max_bytes)
+    def racing_preflight_read(path: Path) -> bytes | None:
+        nonlocal preflight_calls
+        preflight_calls += 1
+        if preflight_calls <= 2:
+            raise PermissionError("watch journal metadata changed during its bounded read")
+        return real_preflight_read(path)
 
-    monkeypatch.setattr(watch_transition_active, "_regular_bytes", racing_read)
+    monkeypatch.setattr(
+        watch_transition_active, "_read_preflight_isolated_bytes", racing_preflight_read,
+    )
     assert preflight_watch_state(state_root) == "active"
-    assert calls == 3
+    assert preflight_calls == 3
 
-    # Under writer custody (adopt_active), concurrent replacement refuses strictly without retry.
-    calls = 0
-    writer = WatchWriter(
+    # Contending startup uses the retrying delete-sharing reader before hitting writer.lock.
+    preflight_calls = 0
+    holder = SingleInstance(paths.historical_lock, service="writer")
+    holder.acquire()
+    contender = WatchWriter(
         root=state_root, authorize=lambda _: None, fetch=lambda *_: PRSnapshot(pr_state="open"),
     )
     try:
+        with pytest.raises(AlreadyRunningError):
+            contender.adopt_active_state_transition(timeout=3)
+        assert preflight_calls == 3
+        assert not contender.writer_held
+    finally:
+        contender.close(timeout=3)
+        holder.release()
+
+    # Post-acquisition validation under held writer.lock refuses strictly without retry.
+    monkeypatch.setattr(
+        watch_transition_active,
+        "_read_preflight_isolated_bytes",
+        lambda target: real_regular_bytes(target, max_bytes=None),
+    )
+    strict_calls = 0
+    observed_writer_held: list[bool] = []
+    writer = WatchWriter(
+        root=state_root, authorize=lambda _: None, fetch=lambda *_: PRSnapshot(pr_state="open"),
+    )
+
+    def strict_read(path: Path, *, max_bytes: int | None = 1_048_576) -> bytes | None:
+        nonlocal strict_calls
+        if path == paths.isolated_subscriptions:
+            strict_calls += 1
+            observed_writer_held.append(writer.writer_held)
+            raise PermissionError("watch journal metadata changed during its bounded read")
+        return real_regular_bytes(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(watch_transition_active, "_regular_bytes", strict_read)
+    try:
         with pytest.raises(PermissionError, match="changed during its bounded read"):
             writer.adopt_active_state_transition(timeout=3)
-        assert calls == 1
-        assert not writer.writer_held
+        assert strict_calls == 1
+        assert observed_writer_held == [True]
+        assert not writer.read_ready
     finally:
         writer.close(timeout=3)
 
