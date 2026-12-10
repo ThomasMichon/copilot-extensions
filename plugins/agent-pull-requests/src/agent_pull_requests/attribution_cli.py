@@ -8,7 +8,7 @@ than importing ``agent_worktrees`` directly.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
 import math
 from pathlib import Path
@@ -264,7 +264,7 @@ def _overall_sweep_timeout(
     included = set(include)
     if commands_path is not None:
         try:
-            loaded = json.loads(commands_path.read_text(encoding="utf-8"))
+            loaded = json.loads(commands_path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             loaded = None
         if isinstance(loaded, dict):
@@ -316,6 +316,16 @@ def _emit_sweep_error(message: str, *, as_json: bool, unsupported: bool = False)
     return 2 if unsupported else 1
 
 
+def _resolve_peer_prefix(args: argparse.Namespace) -> list[str]:
+    """Use the managed installation's same-cell peer prefix when present; fall back to --worktrees-command."""
+    factory = getattr(args, "prefix_factory", None)
+    if callable(factory):
+        managed = factory()
+        if managed is not None:
+            return list(managed)
+    return [_validate_command(args.worktrees_command)]
+
+
 def _cmd_sweep(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         _print_human("attribution sweep: --timeout must be finite and positive", file=sys.stderr)
@@ -326,11 +336,13 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         _print_human("attribution sweep: --overall-timeout must be finite and positive", file=sys.stderr)
         return 2
     try:
-        cmd = _validate_command(args.worktrees_command)
+        prefix = _resolve_peer_prefix(args)
     except ValueError as exc:
         _print_human(f"attribution sweep: {exc}", file=sys.stderr)
         return 2
-    peer_argv = [cmd, "pr-sweep", args.repo, "--json", "--timeout", str(args.timeout)]
+    except RuntimeError as exc:
+        return _emit_sweep_error(str(exc), as_json=args.json)
+    peer_argv = [*prefix, "pr-sweep", args.repo, "--json", "--timeout", str(args.timeout)]
     if args.fleet:
         peer_argv.append("--fleet")
     if args.commands:
@@ -417,12 +429,14 @@ def _emit_decode_error(message: str, *, as_json: bool, unsupported: bool = False
 
 def _cmd_decode(args: argparse.Namespace) -> int:
     try:
-        cmd = _validate_command(args.worktrees_command)
+        prefix = _resolve_peer_prefix(args)
     except ValueError as exc:
         _print_human(f"attribution decode: {exc}", file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        return _emit_decode_error(str(exc), as_json=args.json)
     try:
-        proc = _run_peer([cmd, "identity-github", "decode", args.token, "--json"], timeout=30.0)
+        proc = _run_peer([*prefix, "identity-github", "decode", args.token, "--json"], timeout=30.0)
     except subprocess.TimeoutExpired:
         return _emit_decode_error("selected worktrees decode timed out", as_json=args.json)
     except (
@@ -449,7 +463,11 @@ def _cmd_decode(args: argparse.Namespace) -> int:
     return 0
 
 
-def add_parser(subparsers: Any) -> None:
+def add_parser(
+    subparsers: Any,
+    *,
+    prefix_factory: Callable[[], list[str] | None] | None = None,
+) -> None:
     parser = subparsers.add_parser(
         "attribution",
         help="Parse, sweep, and decode PR source-attribution ownership metadata",
@@ -480,10 +498,10 @@ def add_parser(subparsers: Any) -> None:
         help="Overall wrapper timeout budget in seconds (defaults to batch-scaled budget for --fleet)",
     )
     sweep_p.add_argument("--json", action="store_true")
-    sweep_p.set_defaults(handler=_cmd_sweep)
+    sweep_p.set_defaults(handler=_cmd_sweep, prefix_factory=prefix_factory)
 
     decode_p = sub.add_parser("decode", help="Decrypt an enc= token or source-attribution marker via worktrees")
     decode_p.add_argument("token")
     decode_p.add_argument("--worktrees-command", required=True, help="Absolute attributable agent-worktrees command")
     decode_p.add_argument("--json", action="store_true")
-    decode_p.set_defaults(handler=_cmd_decode)
+    decode_p.set_defaults(handler=_cmd_decode, prefix_factory=prefix_factory)

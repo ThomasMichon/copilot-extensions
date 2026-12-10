@@ -781,7 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
     cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
     cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
     attention_cli.add_parser(subparsers)
-    attribution_cli.add_parser(subparsers)
+    attribution_cli.add_parser(subparsers, prefix_factory=lambda: _agent_worktrees_prefix() if _WATCH_INVOCATION is not None else None)
 
     status = subparsers.add_parser("status", help="read one pull request by owner/repo + number")
     status.add_argument(

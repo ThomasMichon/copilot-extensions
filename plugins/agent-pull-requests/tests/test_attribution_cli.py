@@ -374,6 +374,7 @@ def test_powershell_launch_owned_cleanup_and_multibatch_sweep_budget(
 ) -> None:
     import os
     import shutil
+    import sys
     from agent_pull_requests import native_command
 
     # 1. Windows .ps1 launch wraps through pwsh via native_command.run_observation_command
@@ -467,3 +468,57 @@ def test_powershell_launch_owned_cleanup_and_multibatch_sweep_budget(
     ])
     assert bad_overall.handler(bad_overall) == 2
     assert "--overall-timeout" in capsys.readouterr().err
+
+    # 4. BOM-prefixed commands JSON with 35 cells -> 5 batches (5 * 100 + 60 = 560.0s, not 4-batch fallback)
+    bom_file = tmp_path / "bom-commands.json"
+    bom_file.write_text(
+        json.dumps({f"host-{i}/linux": {"command": wt_cmd, "project": "demo"} for i in range(35)}),
+        encoding="utf-8-sig",
+    )
+    bom_args = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets", "--fleet",
+        "--commands", str(bom_file), "--timeout", "100", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert bom_args.handler(bom_args) == 0
+    capsys.readouterr()
+    assert seen_timeouts[-1] == 560.0
+
+    # 5. Managed invocation uses same-cell peer prefix instead of stale --worktrees-command hint
+    from agent_pull_requests.watch_invocation import WatchInvocation
+
+    managed_prefix = [sys.executable, "-I", "managed-peer.py"]
+    managed_calls: list[list[str]] = []
+
+    def capture_managed(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        managed_calls.append(list(argv))
+        if "identity-github" in argv:
+            return subprocess.CompletedProcess(argv, 0, '{"machine":"managed-box"}', "")
+        return subprocess.CompletedProcess(
+            argv, 0,
+            json.dumps({
+                "schema": attribution_cli.SWEEP_SCHEMA, "version": 1, "repo": "example/widgets",
+                "complete": True, "provider": {"status": "ok"}, "cells": [], "summary": {}, "prs": [],
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(WatchInvocation, "capture", lambda **k: object())
+    monkeypatch.setattr(cli, "_agent_worktrees_prefix", lambda: managed_prefix)
+    monkeypatch.setattr(attribution_cli, "_run_peer", capture_managed)
+
+    stale_hint = str((tmp_path / "stale-hint-does-not-exist").resolve())
+    assert cli.main([
+        "attribution", "sweep", "--repo", "example/widgets",
+        "--worktrees-command", stale_hint, "--json",
+    ]) == 0
+    capsys.readouterr()
+    assert managed_calls[0][:3] == managed_prefix
+    assert stale_hint not in managed_calls[0]
+
+    assert cli.main([
+        "attribution", "decode", "QVdJMQAAAA",
+        "--worktrees-command", stale_hint, "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["machine"] == "managed-box"
+    assert managed_calls[1][:3] == managed_prefix
+    assert stale_hint not in managed_calls[1]
