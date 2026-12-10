@@ -8,6 +8,7 @@ than importing ``agent_worktrees`` directly.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import json
 import math
 from pathlib import Path
@@ -17,12 +18,14 @@ import sys
 from typing import Any, TextIO
 import unicodedata
 
-from agent_procutil import no_window_kwargs
-
+from . import native_command
 from .github_contract import validate_repo_slug
 
 SWEEP_SCHEMA = "copilot-extensions.repository-pr-sweep"
 ATTR_SCHEMA = "agent-pull-requests.attribution-sweep"
+_PEER_BATCH_SIZE = 8
+_DEFAULT_FLEET_BATCHES = 4
+_PROVIDER_AND_LOCAL_HEADROOM_SECONDS = 60.0
 
 _MARKER_RE = re.compile(r"<!--\s*agent-worktrees:source\s+(?P<fields>.*?)\s*-->", re.DOTALL)
 _FIELD_RE = re.compile(r"(\w+)=(\S+)")
@@ -242,17 +245,44 @@ def summarize_sweep(
     }
 
 
+def _overall_sweep_timeout(
+    per_cell_timeout: float,
+    *,
+    fleet: bool,
+    commands_path: Path | None,
+    include: Sequence[str],
+    exclude: Sequence[str],
+    overall_timeout: float | None,
+) -> float:
+    """Compute overall wrapper deadline covering provider/local reads and queued remote batches."""
+    if overall_timeout is not None:
+        return overall_timeout
+    if not fleet:
+        return per_cell_timeout + _PROVIDER_AND_LOCAL_HEADROOM_SECONDS
+    batches = _DEFAULT_FLEET_BATCHES
+    excluded = set(exclude)
+    included = set(include)
+    if commands_path is not None:
+        try:
+            loaded = json.loads(commands_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            selected = [
+                cell for cell in loaded
+                if isinstance(cell, str)
+                and cell not in excluded
+                and (not included or cell in included)
+            ]
+            batches = max(1, math.ceil(len(selected) / _PEER_BATCH_SIZE))
+    elif included:
+        selected_count = len(included - excluded)
+        batches = max(1, math.ceil(selected_count / _PEER_BATCH_SIZE))
+    return batches * per_cell_timeout + _PROVIDER_AND_LOCAL_HEADROOM_SECONDS
+
+
 def _run_peer(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        argv,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-        **no_window_kwargs(),
-    )
+    return native_command.run_observation_command(argv, timeout=timeout)
 
 
 def _cmd_parse(args: argparse.Namespace) -> int:
@@ -290,6 +320,11 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         _print_human("attribution sweep: --timeout must be finite and positive", file=sys.stderr)
         return 2
+    if args.overall_timeout is not None and (
+        not math.isfinite(args.overall_timeout) or args.overall_timeout <= 0
+    ):
+        _print_human("attribution sweep: --overall-timeout must be finite and positive", file=sys.stderr)
+        return 2
     try:
         cmd = _validate_command(args.worktrees_command)
     except ValueError as exc:
@@ -309,11 +344,24 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     if args.match_patch_id:
         peer_argv.append("--match-patch-id")
 
+    overall_budget = _overall_sweep_timeout(
+        args.timeout,
+        fleet=bool(args.fleet),
+        commands_path=args.commands,
+        include=args.include or (),
+        exclude=args.exclude or (),
+        overall_timeout=args.overall_timeout,
+    )
     try:
-        proc = _run_peer(peer_argv, timeout=args.timeout + 30.0)
+        proc = _run_peer(peer_argv, timeout=overall_budget)
     except subprocess.TimeoutExpired:
         return _emit_sweep_error("selected worktrees pr-sweep timed out", as_json=args.json)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (
+        native_command.NativeCommandNotStarted,
+        native_command.NativeCommandUnavailable,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
         return _emit_sweep_error(f"failed to launch selected worktrees command: {exc}", as_json=args.json)
 
     if args.match_patch_id and proc.returncode == 2 and "--match-patch-id" in (proc.stderr or ""):
@@ -377,7 +425,12 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         proc = _run_peer([cmd, "identity-github", "decode", args.token, "--json"], timeout=30.0)
     except subprocess.TimeoutExpired:
         return _emit_decode_error("selected worktrees decode timed out", as_json=args.json)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (
+        native_command.NativeCommandNotStarted,
+        native_command.NativeCommandUnavailable,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
         return _emit_decode_error(f"failed to launch selected worktrees command: {exc}", as_json=args.json)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"decode exited {proc.returncode}"
@@ -421,7 +474,11 @@ def add_parser(subparsers: Any) -> None:
     sweep_p.add_argument("--owner-machine", help="Filter output to PRs owned by this machine")
     sweep_p.add_argument("--unattributed-only", action="store_true")
     sweep_p.add_argument("--match-patch-id", action="store_true")
-    sweep_p.add_argument("--timeout", type=float, default=120.0)
+    sweep_p.add_argument("--timeout", type=float, default=120.0, help="Per-cell remote probe timeout in seconds")
+    sweep_p.add_argument(
+        "--overall-timeout", type=float, default=None,
+        help="Overall wrapper timeout budget in seconds (defaults to batch-scaled budget for --fleet)",
+    )
     sweep_p.add_argument("--json", action="store_true")
     sweep_p.set_defaults(handler=_cmd_sweep)
 

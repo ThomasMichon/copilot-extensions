@@ -367,3 +367,103 @@ def test_real_agent_worktrees_parser_and_decode_boundary(
     assert sweep_out["summary"]["attributed_count"] == 1
     assert sweep_out["prs"][0]["resolved_owner"]["machine"] == "work-box"
     assert sweep_out["prs"][0]["resolved_owner"]["source"] == "decrypted-identity"
+
+
+def test_powershell_launch_owned_cleanup_and_multibatch_sweep_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import shutil
+    from agent_pull_requests import native_command
+
+    # 1. Windows .ps1 launch wraps through pwsh via native_command.run_observation_command
+    captured: list[tuple[list[str], float, str | None]] = []
+
+    def fake_caller_owned(
+        argv: list[str], *, timeout: float, input_text: str | None = None, **_k: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append((list(argv), timeout, input_text))
+        return subprocess.CompletedProcess(argv, 0, '{"machine":"win-box"}', "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.setattr(shutil, "which", lambda name: "C:/Program Files/PowerShell/7/pwsh.exe")
+        mp.setattr(native_command, "run_caller_owned", fake_caller_owned)
+
+        ps1_cmd = r"C:\tools\agent-worktrees.ps1"
+        dec_args = cli.build_parser().parse_args([
+            "attribution", "decode", "QVdJMQAAAA", "--worktrees-command", ps1_cmd, "--json",
+        ])
+        assert dec_args.handler(dec_args) == 0
+        assert json.loads(capsys.readouterr().out)["machine"] == "win-box"
+        assert captured and captured[0][0][0].endswith("pwsh.exe")
+        assert "-EncodedCommand" in captured[0][0]
+        stdin_payload = json.loads(captured[0][2] or "{}")
+        assert stdin_payload["command"] == ps1_cmd
+        assert stdin_payload["arguments"] == ["identity-github", "decode", "QVdJMQAAAA", "--json"]
+
+        # Missing pwsh / batch shim (.cmd) -> clean structured JSON error, no traceback
+        mp.setattr(shutil, "which", lambda name: None)
+        assert dec_args.handler(dec_args) == 1
+        assert "PowerShell 7.3" in json.loads(capsys.readouterr().err)["error"]
+
+    # 2. Delayed caller-owned cleanup (NativeCommandUnavailable) -> clean JSON error
+    def fail_cleanup(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        raise native_command.NativeCommandUnavailable("native read cleanup was delayed")
+
+    monkeypatch.setattr(native_command, "run_observation_command", fail_cleanup)
+    wt_cmd = str((tmp_path / "agent-worktrees").resolve())
+    sweep_args = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert sweep_args.handler(sweep_args) == 1
+    assert "cleanup was delayed" in json.loads(capsys.readouterr().out)["error"]
+    dec_args_local = cli.build_parser().parse_args([
+        "attribution", "decode", "QVdJMQAAAA", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert dec_args_local.handler(dec_args_local) == 1
+    assert "cleanup was delayed" in json.loads(capsys.readouterr().err)["error"]
+
+    # 3. Multi-batch fleet budget: 9 cells with --timeout 100 needs 2 batches -> >= 260s
+    cmd_file = tmp_path / "commands.json"
+    cmd_file.write_text(
+        json.dumps({f"host-{i}/linux": {"command": wt_cmd, "project": "demo"} for i in range(9)}),
+        encoding="utf-8",
+    )
+    seen_timeouts: list[float] = []
+
+    def capture_sweep(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(timeout)
+        return subprocess.CompletedProcess(
+            argv, 0,
+            json.dumps({
+                "schema": attribution_cli.SWEEP_SCHEMA, "version": 1, "repo": "example/widgets",
+                "complete": True, "provider": {"status": "ok"}, "cells": [], "summary": {}, "prs": [],
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(attribution_cli, "_run_peer", capture_sweep)
+    batch_args = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets", "--fleet",
+        "--commands", str(cmd_file), "--timeout", "100", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert batch_args.handler(batch_args) == 0
+    capsys.readouterr()
+    assert seen_timeouts[-1] == 260.0
+
+    # Explicit --overall-timeout overrides default; non-positive fails with exit 2
+    override_args = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets", "--fleet",
+        "--timeout", "100", "--overall-timeout", "420", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert override_args.handler(override_args) == 0
+    capsys.readouterr()
+    assert seen_timeouts[-1] == 420.0
+
+    bad_overall = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets",
+        "--overall-timeout", "0", "--worktrees-command", wt_cmd,
+    ])
+    assert bad_overall.handler(bad_overall) == 2
+    assert "--overall-timeout" in capsys.readouterr().err
