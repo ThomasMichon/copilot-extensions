@@ -16,7 +16,9 @@ sys.path[:0] = [str(KIT / "worktree-manager" / "src"), str(KIT / "tools"),
 
 from worktree_manager import bootstrap_harness as harness
 from worktree_manager import bootstrap_pairing
-from worktree_manager import registered_suite, runtime_source_repository, source_config
+from worktree_manager import (
+    promoted_footprint, registered_suite, runtime_source_repository, source_config,
+)
 from worktree_manager.onboarding_failure import phase
 
 
@@ -80,13 +82,40 @@ def main() -> None:
         drive = os.environ.get("OneDrive")
         selections = selected_companions(root, default, anchors, args.knowledge_repo, Path(drive) if drive else None)
     selection = runtime_source_repository.read(anchor, default_repository=source_config.DEFAULT_REPO)
-    _, url = harness._github(selection["repository"])
-    reference = selection["reference"]
-    if reference.startswith("-") or ":" in reference or reference.startswith("+"):
-        raise ValueError("Invalid source reference")
-    checkout = args.workspace / "source"
-    harness._git(args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", url, str(checkout))
-    commit = resolve_commit(checkout, reference)
+    reference = promoted_footprint.validate_declared_reference(selection["reference"])
+    deadline = time.monotonic() + 1200
+    if selection.get("repository_kind") == "registered":
+        if not (root / "registry").exists():
+            raise ValueError("Registered promoted-footprint repository requires an initialized registry")
+        folder, metadata = promoted_footprint.resolve_registered_promoted_folder(
+            selection["repository"], root / "registry", deadline=deadline,
+        )
+        if metadata["kind"] != "promoted-checkout":
+            raise ValueError(
+                f"Local promoted-footprint folder {folder} ({metadata['kind']}) requires local-wheel "
+                "consumption override support"
+            )
+        origin = harness._git(folder, "remote", "get-url", "origin")
+        _, url = harness._github(origin)
+        checkout = args.workspace / "source"
+        harness._git(
+            args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", str(folder), str(checkout),
+        )
+        if selection.get("requested_reference") is None:
+            validated_commit = metadata["commit"]
+            harness._git(checkout, "fetch", "--no-tags", "--", str(folder), validated_commit)
+            commit = harness._git(
+                checkout, "rev-parse", "--verify", "--end-of-options", validated_commit + "^{commit}",
+            )
+        else:
+            commit = resolve_commit(checkout, reference)
+        harness._git(checkout, "remote", "set-url", "origin", url)
+    else:
+        _, url = harness._github(selection["repository"])
+        checkout = args.workspace / "source"
+        harness._git(args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", url, str(checkout))
+        commit = resolve_commit(checkout, reference)
+    promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
     print(f"Selected {url} {reference} at {commit}", flush=True)
 
     import bootstrap_manager_release
@@ -98,7 +127,7 @@ def main() -> None:
         raise ValueError("uv is required")
     footprint = bootstrap_manager_release.prepare(
         checkout, commit, url.removeprefix("https://github.com/"),
-        args.workspace / "prepared", Path(uv), time.monotonic() + 1200,
+        args.workspace / "prepared", Path(uv), deadline,
     )
     # Keep the executor outside the copyable input. Its dependency source is
     # the same verified local wheel set the incoming application will use.
