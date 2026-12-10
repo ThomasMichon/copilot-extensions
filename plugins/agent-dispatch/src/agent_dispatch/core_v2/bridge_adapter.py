@@ -29,6 +29,8 @@ from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
 _DEFAULT_TIMEOUT_S = 30.0
 _DEFAULT_DISCOVERY_TTL_S = 30.0
+_DEFAULT_CUTOVER_SETTLE_S = 0.5
+_ACTIVE_ROUTE_FILENAME = "active.json"
 WORKSPACE_CREATION_PROTOCOL_VERSION = 34
 # Split the HTTP authorization scheme across literal fragments so upstream
 # credential-pattern redactors never corrupt the header expression.
@@ -152,18 +154,22 @@ class HttpKeyedBridgeClient:
         config_dir: Path | str | None = None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         discovery_ttl_s: float = _DEFAULT_DISCOVERY_TTL_S,
+        cutover_settle_s: float = _DEFAULT_CUTOVER_SETTLE_S,
         http_opener: HttpOpener | None = None,
         session_key_lookup: SessionKeyLookup | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._explicit_base_url = base_url.rstrip("/") if base_url else None
         self._explicit_token = token
         self._explicit_config_dir = Path(config_dir).expanduser() if config_dir is not None else None
         self._timeout_s = max(1.0, float(timeout_s))
         self._discovery_ttl_s = max(0.0, float(discovery_ttl_s))
+        self._cutover_settle_s = max(0.0, float(cutover_settle_s))
         self._http_opener = http_opener or _default_http_opener
         self._session_key_lookup = session_key_lookup
         self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
         self._conn_lock = threading.Lock()
         self._cached_conn: _CachedConnection | None = None
 
@@ -179,7 +185,7 @@ class HttpKeyedBridgeClient:
                 if cached.config_dir is None:
                     return cached
                 auth_m = _stat_mtime_ns(cached.config_dir / "auth.yaml")
-                ep_m = _stat_mtime_ns(cached.config_dir / "active-endpoint.json")
+                ep_m = _stat_mtime_ns(cached.config_dir / _ACTIVE_ROUTE_FILENAME)
                 if auth_m == cached.auth_mtime_ns and ep_m == cached.endpoint_mtime_ns:
                     return cached
 
@@ -204,7 +210,7 @@ class HttpKeyedBridgeClient:
                     token=self._explicit_token if self._explicit_token is not None else disc_token,
                     config_dir=resolved_dir,
                     auth_mtime_ns=_stat_mtime_ns(resolved_dir / "auth.yaml"),
-                    endpoint_mtime_ns=_stat_mtime_ns(resolved_dir / "active-endpoint.json"),
+                    endpoint_mtime_ns=_stat_mtime_ns(resolved_dir / _ACTIVE_ROUTE_FILENAME),
                     expires_at=now + self._discovery_ttl_s,
                 )
             self._cached_conn = conn
@@ -218,6 +224,7 @@ class HttpKeyedBridgeClient:
         body: dict[str, Any] | None = None,
         allow_statuses: frozenset[int] = frozenset(),
         retry_on_conn_refresh: bool = True,
+        settle_404_on_discovered: bool = False,
     ) -> tuple[int, Any]:
         conn = self._connection()
         url = f"{conn.base_url}{path}"
@@ -246,7 +253,41 @@ class HttpKeyedBridgeClient:
                         body=body,
                         allow_statuses=allow_statuses,
                         retry_on_conn_refresh=False,
+                        settle_404_on_discovered=settle_404_on_discovered,
                     )
+            if (
+                code == 404
+                and settle_404_on_discovered
+                and conn.config_dir is not None
+                and self._explicit_base_url is None
+            ):
+                # A first 404 can come from a retiring Bridge just before active.json flips.
+                # Rediscover immediately, and if still on the same URL wait one bounded settle
+                # grace before rediscovering and retrying once more against the active route.
+                self._invalidate_connection()
+                refreshed = self._connection()
+                if refreshed.base_url != conn.base_url:
+                    return self._request_json(
+                        method,
+                        path,
+                        body=body,
+                        allow_statuses=allow_statuses,
+                        retry_on_conn_refresh=False,
+                        settle_404_on_discovered=False,
+                    )
+                if self._cutover_settle_s > 0.0:
+                    self._sleep_fn(self._cutover_settle_s)
+                    self._invalidate_connection()
+                    settled = self._connection()
+                    if settled.base_url != conn.base_url:
+                        return self._request_json(
+                            method,
+                            path,
+                            body=body,
+                            allow_statuses=allow_statuses,
+                            retry_on_conn_refresh=False,
+                            settle_404_on_discovered=False,
+                        )
             if code in allow_statuses:
                 return code, _decode_json_optional(raw_err)
             detail = _extract_error_detail(raw_err) or str(exc)
@@ -260,6 +301,7 @@ class HttpKeyedBridgeClient:
                     body=body,
                     allow_statuses=allow_statuses,
                     retry_on_conn_refresh=False,
+                    settle_404_on_discovered=settle_404_on_discovered,
                 )
             raise BridgeAdapterError(f"agent-bridge {method} {path} unreachable: {exc}") from exc
         return status, _decode_json_optional(raw)
@@ -346,6 +388,7 @@ class HttpKeyedBridgeClient:
             "GET",
             f"/api/v1/sessions/{quoted}",
             allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
         )
         if code == 404:
             return None
@@ -366,6 +409,7 @@ class HttpKeyedBridgeClient:
             "DELETE",
             f"/api/v1/sessions/{quoted}?force=true",
             allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
         )
 
     def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:

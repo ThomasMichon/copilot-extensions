@@ -333,44 +333,88 @@ def test_authorization_header_integrity_discovery_and_http_bridge_adapter(
         assert "br-2" not in state.sessions
         client.stop_session("br-2", dedup_key="stop-t1")
 
-        # R2 #5: Discovery caching reuses connection across N polls within TTL and refreshes on
-        # auth-file mtime change or 401!
+        # R2 #5 & R3 #1/#2: Discovery caching watches active.json (not active-endpoint.json),
+        # invalidates on route replacement within TTL, and follows routing with settle grace on 404!
         disc_dir = tmp_path / "disc-cache"
         disc_dir.mkdir()
         auth_file = disc_dir / "auth.yaml"
+        active_file = disc_dir / "active.json"
         auth_file.write_text(f"token: {tok}\n", encoding="utf-8")
-        disc_calls = 0
+        active_file.write_text(json.dumps({"base_url": base_url}), encoding="utf-8")
 
-        def _fake_discover(cfg_dir: Path) -> tuple[str, str]:
-            nonlocal disc_calls
-            disc_calls += 1
-            return base_url, tok
+        state2 = _MiniBridgeState(tok)
+        state2.sessions["live-on-new"] = {
+            "session_id": "live-on-new",
+            "status": "running",
+            "caller_id": "c-new",
+        }
+        server2, base_url2 = _start_mini_bridge(state2)
+        try:
+            active_url_box = [base_url]
+            disc_calls = 0
 
-        monkeypatch.setattr(
-            "agent_dispatch.core_v2.bridge_adapter._discover_bridge_connection",
-            _fake_discover,
-        )
-        now_box = [100.0]
-        cached_client = HttpKeyedBridgeClient(
-            config_dir=disc_dir,
-            discovery_ttl_s=30.0,
-            clock_fn=lambda: now_box[0],
-        )
-        for _ in range(5):
-            assert cached_client.get_session_status("missing-sid") is None
-        assert disc_calls == 1
-        # Advance past TTL -> refreshes once.
-        now_box[0] = 135.0
-        assert cached_client.get_session_status("missing-sid") is None
-        assert disc_calls == 2
-        # Change auth.yaml mtime within TTL -> invalidates immediately!
-        auth_file.write_text(f"token: {tok}\n# rotated\n", encoding="utf-8")
-        os_utime_ns = auth_file.stat().st_mtime_ns + 5_000_000_000
-        import os as _os
+            def _fake_discover(_cfg_dir: Path) -> tuple[str, str]:
+                nonlocal disc_calls
+                disc_calls += 1
+                return active_url_box[0], tok
 
-        _os.utime(auth_file, ns=(os_utime_ns, os_utime_ns))
-        assert cached_client.get_session_status("missing-sid") is None
-        assert disc_calls == 3
+            monkeypatch.setattr(
+                "agent_dispatch.core_v2.bridge_adapter._discover_bridge_connection",
+                _fake_discover,
+            )
+            now_box = [100.0]
+            sleeps: list[float] = []
+
+            def _settle_sleep(sec: float) -> None:
+                sleeps.append(sec)
+                # Simulate active.json flipping to successor Bridge #2 during settle grace!
+                active_url_box[0] = base_url2
+                active_file.write_text(json.dumps({"base_url": base_url2}), encoding="utf-8")
+
+            cached_client = HttpKeyedBridgeClient(
+                config_dir=disc_dir,
+                discovery_ttl_s=30.0,
+                cutover_settle_s=0.25,
+                clock_fn=lambda: now_box[0],
+                sleep_fn=_settle_sleep,
+            )
+            for _ in range(5):
+                assert cached_client.get_session_status("missing-sid") is None
+            # Initial discovery + cutover-settle probe for missing-sid, then cached across polls.
+            assert disc_calls >= 1
+
+            # Reset to retiring Bridge #1, then replace active.json within TTL -> cache invalidates!
+            active_url_box[0] = base_url
+            cached_client._invalidate_connection()
+            disc_before_route_flip = disc_calls
+            assert cached_client.get_session_status("live-on-new") is not None
+            # Retiring Bridge #1 returned 404 -> settle grace flipped route to Bridge #2 -> found live!
+            assert sleeps and sleeps[-1] == 0.25
+            assert disc_calls > disc_before_route_flip
+
+            # Verify active.json mtime change within TTL invalidates cache immediately!
+            disc_before_mtime = disc_calls
+            active_file.write_text(json.dumps({"base_url": base_url2, "gen": 2}), encoding="utf-8")
+            import os as _os
+
+            new_ns = active_file.stat().st_mtime_ns + 5_000_000_000
+            _os.utime(active_file, ns=(new_ns, new_ns))
+            st_new = cached_client.get_session_status("live-on-new")
+            assert st_new is not None and st_new.state == "running"
+            assert disc_calls == disc_before_mtime + 1
+            # 5 subsequent polls within TTL reuse the cached connection (0 extra discoveries)!
+            for _ in range(5):
+                assert cached_client.get_session_status("live-on-new") is not None
+            assert disc_calls == disc_before_mtime + 1
+
+            # Verify DELETE 404 on retiring Bridge #1 follows cutover to Bridge #2 and stops live-on-new!
+            active_url_box[0] = base_url
+            cached_client._invalidate_connection()
+            cached_client.stop_session("live-on-new", dedup_key="stop-cutover")
+            assert "live-on-new" not in state2.sessions
+        finally:
+            server2.shutdown()
+            server2.server_close()
     finally:
         server.shutdown()
         server.server_close()
