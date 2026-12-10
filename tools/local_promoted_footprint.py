@@ -419,6 +419,26 @@ def _existing_matches(
     return manifest
 
 
+def _strip_build_residue(payload_dir: Path) -> None:
+    """Remove transient setuptools/bytecode residue left inside a built source payload."""
+    if not payload_dir.is_dir() or payload_dir.is_symlink():
+        return
+    for root_str, directories, files in os.walk(payload_dir, topdown=True, followlinks=False):
+        current = Path(root_str)
+        is_project_root = (current / "pyproject.toml").is_file()
+        for name in list(directories):
+            if (
+                name == "__pycache__"
+                or name.endswith(".egg-info")
+                or (is_project_root and name in {"build", "dist"})
+            ):
+                shutil.rmtree(current / name, ignore_errors=True)
+                directories.remove(name)
+        for name in files:
+            if name.endswith((".pyc", ".pyo")):
+                (current / name).unlink(missing_ok=True)
+
+
 def _copy_published_apps(
     staged: Path, selected_apps: tuple[str, ...], *,
     source_commit: str, source_tree: str, deadline: float,
@@ -591,6 +611,12 @@ def promote_local(
             build_tools = staged / "build-tools"
             if os.path.lexists(build_tools):
                 shutil.rmtree(build_tools)
+            for project_key, project_meta in built_record.get("projects", {}).items():
+                if project_key == "composition:core" or not isinstance(project_meta, dict):
+                    continue
+                payload_rel = project_meta.get("payload")
+                if isinstance(payload_rel, str):
+                    _strip_build_residue(_fs.relative_member(staged, payload_rel, label="project payload"))
 
             _copy_published_apps(
                 staged, selected_apps, source_commit=resolved_commit,

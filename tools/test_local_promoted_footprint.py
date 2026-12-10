@@ -584,6 +584,45 @@ def test_promote_local_retains_staging_on_owned_cleanup_error_and_protects_acros
     assert (retained / "source.tar").read_bytes() == b"in-flight-archive"
 
 
+def test_promote_local_strips_posix_setuptools_residue_in_source_but_keeps_apps_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev_commit = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    base_build = local_install_source.build_projects
+
+    def residue_build(output: Path, record: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        result = base_build(output, record, **kwargs)
+        payload = output / "source" / "plugins" / "demo-app"
+        (payload / "build" / "lib").mkdir(parents=True)
+        (payload / "build" / "lib" / "artifact.py").write_text("# residue\n", encoding="utf-8")
+        (payload / "demo_app.egg-info").mkdir()
+        (payload / "demo_app.egg-info" / "PKG-INFO").write_text("Name: demo-app\n", encoding="utf-8")
+        (payload / "src" / "demo_app" / "__pycache__").mkdir()
+        (payload / "src" / "demo_app" / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"pyc")
+        return result
+
+    monkeypatch.setattr(local_install_source, "build_projects", residue_build)
+    output = tmp_path / "promoted"
+
+    first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert first["action"] == "promoted"
+    gen_root = output / first["manifest"]["generation_dir"]
+    retained_payload = gen_root / "source" / "plugins" / "demo-app"
+    assert not (retained_payload / "build").exists()
+    assert not (retained_payload / "demo_app.egg-info").exists()
+    assert not (retained_payload / "src" / "demo_app" / "__pycache__").exists()
+
+    # Immediate re-run reuses the clean footprint without rebuilding.
+    second = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert second["action"] == "unchanged"
+
+    # Residue inside copied apps/<app>/ remains strictly rejected (triggers repair).
+    (gen_root / "apps" / "demo-app" / "demo_app.egg-info").mkdir()
+    repaired = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert repaired["action"] == "promoted"
+
+
 def test_promote_local_preserves_live_output_when_selector_replace_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
