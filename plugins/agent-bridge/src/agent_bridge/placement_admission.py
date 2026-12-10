@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import socket
 import sqlite3
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
 
 CAPABILITY = "guarded_placement_admission"
 AnchorBreakGlass = Literal["direct-anchor", "additional-anchor"]
+_DIR_OWNERSHIP_PREFIX = "dir:"
 
 
 class PlacementAdmissionError(ValueError):
@@ -37,11 +40,52 @@ class PlacementAdmissionError(ValueError):
         return {"code": self.code, "message": self.message, **self.extra}
 
 
+def lexical_path_key(raw: str | None) -> str | None:
+    """Pure string/lexical path key with zero filesystem syscalls (safe inside DB locks)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return os.path.normcase(os.path.normpath(raw.strip()))
+
+
 def norm_path(raw: str | None) -> str | None:
-    """Normalize a local filesystem path for exact anchor comparisons."""
+    """Resolve symlinks and normalize a local path (call only OUTSIDE DB locks)."""
     if not isinstance(raw, str) or not raw.strip():
         return None
     return os.path.normcase(os.path.realpath(raw.strip()))
+
+
+def dir_ownership_key(canonical_dir: str | None) -> str | None:
+    """Encode a canonical local directory key for ``worktree_ownership`` coordination."""
+    if not canonical_dir:
+        return None
+    return f"{_DIR_OWNERSHIP_PREFIX}{canonical_dir}"
+
+
+def local_machine_key() -> str:
+    """Short lowercased host identifier matching local ``live_sessions.machine`` entries."""
+    return socket.gethostname().split(".", 1)[0].casefold()
+
+
+def _is_local_live_row(row: Mapping[str, Any], local_machine: str | None) -> bool:
+    """Return True only when a ``live_sessions`` row belongs to this local execution space."""
+    if row.get("venue"):
+        return False
+    machine = row.get("machine")
+    if isinstance(machine, str) and machine.strip() and local_machine:
+        return machine.strip().split(".", 1)[0].casefold() == local_machine.split(".", 1)[0].casefold()
+    return True
+
+
+def _dir_keys(raw: str | None) -> frozenset[str]:
+    """Return lexical + realpath keys computed outside DB locks for DB-only matching."""
+    keys: set[str] = set()
+    lex = lexical_path_key(raw)
+    if lex:
+        keys.add(lex)
+    resolved = norm_path(raw)
+    if resolved:
+        keys.add(resolved)
+    return frozenset(keys)
 
 
 def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
@@ -57,11 +101,28 @@ def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
     db = getattr(mgr, "db", None)
     list_live = getattr(db, "list_fresh_live_sessions", None)
     if callable(list_live):
+        local_host = local_machine_key()
         for live in list_live(worktree_id, now=time.time()):
+            if not _is_local_live_row(live, local_host):
+                continue
             sid = live.get("session_id")
             if isinstance(sid, str) and sid:
                 known.add(sid)
     return known
+
+
+def _find_anchor_by_repo(resolver: Any, repo_name: str) -> tuple[Any | None, str | None]:
+    agents = getattr(resolver, "agents", None) if resolver is not None else None
+    if not isinstance(agents, dict):
+        return None, None
+    want = _normalize_repo_basename(repo_name)
+    for cfg in agents.values():
+        if getattr(cfg, "type", "local") != "local":
+            continue
+        names = {getattr(cfg, "name", None), getattr(cfg, "project", None)}
+        if any(isinstance(n, str) and _normalize_repo_basename(n) == want for n in names):
+            return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None) or repo_name
+    return None, None
 
 
 def _find_anchor_agent(
@@ -71,16 +132,7 @@ def _find_anchor_agent(
     agents = getattr(resolver, "agents", None) if resolver is not None else None
     if not isinstance(agents, dict):
         return None, None
-    anchor_repo = repo_name_from_anchor_key(target.worktree_id or "")
     target_norm = norm_path(target.cwd)
-    if anchor_repo:
-        want = _normalize_repo_basename(anchor_repo)
-        for cfg in agents.values():
-            if getattr(cfg, "type", "local") != "local":
-                continue
-            names = {getattr(cfg, "name", None), getattr(cfg, "project", None)}
-            if any(isinstance(n, str) and _normalize_repo_basename(n) == want for n in names):
-                return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None) or anchor_repo
     if agent_name and agent_name in agents:
         cfg = agents[agent_name]
         if getattr(cfg, "type", "local") == "local":
@@ -93,18 +145,22 @@ def _find_anchor_agent(
                 continue
             if norm_path(getattr(cfg, "cwd", None)) == target_norm:
                 return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None)
+    anchor_repo = repo_name_from_anchor_key(target.worktree_id or "")
+    if anchor_repo:
+        return _find_anchor_by_repo(resolver, anchor_repo)
     return None, None
 
 
 def _anchor_session_ids(
     conn: sqlite3.Connection,
     *,
-    anchor_dir: str,
+    anchor_keys: frozenset[str],
     anchor_key: str | None,
     exclude: set[str],
     now: float,
+    local_machine: str | None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
-    """Return ``([(session_id, status), ...], [live_session_id, ...])`` assigned to an anchor."""
+    """Return ``([(session_id, status), ...], [live_session_id, ...])`` using DB-only comparisons."""
     managed: list[tuple[str, str]] = []
     for row in conn.execute(
         "SELECT id, status, target_dir, json_extract(target_json, '$.worktree_id') AS wid "
@@ -113,19 +169,24 @@ def _anchor_session_ids(
         sid = row["id"]
         if sid in exclude:
             continue
-        if (anchor_key and row["wid"] == anchor_key) or (
-            row["target_dir"] and norm_path(row["target_dir"]) == anchor_dir
-        ):
+        row_dir = lexical_path_key(row["target_dir"])
+        if (anchor_key and row["wid"] == anchor_key) or (row_dir is not None and row_dir in anchor_keys):
             managed.append((sid, row["status"]))
     live: list[str] = []
     for row in conn.execute(
-        "SELECT session_id, worktree_id, cwd, status, updated_at FROM live_sessions",
+        "SELECT session_id, worktree_id, cwd, machine, venue, status, updated_at FROM live_sessions",
     ).fetchall():
         sid = row["session_id"]
-        if sid in exclude or not live_session_is_fresh(dict(row), now, LIVE_SESSION_STALE_SECONDS):
+        row_dict = dict(row)
+        if (
+            sid in exclude
+            or not _is_local_live_row(row_dict, local_machine)
+            or not live_session_is_fresh(row_dict, now, LIVE_SESSION_STALE_SECONDS)
+        ):
             continue
+        row_dir = lexical_path_key(row["cwd"])
         if (anchor_key and row["worktree_id"] == anchor_key) or (
-            row["cwd"] and norm_path(row["cwd"]) == anchor_dir
+            row_dir is not None and row_dir in anchor_keys
         ):
             live.append(sid)
     return managed, live
@@ -136,24 +197,35 @@ def assert_placement_free_in_tx(
     *,
     worktree_id: str | None = None,
     explicit_dir: str | None = None,
+    explicit_dir_keys: frozenset[str] = frozenset(),
     anchor_dir: str | None = None,
+    anchor_dir_keys: frozenset[str] = frozenset(),
     allow_additional_anchor: bool = False,
     require_no_anchor_custody: bool = False,
     exclude_session_ids: tuple[str, ...] = (),
     now: float | None = None,
     retained_recovery_predicate: str | None = None,
+    local_machine: str | None = None,
 ) -> None:
-    """Atomically verify placement availability and custody inside a SQLite write transaction."""
+    """Atomically verify placement availability and custody using DB-only comparisons."""
     ts = time.time() if now is None else now
     exclude = {sid for sid in exclude_session_ids if sid}
+    local_host = local_machine if local_machine is not None else local_machine_key()
+    eff_anchor_keys = anchor_dir_keys or (
+        frozenset({anchor_dir}) if anchor_dir else frozenset()
+    )
+    eff_explicit_keys = explicit_dir_keys or (
+        frozenset({explicit_dir}) if explicit_dir else frozenset()
+    )
 
-    if require_no_anchor_custody and anchor_dir:
+    if require_no_anchor_custody and eff_anchor_keys:
         managed_anchor, _live_anchor = _anchor_session_ids(
             conn,
-            anchor_dir=anchor_dir,
+            anchor_keys=eff_anchor_keys,
             anchor_key=worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None,
             exclude=exclude,
             now=ts,
+            local_machine=local_host,
         )
         for sid, _status in managed_anchor:
             pred = retained_recovery_predicate or "0"
@@ -206,11 +278,15 @@ def assert_placement_free_in_tx(
                     existing_session_id=row["session_id"],
                 )
         for row in conn.execute(
-            "SELECT session_id, status, updated_at FROM live_sessions WHERE worktree_id = ?",
+            "SELECT session_id, machine, venue, status, updated_at "
+            "FROM live_sessions WHERE worktree_id = ?",
             (worktree_id,),
         ).fetchall():
-            if row["session_id"] not in exclude and live_session_is_fresh(
-                dict(row), ts, LIVE_SESSION_STALE_SECONDS,
+            row_dict = dict(row)
+            if (
+                row["session_id"] not in exclude
+                and _is_local_live_row(row_dict, local_host)
+                and live_session_is_fresh(row_dict, ts, LIVE_SESSION_STALE_SECONDS)
             ):
                 raise PlacementAdmissionError(
                     "placement_assigned",
@@ -220,7 +296,7 @@ def assert_placement_free_in_tx(
                     existing_session_id=row["session_id"],
                 )
 
-    if explicit_dir and not anchor_dir:
+    if eff_explicit_keys and not eff_anchor_keys:
         for row in conn.execute(
             "SELECT id, status, target_dir, "
             "json_extract(target_json, '$.worktree_id') AS wid, "
@@ -228,40 +304,67 @@ def assert_placement_free_in_tx(
             "FROM sessions WHERE status != 'ended' AND successor_id IS NULL "
             "AND target_type = 'local' AND target_dir IS NOT NULL",
         ).fetchall():
+            row_dir = lexical_path_key(row["target_dir"])
             if (
                 row["id"] not in exclude
                 and (row["wid"] is not None or bool(row["ecwd"]))
-                and norm_path(row["target_dir"]) == explicit_dir
+                and row_dir is not None
+                and row_dir in eff_explicit_keys
             ):
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir} already has an assigned bridge "
+                    f"Directory {explicit_dir or row_dir} already has an assigned bridge "
                     f"({row['id']}); resume it or explicitly end it before creating another",
                     worktree_id=row["wid"] or worktree_id,
                     existing_session_id=row["id"],
                     existing_status=row["status"],
                 )
+        for key in eff_explicit_keys:
+            dkey = dir_ownership_key(key)
+            for row in conn.execute(
+                "SELECT wo.session_id FROM worktree_ownership wo "
+                "JOIN sessions s ON s.id = wo.session_id "
+                "WHERE wo.worktree_id = ? AND s.status != 'ended' AND s.successor_id IS NULL",
+                (dkey,),
+            ).fetchall():
+                if row["session_id"] not in exclude:
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Directory {explicit_dir or key} is currently owned by session "
+                        f"{row['session_id']}; resume or explicitly end it first",
+                        worktree_id=worktree_id,
+                        existing_session_id=row["session_id"],
+                    )
         for row in conn.execute(
-            "SELECT session_id, worktree_id, cwd, status, updated_at "
+            "SELECT session_id, worktree_id, cwd, machine, venue, status, updated_at "
             "FROM live_sessions WHERE cwd IS NOT NULL",
         ).fetchall():
+            row_dict = dict(row)
+            row_dir = lexical_path_key(row["cwd"])
             if (
                 row["session_id"] not in exclude
-                and norm_path(row["cwd"]) == explicit_dir
-                and live_session_is_fresh(dict(row), ts, LIVE_SESSION_STALE_SECONDS)
+                and row_dir is not None
+                and row_dir in eff_explicit_keys
+                and _is_local_live_row(row_dict, local_host)
+                and live_session_is_fresh(row_dict, ts, LIVE_SESSION_STALE_SECONDS)
             ):
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir} has a live session ({row['session_id']}); "
+                    f"Directory {explicit_dir or row_dir} has a live session ({row['session_id']}); "
                     "attach/resume or end it before creating another",
                     worktree_id=row["worktree_id"] or worktree_id,
                     existing_session_id=row["session_id"],
                 )
 
-    if anchor_dir:
+    if eff_anchor_keys:
         anchor_key = worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None
         managed_anchor, live_anchor = _anchor_session_ids(
-            conn, anchor_dir=anchor_dir, anchor_key=anchor_key, exclude=exclude, now=ts,
+            conn,
+            anchor_keys=eff_anchor_keys,
+            anchor_key=anchor_key,
+            exclude=exclude,
+            now=ts,
+            local_machine=local_host,
         )
         if managed_anchor:
             sid, status = managed_anchor[0]
@@ -298,12 +401,17 @@ def check_placement_before_start(
     if target.type != "local":
         return
     worktree_id = target.worktree_id
-    explicit_dir = (
-        norm_path(target.cwd)
-        if (target.explicit_cwd or worktree_id) and not placement_anchor_dir
-        else None
+    # Only treat target.cwd as an authoritative execution directory in preflight
+    # when explicit_cwd is True; worktree-id targets without explicit_cwd still
+    # hold the anchor path until prepare() resolves the actual worktree path.
+    explicit_keys = (
+        _dir_keys(target.cwd)
+        if target.explicit_cwd and not placement_anchor_dir
+        else frozenset()
     )
-    if not worktree_id and not explicit_dir and not placement_anchor_dir:
+    explicit_dir = norm_path(target.cwd) if explicit_keys else None
+    anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
+    if not worktree_id and not explicit_keys and not anchor_keys:
         return
     exclude = {sid for sid in exclude_session_ids if sid}
     if not allow_additional_anchor:
@@ -324,30 +432,36 @@ def check_placement_before_start(
                     existing_session_id=existing.session_id,
                     existing_status=existing.status.value,
                 )
+            existing_dir = lexical_path_key(existing.target.cwd)
             if (
-                explicit_dir
+                explicit_keys
                 and (existing.target.worktree_id is not None or existing.target.explicit_cwd)
-                and norm_path(existing.target.cwd) == explicit_dir
+                and existing_dir is not None
+                and existing_dir in explicit_keys
             ):
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir} already has an assigned bridge "
+                    f"Directory {explicit_dir or existing_dir} already has an assigned bridge "
                     f"({existing.session_id}); resume it or explicitly end it before creating another",
                     worktree_id=existing.target.worktree_id or worktree_id,
                     existing_session_id=existing.session_id,
                     existing_status=existing.status.value,
                 )
+    local_host = local_machine_key()
     with manager.db._write_lock:
         conn = manager.db._get_conn()
         assert_placement_free_in_tx(
             conn,
             worktree_id=worktree_id,
             explicit_dir=explicit_dir,
+            explicit_dir_keys=explicit_keys,
             anchor_dir=placement_anchor_dir,
+            anchor_dir_keys=anchor_keys,
             allow_additional_anchor=allow_additional_anchor,
-            require_no_anchor_custody=placement_anchor_dir is not None,
+            require_no_anchor_custody=bool(anchor_keys),
             exclude_session_ids=exclude_session_ids,
             retained_recovery_predicate=manager.db._retained_recovery_held_predicate(conn),
+            local_machine=local_host,
         )
 
 
@@ -376,8 +490,29 @@ def enforce_anchor_policy(
             )
         return False, None
 
+    target_norm = norm_path(target.cwd)
+    anchor_key_repo = repo_name_from_anchor_key(target.worktree_id or "")
+    if anchor_key_repo is not None:
+        key_cfg, _key_repo = _find_anchor_by_repo(resolver, anchor_key_repo)
+        if key_cfg is not None:
+            key_cwd = norm_path(getattr(key_cfg, "cwd", None))
+            if key_cwd and target_norm and key_cwd != target_norm:
+                raise PlacementAdmissionError(
+                    "anchor_eligibility_refused",
+                    "Anchor worktree key does not match the target execution directory",
+                    worktree_id=target.worktree_id,
+                    anchor_path=target.cwd,
+                )
+        elif anchor_direct:
+            raise PlacementAdmissionError(
+                "anchor_eligibility_refused",
+                "Anchor worktree key does not match a registered local repository",
+                worktree_id=target.worktree_id,
+                anchor_path=target.cwd,
+            )
+
     if anchor_direct:
-        if target.worktree_id and repo_name_from_anchor_key(target.worktree_id) is None:
+        if target.worktree_id and anchor_key_repo is None:
             raise PlacementAdmissionError(
                 "anchor_eligibility_refused",
                 "Direct anchor break-glass cannot target a non-anchor worktree ID",

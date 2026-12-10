@@ -75,7 +75,10 @@ _REGISTER_SQL = (
     "WHERE NOT EXISTS ("
     "  SELECT 1 FROM worktree_ownership wo "
     "  JOIN sessions s ON s.id = wo.session_id "
-    "  WHERE wo.worktree_id = ? AND ? IS NOT NULL "
+    "  WHERE ("
+    "    (wo.worktree_id = ? AND ? IS NOT NULL) "
+    "    OR (wo.worktree_id = ? AND ? IS NOT NULL)"
+    "  ) "
     "    AND s.status IN ('created', 'starting', 'running', 'idle')"
     ") "
     "ON CONFLICT(session_id) DO UPDATE SET "
@@ -106,7 +109,10 @@ _REGISTER_SQL = (
     "AND NOT EXISTS ("
     "  SELECT 1 FROM worktree_ownership wo "
     "  JOIN sessions s ON s.id = wo.session_id "
-    "  WHERE wo.worktree_id = COALESCE(excluded.worktree_id, live_sessions.worktree_id) "
+    "  WHERE ("
+    "    wo.worktree_id = COALESCE(excluded.worktree_id, live_sessions.worktree_id) "
+    "    OR (wo.worktree_id = ? AND ? IS NOT NULL)"
+    "  ) "
     "    AND s.status IN ('created', 'starting', 'running', 'idle')"
     ")"
 )
@@ -160,6 +166,17 @@ def register_live_session_atomic(
     (see ``register_live_session``)."""
     if clear_targeting_metadata:
         machine = worktree_id = repo = None
+    from .placement_admission import (
+        dir_ownership_key, lexical_path_key, local_machine_key, norm_path,
+    )
+
+    local_host = local_machine_key()
+    is_local_req = venue is None and (
+        not machine or machine.strip().split(".", 1)[0].casefold() == local_host
+    )
+    requested_dir_key = (
+        dir_ownership_key(norm_path(cwd)) if is_local_req and cwd else None
+    )
     conn = db._get_conn()
     with db._write_lock:
         conn.execute("BEGIN IMMEDIATE")
@@ -196,11 +213,25 @@ def register_live_session_atomic(
                 or clear_targeting_metadata
                 and any(existing[key] is not None for key in ("machine", "worktree_id", "repo"))
             )
+            eff_venue = venue if venue is not None else (existing["venue"] if existing is not None else None)
+            eff_machine = machine if machine is not None else (existing["machine"] if existing is not None else None)
+            is_local_eff = eff_venue is None and (
+                not eff_machine or str(eff_machine).strip().split(".", 1)[0].casefold() == local_host
+            )
+            eff_dir_key = (
+                requested_dir_key
+                if requested_dir_key is not None
+                else (
+                    dir_ownership_key(lexical_path_key(existing["cwd"]))
+                    if is_local_eff and existing is not None and existing["cwd"]
+                    else None
+                )
+            )
             cur = conn.execute(
                 _REGISTER_SQL,
                 (session_id, session_id, machine, cwd, worktree_id, repo, branch, pid,
                  role, driven_by, venue, process_started_at, origin, now, now, worktree_id,
-                 worktree_id),
+                 worktree_id, eff_dir_key, eff_dir_key, eff_dir_key, eff_dir_key),
             )
             session_id = db.resolve_live_session_id(session_id)  # the id actually written
             if cur.rowcount != 1:

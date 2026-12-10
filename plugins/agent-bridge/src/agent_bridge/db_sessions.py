@@ -94,8 +94,21 @@ class _SessionsMixin:
             or placement_explicit_dir is not None
             or placement_anchor_dir is not None
         ):
-            from .placement_admission import assert_placement_free_in_tx
+            from .placement_admission import (
+                assert_placement_free_in_tx,
+                dir_ownership_key,
+                local_machine_key,
+                _dir_keys,
+            )
 
+            explicit_keys = _dir_keys(placement_explicit_dir) if placement_explicit_dir else frozenset()
+            anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
+            canonical_dir_owner = (
+                dir_ownership_key(placement_explicit_dir)
+                if placement_explicit_dir and not placement_anchor_dir and not allow_additional_anchor
+                else None
+            )
+            local_host = local_machine_key()
             with self._runtime_transaction(
                 write=True,
                 full_sync=runtime_admission is not None or _on_create is not None,
@@ -105,12 +118,15 @@ class _SessionsMixin:
                     conn,
                     worktree_id=placement_worktree_id,
                     explicit_dir=placement_explicit_dir,
+                    explicit_dir_keys=explicit_keys,
                     anchor_dir=placement_anchor_dir,
+                    anchor_dir_keys=anchor_keys,
                     allow_additional_anchor=allow_additional_anchor,
-                    require_no_anchor_custody=placement_anchor_dir is not None,
+                    require_no_anchor_custody=bool(anchor_keys),
                     exclude_session_ids=(session_id, *exclude_session_ids),
                     now=now,
                     retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
+                    local_machine=local_host,
                 )
                 conn.execute(statement, parameters)
                 if placement_worktree_id is not None and not allow_additional_anchor:
@@ -118,6 +134,12 @@ class _SessionsMixin:
                         "INSERT OR REPLACE INTO worktree_ownership "
                         "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
                         (placement_worktree_id, session_id, now, now),
+                    )
+                if canonical_dir_owner is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO worktree_ownership "
+                        "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                        (canonical_dir_owner, session_id, now, now),
                     )
                 if _on_create is not None:
                     _on_create(conn)

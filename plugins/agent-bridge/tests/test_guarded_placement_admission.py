@@ -22,6 +22,8 @@ from agent_bridge.placement_admission import (
     CAPABILITY,
     PlacementAdmissionError,
     enforce_anchor_policy,
+    local_machine_key,
+    norm_path,
 )
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 from agent_bridge.routes import health as health_routes
@@ -177,7 +179,7 @@ def test_head_guard_recognizes_native_acp_id_and_live_cli_sessions(
     # 2. Ground-layer head naming a fresh live CLI session blocks create.
     tmp_db.register_live_session(
         session_id="live-cli-uuid",
-        machine="box",
+        machine=local_machine_key(),
         worktree_id="wt-2",
         repo="example",
         branch="worktree/wt-2",
@@ -558,7 +560,7 @@ def test_starting_managed_session_and_live_cli_registration_mutually_exclude_acr
         )
         cli_status = other_conn.register_live_session(
             session_id="cli-a",
-            machine="box",
+            machine=local_machine_key(),
             worktree_id="wt-order-a",
             repo="example",
             branch="worktree/wt-order-a",
@@ -576,7 +578,7 @@ def test_starting_managed_session_and_live_cli_registration_mutually_exclude_acr
         )
         cli_b = other_conn.register_live_session(
             session_id="cli-b",
-            machine="box",
+            machine=local_machine_key(),
             worktree_id="wt-order-b",
             repo="example",
             branch="worktree/wt-order-b",
@@ -828,7 +830,7 @@ def test_id_only_heartbeat_cannot_revive_stale_cli_in_starting_managed_worktree(
         stale_ts = time.time() - 3600.0
         assert other_conn.register_live_session(
             session_id="cli-stale",
-            machine="box",
+            machine=local_machine_key(),
             worktree_id="wt-revive",
             repo="example",
             branch="worktree/wt-revive",
@@ -910,6 +912,175 @@ def test_directory_only_and_conflicting_worktree_selectors_and_agentless_post_bl
         recreated = api.post("/api/v1/sessions", json={"target_dir": str(wt_a)})
         assert recreated.status_code == 201
         assert recreated.json()["session_id"] != first_id
+
+
+def test_directory_only_managed_start_and_cli_registration_mutually_exclude_both_orders(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Directory-only STARTING managed launch and local CLI registration mutually exclude in both orders."""
+    dir_a = tmp_path / "dir-order-a"
+    dir_b = tmp_path / "dir-order-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    local_host = local_machine_key()
+    other_conn = Database(tmp_db.db_path)
+    try:
+        # Order A: directory-only managed STARTING commits first -> CLI registration for dir_a returns 'reserved'.
+        target_a = SpawnTarget(type="local", cwd=str(dir_a), explicit_cwd=True)
+        tmp_db.create_session(
+            "dir-managed-a", "da", None, str(dir_a), "local", "starting", time.time(),
+            target_json=target_a.to_json(),
+            placement_explicit_dir=norm_path(str(dir_a)),
+        )
+        cli_a = other_conn.register_live_session(
+            session_id="cli-dir-a",
+            machine=local_host,
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(dir_a),
+            pid=4444,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_a == "reserved"
+
+        # Order B: CLI registration commits first for dir_b -> directory-only managed STARTING raises placement_assigned.
+        cli_b = other_conn.register_live_session(
+            session_id="cli-dir-b",
+            machine=local_host,
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(dir_b),
+            pid=5555,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_b == "live"
+        target_b = SpawnTarget(type="local", cwd=str(dir_b), explicit_cwd=True)
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            tmp_db.create_session(
+                "dir-managed-b", "db", None, str(dir_b), "local", "starting", time.time(),
+                target_json=target_b.to_json(),
+                placement_explicit_dir=norm_path(str(dir_b)),
+            )
+        assert blocked.value.code == "placement_assigned"
+    finally:
+        other_conn.close()
+
+
+def test_mismatched_anchor_key_rejected_before_head_check(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Agent A with worktree_id=B@anchor must be rejected instead of checking B's head for A's CWD."""
+    dir_a = tmp_path / "repo-a"
+    dir_b = tmp_path / "repo-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    resolver = SimpleNamespace(agents={
+        "repo-a": SimpleNamespace(
+            name="repo-a", project="repo-a", type="local", cwd=str(dir_a), supports_worktrees=True,
+        ),
+        "repo-b": SimpleNamespace(
+            name="repo-b", project="repo-b", type="local", cwd=str(dir_b), supports_worktrees=True,
+        ),
+    })
+    manager = SessionManager(tmp_db)
+    target = SpawnTarget(type="local", cwd=str(dir_a), project="repo-a", worktree_id="repo-b@anchor")
+    with pytest.raises(PlacementAdmissionError) as refused:
+        enforce_anchor_policy(
+            StartSessionRequest(
+                agent="repo-a",
+                worktree_id="repo-b@anchor",
+                anchor_direct=True,
+                anchor_break_glass="additional-anchor",
+            ),
+            target, resolver, manager, agent_name="repo-a",
+        )
+    assert refused.value.code == "anchor_eligibility_refused"
+
+
+def test_remote_machine_live_session_at_identical_path_does_not_block_local_create(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh CLI registration on a different machine at the same path must not block local creation."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-local-ok"])
+    shared_path = tmp_path / "same-path"
+    shared_path.mkdir()
+    tmp_db.register_live_session(
+        session_id="remote-cli-1",
+        machine="other-remote-machine",
+        worktree_id="wt-same",
+        repo="example",
+        branch="worktree/wt-same",
+        cwd=str(shared_path),
+        pid=6666,
+        role="worker",
+        now=time.time(),
+    )
+    manager = SessionManager(tmp_db)
+    local_target = SpawnTarget(
+        type="local", cwd=str(shared_path), project="example",
+        worktree_id="wt-same", explicit_cwd=True,
+    )
+
+    async def exercise() -> None:
+        session = await manager.start_session(local_target, agent_name="example")
+        assert session.acp_session_id == "native-local-ok"
+
+    asyncio.run(exercise())
+
+
+def test_existing_direct_anchor_session_does_not_block_unassigned_worktree_preflight(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create repo --worktree-id free-wt (explicit_cwd=False, initial cwd=anchor) succeeds with active anchor."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-free-wt"])
+    anchor_dir = tmp_path / "repo-anchor"
+    anchor_dir.mkdir()
+    manager, _anchor_sess = _seed_session(
+        tmp_path, tmp_db,
+        session_id="anchor-owner", native_id="native-anchor",
+        worktree_id="example@anchor", cwd=anchor_dir, status=SessionStatus.IDLE,
+    )
+    # Initial target before prepare() still holds anchor_dir with explicit_cwd=False.
+    free_wt_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="free-wt", explicit_cwd=False,
+    )
+
+    async def exercise() -> None:
+        session = await manager.start_session(free_wt_target, agent_name="example")
+        assert session.acp_session_id == "native-free-wt"
+
+    asyncio.run(exercise())
+
+
+def test_transactional_placement_check_performs_no_realpath_syscalls_under_write_lock(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inside BEGIN IMMEDIATE, assert_placement_free_in_tx uses DB-only lexical comparisons (no realpath)."""
+    wt_dir = tmp_path / "no-realpath-dir"
+    wt_dir.mkdir()
+    key = norm_path(str(wt_dir))
+    assert key is not None
+    def _forbid_norm_path(_raw: str | None) -> str | None:
+        raise AssertionError("norm_path called inside transaction")
+
+    monkeypatch.setattr("agent_bridge.placement_admission.norm_path", _forbid_norm_path)
+    from agent_bridge.placement_admission import assert_placement_free_in_tx
+
+    with tmp_db._write_lock:
+        conn = tmp_db._get_conn()
+        assert_placement_free_in_tx(
+            conn,
+            worktree_id="wt-db-only",
+            explicit_dir=key,
+            explicit_dir_keys=frozenset({key}),
+            local_machine=local_machine_key(),
+        )
+
 
 
 
