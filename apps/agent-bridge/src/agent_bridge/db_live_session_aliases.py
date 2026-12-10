@@ -338,12 +338,16 @@ def _fold_in_predecessor(
     # Same process, so it keeps its place in the worktree's registration
     # order: a newer process that superseded it stays current.
     turn_state, last_activity_at = _newer_turn(predecessor, successor)
+    pred_completed = predecessor["last_turn_completed_at"] if "last_turn_completed_at" in predecessor.keys() else None
+    succ_completed = successor["last_turn_completed_at"] if "last_turn_completed_at" in successor.keys() else None
+    completed_vals = [v for v in (pred_completed, succ_completed) if isinstance(v, (int, float))]
+    last_turn_completed_at = max(completed_vals) if completed_vals else None
     conn.execute(
         "UPDATE live_sessions SET cli_mode=1, venue=?, driven_by=?, "
         "registered_at=?, updated_at=?, turn_state=?, last_activity_at=?, "
-        "latest_progress=?, dispatch_origin_json=? WHERE session_id=?",
+        "last_turn_completed_at=?, latest_progress=?, dispatch_origin_json=? WHERE session_id=?",
         (venue, driven_by, predecessor["registered_at"], now, turn_state,
-         last_activity_at, _newer_progress(predecessor, successor),
+         last_activity_at, last_turn_completed_at, _newer_progress(predecessor, successor),
          successor["dispatch_origin_json"] if existing_conversation
          else predecessor["dispatch_origin_json"], session_id),
     )

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .tracking import WorktreeRecord
@@ -14,10 +15,10 @@ from .worktrees_projection import MAX_TEXT_BYTES
 MAX_CURRENT_CLAIM_LINKS = 8
 
 
-def selection_row(record) -> dict:
+def selection_row(record: Any) -> dict[str, Any]:
     """Canonical identity and filter facts shared by refresh and publication."""
     path = Path(record.worktree_path) if record.worktree_path else None
-    row = {
+    row: dict[str, Any] = {
         "id": record.worktree_id, "path": record.worktree_path,
         "status": record.status, **record.machine_fields,
         "checkout_present": bool(path and path.exists() and (path / ".git").exists()),
@@ -29,13 +30,13 @@ def selection_row(record) -> dict:
 
 
 def populate_claims(
-    row: dict, record, active_pr, *, current_only: bool,
+    row: dict[str, Any], record: Any, active_pr: Any, *, current_only: bool,
     claim_records: dict[tuple[str, str, str], WorktreeRecord] | None = None,
 ) -> None:
     from . import claim_kinds_registry, claims_rank, claims_transitive_cli
 
     resources = claims_rank.claims_with_pr_backfill(record.resources, active_pr)
-    unresolved = []
+    unresolved: list[dict[str, Any]] = []
     if any(claim.kind == "worktree" and claim.is_unsettled for claim in record.resources):
         if record.execution_machine:
             found, unresolved = claims_transitive_cli.transitive_obligations(
@@ -81,7 +82,7 @@ def populate_claims(
         row["claims_links_complete"] = False
 
 
-def add_claims(row: dict, record, entries: list[dict], *, current_only: bool) -> None:
+def add_claims(row: dict[str, Any], record: Any, entries: list[dict[str, Any]], *, current_only: bool) -> None:
     if not current_only:
         summary = " \u00b7 ".join(entry["label"] for entry in entries)
         if summary:
@@ -97,7 +98,7 @@ def add_claims(row: dict, record, entries: list[dict], *, current_only: bool) ->
         "by_kind": dict(kinds),
         "details_available": bool(kinds),
     }
-    links = []
+    links: list[dict[str, Any]] = []
     size = 0
     for entry in entries[:MAX_CURRENT_CLAIM_LINKS]:
         label_size = len(entry["label"].encode("utf-8"))
@@ -113,9 +114,9 @@ def add_claims(row: dict, record, entries: list[dict], *, current_only: bool) ->
 
 
 def materialize(
-    records, *, serialize, observed_at: float, state_map: dict,
-    mux_map: dict, session_ctx, bare_orphan_wts, bridge_live_wts,
-) -> list[dict]:
+    records: Iterable[WorktreeRecord], *, serialize: Callable[..., dict[str, Any]], observed_at: float, state_map: dict[str, Any],
+    mux_map: dict[str, Any], session_ctx: Any, bare_orphan_wts: Any, bridge_live_wts: Any,
+) -> list[dict[str, Any]]:
     """Reuse engine semantics without admitting historical collections.
 
     File, session, git and ledger work is owned by this publication path,

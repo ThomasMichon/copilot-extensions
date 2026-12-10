@@ -120,7 +120,7 @@ from . import (
     reclaim,
     sessions,
     sessions_pane_retire,  # noqa: F401 -- compatibility re-export (handoff_cutover.py tests patch m.sessions_pane_retire)
-    terminal_identity, tracking, tracking_lifecycle,
+    charter_metadata, terminal_identity, tracking, tracking_lifecycle,
 )
 procs = _procs_module
 
@@ -1338,6 +1338,7 @@ def _worktree_to_dict(
     if rec.active_effort is not None:
         effort_state = effort_focus.inspect_effort(Path(rec.worktree_path), rec.active_effort)
         d["active_effort"] = effort_state.to_dict()
+    charter_metadata.attach_charter(d, rec)
     d["follow_up"] = rec.follow_up or bool(effort_state and effort_state.active)
     if rec.paused:
         d["paused"] = True

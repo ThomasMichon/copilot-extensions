@@ -19,7 +19,7 @@ _ROW_NAMES = frozenset({
 })
 
 
-def publication_row(row: dict) -> dict:
+def publication_row(row: dict[str, Any]) -> dict[str, Any]:
     """Drop naming projections, not original caller/claim allocation locators."""
     if not isinstance(row, dict):
         raise ProjectionError("current row must be an object")
@@ -49,18 +49,19 @@ def platform_selection(selection: Selection, platform: str) -> Selection:
 
 
 def read_publication(
-    read: Callable[..., dict], project: str, *, contract_version: int = 1,
-    platform: str | None = None, **selection: Any,
-) -> dict:
+    read: Callable[..., dict[str, Any]], project: str, *, contract_version: int = 1,
+    platform: str | None = None, include_charter: bool = False, **selection: Any,
+) -> dict[str, Any]:
     """Keep OS wire compatibility outside persisted rows and naming lookups."""
     platform = cfg.detect_platform() if platform is None else platform
+    extra: dict[str, Any] = {"include_charter": True} if include_charter else {}
     return read(
         project, **asdict(platform_selection(Selection(**selection), platform)),
-        contract_version=contract_version, wire_platform=platform,
+        contract_version=contract_version, wire_platform=platform, **extra,
     )
 
 
-def validate(value: dict) -> None:
+def validate(value: dict[str, Any]) -> None:
     """Validate reporting facts, which grant no record or transport authority."""
     if not isinstance(value, dict) or type(value.get("version")) is not int or (
         value["version"] != VERSION
@@ -85,7 +86,7 @@ def validate(value: dict) -> None:
             raise ProjectionError("invalid current-roster reporting name")
 
 
-def current(project: str) -> dict:
+def current(project: str) -> dict[str, Any]:
     """Read current host/configuration facts without records, Git or a CLI."""
     try:
         context = record_reporting.current_context(project)

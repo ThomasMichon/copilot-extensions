@@ -200,18 +200,77 @@ class _LiveSessionsMixin(LiveControlsMixin):
         *,
         turn_state: str | None,
         last_activity_at: float,
+        last_turn_completed_at: float | None = None,
     ) -> None:
         """Update a live session's derived turn-state + last-activity timestamp.
 
         Called from the represented event-ingest path (Phase 7 Channel A). A
         no-op for a session_id that isn't registered. Also refreshes
-        ``updated_at`` so activity keeps the registration fresh.
+        ``updated_at`` so activity keeps the registration fresh. When
+        ``last_turn_completed_at`` is provided, records turn completion time
+        separately from inbound-message ``last_activity_at``.
         """
+        if last_turn_completed_at is not None:
+            self.execute_write(
+                "UPDATE live_sessions SET turn_state=?, last_activity_at=?, "
+                "last_turn_completed_at=?, updated_at=? "
+                f"WHERE session_id={_CANON}",
+                (
+                    turn_state,
+                    last_activity_at,
+                    last_turn_completed_at,
+                    last_activity_at,
+                    session_id,
+                    session_id,
+                ),
+            )
+            return
         self.execute_write(  # alias-aware like ack_live_messages (rollover between them)
             "UPDATE live_sessions SET turn_state=?, last_activity_at=?, "
             f"updated_at=? WHERE session_id={_CANON}",
             (turn_state, last_activity_at, last_activity_at, session_id, session_id),
         )
+
+    def init_live_turn_state_if_unset(
+        self,
+        session_id: str,
+        *,
+        turn_state: str,
+        last_activity_at: float | None = None,
+        last_turn_completed_at: float | None = None,
+    ) -> int:
+        """Initialize ``turn_state`` (and optional timestamps) from replay only
+        when the session has not yet observed any turn state."""
+        cur = self.execute_write(
+            "UPDATE live_sessions SET turn_state=?, "
+            "last_activity_at=COALESCE(last_activity_at, ?), "
+            "last_turn_completed_at=COALESCE(last_turn_completed_at, ?) "
+            f"WHERE session_id={_CANON} AND turn_state IS NULL",
+            (
+                turn_state,
+                last_activity_at,
+                last_turn_completed_at,
+                session_id,
+                session_id,
+            ),
+        )
+        return cur.rowcount
+
+    def merge_last_turn_completed_at(
+        self,
+        session_id: str,
+        *,
+        last_turn_completed_at: float,
+    ) -> int:
+        """Monotonically advance ``last_turn_completed_at`` from replay without
+        lowering a newer live timestamp or changing ``turn_state``."""
+        cur = self.execute_write(
+            "UPDATE live_sessions SET last_turn_completed_at=? "
+            f"WHERE session_id={_CANON} "
+            "AND (last_turn_completed_at IS NULL OR last_turn_completed_at < ?)",
+            (last_turn_completed_at, session_id, session_id, last_turn_completed_at),
+        )
+        return cur.rowcount
 
     def update_live_progress(
         self, session_id: str, *, latest_progress: str, now: float

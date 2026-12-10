@@ -15,7 +15,7 @@ from .event_write_queue import EventWriteQueue
 
 log = logging.getLogger("agent-bridge")
 
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 
 # Post-base ``sessions`` columns ensured idempotently on every init, independent
 # of ``schema_version``. Version-gated ``ALTER TABLE ... ADD COLUMN`` migrations
@@ -266,6 +266,7 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     status TEXT NOT NULL DEFAULT 'live',
     turn_state TEXT,
     last_activity_at REAL,
+    last_turn_completed_at REAL,
     latest_progress TEXT,
     cli_mode INTEGER NOT NULL DEFAULT 0,
     venue TEXT,

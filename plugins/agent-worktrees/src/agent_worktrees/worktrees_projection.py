@@ -43,7 +43,7 @@ id branch path repo machine platform machine_identity_version environment execut
 status started_at title resume_count
 last_resumed_at codename creation_nonce session_count last_session_id head_yielded execution_leg
 execution_leg_live completed_at kind owner interface origin checkout_managed checkout_present
-picker_hidden bound_agent dispatch_attempt active_effort follow_up paused
+picker_hidden bound_agent dispatch_attempt active_effort charter follow_up paused
 summary status_note_at activity activity_at caller_worktree controller_revision
 controllers controller_findings reciprocal_relation owner_ref pair_id pair_role
 pair_kind current_profile_assignment state ahead behind dirty current_branch
@@ -71,7 +71,7 @@ resume_count session_count controller_revision ahead behind dirty mux_clients
 turn_count pr_count claims_link_count machine_identity_version
 """.split())
 _OBJECT_FIELDS = frozenset("""
-execution_leg dispatch_attempt active_effort reciprocal_relation
+execution_leg dispatch_attempt active_effort charter reciprocal_relation
 current_profile_assignment closure pr fact_provenance mux_last_known claims_assets claims_projection
 caller_state message_activity
 """.split())
@@ -202,7 +202,10 @@ class _Publication:
     wire_platform: str | None = None
     latest_inputs: dict[str, str] | None = None
 
-    def read(self, ids: Iterable[str], *, quality: str, contract_version: int = 1) -> dict[str, Any]:
+    def read(
+        self, ids: Iterable[str], *, quality: str, contract_version: int = 1,
+        include_charter: bool = False,
+    ) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
         # prepare validates both complete wire forms before building a live publication.
@@ -210,6 +213,8 @@ class _Publication:
         validated = self.index is not None
         for wid in ids:
             row = _decode_row(wid, self.rows[wid], validated=validated)
+            if not include_charter:
+                row.pop("charter", None)
             if self.wire_platform is not None:
                 row = {"platform": self.wire_platform, **row}
             value = (
@@ -684,6 +689,7 @@ class WorktreesProjection:
         contract_version: int = 1,
         empty: bool = False,
         wire_platform: str | None = None,
+        include_charter: bool = False,
     ) -> dict[str, Any]:
         project = _identity(project, name="project")
         selection = Selection(
@@ -696,7 +702,8 @@ class WorktreesProjection:
         if wire_platform is not None and wire_platform != publication.wire_platform:
             raise ProjectionUnavailable("reporting process platform changed")
         return publication.read(
-            publication.index.select(selection), quality="current", contract_version=contract_version,
+            publication.index.select(selection), quality="current",
+            contract_version=contract_version, include_charter=include_charter,
         )
 
     def published_projects(self) -> set[str]:
@@ -722,6 +729,7 @@ def read_advisory(
     contract_version: int = 1,
     empty: bool = False,
     wire_platform: str | None = None,
+    include_charter: bool = False,
 ) -> dict[str, Any]:
     """Read only independent current slots; never create or recover the store."""
     project = _identity(project, name="project")
@@ -823,6 +831,9 @@ def read_advisory(
                 semantic_revisions=versions if has_observations else None,
                 wire_platform=wire_platform if version == NAMING_FREE_STORAGE_VERSION else None,
             )
-            return publication.read(encoded, quality="advisory", contract_version=contract_version)
+            return publication.read(
+                encoded, quality="advisory", contract_version=contract_version,
+                include_charter=include_charter,
+            )
     except (sqlite3.Error, OSError) as exc:
         raise ProjectionUnavailable(f"durable current roster unavailable: {exc}") from exc
