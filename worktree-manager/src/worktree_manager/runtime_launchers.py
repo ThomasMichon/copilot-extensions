@@ -56,6 +56,21 @@ def _legacy_runtime_probe() -> str:
     )
 
 
+# A pre-rollback session's app-footprint pin selects the retained root. Windows
+# spellings compare case-insensitively with either separator; HOME may be unset.
+_SH_INHERITED_ROOT = r'''root="${WORKTREE_MANAGER_ROOT:-}"
+if [[ -n "$root" ]]; then
+    pin=$root
+    if [[ "${OS:-}" == Windows_NT ]]; then pin=$(printf '%s' "$pin" | tr '\\A-Z' '/a-z'); fi
+    for profile in "${HOME:-}" "${USERPROFILE:-}"; do
+        [[ -n "$profile" ]] || continue
+        if [[ "${OS:-}" == Windows_NT ]]; then profile=$(printf '%s' "$profile" | tr '\\A-Z' '/a-z'); fi
+        case "$pin" in "${profile%/}/.copilot-extensions/apps/"*) root= ;; esac
+    done
+fi
+'''
+
+
 def _sh_binstub() -> str:
     probe = _legacy_runtime_probe()
     return (
@@ -63,9 +78,7 @@ def _sh_binstub() -> str:
         "# worktree-manager binstub (versioned) — resolves the current-version marker.\n"
         'set -euo pipefail\n'
         'unset __PYVENV_LAUNCHER__\n'
-        'root="${WORKTREE_MANAGER_ROOT:-}"\n'
-        'case "$root" in "$HOME/.copilot-extensions/apps/"*|'
-        '"${USERPROFILE:-/}\\\\.copilot-extensions\\\\apps\\\\"*) root= ;; esac\n'
+        + _SH_INHERITED_ROOT +
         'root="${root:-$HOME/.worktree-manager}"\n'
         'export WORKTREE_MANAGER_ROOT="$root"\n'
         'ver="$(cat "$root/current-version")"\n'
@@ -116,10 +129,11 @@ def _cmd_binstub() -> str:
         ':runtime\r\n'
         'set "PYTHONUTF8=1"\r\n'
         'set "__PYVENV_LAUNCHER__="\r\n'
+        'if defined WORKTREE_MANAGER_ROOT set "INHERITED_PIN=%WORKTREE_MANAGER_ROOT:/=\\%"\r\n'
         'if defined WORKTREE_MANAGER_ROOT set '
-        '"INHERITED_TAIL=%WORKTREE_MANAGER_ROOT:*\\.copilot-extensions\\apps\\=%"\r\n'
+        '"INHERITED_TAIL=%INHERITED_PIN:*\\.copilot-extensions\\apps\\=%"\r\n'
         'if defined WORKTREE_MANAGER_ROOT if /I '
-        '"%USERPROFILE%\\.copilot-extensions\\apps\\%INHERITED_TAIL%"=="%WORKTREE_MANAGER_ROOT%" '
+        '"%USERPROFILE%\\.copilot-extensions\\apps\\%INHERITED_TAIL%"=="%INHERITED_PIN%" '
         'set "WORKTREE_MANAGER_ROOT="\r\n'
         'if "%WORKTREE_MANAGER_ROOT%"=="" set "WORKTREE_MANAGER_ROOT=%USERPROFILE%\\.worktree-manager"\r\n'
         'set "VER="\r\n'

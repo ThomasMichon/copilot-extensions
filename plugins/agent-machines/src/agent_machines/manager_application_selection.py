@@ -15,11 +15,11 @@ from .automatic_update_ownership import _unique_object
 # Newest first; an older rendering stays recognized until its owner republishes.
 _SELECTION_DIGESTS = {
     "posix": (
-        "e7b4427a9fc075dbc552080e6e1081248e413236885a761570dc89639650e15b",
+        "4860c752eaacb8b98b7b7d9bae59ebe7394d54ca3207d41dfbb569654a10d96c",
         "0056def123305af4e93015d938cb7641f43d4a01bd59aacf8620071969d3b259",
     ),
     "nt": (
-        "d95b276563ca984f123c8691218a2e5a07ff51cb83474810e3fb5a8e737dbd68",
+        "fbf961143a76adb194b060d6c3a77913a137b7f5dcb1de10512d8adb02cc9e29",
         "5997499f2b7dd953af91c1c601ee97620174295b494218a213ccbcb74f93e104",
     ),
 }

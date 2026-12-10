@@ -272,50 +272,70 @@ def _launcher_root(root: Path) -> Path:
 _SUITE_APPS = ".copilot-extensions/apps/"
 
 
+# Windows paths compare case-insensitively with either separator; POSIX paths
+# compare exactly, so a case-distinct custom root stays an explicit binding.
+_SHELL_INHERITED_ROOT = r'''root="${@ENVIRONMENT@:-}"
+if [ -n "$root" ]; then
+    pin=$root
+    if [ "${OS:-}" = Windows_NT ]; then pin=$(printf '%s' "$pin" | tr '\\A-Z' '/a-z'); fi
+    for profile in "${HOME:-}" "${USERPROFILE:-}"; do
+        [ -n "$profile" ] || continue
+        if [ "${OS:-}" = Windows_NT ]; then profile=$(printf '%s' "$profile" | tr '\\A-Z' '/a-z'); fi
+        profile=${profile%/}
+        case "$pin" in
+        "$profile/@DIRECTORY@"|"$profile/@DIRECTORY@/"|"$profile/@APPS@"*) root= ;;
+        esac
+    done
+fi
+[ -n "$root" ] || root=@ROOT@
+'''
+
+_POWERSHELL_INHERITED_ROOT = r'''$root = $env:@ENVIRONMENT@
+if ($root) {
+    $windowsPaths = [IO.Path]::DirectorySeparatorChar -eq [char]'\'
+    $comparison = if ($windowsPaths) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $inherited = $root
+    if ($windowsPaths) { $inherited = $inherited.Replace('\', '/') }
+    $inherited = $inherited.TrimEnd('/')
+    foreach ($profileRoot in @($env:USERPROFILE, $env:HOME)) {
+        if (-not $profileRoot) { continue }
+        if ($windowsPaths) { $profileRoot = $profileRoot.Replace('\', '/') }
+        $profileRoot = $profileRoot.TrimEnd('/')
+        if ([string]::Equals($inherited, "$profileRoot/@DIRECTORY@", $comparison) -or
+            $inherited.StartsWith("$profileRoot/@APPS@", $comparison)) { $root = $null }
+    }
+}
+if (-not $root) { $root = @ROOT@ }
+'''
+
+
 def _inherited_shell_root(root_environment: str, default_directory: str, root: Path) -> str:
-    windows_directory = default_directory.replace("/", "\\\\")
-    windows_apps = _SUITE_APPS.replace("/", "\\\\")
     return (
-        f'root="${{{root_environment}:-}}"\n'
-        'case "$root" in\n'
-        f'"$HOME/{default_directory}"|"$HOME/{default_directory}/"|"$HOME/{_SUITE_APPS}"*|'
-        f'"${{USERPROFILE:-/}}\\\\{windows_directory}"|"${{USERPROFILE:-/}}\\\\{windows_directory}\\\\"|'
-        f'"${{USERPROFILE:-/}}\\\\{windows_apps}"*) root= ;;\n'
-        'esac\n'
-        f'[ -n "$root" ] || root={shlex.quote(str(root))}\n'
+        _SHELL_INHERITED_ROOT.replace("@ENVIRONMENT@", root_environment)
+        .replace("@DIRECTORY@", default_directory).replace("@APPS@", _SUITE_APPS)
+        .replace("@ROOT@", shlex.quote(str(root)))
     )
 
 
 def _inherited_powershell_root(root_environment: str, default_directory: str, root: Path) -> str:
-    baked = "'" + str(root).replace("'", "''") + "'"
     return (
-        f"$root = $env:{root_environment}\n"
-        "if ($root) {\n"
-        "    $inherited = $root.Replace('\\', '/').TrimEnd('/')\n"
-        "    foreach ($profileRoot in @($env:USERPROFILE, $env:HOME)) {\n"
-        "        if (-not $profileRoot) { continue }\n"
-        "        $profileRoot = $profileRoot.Replace('\\', '/').TrimEnd('/')\n"
-        f"        if ([string]::Equals($inherited, \"$profileRoot/{default_directory}\", "
-        "[StringComparison]::OrdinalIgnoreCase) -or\n"
-        f"            $inherited.StartsWith(\"$profileRoot/{_SUITE_APPS}\", "
-        "[StringComparison]::OrdinalIgnoreCase)) { $root = $null }\n"
-        "    }\n"
-        "}\n"
-        f"if (-not $root) {{ $root = {baked} }}\n"
+        _POWERSHELL_INHERITED_ROOT.replace("@ENVIRONMENT@", root_environment)
+        .replace("@DIRECTORY@", default_directory).replace("@APPS@", _SUITE_APPS)
+        .replace("@ROOT@", "'" + str(root).replace("'", "''") + "'")
     )
 
 
 def _inherited_cmd_root(root_environment: str, default_directory: str, cmd_root: str) -> str:
     legacy = "%USERPROFILE%\\" + default_directory.replace("/", "\\")
     apps = _SUITE_APPS.replace("/", "\\")
+    guard = f"if defined {root_environment}"
     return (
-        f'if defined {root_environment} if /I "%{root_environment}%"=="{legacy}" '
+        f'{guard} set "INHERITED_PIN=%{root_environment}:/=\\%"\r\n'
+        f'{guard} if /I "%INHERITED_PIN%"=="{legacy}" set "{root_environment}="\r\n'
+        f'{guard} if /I "%INHERITED_PIN%"=="{legacy}\\" set "{root_environment}="\r\n'
+        f'{guard} set "INHERITED_TAIL=%INHERITED_PIN:*\\{apps}=%"\r\n'
+        f'{guard} if /I "%USERPROFILE%\\{apps}%INHERITED_TAIL%"=="%INHERITED_PIN%" '
         f'set "{root_environment}="\r\n'
-        f'if defined {root_environment} if /I "%{root_environment}%"=="{legacy}\\" '
-        f'set "{root_environment}="\r\n'
-        f'if defined {root_environment} set "INHERITED_TAIL=%{root_environment}:*\\{apps}=%"\r\n'
-        f'if defined {root_environment} if /I "%USERPROFILE%\\{apps}%INHERITED_TAIL%"=='
-        f'"%{root_environment}%" set "{root_environment}="\r\n'
         f'if not defined {root_environment} set "{root_environment}={cmd_root}"\r\n'
     )
 

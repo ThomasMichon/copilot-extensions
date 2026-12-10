@@ -1037,7 +1037,10 @@ entry points they call:
   `.sh`, extensionless) now ignore an inherited value naming the app's
   legacy default root or any root under `~/.copilot-extensions/apps/` and
   use the baked root; any other explicit root (an isolated test root) is
-  honored. The retained legacy Manager launchers likewise ignore an
+  honored. On Windows the match ignores case and separator spelling; on
+  POSIX it is exact, so a case-distinct custom root stays explicit. A
+  launcher with no `HOME` still honors an explicit root. The retained
+  legacy Manager launchers likewise ignore an
   inherited root under `~/.copilot-extensions/apps/`, so a session started
   while the new footprint was selected keeps working after a rollback that
   restores them. Rollback restores the exact launcher bytes taken before the

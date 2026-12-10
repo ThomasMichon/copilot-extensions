@@ -108,8 +108,8 @@ RETAINED_WINDOWS_SELECTION_STUB = (
 # Exact current owner renderings add external bytecode caches and terminal routing.
 # They also ignore an inherited app-footprint root pin after a rollback.
 CURRENT_RETAINED_SELECTION_DIGESTS = {
-    "posix": "9e114c58079458339ba1875c6d9d87597b236878326dd87122d74a2413e24976",
-    "nt": "5be9e6a49821f0fbb09ae34ba937f035418d808c601b819506694d5e0bc060ab",
+    "posix": "c48d2d27a5b36a8985eb1a2274dfcad528d88bcf8ce7d71557987fca95325105",
+    "nt": "62ae2e9623bc954609d976e16ecd32676cf50ece2d3f6f3f9f024e6d97e46620",
 }
 # Earlier owner renderings remain recognized until their owner republishes.
 _PREVIOUS_RETAINED_SELECTION_DIGESTS = {

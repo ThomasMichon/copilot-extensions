@@ -7,7 +7,7 @@ import hashlib
 
 _OWNED_STUBS = {
     "worktree-manager.cmd": {
-        "5be9e6a49821f0fbb09ae34ba937f035418d808c601b819506694d5e0bc060ab",
+        "62ae2e9623bc954609d976e16ecd32676cf50ece2d3f6f3f9f024e6d97e46620",
         "d3b51a19396ab637da6bc48ddf6f8a050d011e8de4787b85b8394c9a5b3319da",
         "e5166fbe6d9bb2ffb2e18b6adb5b9fd28b6aada9be772da784508ef789b72efd",
         "fa96da97ca82f2f3ac72fc33bed22b04467ec1eee018e289bcc70d691766d858",
@@ -26,7 +26,7 @@ _OWNED_STUBS = {
         "aa592e68512b709c894e02be04710cacf91cd90942e40af0cfd74e031981fd71",
     },
     "worktree-manager": {
-        "9e114c58079458339ba1875c6d9d87597b236878326dd87122d74a2413e24976",
+        "c48d2d27a5b36a8985eb1a2274dfcad528d88bcf8ce7d71557987fca95325105",
         "6fcbee70bde487cf763063d6a2533721b4a10cabe6a19fe2a2c82108057d0ecc",
         "1d378d9461dcb0c892d1b64f443c8a38dee4ff666ca484db62697bb3424b2c65",
         "37836dbddadb559b209ec2ab08ba0f9fd062503f6794441c17c2cb9f44390ca2",

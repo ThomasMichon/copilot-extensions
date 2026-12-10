@@ -384,7 +384,8 @@ makes those legacy entry points follow it instead:
   `AGENT_WORKTREES_ROOT`, `AGENT_DISPATCH_INSTALL_DIR`, ...) first. They
   ignore an inherited value naming the app's legacy default root or any
   root under `~/.copilot-extensions/apps/`, so a session launched before the
-  switch runs the selected slot; any other explicit root is honored. The
+  switch runs the selected slot; any other explicit root is honored. Windows
+  matches ignore case and separator spelling; POSIX matches are exact. The
   retained legacy Manager launchers ignore an inherited
   `~/.copilot-extensions/apps/` root the same way after a rollback. Rollback
   restores the launcher bytes taken before the apply, so after rolling back

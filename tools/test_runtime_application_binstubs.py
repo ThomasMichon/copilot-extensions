@@ -3254,7 +3254,10 @@ def test_global_forwards_to_slot_uv_and_preserves_failure(application: tuple[Pat
 
 
 @pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
-@pytest.mark.parametrize("inherited", ["legacy", "legacy-trailing", "sibling-app", "explicit"])
+@pytest.mark.parametrize("inherited", [
+    "legacy", "legacy-trailing", "legacy-separators", "sibling-app", "explicit", "case-distinct",
+    pytest.param("sibling-spelling", marks=pytest.mark.skipif(os.name != "nt", reason="Windows spelling")),
+])
 def test_global_maps_inherited_footprint_root_to_baked_root(
     application: tuple[Path, Path, Path, dict[str, str]], extension: str, inherited: str,
 ) -> None:
@@ -3279,17 +3282,29 @@ def test_global_maps_inherited_footprint_root_to_baked_root(
         path.write_text(text, encoding="utf-8", newline="")
         if path.suffix == ".sh" or not path.suffix:
             path.chmod(0o700)
+    # Windows names one directory however a pin spells it; POSIX keeps a
+    # case-distinct directory as an explicit custom root.
+    distinct = home / ".FIXTURE-APP"
+    explicit = os.name != "nt" and inherited == "case-distinct"
+    if explicit:
+        if distinct.exists():
+            pytest.skip("case-insensitive POSIX file system")
+        distinct.symlink_to(root, target_is_directory=True)
     environment["FIXTURE_APP_HOME"] = {
         "legacy": str(legacy),
         "legacy-trailing": str(legacy) + os.sep,
+        "legacy-separators": str(legacy).replace("\\", "/"),
         "sibling-app": str(home / ".copilot-extensions" / "apps" / "other-app"),
+        "sibling-spelling": str(home).swapcase().replace("\\", "/") + "\\.Copilot-Extensions/APPS\\other-app",
         "explicit": str(root),
+        "case-distinct": str(home).swapcase() + "\\.FIXTURE-APP\\" if os.name == "nt" else str(distinct),
     }[inherited]
     environment["UV_PYTHON"] = sys.executable
     result = invoke(doors / ("fixture-app" + extension), ["--fail"], caller, environment)
     assert result.returncode == 17, result.stdout + result.stderr
     facts = json.loads(result.stdout)
-    expected_root, expected_slot = (root, slot) if inherited == "explicit" else (selected, copied)
+    explicit = explicit or inherited == "explicit"
+    expected_root, expected_slot = (root, slot) if explicit else (selected, copied)
     assert Path(facts["prefix"]).samefile(expected_slot / ".venv")
     assert facts["home"] and Path(facts["home"]).samefile(expected_root)
 

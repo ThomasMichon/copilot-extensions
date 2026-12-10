@@ -623,7 +623,7 @@ def test_retained_launcher_preserves_executed_child_status(
     assert "fixture diagnostic" in result.stderr
 
 
-@pytest.mark.parametrize("pin", ["app-footprint", "custom"])
+@pytest.mark.parametrize("pin", ["app-footprint", "app-footprint-spelling", "custom", "custom-without-home"])
 def test_retained_launcher_ignores_an_inherited_app_footprint_root(
     launcher: _Launcher, tmp_path: Path, pin: str,
 ) -> None:
@@ -644,9 +644,19 @@ def test_retained_launcher_ignores_an_inherited_app_footprint_root(
     env.update(HOME=str(home), USERPROFILE=str(home))
     if pin == "app-footprint":
         env["WORKTREE_MANAGER_ROOT"] = str(apps_root)
-    result = _run(argv, env=env, cwd=tmp_path)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.strip() == ("legacy" if pin == "app-footprint" else "custom")
+    elif pin == "app-footprint-spelling":
+        if os.name != "nt":
+            pytest.skip("Windows path spelling")
+        env["WORKTREE_MANAGER_ROOT"] = str(apps_root).swapcase().replace("\\", "/")
+    elif pin == "custom-without-home":
+        env.pop("HOME")
+    # CE_TERMINAL_LAUNCH forces the CMD launcher's native branch instead of
+    # delegating to PowerShell.
+    native = [{"CE_TERMINAL_LAUNCH": "1"}] if argv[0] == os.environ.get("COMSPEC") else []
+    for overlay in [{}, *native]:
+        result = _run(argv, env={**env, **overlay}, cwd=tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == ("custom" if pin.startswith("custom") else "legacy")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 native stderr semantics")
