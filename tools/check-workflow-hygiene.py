@@ -29,9 +29,7 @@ CONCURRENCY_ALLOWLIST: dict[str, str] = {}
 
 # Path-filtered pr/** push workflows temporarily deferred while an open PR edits
 # them. Prefer pull_request (branches: [dev]) so rebases do not fire on dev commits.
-PR_BRANCH_PUSH_PATHS_ALLOWLIST: dict[str, str] = {
-    "owned-budget-native-acceptance.yml": "deferred to avoid conflicting with open PR #14650",
-}
+PR_BRANCH_PUSH_PATHS_ALLOWLIST: dict[str, str] = {}
 
 # Scheduled workflows allowed to run more often than every 6 hours.
 FREQUENT_SCHEDULE_ALLOWLIST: dict[str, str] = {
