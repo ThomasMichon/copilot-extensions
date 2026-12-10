@@ -567,6 +567,18 @@ its own scoped rationale and validation under the existing contribution rules.
 Explain tradeoffs with public-safe reasoning and reproducible test flows, not
 mandatory public execution artifacts.
 
+Across multi-part networked boundaries (local daemons, SSH links, remote
+Session Hosts, containers, CodeSpaces, peer bridges), do not design for
+perfect cross-network atomicity or distributed "positive-proof" release chains.
+Handle anti-retry protection through **caller-supplied deduplication /
+idempotency keys** and explicit **tolerance for parallel and duplicate
+requests** (converging concurrent creates/ensures on one target, deduplicating
+matching keys while queueing distinct concurrent prompts, and keeping stop and
+reattach idempotent), paired with **live rediscovery** from target registration
+files after disconnects.
+Prefer bounded, recoverable convergence over fail-closed locks that wait
+indefinitely for a distributed proof an unreachable peer cannot supply.
+
 ### Give the reviewer your context, not just your diff
 
 Self-reviewing against REVIEW.md (above) closes the gap where both roles
