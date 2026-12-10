@@ -603,8 +603,10 @@ def _read_last_event_id(path: Path) -> str | None:
             obj = json.loads(raw)
         except ValueError:
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("id"), str):
-            return obj["id"]
+        if isinstance(obj, dict):
+            ev_id = obj.get("id")
+            if isinstance(ev_id, str):
+                return ev_id
     return None
 
 
@@ -1034,7 +1036,8 @@ def chunk_session(
 
             if parsed is not None:
                 t = parsed.get("type")
-                data = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+                raw_data = parsed.get("data")
+                data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
                 if t == "session.start" and session_start_idx is None:
                     session_start_idx = idx
                     session_start_raw = raw
@@ -1070,9 +1073,9 @@ def chunk_session(
                         if cid not in skill_body_defs:
                             skill_body_defs[cid] = idx
                 elif t in ("skill.invoked_ref", "skill.context_delivered_ref"):
-                    cid = data.get("contentId")
-                    if isinstance(cid, str):
-                        skill_refs.append((idx, cid))
+                    ref_cid = data.get("contentId")
+                    if isinstance(ref_cid, str):
+                        skill_refs.append((idx, ref_cid))
                 elif t == "session.binary_asset":
                     aid = data.get("assetId")
                     if isinstance(aid, str) and aid not in binary_asset_defs:
@@ -1231,8 +1234,10 @@ def chunk_session(
             obj = json.loads(raw)
         except ValueError:
             return None
-        if isinstance(obj, dict) and isinstance(obj.get("id"), str):
-            return obj["id"]
+        if isinstance(obj, dict):
+            ev_id = obj.get("id")
+            if isinstance(ev_id, str):
+                return ev_id
         return None
 
     def _open_new_segment() -> None:
