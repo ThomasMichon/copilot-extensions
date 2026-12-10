@@ -13,8 +13,9 @@ re-expresses whatever is already persisted as the matching CLI flag, so
 new conversations carry the intended model even when the persisted setting
 alone would be ignored. Resumed conversations keep Copilot's own saved model
 selection, including Fusion routing/tier or named-model reasoning effort.
-Fresh conversations also carry a configured ``fusionTier`` as ``--fusion-tier``
-only when the effective model is ``auto``.
+Fresh conversations also carry a valid configured ``fusionTier`` as
+``--fusion-tier`` only when the effective model selects Auto/Fusion
+(``auto`` or ``fusion``) and no conflicting CLI flag is present.
 
 Deliberately reads the plain settings file rather than depending on
 ``agent-machines`` itself: that keeps this launch-time translation correct
@@ -141,14 +142,13 @@ def resolve_launch_pref_flags(
         )
         if not selection.is_empty():
             flags.extend(selection.to_cli_flags(passthrough))
-        context_val = settings.get("contextTier")
+        context_val = session_model_state._clean(settings.get("contextTier"))
         if (
-            isinstance(context_val, str)
-            and context_val.strip()
+            context_val in session_model_state.VALID_CONTEXT_TIERS
             and not _flag_already_present(passthrough, "--context")
             and not _flag_already_present(flags, "--context")
         ):
-            flags.extend(["--context", context_val.strip()])
+            flags.extend(["--context", context_val])
         return flags
 
     if persisted_selection is not None and not persisted_selection.is_empty():
@@ -164,19 +164,36 @@ def resolve_launch_pref_flags(
                 )
         flags.extend(effective_seed.to_cli_flags(passthrough))
     combined = [*passthrough, *flags]
-    for key, flag in _LAUNCH_PREF_FLAGS.items():
-        value = settings.get(key)
-        if not isinstance(value, str):
-            continue
-        value = value.strip()
-        if not value:
-            continue
-        if _flag_already_present(combined, flag):
-            continue
-        if key == "fusionTier":
-            _, effective_model = session_model_state._flag_value(combined, "--model")
-            if not session_model_state.is_auto_model(effective_model):
-                continue
-        flags.extend([flag, value])
-        combined.extend([flag, value])
+
+    model_present, effective_model = session_model_state._flag_value(combined, "--model")
+    if not model_present:
+        model_val = session_model_state._clean(settings.get("model"))
+        if model_val is not None:
+            flags.extend(["--model", model_val])
+            effective_model = model_val
+            combined = [*passthrough, *flags]
+
+    effort_val = session_model_state._clean(settings.get("effortLevel"))
+    if (
+        effort_val in session_model_state.VALID_REASONING_EFFORTS
+        and not session_model_state.effort_flag_present(combined)
+    ):
+        flags.extend(["--reasoning-effort", effort_val])
+        combined = [*passthrough, *flags]
+
+    fusion_val = session_model_state._clean(settings.get("fusionTier"))
+    if (
+        fusion_val in session_model_state.VALID_FUSION_TIERS
+        and session_model_state.fusion_tier_allowed(effective_model, combined)
+    ):
+        flags.extend(["--fusion-tier", fusion_val])
+        combined = [*passthrough, *flags]
+
+    context_val = session_model_state._clean(settings.get("contextTier"))
+    if (
+        context_val in session_model_state.VALID_CONTEXT_TIERS
+        and not _flag_already_present(combined, "--context")
+    ):
+        flags.extend(["--context", context_val])
+
     return flags

@@ -35,6 +35,8 @@ This pattern governs every workflow under `.github/workflows/`. Mechanical rules
 Run `python tools/check-workflow-hygiene.py` before opening or updating any PR that touches `.github/workflows/`. It checks:
 
 1. Every `pull_request` and `pr/**`-`push` workflow declares `concurrency:` with PR cancellation enabled (outside explicitly documented serialized allowlist entries).
-2. No `pull_request` or `pr/**`-`push` workflow defines path-filtered `push` on `pr/**` (outside temporary migration allowlist entries).
-3. No `pull_request` or `pr/**`-`push` workflow defines more than 12 expanded jobs, more than 4 `macos-*` jobs, or an ungated dynamic `fromJson(...)` matrix without per-job `if:` gating tied to a change-detection job.
-4. No `schedule` workflow runs more frequently than every 6 hours outside the allowlist.
+2. No `pull_request` or `pr/**`-`push` workflow defines path-filtered `push` on `pr/**`.
+3. Every specialized `pull_request` workflow (outside core `ci.yml` / `pr-signal.yml`) declares narrow `paths:` scoping and does not match whole-tree catch-all globs (`plugins/**`, `libs/**`, `services/**`, `worktree-manager/**`, `fleet-manager/**`, `**`).
+4. Every `astral-sh/setup-uv` step in a `pull_request` or `pr/**`-`push` workflow explicitly sets `with.enable-cache` (`true`, or explicit `false` for cold-cache tests), and no PR job sets a literal `timeout-minutes > 60`.
+5. No `pull_request` or `pr/**`-`push` workflow defines more than 12 expanded jobs, more than 4 `macos-*` jobs, or an ungated dynamic `fromJson(...)` matrix without per-job `if:` gating tied to a change-detection job.
+6. No `schedule` workflow runs more frequently than every 6 hours outside the allowlist.

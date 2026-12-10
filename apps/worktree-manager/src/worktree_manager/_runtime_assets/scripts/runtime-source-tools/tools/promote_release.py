@@ -693,6 +693,7 @@ def promote(
         new_state["last_promotion"] = {
             "dev_head": dev_head,
             "main_before": main_head,
+            "content_tree": content_tree,
             "tag": source_tag,
             "release_id": dev_head,
             "promoted_at": prepared_at,

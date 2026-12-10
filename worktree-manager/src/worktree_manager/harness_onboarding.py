@@ -18,8 +18,8 @@ from machine_transport import (local_execution_platform, machine_name, merge_mac
 
 from . import bootstrap_harness as boot
 from . import (
-    application_footprints, bootstrap_pairing, harness_state, registered_suite, runtime_identity,
-    runtime_source_repository,
+    application_footprints, bootstrap_pairing, harness_state, promoted_footprint, registered_suite,
+    runtime_identity, runtime_source_repository,
 )
 from .config_write_lock import config_write_lock, retained_sidecar_lock
 from .onboarding_failure import phase
@@ -185,6 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     origin = boot._github(boot._git(checkout, "remote", "get-url", "origin"))[1]
     if boot._git(checkout, "rev-parse", "--verify", commit + "^{commit}") != commit:
         raise ValueError("Incoming source commit unavailable")
+    deadline = time.monotonic() + 1500
+    if not args.frozen_seeds:
+        promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
     default, anchors = registered_suite.registrations(root)
     selected_pairs: dict[str, tuple[str, Path]] = {}
     for name, url, path in args.project_companion:
@@ -193,7 +196,6 @@ def main(argv: list[str] | None = None) -> int:
         selected_pairs[name] = url, Path(path)
     kit = Path(__file__).resolve().parent / "_runtime_assets/scripts/runtime-source-tools"
     writer = _asset(kit / "plugins/harness-knowledge/skills/binding-knowledge/scripts", "binding_yaml")
-    deadline = time.monotonic() + 1500
     def produce(output: Path, *options: str) -> None:
         script = (kit / "tools/bootstrap_manager_release.py").resolve(strict=True)
         if not script.is_relative_to(Path(__file__).resolve().parent / "_runtime_assets"):

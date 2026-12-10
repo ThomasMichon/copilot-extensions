@@ -24,7 +24,11 @@ class NativeCommandNotStarted(ValueError):
 
 
 def run_command(
-    argv: list[str], *, timeout: float, budget: OwnedExecutionBudget | None = None,
+    argv: list[str],
+    *,
+    timeout: float,
+    budget: OwnedExecutionBudget | None = None,
+    max_stdout_bytes: int = 1_048_576,
 ) -> subprocess.CompletedProcess[str]:
     input_text = None
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
@@ -59,17 +63,23 @@ def run_command(
         raise NativeCommandNotStarted("native observation budget expired before process admission")
     return run_caller_owned(
         argv, timeout=timeout, input_text=input_text,
-        max_stdout_bytes=1_048_576, max_stderr_bytes=65_536,
+        max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=65_536,
         budget=budget,
     )
 
 
 def run_observation_command(
-    argv: list[str], *, timeout: float, budget: OwnedExecutionBudget | None = None,
+    argv: list[str],
+    *,
+    timeout: float,
+    budget: OwnedExecutionBudget | None = None,
+    max_stdout_bytes: int = 1_048_576,
 ) -> subprocess.CompletedProcess[str]:
     """Keep read-owner thread and writer custody until exact native cleanup joins."""
     try:
-        return run_command(argv, timeout=timeout, budget=budget)
+        return run_command(
+            argv, timeout=timeout, budget=budget, max_stdout_bytes=max_stdout_bytes,
+        )
     except OwnedCleanupError as error:
         logging.getLogger(__name__).warning("native read cleanup delayed; original custody retained")
         while True:

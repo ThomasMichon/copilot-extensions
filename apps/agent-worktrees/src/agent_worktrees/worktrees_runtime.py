@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +23,23 @@ from .worktrees_projection_index import (
     ProjectionOwnershipChanged,
     ProjectionUnavailable,
     Selection,
+)
+from .worktrees_runtime_contract import (
+    _FIELDS as _FIELDS,
+)
+from .worktrees_runtime_contract import (
+    _FRESHNESS_FLOOR_SECONDS as _FRESHNESS_FLOOR_SECONDS,
+)
+from .worktrees_runtime_contract import (
+    CAPABILITY,
+    CHARTER_CAPABILITY,
+    CONTRACT_VERSION,
+    READ_ACTION,
+    PublicationEpochChanged,
+    freshness_bound_for,
+    native_write_project,
+    owner_generation,
+    request_selection,
 )
 
 if TYPE_CHECKING:
@@ -43,93 +60,21 @@ class _RefreshScope:
     verified: bool = False
 
 
-class PublicationEpochChanged(ProjectionUnavailable):
-    """Same-generation publication conflicted with an intervening state change."""
-
-
-CONTRACT_VERSION = 1
-READ_ACTION = "worktrees-read"
-CAPABILITY = "worktrees-current-v1"
-CHARTER_CAPABILITY = "worktrees-charter-v1"
 _DEMAND_LINGER_SECONDS = 30.0
-_FRESHNESS_FLOOR_SECONDS = 45.0
 _CHANGED_PATH_LIMIT = 256
 _CHANGED_RETRY_SWEEPS = 3
-_FIELDS = frozenset({
-    "contract_version", "project", "worktree_id", "codename",
-    "status_filter", "platform_filter", "include_missing",
-    "include_charter", "bootstrap", "passive", "refresh_id",
-})
 
-
-def request_selection(payload: _Document) -> tuple[str, _Document]:
-    if not isinstance(payload, dict) or set(payload) - _FIELDS:
-        raise ProjectionError("invalid current-roster request fields")
-    if type(payload.get("contract_version")) is not int:
-        raise ProjectionError("missing current-roster contract version")
-    if payload["contract_version"] not in (CONTRACT_VERSION, observations.VERSION):
-        raise ProjectionError("unsupported current-roster contract version")
-    project = _identity(payload.get("project"), name="project")
-    if cfg._PROJECT_NAME_RE.fullmatch(project) is None:
-        raise ProjectionError("invalid project")
-    selection: _Document = {}
-    for name in ("worktree_id", "codename", "status_filter", "platform_filter"):
-        value = payload.get(name)
-        selection[name] = value
-    include_missing = payload.get("include_missing", True)
-    if type(include_missing) is not bool:
-        raise ProjectionError("invalid include_missing")
-    selection["include_missing"] = include_missing
-    for flag in ("bootstrap", "passive", "include_charter"):
-        if flag in payload and type(payload[flag]) is not bool:
-            raise ProjectionError(f"invalid {flag}")
-    Selection(**selection)
-    if selection["worktree_id"] is not None and selection["codename"] is not None:
-        raise ProjectionError("current-roster selectors are mutually exclusive")
-    if "refresh_id" in payload:
-        refresh_id = payload["refresh_id"]
-        if (
-            not isinstance(refresh_id, str) or len(refresh_id) != 32
-            or any(c not in "0123456789abcdef" for c in refresh_id)
-            or selection["worktree_id"] is None
-            or payload.get("passive") is True or payload.get("bootstrap") is True
-        ):
-            raise ProjectionError("point refresh requires an exact selection and a valid request ID")
-    return project, selection
-
-
-def freshness_bound_for(interval: float) -> float:
-    """How long a project's last publication may prove a passive read current."""
-    return max(_FRESHNESS_FLOOR_SECONDS, 3.0 * float(interval))
-
-
-def owner_generation(db_path: Path) -> str | None:
-    """Read one ownership slot, only after the monitor has won election."""
-    if not db_path.exists():
-        return None
-    try:
-        with closing(
-            sqlite3.connect(
-                db_path.resolve().as_uri() + "?mode=ro",
-                uri=True,
-                timeout=0.1,
-            )
-        ) as conn:
-            row = conn.execute(
-                "SELECT generation FROM worktrees_projection_owner WHERE singleton=1",
-            ).fetchone()
-    except sqlite3.Error as exc:
-        raise ProjectionUnavailable(f"current-roster owner unavailable: {exc}") from exc
-    if row is None:
-        return None
-    generation = row[0]
-    if (
-        not isinstance(generation, str)
-        or len(generation) != 32
-        or any(c not in "0123456789abcdef" for c in generation)
-    ):
-        raise ProjectionError("invalid current-roster owner generation")
-    return generation
+__all__ = [
+    "CAPABILITY",
+    "CHARTER_CAPABILITY",
+    "CONTRACT_VERSION",
+    "READ_ACTION",
+    "PublicationEpochChanged",
+    "WorktreesRuntime",
+    "freshness_bound_for",
+    "owner_generation",
+    "request_selection",
+]
 
 
 class WorktreesRuntime:
@@ -183,6 +128,7 @@ class WorktreesRuntime:
         self._changed_paths: set[str] = set()
         self._changed_projects: set[str] = set()
         self._changed_all = False
+        self._activation_epoch = 0
         self._publication_epoch = 0
         self._publication_writers = 0
         self._project_epochs: dict[str, int] = {}
@@ -256,6 +202,7 @@ class WorktreesRuntime:
                 raise
             with self._lock:
                 self._admitting = True
+                self._activation_epoch += 1
                 self._publication_epoch += 1
                 self._reason = "ready"
                 self._error = None
@@ -281,6 +228,7 @@ class WorktreesRuntime:
     def close_admission(self, reason: str = "draining") -> None:
         with self._lock:
             self._admitting = False
+            self._activation_epoch += 1
             self._publication_epoch += 1
             self._reason = reason
             self._changed_pending.clear()
@@ -402,45 +350,7 @@ class WorktreesRuntime:
         return affected
 
     def _native_write_project(self, payload: _Document) -> str | None:
-        verb = payload.get("verb") if isinstance(payload, dict) else None
-        if not isinstance(verb, str) or not verb:
-            return None
-        if not (
-            verb.startswith(("status_disposition_", "follow_up_", "effort_", "session_", "launch_"))
-        ):
-            return None
-        args = payload.get("args")
-        if not isinstance(args, dict):
-            return None
-        for key in ("project", "repo"):
-            candidate = args.get(key)
-            if isinstance(candidate, str) and candidate and cfg._PROJECT_NAME_RE.fullmatch(candidate):
-                return candidate
-        resolver = self._project_resolver
-        if resolver is not None:
-            for key in ("yaml_path", "worktree_path", "path"):
-                raw = args.get(key)
-                if isinstance(raw, str) and raw:
-                    try:
-                        resolved = resolver(raw)
-                        if isinstance(resolved, str) and resolved:
-                            return resolved
-                    except Exception:
-                        pass
-        yaml_path = args.get("yaml_path")
-        if isinstance(yaml_path, str) and yaml_path:
-            # Tracking files live at <projects_root>/<project>/worktrees/<id>.yaml.
-            parts = Path(yaml_path).parts
-            if len(parts) >= 3 and parts[-2] == "worktrees":
-                candidate = parts[-3]
-                if cfg._PROJECT_NAME_RE.fullmatch(candidate):
-                    try:
-                        expected_dir = (cfg.project_dir(candidate) / "worktrees").resolve()
-                        if Path(yaml_path).parent.resolve() == expected_dir:
-                            return candidate
-                    except Exception:
-                        pass
-        return None
+        return native_write_project(payload, self._project_resolver)
 
     def native_compute(self, kind: str, payload: _Document) -> _Document:
         project = self._native_write_project(payload)
@@ -703,11 +613,14 @@ class WorktreesRuntime:
 
     def publication_epoch(
         self, project: str | None = None,
-    ) -> tuple[str, int] | tuple[str, int, int]:
+    ) -> tuple[str, int, int] | tuple[str, int, int, int]:
         with self._lock:
             if project is None:
-                return self.store.generation, self._publication_epoch
-            return self.store.generation, self._publication_epoch, self._project_epochs.get(project, 0)
+                return self.store.generation, self._publication_epoch, self._activation_epoch
+            return (
+                self.store.generation, self._publication_epoch,
+                self._project_epochs.get(project, 0), self._activation_epoch,
+            )
 
     def snapshot_project_epochs(self) -> dict[str, int]:
         """Snapshot every project's current epoch before reading cross-project descendants."""
@@ -779,30 +692,59 @@ class WorktreesRuntime:
                 if scope.changed and not scope.verified:
                     self._bump_epochs_locked(project)
 
-    @contextmanager
-    def publication_current(
-        self, epoch: tuple[str, int] | tuple[str, int, int], *, project: str | None = None,
+    def _epoch_changed_locked(
+        self, epoch: tuple[Any, ...], *, project: str | None = None,
         dependency_epochs: dict[str, int] | None = None,
-    ) -> Iterator[None]:
-        with self._lock:
-            if not self._admitting or epoch[0] != self.store.generation:
-                raise ProjectionUnavailable("current-roster observation changed before publication")
-            if self._publication_writers or (project is not None and self._project_writers.get(project, 0)):
-                raise PublicationEpochChanged("current-roster observation changed before publication")
-            if project is not None:
-                current: tuple[str, int] | tuple[str, int, int] = (
+    ) -> bool:
+        """True if state changed since *epoch* was captured (while still admitted)."""
+        if self._publication_writers or (project is not None and self._project_writers.get(project, 0)):
+            return True
+        if project is not None:
+            current: tuple[Any, ...] = (
+                (
+                    self.store.generation, self._publication_epoch,
+                    self._project_epochs.get(project, 0), self._activation_epoch,
+                )
+                if len(epoch) == 4
+                else (
                     self.store.generation, self._publication_epoch,
                     self._project_epochs.get(project, 0),
                 )
-            else:
-                current = (self.store.generation, self._publication_epoch)
-            if epoch != current:
-                raise PublicationEpochChanged("current-roster observation changed before publication")
-            if dependency_epochs:
-                for dep, dep_epoch in dependency_epochs.items():
-                    if self._project_writers.get(dep, 0) or self._project_epochs.get(dep, 0) != dep_epoch:
-                        raise PublicationEpochChanged("current-roster observation changed before publication")
-            yield
+            )
+        else:
+            current = (
+                (self.store.generation, self._publication_epoch, self._activation_epoch)
+                if len(epoch) == 3
+                else (self.store.generation, self._publication_epoch)
+            )
+        if epoch != current:
+            return True
+        if dependency_epochs:
+            for dep, dep_epoch in dependency_epochs.items():
+                if self._project_writers.get(dep, 0) or self._project_epochs.get(dep, 0) != dep_epoch:
+                    return True
+        return False
+
+    def _activation_changed_locked(
+        self, epoch: tuple[Any, ...], *, project: str | None = None,
+    ) -> bool:
+        if not self._admitting or epoch[0] != self.store.generation:
+            return True
+        expected_len = 4 if project is not None else 3
+        return len(epoch) == expected_len and epoch[-1] != self._activation_epoch
+
+    @contextmanager
+    def publication_current(
+        self, epoch: tuple[Any, ...], *, project: str | None = None,
+        dependency_epochs: dict[str, int] | None = None,
+    ) -> Iterator[bool]:
+        """Fence closed/reactivated owners; report mid-sweep changes instead of aborting."""
+        with self._lock:
+            if self._activation_changed_locked(epoch, project=project):
+                raise ProjectionUnavailable("current-roster observation changed before publication")
+            yield self._epoch_changed_locked(
+                epoch, project=project, dependency_epochs=dependency_epochs,
+            )
 
     def _set_claim_dependencies_locked(self, project: str, claim_dependencies: Iterable[str]) -> None:
         new_deps = {dep for dep in claim_dependencies if dep and dep != project}
@@ -844,14 +786,16 @@ class WorktreesRuntime:
             started = min(started, collected_from)
         with self._lock:
             store = self.store
-            epoch: tuple[str, int] | tuple[str, int, int] = (
+            epoch: tuple[Any, ...] = (
                 expected_epoch if expected_epoch is not None else (
-                    store.generation, self._publication_epoch, self._project_epochs.get(project, 0),
+                    store.generation, self._publication_epoch,
+                    self._project_epochs.get(project, 0), self._activation_epoch,
                 )
             )
         prepared = worktrees_incremental.prepare_for_publish(
             store, project, rows, observed_at=observed_at, incremental=incremental,
         )
+        mid_sweep_changed = False
         with ExitStack() as publication:
             try:
                 # Control transitions take state before activation. Retain activation
@@ -861,7 +805,8 @@ class WorktreesRuntime:
                     publication.enter_context(self.observations.publication(project))
                     with self.publication_current(
                         epoch, project=project, dependency_epochs=dependency_epochs,
-                    ):
+                    ) as changed_during_sweep:
+                        mid_sweep_changed = changed_during_sweep
                         if self.store is not store:
                             raise ProjectionUnavailable("current-roster publisher changed")
                         store.publish_prepared(prepared, authority_check=self._elected)
@@ -887,14 +832,34 @@ class WorktreesRuntime:
                 raise
             # Still under the activation lock: a re-election that clears the
             # freshness map cannot interleave with this publication's mark.
+            wake_for_followup = False
             with self._lock:
                 self._publication_errors.pop(project, None)
                 self._unready_demand.discard(project)
                 self._refreshed[project] = started
-                self._changed_pending.pop(project, None)
+                if (
+                    mid_sweep_changed
+                    or (
+                        self._admitting
+                        and epoch[0] == self.store.generation
+                        and self._epoch_changed_locked(
+                            epoch, project=project, dependency_epochs=dependency_epochs,
+                        )
+                    )
+                ):
+                    mid_sweep_changed = True
+                    # Note concurrent changes for the next throttled sweep instead
+                    # of discarding this publication and stun-locking updates.
+                    self._changed_pending[project] = 0
+                    self._changed_projects.add(project)
+                    wake_for_followup = self._admitting
+                else:
+                    self._changed_pending.pop(project, None)
             self.incremental.clear_targets(project)
-            if refresh_requests:
+            if refresh_requests and not mid_sweep_changed:
                 self.refreshes.complete(project, refresh_requests, read=self.read_publication)
+        if wake_for_followup and self._wake is not None:
+            self._wake.set()
         self.feed.changed(project)
 
     def note_changed(self, path: str | None) -> None:
