@@ -13,7 +13,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-    "agent-index>=0.10.12.dev1",
+    "agent-index>=0.1.0.dev1",
     "agent-procutil>=0.1.0.dev8",
     "pyyaml>=6.0",
     "packaging>=23",
@@ -21,8 +21,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-fleet = ["agent-index[store,server,fleet]>=0.10.12.dev1"]
-native = ["agent-index[store,server]>=0.10.12.dev1"]
+fleet = ["agent-index[store,server,fleet]>=0.1.0.dev1"]
+native = ["agent-index[store,server]>=0.1.0.dev1"]
 test = [
     "pytest",
     "httpx>=0.27",
@@ -32,6 +32,9 @@ test = [
 
 [project.scripts]
 agent-index-service = "agent_index_service.__main__:main"
+
+[tool.copilot-extensions.application-sources]
+agent-index = "agent-index"
 
 [tool.setuptools.packages.find]
 where = ["src"]

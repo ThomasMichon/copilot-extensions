@@ -115,6 +115,9 @@ dev = [
 [project.scripts]
 agent-index = "agent_index.__main__:main"
 
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

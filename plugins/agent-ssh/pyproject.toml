@@ -75,6 +75,9 @@ agent-remote-login-shell = { path = "../../libs/remote-login-shell", editable = 
 [project.scripts]
 agent-ssh = "agent_ssh.__main__:main"
 
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

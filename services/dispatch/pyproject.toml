@@ -39,6 +39,9 @@ dependencies = [
 [project.scripts]
 agent-dispatch-service = "agent_dispatch_service.__main__:main"
 
+[tool.copilot-extensions.application-sources]
+agent-dispatch = "agent-dispatch"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 

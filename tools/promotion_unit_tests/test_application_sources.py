@@ -602,3 +602,61 @@ def test_publishing_applications_leaves_every_legacy_byte_of_the_composition_unc
     else:
         assert not (tmp_path / "apps/agent-example").exists()
     assert _composed_outside_apps(tmp_path) == legacy
+
+
+def test_every_first_party_application_dependency_declares_application_sources() -> None:
+    """Every runtime dependency naming a first-party application must declare application-sources."""
+    import sys
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    from application_sources import application_sources, canonical_application, declared_projects
+    from standalone_python_artifacts import COMPONENTS
+
+    repo = Path(__file__).resolve().parents[2]
+    distributions: dict[str, str] = {}
+    project_files: list[Path] = []
+    for pyproject in sorted((repo / "plugins").glob("*/pyproject.toml")):
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        distributions[canonicalize_name(data["project"]["name"])] = pyproject.parent.name
+        project_files.append(pyproject)
+    for component, relative in sorted(COMPONENTS.items()):
+        pyproject = repo / relative / "pyproject.toml"
+        if pyproject.is_file():
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            distributions[canonicalize_name(data["project"]["name"])] = f"standalone:{component}"
+            project_files.append(pyproject)
+    for name, path in sorted(declared_projects(repo).items()):
+        pyproject = path / "pyproject.toml"
+        if pyproject.is_file():
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            distributions[canonicalize_name(data["project"]["name"])] = name
+            project_files.append(pyproject)
+
+    missing: list[str] = []
+    for pyproject in project_files:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        self_name = canonicalize_name(data["project"]["name"])
+        associations = application_sources(data)
+        deps = list(data["project"].get("dependencies", []))
+        for extra, values in data["project"].get("optional-dependencies", {}).items():
+            if extra not in {"dev", "test"}:
+                deps.extend(values)
+        for raw in deps:
+            req = canonicalize_name(Requirement(raw).name)
+            if req not in distributions or req == self_name:
+                continue
+            expected = distributions[req]
+            if associations.get(req) != expected:
+                missing.append(
+                    f"{pyproject.relative_to(repo).as_posix()}: {req} -> expected {expected!r}, "
+                    f"got {associations.get(req)!r}"
+                )
+            else:
+                assert canonical_application(repo, expected).is_dir()
+    assert missing == []

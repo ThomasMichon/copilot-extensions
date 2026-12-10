@@ -20,6 +20,9 @@ dev = ["pytest>=9.1.1", "setuptools>=83.0.0", "wheel", "pyyaml>=6.0.3"]
 [project.scripts]
 agent-pull-requests-service = "agent_pull_requests_service.__main__:main"
 
+[tool.copilot-extensions.application-sources]
+agent-pull-requests = "agent-pull-requests"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
