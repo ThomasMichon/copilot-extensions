@@ -291,3 +291,67 @@ def test_real_subprocess_arbitrary_cwd_anchors_body_file_and_scrubs_git_env(
     assert all(row["leaked"] == [] for row in rows)
     body_arg = next(arg for arg in rows[1]["argv"] if arg.startswith("--body-file="))
     assert Path(body_arg.split("=", 1)[1]).resolve() == note.resolve()
+
+
+def test_nan_receipt_does_not_contaminate_unknown_fallback_json(
+    aw_cmd: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    nan_raw = (
+        '{"schema":"agent-worktrees.pr-comment","version":1,"repo":"octo/example","number":7,'
+        '"operation_id":"op-c1","expected_head":"' + HEAD + '","observed_head":"' + HEAD + '",'
+        '"provider":"github","actor":"alice","ok":true,"reason":"posted","error":"",'
+        '"receipt":{"id":NaN,"author":"alice"},"actions":{"comment":{"status":"confirmed"}}}'
+    )
+    calls = _stub_run(monkeypatch, _caps(provider="github"), nan_raw)
+    rc = cli.main([
+        "comment", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
+        "--operation-id", "op-c1", "--body", "hello", "--worktrees-command", aw_cmd, "--json",
+    ])
+    assert rc == 1
+    raw_out = capsys.readouterr().out
+    out = json.loads(raw_out)
+    json.dumps(out, allow_nan=False)
+    assert out["actions"]["comment"]["status"] == "unknown"
+    assert "owner_observation" not in out
+    assert len(calls) == 2
+
+
+def test_owned_cleanup_error_settles_or_transfers_custody_without_replay(
+    aw_cmd: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    settled_deadlines: list[float] = []
+
+    class _SettlingCleanupError(OwnedCleanupError):
+        def __init__(self) -> None:
+            subprocess.SubprocessError.__init__(self, "cleanup pending")
+
+        def retry_cleanup(self, *, deadline: float) -> None:
+            settled_deadlines.append(deadline)
+
+    calls = _stub_run(monkeypatch, _caps(provider="github"), _SettlingCleanupError())
+    rc = cli.main([
+        "comment", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
+        "--operation-id", "op-c1", "--body", "hello", "--worktrees-command", aw_cmd, "--json",
+    ])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["actions"]["comment"]["status"] == "unknown"
+    assert len(settled_deadlines) == 1
+    assert len(calls) == 2
+
+    class _UnsettledCleanupError(OwnedCleanupError):
+        def __init__(self) -> None:
+            subprocess.SubprocessError.__init__(self, "cleanup still blocked")
+
+        def retry_cleanup(self, *, deadline: float) -> None:
+            raise self
+
+    calls2 = _stub_run(monkeypatch, _caps(provider="github"), _UnsettledCleanupError())
+    with pytest.raises(_UnsettledCleanupError):
+        cli.main([
+            "comment", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
+            "--operation-id", "op-c1", "--body", "hello", "--worktrees-command", aw_cmd, "--json",
+        ])
+    assert len(calls2) == 2

@@ -11,6 +11,8 @@ import sys
 import time
 from typing import Any, cast
 
+from agent_procutil.owned_process import OwnedCleanupError
+
 from .native_command import run_command
 from .watch_provider import NATIVE_SNAPSHOT_TIMEOUT, command_path, fetch_snapshot
 
@@ -246,6 +248,8 @@ def run(
                 _mutation(args, launch) if args.command in ("create", "merge")
                 else _read(args, launch)
             )
+    except OwnedCleanupError:
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         code, payload = 1, {"error": str(exc), "repo": args.repo}
         if args.command == "ready":

@@ -7,7 +7,10 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any
+
+from agent_procutil.owned_process import OwnedCleanupError
 
 from .native_command import run_command
 
@@ -205,10 +208,25 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     parsed: Any = None
     try:
         response = run_command(argv, timeout=90.0, **run_kwargs)
-        parsed = json.loads(response.stdout)
-        json.dumps(parsed, allow_nan=False)
+        candidate = json.loads(response.stdout)
+        json.dumps(candidate, allow_nan=False)
+        parsed = candidate
         _validate(parsed, args, provider, response.returncode, canonical_event=canonical_event)
         return response.returncode, parsed
+    except OwnedCleanupError as cleanup_error:
+        cleanup_error.retry_cleanup(deadline=time.monotonic() + 5.0)
+        return 1, failure(
+            args,
+            (
+                "Selected native review response is unconfirmed after delayed cleanup settlement; "
+                "retain this operation ID and reconcile before retrying"
+                if is_review else
+                "Selected native comment response is unconfirmed after delayed cleanup settlement; "
+                "retain this operation ID and reconcile before retrying"
+            ),
+            provider=provider,
+            status="unknown",
+        )
     except (ValueError, TypeError, RecursionError, OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
         result = failure(
             args,
