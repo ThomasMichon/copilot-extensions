@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     session_id TEXT PRIMARY KEY,
     machine TEXT,
     cwd TEXT,
+    canonical_cwd TEXT,
     worktree_id TEXT,
     repo TEXT,
     branch TEXT,

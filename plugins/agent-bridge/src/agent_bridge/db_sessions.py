@@ -101,19 +101,22 @@ class _SessionsMixin:
                 assert_placement_free_in_tx,
                 dir_ownership_key,
                 local_machine_key,
+                norm_path,
                 _dir_keys,
             )
 
+            explicit_keys = _dir_keys(placement_explicit_dir) if placement_explicit_dir else frozenset()
+            anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
+            canonical_owner_dir = norm_path(placement_anchor_dir or placement_explicit_dir)
             try:
                 cfg_obj = _json.loads(config_json) if config_json else {}
                 if not isinstance(cfg_obj, dict):
                     cfg_obj = {}
             except ValueError:
                 cfg_obj = {}
-            if not allow_additional_anchor:
-                cfg_obj["placement_assigned"] = True
-            if placement_explicit_dir:
-                cfg_obj["placement_dir"] = placement_explicit_dir
+            cfg_obj["placement_assigned"] = True
+            if canonical_owner_dir:
+                cfg_obj["placement_dir"] = canonical_owner_dir
             config_json = _json.dumps(cfg_obj)
             parameters = (session_id, name, agent_name, caller_id, caller_session_id,
                  target_dir, target_type,
@@ -121,12 +124,9 @@ class _SessionsMixin:
                  int(background_recovery_enabled and runtime_admission is None),
                  now, now, acp_session_id, admission_document(runtime_admission))
 
-            explicit_keys = _dir_keys(placement_explicit_dir) if placement_explicit_dir else frozenset()
-            anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
-            owner_dir = placement_anchor_dir or placement_explicit_dir
             canonical_dir_owner = (
-                dir_ownership_key(owner_dir)
-                if owner_dir and not allow_additional_anchor
+                dir_ownership_key(canonical_owner_dir)
+                if canonical_owner_dir and not allow_additional_anchor
                 else None
             )
             local_host = (
@@ -154,18 +154,22 @@ class _SessionsMixin:
                     local_machine=local_host,
                 )
                 conn.execute(statement, parameters)
-                if placement_worktree_id is not None and not allow_additional_anchor:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO worktree_ownership "
-                        "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                        (placement_worktree_id, session_id, now, now),
-                    )
-                if canonical_dir_owner is not None:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO worktree_ownership "
-                        "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                        (canonical_dir_owner, session_id, now, now),
-                    )
+                # Handoff replacement preserves the active predecessor's ownership
+                # reservation until link_succession commits, so a failed successor
+                # spawn never exposes the live predecessor's worktree to CLI races.
+                if not exclude_session_ids:
+                    if placement_worktree_id is not None and not allow_additional_anchor:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (placement_worktree_id, session_id, now, now),
+                        )
+                    if canonical_dir_owner is not None:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (canonical_dir_owner, session_id, now, now),
+                        )
                 if _on_create is not None:
                     _on_create(conn)
             return
@@ -447,9 +451,11 @@ class _SessionsMixin:
             "UPDATE sessions SET predecessor_id=?, updated_at=? WHERE id=?",
             (predecessor_id, now, successor_id),
         )
+        # Transfer predecessor's ownership reservations atomically to successor
+        # now that succession has committed (never clobbered during a failed spawn).
         self.execute_write(
-            "DELETE FROM worktree_ownership WHERE session_id=?",
-            (predecessor_id,),
+            "UPDATE worktree_ownership SET session_id=?, updated_at=? WHERE session_id=?",
+            (successor_id, now, predecessor_id),
         )
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:

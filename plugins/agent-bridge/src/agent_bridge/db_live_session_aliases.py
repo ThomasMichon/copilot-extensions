@@ -69,9 +69,9 @@ def _newer_progress(predecessor: Any, successor: Any) -> Any:
 
 
 _REGISTER_SQL = (
-    "INSERT INTO live_sessions (session_id, machine, cwd, worktree_id, repo, branch, "
+    "INSERT INTO live_sessions (session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, "
     "pid, role, driven_by, venue, process_started_at, dispatch_origin_json, status, registered_at, updated_at) "
-    f"SELECT {CANONICAL_SESSION_SQL}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', ?, ? "
+    f"SELECT {CANONICAL_SESSION_SQL}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', ?, ? "
     "WHERE NOT EXISTS ("
     "  SELECT 1 FROM worktree_ownership wo "
     "  JOIN sessions s ON s.id = wo.session_id "
@@ -85,6 +85,7 @@ _REGISTER_SQL = (
     # A heartbeat that omits metadata (only the id, while the extension's own
     # metadata resolves) keeps what's known, like pid: never erase targeting.
     "machine=COALESCE(excluded.machine, live_sessions.machine), cwd=COALESCE(excluded.cwd, live_sessions.cwd), "
+    "canonical_cwd=COALESCE(excluded.canonical_cwd, live_sessions.canonical_cwd), "
     "worktree_id=COALESCE(excluded.worktree_id, live_sessions.worktree_id), "
     "repo=COALESCE(excluded.repo, live_sessions.repo), "
     "branch=COALESCE(excluded.branch, live_sessions.branch), pid=COALESCE(excluded.pid, live_sessions.pid), "
@@ -177,8 +178,9 @@ def register_live_session_atomic(
         else local_machine_key(fallback_machine=getattr(db, "_local_machine", None))
     )
     is_local_req = venue is None and is_local_machine_name(machine, local_host)
+    canonical_cwd = norm_path(cwd) if is_local_req and cwd else None
     requested_dir_key = (
-        dir_ownership_key(norm_path(cwd)) if is_local_req and cwd else None
+        dir_ownership_key(canonical_cwd) if canonical_cwd else None
     )
     conn = db._get_conn()
     with db._write_lock:
@@ -193,7 +195,7 @@ def register_live_session_atomic(
                 "process_started_at": process_started_at,
             }
             existing = conn.execute(
-                "SELECT machine, cwd, worktree_id, repo, branch, pid, role, driven_by, "
+                "SELECT machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
                 "venue, process_started_at, status, updated_at "
                 "FROM live_sessions WHERE session_id=?", (session_id,),
             ).fetchone()
@@ -222,18 +224,23 @@ def register_live_session_atomic(
                 str(eff_machine) if eff_machine is not None else None,
                 local_host,
             )
+            existing_canon = (
+                existing["canonical_cwd"] or lexical_path_key(existing["cwd"])
+                if existing is not None
+                else None
+            )
             eff_dir_key = (
                 requested_dir_key
                 if requested_dir_key is not None
                 else (
-                    dir_ownership_key(lexical_path_key(existing["cwd"]))
-                    if is_local_eff and existing is not None and existing["cwd"]
+                    dir_ownership_key(existing_canon)
+                    if is_local_eff and existing_canon
                     else None
                 )
             )
             cur = conn.execute(
                 _REGISTER_SQL,
-                (session_id, session_id, machine, cwd, worktree_id, repo, branch, pid,
+                (session_id, session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid,
                  role, driven_by, venue, process_started_at, origin, now, now, worktree_id,
                  worktree_id, eff_dir_key, eff_dir_key, eff_dir_key, eff_dir_key),
             )

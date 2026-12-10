@@ -1395,6 +1395,273 @@ def test_worktree_id_create_checks_and_reserves_resolved_directory_both_orders(
     asyncio.run(exercise())
 
 
+def test_pre_upgrade_stopped_worktree_and_additional_anchor_survive_gc_and_restart(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-upgrade stopped worktree rows (no config_json/ownership) and additional-anchor survive GC."""
+    from agent_bridge.models import RetentionConfig
+
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-add-anchor"])
+    wt_dir = tmp_path / "wt-pre-upgrade"
+    anchor_dir = tmp_path / "anchor-add-gc"
+    wt_dir.mkdir()
+    anchor_dir.mkdir()
+    old_ts = time.time() - 10 * 86400
+
+    # 1. Pre-upgrade stopped worktree session: config_json=None, no worktree_ownership row.
+    legacy_target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id="wt-pre-upgrade",
+    )
+    tmp_db.create_session(
+        "legacy-pre-upgrade", "leg", "example", str(wt_dir), "local", "stopped", old_ts,
+        target_json=legacy_target.to_json(), config_json=None,
+    )
+    tmp_db.update_session_acp_id("legacy-pre-upgrade", "native-legacy-wt")
+
+    # 2. Additional-anchor session created with allow_additional_anchor=True, then stopped.
+    manager = SessionManager(tmp_db, retention=RetentionConfig(vacuum=False))
+    async def _create_and_stop_additional() -> str:
+        sess = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(anchor_dir), project="example", explicit_cwd=True),
+            agent_name="example",
+            placement_anchor_dir=norm_path(str(anchor_dir)),
+            allow_additional_anchor=True,
+        )
+        await manager.stop_session(sess.session_id)
+        return sess.session_id
+    add_sid = asyncio.run(_create_and_stop_additional())
+    tmp_db.execute_write("UPDATE sessions SET updated_at=? WHERE id=?", (old_ts, add_sid))
+
+    gc_result = manager.gc(now=time.time())
+    assert "legacy-pre-upgrade" not in gc_result["pruned"]
+    assert add_sid not in gc_result["pruned"]
+
+    # Restart daemon and confirm both survive and still enforce admission.
+    restarted = SessionManager(tmp_db, retention=RetentionConfig(vacuum=False))
+    assert restarted.get_session("legacy-pre-upgrade", exact=True) is not None
+    assert restarted.get_session(add_sid, exact=True) is not None
+    async def _verify_blocked() -> None:
+        with pytest.raises(PlacementAdmissionError) as e_wt:
+            await restarted.start_session(
+                SpawnTarget(type="local", cwd=str(wt_dir), project="example", worktree_id="wt-pre-upgrade"),
+                agent_name="example",
+            )
+        assert e_wt.value.code == "placement_assigned"
+        with pytest.raises(PlacementAdmissionError) as e_anc:
+            await restarted.start_session(
+                SpawnTarget(type="local", cwd=str(anchor_dir), project="example", explicit_cwd=True),
+                agent_name="example",
+                placement_anchor_dir=norm_path(str(anchor_dir)),
+                allow_additional_anchor=False,
+            )
+        assert e_anc.value.code == "anchor_additional_requires_break_glass"
+    asyncio.run(_verify_blocked())
+
+
+def test_failed_handoff_preserves_predecessor_ownership_against_cli_registration(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed handoff successor spawn must not clobber the active predecessor's ownership lock."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-pred-live"])
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)),
+    )
+    wt_dir = tmp_path / "wt-failed-handoff"
+    wt_dir.mkdir()
+    manager = SessionManager(tmp_db)
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id="wt-failed-handoff",
+        explicit_cwd=True,
+    )
+
+    async def exercise() -> None:
+        pred = await manager.start_session(target, agent_name="example")
+        assert pred.status == SessionStatus.IDLE
+
+        # Fail the successor launch inside _connect_via_session_host.
+        async def _boom(self: SessionManager, _t: SpawnTarget, **_kw: Any) -> Any:
+            raise RuntimeError("injected successor failure")
+
+        monkeypatch.setattr(SessionManager, "_connect_via_session_host", _boom)
+        with pytest.raises(RuntimeError):
+            await manager.handoff_session(pred.session_id, seed_text="brief")
+
+        # Predecessor is still active and still owns worktree_ownership -> CLI must be refused!
+        cli_status = tmp_db.register_live_session(
+            session_id="cli-after-failed-handoff",
+            machine=local_machine_key(),
+            worktree_id="wt-failed-handoff",
+            repo="example",
+            branch="main",
+            cwd=str(wt_dir),
+            pid=8888,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_status == "reserved"
+
+    asyncio.run(exercise())
+
+
+def test_noncanonical_anchor_persists_canonical_dir_for_assignment_and_custody(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anchor created through a relative/symlink path still blocks direct-anchor and custody bypass."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-rel-anchor"])
+    real_anchor = tmp_path / "real-anchor"
+    nested = real_anchor / "sub"
+    nested.mkdir(parents=True)
+    alias_anchor = str(nested / "..")  # distinct spelling resolving to real_anchor
+
+    manager = SessionManager(tmp_db)
+    async def exercise() -> None:
+        # 1. Direct-anchor created with non-canonical spelling and worktree_id=None.
+        incumbent = await manager.start_session(
+            SpawnTarget(type="local", cwd=alias_anchor, project="example", explicit_cwd=True),
+            agent_name="example",
+            placement_anchor_dir=norm_path(alias_anchor),
+            allow_additional_anchor=False,
+        )
+        # 2. Second direct-anchor targeting real_anchor (no additional-anchor) is refused.
+        with pytest.raises(PlacementAdmissionError) as refused:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(real_anchor), project="example", explicit_cwd=True),
+                agent_name="example",
+                placement_anchor_dir=norm_path(str(real_anchor)),
+                allow_additional_anchor=False,
+            )
+        assert refused.value.code == "anchor_additional_requires_break_glass"
+
+        # 3. Retained runtime custody on incumbent blocks even additional-anchor at real_anchor.
+        owner = RuntimeInstallation(
+            "installation-rel", "source-rel", str(tmp_db.db_path.parent), str(tmp_db.db_path.absolute()),
+        )
+        epoch = tmp_db.initialize_runtime_epoch(owner)
+        admission = tmp_db.enroll_runtime_producer(
+            owner, epoch.epoch, RuntimeProducer("frontend-rel", 202, "native-birth-rel"),
+        )
+        tmp_db.execute_write(
+            "INSERT INTO turns(session_id,turn_index,prompt,runtime_custody_json) VALUES (?,?,?,?)",
+            (incumbent.session_id, 0, "held", admission.document()),
+        )
+        with pytest.raises(PlacementAdmissionError) as custody_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(real_anchor), project="example", explicit_cwd=True),
+                agent_name="example",
+                placement_anchor_dir=norm_path(str(real_anchor)),
+                allow_additional_anchor=True,
+            )
+        assert custody_blocked.value.code == "anchor_custody_held"
+
+    asyncio.run(exercise())
+
+
+def test_discover_local_agents_loads_capability_maps_once_for_many_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovering N projects must not re-read/re-parse repos.yaml or projects.yaml per project."""
+    import yaml
+    from agent_bridge.agent_registry import discover_local_agents
+
+    proj_lines = ["projects:"]
+    repo_lines = ["repos:"]
+    for i in range(12):
+        pdir = tmp_path / f"proj-{i}"
+        pdir.mkdir()
+        proj_lines.append(f"  proj-{i}:")
+        proj_lines.append(f'    anchor: "{pdir.as_posix()}"')
+        if i % 3 == 0:
+            repo_lines.append(f"  proj-{i}:")
+            repo_lines.append("    class: singleton")
+        elif i % 3 == 1:
+            repo_lines.append(f"  proj-{i}:")
+            repo_lines.append("    class: worktree")
+
+    projects_yaml = tmp_path / "projects.yaml"
+    repos_yaml = tmp_path / "repos.yaml"
+    projects_yaml.write_text("\n".join(proj_lines) + "\n", encoding="utf-8")
+    repos_yaml.write_text("\n".join(repo_lines) + "\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(projects_yaml))
+    monkeypatch.setenv("AGENT_WORKTREES_REPOS_YAML", str(repos_yaml))
+
+    parse_count = 0
+    real_safe_load = yaml.safe_load
+
+    def _counting_safe_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal parse_count
+        parse_count += 1
+        return real_safe_load(*args, **kwargs)
+
+    monkeypatch.setattr(yaml, "safe_load", _counting_safe_load)
+    discovered = discover_local_agents()
+    assert len(discovered) == 12
+    assert discovered["proj-0"].supports_worktrees is False
+    assert discovered["proj-1"].supports_worktrees is True
+    assert discovered["proj-2"].supports_worktrees is True
+    assert parse_count <= 2, f"expected O(1) YAML parses, got {parse_count}"
+
+
+def test_canonical_cli_registration_blocks_realpath_directory_and_anchor_create(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A directory-only CLI registered via a symlink/alias path blocks real-path directory & anchor creates."""
+    real_dir = tmp_path / "real-checkout"
+    real_dir.mkdir()
+    alias_dir = tmp_path / "symlink-alias"
+    try:
+        alias_dir.symlink_to(real_dir, target_is_directory=True)
+        cli_cwd = str(alias_dir)
+    except OSError:
+        # Windows without Developer Mode symlink privilege: simulate canonical alias mapping.
+        alias_dir.mkdir()
+        cli_cwd = str(alias_dir)
+        real_canon = norm_path(str(real_dir))
+        alias_lex = norm_path(cli_cwd)
+        orig_norm = norm_path
+        monkeypatch.setattr(
+            "agent_bridge.placement_admission.norm_path",
+            lambda p: real_canon if p and orig_norm(p) == alias_lex else orig_norm(p),
+        )
+
+    assert tmp_db.register_live_session(
+        session_id="cli-symlink-live",
+        machine=local_machine_key(),
+        worktree_id=None,
+        repo="example",
+        branch="main",
+        cwd=cli_cwd,
+        pid=9090,
+        role="worker",
+        now=time.time(),
+    ) == "live"
+    row = tmp_db.get_live_session("cli-symlink-live")
+    assert row is not None
+    assert row["cwd"] == cli_cwd
+    assert row["canonical_cwd"] == norm_path(str(real_dir))
+
+    manager = SessionManager(tmp_db)
+    async def exercise() -> None:
+        with pytest.raises(PlacementAdmissionError) as dir_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(real_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert dir_blocked.value.code == "placement_assigned"
+
+        with pytest.raises(PlacementAdmissionError) as anc_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(real_dir), project="example", explicit_cwd=True),
+                agent_name="example",
+                placement_anchor_dir=norm_path(str(real_dir)),
+                allow_additional_anchor=False,
+            )
+        assert anc_blocked.value.code == "anchor_additional_requires_break_glass"
+
+    asyncio.run(exercise())
+
+
+
 
 
 

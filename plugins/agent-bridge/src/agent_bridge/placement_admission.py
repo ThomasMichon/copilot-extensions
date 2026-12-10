@@ -111,43 +111,55 @@ def _manager_local_machine(mgr: Any) -> str:
     return local_machine_key(resolver, fallback_machine=db_machine)
 
 
-def resolve_repo_worktree_capability(repo_name: str | None) -> bool | None:
+def load_repo_worktree_capabilities() -> dict[str, bool]:
+    """Load normalized repo-name -> worktree capability map from ``repos.yaml`` once."""
+    try:
+        import yaml
+    except ImportError:
+        return {}
+    from .agent_registry_common import _REPOS_YAML_DEFAULT
+
+    repos_path = Path(
+        os.environ.get("AGENT_WORKTREES_REPOS_YAML", _REPOS_YAML_DEFAULT)
+    ).expanduser()
+    if not repos_path.exists():
+        return {}
+    try:
+        repos_doc = yaml.safe_load(repos_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    repos = repos_doc.get("repos") if isinstance(repos_doc, dict) else None
+    if not isinstance(repos, dict):
+        return {}
+    caps: dict[str, bool] = {}
+    for key, value in repos.items():
+        if not isinstance(value, dict):
+            continue
+        repo_class = str(value.get("class") or "").strip().lower()
+        if repo_class in {"worktree", "knowledge"}:
+            caps[_normalize_repo_basename(str(key))] = True
+        elif repo_class in {"singleton", "reference"}:
+            caps[_normalize_repo_basename(str(key))] = False
+    return caps
+
+
+def resolve_repo_worktree_capability(
+    repo_name: str | None,
+    *,
+    repo_caps: Mapping[str, bool] | None = None,
+) -> bool | None:
     """Resolve authoritative worktree capability from ``repos.yaml`` / ``projects.yaml``."""
     if not isinstance(repo_name, str) or not repo_name.strip():
         return None
+    want = _normalize_repo_basename(repo_name)
+    caps = repo_caps if repo_caps is not None else load_repo_worktree_capabilities()
+    if want in caps:
+        return caps[want]
     try:
         import yaml
     except ImportError:
         return None
-    from .agent_registry_common import (
-        _PROJECTS_YAML_DEFAULT,
-        _REPOS_YAML_DEFAULT,
-        parse_worktree_capability,
-    )
-
-    want = _normalize_repo_basename(repo_name)
-    repos_path = Path(
-        os.environ.get("AGENT_WORKTREES_REPOS_YAML", _REPOS_YAML_DEFAULT)
-    ).expanduser()
-    if repos_path.exists():
-        try:
-            repos_doc = yaml.safe_load(repos_path.read_text(encoding="utf-8")) or {}
-        except Exception:
-            repos_doc = {}
-        repos = repos_doc.get("repos") if isinstance(repos_doc, dict) else None
-        if isinstance(repos, dict):
-            entry = repos.get(repo_name)
-            if not isinstance(entry, dict):
-                for key, value in repos.items():
-                    if isinstance(value, dict) and _normalize_repo_basename(str(key)) == want:
-                        entry = value
-                        break
-            if isinstance(entry, dict):
-                repo_class = str(entry.get("class") or "").strip().lower()
-                if repo_class in {"worktree", "knowledge"}:
-                    return True
-                if repo_class in {"singleton", "reference"}:
-                    return False
+    from .agent_registry_common import _PROJECTS_YAML_DEFAULT, parse_worktree_capability
 
     projects_path = Path(
         os.environ.get("AGENT_WORKTREES_PROJECTS_YAML", _PROJECTS_YAML_DEFAULT)
@@ -177,6 +189,38 @@ def resolve_repo_worktree_capability(repo_name: str | None) -> bool | None:
                     return False
                 return True
     return None
+
+
+def start_placement_kwargs(
+    manager: Any,
+    target: SpawnTarget,
+    *,
+    prepared_local_cwd: str | None,
+    placement_anchor_dir: str | None,
+    allow_additional_anchor: bool,
+    replace_session_id: str | None,
+) -> dict[str, Any]:
+    """Compute transactional placement arguments for ``Database.create_session``."""
+    if target.type != "local":
+        return {}
+    resolved_dir: str | None = None
+    if not placement_anchor_dir:
+        if target.explicit_cwd:
+            resolved_dir = norm_path(prepared_local_cwd or target.cwd)
+        elif (
+            target.worktree_id
+            and repo_name_from_anchor_key(target.worktree_id) is None
+            and prepared_local_cwd
+        ):
+            resolved_dir = norm_path(prepared_local_cwd)
+    return {
+        "placement_worktree_id": target.worktree_id,
+        "placement_explicit_dir": resolved_dir,
+        "placement_anchor_dir": placement_anchor_dir,
+        "allow_additional_anchor": allow_additional_anchor,
+        "exclude_session_ids": (replace_session_id,) if replace_session_id else (),
+        "local_machine": _manager_local_machine(manager),
+    }
 
 
 def _dir_keys(raw: str | None) -> frozenset[str]:
@@ -254,6 +298,17 @@ def _find_anchor_agent(
     return None, None
 
 
+def _live_session_rows(conn: sqlite3.Connection, *, where: str = "") -> list[sqlite3.Row]:
+    """Read live_sessions rows with optional ``canonical_cwd`` (compatible with older DBs)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(live_sessions)")}
+    canon_expr = "canonical_cwd" if "canonical_cwd" in cols else "NULL AS canonical_cwd"
+    clause = f" WHERE {where}" if where else ""
+    return conn.execute(
+        f"SELECT session_id, worktree_id, cwd, {canon_expr}, machine, venue, status, updated_at "
+        f"FROM live_sessions{clause}",
+    ).fetchall()
+
+
 def _anchor_session_ids(
     conn: sqlite3.Connection,
     *,
@@ -266,19 +321,23 @@ def _anchor_session_ids(
     """Return ``([(session_id, status), ...], [live_session_id, ...])`` using DB-only comparisons."""
     managed: list[tuple[str, str]] = []
     for row in conn.execute(
-        "SELECT id, status, target_dir, json_extract(target_json, '$.worktree_id') AS wid "
+        "SELECT id, status, target_dir, "
+        "CASE WHEN json_valid(config_json) = 1 "
+        "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
+        "json_extract(target_json, '$.worktree_id') AS wid "
         "FROM sessions WHERE status != 'ended' AND successor_id IS NULL AND target_type = 'local'",
     ).fetchall():
         sid = row["id"]
         if sid in exclude:
             continue
-        row_dir = lexical_path_key(row["target_dir"])
-        if (anchor_key and row["wid"] == anchor_key) or (row_dir is not None and row_dir in anchor_keys):
+        row_dirs = {
+            d for d in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"]))
+            if d is not None
+        }
+        if (anchor_key and row["wid"] == anchor_key) or bool(row_dirs & anchor_keys):
             managed.append((sid, row["status"]))
     live: list[str] = []
-    for row in conn.execute(
-        "SELECT session_id, worktree_id, cwd, machine, venue, status, updated_at FROM live_sessions",
-    ).fetchall():
+    for row in _live_session_rows(conn):
         sid = row["session_id"]
         row_dict = dict(row)
         if (
@@ -287,10 +346,11 @@ def _anchor_session_ids(
             or not live_session_is_fresh(row_dict, now, LIVE_SESSION_STALE_SECONDS)
         ):
             continue
-        row_dir = lexical_path_key(row["cwd"])
-        if (anchor_key and row["worktree_id"] == anchor_key) or (
-            row_dir is not None and row_dir in anchor_keys
-        ):
+        row_dirs = {
+            d for d in (lexical_path_key(row["cwd"]), lexical_path_key(row["canonical_cwd"]))
+            if d is not None
+        }
+        if (anchor_key and row["worktree_id"] == anchor_key) or bool(row_dirs & anchor_keys):
             live.append(sid)
     return managed, live
 
@@ -445,22 +505,22 @@ def assert_placement_free_in_tx(
                         worktree_id=worktree_id,
                         existing_session_id=row["session_id"],
                     )
-        for row in conn.execute(
-            "SELECT session_id, worktree_id, cwd, machine, venue, status, updated_at "
-            "FROM live_sessions WHERE cwd IS NOT NULL",
-        ).fetchall():
+        for row in _live_session_rows(conn, where="cwd IS NOT NULL"):
             row_dict = dict(row)
-            row_dir = lexical_path_key(row["cwd"])
+            row_dirs = {
+                d for d in (lexical_path_key(row["cwd"]), lexical_path_key(row["canonical_cwd"]))
+                if d is not None
+            }
             if (
                 row["session_id"] not in exclude
-                and row_dir is not None
-                and row_dir in eff_explicit_keys
+                and bool(row_dirs & eff_explicit_keys)
                 and _is_local_live_row(row_dict, local_host)
                 and live_session_is_fresh(row_dict, ts, LIVE_SESSION_STALE_SECONDS)
             ):
+                matched_dir = next(iter(row_dirs & eff_explicit_keys))
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir or row_dir} has a live session ({row['session_id']}); "
+                    f"Directory {explicit_dir or matched_dir} has a live session ({row['session_id']}); "
                     "attach/resume or end it before creating another",
                     worktree_id=row["worktree_id"] or worktree_id,
                     existing_session_id=row["session_id"],

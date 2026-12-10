@@ -250,10 +250,13 @@ class _SchemaMixin:
         )
         # The registering process's start time: with the pid, it tells a
         # same-process resume from an unrelated process that reused the pid.
-        if "process_started_at" not in {
+        live_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(live_sessions)")
-        }:
+        }
+        if "process_started_at" not in live_cols:
             conn.execute("ALTER TABLE live_sessions ADD COLUMN process_started_at REAL")
+        if "canonical_cwd" not in live_cols:
+            conn.execute("ALTER TABLE live_sessions ADD COLUMN canonical_cwd TEXT")
 
     def _ensure_columns(self, conn: sqlite3.Connection) -> None:
         """Apply the shared idempotent session-column preparation."""

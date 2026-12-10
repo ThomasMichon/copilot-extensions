@@ -111,7 +111,7 @@ class TestDbGcPrimitives:
         now = time.time()
         manager = SessionManager(tmp_db, retention=RetentionConfig(vacuum=False))
         for sid in ("predecessor", "successor", "unrelated"):
-            _mk(tmp_db, sid, "stopped", now - 10 * 86400)
+            _mk(tmp_db, sid, "ended", now - 10 * 86400)
         for sid, key in (("successor", "original-key"), ("unrelated", "other-key")):
             target = SpawnTarget(
                 type="local", project="fixture", worktree_id="shared-worktree",
@@ -134,7 +134,7 @@ class TestDbGcPrimitives:
         assert tmp_db.execute_read(
             "SELECT sql FROM sqlite_master WHERE name='creation_recovery_session_retained'"
         )[0]["sql"] == original_guard
-        assert tmp_db.gc_eligible_session_ids(["stopped"], now) == ["unrelated"]
+        assert tmp_db.gc_eligible_session_ids(["ended"], now) == ["unrelated"]
         with pytest.raises(sqlite3.IntegrityError, match="retained"):
             tmp_db.execute_write("DELETE FROM sessions WHERE id='successor'")
         assert manager.gc(now=now)["pruned"] == ["unrelated"]
