@@ -620,10 +620,12 @@ def test_differential_index_persist_matches_full_rebuild_across_add_move_and_rem
     assert "computed_at" not in closure_store.read("project", worktree_id="wt-closure")["worktrees"][0]["closure"]
 
 
-def test_published_ids_returns_exact_ids_without_decoding_rows(tmp_path, monkeypatch):
+def test_published_ids_returns_exact_ids_without_decoding_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store = projection.WorktreesProjection(tmp_path / "ids.sqlite3", wire_platform="linux")
     store.activate()
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         store.published_ids("project")
 
     store.publish("project", [_row(id="wt-a"), _row(id="wt-b")], observed_at=1)
@@ -641,6 +643,6 @@ def test_published_ids_returns_exact_ids_without_decoding_rows(tmp_path, monkeyp
     assert store.published_ids("project") == frozenset({"wt-b", "wt-c"})
 
     store.close()
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         store.published_ids("project")
 
