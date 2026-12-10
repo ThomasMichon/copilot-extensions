@@ -20,9 +20,12 @@ from agent_bridge.core_v2.actor import SessionEngine, SessionState
 from agent_bridge.core_v2.driver_transport import (
     DriverRemoteVenueTransport,
     ForwardTunnel,
+    _build_verified_local_bundle,
+    _default_bundle_builder,
 )
 from agent_bridge.core_v2.local_driver_transport import (
     LocalDriverVenueTransport,
+    _filter_live_local_registrations,
     _ProcTicksState,
     _read_local_boot_id,
     _read_proc_start_ticks,
@@ -164,6 +167,8 @@ class _FakeRemoteTransport:
     running: bool | Exception = True
     remote_home: str = "/home/remote-user"
     verify_verdicts: list[str] = field(default_factory=list)
+    pid_verdicts: list[list[str]] = field(default_factory=list)
+    reverse_specs: list[str] = field(default_factory=list)
     prepare_ok: bool = True
     promote_ok: bool = True
     run_replies: list[tuple[int, str, str] | Exception] = field(default_factory=list)
@@ -205,6 +210,12 @@ class _FakeRemoteTransport:
         if "os.replace" in command and "INSTALLED" in command:
             self.promote_calls += 1
             return (0, "INSTALLED\n", "") if self.promote_ok else (3, "", "digest mismatch")
+        if "/proc/self" in command and "DEAD" in command and "ALIVE" in command:
+            if self.pid_verdicts:
+                verdicts = self.pid_verdicts.pop(0)
+            else:
+                verdicts = ["ALIVE"] * max(1, command.count(":"))
+            return 0, "\n".join(verdicts) + "\n", ""
         if not self.run_replies:
             return 0, "", ""
         reply = self.run_replies.pop(0)
@@ -216,7 +227,7 @@ class _FakeRemoteTransport:
         return {"host_alias": "remote-box"}
 
     def reverse_forwards(self) -> list[str]:
-        return []
+        return list(self.reverse_specs)
 
 
 @dataclass
@@ -466,9 +477,218 @@ async def test_list_registrations_filters_previous_boot_hints_remote_and_local(
     async def fake_run_bundle(*_args: Any, **_kwargs: Any) -> tuple[int, str, str]:
         return 0, _list_json(hints=[stale_hint, live_hint], instance_boot_id=_BOOT_ID), ""
 
+    from agent_bridge.core_v2 import local_driver_transport
+
     monkeypatch.setattr(local_venue, "_run_bundle", fake_run_bundle)
+    monkeypatch.setattr(
+        local_driver_transport,
+        "_probe_proc_start_ticks",
+        lambda _pid: (_ProcTicksState.PRESENT, 9001),
+    )
     local_regs = await local_venue.list_registrations("sess-1")
     assert [r.launch_id for r in local_regs] == [_LAUNCH_ID]
+
+
+@pytest.mark.asyncio
+async def test_same_boot_dead_and_reused_pids_filtered_remote_and_local(
+    tmp_path: Path,
+) -> None:
+    fake_bundle = tmp_path / "session-host-cccc1111dddd2222.pyz"
+    fake_bundle.write_bytes(b"bundle")
+    dead_hint = _sample_hint(launch_id="b" * 32, host_pid=4001, host_start_ticks=100, port=50101)
+    unknown_hint = _sample_hint(
+        launch_id="c" * 32, host_pid=4002, host_start_ticks=200, port=50102
+    )
+    live_hint = _sample_hint(launch_id=_LAUNCH_ID, host_pid=4003, host_start_ticks=300, port=50103)
+
+    remote = _FakeRemoteTransport(
+        boundary="container",
+        verify_verdicts=["MATCH"],
+        pid_verdicts=[
+            ["DEAD"],
+            ["DEAD", "UNKNOWN", "ALIVE"],
+            ["DEAD"],
+        ],
+        run_replies=[
+            (0, _list_json(hints=[dead_hint]), ""),
+            (0, _list_json(hints=[dead_hint, unknown_hint, live_hint]), ""),
+            (0, _list_json(hints=[dead_hint]), ""),
+        ],
+    )
+    venue = DriverRemoteVenueTransport(
+        remote,
+        venue_id="container:crash-1",
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_builder=lambda: (fake_bundle, "cccc" * 16),
+    )
+
+    # 1. Crashed Host in same boot -> filtered out -> reconciler sees ABSENT (can relaunch).
+    reconciler = RegistrationReconciler()
+    target = SessionHostTarget(session_id="sess-1", secret_hex=_SECRET_HEX)
+    rec = await reconciler.reconcile_once(target, venue, passive=False)
+    assert rec.outcome is ReconcileOutcome.ABSENT
+
+    # 2. DEAD is excluded; UNKNOWN and ALIVE are preserved.
+    regs = await venue.list_registrations("sess-1")
+    assert [r.launch_id for r in regs] == ["c" * 32, _LAUNCH_ID]
+
+    # 3. Remote stop_host() succeeds when the dead Host's stale hint is filtered out.
+    dead_reg = HostRegistration(
+        session_id="sess-1",
+        launch_id="b" * 32,
+        remote_port=50101,
+        host_pid=4001,
+        host_start_ticks=100,
+        boot_id=_BOOT_ID,
+    )
+    assert await venue.stop_host(dead_reg) is True
+
+    # 4. Local filter: excludes ABSENT and PID-reused PRESENT; preserves UNREADABLE & matching.
+    local_candidates = [
+        HostRegistration("sess-1", "1" * 32, 50101, 5001, 100, _BOOT_ID),
+        HostRegistration("sess-1", "2" * 32, 50102, 5002, 200, _BOOT_ID),
+        HostRegistration("sess-1", "3" * 32, 50103, 5003, 300, _BOOT_ID),
+        HostRegistration("sess-1", "4" * 32, 50104, 5004, 400, _BOOT_ID),
+    ]
+    probe_map = {
+        5001: (_ProcTicksState.ABSENT, None),
+        5002: (_ProcTicksState.PRESENT, 999),  # PID reused
+        5003: (_ProcTicksState.UNREADABLE, None),
+        5004: (_ProcTicksState.PRESENT, 400),
+    }
+    kept = _filter_live_local_registrations(
+        local_candidates,
+        ticks_probe=lambda pid: probe_map[pid],
+    )
+    assert [r.launch_id for r in kept] == ["3" * 32, "4" * 32]
+
+
+def test_default_bundle_builder_uses_private_cache_and_ignores_shared_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(mode=0o700)
+    fake_tmp = tmp_path / "shared-tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+    if sys.platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(fake_home / "AppData" / "Local"))
+
+    from agent_remote_driver.session_host import bundle as driver_bundle
+
+    planted_dir = fake_tmp / "agent-remote-driver-bundles"
+    planted_dir.mkdir(parents=True)
+    planted = planted_dir / driver_bundle.bundle_filename()
+    planted.write_bytes(b"ATTACKER-PLANTED-PAYLOAD")
+
+    built_path, _sha = _default_bundle_builder()
+    assert built_path != planted
+    assert built_path.read_bytes() != b"ATTACKER-PLANTED-PAYLOAD"
+    assert built_path.parent.is_relative_to(fake_home)
+    if sys.platform != "win32":
+        assert (built_path.parent.stat().st_mode & 0o077) == 0
+        assert (built_path.stat().st_mode & 0o077) == 0
+
+        # Group-accessible or symlinked local cache directory must fail closed.
+        unsafe_dir = tmp_path / "unsafe-cache"
+        unsafe_dir.mkdir()
+        os.chmod(unsafe_dir, 0o750)  # noqa: S103 -- intentionally testing unsafe-dir rejection
+        with pytest.raises(PermissionError):
+            _build_verified_local_bundle(unsafe_dir)
+
+        link_dir = tmp_path / "link-cache"
+        link_dir.symlink_to(built_path.parent)
+        with pytest.raises(PermissionError):
+            _build_verified_local_bundle(link_dir)
+
+
+@pytest.mark.asyncio
+async def test_mesh_ssh_open_tunnel_enables_redaction_and_drops_raw_ssh_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class _RecordingLocalForward:
+        def __init__(self, config: Any, remote_port: int, **kwargs: Any) -> None:
+            captured_kwargs.append({"config": config, "remote_port": remote_port, **kwargs})
+
+        async def establish(self) -> int:
+            raise ConnectionError("ssh: Could not resolve hostname secret-host.internal")
+
+    import ssh_manager
+
+    monkeypatch.setattr(ssh_manager, "LocalForward", _RecordingLocalForward)
+    remote = _MeshOnlyTransport(remote_home="/home/alice")
+    venue = DriverRemoteVenueTransport(
+        remote,
+        venue_id="ssh:remote-1",
+        child_argv=["copilot", "--acp", "--stdio"],
+    )
+    reg = HostRegistration("sess-1", _LAUNCH_ID, 51234, 4321, 9001, _BOOT_ID, _PIDNS)
+    with pytest.raises(TransportUnavailableError) as exc_info:
+        await venue.open_tunnel(reg)
+
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["redact_diagnostics"] is True
+    assert "reverse_forwards" not in captured_kwargs[0]
+    assert exc_info.value.__cause__ is None
+    assert "secret-host.internal" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_shared_credential_relay_survives_closing_first_of_two_attachment_tunnels() -> None:
+    @dataclass
+    class _FakeRelay:
+        starts: int = 0
+        stops: int = 0
+
+        async def start(self) -> None:
+            self.starts += 1
+
+        async def stop(self) -> None:
+            self.stops += 1
+
+    relay = _FakeRelay()
+    forwards: list[_FakeForward] = []
+
+    def forward_factory(_config: Any, _remote_port: int) -> _FakeForward:
+        fwd = _FakeForward(local_port=48000 + len(forwards))
+        forwards.append(fwd)
+        return fwd
+
+    remote = _FakeRemoteTransport(
+        boundary="codespace",
+        reverse_specs=["51234:127.0.0.1:51234"],
+    )
+    venue = DriverRemoteVenueTransport(
+        remote,
+        venue_id="codespace:cs-relay",
+        child_argv=["copilot", "--acp", "--stdio"],
+        forward_factory=forward_factory,
+        relay_factory=lambda _cfg, _specs: [relay],
+    )
+    reg1 = HostRegistration("sess-1", _LAUNCH_ID, 51001, 4001, 100, _BOOT_ID, _PIDNS)
+    reg2 = HostRegistration("sess-2", "a" * 32, 51002, 4002, 200, _BOOT_ID, _PIDNS)
+
+    tunnel1 = await venue.open_tunnel(reg1)
+    tunnel2 = await venue.open_tunnel(reg2)
+    assert relay.starts == 1
+    assert relay.stops == 0
+
+    # Closing attachment 1 closes only its -L forward; shared relay stays alive for attachment 2.
+    await tunnel1.close()
+    assert forwards[0].cancel_calls == 1
+    assert forwards[1].cancel_calls == 0
+    assert relay.stops == 0
+
+    await tunnel2.close()
+    assert forwards[1].cancel_calls == 1
+    assert relay.stops == 0
+
+    # Explicit venue teardown stops the shared credential relay.
+    await venue.aclose()
+    assert relay.stops == 1
 
 
 @pytest.mark.asyncio
@@ -1175,3 +1395,66 @@ async def test_real_session_engine_survives_disconnect_and_reattaches_live_drive
     finally:
         await engine.shutdown()
         _force_cleanup_registration(launched_reg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="v2 detached SessionHost requires Linux")
+async def test_real_same_boot_sigkill_host_is_filtered_and_replaced(
+    real_driver_bundle: Path,
+    tmp_path: Path,
+) -> None:
+    """A Host killed mid-boot leaves stale JSON; listing filters it so replacement succeeds."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+
+    session_id = "core-v2-crash-1"
+    transport = LocalDriverVenueTransport(
+        child_argv=[sys.executable, "-c", _ECHO],
+        cwd=str(workspace),
+        policy_context=_POLICY_CONTEXT,
+        bundle_path=real_driver_bundle,
+        base_env={"HOME": str(home)},
+    )
+    reg1: HostRegistration | None = None
+    reg2: HostRegistration | None = None
+    try:
+        launch1 = far_side_v2.new_launch_id()
+        secret1 = far_side_v2.new_launch_secret()
+        reg1 = await transport.launch(
+            session_id=session_id,
+            launch_id=launch1,
+            secret_hex=secret1,
+        )
+        assert _reg_alive(reg1)
+
+        # Abruptly SIGKILL the Host (identity-verified) so its registration JSON remains on disk.
+        assert _force_cleanup_registration(reg1) is True
+        assert _wait_reg_gone(reg1)
+        reg1 = None
+
+        # Registration file is still on disk, yet live listing filters the dead PID -> ABSENT.
+        assert await transport.list_registrations(session_id) == []
+        rec = await RegistrationReconciler().reconcile_once(
+            SessionHostTarget(session_id=session_id, secret_hex=secret1, launch_id=launch1),
+            transport,
+        )
+        assert rec.outcome is ReconcileOutcome.ABSENT
+
+        # Replacement Host launches cleanly for the same session.
+        launch2 = far_side_v2.new_launch_id()
+        secret2 = far_side_v2.new_launch_secret()
+        reg2 = await transport.launch(
+            session_id=session_id,
+            launch_id=launch2,
+            secret_hex=secret2,
+        )
+        assert _reg_alive(reg2)
+        assert [r.launch_id for r in await transport.list_registrations(session_id)] == [launch2]
+        assert await transport.stop_host(reg2) is True
+        assert _wait_reg_gone(reg2)
+        reg2 = None
+    finally:
+        _force_cleanup_registration(reg1)
+        _force_cleanup_registration(reg2)

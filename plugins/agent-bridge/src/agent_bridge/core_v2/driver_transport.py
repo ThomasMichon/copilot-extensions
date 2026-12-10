@@ -12,9 +12,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import secrets
 import shlex
+import stat
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +40,7 @@ log = logging.getLogger("agent-bridge.core-v2.driver-transport")
 
 BundleBuilder = Callable[[], tuple[Path, str]]
 ForwardFactory = Callable[[Any, int], Any]
+RelayFactory = Callable[[Any, list[str]], list[Any]]
 SecretLookup = Callable[[str, str], str | None]
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -169,10 +173,111 @@ def _registrations_from_listing(
     return registrations
 
 
-def _default_bundle_builder() -> tuple[Path, str]:
-    from agent_remote_driver.session_host.bundle import build_session_host_bundle
+_FILTER_LIVE_PIDS_SCRIPT = (
+    "import os,sys\n"
+    "if not os.path.exists('/proc/self'):\n"
+    " for _ in sys.argv[1:]:print('UNKNOWN')\n"
+    " raise SystemExit(0)\n"
+    "for spec in sys.argv[1:]:\n"
+    " pid_s,_,ticks_s=spec.partition(':')\n"
+    " try:\n"
+    "  raw=open(f'/proc/{int(pid_s)}/stat','rb').read()\n"
+    " except (FileNotFoundError,ProcessLookupError):\n"
+    "  print('DEAD');continue\n"
+    " except OSError:\n"
+    "  print('UNKNOWN');continue\n"
+    " if b')' not in raw:\n"
+    "  print('UNKNOWN');continue\n"
+    " fields=raw.rpartition(b')')[2].split()\n"
+    " if len(fields)<20:\n"
+    "  print('UNKNOWN');continue\n"
+    " try:\n"
+    "  actual=int(fields[19].decode('ascii'))\n"
+    " except (UnicodeDecodeError,ValueError):\n"
+    "  print('UNKNOWN');continue\n"
+    " if ticks_s and actual!=int(ticks_s):\n"
+    "  print('DEAD')\n"
+    " else:\n"
+    "  print('ALIVE')\n"
+)
 
-    return build_session_host_bundle()
+
+def _default_private_bundle_cache_dir() -> Path:
+    """Return a private per-user local cache directory (never shared ``/tmp``)."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Local"
+        return root / "agent-bridge" / "driver-bundles"
+    return Path.home() / ".cache" / "agent-bridge" / "driver-bundles"
+
+
+def _ensure_private_local_dir(path: Path) -> None:
+    """Ensure ``path`` exists as a private user-owned directory (POSIX 0700, no symlink)."""
+    if sys.platform == "win32":
+        path.mkdir(parents=True, exist_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dfd = os.open(path, flags)
+    except OSError as exc:
+        raise PermissionError("local driver bundle cache directory is unsafe") from exc
+    try:
+        st = os.fstat(dfd)
+        uid = os.geteuid() if hasattr(os, "geteuid") else st.st_uid
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077):
+            raise PermissionError(
+                "local driver bundle cache directory failed ownership/mode check"
+            )
+    finally:
+        os.close(dfd)
+
+
+def _verify_private_local_bundle_file(path: Path) -> None:
+    """Verify ``path`` is a regular, non-symlink, user-owned 0600 file on POSIX."""
+    if sys.platform == "win32":
+        if not path.is_file():
+            raise PermissionError("local driver bundle file is missing")
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        ffd = os.open(path, flags)
+    except OSError as exc:
+        raise PermissionError("local driver bundle file is unsafe") from exc
+    try:
+        st = os.fstat(ffd)
+        uid = os.geteuid() if hasattr(os, "geteuid") else st.st_uid
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077):
+            raise PermissionError("local driver bundle file failed ownership/mode check")
+    finally:
+        os.close(ffd)
+
+
+def _build_verified_local_bundle(
+    cache_dir: Path | None = None,
+    *,
+    builder: Callable[[Path], tuple[Path, str]] | None = None,
+) -> tuple[Path, str]:
+    """Build or reuse the Driver ``.pyz`` inside an ownership-checked private local cache."""
+    dest = cache_dir if cache_dir is not None else _default_private_bundle_cache_dir()
+    _ensure_private_local_dir(dest)
+    if builder is None:
+        from agent_remote_driver.session_host.bundle import build_session_host_bundle
+
+        out_path, sha = build_session_host_bundle(dest_dir=dest)
+    else:
+        out_path, sha = builder(dest)
+    bundle_path = Path(out_path)
+    _verify_private_local_bundle_file(bundle_path)
+    return bundle_path, sha
+
+
+def _default_bundle_builder() -> tuple[Path, str]:
+    return _build_verified_local_bundle()
 
 
 def _validate_env_overrides(env: Mapping[str, str] | None) -> list[tuple[str, str]]:
@@ -255,6 +360,7 @@ class DriverRemoteVenueTransport:
         capabilities: VenueCapabilities | None = None,
         bundle_builder: BundleBuilder | None = None,
         forward_factory: ForwardFactory | None = None,
+        relay_factory: RelayFactory | None = None,
         secret_lookup: SecretLookup | None = None,
         prepare_timeout_s: float = 30.0,
         list_timeout_s: float = 30.0,
@@ -293,6 +399,7 @@ class DriverRemoteVenueTransport:
             )
         self._bundle_builder = bundle_builder or _default_bundle_builder
         self._forward_factory = forward_factory
+        self._relay_factory = relay_factory
         self._secret_lookup = secret_lookup
         self._prepare_timeout_s = prepare_timeout_s
         self._list_timeout_s = list_timeout_s
@@ -303,6 +410,8 @@ class DriverRemoteVenueTransport:
         self._secrets: dict[tuple[str, str], str] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._cleanup_locks: dict[str, list[Any]] = {}
+        self._relay_lock = asyncio.Lock()
+        self._relays: list[Any] = []
 
     @property
     def venue_id(self) -> str:
@@ -387,6 +496,78 @@ class DriverRemoteVenueTransport:
         for session_id in list(self._unclosed_tunnels):
             await self._settle_unclosed_tunnels(session_id)
 
+    async def ensure_relays(self) -> None:
+        """Start venue-level shared credential relays independent of attachment tunnels."""
+        async with self._relay_lock:
+            if self._relays:
+                return
+            reverse_fn = getattr(self._transport, "reverse_forwards", None)
+            reverse = list(reverse_fn() or []) if callable(reverse_fn) else []
+            if not reverse:
+                return
+            try:
+                config = self._transport.ssh_config()
+                if self._relay_factory is not None:
+                    relays = list(self._relay_factory(config, reverse))
+                else:
+                    from agent_bridge.session_host.endpoints import (
+                        relay_forwards_from_ssh_config,
+                    )
+
+                    gate = getattr(self._transport, "reconnect_allowed", None)
+                    relays = list(
+                        relay_forwards_from_ssh_config(
+                            config,
+                            reverse,
+                            reconnect_gate=gate if callable(gate) else None,
+                            redact_diagnostics=self._boundary == "ssh",
+                        )
+                    )
+            except Exception as exc:
+                raise TransportUnavailableError(
+                    f"credential relay setup failed ({type(exc).__name__})"
+                ) from None
+            started: list[Any] = []
+            try:
+                for relay in relays:
+                    await relay.start()
+                    started.append(relay)
+            except BaseException as exc:
+                for relay in started:
+                    try:
+                        await relay.stop()
+                    except Exception:
+                        log.debug("relay rollback stop failed", exc_info=True)
+                if isinstance(exc, Exception):
+                    raise TransportUnavailableError(
+                        f"credential relay start failed ({type(exc).__name__})"
+                    ) from None
+                raise
+            self._relays = started
+
+    async def close_relays(self) -> None:
+        """Stop venue-level shared credential relays."""
+        async with self._relay_lock:
+            remaining: list[Any] = []
+            first_error: BaseException | None = None
+            for relay in list(self._relays):
+                try:
+                    await relay.stop()
+                except Exception as exc:
+                    remaining.append(relay)
+                    if first_error is None:
+                        first_error = exc
+            self._relays = remaining
+            if first_error is not None:
+                raise first_error
+
+    async def aclose(self) -> None:
+        """Settle retained tunnels and stop shared venue credential relays."""
+        try:
+            await self.close_pending_tunnels()
+        finally:
+            await self.close_relays()
+
     async def _resolve_remote_dir(self) -> str:
         if self._remote_dir is not None:
             return self._remote_dir
@@ -398,7 +579,7 @@ class DriverRemoteVenueTransport:
         except Exception as exc:
             raise TransportUnavailableError(
                 f"remote home resolution failed ({type(exc).__name__})"
-            ) from exc
+            ) from None
         if not home.startswith("/"):
             raise TransportUnavailableError("remote home resolution returned non-absolute path")
         self._remote_dir = f"{home}/{_USER_CACHE_DIR_SUFFIX}"
@@ -440,7 +621,7 @@ class DriverRemoteVenueTransport:
         except Exception as exc:
             raise TransportUnavailableError(
                 f"driver bundle deployment failed ({type(exc).__name__})"
-            ) from exc
+            ) from None
         promote_cmd = _python_inline_cmd(
             _PROMOTE_BUNDLE_SCRIPT,
             remote_dir,
@@ -502,7 +683,7 @@ class DriverRemoteVenueTransport:
         except Exception as exc:
             raise TransportUnavailableError(
                 f"remote exec failed ({type(exc).__name__})"
-            ) from exc
+            ) from None
         return int(rc), str(out), str(err)
 
     async def is_target_awake(self) -> bool | None:
@@ -514,7 +695,35 @@ class DriverRemoteVenueTransport:
         except Exception as exc:
             raise TransportUnavailableError(
                 f"target awake check failed ({type(exc).__name__})"
-            ) from exc
+            ) from None
+
+    async def _filter_live_remote_registrations(
+        self,
+        registrations: list[HostRegistration],
+    ) -> list[HostRegistration]:
+        """Exclude conclusively dead/reused same-boot PIDs while preserving UNKNOWN."""
+        if not registrations:
+            return []
+        specs = [
+            f"{reg.host_pid}:{'' if reg.host_start_ticks is None else reg.host_start_ticks}"
+            for reg in registrations
+        ]
+        cmd = _python_inline_cmd(_FILTER_LIVE_PIDS_SCRIPT, *specs)
+        try:
+            rc, out, _err = await self._run_remote(cmd, timeout=self._list_timeout_s)
+        except TransportUnavailableError:
+            return registrations
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if rc != 0 or len(lines) < len(registrations):
+            return registrations
+        verdicts = lines[-len(registrations):]
+        if any(verdict not in {"ALIVE", "DEAD", "UNKNOWN"} for verdict in verdicts):
+            return registrations
+        return [
+            reg
+            for reg, verdict in zip(registrations, verdicts, strict=True)
+            if verdict != "DEAD"
+        ]
 
     async def list_registrations(self, session_id: str) -> list[HostRegistration]:
         bundle = await self._ensure_bundle()
@@ -534,25 +743,33 @@ class DriverRemoteVenueTransport:
                 await self._invalidate_bundle(bundle)
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
-        return _registrations_from_listing(listing, session_id=session_id)
+        regs = _registrations_from_listing(listing, session_id=session_id)
+        return await self._filter_live_remote_registrations(regs)
 
-    async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
+    async def _open_forward(self, remote_port: int) -> TunnelHandle:
+        """Open a pure ``-L`` local forward (decoupled from shared venue relays)."""
         try:
             config = self._transport.ssh_config()
             if self._forward_factory is not None:
-                forward = self._forward_factory(config, reg.remote_port)
+                forward = self._forward_factory(config, remote_port)
             else:
                 from ssh_manager import LocalForward
 
-                reverse_fn = getattr(self._transport, "reverse_forwards", None)
-                reverse = list(reverse_fn() or []) if callable(reverse_fn) else []
-                forward = LocalForward(config, reg.remote_port, reverse_forwards=reverse)
+                forward = LocalForward(
+                    config,
+                    remote_port,
+                    redact_diagnostics=self._boundary == "ssh",
+                )
             local_port = await forward.establish()
         except Exception as exc:
             raise TransportUnavailableError(
-                f"tunnel establish failed for remote port {reg.remote_port} ({type(exc).__name__})"
-            ) from exc
+                f"tunnel establish failed for remote port {remote_port} ({type(exc).__name__})"
+            ) from None
         return ForwardTunnel(_forward=forward, local_host="127.0.0.1", local_port=int(local_port))
+
+    async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
+        await self.ensure_relays()
+        return await self._open_forward(reg.remote_port)
 
     async def launch(
         self,
@@ -639,7 +856,7 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError("pending-tunnel-cleanup")
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
-            tunnel = await self.open_tunnel(reg)
+            tunnel = await self._open_forward(reg.remote_port)
             unavailable = False
             complete = False
             try:

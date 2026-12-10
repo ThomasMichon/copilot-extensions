@@ -16,6 +16,7 @@ from .driver_transport import (
     DriverRemoteVenueTransport,
     ForwardFactory,
     ForwardTunnel,
+    RelayFactory,
     SecretLookup,
 )
 from .local_driver_transport import LocalDriverVenueTransport
@@ -70,6 +71,7 @@ __all__ = [
     "ReconcileOutcome",
     "ReconcileResult",
     "RegistrationReconciler",
+    "RelayFactory",
     "SecretLookup",
     "SessionActor",
     "SessionDriver",

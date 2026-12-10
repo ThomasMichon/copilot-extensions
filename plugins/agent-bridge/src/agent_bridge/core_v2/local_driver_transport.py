@@ -140,6 +140,28 @@ async def _stop_local_pid_verified(
         await asyncio.sleep(0.05)
 
 
+def _filter_live_local_registrations(
+    registrations: list[HostRegistration],
+    *,
+    ticks_probe: Callable[[int], tuple[_ProcTicksState, int | None]] | None = None,
+) -> list[HostRegistration]:
+    """Exclude conclusively dead or PID-reused registrations while preserving UNREADABLE."""
+    probe = ticks_probe if ticks_probe is not None else _probe_proc_start_ticks
+    live: list[HostRegistration] = []
+    for reg in registrations:
+        state, actual_ticks = probe(reg.host_pid)
+        if state is _ProcTicksState.ABSENT:
+            continue
+        if (
+            state is _ProcTicksState.PRESENT
+            and reg.host_start_ticks is not None
+            and actual_ticks != reg.host_start_ticks
+        ):
+            continue
+        live.append(reg)
+    return live
+
+
 class LocalDriverVenueTransport:
     """Local loopback ``VenueTransport`` driving the standalone Copilot Driver ``.pyz`` bundle."""
 
@@ -306,7 +328,8 @@ class LocalDriverVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
-        return _registrations_from_listing(listing, session_id=session_id)
+        regs = _registrations_from_listing(listing, session_id=session_id)
+        return _filter_live_local_registrations(regs)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel(local_host=reg.host or "127.0.0.1", local_port=reg.remote_port)
