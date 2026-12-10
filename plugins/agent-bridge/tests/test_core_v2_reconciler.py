@@ -326,3 +326,81 @@ def test_attach_driver_v2_wires_auth_identity_and_cursor(monkeypatch: pytest.Mon
     assert captured["expected"].port == 52000
     assert captured["expected"].host_pid == 777
     assert captured["expected"].host_start_ticks == "888"
+
+
+def test_connected_host_close_retries_tunnel_after_failure_or_cancellation() -> None:
+    from agent_bridge.core_v2.reconciler import ConnectedHost
+
+    @dataclass
+    class _FlakyTunnel:
+        local_host: str = "127.0.0.1"
+        local_port: int = 40001
+        attempts: int = 0
+        closed: bool = False
+
+        async def close(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("transient close failure")
+            if self.attempts == 2:
+                raise asyncio.CancelledError()
+            self.closed = True
+
+    async def _run() -> None:
+        attachment = _FakeAttachment(last_acked=1)
+        tunnel = _FlakyTunnel()
+        connected = ConnectedHost(registration=_sample_reg(), tunnel=tunnel, attachment=attachment)
+
+        with pytest.raises(OSError, match="transient close failure"):
+            await connected.close()
+        assert attachment.closed is True
+        assert tunnel.closed is False
+
+        with pytest.raises(asyncio.CancelledError):
+            await connected.close()
+        assert tunnel.closed is False
+
+        await connected.close()
+        assert tunnel.closed is True
+        assert tunnel.attempts == 3
+
+        # Subsequent close is a no-op once both resources are closed.
+        await connected.close()
+        assert tunnel.attempts == 3
+
+    asyncio.run(_run())
+
+
+def test_wait_and_reconnect_validates_positive_backoff_and_clamps_initial_delay() -> None:
+    async def _run() -> None:
+        transport = _FakeTransport(
+            registrations_by_attempt=[
+                TransportUnavailableError("down"),
+                TransportUnavailableError("still down"),
+            ]
+        )
+        reconciler = RegistrationReconciler(attach_fn=lambda *_: asyncio.sleep(0))
+        target = SessionHostTarget(session_id="sess-1", secret_hex="f" * 64)
+
+        with pytest.raises(ValueError, match="positive"):
+            await reconciler.wait_and_reconnect(target, transport, initial_backoff_s=0.0, max_backoff_s=1.0)
+        with pytest.raises(ValueError, match="positive"):
+            await reconciler.wait_and_reconnect(target, transport, initial_backoff_s=0.5, max_backoff_s=0.0)
+
+        sleeps: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        res = await reconciler.wait_and_reconnect(
+            target,
+            transport,
+            initial_backoff_s=5.0,
+            max_backoff_s=1.0,
+            max_attempts=2,
+            sleep_fn=record_sleep,
+        )
+        assert res.outcome is ReconcileOutcome.UNREACHABLE
+        assert sleeps == [1.0]
+
+    asyncio.run(_run())

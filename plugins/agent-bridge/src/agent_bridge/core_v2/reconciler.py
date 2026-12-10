@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect as py_inspect
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -58,22 +59,28 @@ class ConnectedHost:
     registration: HostRegistration
     tunnel: TunnelHandle
     attachment: Any = field(repr=False)
-    _closed: bool = field(default=False, init=False, repr=False)
+    _client_closed: bool = field(default=False, init=False, repr=False)
+    _tunnel_closed: bool = field(default=False, init=False, repr=False)
 
     async def close(self) -> None:
-        """Close the attachment client and underlying tunnel idempotently."""
-        if self._closed:
-            return
-        self._closed = True
+        """Close the attachment client and underlying tunnel idempotently.
+
+        Each resource is marked closed only after its cleanup completes so a
+        failed or cancelled close can be retried cleanly.
+        """
         try:
-            client = getattr(self.attachment, "client", self.attachment)
-            closer = getattr(client, "aclose", None) or getattr(client, "close", None)
-            if callable(closer):
-                res = closer()
-                if py_inspect.isawaitable(res):
-                    await res
+            if not self._client_closed:
+                client = getattr(self.attachment, "client", self.attachment)
+                closer = getattr(client, "aclose", None) or getattr(client, "close", None)
+                if callable(closer):
+                    res = closer()
+                    if py_inspect.isawaitable(res):
+                        await res
+                self._client_closed = True
         finally:
-            await self.tunnel.close()
+            if not self._tunnel_closed:
+                await self.tunnel.close()
+                self._tunnel_closed = True
 
 
 @dataclass(frozen=True)
@@ -246,10 +253,15 @@ class RegistrationReconciler:
         """
         if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be >= 1 when specified")
-        if initial_backoff_s < 0 or max_backoff_s < 0:
-            raise ValueError("backoff values must be non-negative")
+        if (
+            not math.isfinite(initial_backoff_s)
+            or not math.isfinite(max_backoff_s)
+            or initial_backoff_s <= 0
+            or max_backoff_s <= 0
+        ):
+            raise ValueError("backoff values must be finite and positive")
 
-        delay = initial_backoff_s
+        delay = min(initial_backoff_s, max_backoff_s)
         attempt = 0
         while True:
             attempt += 1
@@ -259,4 +271,4 @@ class RegistrationReconciler:
             if max_attempts is not None and attempt >= max_attempts:
                 return result
             await sleep_fn(delay)
-            delay = min(max_backoff_s, max(delay * 2.0, initial_backoff_s))
+            delay = min(max_backoff_s, delay * 2.0)
