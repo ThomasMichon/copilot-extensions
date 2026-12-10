@@ -700,11 +700,13 @@ def test_repair_installation_accepts_marketplace_new_footprint_effective_selecti
     prepared_footprint = tmp_path / "prepared-footprint"
     prepared_footprint.mkdir()
     monkeypatch.setattr(runtime_source_prepare, "preparer", lambda: "fake-preparer")
-    monkeypatch.setattr(
-        runtime_source_prepare,
-        "prepare_footprint",
-        lambda _p, _rs, _dest, **_kw: prepared_footprint,
-    )
+    def fake_prepare(
+        _p: Any, _rs: Any, _dest: Path, **kw: Any,
+    ) -> Path:
+        recorded["prepare_applications"] = kw.get("applications")
+        return prepared_footprint
+
+    monkeypatch.setattr(runtime_source_prepare, "prepare_footprint", fake_prepare)
 
     def fake_plan(fp: Path, apps_root: Path, *, selected: tuple[str, ...]) -> tuple[Any, ...]:
         recorded["plan_footprint"] = fp
@@ -730,6 +732,7 @@ def test_repair_installation_accepts_marketplace_new_footprint_effective_selecti
     fake_resolved = SimpleNamespace(selection=effective)
     result = update_bootstrap._repair_installation(tmp_path, runtime_source=fake_resolved)  # type: ignore[arg-type]
     assert result.exit_code == 0, capsys.readouterr().err
+    assert recorded["prepare_applications"] == ("agent-worktrees",)
     assert recorded["plan_apps_root"] == home / ".copilot-extensions" / "apps"
     assert recorded["plan_selected"] == ("agent-worktrees",)
     assert recorded["installed"] == (["agent-worktrees"], False)
