@@ -376,6 +376,13 @@ def _unwrap_shell_script(launch: _Launch) -> tuple[str | None, tuple[str, ...]]:
             return None, ()
         if lowered in _SHELL_INLINE:
             return None, ()
+        if (
+            host not in ("pwsh", "powershell")
+            and lowered.startswith("-")
+            and not lowered.startswith("--")
+            and ("c" in lowered[1:] or "s" in lowered[1:])
+        ):
+            return None, ()
         if lowered in _SHELL_VALUED:
             index += 2
             continue

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -443,9 +444,9 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
     return launcher(home, app), False
 
 
-_PAYLOAD_PS1_PATTERN = r"\$env:{prefix}_PAYLOAD_ROOT\s*=\s*(['\"])([^'\"\r\n]+)\1"
-_PAYLOAD_SH_QUOTED = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=(['\"])([^'\"\r\n]+)\1"
-_PAYLOAD_SH_UNQUOTED = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=([^\s;'\"]+)"
+_PAYLOAD_PS1_SINGLE = r"\$env:{prefix}_PAYLOAD_ROOT\s*=\s*'((?:''|[^'\r\n])*)'"
+_PAYLOAD_PS1_DOUBLE = r'\$env:{prefix}_PAYLOAD_ROOT\s*=\s*"([^"\r\n$]*)"'
+_PAYLOAD_SH_ASSIGN = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=([^\r\n;]+)"
 
 
 def _existing_dir(text: str) -> Path | None:
@@ -456,24 +457,54 @@ def _existing_dir(text: str) -> Path | None:
     return candidate if candidate.is_absolute() and candidate.is_dir() else None
 
 
+def _decode_posix_assignment(rhs: str) -> str | None:
+    """Decode a single POSIX shell value (including Bash %q backslash escapes) without executing."""
+    raw = rhs.strip()
+    if not raw:
+        return None
+    if raw.startswith("$'") and "'" in raw[2:]:
+        end = raw.find("'", 2)
+        return raw[2:end].replace("\\'", "'").replace("\\\\", "\\")
+    if raw.startswith("$"):
+        return None
+    if raw.startswith('"') and "$" in raw:
+        return None
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    value = tokens[0]
+    return None if value.startswith("$") else value
+
+
 def _launcher_payload_root(home: Path, app: str, prefix: str) -> Path | None:
     """Extract ``<PREFIX>_PAYLOAD_ROOT`` from ``app``'s global launcher, if it sets a literal dir."""
     escaped = re.escape(prefix)
-    patterns = (
-        re.compile(_PAYLOAD_PS1_PATTERN.format(prefix=escaped), re.IGNORECASE),
-        re.compile(_PAYLOAD_SH_QUOTED.format(prefix=escaped)),
-        re.compile(_PAYLOAD_SH_UNQUOTED.format(prefix=escaped)),
-    )
+    ps1_single = re.compile(_PAYLOAD_PS1_SINGLE.format(prefix=escaped), re.IGNORECASE)
+    ps1_double = re.compile(_PAYLOAD_PS1_DOUBLE.format(prefix=escaped), re.IGNORECASE)
+    sh_assign = re.compile(_PAYLOAD_SH_ASSIGN.format(prefix=escaped))
     for path in launcher_files(home, (app,)):
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for pattern in patterns:
-            match = pattern.search(content)
-            if match is None:
+        match = ps1_single.search(content)
+        if match is not None:
+            found = _existing_dir(match.group(1).replace("''", "'"))
+            if found is not None:
+                return found
+        match = ps1_double.search(content)
+        if match is not None:
+            found = _existing_dir(match.group(1))
+            if found is not None:
+                return found
+        for sh_match in sh_assign.finditer(content):
+            decoded = _decode_posix_assignment(sh_match.group(1))
+            if decoded is None:
                 continue
-            found = _existing_dir(match.group(match.lastindex or 1))
+            found = _existing_dir(decoded)
             if found is not None:
                 return found
     return None

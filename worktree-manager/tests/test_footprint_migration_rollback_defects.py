@@ -380,14 +380,15 @@ def test_e13_side_environment_populates_payload_root_from_launcher_or_installed_
     home: Path,
 ) -> None:
     """E13: side_environment populates <PREFIX>_PAYLOAD_ROOT for legacy bin/runtime-gate."""
-    # 1. Extracted from global PowerShell front-door launcher when payload-dir is absent.
-    launcher_payload = home / "custom-payloads" / "agent-dispatch"
+    # 1. Extracted from global PowerShell front-door launcher (including doubled apostrophe).
+    launcher_payload = home / "o'brien payloads" / "agent-dispatch"
+    ps1_escaped = str(launcher_payload).replace("'", "''")
     write(launcher_payload / "plugin.json", '{"name":"agent-dispatch"}\n')
     write(
         home / ".local" / "bin" / "agent-dispatch.ps1",
         "$env:PYTHONUTF8 = '1'\n"
         "$env:AGENT_DISPATCH_COMMAND_MODULE = 'agent_dispatch'\n"
-        f"$env:AGENT_DISPATCH_PAYLOAD_ROOT = '{launcher_payload}'\n"
+        f"$env:AGENT_DISPATCH_PAYLOAD_ROOT = '{ps1_escaped}'\n"
         "& (Join-Path 'C:\\Users\\x\\.agent-dispatch' 'bin\\runtime-gate.ps1') @args\n",
     )
     env_dispatch = services.side_environment(
@@ -395,18 +396,19 @@ def test_e13_side_environment_populates_payload_root_from_launcher_or_installed_
     )
     assert env_dispatch["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(launcher_payload)
 
-    # 2. Extracted from POSIX launcher (including quoted path with spaces) for agent-vault.
-    vault_payload = home / "vault payload" / "agent-vault"
+    # 2. Extracted from POSIX launcher with Bash %q backslash-escaped spaces for agent-vault.
+    vault_payload = home / "payload tree" / "agent-vault"
     write(vault_payload / "plugin.json", '{"name":"agent-vault"}\n')
+    posix_escaped = vault_payload.as_posix().replace(" ", r"\ ")
     write(
         home / ".local" / "bin" / "agent-vault",
-        f'#!/bin/sh\nexport AGENT_VAULT_PAYLOAD_ROOT="{vault_payload}"\n'
+        f"#!/bin/sh\nexport AGENT_VAULT_PAYLOAD_ROOT={posix_escaped}\n"
         'exec bash "$AGENT_VAULT_PAYLOAD_ROOT/scripts/runtime-gate.sh" "$@"\n',
     )
     env_vault = services.side_environment(
         services.scrubbed_environment({}), home, "agent-vault", "legacy", pin_root=True,
     )
-    assert env_vault["AGENT_VAULT_PAYLOAD_ROOT"] == str(vault_payload)
+    assert Path(env_vault["AGENT_VAULT_PAYLOAD_ROOT"]) == vault_payload
 
     # 3. Fallback to ~/.copilot/installed-plugins/copilot-extensions/<app> when no launcher/payload-dir.
     installed_payload = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-bridge"
@@ -474,13 +476,14 @@ exit 0
 
     env = {
         k: v for k, v in os.environ.items()
-        if k.upper() not in ("AGENT_DISPATCH_PAYLOAD_ROOT", "COPILOT_EXTENSIONS_CONTEXT")
+        if not k.upper().startswith("AGENT_DISPATCH_")
+        and k.upper() != "COPILOT_EXTENSIONS_CONTEXT"
     }
     env["USERPROFILE"] = str(tmp_path)
     env["HOME"] = str(tmp_path)
     completed = subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-File", str(gate), "_stop-coordinator"],
+         "-File", str(gate), "--help"],
         env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     combined = (completed.stdout or "") + "\n" + (completed.stderr or "")
@@ -521,10 +524,21 @@ def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: P
         exe=r"C:\Python311\python.exe",
         cmdline=f'python.exe "{launcher_py}" -m agent_worktrees run -- worktree-manager footprint migrate --status',
     )
+    bundled_bash_inline = ProcessInfo(
+        pid=5006, parent=1,
+        exe="/bin/bash",
+        cmdline=(
+            f"bash -lc '{slot / 'worktree-manager.sh'} footprint migrate --status; "
+            f"python {root}/writer.py'"
+        ),
+    )
 
     result = processes.census(
         [root],
-        enumerator=lambda: [status_poller, plan_reader, pwsh_status, mutating_apply, wrapped_status],
+        enumerator=lambda: [
+            status_poller, plan_reader, pwsh_status,
+            mutating_apply, wrapped_status, bundled_bash_inline,
+        ],
         self_pid=9999,
     )
     excluded_reasons = {proc.pid: reason for reason, proc in result.excluded}
@@ -534,6 +548,7 @@ def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: P
     assert excluded_reasons[5003] == "migration-observer"
     assert 5004 in holder_pids
     assert 5005 in holder_pids
+    assert 5006 in holder_pids
 
 
 def test_e12_rollback_plan_refuses_when_incoming_service_is_already_running(home: Path) -> None:
