@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
 from .base import ProviderError, run_cli
+from .github_thread_resolution import (
+    _CONTEXT_QUERY,
+    normalize_github_host,
+    report_candidate,
+    report_evidence,
+    thread_fingerprint,
+)
 
 if TYPE_CHECKING:
     from .github import GitHubProvider
@@ -16,7 +22,12 @@ _MAX_COMMENT_PAGES = 50
 
 _PAGED_THREADS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!,$after:String){"
-    "repository(owner:$owner,name:$name){pullRequest(number:$number){"
+    "repository(owner:$owner,name:$name){"
+    "id nameWithOwner "
+    "pullRequest(number:$number){"
+    "id number state headRefName baseRefName headRefOid baseRefOid "
+    "headRepository{id nameWithOwner}"
+    "headRepositoryOwner{login}"
     "reviewThreads(first:100,after:$after){"
     "pageInfo{hasNextPage endCursor}"
     "nodes{id isResolved isOutdated path line originalLine "
@@ -42,8 +53,9 @@ def _report(
     complete: bool | None,
     error: str,
     threads: list[dict[str, Any]],
+    resolution_candidate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "schema": "agent-worktrees.pr-threads",
         "version": 1,
         "provider": "github",
@@ -54,6 +66,9 @@ def _report(
         "error": error,
         "threads": threads,
     }
+    if resolution_candidate is not None:
+        payload["resolution_candidate"] = resolution_candidate
+    return payload
 
 
 def _graphql_page(
@@ -165,38 +180,40 @@ def _paginate_thread_comments(
     thread_id: str,
     first_conn: dict[str, Any],
     allow_absent_page_info: bool = False,
-) -> tuple[list[dict[str, Any]], bool, str]:
+) -> tuple[list[dict[str, Any]], bool, bool, str]:
     comments: list[dict[str, Any]] = []
     seen_cursors: set[str] = set()
     conn: dict[str, Any] = first_conn
     page_info_verified = True
+    paged_extra = False
     for _ in range(_MAX_COMMENT_PAGES):
         nodes = conn.get("nodes")
         if not isinstance(nodes, list):
-            return comments, False, f"invalid comment nodes for thread {thread_id}"
+            return comments, False, paged_extra, f"invalid comment nodes for thread {thread_id}"
         has_next, cursor, verified, err = _page_info(conn, allow_absent=allow_absent_page_info)
         if err:
-            return comments, False, f"thread {thread_id} comments: {err}"
+            return comments, False, paged_extra, f"thread {thread_id} comments: {err}"
         if not verified:
             page_info_verified = False
         require_comment_id = verified or not allow_absent_page_info
         for raw in nodes:
             if not isinstance(raw, dict):
-                return comments, False, f"invalid comment object in thread {thread_id}"
+                return comments, False, paged_extra, f"invalid comment object in thread {thread_id}"
             try:
                 entry = _comment_entry(raw, require_id=require_comment_id)
             except ValueError as exc:
-                return comments, False, f"thread {thread_id} comments: {exc}"
+                return comments, False, paged_extra, f"thread {thread_id} comments: {exc}"
             if entry is not None:
                 comments.append(entry)
         if not has_next:
-            return comments, page_info_verified, ""
+            return comments, page_info_verified, paged_extra, ""
         assert cursor is not None
         if cursor in seen_cursors:
-            return comments, False, f"thread {thread_id} comments repeated cursor"
+            return comments, False, paged_extra, f"thread {thread_id} comments repeated cursor"
         seen_cursors.add(cursor)
         if not thread_id:
-            return comments, False, "cannot paginate comments without thread node id"
+            return comments, False, paged_extra, "cannot paginate comments without thread node id"
+        paged_extra = True
         payload, gql_err = _graphql_page(
             provider,
             host=host,
@@ -205,13 +222,13 @@ def _paginate_thread_comments(
             string_fields={"threadId": thread_id, "after": cursor},
         )
         if gql_err:
-            return comments, False, gql_err
+            return comments, False, paged_extra, gql_err
         node = (payload.get("data") or {}).get("node")
         next_conn = node.get("comments") if isinstance(node, dict) else None
         if not isinstance(next_conn, dict):
-            return comments, False, f"missing comments connection for thread {thread_id}"
+            return comments, False, paged_extra, f"missing comments connection for thread {thread_id}"
         conn = next_conn
-    return comments, False, f"thread {thread_id} comments exceeded page bound"
+    return comments, False, paged_extra, f"thread {thread_id} comments exceeded page bound"
 
 
 def get_report(
@@ -227,33 +244,25 @@ def get_report(
     try:
         owner, name = provider._split_owner_name(repo)
     except ProviderError as exc:
-        return _report(repo, number, supported=False, complete=False, error=str(exc), threads=[])
+        return _report(
+            repo, number, supported=False, complete=False, error=str(exc), threads=[],
+            resolution_candidate=report_evidence(None, None, complete_report=False, error=str(exc)),
+        )
     if scoped_capture:
         host = "github.com"
     else:
         try:
-            if api_base:
-                configured = api_base.strip()
-                parsed = urlparse(configured if "://" in configured else "//" + configured)
-                if (
-                    not parsed.hostname
-                    or parsed.username
-                    or parsed.password
-                    or parsed.scheme not in ("", "http", "https")
-                    or any(character.isspace() for character in parsed.netloc)
-                ):
-                    raise ValueError("invalid configured endpoint")
-            host = provider.authority_endpoint(api_base)
-            if host in ("api.github.com", "api.github.com:443"):
-                host = "github.com"
+            host = normalize_github_host(provider, api_base)
         except ValueError:
+            err_msg = "GitHub threads endpoint is invalid"
             return _report(
                 repo,
                 number,
                 supported=False,
                 complete=False,
-                error="GitHub threads endpoint is invalid",
+                error=err_msg,
                 threads=[],
+                resolution_candidate=report_evidence(None, None, complete_report=False, error=err_msg),
             )
 
     threads: list[dict[str, Any]] = []
@@ -261,7 +270,12 @@ def get_report(
     after: str | None = None
     display_index = 0
     completeness_verified = True
-    for _ in range(_MAX_THREAD_PAGES):
+    initial_candidate: dict[str, Any] | None = None
+    final_candidate: dict[str, Any] | None = None
+    candidate_error = ""
+    candidate_drifted = False
+    nested_comments_paged = False
+    for page_index in range(_MAX_THREAD_PAGES):
         string_fields = {"owner": owner, "name": name}
         if after is not None:
             string_fields["after"] = after
@@ -274,61 +288,102 @@ def get_report(
             int_fields={"number": number},
         )
         if gql_err:
-            return _report(repo, number, supported=True, complete=False, error=gql_err, threads=threads)
+            return _report(
+                repo, number, supported=True, complete=False, error=gql_err, threads=threads,
+                resolution_candidate=report_evidence(
+                    initial_candidate, None, complete_report=False, error=candidate_error or gql_err,
+                ),
+            )
         repository = (payload.get("data") or {}).get("repository")
         pull_request = repository.get("pullRequest") if isinstance(repository, dict) else None
         conn = pull_request.get("reviewThreads") if isinstance(pull_request, dict) else None
         if not isinstance(conn, dict) or not isinstance(conn.get("nodes"), list):
+            err_msg = f"GitHub did not return reviewThreads for {repo}#{number}"
             return _report(
                 repo,
                 number,
                 supported=True,
                 complete=False,
-                error=f"GitHub did not return reviewThreads for {repo}#{number}",
+                error=err_msg,
                 threads=threads,
+                resolution_candidate=report_evidence(
+                    initial_candidate, None, complete_report=False, error=candidate_error or err_msg,
+                ),
             )
+        page_candidate, page_cand_err = report_candidate(host, repo, number, repository, pull_request)
+        if page_index == 0:
+            initial_candidate = page_candidate
+            final_candidate = page_candidate
+            if page_cand_err:
+                candidate_error = page_cand_err
+        else:
+            if page_candidate is None:
+                final_candidate = None
+                if page_cand_err and not candidate_error:
+                    candidate_error = page_cand_err
+            else:
+                final_candidate = page_candidate
+                if initial_candidate is not None and page_candidate != initial_candidate:
+                    candidate_drifted = True
         has_next, cursor, verified, err = _page_info(conn, allow_absent=scoped_capture)
         if err:
-            return _report(repo, number, supported=True, complete=False, error=err, threads=threads)
+            return _report(
+                repo, number, supported=True, complete=False, error=err, threads=threads,
+                resolution_candidate=report_evidence(
+                    initial_candidate, None, complete_report=False, error=candidate_error or err,
+                ),
+            )
         if not verified:
             completeness_verified = False
         require_thread_id = verified or not scoped_capture
         for node in conn["nodes"]:
             if not isinstance(node, dict):
+                err_msg = "invalid GitHub reviewThread node"
                 return _report(
                     repo,
                     number,
                     supported=True,
                     complete=False,
-                    error="invalid GitHub reviewThread node",
+                    error=err_msg,
                     threads=threads,
+                    resolution_candidate=report_evidence(
+                        initial_candidate, None, complete_report=False, error=candidate_error or err_msg,
+                    ),
                 )
             display_index += 1
             raw_thread_id = node.get("id")
             if isinstance(raw_thread_id, str) and raw_thread_id.strip():
                 native_id = raw_thread_id.strip()
             elif require_thread_id:
+                err_msg = f"GitHub reviewThread #{display_index} missing valid native node id"
                 return _report(
                     repo,
                     number,
                     supported=True,
                     complete=False,
-                    error=f"GitHub reviewThread #{display_index} missing valid native node id",
+                    error=err_msg,
                     threads=threads,
+                    resolution_candidate=report_evidence(
+                        initial_candidate, None, complete_report=False, error=candidate_error or err_msg,
+                    ),
                 )
             else:
                 native_id = ""
             comment_conn = node.get("comments")
             if not isinstance(comment_conn, dict):
+                err_msg = f"missing comments connection on thread {native_id or display_index}"
                 return _report(
                     repo,
                     number,
                     supported=True,
                     complete=False,
-                    error=f"missing comments connection on thread {native_id or display_index}",
+                    error=err_msg,
                     threads=threads,
+                    resolution_candidate=report_evidence(
+                        initial_candidate, None, complete_report=False, error=candidate_error or err_msg,
+                    ),
                 )
-            comments, comments_verified, comment_err = _paginate_thread_comments(
+            comments, comments_verified, paged_extra, comment_err = _paginate_thread_comments(
                 provider,
                 host=host,
                 token=token,
@@ -336,33 +391,87 @@ def get_report(
                 first_conn=comment_conn,
                 allow_absent_page_info=scoped_capture,
             )
+            if paged_extra:
+                nested_comments_paged = True
             if comment_err:
                 return _report(
                     repo, number, supported=True, complete=False, error=comment_err, threads=threads,
+                    resolution_candidate=report_evidence(
+                        initial_candidate, None, complete_report=False,
+                        error=candidate_error or comment_err,
+                    ),
                 )
             if not comments_verified:
                 completeness_verified = False
             if not comments:
                 continue
-            if node.get("isResolved"):
+            raw_resolved = node.get("isResolved")
+            raw_outdated = node.get("isOutdated")
+            if raw_resolved:
                 status = "resolved"
-            elif node.get("isOutdated"):
+            elif raw_outdated:
                 status = "outdated"
             else:
                 status = "active"
             line_val = node.get("line")
             orig_line = node.get("originalLine")
-            threads.append({
+            file_path = str(node.get("path") or "")
+            thread_entry: dict[str, Any] = {
                 "id": display_index,
                 "native_id": native_id,
                 "status": status,
-                "file_path": str(node.get("path") or ""),
+                "is_resolved": bool(raw_resolved),
+                "is_outdated": bool(raw_outdated),
+                "file_path": file_path,
                 "line": line_val if type(line_val) is int else None,
                 "original_line": orig_line if type(orig_line) is int else None,
                 "resolvable": bool(native_id),
                 "comments": comments,
-            })
+            }
+            if type(raw_resolved) is bool and type(raw_outdated) is bool:
+                try:
+                    thread_entry["fingerprint"] = thread_fingerprint(thread_entry)
+                except ValueError:
+                    thread_entry["fingerprint"] = ""
+            else:
+                thread_entry["fingerprint"] = ""
+            threads.append(thread_entry)
         if not has_next:
+            if nested_comments_paged and initial_candidate is not None and not scoped_capture:
+                ctx_payload, ctx_err = _graphql_page(
+                    provider,
+                    host=host,
+                    token=token,
+                    query=_CONTEXT_QUERY,
+                    string_fields={"owner": owner, "name": name},
+                    int_fields={"number": number},
+                )
+                if ctx_err:
+                    final_candidate = None
+                    candidate_error = ctx_err
+                else:
+                    ctx_repo = (ctx_payload.get("data") or {}).get("repository")
+                    ctx_pr = ctx_repo.get("pullRequest") if isinstance(ctx_repo, dict) else None
+                    final_candidate, final_err = report_candidate(host, repo, number, ctx_repo, ctx_pr)
+                    if final_err:
+                        candidate_error = final_err
+                    elif final_candidate != initial_candidate:
+                        candidate_drifted = True
+            if candidate_drifted:
+                resolution_candidate = report_evidence(
+                    initial_candidate,
+                    final_candidate,
+                    complete_report=False,
+                    error="Native candidate changed during discussion acquisition",
+                )
+                resolution_candidate["changed"] = True
+            else:
+                resolution_candidate = report_evidence(
+                    initial_candidate,
+                    final_candidate,
+                    complete_report=completeness_verified,
+                    error=candidate_error,
+                )
             return _report(
                 repo,
                 number,
@@ -370,25 +479,34 @@ def get_report(
                 complete=True if completeness_verified else None,
                 error="",
                 threads=threads,
+                resolution_candidate=resolution_candidate,
             )
         assert cursor is not None
         if cursor in seen_cursors:
+            err_msg = "GitHub reviewThreads repeated pagination cursor"
             return _report(
                 repo,
                 number,
                 supported=True,
                 complete=False,
-                error="GitHub reviewThreads repeated pagination cursor",
+                error=err_msg,
                 threads=threads,
+                resolution_candidate=report_evidence(
+                    initial_candidate, None, complete_report=False, error=candidate_error or err_msg,
+                ),
             )
         seen_cursors.add(cursor)
         after = cursor
 
+    err_msg = "GitHub reviewThreads exceeded page bound"
     return _report(
         repo,
         number,
         supported=True,
         complete=False,
-        error="GitHub reviewThreads exceeded page bound",
+        error=err_msg,
         threads=threads,
+        resolution_candidate=report_evidence(
+            initial_candidate, None, complete_report=False, error=candidate_error or err_msg,
+        ),
     )
