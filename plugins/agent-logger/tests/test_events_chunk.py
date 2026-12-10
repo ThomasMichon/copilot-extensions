@@ -423,16 +423,18 @@ def test_fallback_tail_without_context_clear_and_backup_safety_guards(tmp_path: 
     original_bytes = b"".join(lines)
     sdir = _make_session(state, sid, lines)
 
-    # Refuse backup_root inside the session directory itself
-    bad_backup = chunk_session(
-        sdir,
-        threshold_bytes=500,
-        max_chunk_bytes=2000,
-        min_idle_seconds=60.0,
-        backup_root=sdir / "nested-backups",
-    )
-    assert bad_backup.status == "failed"
-    assert "outside session directory" in bad_backup.reason
+    # Refuse backup_root inside the session directory OR equal to session-state
+    # (where backup_root / session_id would land inside the live session directory).
+    for bad_root in (sdir / "nested-backups", state):
+        bad_backup = chunk_session(
+            sdir,
+            threshold_bytes=500,
+            max_chunk_bytes=2000,
+            min_idle_seconds=60.0,
+            backup_root=bad_root,
+        )
+        assert bad_backup.status == "failed"
+        assert "outside session directory" in bad_backup.reason
 
     # Fallback byte-tail chunking when no context_cleared / compaction exists
     res = chunk_session(

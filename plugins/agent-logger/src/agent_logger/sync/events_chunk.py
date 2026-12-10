@@ -545,13 +545,19 @@ def chunk_session(
     # ------------------------------------------------------------------
     if backup_root is not None:
         resolved_backup_root = backup_root.expanduser().resolve()
-        try:
-            resolved_backup_root.relative_to(resolved_dir)
-        except ValueError:
-            pass
-        else:
-            result.reason = "backup directory must be outside session directory"
+        raw_session_backup_dir = resolved_backup_root / session_id
+        if raw_session_backup_dir.exists() and not is_plain_directory(raw_session_backup_dir):
+            result.reason = "session backup directory must be a plain directory"
             return result
+        resolved_session_backup_dir = raw_session_backup_dir.resolve()
+        for candidate in (resolved_backup_root, resolved_session_backup_dir):
+            try:
+                candidate.relative_to(resolved_dir)
+            except ValueError:
+                pass
+            else:
+                result.reason = "backup directory must be outside session directory"
+                return result
         try:
             result.backup = create_events_backup(
                 events_path,
