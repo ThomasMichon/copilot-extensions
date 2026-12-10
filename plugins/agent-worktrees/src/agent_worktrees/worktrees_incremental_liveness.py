@@ -7,8 +7,11 @@ orphan session until each one actually exits.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,37 +20,89 @@ if TYPE_CHECKING:
     from .worktrees_incremental import ProjectPublishSnapshot
 
 
-def collect_bridge_live_locks(
-    bridge_live_wts: Iterable[str],
-) -> tuple[dict[str, frozenset[Path]], int | None, frozenset[str]]:
-    """Record every live ``bridge.lock`` path per worktree ID plus ``<session-state>`` dir snapshot."""
+@dataclass
+class _SweepLivenessCache:
+    bare_orphans: tuple[set[str], dict[str, frozenset[str]]] | None = None
+    bridge_live: tuple[set[str], dict[str, frozenset[Path]], int | None, frozenset[str]] | None = None
+
+
+_SWEEP_LIVENESS: contextvars.ContextVar[_SweepLivenessCache | None] = contextvars.ContextVar(
+    "worktrees_sweep_liveness_cache", default=None,
+)
+
+
+@contextlib.contextmanager
+def sweep_liveness_scope() -> Iterator[None]:
+    """Share machine-global bridge-lock and bare-orphan scans across projects in one sweep."""
+    existing = _SWEEP_LIVENESS.get()
+    if existing is not None:
+        yield
+        return
+    token = _SWEEP_LIVENESS.set(_SweepLivenessCache())
+    try:
+        yield
+    finally:
+        _SWEEP_LIVENESS.reset(token)
+
+
+def collect_bridge_live_observations() -> tuple[
+    set[str], dict[str, frozenset[Path]], int | None, frozenset[str],
+]:
+    """Scan ``<session-state>`` once for live ``bridge.lock`` worktrees, lock paths, and dir snapshot."""
+    cache = _SWEEP_LIVENESS.get()
+    if cache is not None and cache.bridge_live is not None:
+        c_wts, c_locks, c_mtime_ns, c_known_dirs = cache.bridge_live
+        return set(c_wts), dict(c_locks), c_mtime_ns, c_known_dirs
+
     from . import locks, sessions
 
-    live = set(bridge_live_wts)
+    live_wts: set[str] = set()
     found: dict[str, set[Path]] = {}
     mtime_ns: int | None = None
     known_dirs: set[str] = set()
+    scan_ok = False
     try:
         state_dir = sessions._session_state_dir()
         if not state_dir.exists():
-            return {}, None, frozenset()
+            result: tuple[set[str], dict[str, frozenset[Path]], int | None, frozenset[str]] = (
+                set(), {}, None, frozenset(),
+            )
+            if cache is not None:
+                cache.bridge_live = result
+            return set(), {}, None, frozenset()
         mtime_ns = state_dir.stat().st_mtime_ns
         with os.scandir(state_dir) as entries:
             for entry in entries:
                 if not entry.is_dir():
                     continue
                 known_dirs.add(entry.name)
-                if not live:
-                    continue
                 lock_path = Path(entry.path) / "bridge.lock"
                 data = locks.read_lock(lock_path)
                 if data and locks.lock_is_live(data):
                     wt = data.get("worktree_id")
-                    if wt and str(wt) in live:
-                        found.setdefault(str(wt), set()).add(lock_path)
+                    if wt:
+                        wt_str = str(wt)
+                        live_wts.add(wt_str)
+                        found.setdefault(wt_str, set()).add(lock_path)
+        scan_ok = True
     except OSError:
-        return {wid: frozenset(paths) for wid, paths in found.items()}, mtime_ns, frozenset(known_dirs)
-    return {wid: frozenset(paths) for wid, paths in found.items()}, mtime_ns, frozenset(known_dirs)
+        pass
+    frozen_locks = {wid: frozenset(paths) for wid, paths in found.items()}
+    frozen_dirs = frozenset(known_dirs)
+    if scan_ok and cache is not None:
+        cache.bridge_live = (set(live_wts), dict(frozen_locks), mtime_ns, frozen_dirs)
+    return live_wts, frozen_locks, mtime_ns, frozen_dirs
+
+
+def collect_bridge_live_locks(
+    bridge_live_wts: Iterable[str],
+) -> tuple[dict[str, frozenset[Path]], int | None, frozenset[str]]:
+    """Record every live ``bridge.lock`` path per worktree ID plus ``<session-state>`` dir snapshot."""
+    live = set(bridge_live_wts)
+    _wts, found, mtime_ns, known_dirs = collect_bridge_live_observations()
+    if not live:
+        return {}, mtime_ns, known_dirs
+    return {wid: paths for wid, paths in found.items() if wid in live}, mtime_ns, known_dirs
 
 
 def _record_known_session_ids(record: tracking.WorktreeRecord) -> set[str]:
@@ -71,7 +126,12 @@ def _record_known_session_ids(record: tracking.WorktreeRecord) -> set[str]:
 
 
 def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[str]]]:
-    """Run full bare-orphan discovery once and retain both worktree IDs and session IDs."""
+    """Run full bare-orphan discovery once per sweep and retain worktree and session IDs."""
+    cache = _SWEEP_LIVENESS.get()
+    if cache is not None and cache.bare_orphans is not None:
+        wts_cached, by_wt_cached = cache.bare_orphans
+        return set(wts_cached), dict(by_wt_cached)
+
     from . import reclaim
 
     wts: set[str] = set()
@@ -85,7 +145,10 @@ def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[st
         sid = item.get("session_id")
         if isinstance(sid, str) and sid:
             by_wt.setdefault(wid_str, set()).add(sid)
-    return wts, {wid: frozenset(sids) for wid, sids in by_wt.items()}
+    frozen_by_wt = {wid: frozenset(sids) for wid, sids in by_wt.items()}
+    if cache is not None:
+        cache.bare_orphans = (set(wts), dict(frozen_by_wt))
+    return wts, frozen_by_wt
 
 
 def targeted_bridge_live_worktrees(

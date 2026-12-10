@@ -1277,3 +1277,113 @@ def test_repeated_symlink_alias_mutations_avoid_fleet_realpath_scans(
     assert calls["classified"] == ["wt-05"]
     assert rt.last_publish_was_incremental("demo") is True
     rt.shutdown()
+
+
+def test_sweep_liveness_scope_shares_bare_orphan_and_bridge_scans_across_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import locks, reclaim, worktrees_incremental_liveness as liveness
+
+    state_dir = tmp_path / "session-state"
+    state_dir.mkdir()
+    bridge_dir = state_dir / "sess-bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "bridge.lock").write_text(
+        json.dumps({"pid": 42424, "worktree_id": "wt-a"}), encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(locks, "lock_is_live", lambda data: bool(data and data.get("pid") == 42424))
+
+    bare_calls = 0
+
+    def counting_bare_orphans() -> list[dict[str, str]]:
+        nonlocal bare_calls
+        bare_calls += 1
+        return [{"worktree_id": "wt-b", "session_id": "sess-orphan"}]
+
+    monkeypatch.setattr(reclaim, "find_bare_orphans", counting_bare_orphans)
+
+    orig_scandir = os.scandir
+    scandir_calls = 0
+
+    def counting_scandir(path: Any = ".") -> Any:
+        nonlocal scandir_calls
+        if os.path.normpath(str(path)) == os.path.normpath(str(state_dir)):
+            scandir_calls += 1
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    with liveness.sweep_liveness_scope():
+        b1, s1 = liveness.collect_bare_orphan_observations()
+        b2, s2 = liveness.collect_bare_orphan_observations()
+        w1, l1, m1, d1 = liveness.collect_bridge_live_observations()
+        w2, l2, m2, d2 = liveness.collect_bridge_live_observations()
+        # Mutating returned copies must not corrupt the sweep cache.
+        b1.add("mutated")
+        w1.add("mutated")
+
+    assert bare_calls == 1
+    assert scandir_calls == 1
+    assert b2 == {"wt-b"} and s2 == {"wt-b": frozenset({"sess-orphan"})}
+    assert s1 == s2
+    assert w2 == {"wt-a"} and "wt-a" in l2 and m1 == m2 and d1 == d2 == frozenset({"sess-bridge"})
+    assert l1 == l2
+
+    # Outside the scope, calls observe fresh again.
+    liveness.collect_bare_orphan_observations()
+    liveness.collect_bridge_live_observations()
+    assert bare_calls == 2
+    assert scandir_calls == 2
+
+
+def test_display_scope_reuses_checkout_stamp_and_skips_absent_ref_dirs(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    from agent_worktrees import display_observation_memo as dom, git_classification_memo as gcm
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True, capture_output=True)
+    wt = tmp_path / "wt-1"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "worktree/wt-1", str(wt), "main"],
+        cwd=repo, check=True, capture_output=True,
+    )
+
+    packed_reads = dom._PackedReads()
+    try:
+        c_stamp = dom._classify_stamp(wt, False, "origin/main", packed_reads, branch="worktree/wt-1")
+        assert c_stamp is not None
+        # _classify_stamp populated the checkout cache and recorded absent ref parent dirs.
+        assert packed_reads.cached_checkout(wt) is not None
+        # _snapshot_stamp in the same scope matches an uncached _snapshot_stamp exactly.
+        s_cached = dom._snapshot_stamp(wt, packed_reads)
+        s_direct = dom._snapshot_stamp(wt, None)
+        assert s_cached == s_direct
+        # Absent loose-ref directories (e.g. refs/tags/worktree) were negatively cached.
+        tags_wt_key = os.path.normcase(os.path.normpath(repo / ".git" / "refs" / "tags" / "worktree"))
+        assert packed_reads._dir_exists.get(tags_wt_key) is False
+        # Exact parity with git_classification_memo._resolve on both short and full ref names.
+        git_dir, common = gcm._git_dirs(wt)  # type: ignore[misc]
+        packed = packed_reads.shared(common)[0]  # type: ignore[index]
+        assert packed_reads.resolve_ref("worktree/wt-1", git_dir, common, packed) == gcm._resolve(
+            "worktree/wt-1", git_dir, common, packed,
+        )
+        assert packed_reads.resolve_ref("refs/heads/worktree/wt-1", git_dir, common, packed) == gcm._resolve(
+            "refs/heads/worktree/wt-1", git_dir, common, packed,
+        )
+    finally:
+        packed_reads.close()
+    assert packed_reads.cached_checkout(wt) is None
