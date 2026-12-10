@@ -842,3 +842,58 @@ def test_cli_main_emits_clean_json_and_handles_errors(
     err_captured = capsys.readouterr()
     assert rc_err == 1
     assert "nonexistent-app" in err_captured.err
+
+
+def test_cli_main_settles_or_retains_owned_cleanup_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, _main_commit, dev_commit = _make_repo(tmp_path)
+    owned_cleanup_error = procutil_module("owned_process").OwnedCleanupError
+    retained_before = len(producer._RETAINED_CLEANUP)
+    deadlines: list[float] = []
+
+    # Case 1: Wrapped OwnedCleanupError settles via retry_cleanup -> clean exit 1, nothing retained.
+    def raise_settleable(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        cause = owned_cleanup_error(None, cleanup_retry=deadlines.append)
+        raise RuntimeError("compose wrapper failure") from cause
+
+    monkeypatch.setattr(producer, "promote_local", raise_settleable)
+    rc_settled = producer.main([
+        "--source-checkout", str(repo),
+        "--output", str(tmp_path / "cli-settled"),
+        "--commit", dev_commit,
+        "--uv", "/fake/uv",
+    ])
+    assert rc_settled == 1
+    assert len(deadlines) == 1
+    assert deadlines[0] > time.monotonic() - 5.0
+    assert len(producer._RETAINED_CLEANUP) == retained_before
+    capsys.readouterr()
+
+    # Case 2: Unsettled OwnedCleanupError stays retained and propagates rather than dropping custody.
+    unsettled_attempts: list[float] = []
+
+    def fail_retry(deadline: float) -> None:
+        unsettled_attempts.append(deadline)
+        raise OSError("still busy")
+
+    unsettled_error = owned_cleanup_error(None, cleanup_retry=fail_retry)
+
+    def raise_unsettled(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("unsettled wrapper") from unsettled_error
+
+    monkeypatch.setattr(producer, "promote_local", raise_unsettled)
+    try:
+        with pytest.raises(RuntimeError, match="unsettled wrapper") as exc_info:
+            producer.main([
+                "--source-checkout", str(repo),
+                "--output", str(tmp_path / "cli-unsettled"),
+                "--commit", dev_commit,
+                "--uv", "/fake/uv",
+            ])
+        assert exc_info.value.__cause__ is unsettled_error
+        assert len(unsettled_attempts) == 1
+        assert unsettled_error in producer._RETAINED_CLEANUP
+    finally:
+        if unsettled_error in producer._RETAINED_CLEANUP:
+            producer._RETAINED_CLEANUP.remove(unsettled_error)

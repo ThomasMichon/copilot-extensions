@@ -59,6 +59,8 @@ from standalone_python_artifacts import COMPONENTS
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 _SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _APP_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_NATIVE_CLEANUP_SECONDS = 60.0
+_RETAINED_CLEANUP: list[BaseException] = []
 
 
 class _PromotedFootprintModule(Protocol):
@@ -745,6 +747,40 @@ def promote_local(
                     shutil.rmtree(target, ignore_errors=True)
 
 
+def _find_cleanup_errors(error: BaseException) -> list[BaseException]:
+    """Collect OwnedCleanupError instances (or retryable cleanup owners) in ``error``'s chain."""
+    owned_error_type = procutil_module("owned_process").OwnedCleanupError
+    found: list[BaseException] = []
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, owned_error_type) or callable(getattr(current, "retry_cleanup", None)):
+            found.append(current)
+        pending.extend((current.__cause__, current.__context__))
+    return found
+
+
+def _settle_cleanup_errors(
+    errors: list[BaseException], *, cleanup_seconds: float = _NATIVE_CLEANUP_SECONDS,
+) -> list[BaseException]:
+    """Retry each cleanup owner under its own finite budget; return any still unsettled."""
+    still_unsettled: list[BaseException] = []
+    for item in errors:
+        retry = getattr(item, "retry_cleanup", None)
+        if not callable(retry):
+            still_unsettled.append(item)
+            continue
+        try:
+            retry(deadline=time.monotonic() + cleanup_seconds)
+        except Exception:
+            still_unsettled.append(item)
+    return still_unsettled
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--source-checkout", type=Path, required=True)
@@ -775,6 +811,21 @@ def main(argv: list[str] | None = None) -> int:
                 min_age_days=args.min_age_days, uv=args.uv, deadline=deadline, force=args.force,
             )
     except Exception as error:
+        cleanup_errors = _find_cleanup_errors(error)
+        if cleanup_errors:
+            unsettled = _settle_cleanup_errors(cleanup_errors)
+            if unsettled:
+                _RETAINED_CLEANUP.extend(unsettled)
+                for item in unsettled:
+                    diagnostics = getattr(item, "diagnostics", None)
+                    public_fields = getattr(diagnostics, "public_fields", None)
+                    if callable(public_fields):
+                        print(
+                            f"local_promoted_footprint: unsettled native cleanup diagnostics: "
+                            f"{json.dumps(public_fields(), sort_keys=True)}",
+                            file=sys.stderr,
+                        )
+                raise
         print(f"local_promoted_footprint: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
