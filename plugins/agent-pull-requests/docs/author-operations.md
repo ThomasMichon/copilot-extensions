@@ -172,10 +172,11 @@ the new effectful syntax. Source support is not installed/platform acceptance.
 ## Draft readiness is not merge consent
 
 Native `ready` requires the selected Worktrees runtime's optional
-`operations.draft-ready: true` capability. The initial explicit-target owner
-supports enabled Azure DevOps bindings. It invokes Worktrees'
-`pr-author-ready`, not tracked `pr-ready`; the latter retains its original
-tracked selection and legacy hold-release behavior.
+`operations.draft-ready: true` capability. The explicit-target owner supports
+enabled Azure DevOps and GitHub bindings (Gitea draft state is title-prefix
+coupled and stays unsupported here). It invokes Worktrees' `pr-author-ready`,
+not tracked `pr-ready`; the latter retains its original tracked selection and
+legacy hold-release behavior.
 
 The explicit author operation reads the selected PR's actual repository,
 number, active lifecycle and boolean native draft state before a single
