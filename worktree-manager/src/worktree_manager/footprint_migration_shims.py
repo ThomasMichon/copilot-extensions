@@ -29,9 +29,11 @@ from . import footprint_migration_copy as copying
 from . import footprint_migration_state as states
 
 SHIM_MARKER = "copilot-extensions-legacy-shim: 1"
+PIPELINE_INPUT_CAPABILITY = "# launcher-capability: pipeline-input/v1"
 OPT_OUT_ENV = "COPILOT_FOOTPRINT_LEGACY_SHIMS"
 _FALSY = frozenset({"0", "false", "no", "off"})
 _APP_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_ROOT_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*(?:_ROOT|_HOME|_INSTALL_DIR)$")
 _VERSION_REF_RE = re.compile(r"versions[/\\]([0-9A-Za-z][0-9A-Za-z._+-]*)")
 
 
@@ -55,15 +57,38 @@ def is_shim_bytes(data: bytes) -> bool:
     return SHIM_MARKER.encode("utf-8") in data[:512]
 
 
-def _root_env_names(app: str) -> tuple[str, ...]:
+def _default_root_env(app: str) -> str:
+    return f"{app.upper().replace('-', '_')}_ROOT"
+
+
+def _declared_root_environment(home: Path, app: str, version: str) -> str:
+    decl = states.suite_root(home) / "apps" / app / "versions" / version / "application.json"
+    if decl.is_file() and not decl.is_symlink():
+        try:
+            data = json.loads(decl.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            env_name = data.get("root_environment")
+            if isinstance(env_name, str) and _ROOT_ENV_RE.fullmatch(env_name):
+                return env_name
+    return _default_root_env(app)
+
+
+def _root_env_names(app: str, root_env: str | None = None) -> tuple[str, ...]:
     prefix = app.upper().replace("-", "_")
-    return (f"{prefix}_ROOT", f"{prefix}_HOME", f"{prefix}_INSTALL_DIR")
+    names = [f"{prefix}_ROOT", f"{prefix}_HOME", f"{prefix}_INSTALL_DIR"]
+    if root_env and root_env not in names:
+        names.insert(0, root_env)
+    return tuple(names)
 
 
-def _ps1_launcher_shim(app: str, cmd: str) -> str:
-    envs = ", ".join(f"'{name}'" for name in _root_env_names(app))
+def _ps1_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
+    declared = root_env or _default_root_env(app)
+    envs = ", ".join(f"'{name}'" for name in _root_env_names(app, declared))
     return (
         f"# {SHIM_MARKER}\n"
+        f"{PIPELINE_INPUT_CAPABILITY}\n"
         "$ErrorActionPreference = 'Stop'\n"
         "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
         f"$newRoot = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') '{app}'\n"
@@ -73,11 +98,16 @@ def _ps1_launcher_shim(app: str, cmd: str) -> str:
         "    $pin = [Environment]::GetEnvironmentVariable($envName)\n"
         "    if ($pin) {\n"
         "        $pinNorm = $pin.TrimEnd('\\', '/').Replace('/', '\\')\n"
-        "        if ($pinNorm.Equals($legacyNorm, [StringComparison]::OrdinalIgnoreCase) -or\n"
-        "            $pinNorm.StartsWith($legacyNorm + '\\', [StringComparison]::OrdinalIgnoreCase)) {\n"
+        "        if ($pinNorm.Equals($legacyNorm, [StringComparison]::OrdinalIgnoreCase)) {\n"
         "            [Environment]::SetEnvironmentVariable($envName, $newRoot)\n"
+        "        } elseif ($pinNorm.StartsWith($legacyNorm + '\\', [StringComparison]::OrdinalIgnoreCase)) {\n"
+        "            $tail = $pinNorm.Substring($legacyNorm.Length)\n"
+        "            [Environment]::SetEnvironmentVariable($envName, $newRoot + $tail)\n"
         "        }\n"
         "    }\n"
+        "}\n"
+        f"if (-not [Environment]::GetEnvironmentVariable('{declared}')) {{\n"
+        f"    [Environment]::SetEnvironmentVariable('{declared}', $newRoot)\n"
         "}\n"
         "$engineArgv = [Environment]::GetEnvironmentVariable('WORKTREE_MANAGER_ENGINE_ARGV')\n"
         "if ($engineArgv -and ($engineArgv -imatch '(^|[\\\\/\"'' ])\\.agent-worktrees([\\\\/]|$)')) {\n"
@@ -92,17 +122,23 @@ def _ps1_launcher_shim(app: str, cmd: str) -> str:
         "if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {\n"
         "    throw \"Selected application launcher not found: $target\"\n"
         "}\n"
-        "& $target @args\n"
+        "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+        "    (Get-Variable input -ValueOnly) | & $target @args\n"
+        "} else {\n"
+        "    & $target @args\n"
+        "}\n"
         "exit $LASTEXITCODE\n"
     )
 
 
-def _sh_launcher_shim(app: str, cmd: str) -> str:
+def _sh_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
+    declared = root_env or _default_root_env(app)
     remap_lines = "\n".join(
         f'case "${{{name}:-}}" in\n'
-        f'    "$legacy_root"|"$legacy_root"/*) export {name}="$new_root" ;;\n'
+        f'    "$legacy_root"|"$legacy_root"/) export {name}="$new_root" ;;\n'
+        f'    "$legacy_root"/*) export {name}="$new_root/${{{name}#"$legacy_root"/}}" ;;\n'
         "esac"
-        for name in _root_env_names(app)
+        for name in _root_env_names(app, declared)
     )
     return (
         "#!/bin/sh\n"
@@ -112,6 +148,9 @@ def _sh_launcher_shim(app: str, cmd: str) -> str:
         f'new_root="$profile/.copilot-extensions/apps/{app}"\n'
         f'legacy_root="$profile/.{app}"\n'
         f"{remap_lines}\n"
+        f'if [ -z "${{{declared}:-}}" ]; then\n'
+        f'    export {declared}="$new_root"\n'
+        "fi\n"
         'case "${WORKTREE_MANAGER_ENGINE_ARGV:-}" in\n'
         '    *".agent-worktrees"*) unset WORKTREE_MANAGER_ENGINE_ARGV ;;\n'
         "esac\n"
@@ -120,18 +159,20 @@ def _sh_launcher_shim(app: str, cmd: str) -> str:
     )
 
 
-def _cmd_launcher_shim(app: str, cmd: str) -> str:
-    env_vars = _root_env_names(app)
+def _cmd_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
+    declared = root_env or _default_root_env(app)
+    env_vars = _root_env_names(app, declared)
     remap_calls = "".join(f"call :ce_remap {var}\r\n" for var in env_vars)
     return (
         "@echo off\r\n"
         f"REM {SHIM_MARKER}\r\n"
-        "setlocal EnableDelayedExpansion\r\n"
+        "setlocal EnableExtensions DisableDelayedExpansion\r\n"
         f'set "CE_NEW_ROOT=%USERPROFILE%\\.copilot-extensions\\apps\\{app}"\r\n'
         f'set "CE_LEGACY_ROOT=%USERPROFILE%\\.{app}"\r\n'
         f"{remap_calls}"
+        f'if not defined {declared} set "{declared}=%CE_NEW_ROOT%"\r\n'
         "if defined WORKTREE_MANAGER_ENGINE_ARGV (\r\n"
-        '    echo "!WORKTREE_MANAGER_ENGINE_ARGV!" | findstr /I "\\.agent-worktrees" >nul'
+        '    echo "%WORKTREE_MANAGER_ENGINE_ARGV%" | findstr /I "\\.agent-worktrees" >nul'
         ' && set "WORKTREE_MANAGER_ENGINE_ARGV="\r\n'
         ")\r\n"
         'set /p CE_VER=<"%CE_NEW_ROOT%\\current-version"\r\n'
@@ -140,16 +181,20 @@ def _cmd_launcher_shim(app: str, cmd: str) -> str:
         ":ce_remap\r\n"
         'set "CE_VAR=%~1"\r\n'
         'if not defined %CE_VAR% exit /b 0\r\n'
+        "setlocal EnableDelayedExpansion\r\n"
         'set "CE_VAL=!%CE_VAR%:/=\\!"\r\n'
         'if "!CE_VAL:~-1!"=="\\" set "CE_VAL=!CE_VAL:~0,-1!"\r\n'
-        'if /I "!CE_VAL!"=="!CE_LEGACY_ROOT!" (\r\n'
-        '    set "%CE_VAR%=!CE_NEW_ROOT!"\r\n'
-        '    exit /b 0\r\n'
-        ")\r\n"
+        'set "CE_OUT="\r\n'
+        'if /I "!CE_VAL!"=="!CE_LEGACY_ROOT!" set "CE_OUT=!CE_NEW_ROOT!"\r\n'
+        "if defined CE_OUT goto ce_remap_done\r\n"
         'set "CE_PREFIX=!CE_LEGACY_ROOT!\\"\r\n'
         'set "CE_TAIL=!CE_VAL:*%CE_PREFIX%=!"\r\n'
-        'if /I "!CE_PREFIX!!CE_TAIL!"=="!CE_VAL!" (\r\n'
-        '    set "%CE_VAR%=!CE_NEW_ROOT!\\!CE_TAIL!"\r\n'
+        'if /I "!CE_PREFIX!!CE_TAIL!"=="!CE_VAL!" set "CE_OUT=!CE_NEW_ROOT!\\!CE_TAIL!"\r\n'
+        ":ce_remap_done\r\n"
+        "if defined CE_OUT (\r\n"
+        '    for /f "delims=" %%V in ("!CE_OUT!") do endlocal & set "%CE_VAR%=%%V"\r\n'
+        ") else (\r\n"
+        "    endlocal\r\n"
         ")\r\n"
         "exit /b 0\r\n"
     )
@@ -310,9 +355,12 @@ def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
             targets.append((dest, content, executable))
     local_bin = home / ".local" / "bin"
     for app, new_version in apps:
-        ps1 = _ps1_launcher_shim(app, app).encode("utf-8")
-        sh = _sh_launcher_shim(app, app).encode("utf-8")
-        cmd = _cmd_launcher_shim(app, app).encode("utf-8")
+        if app in states.SSH_CARRIERS:
+            continue
+        root_env = _declared_root_environment(home, app, new_version)
+        ps1 = _ps1_launcher_shim(app, app, root_env).encode("utf-8")
+        sh = _sh_launcher_shim(app, app, root_env).encode("utf-8")
+        cmd = _cmd_launcher_shim(app, app, root_env).encode("utf-8")
         legacy_root = home / f".{app}"
         for version in _discovered_versions(home, app, new_version):
             slot = legacy_root / "versions" / version

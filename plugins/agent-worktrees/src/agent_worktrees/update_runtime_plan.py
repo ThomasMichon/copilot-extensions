@@ -366,6 +366,7 @@ def plan_registered(
         return _application_step(step, force=force)
     if (
         environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and name not in {"agent-ssh", "agent-ssh-service"}
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(
@@ -479,6 +480,7 @@ def plan_module(
         return _application_step(step, force=force)
     if (
         environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and name not in {"agent-ssh", "agent-ssh-service"}
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(

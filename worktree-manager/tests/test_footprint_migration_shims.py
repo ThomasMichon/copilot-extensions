@@ -227,11 +227,14 @@ def test_real_consumer_legacy_path_and_env_reaches_new_runtime(tmp_path: Path) -
         assert f"AW={aw_py}" in rr_default.stdout
 
         # CMD shim remaps ROOT, HOME, and INSTALL_DIR (including legacy descendants)
+        # AND preserves literal '!' in arguments without delayed-expansion mangling.
         (slot / "worktree-manager.cmd").write_text(
             "@echo off\r\n"
+            "setlocal DisableDelayedExpansion\r\n"
             "echo ROOT=%WORKTREE_MANAGER_ROOT%\r\n"
             "echo HOME=%WORKTREE_MANAGER_HOME%\r\n"
             "echo INSTALL=%WORKTREE_MANAGER_INSTALL_DIR%\r\n"
+            "echo ARGS=%*\r\n"
             "exit /b 9\r\n",
             encoding="utf-8",
         )
@@ -243,25 +246,72 @@ def test_real_consumer_legacy_path_and_env_reaches_new_runtime(tmp_path: Path) -
             "WORKTREE_MANAGER_ROOT": str(tmp_path / ".worktree-manager"),
             "WORKTREE_MANAGER_HOME": str(tmp_path / ".worktree-manager" / "sub"),
             "WORKTREE_MANAGER_INSTALL_DIR": str(tmp_path / ".worktree-manager"),
+            "BANGVAR": "EXPANDED",
         }
         cmd_proc = subprocess.run(
-            ["cmd.exe", "/c", str(legacy_slot_cmd)],
+            ["cmd.exe", "/c", str(legacy_slot_cmd), "hello!", "!BANGVAR!"],
             env=cmd_env, capture_output=True, text=True, timeout=30, check=False,
         )
         assert cmd_proc.returncode == 9, cmd_proc.stderr
         assert f"ROOT={expected_root}" in cmd_proc.stdout
         assert f"HOME={expected_root}\\sub" in cmd_proc.stdout
         assert f"INSTALL={expected_root}" in cmd_proc.stdout
+        assert "ARGS=hello! !BANGVAR!" in cmd_proc.stdout
+
+        # PS1 shim: descendant suffix preservation, unpinned declared root_environment,
+        # pipeline-input capability marker and $input forwarding.
+        logger_slot = _seed_new_app(tmp_path, "agent-logger", "0.8.1")
+        (logger_slot / "application.json").write_text(
+            '{"name": "agent-logger", "root_environment": "AGENT_LOGGER_HOME"}\n',
+            encoding="utf-8",
+        )
+        (logger_slot / "agent-logger.ps1").write_text(
+            "$piped = @($input) -join ','\n"
+            'Write-Output "LHOME=$env:AGENT_LOGGER_HOME"\n'
+            'Write-Output "PIPED=$piped"\n',
+            encoding="utf-8",
+        )
+        shims.install(tmp_path)
+        logger_shim = tmp_path / ".agent-logger" / "versions" / "0.8.1" / "agent-logger.ps1"
+        assert shims.PIPELINE_INPUT_CAPABILITY in logger_shim.read_text(encoding="utf-8")
+        expected_logger = str(tmp_path / ".copilot-extensions" / "apps" / "agent-logger")
+        unpinned_env = {k: v for k, v in env.items() if k != "AGENT_LOGGER_HOME"}
+        ps_unpinned = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"'msg1','msg2' | & '{logger_shim}'"],
+            env=unpinned_env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert ps_unpinned.returncode == 0, ps_unpinned.stderr
+        assert f"LHOME={expected_logger}" in ps_unpinned.stdout
+        assert "PIPED=msg1,msg2" in ps_unpinned.stdout
+
+        desc_env = {**unpinned_env, "AGENT_LOGGER_HOME": str(tmp_path / ".agent-logger" / "sub")}
+        ps_desc = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(logger_shim)],
+            env=desc_env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert ps_desc.returncode == 0, ps_desc.stderr
+        assert f"LHOME={expected_logger}\\sub" in ps_desc.stdout
     else:
         (slot / "worktree-manager.sh").write_text(
             "#!/bin/sh\n"
             "printf 'ROOT=%s\\n' \"$WORKTREE_MANAGER_ROOT\"\n"
+            "printf 'HOME=%s\\n' \"${WORKTREE_MANAGER_HOME:-}\"\n"
             "printf 'ENGINE=%s\\n' \"${WORKTREE_MANAGER_ENGINE_ARGV:-}\"\n"
             "printf 'ARGS=%s\\n' \"$*\"\n"
             "exit 7\n",
             encoding="utf-8",
         )
         (slot / "worktree-manager.sh").chmod(0o755)
+        logger_slot = _seed_new_app(tmp_path, "agent-logger", "0.8.1")
+        (logger_slot / "application.json").write_text(
+            '{"name": "agent-logger", "root_environment": "AGENT_LOGGER_HOME"}\n',
+            encoding="utf-8",
+        )
+        (logger_slot / "agent-logger.sh").write_text(
+            "#!/bin/sh\nprintf 'LHOME=%s\\n' \"${AGENT_LOGGER_HOME:-}\"\n",
+            encoding="utf-8",
+        )
+        (logger_slot / "agent-logger.sh").chmod(0o755)
         shims.install(tmp_path)
         legacy_slot_sh = (
             tmp_path / ".worktree-manager" / "versions" / "0.9.16-dev1" / "worktree-manager.sh"
@@ -270,6 +320,7 @@ def test_real_consumer_legacy_path_and_env_reaches_new_runtime(tmp_path: Path) -
             **os.environ,
             "HOME": str(tmp_path),
             "WORKTREE_MANAGER_ROOT": str(tmp_path / ".worktree-manager"),
+            "WORKTREE_MANAGER_HOME": str(tmp_path / ".worktree-manager" / "sub"),
             "WORKTREE_MANAGER_ENGINE_ARGV": str(tmp_path / ".agent-worktrees" / "versions" / "0.1" / "python"),
         }
         proc = subprocess.run(
@@ -279,8 +330,18 @@ def test_real_consumer_legacy_path_and_env_reaches_new_runtime(tmp_path: Path) -
         assert proc.returncode == 7, proc.stderr
         expected_root = str(tmp_path / ".copilot-extensions" / "apps" / "worktree-manager")
         assert f"ROOT={expected_root}" in proc.stdout
+        assert f"HOME={expected_root}/sub" in proc.stdout
         assert "ENGINE=\n" in proc.stdout
         assert "ARGS=alpha beta" in proc.stdout
+
+        unpinned_env = {k: v for k, v in env.items() if k != "AGENT_LOGGER_HOME"}
+        logger_sh = tmp_path / ".agent-logger" / "versions" / "0.8.1" / "agent-logger.sh"
+        unpinned_proc = subprocess.run(
+            ["/bin/sh", str(logger_sh)],
+            env=unpinned_env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert unpinned_proc.returncode == 0, unpinned_proc.stderr
+        assert f"LHOME={tmp_path / '.copilot-extensions' / 'apps' / 'agent-logger'}" in unpinned_proc.stdout
 
         rr_sh = tmp_path / ".agent-worktrees" / "bin" / "resolve-runtime.sh"
         rr_proc = subprocess.run(
@@ -298,7 +359,7 @@ def test_real_consumer_legacy_path_and_env_reaches_new_runtime(tmp_path: Path) -
         assert f"RT={expected_root}" in rr_proc.stdout
 
 
-def test_e9_effective_selection_uses_app_source_when_selector_new(
+def test_e9_effective_selection_preserves_independent_runtime_source_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     marketplace = RuntimeSource("marketplace")
@@ -308,11 +369,49 @@ def test_e9_effective_selection_uses_app_source_when_selector_new(
     monkeypatch.setattr(footprints, "install_footprint", lambda _home=None: "new")
     from worktree_manager import source_config
 
-    monkeypatch.setattr(
-        source_config, "resolved_repo", lambda: "https://github.com/ThomasMichon/copilot-extensions.git",
-    )
-    monkeypatch.setattr(source_config, "resolved_ref", lambda: "main")
+    # Configuring Manager [source] with ref=dev and a fork must NOT bleed into
+    # the independent RuntimeSource marketplace policy or synthesize allow_dev=True.
+    monkeypatch.setattr(source_config, "resolved_repo", lambda: "https://github.com/fork/copilot-extensions.git")
+    monkeypatch.setattr(source_config, "resolved_ref", lambda: "dev")
     effective = runtime_source_update._effective_selection(marketplace)
     assert effective is not None
     assert effective.channel == "main"
-    assert effective.repo == "https://github.com/ThomasMichon/copilot-extensions.git"
+    assert effective.allow_dev is False
+    assert effective.repo == marketplace.repo
+
+
+def test_e9_targets_refuse_pre_fix_engine_and_exclude_ssh_carriers_on_new_footprint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(footprints, "install_footprint", lambda _home=None: "new")
+    def _row(name: str) -> dict[str, object]:
+        return {
+            "id": name, "title": name, "kind": "universal", "enabled": "yes",
+            "installed": True, "payload": "1.0.0", "selected": "1.0.0",
+            "running": "1.0.0", "source": "marketplace", "updatable": True, "limitation": "",
+        }
+
+    base_inventory = {
+        "contract": 1,
+        "entries": [_row("agent-worktrees"), _row("agent-ssh"), _row("agent-logger")],
+        "runtime_sources": {
+            "schema": runtime_source_update.SCHEMA,
+            "version": runtime_source_update.CONTRACT,
+        },
+    }
+    # Mixed-version: Manager upgraded first (or Worktrees rolled back to pre-fix)
+    # lacks application_footprint_targeting -> refuse before installation.
+    with pytest.raises(ValueError, match="application-footprint targeting"):
+        runtime_source_update._targets(base_inventory, [])
+
+    # Footprint-aware engine is accepted and SSH carriers stay excluded.
+    aware_inventory = {
+        **base_inventory,
+        "runtime_sources": {
+            **base_inventory["runtime_sources"],
+            "application_footprint_targeting": 1,
+        },
+    }
+    assert runtime_source_update._targets(aware_inventory, []) == [
+        "agent-logger", "agent-worktrees",
+    ]

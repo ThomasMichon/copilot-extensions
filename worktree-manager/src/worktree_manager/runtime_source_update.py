@@ -33,20 +33,17 @@ def _effective_selection(selection: RuntimeSource) -> RuntimeSource | None:
     """Resolve the source selection for suite updates.
 
     On the legacy footprint, ``marketplace`` delegates directly to the legacy
-    installers. On the ``new`` application footprint, ``marketplace`` must still
-    prepare application snapshots from the configured repository/ref so
-    ``agent-worktrees update`` reconciles ``apps/<app>`` rather than falling
-    back to legacy ``~/.<app>`` roots and overwriting new-footprint doors.
+    installers. On the ``new`` application footprint, ``marketplace`` prepares
+    application snapshots from ``RuntimeSource``'s independent ``main`` channel
+    (never inheriting Manager's ``[source]`` fork or synthesizing
+    ``allow_dev=True``) so ``agent-worktrees update`` reconciles ``apps/<app>``
+    rather than falling back to legacy ``~/.<app>`` roots.
     """
     if selection.channel != "marketplace":
         return selection
     if application_footprints.install_footprint() != "new":
         return None
-    from . import runtime_application_update, source_config
-
-    return runtime_application_update._selection(
-        source_config.resolved_repo(), source_config.resolved_ref(),
-    )
+    return RuntimeSource("main", repo=selection.repo)
 
 
 @contextmanager
@@ -75,6 +72,7 @@ def _source_options(arguments: list[str]) -> argparse.Namespace:
 
 
 def _targets(inventory: dict[str, Any], arguments: list[str]) -> list[str]:
+    from . import footprint_migration_state
     from .installation_updates import _engine_rows
 
     capability = inventory.get("runtime_sources")
@@ -86,6 +84,12 @@ def _targets(inventory: dict[str, Any], arguments: list[str]) -> list[str]:
             "Selected engine lacks prepared runtime source support. No update was run; "
             "update that engine through its existing marketplace/setup flow first."
         )
+    on_new_footprint = application_footprints.install_footprint() == "new"
+    if on_new_footprint and capability.get("application_footprint_targeting") != 1:
+        raise ValueError(
+            "Selected engine lacks application-footprint targeting support. No update was run; "
+            "upgrade agent-worktrees to a footprint-aware version before updating applications."
+        )
     options = _source_options(arguments)
     names = []
     for row in _engine_rows(inventory):
@@ -93,6 +97,8 @@ def _targets(inventory: dict[str, Any], arguments: list[str]) -> list[str]:
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
             raise ValueError("Engine inventory contains an invalid runtime identifier")
         if row["kind"] == "none" or not row["updatable"]:
+            continue
+        if on_new_footprint and name in footprint_migration_state.SSH_CARRIERS:
             continue
         if row["kind"] not in {"universal", "machine-gated"}:
             raise ValueError(f"Engine inventory contains an unsupported runtime scope for {name}")
@@ -160,7 +166,7 @@ def prepare_suite(
     try:
         inventory = ec.run_json(
             project, ["update", "--inventory", "--json"], engine_command=command,
-            environment=environment,
+            **({"environment": environment} if environment is not None else {}),
         )
     except ec.EngineError as error:
         raise ec.EngineError(

@@ -65,6 +65,7 @@ def test_inventory_is_read_only_and_does_not_confuse_versions(
     assert facts["runtime_sources"] == {
         "schema": "copilot-extensions.prepared-runtime-sources", "version": 2,
         "prepared_install_source": 1,
+        "application_footprint_targeting": 1,
         "target_contract": {"schema": "copilot-extensions.runtime-source-target", "version": 1},
         "application_profiles": {},
     }

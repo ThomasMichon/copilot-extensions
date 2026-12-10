@@ -74,14 +74,12 @@ from .installer_capabilities import posix_zero_downtime_flag_supported
 from .installation_probe import (
     run_context_resolution, run_installation_probe, strict_json_object as _strict_json_object,
 )
-from .reconcile_deployment import execution_diagnostic, publication_diagnostic
-from .update_gate import runtime_allowed as runtime_allowed
-
+from .reconcile_application_footprint import is_application_footprint_managed
 from .reconcile_deployment import (
-    HOOK_SHIM_FILES,
-    hook_shims_drifted as _deployed_hook_shims_drifted,
-    run_plan_step as _run_plan_step,
+    HOOK_SHIM_FILES, execution_diagnostic, publication_diagnostic,
+    hook_shims_drifted as _deployed_hook_shims_drifted, run_plan_step as _run_plan_step,
 )
+from .update_gate import runtime_allowed as runtime_allowed
 
 MARKETPLACE = "copilot-extensions"
 _CORE_SOURCE_FIELDS = (
@@ -1013,7 +1011,7 @@ def resolve_runtime_installation(
         if plugin_name.startswith("agent-")
         else None
     )
-    if explicit is None and install_footprint(home) == "new":
+    if explicit is None and is_application_footprint_managed(plugin_name, _home() if home is None else home):
         return RuntimeInstallationResolution(
             runtime_root=application_runtime_dir(plugin_name, home), context=None,
             actual_mode="application", desired_mode="application", status="ready",
