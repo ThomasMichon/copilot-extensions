@@ -523,19 +523,22 @@ def _publish_active_project_incremental(
     ):
         return None
 
-    prelim_by_id = {rec.worktree_id: rec for rec in records}
-    stale_selection_ids = (
-        (prelim_by_id.keys() - snapshot.records.keys())
-        | {
-            wid for wid, rec in prelim_by_id.items()
-            if wid in snapshot.records and not worktrees_incremental._record_equal(rec, snapshot.records[wid])
-        }
-    )
-    refresh_requests, refreshed = _apply_pending_refreshes(
-        runtime, project, records, managed_mux_cache,
-        cached_selection_rows=snapshot.selection_rows,
-        stale_selection_ids=stale_selection_ids,
-    )
+    if runtime.refreshes.pending(project):
+        prelim_by_id = {rec.worktree_id: rec for rec in records}
+        stale_selection_ids = (
+            (prelim_by_id.keys() - snapshot.records.keys())
+            | {
+                wid for wid, rec in prelim_by_id.items()
+                if wid in snapshot.records and not worktrees_incremental._record_equal(rec, snapshot.records[wid])
+            }
+        )
+        refresh_requests, refreshed = _apply_pending_refreshes(
+            runtime, project, records, managed_mux_cache,
+            cached_selection_rows=snapshot.selection_rows,
+            stale_selection_ids=stale_selection_ids,
+        )
+    else:
+        refresh_requests, refreshed = (), set()
     mux_map, mux_observed, unobserved_mux_ids = _observe_mux_state(
         records, project, runtime, managed_mux_cache, refreshed,
     )

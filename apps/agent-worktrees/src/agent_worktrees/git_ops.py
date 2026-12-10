@@ -466,10 +466,10 @@ def _classify_git_state(
         return cached
     reusable = result.returncode == 0
 
-    cherry_timed_out = False
+    cherry_timed_out = patch_id_only = False
 
     def _probe(*args: str, timeout_cap: float | None = None) -> subprocess.CompletedProcess[str]:
-        nonlocal reusable, cherry_timed_out
+        nonlocal reusable, cherry_timed_out, patch_id_only
         try:
             if timeout_cap is None:
                 probe = _g(*args)
@@ -486,16 +486,17 @@ def _classify_git_state(
             else:
                 reusable = False
             raise
-        reusable = reusable and git_classification_memo.reusable(args, probe)
+        if not git_classification_memo.reusable(args, probe):
+            patch_id_only, reusable = (True, reusable) if (probe.returncode == 0 and args and args[0] == "cherry") else (patch_id_only, False)
         return probe
 
     from . import display_observation_memo
     skip_cherry = display_observation_memo.active() and git_classification_memo.cherry_backed_off(memo_key)
     info = _classify_branch(_probe, path, effective_branch, upstream, dirty_count, fields, skip_cherry=skip_cherry)
-    cherry_incomplete = cherry_timed_out or skip_cherry
+    cherry_provisional = cherry_timed_out or skip_cherry or patch_id_only
     git_classification_memo.store(
-        memo_key, info, reusable=reusable and not cherry_incomplete,
-        provisional_ttl=git_classification_memo.CHERRY_BACKOFF_SECONDS if (cherry_incomplete and reusable) else None,
+        memo_key, info, reusable=reusable and not cherry_provisional,
+        provisional_ttl=git_classification_memo.CHERRY_BACKOFF_SECONDS if (cherry_provisional and reusable) else None,
     )
     return info
 
