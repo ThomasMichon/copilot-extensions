@@ -640,12 +640,20 @@ def test_active_shutdown_restart_generation_validates_isolated_state(
         assert "error" in low
 
         # Upgraded isolated state with higher engineGeneration refuses restart admission
-        # and invalidates the adopted authority until fresh re-adoption.
+        # and fences readiness, effects, and callback admission until fresh re-adoption.
         upgraded = json.loads(paths.isolated_subscriptions.read_bytes())
         upgraded["engineGeneration"] = WATCH_ENGINE_GENERATION + 1
         write_private(paths.isolated_subscriptions, upgraded, create_parent=False)
         refused = owner.compute("shutdown", {"restart_engine_generation": WATCH_ENGINE_GENERATION})
         assert "error" in refused
+        assert not owner.read_ready
+        assert not owner.daemon.effects_enabled
+        assert owner.daemon._deliveries.legacy_fenced
+        assert owner.compute(
+            "register", _registration("fenced-after-restart"),
+        )["retryable"] is True
+        with pytest.raises(PermissionError):
+            owner._check_callback_effects()
 
         # Restoring compatible isolated state still refuses on the invalidated authority;
         # a fresh active adoption succeeds and admits matching-generation shutdown.

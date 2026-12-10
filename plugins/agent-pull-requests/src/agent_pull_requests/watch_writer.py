@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 class WatchWriter:
     """Bind one inactive core to its exact state root and native writer lease."""
 
+    _active_authority: ActiveAuthority | None = None
+
     def __init__(
         self, *, root: Path, authorize: Callable[[str], None], fetch: Fetch,
         notify: Notify = default_notify, poll_interval: float = 30.0,
@@ -154,7 +156,8 @@ class WatchWriter:
                 from .watch_storage import watch_state_paths
 
                 if (
-                    self._lease.lock_path != watch_state_paths(self.root).writer_lock
+                    not self._active_authority.valid
+                    or self._lease.lock_path != watch_state_paths(self.root).writer_lock
                     or held != self._active_authority.lease_identity
                 ):
                     raise PermissionError("watch active isolated writer lease identity changed")

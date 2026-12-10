@@ -189,13 +189,18 @@ class WatchDaemon:
             self._ensure_poller(key)
 
     def _read_state(self) -> list[dict[str, Any]]:
-        if self._state_reader is not None:
-            entries = self._state_reader()
-            validate_versioned_entries(entries)
-            return entries
-        if self._guarded_storage:
-            return read_watch_state(self._state_root, require_plain=True)
-        return read_watch_state(self._state_root)
+        try:
+            if self._state_reader is not None:
+                entries = self._state_reader()
+                validate_versioned_entries(entries)
+                return entries
+            if self._guarded_storage:
+                return read_watch_state(self._state_root, require_plain=True)
+            return read_watch_state(self._state_root)
+        except Exception:
+            if self._guarded_storage:
+                self._refuse_guarded_work()
+            raise
 
     def set_state_storage(
         self, *,
