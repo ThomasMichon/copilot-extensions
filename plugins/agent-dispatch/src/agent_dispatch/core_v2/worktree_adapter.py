@@ -15,7 +15,7 @@ from typing import Any
 from agent_dispatch.procutil import (
     agent_worktrees_environment,
     agent_worktrees_launch_prefix,
-    no_window_kwargs,
+    run_background_capture,
 )
 
 _DEFAULT_TIMEOUT_S = 60.0
@@ -28,15 +28,17 @@ class WorkspaceAdapterError(RuntimeError):
 
 
 def _default_runner(argv: Sequence[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed argv resolved via agent_worktrees_launch_prefix
+    result = run_background_capture(
         list(argv),
-        check=False,
-        capture_output=True,
-        text=True,
         timeout=timeout_s,
         env=agent_worktrees_environment(),
-        **no_window_kwargs(),
     )
+    if result is None:
+        cmd_label = str(argv[0]) if argv else "agent-worktrees"
+        raise WorkspaceAdapterError(
+            f"{cmd_label} command timed out after {timeout_s:.1f}s"
+        )
+    return result
 
 
 def _extract_last_json_object(text: str) -> dict[str, Any] | None:

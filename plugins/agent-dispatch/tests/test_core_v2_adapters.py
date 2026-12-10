@@ -669,3 +669,39 @@ def test_runtime_wiring_env_bounded_memory_and_full_supervisor_v2_loop(tmp_path:
         store.close()
         server.shutdown()
         server.server_close()
+
+
+def test_worktree_default_runner_terminates_descendant_tree_on_timeout(tmp_path: Path) -> None:
+    """R6 #1: Timed-out Worktrees commands kill the full descendant tree via run_background_capture."""
+    import os
+    import sys
+    import time
+
+    from agent_dispatch.core_v2.worktree_adapter import _default_runner
+
+    pid_file = tmp_path / "grandchild.pid"
+    helper = tmp_path / "spawn_child.py"
+    helper.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkspaceAdapterError, match="timed out"):
+        _default_runner([sys.executable, str(helper)], timeout_s=0.4)
+
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    if sys.platform != "win32":
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"grandchild PID {grandchild_pid} survived runner timeout!"
+
