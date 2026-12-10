@@ -34,6 +34,7 @@ from .transports import (
     HostRegistration,
     TransportUnavailableError,
     VenueTransport,
+    select_registration,
 )
 
 
@@ -126,9 +127,14 @@ class SessionActor:
         self._drain_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._ensure_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
-        self._stopping = False
+        self._active_stops = 0
         self._closing = False
+
+    @property
+    def _stopping(self) -> bool:
+        return self._active_stops > 0
 
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of current session state."""
@@ -304,11 +310,15 @@ class SessionActor:
             if not allow_launch:
                 self._state = SessionState.STOPPED
                 self._last_error = reconcile.reason or "registration-not-found"
+                self._fail_queued(SessionStoppedError("SessionHost is no longer running on target"))
                 return self.snapshot()
 
             # Target is reachable and no matching live Host registration exists: launch fresh.
-            # A new Host incarnation always starts its frame stream at sequence 0.
+            # Record the attempted launch_id and reset the frame cursor before awaiting launch()
+            # so a lost launch reply lets retries rediscover that Host instead of launching a twin.
             new_launch_id = secrets.token_hex(16)
+            self._launch_id = new_launch_id
+            self._registration = None
             self._last_acked = 0
             reg = await self._transport.launch(
                 session_id=self.session_id,
@@ -471,34 +481,55 @@ class SessionActor:
             )
             if res.record.status is OperationStatus.FAILED:
                 raise RuntimeError(res.record.error or "stop failed")
+            if not res.executed and res.record.status is OperationStatus.PENDING:
+                # Prior process left this stop key PENDING; execute idempotent termination
+                # and mark the durable record succeeded once confirmed.
+                snap = await self._stop_impl()
+                await self._coordinator._run_store(
+                    self._coordinator._store.complete,
+                    scope=f"session:{self.session_id}",
+                    dedup_key=dedup_key,
+                    result={"session_id": snap.session_id, "state": snap.state.value},
+                )
+                return snap
             return self.snapshot()
 
         return await self._stop_impl()
 
     async def _stop_impl(self) -> SessionSnapshot:
-        self._stopping = True
+        self._active_stops += 1
         self._stop_generation += 1
         self._state = SessionState.STOPPED
         try:
-            await self._cancel_reconnect_task()
-            if self._drain_task is not None and not self._drain_task.done():
-                self._drain_task.cancel()
-                await asyncio.gather(self._drain_task, return_exceptions=True)
-            self._drain_task = None
-            self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} stopped"))
+            async with self._stop_lock:
+                await self._cancel_reconnect_task()
+                if self._drain_task is not None and not self._drain_task.done():
+                    self._drain_task.cancel()
+                    await asyncio.gather(self._drain_task, return_exceptions=True)
+                self._drain_task = None
+                self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} stopped"))
 
-            reg = self._registration
-            await self._close_local_connection()
-            if reg is not None:
-                # Propagate TransportUnavailableError without clearing _registration/_launch_id
-                # so callers can retry termination once the transport recovers.
-                await self._transport.stop_host(reg)
-            self._registration = None
-            self._launch_id = None
-            self._last_error = None
-            return self.snapshot()
+                reg = self._registration
+                await self._close_local_connection()
+                if reg is None and self._launch_id is not None:
+                    # Restored session with a saved launch_id but no cached registration:
+                    # rediscover its live registration so termination reaches the remote Host.
+                    regs = await self._transport.list_registrations(self.session_id)
+                    reg = select_registration(
+                        regs,
+                        session_id=self.session_id,
+                        preferred_launch_id=self._launch_id,
+                    )
+                if reg is not None:
+                    # Propagate TransportUnavailableError without clearing _registration/_launch_id
+                    # so callers can retry termination once the transport recovers.
+                    await self._transport.stop_host(reg)
+                self._registration = None
+                self._launch_id = None
+                self._last_error = None
+                return self.snapshot()
         finally:
-            self._stopping = False
+            self._active_stops -= 1
 
     async def shutdown(self) -> None:
         """Close local tasks and tunnels without stopping the remote SessionHost."""
@@ -588,8 +619,8 @@ class SessionEngine:
                 results = await asyncio.gather(*(a.shutdown() for a in actors), return_exceptions=True)
                 actor_errors = [r for r in results if isinstance(r, BaseException)]
         finally:
-            await self._reconciler.close_pending_tunnels()
             await self._coordinator.shutdown()
+            await self._reconciler.close_pending_tunnels()
             self._store.close()
         if actor_errors:
             raise actor_errors[0]
