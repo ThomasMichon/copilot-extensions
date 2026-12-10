@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from .repos_registry_reader import RepositoryResolutionError
+
 
 @dataclass(frozen=True)
 class AccountSelection:
@@ -31,7 +33,7 @@ class AccountCredentialError(RuntimeError):
         )
 
 
-class AmbiguousAccountError(AccountCredentialError, ValueError):
+class AmbiguousAccountError(AccountCredentialError, RepositoryResolutionError):
     """Conflicting repository or owner-map entries prevent unambiguous selection."""
 
     def __init__(self, target: str, detail: str) -> None:

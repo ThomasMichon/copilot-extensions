@@ -12,9 +12,11 @@ from typing import Any
 import pytest
 
 from agent_worktrees import __main__ as main
+from agent_worktrees import config, fork_pr, github_credentials
 from agent_worktrees import github_account_observation as observation
 from agent_worktrees import repos, repos_gh_credentials
 from agent_worktrees.github_credentials import AccountSelection
+from agent_worktrees.providers import base as provider_base
 
 
 @pytest.mark.parametrize("outcome", ["selected", "unmapped", "unavailable", "mismatch"])
@@ -161,6 +163,29 @@ def test_strict_repos_gh_allows_duplicate_slug_registrations_with_consistent_acc
     )
     monkeypatch.setattr(repos, "read_registry", lambda **_kwargs: registry)
 
-    selection = repos_gh_credentials.account_selection("example/repository")
+    selection = github_credentials.account_selection("example/repository")
     assert selection == AccountSelection("acct-a", True)
+
+
+def test_provider_and_fork_adapters_translate_ambiguous_account_to_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = repos.ReposRegistry()
+    registry.repos["clone-a"] = repos.RepoEntry(
+        name="clone-a", remote="https://github.com/Example/Repository.git", account="acct-a",
+    )
+    registry.repos["clone-b"] = repos.RepoEntry(
+        name="clone-b", remote="https://github.com/example/repository.git", account="acct-b",
+    )
+    monkeypatch.setattr(repos, "read_registry", lambda **_kwargs: registry)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_args, **_kwargs: pytest.fail("must not execute"),
+    )
+    prcfg = config.PRConfig(provider="github")
+
+    with pytest.raises(provider_base.ProviderError, match="ambiguous"):
+        provider_base.account_token_for_slug("example/repository", prcfg)
+    with pytest.raises(provider_base.ProviderError, match="ambiguous"):
+        fork_pr._resolve_fork_credential("example/repository", prcfg)
+
 
