@@ -612,7 +612,22 @@ def test_runtime_wiring_env_bounded_memory_and_full_supervisor_v2_loop(tmp_path:
         att = store.active_attachment(t.id)
         assert att is not None
         assert att.bridge_session_id in state.sessions
+        # R5 #1: Bare venue 'worker-a' is qualified with the task's resolved Worktrees project!
+        assert state.sessions[att.bridge_session_id]["agent_name"] == "my-project@worker-a"
         assert att.worktree_id is not None and worktrees[att.worktree_id]["status"] == "active"
+
+        # Already-qualified target preserves its explicit project without double-@!
+        direct_client = HttpKeyedBridgeClient(base_url=base_url, token=tok, timeout_s=5.0)
+        ref_q = direct_client.ensure_session(
+            dedup_key="dispatch:qual:attempt:1",
+            target="explicit-proj@worker-a",
+            worktree_id="wt-q",
+            prompt="already qualified",
+            task_id="t-qual",
+            project="my-project",
+        )
+        assert state.sessions[ref_q.session_id]["agent_name"] == "explicit-proj@worker-a"
+        direct_client.stop_session(ref_q.session_id, dedup_key="stop-qual")
 
         # Complete task -> next loop cycle ends bridge session and finalizes worktree with -p my-project!
         store.complete_task(t.id, worker="sup-v2", now=110.0)

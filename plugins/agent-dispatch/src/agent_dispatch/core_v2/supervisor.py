@@ -18,7 +18,7 @@ import inspect
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .store import (
     CONCLUDED_STATUSES,
@@ -369,6 +369,11 @@ class SupervisorV2:
                         now=ts,
                     )
                     freshly_allocated_wt = None
+                workspace_project: str | None = None
+                if self._workspaces is not None:
+                    resolve_fn = getattr(self._workspaces, "resolve_project", None)
+                    if callable(resolve_fn):
+                        workspace_project = str(resolve_fn(claimed.repo))
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
@@ -376,12 +381,17 @@ class SupervisorV2:
                     now=ts,
                 )
                 launch_attempted = True
+                ensure_params = inspect.signature(self._bridge.ensure_session).parameters
+                ensure_kwargs: dict[str, Any] = {}
+                if "project" in ensure_params:
+                    ensure_kwargs["project"] = workspace_project
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,
                     worktree_id=worktree_id,
                     prompt=claimed.prompt,
                     task_id=claimed.id,
+                    **ensure_kwargs,
                 )
                 self._store.bind_attachment_and_start(
                     claimed.id,
