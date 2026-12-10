@@ -220,25 +220,30 @@ def assert_placement_free_in_tx(
                     existing_session_id=row["session_id"],
                 )
 
-    if explicit_dir and not worktree_id and not anchor_dir:
+    if explicit_dir and not anchor_dir:
         for row in conn.execute(
-            "SELECT id, status, target_dir, json_extract(target_json, '$.worktree_id') AS wid "
+            "SELECT id, status, target_dir, "
+            "json_extract(target_json, '$.worktree_id') AS wid, "
+            "json_extract(target_json, '$.explicit_cwd') AS ecwd "
             "FROM sessions WHERE status != 'ended' AND successor_id IS NULL "
-            "AND target_type = 'local' AND target_dir IS NOT NULL "
-            "AND json_extract(target_json, '$.worktree_id') IS NOT NULL",
+            "AND target_type = 'local' AND target_dir IS NOT NULL",
         ).fetchall():
-            if row["id"] not in exclude and norm_path(row["target_dir"]) == explicit_dir:
+            if (
+                row["id"] not in exclude
+                and (row["wid"] is not None or bool(row["ecwd"]))
+                and norm_path(row["target_dir"]) == explicit_dir
+            ):
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir} belongs to assigned workspace {row['wid']} "
+                    f"Directory {explicit_dir} already has an assigned bridge "
                     f"({row['id']}); resume it or explicitly end it before creating another",
-                    worktree_id=row["wid"],
+                    worktree_id=row["wid"] or worktree_id,
                     existing_session_id=row["id"],
                     existing_status=row["status"],
                 )
         for row in conn.execute(
             "SELECT session_id, worktree_id, cwd, status, updated_at "
-            "FROM live_sessions WHERE cwd IS NOT NULL AND worktree_id IS NOT NULL",
+            "FROM live_sessions WHERE cwd IS NOT NULL",
         ).fetchall():
             if (
                 row["session_id"] not in exclude
@@ -247,9 +252,9 @@ def assert_placement_free_in_tx(
             ):
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir} has a live session ({row['session_id']}) "
-                    f"for workspace {row['worktree_id']}; attach/resume or end it first",
-                    worktree_id=row["worktree_id"],
+                    f"Directory {explicit_dir} has a live session ({row['session_id']}); "
+                    "attach/resume or end it before creating another",
+                    worktree_id=row["worktree_id"] or worktree_id,
                     existing_session_id=row["session_id"],
                 )
 
@@ -295,7 +300,7 @@ def check_placement_before_start(
     worktree_id = target.worktree_id
     explicit_dir = (
         norm_path(target.cwd)
-        if target.explicit_cwd and not worktree_id and not placement_anchor_dir
+        if (target.explicit_cwd or worktree_id) and not placement_anchor_dir
         else None
     )
     if not worktree_id and not explicit_dir and not placement_anchor_dir:
@@ -321,15 +326,14 @@ def check_placement_before_start(
                 )
             if (
                 explicit_dir
-                and existing.target.worktree_id
+                and (existing.target.worktree_id is not None or existing.target.explicit_cwd)
                 and norm_path(existing.target.cwd) == explicit_dir
             ):
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir} belongs to assigned workspace "
-                    f"{existing.target.worktree_id} ({existing.session_id}); "
-                    "resume it or explicitly end it before creating another",
-                    worktree_id=existing.target.worktree_id,
+                    f"Directory {explicit_dir} already has an assigned bridge "
+                    f"({existing.session_id}); resume it or explicitly end it before creating another",
+                    worktree_id=existing.target.worktree_id or worktree_id,
                     existing_session_id=existing.session_id,
                     existing_status=existing.status.value,
                 )

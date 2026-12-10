@@ -107,7 +107,7 @@ _REGISTER_SQL = (
     "  SELECT 1 FROM worktree_ownership wo "
     "  JOIN sessions s ON s.id = wo.session_id "
     "  WHERE wo.worktree_id = COALESCE(excluded.worktree_id, live_sessions.worktree_id) "
-    "    AND s.status IN ('running', 'idle')"
+    "    AND s.status IN ('created', 'starting', 'running', 'idle')"
     ")"
 )
 

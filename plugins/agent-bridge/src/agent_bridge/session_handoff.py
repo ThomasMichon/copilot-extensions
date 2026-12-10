@@ -448,10 +448,8 @@ class _SessionHandoffMixin:
             if successor.status == SessionStatus.STOPPED and successor.acp_session_id:
                 successor = await self.resume_session(successor.session_id, drain=False)
         else:
-            start_options = {}
             if retained is not None:
                 handoff_state(self._db, session_id, stage="spawning")
-                start_options["creation_session_id"] = retained["successor_id"]
             successor = await self.start_session(
                 session.target,
                 agent_name=session.agent_name,
@@ -460,8 +458,8 @@ class _SessionHandoffMixin:
                 mcp_servers=[dict(server) for server in session.mcp_servers],
                 model=session.model_override,
                 effort=session.effort_override,
-                **({"replace_session_id": session_id} if "replace_session_id" not in start_options else {}),
-                **start_options,
+                replace_session_id=session_id,
+                creation_session_id=retained["successor_id"] if retained is not None else None,
             )
         if successor.status != SessionStatus.IDLE:
             # Spawn failed -- retain the predecessor and surface the failure so

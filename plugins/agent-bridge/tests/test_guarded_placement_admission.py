@@ -804,17 +804,112 @@ def test_cli_create_with_anchor_break_glass_does_not_hit_singleton_pre_refusal(
         def get_session_by_id(self, _t: str) -> None:
             return None
 
+    def _record_target(_c: Any, _t: str, **kw: Any) -> str:
+        forwarded.append(kw)
+        return "sid-anchor"
+
     monkeypatch.setattr(cli, "_get_client", lambda **_kw: _FakeClient())
     monkeypatch.setattr(cli, "_caller_id_for", lambda _a: None)
-    monkeypatch.setattr(
-        cli, "_resolve_target",
-        lambda _c, _t, **kw: (forwarded.append(kw), "sid-anchor")[1],
-    )
+    monkeypatch.setattr(cli, "_resolve_target", _record_target)
     monkeypatch.setattr(cli, "_connection_identity", lambda _c, _s: {"session_id": "sid-anchor"})
     monkeypatch.setattr(cli, "_print_connection_identity", lambda _i: None)
     cli.main(["create", "singleton-repo", "--anchor", "--break-glass", "direct-anchor"])
     assert called_reject == []
     assert forwarded and forwarded[0]["anchor_direct"] is True
     assert forwarded[0]["anchor_break_glass"] == "direct-anchor"
+
+
+def test_id_only_heartbeat_cannot_revive_stale_cli_in_starting_managed_worktree(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """An ID-only heartbeat (worktree_id=None) must not revive an expired CLI row while managed is STARTING."""
+    other_conn = Database(tmp_db.db_path)
+    try:
+        stale_ts = time.time() - 3600.0
+        assert other_conn.register_live_session(
+            session_id="cli-stale",
+            machine="box",
+            worktree_id="wt-revive",
+            repo="example",
+            branch="worktree/wt-revive",
+            cwd=str(tmp_path),
+            pid=3333,
+            role="worker",
+            now=stale_ts,
+        ) == "live"
+        target = SpawnTarget(
+            type="local", cwd=str(tmp_path), project="example", worktree_id="wt-revive",
+            explicit_cwd=True,
+        )
+        tmp_db.create_session(
+            "managed-starting-revive", "r", "example", str(tmp_path), "local", "starting",
+            time.time(),
+            target_json=target.to_json(),
+            placement_worktree_id="wt-revive",
+        )
+        # ID-only heartbeat omits worktree_id; ON CONFLICT must check retained worktree_id against STARTING.
+        revived = other_conn.register_live_session(
+            session_id="cli-stale",
+            machine=None,
+            worktree_id=None,
+            repo=None,
+            branch=None,
+            cwd=None,
+            pid=3333,
+            role=None,
+            now=time.time(),
+        )
+        assert revived == "reserved"
+    finally:
+        other_conn.close()
+
+
+def test_directory_only_and_conflicting_worktree_selectors_and_agentless_post_blocked(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Directory-only creates persist assignment; conflicting ID/dir and agent-less POSTs are blocked."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-dir-first", "native-after-end"])
+    wt_a = tmp_path / "wt-dir-a"
+    wt_a.mkdir()
+    monkeypatch.setattr(
+        worktree_head, "resolve_head",
+        lambda _wid: HeadInfo(active=False, occupied=False, tracked=True),
+    )
+
+    manager = SessionManager(tmp_db)
+    app = FastAPI()
+    app.state.session_manager = manager
+    app.state.resolver = SimpleNamespace(agents={})
+    app.state.ready = True
+    app.include_router(sessions_route.router)
+
+    with TestClient(app) as api:
+        # 1. Agent-less POST with only target_dir marks explicit_cwd=True and creates first session.
+        first = api.post("/api/v1/sessions", json={"target_dir": str(wt_a)})
+        assert first.status_code == 201
+        first_id = first.json()["session_id"]
+        first_sess = manager.get_session(first_id, exact=True)
+        assert first_sess is not None and first_sess.target.explicit_cwd is True
+
+        # 2. Stop first session; second agent-less POST to same target_dir is refused (409).
+        assert api.post(f"/api/v1/sessions/{first_id}/stop").status_code == 204
+        second_dir_only = api.post("/api/v1/sessions", json={"target_dir": str(wt_a)})
+        assert second_dir_only.status_code == 409
+        assert second_dir_only.json()["detail"]["code"] == "placement_assigned"
+
+        # 3. Conflicting selector (--target-dir wt_a + free --worktree-id wt-other) is ALSO refused!
+        conflicting = api.post(
+            "/api/v1/sessions",
+            json={"target_dir": str(wt_a), "worktree_id": "wt-other"},
+        )
+        assert conflicting.status_code == 409
+        assert conflicting.json()["detail"]["code"] == "placement_assigned"
+
+        # 4. Explicit end releases assignment -> fresh create at wt_a now succeeds.
+        assert api.delete(f"/api/v1/sessions/{first_id}").status_code == 204
+        recreated = api.post("/api/v1/sessions", json={"target_dir": str(wt_a)})
+        assert recreated.status_code == 201
+        assert recreated.json()["session_id"] != first_id
+
 
 

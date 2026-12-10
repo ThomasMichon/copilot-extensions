@@ -344,7 +344,7 @@ class _SessionStartMixin:
             placement_worktree_id=target.worktree_id if target.type == "local" else None,
             placement_explicit_dir=(
                 norm_path(target.cwd)
-                if target.type == "local" and target.explicit_cwd and not target.worktree_id
+                if target.type == "local" and (target.explicit_cwd or target.worktree_id) and not placement_anchor_dir
                 else None
             ),
             placement_anchor_dir=placement_anchor_dir if target.type == "local" else None,

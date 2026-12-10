@@ -698,6 +698,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         target = SpawnTarget(
             type="local",
             cwd=req.target_dir or ".",
+            explicit_cwd=bool(req.target_dir),
         )
 
     if req.parity_fault:
