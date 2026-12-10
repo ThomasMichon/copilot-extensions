@@ -45,7 +45,7 @@ def _promoted_footprint() -> Any:
 
 
 @contextmanager
-def _leased_local_generation(
+def lease_local_generation(
     local_folder: str | Path, *, deadline: float, expected_commit: str | None = None,
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Validate ``local_folder`` and hold a shared lease on its active generation."""
@@ -90,6 +90,21 @@ def _leased_local_generation(
     raise last_error
 
 
+_leased_local_generation = lease_local_generation
+
+
+def _resolve_local_component(name: str, manifest: dict[str, Any]) -> str:
+    """Translate an application name (e.g. ``agent-chat-service``) to its component name."""
+    applications = manifest.get("applications")
+    if isinstance(applications, dict):
+        entry = applications.get(name)
+        if isinstance(entry, dict):
+            component = entry.get("component")
+            if isinstance(component, str) and component:
+                return component
+    return name
+
+
 def _verify_local_install_source(
     gen_root: Path, manifest: dict[str, Any], *, deadline: float,
 ) -> dict[str, Any]:
@@ -123,10 +138,11 @@ def prepare_local_snapshot(
         local_folder, deadline=deadline, expected_commit=expected_commit,
     ) as (gen_root, manifest):
         _verify_local_install_source(gen_root, manifest, deadline=deadline)
+        resolved_component = _resolve_local_component(component, manifest)
         output.mkdir(parents=True, exist_ok=False)
         result = profiles.prepare_registry_lock(
             gen_root, output / "profile", uv=str(uv), deadline=deadline,
-            prepare_profile=True, component=component, extras=extras,
+            prepare_profile=True, component=resolved_component, extras=extras,
         )
         return Path(result["snapshot"])
 
@@ -148,14 +164,25 @@ def prepare_local(
         local_folder, deadline=deadline, expected_commit=expected_commit,
     ) as (gen_root, manifest):
         _verify_local_install_source(gen_root, manifest, deadline=deadline)
+        resolved_pairs: list[tuple[str, tuple[str, ...]]] = []
+        seen_components: set[str] = set()
+        for requested in components:
+            resolved_component = _resolve_local_component(requested, manifest)
+            if resolved_component in seen_components:
+                continue
+            seen_components.add(resolved_component)
+            component_extras = selected_extras.get(resolved_component)
+            if component_extras is None:
+                component_extras = selected_extras.get(requested, ())
+            resolved_pairs.append((resolved_component, component_extras))
         output.mkdir(parents=True, exist_ok=False)
         snapshots: dict[str, str] = {}
-        for name in components:
-            profile_dir = output / name / "profile" if len(components) > 1 else output / "profile"
+        for name, component_extras in resolved_pairs:
+            profile_dir = output / name / "profile" if len(resolved_pairs) > 1 else output / "profile"
             profile_dir.parent.mkdir(parents=True, exist_ok=True)
             result = profiles.prepare_registry_lock(
                 gen_root, profile_dir, uv=str(uv), deadline=deadline,
-                prepare_profile=True, component=name, extras=selected_extras.get(name, ()),
+                prepare_profile=True, component=name, extras=component_extras,
             )
             snapshots[name] = str(result["snapshot"])
         return application_footprint.export_prepared(

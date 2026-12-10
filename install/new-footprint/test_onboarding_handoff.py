@@ -245,23 +245,30 @@ def test_onboard_registered_detached_checkout_uses_validated_commit_not_main(tmp
     assert _git(workspace / "source", "remote", "get-url", "origin") == "https://github.com/example/suite"
 
 
-def _make_local_promoted(folder: Path, *, commit: str = "a" * 40) -> Path:
+def _make_local_promoted(
+    folder: Path, *, commit: str = "a" * 40, gen_id: str = "gen-001",
+) -> Path:
     import json
 
-    gen = folder / "generations" / "gen-001"
-    (gen / "apps" / "worktree-manager").mkdir(parents=True)
-    (gen / "wheels").mkdir(parents=True)
-    manifest = {
+    gen = folder / "generations" / gen_id
+    (gen / "apps" / "worktree-manager").mkdir(parents=True, exist_ok=True)
+    (gen / "wheels").mkdir(parents=True, exist_ok=True)
+    gen_manifest = {
         "schema": "copilot-extensions.promoted-footprint",
         "version": 1,
         "kind": "local-promotion",
         "source_commit": commit,
         "source_tree": "b" * 40,
         "apps": ["worktree-manager"],
-        "generation_dir": "generations/gen-001",
-        "wheels_dir": "generations/gen-001/wheels",
+        "wheels_dir": "wheels",
     }
-    (folder / "promoted-footprint.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (gen / "promoted-footprint.json").write_text(json.dumps(gen_manifest), encoding="utf-8")
+    root_manifest = {
+        **gen_manifest,
+        "generation_dir": f"generations/{gen_id}",
+        "wheels_dir": f"generations/{gen_id}/wheels",
+    }
+    (folder / "promoted-footprint.json").write_text(json.dumps(root_manifest), encoding="utf-8")
     return folder
 
 
@@ -343,13 +350,84 @@ def test_onboard_local_promoted_footprint_skips_git_and_hands_off_local_flag(
             (root / "registry").mkdir(exist_ok=True)
         onboard.main()
 
-    assert prepare_calls == [(local_dir, commit)]
+    assert prepare_calls == [(local_dir / "generations" / "gen-001", commit)]
     if mode == "cli":
         assert len(handoff_cmds) == 1
         assert "--local-promoted-footprint" in handoff_cmds[0]
-        assert str(local_dir) in handoff_cmds[0]
+        assert str(local_dir / "generations" / "gen-001") in handoff_cmds[0]
         assert "--source-checkout" not in handoff_cmds[0]
         assert commit in handoff_cmds[0]
+
+
+def test_onboard_probe_rejects_older_manager_without_local_promoted_flag_before_staging(
+    tmp_path: Path,
+) -> None:
+    python = tmp_path / "executor" / "python"
+    env = {"UV_OFFLINE": "1"}
+    responses = [
+        subprocess.CompletedProcess([], 0),
+        subprocess.CompletedProcess([], 0, stdout="usage: harness_onboarding --source-checkout PATH\n"),
+    ]
+    with patch.object(subprocess, "run", side_effect=responses) as run:
+        with pytest.raises(RuntimeError, match="--local-promoted-footprint.*no app slots staged"):
+            onboard.require_onboarding(python, env, local_promoted=True)
+    assert run.call_count == 2
+    assert run.call_args_list[1].args[0] == [
+        str(python), "-I", "-B", "-m", "worktree_manager.harness_onboarding", "--help",
+    ]
+
+
+def test_onboard_holds_one_leased_generation_when_selector_advances_before_handoff(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    commit_a, commit_b = "a" * 40, "b" * 40
+    local_dir = _make_local_promoted(tmp_path / "local-promoted", commit=commit_a, gen_id="gen-a")
+    gen_a = local_dir / "generations" / "gen-a"
+    root = tmp_path / "root"
+    (root / "registry").mkdir(parents=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    fake_footprint = workspace / "fake-footprint"
+    (fake_footprint / "apps" / "worktree-manager").mkdir(parents=True)
+    (fake_footprint / "footprint.json").write_text(
+        json.dumps({"apps": [{"name": "worktree-manager", "version": "1.0.0"}]}),
+        encoding="utf-8",
+    )
+    handoff_cmds: list[list[str]] = []
+
+    def fake_prepare_local(
+        folder: Path, _out: Path, _uv: Path, _deadline: float, *, expected_commit: str | None = None,
+    ) -> Path:
+        assert folder == gen_a and expected_commit == commit_a
+        # Advance the root selector to gen-b after Manager preparation finishes.
+        _make_local_promoted(local_dir, commit=commit_b, gen_id="gen-b")
+        return fake_footprint
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "worktree_manager.harness_onboarding" in cmd:
+            handoff_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    argv = [
+        "onboard", "--root", str(root), "--workspace", str(workspace),
+        "--srcroot", str(tmp_path), "--promoted-footprint", str(local_dir),
+    ]
+    with patch("sys.argv", argv), \
+            patch("worktree_manager.bootstrap_harness.refresh_registrations", return_value=tmp_path), \
+            patch("worktree_manager.registered_suite.registrations", return_value=("h", {"h": tmp_path})), \
+            patch.object(onboard, "selected_companions", return_value={}), \
+            patch("bootstrap_manager_release.prepare_local", side_effect=fake_prepare_local), \
+            patch.object(onboard, "require_onboarding") as req, \
+            patch("shutil.which", return_value="/usr/bin/uv"), \
+            patch.object(subprocess, "run", side_effect=fake_run):
+        onboard.main()
+
+    assert req.call_args.kwargs == {"local_promoted": True}
+    assert len(handoff_cmds) == 1
+    assert handoff_cmds[0][handoff_cmds[0].index("--local-promoted-footprint") + 1] == str(gen_a)
+    assert handoff_cmds[0][handoff_cmds[0].index("--source-commit") + 1] == commit_a
 
 
 def test_onboard_promoted_override_fails_closed_on_raw_source(tmp_path: Path) -> None:

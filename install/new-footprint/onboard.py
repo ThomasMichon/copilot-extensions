@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ from worktree_manager import (
 from worktree_manager.onboarding_failure import phase
 
 
-def require_onboarding(python: Path, env: dict[str, str]) -> None:
+def require_onboarding(python: Path, env: dict[str, str], *, local_promoted: bool = False) -> None:
     probe = subprocess.run(
         [str(python), "-I", "-B", "-c",
          "import importlib.util,sys; sys.exit(importlib.util.find_spec("
@@ -31,6 +32,15 @@ def require_onboarding(python: Path, env: dict[str, str]) -> None:
     )
     if probe.returncode:
         raise RuntimeError("Selected Manager does not provide harness onboarding; no app slots staged")
+    if local_promoted:
+        help_probe = subprocess.run(
+            [str(python), "-I", "-B", "-m", "worktree_manager.harness_onboarding", "--help"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        if help_probe.returncode or "--local-promoted-footprint" not in help_probe.stdout:
+            raise RuntimeError(
+                "Selected Manager does not support --local-promoted-footprint onboarding; no app slots staged"
+            )
 
 
 def selected_companions(root: Path, default: str, anchors: dict[str, Path], explicit: str | None,
@@ -162,58 +172,65 @@ def main() -> None:
     uv = shutil.which("uv")
     if not uv:
         raise ValueError("uv is required")
-    if local_promoted_folder is not None:
-        footprint = bootstrap_manager_release.prepare_local(
-            local_promoted_folder, args.workspace / "prepared", Path(uv), deadline,
-            expected_commit=commit,
-        )
-    else:
-        assert checkout is not None
-        footprint = bootstrap_manager_release.prepare(
-            checkout, commit, url.removeprefix("https://github.com/"),
-            args.workspace / "prepared", Path(uv), deadline,
-        )
-    # Keep the executor outside the copyable input. Its dependency source is
-    # the same verified local wheel set the incoming application will use.
-    executor = args.workspace / "executor"
-    shutil.copytree(footprint / "apps" / "worktree-manager", executor)
-    env = {k: v for k, v in os.environ.items()
-           if k.upper() not in {"GH_TOKEN", "GITHUB_TOKEN", "ARTIFACT_VERIFY_TOKEN"}}
-    env.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
-    subprocess.run([uv, "sync", "--project", str(executor), "--locked", "--no-dev", "--no-build",
-                    "--no-editable", "--python", sys.executable], env=env, check=True, timeout=180)
-    python = executor / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if anchor is not None:
-        # Inspect the incoming wheel, not the bootstrap checkout. Do not start a
-        # partial installation if its Manager cannot perform the next phase.
-        require_onboarding(python, env)
-    command = [str(python), "-I", "-B", "-m", "worktree_manager.application_footprints",
-               str(footprint), "--apps-root", str(root / "apps"), "--apply"]
-    if args.stage or anchor is not None:
-        command.append("--stage")
-    subprocess.run(command, env=env, check=True, timeout=1800)
-    if anchor is not None:
-        (app,) = json.loads((footprint / "footprint.json").read_bytes())["apps"]
-        installed = root / "apps" / "worktree-manager" / "versions" / app["version"] / ".venv"
-        interpreter = installed / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        source_flags = (
-            ["--local-promoted-footprint", str(local_promoted_folder)]
-            if local_promoted_folder is not None
-            else ["--source-checkout", str(checkout)]
-        )
-        handoff = [str(interpreter), "-I", "-B", "-m", "worktree_manager.harness_onboarding",
-                   "--root", str(root), "--srcroot", str(args.srcroot), *source_flags,
-                   "--source-commit", commit]
-        for project, knowledge_url in selections.items():
-            name, remote = harness.repository_remote(knowledge_url)
-            knowledge = harness.acquire_checkout(args.srcroot.absolute(), args.srcroot.absolute() / name, remote)
-            handoff.extend(["--project-companion", project, remote, str(knowledge)])
-        if args.stage:
-            handoff.append("--stage")
-        # The installed preparer still needs release discovery and governed
-        # dependency acquisition. Offline mode applies to closed-wheel setup.
-        with phase(root, "manager-handoff"):
-            subprocess.run(handoff, executable=str(interpreter), check=True, timeout=1800)
+    with ExitStack() as lease_stack:
+        leased_local_folder: Path | None = None
+        if local_promoted_folder is not None:
+            leased_local_folder, _leased_manifest = lease_stack.enter_context(
+                bootstrap_manager_release.lease_local_generation(
+                    local_promoted_folder, deadline=deadline, expected_commit=commit,
+                )
+            )
+            footprint = bootstrap_manager_release.prepare_local(
+                leased_local_folder, args.workspace / "prepared", Path(uv), deadline,
+                expected_commit=commit,
+            )
+        else:
+            assert checkout is not None
+            footprint = bootstrap_manager_release.prepare(
+                checkout, commit, url.removeprefix("https://github.com/"),
+                args.workspace / "prepared", Path(uv), deadline,
+            )
+        # Keep the executor outside the copyable input. Its dependency source is
+        # the same verified local wheel set the incoming application will use.
+        executor = args.workspace / "executor"
+        shutil.copytree(footprint / "apps" / "worktree-manager", executor)
+        env = {k: v for k, v in os.environ.items()
+               if k.upper() not in {"GH_TOKEN", "GITHUB_TOKEN", "ARTIFACT_VERIFY_TOKEN"}}
+        env.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+        subprocess.run([uv, "sync", "--project", str(executor), "--locked", "--no-dev", "--no-build",
+                        "--no-editable", "--python", sys.executable], env=env, check=True, timeout=180)
+        python = executor / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if anchor is not None:
+            # Inspect the incoming wheel, not the bootstrap checkout. Do not start a
+            # partial installation if its Manager cannot perform the next phase.
+            require_onboarding(python, env, local_promoted=leased_local_folder is not None)
+        command = [str(python), "-I", "-B", "-m", "worktree_manager.application_footprints",
+                   str(footprint), "--apps-root", str(root / "apps"), "--apply"]
+        if args.stage or anchor is not None:
+            command.append("--stage")
+        subprocess.run(command, env=env, check=True, timeout=1800)
+        if anchor is not None:
+            (app,) = json.loads((footprint / "footprint.json").read_bytes())["apps"]
+            installed = root / "apps" / "worktree-manager" / "versions" / app["version"] / ".venv"
+            interpreter = installed / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            source_flags = (
+                ["--local-promoted-footprint", str(leased_local_folder)]
+                if leased_local_folder is not None
+                else ["--source-checkout", str(checkout)]
+            )
+            handoff = [str(interpreter), "-I", "-B", "-m", "worktree_manager.harness_onboarding",
+                       "--root", str(root), "--srcroot", str(args.srcroot), *source_flags,
+                       "--source-commit", commit]
+            for project, knowledge_url in selections.items():
+                name, remote = harness.repository_remote(knowledge_url)
+                knowledge = harness.acquire_checkout(args.srcroot.absolute(), args.srcroot.absolute() / name, remote)
+                handoff.extend(["--project-companion", project, remote, str(knowledge)])
+            if args.stage:
+                handoff.append("--stage")
+            # The installed preparer still needs release discovery and governed
+            # dependency acquisition. Offline mode applies to closed-wheel setup.
+            with phase(root, "manager-handoff"):
+                subprocess.run(handoff, executable=str(interpreter), check=True, timeout=1800)
 
 
 if __name__ == "__main__":

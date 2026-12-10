@@ -1009,3 +1009,15 @@ def test_real_footprints_produce_routes_local_promoted_override_to_local_prepare
     assert result == out / "footprint"
     assert seen == [(local_dir, commit, ("worktree-manager", "agent-worktrees"))]
 
+    # Preflight on a host without git admits a valid local-promotion override.
+    monkeypatch.setattr(
+        "worktree_manager.footprint_migration_receivers.shutil.which",
+        lambda tool: None if tool == "git" else "/bin/sh",
+    )
+    assert receivers.RealFootprints().preflight(home, prepared=False) == []
+
+    # Invalid override surfaces an explicit stage refusal in preflight.
+    (cfg_dir / promoted_footprint.OVERRIDE_FILE_NAME).write_text("{bad-json", encoding="utf-8")
+    refusals = receivers.RealFootprints().preflight(home, prepared=False)
+    assert any(item["reason"] == "stage-promoted-footprint-override-invalid" for item in refusals)
+

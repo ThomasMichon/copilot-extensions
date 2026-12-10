@@ -621,3 +621,28 @@ def test_resolve_promoted_footprint_override_fails_closed(tmp_path: Path) -> Non
         pf.resolve_promoted_footprint_override(root=cfg_root, env={})
 
 
+def test_resolve_promoted_footprint_override_allows_absent_file_under_symlinked_profile(
+    tmp_path: Path,
+) -> None:
+    real_home = tmp_path / "real-home"
+    (real_home / ".copilot-extensions").mkdir(parents=True)
+    linked_home = tmp_path / "linked-home"
+    try:
+        linked_home.symlink_to(real_home, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    linked_root = linked_home / ".copilot-extensions"
+
+    # No override file present: symlinked profile ancestor must NOT break the remote path.
+    assert pf.resolve_promoted_footprint_override(root=linked_root, env={}) is None
+
+    # Once an override file actually exists under the symlinked ancestor, fail closed.
+    valid = _make_local_promotion_dir(tmp_path / "valid")
+    (real_home / ".copilot-extensions" / pf.OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": pf.OVERRIDE_SCHEMA, "version": 1, "path": str(valid)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(pf.PromotedFootprintError, match="linked paths"):
+        pf.resolve_promoted_footprint_override(root=linked_root, env={})
+
+

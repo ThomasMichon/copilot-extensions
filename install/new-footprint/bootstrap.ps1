@@ -11,6 +11,9 @@ param(
     [switch]$ClearTrial
 )
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('PromotedFootprint') -and [string]::IsNullOrWhiteSpace($PromotedFootprint)) {
+    throw 'Explicit -PromotedFootprint requires a nonempty path'
+}
 $userProfile = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { $env:USERPROFILE } else { $env:HOME }
 if (-not $userProfile -or -not [IO.Path]::IsPathRooted($userProfile) -or
     -not [IO.Directory]::Exists($userProfile)) { throw 'Invalid user profile' }

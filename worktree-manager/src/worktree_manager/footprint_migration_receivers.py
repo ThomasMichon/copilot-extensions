@@ -112,12 +112,27 @@ class RealFootprints:
         self.ref = ref
 
     def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
+        from . import promoted_footprint
+
         refusals: list[dict[str, Any]] = []
         if shutil.which("pwsh" if os.name == "nt" else "sh") is None:
             refusals.append({"step": "switch", "reason": "setup-shell-unavailable"})
         if prepared:
             return refusals
-        if shutil.which("git") is None:
+        override_kind: str | None = None
+        try:
+            override = promoted_footprint.resolve_promoted_footprint_override(
+                root=home / ".copilot-extensions",
+            )
+            if override is not None:
+                override_kind = str(override[1]["kind"])
+        except promoted_footprint.PromotedFootprintError as error:
+            refusals.append({
+                "step": "stage", "reason": "stage-promoted-footprint-override-invalid",
+                "detail": str(error),
+            })
+            override_kind = "invalid"
+        if override_kind not in {"local-promotion", "invalid"} and shutil.which("git") is None:
             refusals.append({"step": "stage", "reason": "stage-git-unavailable"})
         try:
             from .runtime_source_prepare import preparer

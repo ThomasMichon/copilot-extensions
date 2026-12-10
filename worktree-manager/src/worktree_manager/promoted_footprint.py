@@ -869,8 +869,13 @@ def resolve_promoted_footprint_override(
             candidate = parse_promoted_footprint_path(raw_env, source=OVERRIDE_ENV)
         else:
             config_root = default_override_root() if root is None else Path(root)
-            _ordinary(config_root)
-            candidate = _read_override_config(config_root / OVERRIDE_FILE_NAME)
+            config_path = config_root / OVERRIDE_FILE_NAME
+            try:
+                config_path.lstat()
+            except FileNotFoundError:
+                candidate = None
+            else:
+                candidate = _read_override_config(config_path)
     if candidate is None:
         return None
     metadata = validate_promoted_directory(candidate, deadline=deadline)

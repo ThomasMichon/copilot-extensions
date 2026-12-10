@@ -172,7 +172,11 @@ class BindingTest(unittest.TestCase):
                 ])
 
     def test_local_promoted_footprint_onboarding_uses_local_producer_without_git(self) -> None:
+        from contextlib import contextmanager
+        from collections.abc import Iterator
+
         commit = "a" * 40
+        commit_b = "d" * 40
         roster = {"agent-dispatch": ["control"], "worktree-manager": ["control"]}
         with TemporaryDirectory() as directory:
             tmp = Path(directory)
@@ -189,24 +193,59 @@ class BindingTest(unittest.TestCase):
             gen = local_dir / "generations" / "gen-001"
             (gen / "apps" / "worktree-manager").mkdir(parents=True)
             (gen / "wheels").mkdir(parents=True)
+            gen_manifest = {
+                "schema": "copilot-extensions.promoted-footprint",
+                "version": 1,
+                "kind": "local-promotion",
+                "source_commit": commit,
+                "source_tree": "b" * 40,
+                "apps": ["worktree-manager"],
+                "wheels_dir": "wheels",
+            }
+            (gen / "promoted-footprint.json").write_text(json.dumps(gen_manifest), encoding="utf-8")
             (local_dir / "promoted-footprint.json").write_text(
                 json.dumps({
-                    "schema": "copilot-extensions.promoted-footprint",
-                    "version": 1,
-                    "kind": "local-promotion",
-                    "source_commit": commit,
-                    "source_tree": "b" * 40,
-                    "apps": ["worktree-manager"],
+                    **gen_manifest,
                     "generation_dir": "generations/gen-001",
                     "wheels_dir": "generations/gen-001/wheels",
                 }),
                 encoding="utf-8",
             )
 
+            leased: list[tuple[Path, str]] = []
+            fake_local_fs = ModuleType("_local_promoted_footprint_fs")
+
+            @contextmanager
+            def fake_lease(folder: Path, gen_dir: str, *, deadline: float) -> Iterator[Path]:
+                leased.append((folder, gen_dir))
+                yield folder / gen_dir
+
+            setattr(fake_local_fs, "hold_generation_lease", fake_lease)
+
+            def fake_asset(_directory: Path, name: str) -> ModuleType:
+                if name == "_local_promoted_footprint_fs":
+                    return fake_local_fs
+                return ModuleType(name)
+
             producers: list[list[str]] = []
 
             def run(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
                 producers.append(argv)
+                if argv[-1] == "--marketplace":
+                    # Advance root selector to a newer generation before suite preparation.
+                    gen_b = local_dir / "generations" / "gen-002"
+                    (gen_b / "apps" / "worktree-manager").mkdir(parents=True)
+                    (gen_b / "wheels").mkdir(parents=True)
+                    gen_b_manifest = {**gen_manifest, "source_commit": commit_b}
+                    (gen_b / "promoted-footprint.json").write_text(json.dumps(gen_b_manifest), encoding="utf-8")
+                    (local_dir / "promoted-footprint.json").write_text(
+                        json.dumps({
+                            **gen_b_manifest,
+                            "generation_dir": "generations/gen-002",
+                            "wheels_dir": "generations/gen-002/wheels",
+                        }),
+                        encoding="utf-8",
+                    )
                 return subprocess.CompletedProcess(argv, 0)
 
             with patch.object(sys, "prefix", str(tmp)), \
@@ -214,7 +253,7 @@ class BindingTest(unittest.TestCase):
                     patch.object(application_footprints, "_selector_path", return_value=selector_path), \
                     patch.object(runtime_identity, "running_application_slot", return_value=slot), \
                     patch.object(bootstrap_harness, "_git", side_effect=AssertionError("unexpected git")), \
-                    patch.object(onboarding, "_asset", return_value=ModuleType("writer")), \
+                    patch.object(onboarding, "_asset", side_effect=fake_asset), \
                     patch.object(registered_suite, "registrations", return_value=("control", {})), \
                     patch.object(registered_suite, "required_applications", return_value=roster), \
                     patch.object(registered_suite, "registered_plan", return_value=[]), \
@@ -226,11 +265,16 @@ class BindingTest(unittest.TestCase):
                     "--source-commit", commit, "--stage",
                 ])
             self.assertEqual(code, 0)
+            self.assertEqual(leased, [(local_dir, "generations/gen-001")])
             marketplace, suite = producers
-            self.assertIn("--local-promoted-footprint", marketplace)
+            self.assertEqual(
+                marketplace[marketplace.index("--local-promoted-footprint") + 1], str(gen),
+            )
             self.assertNotIn("--checkout", marketplace)
             self.assertEqual(marketplace[-1], "--marketplace")
-            self.assertIn("--local-promoted-footprint", suite)
+            self.assertEqual(
+                suite[suite.index("--local-promoted-footprint") + 1], str(gen),
+            )
             self.assertNotIn("--checkout", suite)
             options = suite[suite.index("--output") + 2:]
             self.assertEqual(options, [

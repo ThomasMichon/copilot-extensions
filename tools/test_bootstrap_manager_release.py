@@ -527,3 +527,51 @@ def test_local_promoted_footprint_rejects_mismatch_raw_source_and_conflicting_fl
     assert caught.value.code == 2
     assert "cannot be combined" in capsys.readouterr().err
 
+
+def test_local_promoted_footprint_translates_standalone_service_app_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import application_footprint
+    import local_install_profile as profiles
+
+    commit = "5" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-svc", commit=commit)
+    (gen / "apps" / "agent-chat-service").mkdir(parents=True)
+    gen_manifest = json.loads((gen / "promoted-footprint.json").read_text(encoding="utf-8"))
+    gen_manifest["apps"] = ["worktree-manager", "agent-chat-service"]
+    gen_manifest["applications"] = {
+        "worktree-manager": {"component": "worktree-manager", "project_key": "worktree-manager"},
+        "agent-chat-service": {"component": "chat-service", "project_key": "standalone:chat-service"},
+    }
+    (gen / "promoted-footprint.json").write_text(json.dumps(gen_manifest), encoding="utf-8")
+    root_manifest = json.loads((folder / "promoted-footprint.json").read_text(encoding="utf-8"))
+    root_manifest["apps"] = gen_manifest["apps"]
+    root_manifest["applications"] = gen_manifest["applications"]
+    (folder / "promoted-footprint.json").write_text(json.dumps(root_manifest), encoding="utf-8")
+
+    prepared_components: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_prepare_lock(
+        snapshot: Path, out: Path, *, uv: str, deadline: float,
+        prepare_profile: bool = False, component: str = "worktree-manager",
+        extras: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        assert snapshot == gen
+        prepared_components.append((component, extras))
+        snap = out / "snapshot"
+        snap.mkdir(parents=True)
+        return {"snapshot": str(snap)}
+
+    monkeypatch.setattr(profiles, "prepare_registry_lock", fake_prepare_lock)
+    monkeypatch.setattr(
+        application_footprint, "export_prepared",
+        lambda snapshots, out, *, published_applications, deadline: out / "footprint",
+    )
+    release.prepare_local(
+        folder, tmp_path / "out-svc", tmp_path / "uv", time.monotonic() + 60,
+        components=("worktree-manager", "agent-chat-service", "chat-service"),
+        extras={"agent-chat-service": ("service",)},
+        expected_commit=commit,
+    )
+    assert prepared_components == [("worktree-manager", ()), ("chat-service", ("service",))]
+
