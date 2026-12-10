@@ -43,6 +43,10 @@ class PromotedFootprintError(ValueError):
     """Raised when an install-source is a raw source footprint or lacks promotion provenance."""
 
 
+class _DeadlineExceeded(PromotedFootprintError):
+    """Internal marker so deadline expiry is never swallowed by fallback checks."""
+
+
 def _ordinary(path: Path) -> None:
     if ".." in path.parts:
         raise PromotedFootprintError("Promoted footprint paths must not contain parent components")
@@ -206,7 +210,7 @@ def _remaining(deadline: float | None, cap: float = 30.0) -> float:
         raise PromotedFootprintError("Promoted-footprint verification requires a finite deadline")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise PromotedFootprintError("Promoted-footprint verification deadline exceeded")
+        raise _DeadlineExceeded("Promoted-footprint verification deadline exceeded")
     return min(cap, remaining)
 
 
@@ -326,16 +330,58 @@ def _main_tip(checkout: Path, run_git: Callable[..., str]) -> str:
     )
 
 
+def _main_promoted_dev_heads(
+    checkout: Path, main_tip: str, stop_at: str, run_git: Callable[..., str],
+) -> set[str]:
+    """Collect ``last_promotion.dev_head`` values on ``main`` from ``main_tip`` through ``stop_at``."""
+    dev_heads: set[str] = set()
+    current = main_tip
+    for _ in range(65):
+        entries = _parse_ls_tree(run_git(checkout, "ls-tree", "-z", current, "--", PIPELINE_STATE_PATH))
+        entry = entries.get(PIPELINE_STATE_PATH)
+        if entry is not None:
+            try:
+                parsed = _validate_pipeline_state(
+                    _read_commit_json(checkout, run_git, entry, PIPELINE_STATE_PATH)
+                )
+            except _DeadlineExceeded:
+                raise
+            except PromotedFootprintError:
+                pass
+            else:
+                dev_heads.add(parsed["last_promotion"]["dev_head"])
+        if current == stop_at:
+            return dev_heads
+        parents = run_git(checkout, "show", "-s", "--format=%P", current).split()
+        if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
+            break
+        current = parents[0]
+    raise PromotedFootprintError(
+        f"Promoted main lineage between {stop_at[:12]} and {main_tip[:12]} exceeds its validation bound"
+    )
+
+
+def _verify_candidate_apps_binding(
+    checkout: Path, commit: str, dev_head: str, run_git: Callable[..., str],
+) -> None:
+    """When a candidate snapshot publishes ``apps/*``, every app must bind to ``dev_head``."""
+    listed = run_git(checkout, "ls-tree", "-r", "-z", commit, "--", "apps")
+    entries = _parse_ls_tree(listed)
+    for path, entry in entries.items():
+        if not path.endswith("/runtime-source.json"):
+            continue
+        record = _read_commit_json(checkout, run_git, entry, path)
+        if record.get("source_commit") != dev_head:
+            raise PromotedFootprintError(
+                f"Candidate snapshot {commit[:12]} application {path} does not match dev_head {dev_head[:12]}"
+            )
+
+
 def _validate_pipeline_history(
     checkout: Path, commit: str, state: dict[str, Any], run_git: Callable[..., str],
 ) -> dict[str, Any]:
-    """Verify ``commit`` is on promoted ``main`` and matches its recorded promotion or control chain."""
+    """Verify ``commit`` is on promoted ``main`` or is a verified candidate promotion snapshot."""
     main_tip = _main_tip(checkout, run_git)
-    if run_git(checkout, "merge-base", commit, main_tip).strip() != commit:
-        raise PromotedFootprintError(
-            f"Commit {commit[:12]} is not an ancestor of promoted main ({main_tip[:12]}); "
-            "unpromoted branch or amended commits are refused"
-        )
     parents = run_git(checkout, "show", "-s", "--format=%P", commit).split()
     if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
         raise PromotedFootprintError(
@@ -343,6 +389,27 @@ def _validate_pipeline_history(
         )
     parent = parents[0]
     promotion = state["last_promotion"]
+    on_main = run_git(checkout, "merge-base", commit, main_tip).strip() == commit
+    if not on_main:
+        # Candidate promotion snapshots (promote_release.promote --candidate-branch) are direct
+        # single-parent children of an established Main commit promoting a distinct dev_head.
+        if promotion["main_before"] != parent:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} is not an ancestor of promoted main ({main_tip[:12]}) "
+                "and is not a direct promotion snapshot of its recorded main_before"
+            )
+        if run_git(checkout, "merge-base", parent, main_tip).strip() != parent:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} main_before {parent[:12]} is not on promoted main ({main_tip[:12]})"
+            )
+        promoted_heads = _main_promoted_dev_heads(checkout, main_tip, parent, run_git)
+        if promotion["dev_head"] in promoted_heads or promotion["dev_head"] == commit:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} is not on promoted main ({main_tip[:12]}) and duplicates an "
+                "already-promoted dev_head; amended promoted commits are refused"
+            )
+        _verify_candidate_apps_binding(checkout, commit, promotion["dev_head"], run_git)
+        return state
     current = commit
     current_state = state
     controls = {"paused", "pause_reason"}

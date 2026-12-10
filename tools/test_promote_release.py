@@ -568,6 +568,21 @@ def test_promote_with_candidate_branch_never_touches_main_directly(tmp_path: Pat
     state = json.loads(_git(["show", f"{report['commit']}:{pr.PIPELINE_STATE_PATH}"], repo))
     assert state["last_promotion"]["tag"] == report["source_tag"]
     assert report["source_tag"] == f"promote-dev-{report['dev_head']}"
+
+    # The promoted-footprint validator must admit genuine candidate promotion snapshots
+    # produced by promote_release while refusing unpromoted child edits on top of them.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worktree-manager" / "src"))
+    from worktree_manager import promoted_footprint as pf
+
+    admitted = pf.validate_promoted_commit(repo, report["commit"])
+    assert admitted["kind"] == "promoted-commit"
+    assert admitted["commit"] == report["commit"]
+
+    _git(["checkout", "-q", "-b", "unpromoted-child", report["commit"]], repo)
+    (repo / "README.md").write_text("unpromoted child edit\n", encoding="utf-8")
+    child = _commit(repo, "unpromoted child on candidate snapshot")
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_promoted_commit(repo, child)
     assert report["commit"][:8] not in report["tag_stem"]
 
 

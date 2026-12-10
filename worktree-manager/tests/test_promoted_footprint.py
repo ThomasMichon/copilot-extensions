@@ -159,14 +159,14 @@ def test_validate_promoted_commit_accepts_pipeline_state_and_snapshot_and_refuse
         pf.validate_promoted_commit(repo, unpromoted_on_main)
 
     # 3d. A source-editing amendment of a promoted commit on a non-main branch preserves
-    #     parent == main_before and pipeline state, but is not on main and must fail closed.
+    #     parent == main_before and pipeline state, but duplicates an already-promoted dev_head.
     _git(repo, "checkout", "-q", "-b", "topic-amend", promoted)
     (repo / "README.md").write_text("amended unpromoted edit\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "--amend", "--no-edit")
     amended = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "-q", "main")
-    with pytest.raises(pf.PromotedFootprintError, match="not an ancestor of promoted main"):
+    with pytest.raises(pf.PromotedFootprintError, match="amended promoted commits are refused"):
         pf.validate_promoted_commit(repo, amended)
 
     # 4. Promotion-snapshot commit carrying promoted-footprint.json requires verifiable

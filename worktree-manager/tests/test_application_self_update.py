@@ -482,15 +482,17 @@ def test_application_update_refuses_unpromoted_commit_before_preparation(
 ) -> None:
     checkout = tmp_path / "unpromoted-checkout"
     checkout.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=checkout, check=True)
-    subprocess.run(["git", "config", "user.name", "Fixture"], cwd=checkout, check=True)
-    subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=checkout, check=True)
+    git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    git_env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=checkout, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Fixture"], cwd=checkout, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=checkout, env=git_env, check=True)
     (checkout / ".changefiles").mkdir()
     (checkout / ".changefiles" / "x.json").write_text("{}", encoding="utf-8")
-    subprocess.run(["git", "add", "-A"], cwd=checkout, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "raw dev commit"], cwd=checkout, check=True)
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
-    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=checkout, text=True).strip()
+    subprocess.run(["git", "add", "-A"], cwd=checkout, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "raw dev commit"], cwd=checkout, env=git_env, check=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, env=git_env, text=True).strip()
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=checkout, env=git_env, text=True).strip()
 
     @contextmanager
     def acquire(*args: Any, **options: Any) -> Iterator[ResolvedSource]:
