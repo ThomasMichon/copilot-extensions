@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,11 +12,13 @@ from typing import Any
 import pytest
 
 from agent_bridge.core_v2.actor import (
+    SessionDriver,
     SessionEngine,
     SessionState,
     SessionStoppedError,
 )
 from agent_bridge.core_v2.reconciler import (
+    ConnectedHost,
     RegistrationReconciler,
     SessionHostTarget,
 )
@@ -26,6 +29,8 @@ from agent_bridge.core_v2.transports import (
     TunnelHandle,
     VenueCapabilities,
 )
+
+_SECRET_A = "a" * 64
 
 
 @dataclass
@@ -54,12 +59,22 @@ class _FakeDriver:
         self.interrupted = True
 
 
+def _extract_driver(connected: ConnectedHost) -> SessionDriver:
+    drv = connected.attachment
+    assert isinstance(drv, _FakeDriver)
+    return drv
+
+
 @dataclass
 class _FakeVenueTransport:
     venue_id: str = "ssh:remote-1"
     capabilities: VenueCapabilities = field(default_factory=VenueCapabilities)
     registrations: list[HostRegistration] = field(default_factory=list)
+    launch_secrets: dict[str, str] = field(default_factory=dict)
     unavailable_listings: int = 0
+    fail_stops: int = 0
+    stop_entered: asyncio.Event | None = None
+    stop_release: asyncio.Event | None = None
     launches: int = 0
     stops: int = 0
     tunnels: list[DirectTunnel] = field(default_factory=list)
@@ -87,6 +102,7 @@ class _FakeVenueTransport:
         env: Mapping[str, str] | None = None,
     ) -> HostRegistration:
         self.launches += 1
+        self.launch_secrets[launch_id] = secret_hex
         reg = HostRegistration(
             session_id=session_id,
             launch_id=launch_id,
@@ -99,28 +115,37 @@ class _FakeVenueTransport:
         return reg
 
     async def stop_host(self, reg: HostRegistration) -> bool:
+        if self.stop_entered is not None:
+            self.stop_entered.set()
+        if self.stop_release is not None:
+            await self.stop_release.wait()
+        if self.fail_stops > 0:
+            self.fail_stops -= 1
+            raise TransportUnavailableError("ssh down during stop")
         self.stops += 1
         self.registrations = [r for r in self.registrations if r.launch_id != reg.launch_id]
         return True
 
 
-def test_ensure_converges_concurrent_duplicates_and_rediscovers_existing_host(tmp_path: Path) -> None:
+def test_ensure_converges_and_replays_same_db_and_key_across_restart_with_secret_check(tmp_path: Path) -> None:
     async def _run() -> None:
+        db_path = tmp_path / "engine.db"
         transport = _FakeVenueTransport()
         driver = _FakeDriver()
 
-        async def fake_attach(
-            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        async def verifying_attach(
+            _host: str, _port: int, reg: HostRegistration, target: SessionHostTarget
         ) -> _FakeDriver:
+            assert transport.launch_secrets[reg.launch_id] == target.secret_hex
             return driver
 
         engine = SessionEngine(
-            tmp_path / "engine.db",
-            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+            db_path,
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=verifying_attach),
         )
-        actor = engine.register_session(session_id="sess-1", transport=transport)
+        actor = engine.register_session(session_id="sess-1", transport=transport, secret_hex=_SECRET_A)
 
-        # Concurrent keyed ensure calls converge on a single launch.
         s1, s2 = await asyncio.gather(
             actor.ensure(dedup_key="ensure-1"),
             actor.ensure(dedup_key="ensure-1"),
@@ -136,17 +161,15 @@ def test_ensure_converges_concurrent_duplicates_and_rediscovers_existing_host(tm
         assert transport.stops == 0
         assert transport.tunnels[0].closed is True
 
-        # New bridge engine rediscovers the running Host from registration files without launching a twin.
+        # New bridge engine against the SAME SQLite DB replays the SAME ensure key and
+        # rediscovers/attaches the surviving Host using the restored secret without launching a twin.
         engine2 = SessionEngine(
-            tmp_path / "engine2.db",
-            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+            db_path,
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=verifying_attach),
         )
-        actor2 = engine2.register_session(
-            session_id="sess-1",
-            transport=transport,
-            launch_id=saved_launch_id,
-        )
-        snap2 = await actor2.ensure(dedup_key="ensure-after-restart")
+        actor2 = engine2.register_session(session_id="sess-1", transport=transport, secret_hex=_SECRET_A)
+        snap2 = await actor2.ensure(dedup_key="ensure-1")
         assert transport.launches == 1
         assert snap2.state is SessionState.IDLE
         assert snap2.launch_id == saved_launch_id
@@ -169,14 +192,14 @@ def test_submit_deduplicates_matching_keys_and_queues_distinct_prompts_fifo(tmp_
 
         engine = SessionEngine(
             tmp_path / "engine.db",
+            driver_factory=_extract_driver,
             reconciler=RegistrationReconciler(attach_fn=fake_attach),
         )
-        actor = engine.register_session(session_id="sess-fifo", transport=transport)
+        actor = engine.register_session(session_id="sess-fifo", transport=transport, secret_hex=_SECRET_A)
         await actor.ensure()
 
         t1 = asyncio.create_task(actor.submit("first", dedup_key="p-1"))
         await first_started.wait()
-        # Duplicate of p-1 converges on t1; distinct p-2 and p-3 queue strictly FIFO.
         t1_dup = asyncio.create_task(actor.submit("first", dedup_key="p-1"))
         t2 = asyncio.create_task(actor.submit("second", dedup_key="p-2"))
         t3 = asyncio.create_task(actor.submit("third", dedup_key="p-3"))
@@ -202,26 +225,25 @@ def test_ssh_drop_reconnects_via_registration_files_and_drains_queued_prompts(tm
     async def _run() -> None:
         transport = _FakeVenueTransport()
         seen_cursors: list[int] = []
-        drivers: list[_FakeDriver] = []
 
         async def fake_attach(
             _host: str, _port: int, _reg: HostRegistration, target: SessionHostTarget
         ) -> _FakeDriver:
             seen_cursors.append(target.last_acked)
-            drv = _FakeDriver(last_acked=target.last_acked)
-            drivers.append(drv)
-            return drv
+            return _FakeDriver(last_acked=target.last_acked)
 
         async def fast_sleep(_delay: float) -> None:
             await asyncio.sleep(0)
 
         engine = SessionEngine(
             tmp_path / "engine.db",
+            driver_factory=_extract_driver,
             reconciler=RegistrationReconciler(attach_fn=fake_attach),
         )
         actor = engine.register_session(
             session_id="sess-drop",
             transport=transport,
+            secret_hex=_SECRET_A,
             reconnect_initial_backoff_s=0.01,
             reconnect_max_backoff_s=0.05,
             sleep_fn=fast_sleep,
@@ -230,13 +252,11 @@ def test_ssh_drop_reconnects_via_registration_files_and_drains_queued_prompts(tm
         first = await actor.submit("before drop", dedup_key="m-1")
         assert first["last_acked"] == 1
 
-        # Simulate SSH drop: next two list_registrations fail, Host stays alive on target.
         transport.unavailable_listings = 2
         await actor.on_disconnect("ssh dropped")
         assert actor.snapshot().state is SessionState.DISCONNECTED
         assert transport.stops == 0
 
-        # Submit a new prompt while disconnected; it queues and drains once reconnected.
         after = await asyncio.wait_for(actor.submit("after reconnect", dedup_key="m-2"), timeout=5.0)
         assert after["prompt"] == "after reconnect"
         assert after["last_acked"] == 2
@@ -248,31 +268,71 @@ def test_ssh_drop_reconnects_via_registration_files_and_drains_queued_prompts(tm
     asyncio.run(_run())
 
 
-def test_stop_is_idempotent_and_rejects_subsequent_submits(tmp_path: Path) -> None:
+def test_fresh_host_launch_resets_last_acked_cursor_to_zero(tmp_path: Path) -> None:
     async def _run() -> None:
         transport = _FakeVenueTransport()
-        driver = _FakeDriver()
+        seen_cursors: list[int] = []
+
+        async def fake_attach(
+            _host: str, _port: int, _reg: HostRegistration, target: SessionHostTarget
+        ) -> _FakeDriver:
+            seen_cursors.append(target.last_acked)
+            return _FakeDriver(last_acked=target.last_acked)
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor = engine.register_session(session_id="sess-reset", transport=transport, secret_hex=_SECRET_A)
+        await actor.ensure()
+        await actor.submit("turn 1")
+        await actor.submit("turn 2")
+        assert actor.snapshot().last_acked == 2
+
+        await actor.stop()
+        await actor.ensure()
+        assert transport.launches == 2
+        assert seen_cursors == [0, 0]
+        await engine.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_stop_retains_host_identity_on_transport_failure_and_allows_retry(tmp_path: Path) -> None:
+    async def _run() -> None:
+        transport = _FakeVenueTransport(fail_stops=1)
 
         async def fake_attach(
             _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
         ) -> _FakeDriver:
-            return driver
+            return _FakeDriver()
 
         engine = SessionEngine(
             tmp_path / "engine.db",
+            driver_factory=_extract_driver,
             reconciler=RegistrationReconciler(attach_fn=fake_attach),
         )
-        actor = engine.register_session(session_id="sess-stop", transport=transport)
-        await actor.ensure()
+        actor = engine.register_session(session_id="sess-stop", transport=transport, secret_hex=_SECRET_A)
+        snap = await actor.ensure()
+        assert snap.launch_id is not None
 
-        s1 = await actor.stop(dedup_key="stop-1")
-        s2 = await actor.stop(dedup_key="stop-1")
-        s3 = await actor.stop()
-        assert s1.state is SessionState.STOPPED
+        # First keyed stop fails while SSH is down -> Host identity stays retained.
+        with pytest.raises(RuntimeError, match="ssh down during stop"):
+            await actor.stop(dedup_key="stop-1")
+        assert actor.snapshot().launch_id == snap.launch_id
+        assert transport.stops == 0
+
+        # Retrying the keyed stop finishes termination and clears Host identity.
+        s2 = await actor.stop(dedup_key="stop-1", retry_failed=True)
         assert s2.state is SessionState.STOPPED
-        assert s3.state is SessionState.STOPPED
+        assert s2.launch_id is None
         assert transport.stops == 1
 
+        # Subsequent stop calls are idempotent no-ops.
+        s3 = await actor.stop(dedup_key="stop-1")
+        assert s3.state is SessionState.STOPPED
+        assert transport.stops == 1
         with pytest.raises(SessionStoppedError):
             await actor.submit("too late")
         await engine.shutdown()
@@ -280,9 +340,11 @@ def test_stop_is_idempotent_and_rejects_subsequent_submits(tmp_path: Path) -> No
     asyncio.run(_run())
 
 
-def test_stop_racing_ensure_stays_stopped_and_closes_connection(tmp_path: Path) -> None:
+def test_stop_fences_pre_stop_ensure_and_ensure_during_stop_host(tmp_path: Path) -> None:
     async def _run() -> None:
-        transport = _FakeVenueTransport()
+        stop_entered = asyncio.Event()
+        stop_release = asyncio.Event()
+        transport = _FakeVenueTransport(stop_entered=stop_entered, stop_release=stop_release)
         attach_entered = asyncio.Event()
         release_attach = asyncio.Event()
 
@@ -295,21 +357,168 @@ def test_stop_racing_ensure_stays_stopped_and_closes_connection(tmp_path: Path) 
 
         engine = SessionEngine(
             tmp_path / "engine.db",
+            driver_factory=_extract_driver,
             reconciler=RegistrationReconciler(attach_fn=slow_attach),
         )
-        actor = engine.register_session(session_id="sess-race", transport=transport)
+        actor = engine.register_session(session_id="sess-race", transport=transport, secret_hex=_SECRET_A)
 
-        ensure_task = asyncio.create_task(actor.ensure())
+        # Ensure #1 enters attach, Ensure #2 queues behind _ensure_lock before stop begins.
+        ensure1 = asyncio.create_task(actor.ensure())
         await asyncio.wait_for(attach_entered.wait(), timeout=5.0)
-        await actor.stop()
-        release_attach.set()
+        ensure2 = asyncio.create_task(actor.ensure())
+        await asyncio.sleep(0.02)
 
+        # Stop begins and suspends inside stop_host().
+        stop_task = asyncio.create_task(actor.stop())
+        await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
+
+        # An ensure admitted while stop_host() is suspended is immediately fenced.
         with pytest.raises(SessionStoppedError):
-            await ensure_task
+            await actor.ensure()
+
+        release_attach.set()
+        stop_release.set()
+        await stop_task
+
+        # Both pre-stop ensures (in-flight and queued behind _ensure_lock) must fail as stopped.
+        with pytest.raises(SessionStoppedError):
+            await ensure1
+        with pytest.raises(SessionStoppedError):
+            await ensure2
         assert actor.snapshot().state is SessionState.STOPPED
         assert transport.tunnels[0].closed is True
-        assert transport.stops >= 1
         assert transport.registrations == []
         await engine.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_submit_revalidates_stopped_state_after_coordinator_acquire(tmp_path: Path) -> None:
+    async def _run() -> None:
+        transport = _FakeVenueTransport()
+        acquire_entered = threading.Event()
+        release_acquire = threading.Event()
+
+        async def fake_attach(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            return _FakeDriver()
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor = engine.register_session(session_id="sess-sub-stop", transport=transport, secret_hex=_SECRET_A)
+        await actor.ensure()
+
+        orig_acquire = engine._store.acquire
+
+        def gated_acquire(**kwargs: Any) -> Any:
+            if kwargs.get("dedup_key") == "late-submit":
+                acquire_entered.set()
+                release_acquire.wait(timeout=5.0)
+            return orig_acquire(**kwargs)
+
+        engine._store.acquire = gated_acquire  # type: ignore[method-assign]
+        submit_task = asyncio.create_task(actor.submit("hello", dedup_key="late-submit"))
+        await asyncio.to_thread(acquire_entered.wait, 5.0)
+
+        await actor.stop()
+        release_acquire.set()
+
+        with pytest.raises(RuntimeError, match="SessionStoppedError"):
+            await submit_task
+        assert actor.snapshot().state is SessionState.STOPPED
+        assert actor.snapshot().queued_prompts == 0
+        engine._store.acquire = orig_acquire  # type: ignore[method-assign]
+        await engine.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_explicit_ensure_cancels_background_reconnect_without_double_attach(tmp_path: Path) -> None:
+    async def _run() -> None:
+        transport = _FakeVenueTransport()
+        reconnect_probing = asyncio.Event()
+        release_probe = asyncio.Event()
+        attach_calls = 0
+
+        async def coordinated_attach(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            nonlocal attach_calls
+            attach_calls += 1
+            if attach_calls == 2:
+                # Reconnect loop's attach attempt pauses here while explicit ensure arrives.
+                reconnect_probing.set()
+                await release_probe.wait()
+            return _FakeDriver()
+
+        async def fast_sleep(_delay: float) -> None:
+            await asyncio.sleep(0)
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=coordinated_attach),
+        )
+        actor = engine.register_session(
+            session_id="sess-coord",
+            transport=transport,
+            secret_hex=_SECRET_A,
+            reconnect_initial_backoff_s=0.01,
+            reconnect_max_backoff_s=0.05,
+            sleep_fn=fast_sleep,
+        )
+        await actor.ensure()
+        await actor.on_disconnect("ssh dropped")
+        await asyncio.wait_for(reconnect_probing.wait(), timeout=5.0)
+
+        # Explicit ensure cancels the background reconnect attempt (closing its tunnel) and attaches cleanly.
+        snap = await actor.ensure()
+        assert snap.state is SessionState.IDLE
+        assert transport.tunnels[1].closed is True
+        assert transport.tunnels[2].closed is False
+        await engine.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_engine_shutdown_drains_store_and_surfaces_actor_tunnel_close_failure(tmp_path: Path) -> None:
+    @dataclass
+    class _FailingCloseTunnel:
+        local_host: str = "127.0.0.1"
+        local_port: int = 41000
+        close_calls: int = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            raise OSError("tunnel close boom")
+
+    @dataclass
+    class _FailingTransport(_FakeVenueTransport):
+        async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
+            return _FailingCloseTunnel()
+
+    async def _run() -> None:
+        transport = _FailingTransport()
+
+        async def fake_attach(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            return _FakeDriver()
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor = engine.register_session(session_id="sess-shut", transport=transport, secret_hex=_SECRET_A)
+        await actor.ensure()
+
+        with pytest.raises(OSError, match="tunnel close boom"):
+            await engine.shutdown()
+        assert engine._coordinator._closing is True
 
     asyncio.run(_run())
