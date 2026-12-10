@@ -99,10 +99,11 @@ cross-machine atomicity or distributed positive-proof chains.
 
 ### Takeover and retirement authorization
 
-Launching a successor is provisional until the successor is reachable and
-identifies itself. Retirement of a predecessor is issued by the owning provider
-as a best-effort, idempotent operation rather than a distributed two-phase
-proof gate that blocks recovery indefinitely when a transport drops.
+Launching a successor is provisional until the successor confirms the expected
+session and opening context. Retirement of a predecessor is then issued by the
+owning provider as a best-effort, idempotent operation rather than a
+distributed two-phase proof gate that blocks recovery indefinitely when a
+transport drops.
 
 ### Hosting clients and control planes
 
@@ -293,17 +294,18 @@ worktree's.
 ### launch-receipts-are-provisional
 
 A process, pane, window, or protocol launch receipt never proves a usable
-successor on its own. Takeover confirms reachability against the resulting
-execution leg (including rediscovery from target registration files after a
-disconnect), while retries carrying the same deduplication key converge on that
-leg instead of spawning duplicates.
+successor on its own. Takeover confirms the expected session and opening
+context against the resulting execution leg (including rediscovery from target
+registration files after a disconnect), while retries carrying the same
+deduplication key converge on that leg instead of spawning duplicates.
 
 ### retirement-follows-authoritative-takeover
 
-The predecessor remains recoverable until the successor is live and durable
-agency state records the new head. Retirement then runs idempotently through
-the owning provider without requiring cross-network proof-of-death chains
-before the system can make progress.
+The predecessor remains recoverable until the successor confirms the expected
+session and opening context and durable agency state records the new head.
+Retirement then runs idempotently through the owning provider without
+requiring cross-network proof-of-death chains before the system can make
+progress.
 
 ### one-transition-one-provider
 

@@ -205,9 +205,10 @@ core of the principles above; a reviewer checks a change against these.
   proofs of remote absence or death are non-starters. Anti-retry safety uses
   caller-supplied deduplication / idempotency keys together with receiver
   tolerance for parallel and duplicate requests (converging concurrent
-  create/ensure calls, queueing or deduplicating repeated submissions, and
-  keeping stop and reattach idempotent), backed by live rediscovery from
-  durable target registrations rather than indefinite fail-closed locks.
+  create/ensure calls, deduplicating matching keys while queueing distinct
+  concurrent submissions, and keeping stop and reattach idempotent), backed by
+  live rediscovery from durable target registrations rather than indefinite
+  fail-closed locks.
   (Serves *Vision agent-fabric* `trusted-cooperation-with-economical-evidence`,
   *Vision plugin-services* `crash-tolerant-service-recovery`, *Vision
   session-hosting*, and *Vision agent-bridge*.)

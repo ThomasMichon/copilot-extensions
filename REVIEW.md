@@ -130,8 +130,9 @@ specifically when reviewing a pull request, not a replacement for them.
   lockouts. Anti-retry safety belongs to **caller-supplied deduplication /
   idempotency keys** plus **receiver tolerance for parallel and duplicate
   requests** (converging concurrent creates/ensures on the existing target,
-  deduplicating or queueing repeated submissions, and keeping stop/reattach
-  idempotent), paired with **live rediscovery from target registration state**
+  deduplicating matching keys while queueing distinct concurrent submissions,
+  and keeping stop/reattach idempotent), paired with **live rediscovery from
+  target registration state**
   rather than fail-closed "pending forever" locks when a peer is unreachable.
   Do **not** block a PR for theoretical cross-network race windows, absence of
   distributed proof-of-death or negative-absence chains, or non-atomic

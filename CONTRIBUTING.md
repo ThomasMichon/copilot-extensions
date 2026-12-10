@@ -573,8 +573,9 @@ perfect cross-network atomicity or distributed "positive-proof" release chains.
 Handle anti-retry protection through **caller-supplied deduplication /
 idempotency keys** and explicit **tolerance for parallel and duplicate
 requests** (converging concurrent creates/ensures on one target, deduplicating
-or queueing repeated prompts, keeping stop and reattach idempotent), paired
-with **live rediscovery** from target registration files after disconnects.
+matching keys while queueing distinct concurrent prompts, and keeping stop and
+reattach idempotent), paired with **live rediscovery** from target registration
+files after disconnects.
 Prefer bounded, recoverable convergence over fail-closed locks that wait
 indefinitely for a distributed proof an unreachable peer cannot supply.
 
