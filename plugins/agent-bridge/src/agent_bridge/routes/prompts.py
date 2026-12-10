@@ -34,17 +34,23 @@ async def accept_managed_message(
 ) -> dict[str, Any]:
     """Accept durable ordinary input without admitting a turn or changing lifecycle."""
     from ..managed_messages import accept
+    from ..turn_admission import teardown_active
 
     manager: SessionManager = request.app.state.session_manager
+    session = manager._sessions.get(session_id)
     try:
-        receipt = accept(manager.db, session_id, req)
+        receipt = accept(
+            manager.db,
+            session_id,
+            req,
+            reject_new=(lambda: teardown_active(session)) if session is not None else None,
+        )
     except KeyError as exc:
         raise HTTPException(404, detail={"code": "session_not_found"}) from exc
     except ValueError as exc:
         raise HTTPException(409, detail={"code": str(exc)}) from exc
     except sqlite3.Error as exc:
         raise HTTPException(503, detail={"code": "managed_message_write_unconfirmed"}) from exc
-    session = manager._sessions.get(session_id)
     if session is not None and not receipt["duplicate"]:
         background_tasks.add_task(manager._kick_pending_drain, session, allow_resume=False)
     return receipt

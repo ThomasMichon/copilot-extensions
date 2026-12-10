@@ -354,6 +354,65 @@ def test_exact_end_bounds_stalled_teardown_releases_locks_and_retains_ownership(
     assert owner is not None and owner["session_id"] == "managed-original"
 
 
+@pytest.mark.parametrize("stage", ["host_probe", "teardown"])
+def test_durable_message_admission_is_fenced_during_exact_end_probe_and_teardown(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    import httpx
+    from agent_bridge.routes import prompts as prompts_routes
+
+    manager, session, client, _marker = _make_local_session(tmp_path, tmp_db)
+    app = _api(manager)
+    app.include_router(prompts_routes.router, prefix="/api/v1/sessions")
+    paused, release = asyncio.Event(), asyncio.Event()
+
+    if stage == "host_probe":
+        async def suspended_probe(_sess: Any) -> bool:
+            paused.set()
+            await release.wait()
+            return False
+
+        monkeypatch.setattr(manager, "_hosted_turn_live", suspended_probe)
+    else:
+        async def suspended_shutdown() -> None:
+            paused.set()
+            await release.wait()
+
+        client.shutdown = AsyncMock(side_effect=suspended_shutdown)
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            ending = asyncio.create_task(
+                exact.end_exact(
+                    manager, session.session_id, "native-original", if_idle=True,
+                ),
+            )
+            try:
+                await asyncio.wait_for(paused.wait(), 2.0)
+                raced = await api.post(
+                    f"/api/v1/sessions/{session.session_id}/messages",
+                    json={
+                        "prompt": "late durable input",
+                        "idempotency_key": f"race-{stage}",
+                    },
+                )
+                assert raced.status_code == 409
+                assert raced.json()["detail"] == {"code": "session_teardown_active"}
+                assert tmp_db.list_pending_prompts(session.session_id) == []
+            finally:
+                release.set()
+            result = await asyncio.wait_for(ending, 2.0)
+            assert result.status == "ended"
+            assert tmp_db.execute_read(
+                "SELECT 1 FROM managed_message_receipts WHERE idempotency_key=?",
+                (f"race-{stage}",),
+            ) == []
+
+    asyncio.run(exercise())
+
+
 def test_exact_end_reports_unconfirmed_when_postcondition_fails(
     tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
