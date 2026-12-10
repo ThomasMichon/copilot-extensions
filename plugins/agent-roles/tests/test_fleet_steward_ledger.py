@@ -331,6 +331,20 @@ def test_export_import_preserves_active_owner_grant_filter_and_registration_stee
         )
         found = store.list_grants_holds(dst_conn, target_or_class="cafe")
         assert [g["id"] for g in found] == ["h-cafe"]
+
+        # 2b) Re-adding an existing grant/hold ID with altered authority fields is rejected.
+        with pytest.raises(schema.LedgerError, match="already exists with different authority fields"):
+            store.add_grant_hold(
+                dst_conn, grant_id="h-cafe", target_or_class="cafe", kind="grant",
+                verbatim_text="Overwritten grant", origin_ref="op-4",
+            )
+        # Idempotent status update with identical authority fields is still allowed.
+        reimported = store.add_grant_hold(
+            dst_conn, grant_id="h-cafe", target_or_class="cafe", kind="hold",
+            verbatim_text="Hold cafe", origin_ref="op-3", status="superseded", superseded_by="h-cafe-2",
+        )
+        assert reimported["status"] == "superseded"
+        assert reimported["verbatim_text"] == "Hold cafe"
     finally:
         src_conn.close()
         dst_conn.close()

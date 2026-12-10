@@ -382,21 +382,27 @@ def add_grant_hold(
             ),
         )
     else:
+        if (
+            str(existing["target_or_class"]).lower() != resolved_target.lower()
+            or str(existing["kind"]) != kind
+            or str(existing["verbatim_text"]) != verbatim_text
+            or str(existing["origin_ref"]) != origin_ref
+        ):
+            raise LedgerError(
+                f"Grant/hold {grant_id!r} already exists with different authority fields; "
+                "record a new ID and link via --superseded-by rather than overwriting verbatim lineage.",
+                exit_code=2,
+            )
         conn.execute(
             """
             UPDATE grants_holds
-            SET target_or_class = ?, kind = ?, verbatim_text = ?,
-                origin_ref = ?, updated_at = ?, status = ?, superseded_by = ?
+            SET updated_at = ?, status = ?, superseded_by = ?
             WHERE id = ?
             """,
             (
-                resolved_target,
-                kind,
-                verbatim_text,
-                origin_ref,
                 now,
                 status,
-                superseded_by,
+                superseded_by if superseded_by is not None else existing["superseded_by"],
                 grant_id,
             ),
         )
