@@ -1,0 +1,245 @@
+"""Thin keyed supervisor over ``TaskStoreV2``, ``agent-bridge``, and ``agent-worktrees``.
+
+Eliminates duplicate startup fencing, spawn-reservation custody, and remote
+liveness/proof-of-death layers:
+
+* Local atomic SQLite claims/leases live in :class:`TaskStoreV2`.
+* Session creation, prompt delivery, and teardown call ``agent-bridge`` with
+  stable per-task-attempt ``dedup_key`` values so duplicate/retried ticks
+  converge on one session without duplicating workers.
+* Workspace allocation and removal safety are delegated strictly to
+  ``agent-worktrees`` via :class:`WorkspaceAuthority`.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Protocol, runtime_checkable
+
+from .store import (
+    CONCLUDED_STATUSES,
+    HELD_STATUSES,
+    TaskRecordV2,
+    TaskStatusV2,
+    TaskStoreV2,
+)
+
+log = logging.getLogger("agent-dispatch.core-v2.supervisor")
+
+_LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected"})
+
+
+@dataclass(frozen=True)
+class BridgeSessionRef:
+    """Handle returned by ``agent-bridge`` after keyed session creation/ensure."""
+
+    session_id: str
+    worktree_id: str | None = None
+
+
+@dataclass(frozen=True)
+class BridgeSessionStatus:
+    """Observed status of a bridge session returned by ``agent-bridge``."""
+
+    session_id: str
+    state: str  # idle | running | disconnected | stopped | ended | failed
+
+
+@runtime_checkable
+class KeyedBridgeClient(Protocol):
+    """Narrow keyed idempotent boundary onto ``agent-bridge``."""
+
+    def ensure_session(
+        self,
+        *,
+        dedup_key: str,
+        target: str | None,
+        worktree_id: str | None,
+        prompt: str,
+        task_id: str,
+    ) -> BridgeSessionRef: ...
+
+    def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None: ...
+
+    def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None: ...
+
+
+@runtime_checkable
+class WorkspaceAuthority(Protocol):
+    """Narrow boundary delegating workspace allocation and removal safety to ``agent-worktrees``."""
+
+    def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str: ...
+
+    def release_workspace(self, worktree_id: str, *, task_id: str) -> bool: ...
+
+
+@dataclass
+class CycleReport:
+    """Summary of one ``SupervisorV2.run_cycle()`` pass."""
+
+    expired_leases: list[str] = field(default_factory=list)
+    requeued_lost_sessions: list[str] = field(default_factory=list)
+    cleaned_attachments: list[str] = field(default_factory=list)
+    dispatched: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def session_dedup_key_for(task: TaskRecordV2) -> str:
+    """Deterministic bridge session dedup key for one task attempt."""
+    return f"dispatch:{task.id}:attempt:{task.attempt}"
+
+
+def stop_dedup_key_for(task_id: str, bridge_session_id: str) -> str:
+    """Deterministic bridge stop dedup key for concluding an attached session."""
+    return f"dispatch-stop:{task_id}:{bridge_session_id}"
+
+
+class SupervisorV2:
+    """Minimal poll-and-reconcile supervisor delegating sessions to ``agent-bridge``."""
+
+    def __init__(
+        self,
+        *,
+        store: TaskStoreV2,
+        bridge: KeyedBridgeClient,
+        supervisor_id: str,
+        workspaces: WorkspaceAuthority | None = None,
+        repo: str | None = None,
+        target: str | None = None,
+        max_concurrent: int = 4,
+        lease_seconds: float = 900.0,
+    ) -> None:
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent must be >= 1")
+        self._store = store
+        self._bridge = bridge
+        self._supervisor_id = supervisor_id
+        self._workspaces = workspaces
+        self._repo = repo
+        self._target = target
+        self._max_concurrent = max_concurrent
+        self._lease_seconds = lease_seconds
+
+    def _active_held_count(self) -> int:
+        active = 0
+        for st in (TaskStatusV2.CLAIMED, TaskStatusV2.STARTED):
+            for task in self._store.list_tasks(repo=self._repo, status=st, limit=1000):
+                if task.owner == self._supervisor_id:
+                    active += 1
+        return active
+
+    def run_cycle(self, *, now: float | None = None) -> CycleReport:
+        """Execute one idempotent reconcile + dispatch cycle."""
+        ts = time.time() if now is None else float(now)
+        report = CycleReport()
+
+        # 1. Reclaim expired local leases atomically in SQLite.
+        report.expired_leases.extend(self._store.release_expired_leases(now=ts))
+
+        # 2. Reconcile active attachments via agent-bridge + agent-worktrees.
+        for att in self._store.list_active_attachments():
+            task = self._store.get_task(att.task_id)
+            if task is None:
+                self._store.detach_active_attachment(att.task_id, reason="task_missing", now=ts)
+                continue
+
+            if task.status in CONCLUDED_STATUSES:
+                try:
+                    self._bridge.stop_session(
+                        att.bridge_session_id,
+                        dedup_key=stop_dedup_key_for(task.id, att.bridge_session_id),
+                    )
+                    if att.worktree_id is not None and self._workspaces is not None:
+                        released = self._workspaces.release_workspace(
+                            att.worktree_id,
+                            task_id=task.id,
+                        )
+                        if not released:
+                            # Workspace authority declined cleanup (e.g. uncommitted work); keep
+                            # attachment visible so a later cycle retries once safe.
+                            continue
+                    self._store.detach_active_attachment(task.id, reason="concluded", now=ts)
+                    report.cleaned_attachments.append(task.id)
+                except Exception as exc:
+                    log.warning("Cleanup failed for concluded task %s: %s", task.id, exc)
+                    report.errors.append(f"cleanup:{task.id}:{exc}")
+                continue
+
+            if task.status in HELD_STATUSES and task.owner == self._supervisor_id:
+                try:
+                    status = self._bridge.get_session_status(att.bridge_session_id)
+                except Exception as exc:
+                    # Transient bridge read error: do not prematurely kill or requeue.
+                    log.debug("Status probe deferred for %s: %s", task.id, exc)
+                    report.errors.append(f"probe:{task.id}:{exc}")
+                    continue
+
+                if status is None or status.state.lower() not in _LIVE_SESSION_STATES:
+                    self._store.detach_active_attachment(task.id, reason="session_gone", now=ts)
+                    self._store.yield_task(
+                        task.id,
+                        self._supervisor_id,
+                        note="bridge_session_gone",
+                        now=ts,
+                    )
+                    report.requeued_lost_sessions.append(task.id)
+                else:
+                    # Keep local lease fresh while bridge reports a live/reconnecting session.
+                    self._store.renew_lease(
+                        task.id,
+                        self._supervisor_id,
+                        lease_seconds=self._lease_seconds,
+                        now=ts,
+                    )
+
+        # 3. Dispatch eligible queued tasks up to max_concurrent.
+        active_count = self._active_held_count()
+        while active_count < self._max_concurrent:
+            claimed = self._store.claim_next(
+                self._supervisor_id,
+                repo=self._repo,
+                target=self._target,
+                lease_seconds=self._lease_seconds,
+                now=ts,
+            )
+            if claimed is None:
+                break
+            dedup_key = session_dedup_key_for(claimed)
+            try:
+                worktree_id: str | None = None
+                if self._workspaces is not None:
+                    worktree_id = self._workspaces.ensure_workspace(
+                        repo=claimed.repo,
+                        task_id=claimed.id,
+                        dedup_key=dedup_key,
+                    )
+                ref = self._bridge.ensure_session(
+                    dedup_key=dedup_key,
+                    target=claimed.target or self._target,
+                    worktree_id=worktree_id,
+                    prompt=claimed.prompt,
+                    task_id=claimed.id,
+                )
+                self._store.attach_session(
+                    claimed.id,
+                    bridge_session_id=ref.session_id,
+                    worktree_id=ref.worktree_id or worktree_id,
+                    now=ts,
+                )
+                self._store.start_task(claimed.id, self._supervisor_id, now=ts)
+                report.dispatched.append(claimed.id)
+                active_count += 1
+            except Exception as exc:
+                log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
+                report.errors.append(f"dispatch:{claimed.id}:{exc}")
+                self._store.yield_task(
+                    claimed.id,
+                    self._supervisor_id,
+                    note=f"dispatch_error:{type(exc).__name__}",
+                    now=ts,
+                )
+                break
+
+        return report

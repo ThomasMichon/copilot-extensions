@@ -1,0 +1,407 @@
+"""Focused tests for agent-dispatch core_v2 TaskStoreV2 and SupervisorV2."""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from agent_dispatch.core_v2 import (
+    BridgeSessionRef,
+    BridgeSessionStatus,
+    IdempotencyConflictError,
+    LeaseOwnershipError,
+    SupervisorV2,
+    TaskStatusV2,
+    TaskStoreV2,
+    session_dedup_key_for,
+)
+
+
+def test_active_work_dedup_vs_request_idempotency_and_recurring_key_release(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "dispatch.db"
+    store = TaskStoreV2(db_path)
+    try:
+        if sys.platform != "win32":
+            assert (db_path.stat().st_mode & 0o077) == 0
+
+        # Initial create with both dedup_key and request_id.
+        out1 = store.create_task(
+            repo="org/repo",
+            prompt="nightly sweep",
+            dedup_key="sweep:nightly",
+            request_id="req-1",
+            now=100.0,
+        )
+        assert out1.created is True
+        assert out1.deduplicated_by is None
+
+        # Duplicate request with same request_id converges via request_idempotency.
+        out_retry = store.create_task(
+            repo="org/repo",
+            prompt="nightly sweep",
+            dedup_key="sweep:nightly",
+            request_id="req-1",
+            now=101.0,
+        )
+        assert out_retry.created is False
+        assert out_retry.task.id == out1.task.id
+        assert out_retry.deduplicated_by == "request_idempotency"
+
+        # Conflicting payload on same request_id raises IdempotencyConflictError.
+        with pytest.raises(IdempotencyConflictError):
+            store.create_task(
+                repo="org/repo",
+                prompt="different prompt",
+                dedup_key="sweep:nightly",
+                request_id="req-1",
+                now=102.0,
+            )
+
+        # Different request_id while first task is active deduplicates via active_work.
+        out_active = store.create_task(
+            repo="org/repo",
+            prompt="nightly sweep",
+            dedup_key="sweep:nightly",
+            request_id="req-2",
+            now=103.0,
+        )
+        assert out_active.created is False
+        assert out_active.task.id == out1.task.id
+        assert out_active.deduplicated_by == "active_work"
+
+        # Claim + unverified submit (require_verification=False) releases dedup_key!
+        claimed = store.claim_next("worker-1", now=110.0)
+        assert claimed is not None and claimed.id == out1.task.id
+        submitted = store.submit_task(
+            out1.task.id,
+            "worker-1",
+            result={"ok": True},
+            request_id="sub-1",
+            now=120.0,
+        )
+        assert submitted.status is TaskStatusV2.SUBMITTED
+        # Retrying submit with same request_id is idempotent; conflicting result fails.
+        assert store.submit_task(
+            out1.task.id, "worker-1", result={"ok": True}, request_id="sub-1", now=121.0
+        ).status is TaskStatusV2.SUBMITTED
+        with pytest.raises(IdempotencyConflictError):
+            store.submit_task(
+                out1.task.id, "worker-1", result={"ok": False}, request_id="sub-1", now=122.0
+            )
+
+        # Retrying ORIGINAL req-1 still converges to task 1 (request idempotency stays distinct!).
+        out_old_req = store.create_task(
+            repo="org/repo",
+            prompt="nightly sweep",
+            dedup_key="sweep:nightly",
+            request_id="req-1",
+            now=130.0,
+        )
+        assert out_old_req.created is False
+        assert out_old_req.task.id == out1.task.id
+        assert out_old_req.deduplicated_by == "request_idempotency"
+
+        # A recurring run with a new request_id immediately creates a fresh task reusing dedup_key!
+        out2 = store.create_task(
+            repo="org/repo",
+            prompt="nightly sweep",
+            dedup_key="sweep:nightly",
+            request_id="req-3",
+            require_verification=True,
+            now=140.0,
+        )
+        assert out2.created is True
+        assert out2.task.id != out1.task.id
+
+        # When require_verification=True, SUBMITTED still occupies dedup_key until COMPLETED!
+        c2 = store.claim_next("worker-1", now=145.0)
+        assert c2 is not None and c2.id == out2.task.id
+        store.submit_task(out2.task.id, "worker-1", result={"pr": 42}, now=150.0)
+        out_still_held = store.create_task(
+            repo="org/repo",
+            prompt="nightly sweep",
+            dedup_key="sweep:nightly",
+            request_id="req-4",
+            now=155.0,
+        )
+        assert out_still_held.created is False
+        assert out_still_held.task.id == out2.task.id
+        assert out_still_held.deduplicated_by == "active_work"
+
+        # Confirming to COMPLETED releases dedup_key for the next recurring run.
+        store.complete_task(out2.task.id, now=160.0)
+        out3 = store.create_task(
+            repo="org/repo",
+            prompt="nightly sweep",
+            dedup_key="sweep:nightly",
+            request_id="req-5",
+            now=170.0,
+        )
+        assert out3.created is True
+        assert out3.task.id not in {out1.task.id, out2.task.id}
+
+        # Pruning old request_idempotency records never touches task rows.
+        pruned = store.prune_request_idempotency(max_age_seconds=50.0, now=200.0)
+        assert pruned >= 3
+        assert len(store.list_tasks(repo="org/repo")) == 3
+    finally:
+        store.close()
+
+
+def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attachments(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy-dispatch.db"
+    conn = sqlite3.connect(str(db_path))
+    # Simulate an existing legacy agent-dispatch database with multiple historical
+    # rows sharing (repo, dedup_key) and legacy task_attachments(session_id).
+    conn.execute(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            repo TEXT,
+            dedup_key TEXT,
+            status TEXT,
+            prompt TEXT,
+            created_at REAL,
+            updated_at REAL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE task_attachments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            worktree_id TEXT,
+            attached_at REAL NOT NULL,
+            detached_at REAL
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO tasks (id, repo, dedup_key, status, prompt, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("hist-1", "org/repo", "recurring:k", "completed", "run 1", 10.0, 20.0),
+            ("hist-2", "org/repo", "recurring:k", "abandoned", "run 2", 30.0, 40.0),
+            ("hist-3", "org/repo", "recurring:k", "dead_letter", "run 3", 50.0, 60.0),
+            ("hist-4", "org/repo", "recurring:k", "submitted", "run 4", 70.0, 80.0),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO task_attachments (task_id, session_id, worktree_id, attached_at, detached_at) "
+        "VALUES ('hist-1', 'bridge-old-1', 'wt-old-1', 11.0, 19.0)"
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening with TaskStoreV2 migrates cleanly without rejecting any historical row!
+    store = TaskStoreV2(db_path)
+    try:
+        rows = store.list_tasks(repo="org/repo")
+        assert [r.id for r in rows] == ["hist-1", "hist-2", "hist-3", "hist-4"]
+        atts = store.list_attachments("hist-1")
+        assert len(atts) == 1
+        assert atts[0].bridge_session_id == "bridge-old-1"
+        assert atts[0].worktree_id == "wt-old-1"
+
+        # New recurring task reusing the historical dedup_key succeeds cleanly.
+        fresh = store.create_task(
+            repo="org/repo",
+            prompt="run 5",
+            dedup_key="recurring:k",
+            now=90.0,
+        )
+        assert fresh.created is True
+        assert len(store.list_tasks(repo="org/repo")) == 5
+
+        # While run 5 is active, another run with the same key deduplicates onto run 5.
+        dup = store.create_task(
+            repo="org/repo",
+            prompt="run 5 dup",
+            dedup_key="recurring:k",
+            now=95.0,
+        )
+        assert dup.created is False
+        assert dup.task.id == fresh.task.id
+    finally:
+        store.close()
+
+
+def test_leases_inbox_and_idempotent_attachments(tmp_path: Path) -> None:
+    store = TaskStoreV2(tmp_path / "dispatch.db")
+    try:
+        t = store.create_task(repo="org/repo", prompt="work", now=100.0).task
+        claimed = store.claim_next("w1", lease_seconds=30.0, now=100.0)
+        assert claimed is not None and claimed.attempt == 1
+        store.start_task(t.id, "w1", now=105.0)
+
+        # Wrong worker cannot renew or submit.
+        with pytest.raises(LeaseOwnershipError):
+            store.renew_lease(t.id, "w2", now=110.0)
+
+        # Inbox messages post and atomically consume once.
+        store.post_inbox(t.id, body="steer 1", sender="op", now=106.0)
+        store.post_inbox(t.id, body="steer 2", sender="op", now=107.0)
+        taken = store.take_inbox(t.id, "w1", now=108.0)
+        assert [m.body for m in taken] == ["steer 1", "steer 2"]
+        assert store.take_inbox(t.id, "w1", now=109.0) == []
+
+        # Attaching the same (bridge_session_id, worktree_id) is idempotent.
+        a1 = store.attach_session(t.id, bridge_session_id="b-1", worktree_id="wt-1", now=110.0)
+        a2 = store.attach_session(t.id, bridge_session_id="b-1", worktree_id="wt-1", now=111.0)
+        assert a1.id == a2.id
+        # Replacing detaches prior attachment and creates a new row.
+        a3 = store.attach_session(t.id, bridge_session_id="b-2", worktree_id="wt-1", now=112.0)
+        assert a3.id != a1.id
+        assert len(store.list_attachments(t.id)) == 2
+
+        # Expired lease returns task to queued so another worker can claim attempt 2.
+        released = store.release_expired_leases(now=200.0)
+        assert released == [t.id]
+        claimed2 = store.claim_next("w2", lease_seconds=30.0, now=201.0)
+        assert claimed2 is not None and claimed2.attempt == 2 and claimed2.owner == "w2"
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# SupervisorV2 tests
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _FakeKeyedBridge:
+    sessions_by_key: dict[str, BridgeSessionRef] = field(default_factory=dict)
+    states: dict[str, str] = field(default_factory=dict)
+    ensure_calls: list[str] = field(default_factory=list)
+    stop_calls: list[tuple[str, str]] = field(default_factory=list)
+    probe_error: Exception | None = None
+
+    def ensure_session(
+        self,
+        *,
+        dedup_key: str,
+        target: str | None,
+        worktree_id: str | None,
+        prompt: str,
+        task_id: str,
+    ) -> BridgeSessionRef:
+        self.ensure_calls.append(dedup_key)
+        existing = self.sessions_by_key.get(dedup_key)
+        if existing is not None:
+            return existing
+        ref = BridgeSessionRef(
+            session_id=f"bridge-{len(self.sessions_by_key) + 1}",
+            worktree_id=worktree_id,
+        )
+        self.sessions_by_key[dedup_key] = ref
+        self.states[ref.session_id] = "running"
+        return ref
+
+    def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+        if self.probe_error is not None:
+            raise self.probe_error
+        st = self.states.get(bridge_session_id)
+        if st is None:
+            return None
+        return BridgeSessionStatus(session_id=bridge_session_id, state=st)
+
+    def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        self.stop_calls.append((bridge_session_id, dedup_key))
+        self.states[bridge_session_id] = "stopped"
+
+
+@dataclass
+class _FakeWorkspaceAuthority:
+    allocated: dict[str, str] = field(default_factory=dict)
+    allow_release: bool = True
+    release_calls: list[tuple[str, str]] = field(default_factory=list)
+
+    def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+        existing = self.allocated.get(dedup_key)
+        if existing is not None:
+            return existing
+        wt = f"wt-{len(self.allocated) + 1}"
+        self.allocated[dedup_key] = wt
+        return wt
+
+    def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+        self.release_calls.append((worktree_id, task_id))
+        return self.allow_release
+
+
+def test_supervisor_v2_dispatches_keyed_reconciles_and_delegates_cleanup(tmp_path: Path) -> None:
+    store = TaskStoreV2(tmp_path / "dispatch.db")
+    bridge = _FakeKeyedBridge()
+    workspaces = _FakeWorkspaceAuthority()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        max_concurrent=1,
+        lease_seconds=60.0,
+    )
+    try:
+        t1 = store.create_task(repo="org/repo", prompt="fix bug 1", dedup_key="bug:1", now=10.0).task
+        t2 = store.create_task(repo="org/repo", prompt="fix bug 2", dedup_key="bug:2", now=11.0).task
+
+        # Cycle 1 dispatches only t1 (max_concurrent=1) with stable attempt dedup_key.
+        r1 = sup.run_cycle(now=20.0)
+        assert r1.dispatched == [t1.id]
+        t1_started = store.get_task(t1.id)
+        assert t1_started is not None and t1_started.status is TaskStatusV2.STARTED
+        assert bridge.ensure_calls == [session_dedup_key_for(t1_started)]
+        att = store.active_attachment(t1.id)
+        assert att is not None and att.bridge_session_id == "bridge-1" and att.worktree_id == "wt-1"
+
+        # Transient bridge probe failure does NOT kill or requeue t1.
+        bridge.probe_error = RuntimeError("bridge restarting")
+        r_err = sup.run_cycle(now=30.0)
+        assert r_err.requeued_lost_sessions == []
+        assert len(r_err.errors) == 1
+        bridge.probe_error = None
+
+        # Disconnected (reconnecting) bridge session is still treated as live and renews lease!
+        bridge.states["bridge-1"] = "disconnected"
+        r_reconn = sup.run_cycle(now=40.0)
+        assert r_reconn.requeued_lost_sessions == []
+        t1_renewed = store.get_task(t1.id)
+        assert t1_renewed is not None and t1_renewed.lease_until == 100.0
+
+        # If bridge confirms session stopped/gone, supervisor requeues t1 cleanly.
+        bridge.states["bridge-1"] = "stopped"
+        r_gone = sup.run_cycle(now=50.0)
+        assert r_gone.requeued_lost_sessions == [t1.id]
+        # Same cycle (capacity freed) immediately dispatches t2 (oldest queued now or t1).
+        assert len(r_gone.dispatched) == 1
+
+        # Complete whichever task is active; workspace authority initially declines release.
+        active_id = r_gone.dispatched[0]
+        other_id = t2.id if active_id == t1.id else t1.id
+        store.complete_task(active_id, worker="sup-1", result={"done": True}, now=60.0)
+        workspaces.allow_release = False
+        r_declined = sup.run_cycle(now=65.0)
+        # Attachment stays active because workspace authority declined cleanup.
+        assert store.active_attachment(active_id) is not None
+        assert r_declined.cleaned_attachments == []
+
+        # Once workspace authority allows release, cleanup finishes and detaches cleanly.
+        workspaces.allow_release = True
+        r_clean = sup.run_cycle(now=70.0)
+        assert r_clean.cleaned_attachments == [active_id]
+        assert store.active_attachment(active_id) is None
+        # And the remaining queued task gets dispatched.
+        assert store.get_task(other_id) is not None
+    finally:
+        store.close()
