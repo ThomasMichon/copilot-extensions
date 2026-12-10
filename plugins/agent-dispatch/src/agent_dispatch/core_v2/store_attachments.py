@@ -484,6 +484,60 @@ class _StoreAttachmentsMixin:
                     store._conn.execute("ROLLBACK")
                 raise
 
+    def list_workspace_cleanups_with_repo(
+        self,
+        *,
+        repo: str | None = None,
+        target: str | None = None,
+    ) -> list[tuple[str, str, str | None]]:
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            rows = store._conn.execute(
+                "SELECT wc.worktree_id, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
+                "FROM v2_workspace_cleanups wc "
+                "LEFT JOIN tasks t ON t.id = wc.task_id "
+                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
+                "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
+                "     OR COALESCE(wc.target, t.target) = ?) "
+                "ORDER BY wc.created_at ASC",
+                (repo, repo, target, target),
+            ).fetchall()
+            return [
+                (
+                    str(r["worktree_id"]),
+                    str(r["task_id"]),
+                    str(r["eff_repo"]) if r["eff_repo"] is not None else None,
+                )
+                for r in rows
+            ]
+
+    def list_workspace_key_cleanups_with_repo(
+        self,
+        *,
+        repo: str | None = None,
+        target: str | None = None,
+    ) -> list[tuple[str, str, str | None]]:
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            rows = store._conn.execute(
+                "SELECT wc.dedup_key, wc.task_id, COALESCE(wc.repo, t.repo) AS eff_repo "
+                "FROM v2_workspace_key_cleanups wc "
+                "LEFT JOIN tasks t ON t.id = wc.task_id "
+                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
+                "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
+                "     OR COALESCE(wc.target, t.target) = ?) "
+                "ORDER BY wc.created_at ASC",
+                (repo, repo, target, target),
+            ).fetchall()
+            return [
+                (
+                    str(r["dedup_key"]),
+                    str(r["task_id"]),
+                    str(r["eff_repo"]) if r["eff_repo"] is not None else None,
+                )
+                for r in rows
+            ]
+
     def list_workspace_cleanups(
         self,
         *,
