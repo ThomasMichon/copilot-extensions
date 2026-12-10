@@ -1163,3 +1163,92 @@ def test_round6_upgraded_db_sidecar_permissions_and_conditional_failure_yield(
         assert att is not None and att.bridge_session_id == "bridge-attempt-2"
     finally:
         store.close()
+
+
+def test_round7_workspace_only_failure_slot_and_reclaim_yield_keyed_cleanup(
+    tmp_path: Path,
+) -> None:
+    store = TaskStoreV2(tmp_path / "dispatch-r7.db")
+    try:
+        bridge = _FakeKeyedBridge()
+        ws = _FakeWorkspaceAuthority()
+        sup = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            workspaces=ws,
+            supervisor_id="sup-1",
+            repo="org/repo",
+            target="host-a",
+            max_concurrent=1,
+            lease_seconds=30.0,
+        )
+
+        # 1. With max_concurrent=1, a workspace-only allocation failure preserves its
+        # pending_dedup_key for idempotent retry WITHOUT holding a concurrency slot,
+        # so healthy work still dispatches on the same and subsequent cycles!
+        t_bad = store.create_task(repo="org/repo", prompt="failing-alloc", target="host-a", now=10.0).task
+        t_good = store.create_task(repo="org/repo", prompt="healthy-task", target="host-a", now=11.0).task
+        orig_ws = ws.ensure_workspace
+
+        def fail_bad_workspace(*, repo: str, task_id: str, dedup_key: str) -> str:
+            if task_id == t_bad.id:
+                raise RuntimeError("workspace backend error")
+            return orig_ws(repo=repo, task_id=task_id, dedup_key=dedup_key)
+
+        ws.ensure_workspace = fail_bad_workspace  # type: ignore[method-assign]
+        r1 = sup.run_cycle(now=10.0)
+        assert t_good.id in r1.dispatched
+        t_bad_after = store.get_task(t_bad.id)
+        assert t_bad_after is not None
+        assert t_bad_after.status is TaskStatusV2.QUEUED
+        assert t_bad_after.pending_dedup_key is not None
+        assert t_bad_after.pending_launch_attempted is False
+        # Only t_good occupies the slot (1, not 2)!
+        assert store.count_active_slots(owner="sup-1", repo="org/repo", target="host-a") == 1
+        # Complete t_good and confirm another healthy task dispatches while t_bad is in backoff!
+        store.complete_task(t_good.id, worker="sup-1", now=12.0)
+        sup.run_cycle(now=13.0)
+        assert store.count_active_slots(owner="sup-1", repo="org/repo", target="host-a") == 0
+        t_good2 = store.create_task(repo="org/repo", prompt="healthy-2", target="host-a", now=14.0).task
+        r2 = sup.run_cycle(now=14.0)
+        assert r2.dispatched == [t_good2.id]
+        ws.ensure_workspace = orig_ws  # type: ignore[method-assign]
+        store.abandon_task(t_bad.id, now=15.0)
+        store.complete_task(t_good2.id, worker="sup-1", now=15.0)
+        sup.run_cycle(now=16.0)
+
+        # 2. Workspace allocation timeout -> reclaim -> yield_task(preserve_pending=False)
+        # enqueues keyed workspace cleanup when pending_worktree_id is unknown!
+        t_to = store.create_task(repo="org/repo", prompt="ws-timeout-yield", target="host-a", now=100.0).task
+        timed_out = False
+
+        def timeout_once_after_alloc(*, repo: str, task_id: str, dedup_key: str) -> str:
+            nonlocal timed_out
+            wt = orig_ws(repo=repo, task_id=task_id, dedup_key=dedup_key)
+            if task_id == t_to.id and not timed_out:
+                timed_out = True
+                raise TimeoutError("lost response after workspace alloc")
+            return wt
+
+        ws.ensure_workspace = timeout_once_after_alloc  # type: ignore[method-assign]
+        sup.run_cycle(now=100.0)
+        ws.ensure_workspace = orig_ws  # type: ignore[method-assign]
+        t_requeued = store.get_task(t_to.id)
+        assert t_requeued is not None and t_requeued.pending_dedup_key is not None
+        assert t_requeued.pending_worktree_id is None
+        saved_key = t_requeued.pending_dedup_key
+        allocated_wt = ws.allocated[saved_key]
+        # Reclaim after backoff, then yield with preserve_pending=False before binding!
+        reclaimed = store.claim_next("sup-1", repo="org/repo", target="host-a", now=130.0)
+        assert reclaimed is not None and reclaimed.id == t_to.id
+        store.yield_task(t_to.id, "sup-1", preserve_pending=False, retry_after=60.0, now=131.0)
+        assert any(
+            dk == saved_key
+            for dk, _tid in store.list_workspace_key_cleanups(repo="org/repo", target="host-a")
+        )
+        sup.run_cycle(now=135.0)
+        assert (allocated_wt, t_to.id) in ws.release_calls
+        assert store.list_workspace_key_cleanups(repo="org/repo", target="host-a") == []
+    finally:
+        store.close()
+

@@ -23,6 +23,77 @@ if TYPE_CHECKING:
 class _StoreAttachmentsMixin:
     """Inbox, owner-fenced attachments, deferred workspace cleanups, and event reads."""
 
+    def record_pending_workspace(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        worktree_id: str,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Durably record an allocated workspace before invoking ``bridge.ensure_session()``."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if task.status not in HELD_STATUSES or task.owner != worker or task.attempt != expected_attempt:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} ownership changed before workspace persistence"
+                    )
+                store._conn.execute(
+                    "UPDATE tasks SET pending_worktree_id = ?, updated_at = ? WHERE id = ?",
+                    (worktree_id, ts, task_id),
+                )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def record_pending_launch_attempted(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Durably mark that ``bridge.ensure_session()`` is about to be invoked for this attempt."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if task.status not in HELD_STATUSES or task.owner != worker or task.attempt != expected_attempt:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} ownership changed before launch persistence"
+                    )
+                store._conn.execute(
+                    "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
+                    (ts, task_id),
+                )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def count_active_slots(
         self,
         *,
@@ -39,7 +110,7 @@ class _StoreAttachmentsMixin:
                 "AND (? IS NULL OR target IS NULL OR target = ?) "
                 "AND ("
                 "  (status IN ('claimed', 'started') AND owner = ?) "
-                "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL)"
+                "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1)"
                 ")",
                 (repo, repo, target, target, owner),
             ).fetchone()
@@ -54,6 +125,7 @@ class _StoreAttachmentsMixin:
         note: str,
         retry_after: float,
         preserve_pending: bool,
+        launch_attempted: bool = True,
         now: float | None = None,
     ) -> bool:
         """Atomically requeue ONLY if ``task_id`` is still CLAIMED by ``worker`` on ``expected_attempt``."""
@@ -75,14 +147,16 @@ class _StoreAttachmentsMixin:
                 if preserve_pending:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "not_before = ?, updated_at = ? WHERE id = ?",
-                        (not_before, ts, task_id),
+                        "not_before = ?, "
+                        "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
+                        "updated_at = ? WHERE id = ?",
+                        (not_before, 1 if launch_attempted else 0, ts, task_id),
                     )
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "execution_key = NULL, updated_at = ? WHERE id = ?",
+                        "pending_launch_attempted = 0, execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
                 store._audit(
@@ -325,7 +399,8 @@ class _StoreAttachmentsMixin:
                 if task.status is TaskStatusV2.CLAIMED:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'started', pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, updated_at = ? WHERE id = ?",
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
                     store._audit(
@@ -339,7 +414,7 @@ class _StoreAttachmentsMixin:
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "updated_at = ? WHERE id = ?",
+                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
                 updated = store._select_task(task_id)

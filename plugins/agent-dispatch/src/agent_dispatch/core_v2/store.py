@@ -67,7 +67,7 @@ __all__ = [
 _TASK_SELECT_COLS = (
     "id, repo, dedup_key, status, prompt, payload, result, target, "
     "owner, lease_until, require_verification, attempt, created_at, updated_at, "
-    "not_before, pending_dedup_key, pending_worktree_id, execution_key"
+    "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key"
 )
 
 
@@ -147,6 +147,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             pending_worktree_id=(
                 str(row["pending_worktree_id"]) if row["pending_worktree_id"] is not None else None
             ),
+            pending_launch_attempted=bool(row["pending_launch_attempted"]),
             execution_key=(
                 str(row["execution_key"]) if row["execution_key"] is not None else None
             ),
@@ -355,7 +356,11 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         """Atomically claim the oldest eligible queued task (honoring ``not_before``)."""
         ts = time.time() if now is None else float(now)
         lease_until = ts + max(1.0, float(lease_seconds))
-        pending_clause = "AND pending_dedup_key IS NOT NULL " if pending_only else ""
+        pending_clause = (
+            "AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1 "
+            if pending_only
+            else ""
+        )
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -452,41 +457,6 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 self._conn.execute(
                     "UPDATE tasks SET owner = ?, lease_until = ?, updated_at = ? WHERE id = ?",
                     (worker, lease_until, ts, task_id),
-                )
-                updated = self._select_task(task_id)
-                self._conn.execute("COMMIT")
-                if updated is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                return updated
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
-
-    def record_pending_workspace(
-        self,
-        task_id: str,
-        worker: str,
-        *,
-        expected_attempt: int,
-        worktree_id: str,
-        now: float | None = None,
-    ) -> TaskRecordV2:
-        """Durably record an allocated workspace before invoking ``bridge.ensure_session()``."""
-        ts = time.time() if now is None else float(now)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                task = self._select_task(task_id)
-                if task is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                if task.status not in HELD_STATUSES or task.owner != worker or task.attempt != expected_attempt:
-                    raise LeaseOwnershipError(
-                        f"Task {task_id!r} ownership changed before workspace persistence"
-                    )
-                self._conn.execute(
-                    "UPDATE tasks SET pending_worktree_id = ?, updated_at = ? WHERE id = ?",
-                    (worktree_id, ts, task_id),
                 )
                 updated = self._select_task(task_id)
                 self._conn.execute("COMMIT")
@@ -729,10 +699,17 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                                 "VALUES (?, ?, NULL, ?, ?, ?)",
                                 (task.pending_dedup_key, task_id, task.repo, task.target, ts),
                             )
+                            if not task.pending_worktree_id:
+                                self._conn.execute(
+                                    "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
+                                    "(dedup_key, task_id, repo, target, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                                )
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "execution_key = NULL, updated_at = ? WHERE id = ?",
+                        "pending_launch_attempted = 0, execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
                 self._audit(
@@ -965,7 +942,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 self._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
                     "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = ?, "
-                    "updated_at = ? WHERE id = ?",
+                    "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
                     (target_status.value, result_json, next_pending_wt, ts, task_id),
                 )
                 self._audit(

@@ -27,6 +27,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("not_before", "REAL NOT NULL DEFAULT 0"),
     ("pending_dedup_key", "TEXT"),
     ("pending_worktree_id", "TEXT"),
+    ("pending_launch_attempted", "INTEGER NOT NULL DEFAULT 0"),
     ("execution_key", "TEXT"),
 )
 
@@ -78,6 +79,7 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 not_before REAL NOT NULL DEFAULT 0,
                 pending_dedup_key TEXT,
                 pending_worktree_id TEXT,
+                pending_launch_attempted INTEGER NOT NULL DEFAULT 0,
                 execution_key TEXT
             )
             """

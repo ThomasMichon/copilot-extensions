@@ -341,6 +341,12 @@ class SupervisorV2:
                         now=ts,
                     )
                     freshly_allocated_wt = None
+                self._store.record_pending_launch_attempted(
+                    claimed.id,
+                    self._supervisor_id,
+                    expected_attempt=claimed.attempt,
+                    now=ts,
+                )
                 launch_attempted = True
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
@@ -384,9 +390,10 @@ class SupervisorV2:
                     note=f"dispatch_error:{type(exc).__name__}",
                     retry_after=backoff,
                     preserve_pending=preserve_key,
+                    launch_attempted=launch_attempted,
                     now=ts,
                 )
-                if yielded and preserve_key and consumes_new_slot:
+                if yielded and (launch_attempted or claimed.pending_launch_attempted) and consumes_new_slot:
                     active_count += 1
                 continue
 
