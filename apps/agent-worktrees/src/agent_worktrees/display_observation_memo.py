@@ -124,6 +124,10 @@ class _PackedReads:
             tuple[dict[str, str], tuple[str, str] | None, tuple[tuple[int, ...] | None, ...]],
         ] = {}
         self._common_settings: dict[str, tuple[Any, ...]] = {}
+        self._common_guards: dict[str, bool] = {}
+        self._common_ignores: dict[str, tuple[tuple[int, int] | None, tuple[int, int] | None]] = {}
+        # Absent loose-ref dir -> (nearest existing ancestor path, ancestor dir identity).
+        self._absent_dirs: dict[str, tuple[Path, tuple[int, ...]]] = {}
         self._closed = False
 
     def get(self, common: Path) -> dict[str, str] | None:
@@ -213,12 +217,118 @@ class _PackedReads:
             cached[4],
         )
 
+    def common_guards_ok(self, common: Path) -> bool:
+        """True when ``reftable``, ``info/grafts`` and ``refs/replace`` are all absent."""
+        key = os.path.normcase(os.path.normpath(common))
+        with self._lock:
+            cached = None if self._closed else self._common_guards.get(key)
+        if cached is not None:
+            return cached
+        ok = not any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace"))
+        with self._lock:
+            if not self._closed:
+                self._common_guards[key] = ok
+        return ok
+
+    def shared_ignores(
+        self, common: Path,
+    ) -> tuple[tuple[int, int] | None, tuple[int, int] | None] | None:
+        """Share repo ``info/exclude`` and user XDG ignore stamps per common dir in one sweep."""
+        key = os.path.normcase(os.path.normpath(common))
+        with self._lock:
+            cached = None if self._closed else self._common_ignores.get(key)
+        if cached is not None:
+            return cached
+        try:
+            home = Path.home()
+        except RuntimeError:
+            return None
+        xdg_ignore = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git" / "ignore"
+        stamps = (_refs._stamp(common / "info" / "exclude"), _refs._stamp(xdg_ignore))
+        with self._lock:
+            if not self._closed:
+                self._common_ignores[key] = stamps
+        return stamps
+
+    @staticmethod
+    def _dir_identity(directory: Path) -> tuple[int, ...] | None:
+        try:
+            st = os.stat(directory)
+        except OSError:
+            return None
+        return st.st_ino, st.st_dev, st.st_nlink, st.st_mtime_ns, st.st_ctime_ns
+
+    def _dir_present(self, directory: Path, *, boundary: Path) -> bool:
+        key = os.path.normcase(os.path.normpath(directory))
+        with self._lock:
+            cached = None if self._closed else self._absent_dirs.get(key)
+        if cached is not None:
+            anc, anc_id = cached
+            if self._dir_identity(anc) == anc_id:
+                return False
+            with self._lock:
+                self._absent_dirs.pop(key, None)
+        if directory.is_dir():
+            return True
+        # Walk up to the nearest existing ancestor (bounded at ``boundary``) so
+        # any new subdirectory or ref created in that namespace invalidates the negative entry.
+        cur = directory.parent
+        boundary_norm = os.path.normcase(os.path.normpath(boundary))
+        while True:
+            anc_id_now = self._dir_identity(cur)
+            if anc_id_now is not None:
+                with self._lock:
+                    if not self._closed:
+                        self._absent_dirs[key] = (cur, anc_id_now)
+                break
+            cur_norm = os.path.normcase(os.path.normpath(cur))
+            if cur_norm == boundary_norm or cur.parent == cur:
+                break
+            cur = cur.parent
+        return False
+
+    def resolve_ref(
+        self, name: str, git_dir: Path, common: Path, packed: dict[str, str],
+    ) -> tuple[str, str] | None:
+        """``_refs._resolve`` skipping loose-file opens whose absent parent ancestor is unchanged."""
+        if not name or name.startswith("-") or _refs._is_object_id(name) or any(
+            token in name for token in _refs._UNSAFE
+        ):
+            return None
+        found: list[tuple[str, str]] = []
+        for rule in _refs._RULES:
+            refname = rule.format(name)
+            if not refname.startswith("refs/") or refname.startswith(_refs._PER_WORKTREE):
+                if any((base / refname).exists() for base in (git_dir, common)) or refname in packed:
+                    return None
+                continue
+            loose = common / refname
+            value: str | None = None
+            if self._dir_present(loose.parent, boundary=common):
+                try:
+                    value = None if loose.is_dir() else loose.read_text(encoding="utf-8").strip(_refs._WS)
+                except (FileNotFoundError, NotADirectoryError):
+                    value = None
+                except (OSError, UnicodeDecodeError):
+                    return None
+            if value is None:
+                value = packed.get(refname)
+            if value is None:
+                continue
+            if not _refs._is_object_id(value):
+                return None
+            found.append((refname, value))
+        return found[0] if len(found) == 1 else None
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._reads.clear()
             self._upstream.clear()
             self._common_settings.clear()
+            self._common_guards.clear()
+            self._common_ignores.clear()
+            self._absent_dirs.clear()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -612,13 +722,15 @@ def _layout(
     short = _short(head)
     if short is _UNMODELLED or (require_branch and not isinstance(short, str)):
         return None
-    if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
-        return None
     if packed_reads is None:
+        if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
+            return None
         packed = _refs._packed_refs(common)
         if packed is None or _has_replace_refs(packed):
             return None
     else:
+        if not packed_reads.common_guards_ok(common):
+            return None
         read = packed_reads.shared(common)
         if read is None or read[1]:
             return None
@@ -655,14 +767,22 @@ def _content(
         root = path.stat().st_mtime_ns
     except OSError:
         return None
-    try:
-        home = Path.home()
-    except RuntimeError:
-        return None
-    xdg_ignore = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git" / "ignore"
+    if packed_reads is not None:
+        ignores = packed_reads.shared_ignores(common)
+        if ignores is None:
+            return None
+        exclude_stamp, xdg_ignore_stamp = ignores
+    else:
+        try:
+            home = Path.home()
+        except RuntimeError:
+            return None
+        xdg_ignore = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git" / "ignore"
+        exclude_stamp = _refs._stamp(common / "info" / "exclude")
+        xdg_ignore_stamp = _refs._stamp(xdg_ignore)
     return (
         index_stamp, root, settings, _refs._stamp(path / ".gitignore"),
-        _refs._stamp(common / "info" / "exclude"), _refs._stamp(xdg_ignore),
+        exclude_stamp, xdg_ignore_stamp,
     )
 
 
@@ -689,7 +809,11 @@ def _classify_stamp(
     if not isinstance(target_branch, str) or not target_branch:
         return None
     # Probes name the branch by its short name, so it must resolve as Git would.
-    resolved_branch = _refs._resolve(target_branch, git_dir, common, packed)
+    resolved_branch = (
+        packed_reads.resolve_ref(target_branch, git_dir, common, packed)
+        if packed_reads is not None
+        else _refs._resolve(target_branch, git_dir, common, packed)
+    )
     content = _content(path, git_dir, common, packed_reads)
     if resolved_branch is None or resolved_branch[0] != _HEADS + target_branch or content is None:
         return None
@@ -720,7 +844,11 @@ def _snapshot_stamp(path: Path, packed_reads: _PackedReads | None = None) -> _St
         return None
     branch = None
     if isinstance(short, str):
-        branch = _refs._resolve(_HEADS + short, git_dir, common, packed)
+        branch = (
+            packed_reads.resolve_ref(_HEADS + short, git_dir, common, packed)
+            if packed_reads is not None
+            else _refs._resolve(_HEADS + short, git_dir, common, packed)
+        )
         if branch is None:
             return None
     content = _content(path, git_dir, common, packed_reads)
