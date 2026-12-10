@@ -383,7 +383,7 @@ class _SessionsMixin:
             )
         return [dict(r) for r in rows]
 
-    def delete_session(self, session_id: str) -> None:
+    def delete_session(self, session_id: str, *, release_ownership: bool = False) -> None:
         self = cast("Database", self)
         self.flush()
         with self._write_lock:
@@ -415,6 +415,10 @@ class _SessionsMixin:
 
                 removed(conn, session_id)
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
+                if release_ownership:
+                    conn.execute(
+                        "DELETE FROM worktree_ownership WHERE session_id=?", (session_id,),
+                    )
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
                 conn.commit()
             except BaseException:

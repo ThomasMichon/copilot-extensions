@@ -450,6 +450,54 @@ def test_exact_end_reports_unconfirmed_when_postcondition_fails(
     assert response.json()["detail"] == {"code": "native_end_unconfirmed"}
 
 
+def test_exact_end_retains_session_and_ownership_when_db_delete_fails_and_retry_succeeds(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    manager, session, _client, _marker = _make_local_session(tmp_path, tmp_db)
+    real_delete = tmp_db.delete_session
+    fail_once = [True]
+
+    def flaky_delete(session_id: str, *, release_ownership: bool = False) -> None:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise sqlite3.OperationalError("database is locked")
+        real_delete(session_id, release_ownership=release_ownership)
+
+    monkeypatch.setattr(tmp_db, "delete_session", flaky_delete)
+    with TestClient(_api(manager)) as api:
+        first = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": "native-original"},
+        )
+        assert first.status_code == 502
+        assert first.json()["detail"] == {"code": "native_end_unconfirmed"}
+        # Session, DB row, and worktree ownership remain intact after DB delete failure.
+        assert manager.get_session("managed-original", exact=True) is session
+        assert session.status != SessionStatus.ENDED
+        assert tmp_db.get_session("managed-original") is not None
+        owner = tmp_db.get_worktree_ownership("wt-example")
+        assert owner is not None and owner["session_id"] == "managed-original"
+
+        # Retrying once the DB clears completes cleanup cleanly instead of returning 404.
+        second = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": "native-original"},
+        )
+    assert second.status_code == 200
+    assert second.json() == {
+        "session_id": "managed-original",
+        "native_session_id": "native-original",
+        "status": "ended",
+        "assignment_released": True,
+        "history_preserved": True,
+    }
+    assert manager.get_session("managed-original", exact=True) is None
+    assert tmp_db.get_session("managed-original") is None
+    assert tmp_db.get_worktree_ownership("wt-example") is None
+
+
 def test_exact_end_retains_assignment_when_client_shutdown_fails(
     tmp_path: Path, tmp_db: Database,
 ) -> None:

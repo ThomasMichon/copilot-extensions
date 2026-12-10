@@ -162,7 +162,7 @@ async def end_exact(
         try:
             async with deadline_scope(deadline):
                 await manager._end_session_owned(
-                    session_id, force=False, preserve_workspace=True,
+                    session_id, force=False, preserve_workspace=True, exact=True,
                 )
         except (KeyError, RuntimeCustodyError, SessionBusyError):
             raise

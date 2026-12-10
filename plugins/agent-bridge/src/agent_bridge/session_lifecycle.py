@@ -702,7 +702,12 @@ class _SessionLifecycleMixin:
                 await self._end_session_owned(session_id, force=force)
 
     async def _end_session_owned(
-        self, session_id: str, *, force: bool = False, preserve_workspace: bool = False,
+        self,
+        session_id: str,
+        *,
+        force: bool = False,
+        preserve_workspace: bool = False,
+        exact: bool = False,
     ) -> None:
         """End a session -- shut down client and clean up all state.
 
@@ -756,11 +761,16 @@ class _SessionLifecycleMixin:
             if self._sessions.get(session_id) is not session:
                 raise KeyError(f"Session {session_id} not found")
             await self._end_session_launch_locked(
-                session, fence, preserve_workspace=preserve_workspace,
+                session, fence, preserve_workspace=preserve_workspace, exact=exact,
             )
 
     async def _end_session_launch_locked(
-        self, session: Session, fence: teardown_fence, *, preserve_workspace: bool = False,
+        self,
+        session: Session,
+        fence: teardown_fence,
+        *,
+        preserve_workspace: bool = False,
+        exact: bool = False,
     ) -> None:
         """:meth:`_end_session_owned`'s teardown, under the session launch lock.
 
@@ -934,6 +944,13 @@ class _SessionLifecycleMixin:
                 cancellation = exc
 
         def commit_ended() -> None:
+            if exact:
+                self._db.delete_session(session_id, release_ownership=True)
+                publish(session, status=SessionStatus.ENDED)
+                with contextlib.suppress(Exception):
+                    self._release_codespace_lock(session_id)
+                self._sessions.pop(session_id, None)
+                return
             publish(session, status=SessionStatus.ENDED)
             # Same-machine mirror of the container lock release above (claim-
             # consistency sweep, agent-bridge-cli-mode-sessions Phase 4
