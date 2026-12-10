@@ -72,3 +72,78 @@ def derive_turn_state(
             state = "running"
             saw_activity = True
     return state, saw_activity
+
+
+def saw_turn_end(raw_events: list[dict[str, Any]]) -> bool:
+    """True when any non-subagent event in *raw_events* ended a model turn."""
+    return any(
+        not is_subagent_event(event) and event.get("type") == _TURN_END_TYPE
+        for event in raw_events
+    )
+
+
+def last_turn_end_timestamp(raw_events: list[dict[str, Any]]) -> float | None:
+    """Return the latest finite timestamp on a non-subagent ``assistant.turn_end``."""
+    import math
+
+    found: float | None = None
+    for event in raw_events:
+        if is_subagent_event(event) or event.get("type") != _TURN_END_TYPE:
+            continue
+        ts = event.get("timestamp")
+        if isinstance(ts, (int, float)) and math.isfinite(ts):
+            found = float(ts)
+    return found
+
+
+def apply_replayed_turn_state(
+    db: Any,
+    session_id: str,
+    registration: dict[str, Any],
+    raw: list[dict[str, Any]],
+    *,
+    accepted: bool | None,
+) -> None:
+    """Initialize unset ``turn_state`` / ``last_turn_completed_at`` from an accepted replay."""
+    if not accepted or registration.get("turn_state") is not None:
+        return
+    replayed_state, _ = derive_turn_state(raw, prior_state=None)
+    if replayed_state is None:
+        return
+    completed_at = last_turn_end_timestamp(raw)
+    db.init_live_turn_state_if_unset(
+        session_id,
+        turn_state=replayed_state,
+        last_activity_at=completed_at,
+        last_turn_completed_at=completed_at,
+    )
+
+
+def apply_live_turn_state(
+    db: Any,
+    store: Any,
+    session_id: str,
+    raw: list[dict[str, Any]],
+    *,
+    now: float,
+) -> None:
+    """Fold a live event batch into ``turn_state``, ``last_activity_at``, and ``last_turn_completed_at``."""
+    prior = (db.get_live_session(session_id) or {}).get("turn_state")
+    new_state, saw_activity = derive_turn_state(raw, prior_state=prior)
+    turn_ended = saw_turn_end(raw)
+    log = store.get(session_id)
+    if (
+        new_state == "idle"
+        and log is not None
+        and log.active_tool_call(include_nested=False) is not None
+    ):
+        new_state = "running"
+        saw_activity = True
+        turn_ended = False
+    if new_state != prior or saw_activity or turn_ended:
+        db.update_live_turn_state(
+            session_id,
+            turn_state=new_state,
+            last_activity_at=now,
+            last_turn_completed_at=now if turn_ended else None,
+        )

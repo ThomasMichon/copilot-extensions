@@ -1,0 +1,9 @@
+{
+  "comment": "Expose last_turn_completed_at separately from last_activity_at, initialize turn_state on accepted replay, retry transient backfill refusals, and clear matched retained-handoff consumption",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

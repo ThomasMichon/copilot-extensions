@@ -177,6 +177,48 @@ class _LiveMessageReceiptsMixin(DatabaseOperations):
         )
         return cur.rowcount
 
+    def consume_matched_retained_handoff(
+        self,
+        session_id: str,
+        message_id: int,
+        *,
+        retained_session: str,
+        retained_consumer: str,
+        retained_handoff: str,
+        now: float,
+    ) -> int:
+        """Mark a retained-handoff row consumed only on exact custody match."""
+        if session_id != retained_session:
+            return 0
+        rows = self.execute_read(
+            f"SELECT {_HANDOFF_COLUMNS} "
+            "FROM live_messages WHERE id=? AND session_id=? "
+            "AND consumed_at IS NULL AND disposition_json IS NULL "
+            "AND handoff_json IS NOT NULL AND kind NOT LIKE 'control:%'",
+            (message_id, retained_session),
+        )
+        if not rows:
+            return 0
+        try:
+            handoff = original_handoff(rows[0])
+        except RuntimeCustodyError:
+            return 0
+        consumer = handoff.get("consumer")
+        if (
+            handoff.get("id") != retained_handoff
+            or not isinstance(consumer, dict)
+            or consumer.get("session_id") != retained_session
+            or consumer.get("incarnation") != retained_consumer
+        ):
+            return 0
+        cur = self.execute_write(
+            "UPDATE live_messages SET consumed_at=? "
+            "WHERE id=? AND session_id=? AND consumed_at IS NULL "
+            "AND disposition_json IS NULL AND handoff_json IS NOT NULL",
+            (now, message_id, retained_session),
+        )
+        return cur.rowcount
+
     def mark_live_message_acceptance_busy(self, session_id: str, ids: list[int], now: float) -> int:
         """Fence ACK-derived busy state against already-observed consumption."""
         if not ids:

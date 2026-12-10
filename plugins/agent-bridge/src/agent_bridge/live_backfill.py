@@ -58,7 +58,10 @@ class HistoryBackfill:
         if reason is not None:
             with self._lock:  # nothing to wait for: never hold its events
                 self._pending.pop(sid, None)
-                self._done.add(sid)
+                # Transient staleness/busy refusal should retry on the next live
+                # heartbeat rather than permanently blacklisting backfill.
+                if reason not in ("session_stale", "session_busy"):
+                    self._done.add(sid)
             return False
         return True
 
