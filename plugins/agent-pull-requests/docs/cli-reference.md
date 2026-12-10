@@ -207,15 +207,27 @@ anchored against the invoking directory first.
 
 ```text
 agent-pull-requests merge --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--json]
-agent-pull-requests merge --repo <registered-target> --number <n> --worktrees-command <Worktrees command> [--claimant-dir <abs-path>] [--json]
+agent-pull-requests merge --repo <registered-target> --number <n> --worktrees-command <Worktrees command> [--consent] [--dry-run] [--claimant-dir <abs-path>] [--json]
 ```
 
-Merges an existing pull request via `gh pr merge`. Defaults to `--squash`;
-`--auto` enables auto-merge instead of merging immediately; `--delete-branch`
-removes the head branch after a successful merge. `--claimant-dir` is supported
-only with `--worktrees-command` (native merge delegates claimant checks to
-Worktrees); passing `--claimant-dir` on the legacy GitHub route refuses with
-exit 2.
+Merges an existing pull request via `gh pr merge` on the legacy route, or
+delegates to the selected Worktrees `pr-merge` owner when `--worktrees-command`
+is passed.
+
+- On the legacy GitHub route (without `--worktrees-command`), defaults to
+  `--squash`; `--auto` enables auto-merge instead of merging immediately;
+  `--delete-branch` removes the head branch after a successful merge. Passing
+  native-only flags (`--claimant-dir`, `--consent`, or `--dry-run`) without
+  `--worktrees-command` refuses with exit 2.
+- On the native route (with `--worktrees-command`), the target repository's
+  policy controls merge method and branch deletion (so `--squash`, `--merge`,
+  `--rebase`, `--auto`, and `--delete-branch` are rejected). By default native
+  `merge` invokes `pr-merge <repo> <number> --now --json` for direct
+  `pr-self-merge` targets; passing `--consent` omits `--now` so consent-label
+  (Gitea) and auto-complete (Azure DevOps) targets can apply merge consent
+  without direct self-merge; passing `--dry-run` previews eligibility and the
+  planned action without mutating the PR. `--claimant-dir` resolves claimant
+  custody from an arbitrary working directory.
 
 ## `wait`
 

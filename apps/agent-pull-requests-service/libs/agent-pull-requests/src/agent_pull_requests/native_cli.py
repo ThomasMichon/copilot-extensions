@@ -33,10 +33,66 @@ class MergeMethodAction(argparse.Action):
         namespace.method_explicit = True
 
 
+def _consent_diagnostic(payload: dict[str, Any]) -> str:
+    decisions = payload.get("decisions")
+    if isinstance(decisions, list) and decisions and isinstance(decisions[0], dict):
+        row = decisions[0]
+        for key in ("error", "reason"):
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _validate_merge_payload(
+    payload: dict[str, Any], *, repo: str, number: int, consent: bool, dry_run: bool,
+) -> bool:
+    if payload.get("repo") != repo:
+        return False
+    if consent:
+        decisions = payload.get("decisions")
+        if (
+            not isinstance(decisions, list)
+            or len(decisions) != 1
+            or not isinstance(decisions[0], dict)
+            or type(payload.get("apply")) is not bool
+            or payload["apply"] is dry_run
+        ):
+            return False
+        row = decisions[0]
+        action = row.get("action")
+        if (
+            type(row.get("pr")) is not int
+            or row["pr"] != number
+            or not isinstance(action, str)
+            or action not in ("apply", "already")
+        ):
+            return False
+        if type(payload.get("failed")) is not int or payload["failed"] != 0:
+            return False
+        if type(payload.get("applied")) is not int:
+            return False
+        if dry_run:
+            return (
+                ("applied" not in row or row["applied"] is False)
+                and payload["applied"] == 0
+            )
+        if action == "apply":
+            return row.get("applied") is True and payload["applied"] == 1
+        return ("applied" not in row or row["applied"] is False) and payload["applied"] == 0
+    if type(payload.get("pr")) is not int or payload["pr"] != number:
+        return False
+    if dry_run:
+        return payload.get("action") == "dry-run" and payload.get("applied") is False
+    return True
+
+
 def _mutation(args: argparse.Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     from .native_author import anchor_caller_path, claimant_run_kwargs, create_options
 
     run_kwargs = claimant_run_kwargs(args)
+    consent = False
+    dry_run = False
     if args.command == "create":
         if not args.head.strip():
             raise ValueError("native create requires a nonempty pushed head branch")
@@ -63,34 +119,58 @@ def _mutation(args: argparse.Namespace, prefix: list[str]) -> tuple[int, dict[st
                 "native merge uses the target's merge policy; "
                 "--squash, --merge, --rebase, --auto and --delete-branch are not supported"
             )
-        argv = ["pr-merge", args.repo, str(args.number), "--now", "--json"]
+        if type(args.number) is not int or args.number < 1:
+            raise ValueError("--number must be positive")
+        consent = bool(getattr(args, "consent", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        argv = ["pr-merge", args.repo, str(args.number)]
+        if not consent:
+            argv.append("--now")
+        if dry_run:
+            argv.append("--dry-run")
+        argv.append("--json")
     try:
         result = run_command([*prefix, *argv], timeout=90.0, **run_kwargs)
     except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
+        if dry_run:
+            raise RuntimeError(
+                "native PR dry-run did not return a confirmed result; "
+                "no GitHub fallback was attempted"
+            ) from None
         raise RuntimeError(
             "native PR command did not return a confirmed result; it may have applied. "
             "Reconcile with native status before retrying; no GitHub fallback was attempted"
         ) from None
     try:
         payload = json.loads(result.stdout)
-    except json.JSONDecodeError:
+        json.dumps(payload, allow_nan=False)
+    except (ValueError, TypeError, RecursionError):
         detail = result.stderr.strip() or "native PR command returned non-JSON output"
+        if dry_run:
+            raise RuntimeError(f"{detail}; dry-run result unavailable") from None
         raise RuntimeError(f"{detail}; outcome unconfirmed, reconcile before retrying") from None
     if not isinstance(payload, dict):
+        if dry_run:
+            raise RuntimeError("native PR dry-run returned an invalid result")
         raise RuntimeError("native PR command returned an invalid result; reconcile before retrying")
     if result.returncode or payload.get("error"):
         if not payload.get("error"):
-            payload["error"] = "native PR command refused or failed"
+            payload["error"] = (
+                (_consent_diagnostic(payload) if consent else "")
+                or "native PR command refused or failed"
+            )
         return result.returncode or 1, payload
-    number_key = "number" if args.command == "create" else "pr"
+    if args.command == "merge":
+        if not _validate_merge_payload(
+            payload, repo=args.repo, number=args.number, consent=consent, dry_run=dry_run,
+        ):
+            raise RuntimeError("native PR command returned a mismatched result; reconcile before retrying")
+        return 0, payload
     if (
         payload.get("repo") != args.repo
-        or type(payload.get(number_key)) is not int or payload[number_key] <= 0
-        or args.command == "merge" and payload["pr"] != args.number
-        or args.command == "create" and (
-            payload.get("pr_opened") is not True
-            or not isinstance(payload.get("url"), str) or not payload["url"]
-        )
+        or type(payload.get("number")) is not int or payload["number"] <= 0
+        or payload.get("pr_opened") is not True
+        or not isinstance(payload.get("url"), str) or not payload["url"]
     ):
         raise RuntimeError("native PR command returned a mismatched result; reconcile before retrying")
     return 0, payload
