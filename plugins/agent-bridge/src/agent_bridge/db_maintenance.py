@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from .db import Database
+
 
 class _MaintenanceMixin:
     """Garbage collection and size-management helpers."""
 
     def gc_retained_relationship_session_ids(self) -> set[str]:
         """Keep original handles until relationship or recovery settlement."""
+        db = cast("Database", self)
         retained = {
-            row["id"] for row in self.execute_read(
-                f"SELECT id FROM sessions WHERE ({self._retained_recovery_held_predicate()})"
+            row["id"] for row in db.execute_read(
+                f"SELECT id FROM sessions WHERE ({db._retained_recovery_held_predicate()})"
             )
         }
-        if not self.execute_read(
+        if not db.execute_read(
             "SELECT 1 FROM sqlite_master "
             "WHERE type='table' AND name='remote_acp_relationships'"
         ):
             return retained
         return retained | {
-            row["session_id"] for row in self.execute_read(
+            row["session_id"] for row in db.execute_read(
                 "SELECT session_id FROM remote_acp_relationships WHERE phase != 'closed'"
             )
         }
@@ -35,13 +41,14 @@ class _MaintenanceMixin:
         """
         if not statuses:
             return []
+        db = cast("Database", self)
         placeholders = ",".join("?" for _ in statuses)
-        rows = self.execute_read(
+        rows = db.execute_read(
             f"SELECT id, target_json FROM sessions WHERE status IN ({placeholders}) "
             "AND runtime_custody_json IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id=sessions.id "
             "AND turns.runtime_custody_json IS NOT NULL) "
-            f"AND NOT ({self._retained_recovery_held_predicate()}) "
+            f"AND NOT ({db._retained_recovery_held_predicate()}) "
             "AND updated_at < ? ORDER BY updated_at",
             (*statuses, cutoff_ts),
         )
@@ -76,8 +83,9 @@ class _MaintenanceMixin:
                 "oldest_updated_at": None,
                 "newest_updated_at": None,
             }
+        db = cast("Database", self)
         placeholders = ",".join("?" for _ in statuses)
-        rows = self.execute_read(
+        rows = db.execute_read(
             f"SELECT COUNT(*) AS n, MIN(updated_at) AS oldest_updated_at, "
             f"MAX(updated_at) AS newest_updated_at FROM sessions "
             f"WHERE status IN ({placeholders})",
@@ -92,7 +100,8 @@ class _MaintenanceMixin:
 
     def db_size_info(self) -> dict[str, int]:
         """Return page/byte stats for the DB file (drives the VACUUM decision)."""
-        conn = self._get_conn()
+        db = cast("Database", self)
+        conn = db._get_conn()
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         page_count = conn.execute("PRAGMA page_count").fetchone()[0]
         freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
@@ -113,9 +122,10 @@ class _MaintenanceMixin:
         nearly-full disk. VACUUM cannot run inside an open transaction, so we
         commit any pending one first.
         """
-        self.flush()
-        conn = self._get_conn()
-        with self._write_lock:
+        db = cast("Database", self)
+        db.flush()
+        conn = db._get_conn()
+        with db._write_lock:
             if conn.in_transaction:
                 conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

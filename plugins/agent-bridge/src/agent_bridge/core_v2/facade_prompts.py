@@ -327,6 +327,7 @@ class _FacadePromptsMixin:
 
             raise DaemonDrainingError("turn")
 
+        import agent_bridge.session_manager  # noqa: F401 -- initialize before session_prompts
         from agent_bridge.session_prompts import SessionNotRunningError, SessionStoppedError
 
         facade._active_v2_admissions += 1
@@ -407,6 +408,7 @@ class _FacadePromptsMixin:
             )
         sid = record.session_id
 
+        import agent_bridge.session_manager  # noqa: F401 -- initialize before session_prompts
         from agent_bridge.session_prompts import SessionNotRunningError, SessionStoppedError
 
         facade._active_v2_admissions += 1

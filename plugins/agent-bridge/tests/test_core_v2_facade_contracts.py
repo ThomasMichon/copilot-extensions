@@ -604,7 +604,7 @@ async def test_round3_platform_driver_cleanup_reconnect_adopt_and_child_exit(
         attachment=_Attachment(),
     )
 
-    async def _open_partial(*_a: Any, **_kw: Any) -> _PartialStreams:
+    async def _open_partial(*_a: Any, **_kw: Any) -> Any:
         return partial_streams
 
     drv = AcpSessionDriver(
@@ -760,7 +760,7 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
     class _InspectableAttachment(_Attachment):
         def __init__(self) -> None:
             super().__init__()
-            self.client = self
+            self.client: Any = self
 
         async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
             return dict(inspect_response)
