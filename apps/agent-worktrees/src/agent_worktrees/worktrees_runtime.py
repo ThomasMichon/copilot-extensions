@@ -768,7 +768,7 @@ class WorktreesRuntime:
         collected_from: float | None = None,
         refresh_requests: Iterable[tuple[str, _Document]] = (),
         publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
-        expected_epoch: tuple[str, int] | tuple[str, int, int] | None = None,
+        expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
         active_claimed: Iterable[tuple[str, str]] | None = None,
         claim_dependencies: Iterable[str] | None = None,
         dependency_epochs: dict[str, int] | None = None,

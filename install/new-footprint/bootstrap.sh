@@ -9,6 +9,7 @@ root=$HOME/.copilot-extensions
 srcroot=$HOME/src
 repo=${HARNESS_REPO:-}
 knowledge=${KNOWLEDGE_REPO:-}
+promoted_footprint=${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT:-}
 revision=main
 flags=()
 cleanup=false
@@ -19,6 +20,7 @@ while (($#)); do
         --srcroot) srcroot=${2:?missing srcroot}; shift 2 ;;
         --repo) repo=${2:?missing repo}; shift 2 ;;
         --knowledge-repo) knowledge=${2:?missing knowledge repo}; shift 2 ;;
+        --promoted-footprint) promoted_footprint=${2:?missing promoted footprint}; shift 2 ;;
         --bootstrap-revision) revision=${2:?missing bootstrap revision}; shift 2 ;;
         --stage) flags+=("$1"); shift ;;
         --force-new-footprint) force_new=true; shift ;;
@@ -72,6 +74,7 @@ fi
 args=(--root "$root" --srcroot "$srcroot")
 [[ -z $repo ]] || args+=(--repo "$repo")
 [[ -z $knowledge ]] || args+=(--knowledge-repo "$knowledge")
+[[ -z $promoted_footprint ]] || args+=(--promoted-footprint "$promoted_footprint")
 if ! "$cleanup"; then
     if [[ ! -t 1 || -n ${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}${COPILOT_AGENT_SESSION_ID:-} ]]; then
         export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
@@ -303,6 +305,63 @@ def _repo_freshness_path() -> Path:
     return registry_paths.registry_path(_REPO_FRESHNESS_FILENAME)
 
 
+_REPO_FRESHNESS_RACY_NS = 1_000_000_000
+_repo_freshness_lock = threading.Lock()
+_repo_freshness_cache: dict[
+    str, tuple[tuple[int, int, int, int, int], dict[str, Any]]
+] = {}
+
+
+def _clear_repo_freshness_cache() -> None:
+    with _repo_freshness_lock:
+        _repo_freshness_cache.clear()
+
+
+def _repo_freshness_file_id(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_repo_freshness_cached(path: Path) -> dict[str, Any]:
+    cache_key = os.path.normcase(str(path))
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _repo_freshness_lock:
+            _repo_freshness_cache.pop(cache_key, None)
+        return {}
+    identity = _repo_freshness_file_id(st)
+    settled = time.time_ns() - st.st_mtime_ns >= _REPO_FRESHNESS_RACY_NS
+    if settled:
+        with _repo_freshness_lock:
+            hit = _repo_freshness_cache.get(cache_key)
+            if hit is not None and hit[0] == identity:
+                return hit[1]
+    try:
+        raw = json.loads(path.read_text("utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        with _repo_freshness_lock:
+            _repo_freshness_cache.pop(cache_key, None)
+        return {}
+    data = raw if isinstance(raw, dict) else {}
+    try:
+        after = os.stat(path)
+    except OSError:
+        after = None
+    if (
+        after is not None
+        and _repo_freshness_file_id(after) == identity
+        and time.time_ns() - after.st_mtime_ns >= _REPO_FRESHNESS_RACY_NS
+    ):
+        with _repo_freshness_lock:
+            if len(_repo_freshness_cache) >= 16 and cache_key not in _repo_freshness_cache:
+                _repo_freshness_cache.clear()
+            _repo_freshness_cache[cache_key] = (identity, data)
+    else:
+        with _repo_freshness_lock:
+            _repo_freshness_cache.pop(cache_key, None)
+    return data
+
+
 def _load_repo_freshness(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text("utf-8"))
@@ -323,6 +382,8 @@ def record_repo_fetch_confirmed(repo: str, *, at: str | None = None) -> None:
             data = _load_repo_freshness(path)
             data[repo] = {"confirmed_at": at or tracking._now_iso()}
             tracking._atomic_write(path, json.dumps(data))
+            with _repo_freshness_lock:
+                _repo_freshness_cache.pop(os.path.normcase(str(path)), None)
     except Exception:
         pass
 
@@ -332,7 +393,7 @@ def repo_fetch_confirmed_at(repo: str) -> str | None:
     if not repo:
         return None
     try:
-        entry = _load_repo_freshness(tracking._repo_freshness_path()).get(repo)
+        entry = _read_repo_freshness_cached(tracking._repo_freshness_path()).get(repo)
     except Exception:
         return None
     if not isinstance(entry, dict):

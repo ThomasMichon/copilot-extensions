@@ -10,9 +10,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import yaml
+
+_T = TypeVar("_T")
 
 _YamlSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _PLACEHOLDER = ("", "|-", "|", ">-", ">", "null", "Untitled")
@@ -62,6 +64,15 @@ _messages_cache: collections.OrderedDict[
     str, tuple[tuple[_FileId | None, _FileId | None, _FileId | None], tuple[int, str | None]]
 ] = collections.OrderedDict()
 _empty_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
+_context_cache: collections.OrderedDict[str, tuple[_FileId, int | None]] = (
+    collections.OrderedDict()
+)
+_substatus_cache: collections.OrderedDict[
+    str, tuple[_FileId, tuple[str, str, bool, str | None, str] | None]
+] = collections.OrderedDict()
+_rest_cache: collections.OrderedDict[str, tuple[_FileId, str | None]] = (
+    collections.OrderedDict()
+)
 
 
 def clear() -> None:
@@ -70,6 +81,9 @@ def clear() -> None:
         _workspace_cache.clear()
         _messages_cache.clear()
         _empty_lock_dirs.clear()
+        _context_cache.clear()
+        _substatus_cache.clear()
+        _rest_cache.clear()
 
 
 def _file_id(st: os.stat_result | None) -> _FileId | None:
@@ -349,39 +363,73 @@ def read_lock_pids_cached(
 _REST_TAIL_WINDOW = 65536
 
 
-def _read_context_pct(entry: Path) -> int | None:
-    """Read context-window utilization percentage from ``context.json``."""
-    f = entry / "context.json"
+def _read_settled_file(
+    path: Path,
+    cache: collections.OrderedDict[str, tuple[_FileId, _T]],
+    loader: Callable[[Path], tuple[_T, bool]],
+    *,
+    stat_result: os.stat_result | None = None,
+) -> _T | None:
+    """Run ``loader(path)``, reusing settled unchanged reads that succeeded."""
+    cache_key = os.path.normcase(str(path))
+    st = stat_result if stat_result is not None else _stat_or_none(path)
+    if st is None:
+        with _lock:
+            cache.pop(cache_key, None)
+        return None
+    identity = _file_id(st)
+    assert identity is not None
+    if _is_settled(st, time.time_ns()):
+        with _lock:
+            hit = cache.get(cache_key)
+            if hit is not None and hit[0] == identity:
+                cache.move_to_end(cache_key)
+                return hit[1]
+    value, ok = loader(path)
+    after = _stat_or_none(path)
+    after_id = _file_id(after)
+    if ok and after_id == identity and _is_settled(after, time.time_ns()):
+        with _lock:
+            cache[cache_key] = (identity, value)
+            cache.move_to_end(cache_key)
+            while len(cache) > MAX_ENTRIES:
+                cache.popitem(last=False)
+    else:
+        with _lock:
+            cache.pop(cache_key, None)
+    return value
+
+
+def _load_context_pct(f: Path) -> tuple[int | None, bool]:
     try:
-        if not f.exists():
-            return None
         data = json.loads(f.read_text(encoding="utf-8"))
     except Exception:
-        return None
+        return None, False
     if not isinstance(data, dict):
-        return None
+        return None, True
     pct = data.get("utilizationPct")
     if isinstance(pct, bool):
-        return None
+        return None, True
     if isinstance(pct, (int, float)):
-        return max(0, min(100, int(round(pct))))
-    return None
+        return max(0, min(100, int(round(pct)))), True
+    return None, True
 
 
-def _read_substatus(entry: Path) -> tuple[str, str, bool, str | None, str] | None:
-    """Read live agent-intent and rest pulse from ``substatus.json``."""
-    f = entry / "substatus.json"
+def _read_context_pct(entry: Path) -> int | None:
+    """Read context-window utilization percentage from ``context.json``."""
+    return _read_settled_file(entry / "context.json", _context_cache, _load_context_pct)
+
+
+def _load_substatus(f: Path) -> tuple[tuple[str, str, bool, str | None, str] | None, bool]:
     try:
-        if not f.exists():
-            return None
         data = json.loads(f.read_text(encoding="utf-8"))
     except Exception:
-        return None
+        return None, False
     if not isinstance(data, dict):
-        return None
+        return None, True
     intent = data.get("intent")
     if not isinstance(intent, str) or not intent.strip():
-        return None
+        return None, True
     updated_at = data.get("updatedAt")
     updated_at = updated_at if isinstance(updated_at, str) else ""
     idle = bool(data.get("idle"))
@@ -391,25 +439,33 @@ def _read_substatus(entry: Path) -> tuple[str, str, bool, str | None, str] | Non
         rest = "idle" if idle else None
     rest_at = data.get("restAt")
     rest_at = rest_at if isinstance(rest_at, str) else ""
-    return intent.strip(), updated_at, idle, rest, rest_at
+    return (intent.strip(), updated_at, idle, rest, rest_at), True
 
 
-def _infer_rest_from_events(entry: Path) -> str | None:
-    """Coarse, extension-free at-rest inference from a bounded ``events.jsonl`` tail."""
-    events = entry / "events.jsonl"
+def _read_substatus(entry: Path) -> tuple[str, str, bool, str | None, str] | None:
+    """Read live agent-intent and rest pulse from ``substatus.json``."""
+    return _read_settled_file(entry / "substatus.json", _substatus_cache, _load_substatus)
+
+
+def _load_rest_from_events(events: Path) -> tuple[str | None, bool]:
     try:
         size = events.stat().st_size
         if size <= 0:
-            return None
+            return None, True
         with open(events, "rb") as f:
             f.seek(max(0, size - _REST_TAIL_WINDOW))
             tail = f.read()
     except OSError:
-        return None
+        return None, False
     last: str | None = None
     for line in tail.split(b"\n"):
         if b'"assistant.turn_end"' in line:
             last = "idle"
         elif b'"assistant.turn_start"' in line:
             last = "busy"
-    return last
+    return last, True
+
+
+def _infer_rest_from_events(entry: Path) -> str | None:
+    """Coarse, extension-free at-rest inference from a bounded ``events.jsonl`` tail."""
+    return _read_settled_file(entry / "events.jsonl", _rest_cache, _load_rest_from_events)

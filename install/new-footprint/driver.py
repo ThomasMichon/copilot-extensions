@@ -25,6 +25,7 @@ def main() -> None:
     parser.add_argument("--srcroot", type=Path, required=True)
     parser.add_argument("--repo")
     parser.add_argument("--knowledge-repo")
+    parser.add_argument("--promoted-footprint")
     parser.add_argument("--stage", action="store_true")
     parser.add_argument("--clear-trial", action="store_true")
     args = parser.parse_args()

@@ -6,12 +6,31 @@ from argparse import Namespace
 import json
 import re
 import subprocess
+from typing import Any
 
 from .native_command import run_command
 
+_SIGNED_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_GITHUB_NODE_ID_RE = re.compile(r"^[A-Za-z0-9_+/=-]{2,128}$")
+
+
+def parse_thread_id(raw: str) -> int | str:
+    """Parse --thread values: integer literals stay int; opaque node IDs stay str."""
+    if _SIGNED_INT_RE.fullmatch(raw) is not None:
+        return int(raw)
+    return raw
+
+
+def _is_valid_github_thread_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and _GITHUB_NODE_ID_RE.fullmatch(value) is not None
+        and _SIGNED_INT_RE.fullmatch(value) is None
+    )
+
 
 def failure(args: Namespace, error: str, *, provider: str | None = None,
-            status: str = "not-attempted") -> dict:
+            status: str = "not-attempted") -> dict[str, Any]:
     """Preserve the exact request even when owner output is lost."""
     reopening = args.command == "reopen-thread"
     return {
@@ -26,7 +45,7 @@ def failure(args: Namespace, error: str, *, provider: str | None = None,
     }
 
 
-def _validate(body: dict, args: Namespace, provider: str, code: int) -> None:
+def _validate(body: dict[str, Any], args: Namespace, provider: str, code: int) -> None:
     if not isinstance(body, dict):
         raise ValueError("Invalid selected-thread response")
     reopening = args.command == "reopen-thread"
@@ -40,8 +59,8 @@ def _validate(body: dict, args: Namespace, provider: str, code: int) -> None:
         )
         or type(body.get("version")) is not int or body["version"] != 1
         or body.get("repo") != args.repo
-        or any(type(body.get(key)) is not int or body[key] != getattr(args, key)
-               for key in ("number", "thread"))
+        or type(body.get("number")) is not int or body["number"] != args.number
+        or type(body.get("thread")) is not type(args.thread) or body.get("thread") != args.thread
         or any(body.get(key) != getattr(args, key) for key in (
             "operation_id", "expected_candidate", "expected_thread",
         ))
@@ -56,25 +75,43 @@ def _validate(body: dict, args: Namespace, provider: str, code: int) -> None:
         raise ValueError("Inconsistent selected-thread response")
     if confirmed:
         candidate, thread = body.get("observed_candidate"), body.get("observed_thread")
+        if provider == "github":
+            thread_valid = (
+                isinstance(thread, dict)
+                and isinstance(thread.get("id"), str)
+                and thread["id"] == args.thread
+                and isinstance(thread.get("status"), str)
+                and thread.get("status") in (("active", "outdated") if reopening else ("resolved",))
+                and isinstance(thread.get("fingerprint"), str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", thread["fingerprint"]) is not None
+            )
+        else:
+            thread_valid = (
+                isinstance(thread, dict)
+                and type(thread.get("id")) is int
+                and thread["id"] == args.thread
+                and type(thread.get("status")) in (int, str)
+                and thread.get("status") in (("active", 1) if reopening else ("closed", 4))
+                and isinstance(thread.get("fingerprint"), str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", thread["fingerprint"]) is not None
+            )
         if (
             not isinstance(body.get("actor"), str) or not body["actor"].strip()
             or not isinstance(candidate, dict) or candidate.get("fingerprint") != args.expected_candidate
-            or not isinstance(thread, dict) or type(thread.get("id")) is not int
-            or thread["id"] != args.thread or type(thread.get("status")) not in (int, str)
-            or thread.get("status") not in (("active", 1) if reopening else ("closed", 4))
-            or not isinstance(thread.get("fingerprint"), str)
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", thread["fingerprint"]) is None
+            or not thread_valid
         ):
             raise ValueError("Selected-thread confirmation lacks candidate, actor or readback evidence")
 
 
-def run(args: Namespace, prefix: list[str]) -> tuple[int, dict]:
-    """Negotiate the selected ADO owner, dispatch once and preserve its envelope."""
+def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
+    """Negotiate the selected owner, dispatch once and preserve its envelope."""
     from .native_author import capability, config_options
 
-    if any(type(value) is not int or not 0 < value <= 2**63 - 1
-           for value in (args.number, args.thread)):
-        raise ValueError("Native PR/thread IDs must be positive")
+    valid_number = type(args.number) is int and 0 < args.number <= 2**63 - 1
+    valid_int_thread = type(args.thread) is int and 0 < args.thread <= 2**63 - 1
+    valid_gh_thread = _is_valid_github_thread_id(args.thread)
+    if not valid_number or not (valid_int_thread or valid_gh_thread):
+        raise ValueError("Native PR/thread IDs must be valid positive or opaque native identifiers")
     if (
         re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", args.operation_id) is None
         or any(re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None
@@ -84,6 +121,14 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict]:
     reopening = args.command == "reopen-thread"
     operation = "thread-reopen" if reopening else "thread-resolve"
     support = capability(args, prefix, operation)
+    provider = support["provider"]
+    if provider == "azure-devops" and not valid_int_thread:
+        raise ValueError("Azure DevOps selected thread operations require a positive numeric native thread ID")
+    if provider == "github" and not valid_gh_thread:
+        raise ValueError(
+            "GitHub selected thread operations require an opaque native GraphQL thread node ID, "
+            "not a numeric display index"
+        )
     argv = [
         *prefix, f"pr-{operation}", f"--repo={args.repo}", "--json",
         f"--number={args.number}", f"--thread={args.thread}",
@@ -94,7 +139,7 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict]:
     try:
         response = run_command(argv, timeout=90.0)
         body = json.loads(response.stdout)
-        _validate(body, args, support["provider"], response.returncode)
+        _validate(body, args, provider, response.returncode)
         return response.returncode, body
     except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
         result = failure(
@@ -103,7 +148,7 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict]:
                 if reopening else
                 "Selected native resolution response is unconfirmed; retain this operation ID, do not replay"
             ),
-            provider=support["provider"], status="unknown",
+            provider=provider, status="unknown",
         )
         if isinstance(body, dict) and all(body.get(key) == getattr(args, key) for key in (
             "repo", "number", "thread", "operation_id", "expected_candidate", "expected_thread",

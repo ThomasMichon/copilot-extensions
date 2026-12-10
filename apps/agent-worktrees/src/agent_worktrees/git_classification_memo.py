@@ -162,6 +162,9 @@ def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
     if dirs is None:
         return None
     git_dir, common = dirs
+    head_ref = _head(git_dir)
+    if head_ref is None:
+        return None
     if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
         return None
     settings = _settings(git_dir, common)
@@ -172,7 +175,7 @@ def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
         return None
     branch_ref = _resolve(branch, git_dir, common, packed)
     upstream_ref = _resolve(upstream, git_dir, common, packed)
-    if branch_ref is None or upstream_ref is None or _head(git_dir) != branch_ref[0]:
+    if branch_ref is None or upstream_ref is None or head_ref != branch_ref[0]:
         return None
     return (
         str(path), branch, upstream, dirty, branch_ref, upstream_ref,
