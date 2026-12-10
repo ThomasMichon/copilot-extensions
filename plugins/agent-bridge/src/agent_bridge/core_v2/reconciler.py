@@ -1,0 +1,262 @@
+"""Unified registration-file rediscovery and SessionHost/ACP reconnect loop.
+
+When an SSH connection drops or the local bridge daemon restarts, the remote
+Copilot Driver SessionHost keeps running. ``RegistrationReconciler`` reads
+live target registration files through ``VenueTransport.list_registrations``,
+opens a fresh tunnel, and reattaches to SessionHost/ACP from ``last_acked``
+without requiring distributed positive-proof chains.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect as py_inspect
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from agent_bridge.session_host import far_side_client, far_side_v2
+
+from .transports import (
+    HostRegistration,
+    TransportUnavailableError,
+    TunnelHandle,
+    VenueTransport,
+    select_registration,
+)
+
+
+class ReconcileOutcome(str, Enum):
+    """Outcome of a single registration-file rediscovery and attach pass."""
+
+    RECONNECTED = "reconnected"
+    UNREACHABLE = "unreachable"
+    SKIPPED_SLEEPING = "skipped_sleeping"
+    ABSENT = "absent"
+    ATTACH_REFUSED = "attach_refused"
+
+
+@dataclass(frozen=True)
+class SessionHostTarget:
+    """Bridge-side coordinates needed to rediscover and reattach a SessionHost."""
+
+    session_id: str
+    secret_hex: str = field(repr=False)
+    launch_id: str | None = None
+    last_acked: int = 0
+    expected_host_pid: int | None = None
+    expected_start_ticks: int | None = None
+    expected_boot_id: str | None = None
+    expected_pidns: str | None = None
+
+
+@dataclass
+class ConnectedHost:
+    """Live tunnel + SessionHost/ACP attachment produced by reconciliation."""
+
+    registration: HostRegistration
+    tunnel: TunnelHandle
+    attachment: Any = field(repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    async def close(self) -> None:
+        """Close the attachment client and underlying tunnel idempotently."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            client = getattr(self.attachment, "client", self.attachment)
+            closer = getattr(client, "aclose", None) or getattr(client, "close", None)
+            if callable(closer):
+                res = closer()
+                if py_inspect.isawaitable(res):
+                    await res
+        finally:
+            await self.tunnel.close()
+
+
+@dataclass(frozen=True)
+class ReconcileResult:
+    """Result of one rediscovery/reconnect attempt."""
+
+    outcome: ReconcileOutcome
+    connected: ConnectedHost | None = None
+    registration: HostRegistration | None = None
+    reason: str | None = None
+
+
+AttachFn = Callable[
+    [str, int, HostRegistration, SessionHostTarget],
+    Awaitable[Any],
+]
+
+
+async def attach_driver_v2(
+    connect_host: str,
+    connect_port: int,
+    reg: HostRegistration,
+    target: SessionHostTarget,
+    *,
+    timeout: float = far_side_client.ATTACH_TIMEOUT_S,
+) -> far_side_client.Attachment:
+    """Authenticate and attach to a Copilot Driver v2 SessionHost via ``open_attach``."""
+    if reg.host_start_ticks is None or reg.boot_id is None:
+        raise far_side_v2.FarSideError("bad-arguments")
+    auth = far_side_v2.make_auth(target.secret_hex, target.session_id, reg.launch_id)
+    expected = far_side_v2.expected_identity(
+        port=reg.remote_port,
+        host_pid=reg.host_pid,
+        host_start_ticks=reg.host_start_ticks,
+        boot_id=reg.boot_id,
+    )
+    return await far_side_client.open_attach(
+        connect_host,
+        connect_port,
+        auth,
+        expected,
+        last_acked=target.last_acked,
+        timeout=timeout,
+    )
+
+
+def _identity_matches(reg: HostRegistration, target: SessionHostTarget) -> bool:
+    if target.expected_host_pid is not None and reg.host_pid != target.expected_host_pid:
+        return False
+    if target.expected_start_ticks is not None and reg.host_start_ticks != target.expected_start_ticks:
+        return False
+    if target.expected_boot_id is not None and reg.boot_id != target.expected_boot_id:
+        return False
+    if target.expected_pidns is not None and reg.pidns != target.expected_pidns:
+        return False
+    return True
+
+
+async def _close_tunnel_safely(tunnel: TunnelHandle) -> None:
+    try:
+        await tunnel.close()
+    except Exception:
+        pass
+
+
+class RegistrationReconciler:
+    """Rediscovers live SessionHosts from target registration files and reconnects."""
+
+    def __init__(self, *, attach_fn: AttachFn = attach_driver_v2) -> None:
+        self._attach_fn = attach_fn
+
+    async def reconcile_once(
+        self,
+        target: SessionHostTarget,
+        transport: VenueTransport,
+        *,
+        passive: bool = True,
+    ) -> ReconcileResult:
+        """Execute one rediscovery and reconnect pass for ``target``."""
+        if passive and not transport.capabilities.allow_passive_probe:
+            return ReconcileResult(
+                outcome=ReconcileOutcome.SKIPPED_SLEEPING,
+                reason="passive-probe-disabled",
+            )
+
+        if passive and not transport.capabilities.allow_wake_on_reconcile:
+            try:
+                awake = await transport.is_target_awake()
+            except TransportUnavailableError as exc:
+                return ReconcileResult(outcome=ReconcileOutcome.UNREACHABLE, reason=str(exc) or "target-unreachable")
+            if awake is False:
+                return ReconcileResult(outcome=ReconcileOutcome.SKIPPED_SLEEPING, reason="target-stopped")
+
+        try:
+            registrations = await transport.list_registrations(target.session_id)
+        except TransportUnavailableError as exc:
+            return ReconcileResult(outcome=ReconcileOutcome.UNREACHABLE, reason=str(exc) or "transport-unavailable")
+
+        reg = select_registration(
+            registrations,
+            session_id=target.session_id,
+            preferred_launch_id=target.launch_id,
+        )
+        if reg is None:
+            return ReconcileResult(outcome=ReconcileOutcome.ABSENT, reason="registration-not-found")
+
+        if not _identity_matches(reg, target):
+            return ReconcileResult(
+                outcome=ReconcileOutcome.ATTACH_REFUSED,
+                registration=reg,
+                reason="registration-identity-mismatch",
+            )
+
+        try:
+            tunnel = await transport.open_tunnel(reg)
+        except TransportUnavailableError as exc:
+            return ReconcileResult(
+                outcome=ReconcileOutcome.UNREACHABLE,
+                registration=reg,
+                reason=str(exc) or "tunnel-unavailable",
+            )
+
+        try:
+            attachment = await self._attach_fn(tunnel.local_host, tunnel.local_port, reg, target)
+        except far_side_v2.FarSideError as exc:
+            await _close_tunnel_safely(tunnel)
+            if exc.code in {"unavailable", "timed_out"}:
+                return ReconcileResult(
+                    outcome=ReconcileOutcome.UNREACHABLE,
+                    registration=reg,
+                    reason=exc.code,
+                )
+            return ReconcileResult(
+                outcome=ReconcileOutcome.ATTACH_REFUSED,
+                registration=reg,
+                reason=exc.code,
+            )
+        except (TransportUnavailableError, OSError) as exc:
+            await _close_tunnel_safely(tunnel)
+            return ReconcileResult(
+                outcome=ReconcileOutcome.UNREACHABLE,
+                registration=reg,
+                reason=str(exc) or type(exc).__name__,
+            )
+        except BaseException:
+            await _close_tunnel_safely(tunnel)
+            raise
+
+        return ReconcileResult(
+            outcome=ReconcileOutcome.RECONNECTED,
+            connected=ConnectedHost(registration=reg, tunnel=tunnel, attachment=attachment),
+            registration=reg,
+        )
+
+    async def wait_and_reconnect(
+        self,
+        target: SessionHostTarget,
+        transport: VenueTransport,
+        *,
+        initial_backoff_s: float = 0.5,
+        max_backoff_s: float = 15.0,
+        max_attempts: int | None = None,
+        passive: bool = True,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> ReconcileResult:
+        """Retry ``reconcile_once`` with bounded backoff while the transport is ``UNREACHABLE``.
+
+        Stops immediately on ``RECONNECTED``, ``ABSENT``, ``SKIPPED_SLEEPING``,
+        ``ATTACH_REFUSED``, ``max_attempts``, or cancellation.
+        """
+        if max_attempts is not None and max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1 when specified")
+        if initial_backoff_s < 0 or max_backoff_s < 0:
+            raise ValueError("backoff values must be non-negative")
+
+        delay = initial_backoff_s
+        attempt = 0
+        while True:
+            attempt += 1
+            result = await self.reconcile_once(target, transport, passive=passive)
+            if result.outcome is not ReconcileOutcome.UNREACHABLE:
+                return result
+            if max_attempts is not None and attempt >= max_attempts:
+                return result
+            await sleep_fn(delay)
+            delay = min(max_backoff_s, max(delay * 2.0, initial_backoff_s))
