@@ -368,9 +368,11 @@ async def test_round2_facade_contracts_permissions_model_mcp_events_resume_drain
 
     # Threads 2, 5, 8, 16, 19: start_session persists permission posture, model/effort, target.mcp_servers,
     # connects ACP immediately (persisting acp_session_id!), and exposes status view fields.
+    ws_app = tmp_path / "ws-app"
+    ws_app.mkdir()
     target_with_mcp = SpawnTarget(
         type="local",
-        cwd="/ws/app",
+        cwd=str(ws_app),
         mcp_servers=[{"type": "stdio", "name": "t-mcp", "command": "mcp"}],
     )
     v = await facade1.start_session(
@@ -468,11 +470,10 @@ async def test_round2_facade_contracts_permissions_model_mcp_events_resume_drain
         recover_cold=False, claim_hosts=False, remote_recovery_timeout=15.0
     )
     assert reattached == 1
-    assert legacy.reattach_kwargs[-1] == {
-        "remote_recovery_timeout": 15.0,
-        "claim_hosts": False,
-        "recover_cold": False,
-    }
+    assert len(legacy.reattach_kwargs) == 1
+    assert 0.0 < legacy.reattach_kwargs[-1]["remote_recovery_timeout"] <= 15.0
+    assert legacy.reattach_kwargs[-1]["claim_hosts"] is False
+    assert legacy.reattach_kwargs[-1]["recover_cold"] is False
     assert connect_calls[-1] is True  # adopt=True on reattach!
 
     # Thread 18 + Round 3 #5: non-forced stop refuses active background tasks; force=True stops,
@@ -492,20 +493,34 @@ async def test_round2_facade_contracts_permissions_model_mcp_events_resume_drain
 
 
 def test_transport_builder_guest_argv_env_and_launch_cursor_reset(tmp_path: Path) -> None:
-    # Thread 20 & 21: CodeSpace uses codespace["acp_command"] (NEVER host spawn_command)
-    # and passes merged base_env into DriverRemoteVenueTransport!
+    # Round 5 #16: CodeSpace targets delegate to legacy until relay provisioning is wired;
+    # Container targets use container["acp_command"] (never host spawn_command), forward
+    # reverse_forwards, pass merged base_env, and carry installation-qualified policy_context!
     cs_target = SpawnTarget(
         type="command",
         cwd="/workspaces/repo",
         spawn_command=["agent-codespaces", "ssh", "my-cs", "--remote-cmd-file", "/tmp/host.sh"],
-        env={"BASE": "1"},
-        copilot_args=["--flag-a"],
         codespace={"name": "my-cs", "repo": "org/repo", "acp_command": ["copilot", "--acp", "--guest"]},
     )
+    assert supports_core_v2_target(cs_target) is False
+
+    ct_target = SpawnTarget(
+        type="command",
+        cwd="/workspaces/repo",
+        spawn_command=["agent-containers", "ssh", "my-ct", "--remote-cmd-file", "/tmp/host.sh"],
+        env={"BASE": "1"},
+        copilot_args=["--flag-a"],
+        container={
+            "name": "my-ct",
+            "ssh": {"host_alias": "ct-1234567890ab"},
+            "acp_command": ["copilot", "--acp", "--guest"],
+            "reverse_forwards": ["9857:127.0.0.1:9857"],
+        },
+    )
     tr = build_venue_transport(
-        "s-cs",
+        "s-ct",
         {
-            "target": cs_target.__dict__,
+            "target": ct_target.__dict__,
             "cwd": "/workspaces/repo",
             "env_overrides": {"REQ": "2"},
             "copilot_args": ["--flag-b"],
@@ -514,6 +529,8 @@ def test_transport_builder_guest_argv_env_and_launch_cursor_reset(tmp_path: Path
     assert isinstance(tr, DriverRemoteVenueTransport)
     assert tr._child_argv == ("copilot", "--acp", "--guest", "--flag-a", "--flag-b")
     assert tr._base_env == {"BASE": "1", "REQ": "2"}
+    assert tr._transport.reverse_forwards() == ["9857:127.0.0.1:9857"]
+    assert tr._policy_context is not None and "agent-bridge.receiving-policy" in tr._policy_context
 
     # Thread 9: create_core_v2_facade resets initial_last_acked to 0 when launch_id changes!
     legacy = _LegacyStub()
@@ -687,7 +704,7 @@ async def test_round3_platform_driver_cleanup_reconnect_adopt_and_child_exit(
     )
     facade_ref.append(facade)
     try:
-        await facade.start_session(SpawnTarget(type="local", cwd="/ws"), session_id="s-auto")
+        await facade.start_session(SpawnTarget(type="local", cwd=str(tmp_path)), session_id="s-auto")
         actor = engine.get_actor("s-auto")
         assert actor is not None
         assert adopt_flags == [False]
@@ -822,7 +839,7 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
 
     try:
         # Create WITHOUT permission callback initially.
-        v = await facade1.start_session(SpawnTarget(type="local", cwd="/ws"), session_id="s-r3")
+        v = await facade1.start_session(SpawnTarget(type="local", cwd=str(tmp_path)), session_id="s-r3")
         assert v.acp_session_id == "acp-native-s-r3"
 
         # Round 3 #1: history-parent row exists in DB for EventLog, but is excluded from legacy
@@ -1153,10 +1170,10 @@ async def test_round4_ssh_shell_close_adopt_unreachable_interrupt_handoff_and_v2
         session_id="s-unreach",
         venue_id="local:test",
         secret_hex="ab" * 32,
-        cwd="/ws",
+        cwd=str(tmp_path),
         state=SessionState.DISCONNECTED,
         launch_id=_LAUNCH_A,
-        metadata={"requires_manual_permission": True, "target": {"type": "local", "cwd": "/ws"}},
+        metadata={"requires_manual_permission": True, "target": {"type": "local", "cwd": str(tmp_path)}},
     )
     reg_store.enqueue_pending_prompt("s-unreach", "wake-after-reconnect")
     facade = CoreV2SessionFacade(

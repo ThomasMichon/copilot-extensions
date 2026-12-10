@@ -81,6 +81,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         self._crossed_thresholds: dict[str, set[str]] = {}
         self._adopted_hosts: set[str] = set()
         self._handoffs_in_progress: set[str] = set()
+        self._reserved_ws_keys: dict[tuple[str, ...], str] = {}
         self._turn_locks: dict[str, asyncio.Lock] = {}
         self._turn_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._turn_handles: dict[str, _TurnHandle] = {}
@@ -234,6 +235,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         session_id: str,
         *,
         initial_last_acked: int | None = None,
+        default_adopt: bool = False,
     ) -> AcpDriverConfig:
         record = self._registry.get(session_id)
         cwd = record.cwd if record is not None else os.getcwd()
@@ -275,6 +277,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             model_override=model_override,
             effort_override=effort_override,
             initial_last_acked=last_acked,
+            default_adopt=bool(default_adopt and acp_sid),
         )
 
     def _view_from_record(
@@ -319,6 +322,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         return view
 
     def _on_actor_reconnected(self, session_id: str) -> None:
+        self._adopted_hosts.add(session_id)
         actor = self._engine.get_actor(session_id)
         if actor is not None:
             self._sync_record(actor.snapshot())
@@ -338,7 +342,10 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                 self._transports[record.session_id] = transport
             initial_state = (
                 SessionState.DISCONNECTED
-                if record.state in (SessionState.IDLE, SessionState.RUNNING, SessionState.DISCONNECTED)
+                if (
+                    record.state in (SessionState.IDLE, SessionState.RUNNING, SessionState.DISCONNECTED)
+                    or (record.state is SessionState.STOPPED and record.background_recovery_enabled)
+                )
                 else SessionState.STOPPED
             )
             return self._engine.register_session(
@@ -424,34 +431,69 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             route_v2 = False
 
         if not route_v2:
-            legacy_kwargs: dict[str, Any] = dict(kwargs)
-            if agent_name is not None:
-                legacy_kwargs["agent_name"] = agent_name
-            if caller_id is not None:
-                legacy_kwargs["caller_id"] = caller_id
-            if caller_session_id is not None:
-                legacy_kwargs["caller_session_id"] = caller_session_id
-            if permission_callback is not None:
-                legacy_kwargs["permission_callback"] = permission_callback
-            if mcp_servers is not None:
-                legacy_kwargs["mcp_servers"] = mcp_servers
-            if copilot_args is not None:
-                legacy_kwargs["copilot_args"] = copilot_args
-            if env_overrides is not None:
-                legacy_kwargs["env_overrides"] = env_overrides
-            if caller_owner_ref is not None:
-                legacy_kwargs["caller_owner_ref"] = caller_owner_ref
-            if model is not None:
-                legacy_kwargs["model"] = model
-            if effort is not None:
-                legacy_kwargs["effort"] = effort
-            if session_id is not None:
-                legacy_kwargs["session_id"] = session_id
-            if cwd is not None:
-                legacy_kwargs["cwd"] = cwd
-            if target is not None:
-                return await self._legacy.start_session(target, **legacy_kwargs)
-            return await self._legacy.start_session(**legacy_kwargs)
+            from agent_bridge.session_manager import SessionConflictError, _workspace_key
+            from agent_bridge.session_status import SessionStatus
+
+            replace_session_id = kwargs.get("replace_session_id")
+            ws_key_leg = (
+                _workspace_key(agent_name, target, caller_id) if target is not None else None
+            )
+            reserved_leg_token: str | None = None
+            if ws_key_leg is not None:
+                conflict = self._find_active_ws_conflict(ws_key_leg, include_legacy=False)
+                if conflict is not None:
+                    ex_sid, ex_status, ex_acp, in_flight = conflict
+                    if (
+                        not in_flight
+                        and ex_status == SessionStatus.STOPPED
+                        and not ex_acp
+                        and ex_sid != replace_session_id
+                    ):
+                        await self.end_session(ex_sid, force=True)
+                        conflict = self._find_active_ws_conflict(ws_key_leg, include_legacy=False)
+                if conflict is not None and conflict[0] != replace_session_id:
+                    raise SessionConflictError(
+                        agent_name=agent_name or "",
+                        existing_session_id=conflict[0],
+                    )
+                reserved_leg_token = session_id or f"legacy-{uuid.uuid4().hex[:12]}"
+                self._reserved_ws_keys[ws_key_leg] = reserved_leg_token
+            try:
+                legacy_kwargs: dict[str, Any] = dict(kwargs)
+                if agent_name is not None:
+                    legacy_kwargs["agent_name"] = agent_name
+                if caller_id is not None:
+                    legacy_kwargs["caller_id"] = caller_id
+                if caller_session_id is not None:
+                    legacy_kwargs["caller_session_id"] = caller_session_id
+                if permission_callback is not None:
+                    legacy_kwargs["permission_callback"] = permission_callback
+                if mcp_servers is not None:
+                    legacy_kwargs["mcp_servers"] = mcp_servers
+                if copilot_args is not None:
+                    legacy_kwargs["copilot_args"] = copilot_args
+                if env_overrides is not None:
+                    legacy_kwargs["env_overrides"] = env_overrides
+                if caller_owner_ref is not None:
+                    legacy_kwargs["caller_owner_ref"] = caller_owner_ref
+                if model is not None:
+                    legacy_kwargs["model"] = model
+                if effort is not None:
+                    legacy_kwargs["effort"] = effort
+                if session_id is not None:
+                    legacy_kwargs["session_id"] = session_id
+                if cwd is not None:
+                    legacy_kwargs["cwd"] = cwd
+                if target is not None:
+                    return await self._legacy.start_session(target, **legacy_kwargs)
+                return await self._legacy.start_session(**legacy_kwargs)
+            finally:
+                if (
+                    ws_key_leg is not None
+                    and reserved_leg_token is not None
+                    and self._reserved_ws_keys.get(ws_key_leg) == reserved_leg_token
+                ):
+                    self._reserved_ws_keys.pop(ws_key_leg, None)
 
         if self._is_draining():
             from agent_bridge.session_manager import DaemonDrainingError
@@ -459,7 +501,13 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             raise DaemonDrainingError("session")
 
         self._active_v2_starts += 1
+        reserved_ws_key: tuple[str, ...] | None = None
+        reserved_sid: str | None = None
         try:
+            from agent_bridge.session_manager import SessionConflictError, _workspace_key
+            from agent_bridge.session_status import SessionStatus
+
+            replace_session_id = kwargs.get("replace_session_id")
             effective_key = dedup_key if dedup_key is not None else creation_key
             effective_cwd = (
                 target.cwd if target is not None and target.cwd else (cwd or os.getcwd())
@@ -496,6 +544,8 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             if env_overrides is not None:
                 meta["env_overrides"] = dict(env_overrides)
             for key, value in kwargs.items():
+                if key == "replace_session_id":
+                    continue
                 if isinstance(value, (str, int, float, bool)) or value is None:
                     meta.setdefault(key, value)
 
@@ -523,6 +573,31 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                 sid = f"v2-{uuid.uuid4().hex[:12]}"
 
             meta.setdefault("name", sid)
+            ws_key = _workspace_key(agent_name, effective_target, caller_id)
+            record = self._registry.get(sid)
+            if record is None and ws_key is not None:
+                conflict = self._find_active_ws_conflict(ws_key, include_legacy=True)
+                if conflict is not None:
+                    ex_sid, ex_status, ex_acp, in_flight = conflict
+                    if (
+                        not in_flight
+                        and ex_sid != sid
+                        and ex_sid != replace_session_id
+                        and ex_status == SessionStatus.STOPPED
+                        and not ex_acp
+                    ):
+                        await self.end_session(ex_sid, force=True)
+                        conflict = self._find_active_ws_conflict(ws_key, include_legacy=True)
+                if conflict is not None and conflict[0] != sid and conflict[0] != replace_session_id:
+                    raise SessionConflictError(
+                        agent_name=agent_name or "",
+                        existing_session_id=conflict[0],
+                    )
+                self._reserved_ws_keys[ws_key] = sid
+                reserved_ws_key = ws_key
+                reserved_sid = sid
+
+            await self._check_hosting_policy(effective_target, operation="launch")
             if permission_callback is not None:
                 self._permission_callbacks[sid] = permission_callback
 
@@ -554,6 +629,12 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             )
             return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
         finally:
+            if (
+                reserved_ws_key is not None
+                and reserved_sid is not None
+                and self._reserved_ws_keys.get(reserved_ws_key) == reserved_sid
+            ):
+                self._reserved_ws_keys.pop(reserved_ws_key, None)
             self._active_v2_starts -= 1
 
     def get_session(self, session_id: str, *, exact: bool = False) -> Any:
@@ -647,11 +728,14 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
 
         self._active_v2_starts += 1
         try:
+            await self._check_hosting_policy(record, operation="resume")
             if permission_callback is not None:
                 self._permission_callbacks[sid] = permission_callback
                 self._registry.merge_metadata(sid, {"requires_manual_permission": True})
             actor = await self._ensure_actor_for_record(record)
-            snap = await actor.ensure()
+            was_connected = actor.driver is not None
+            await actor.ensure()
+            newly_reattached = (not was_connected) and actor.reattached_host
             driver = actor.driver
             if permission_callback is not None and driver is not None:
                 rebind = getattr(driver, "set_permission_callback", None)
@@ -661,10 +745,17 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                     client = getattr(driver, "acp_client", None)
                     if client is not None:
                         client._on_permission = permission_callback
+            if newly_reattached:
+                self._adopted_hosts.add(sid)
             acp_sid = await self._connect_driver_if_supported(
                 actor,
-                adopt=bool(record.acp_session_id and snap.launch_id == record.launch_id),
+                adopt=bool(record.acp_session_id and newly_reattached),
             )
+            if newly_reattached and driver is not None:
+                client = getattr(driver, "acp_client", None)
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        client.adopted_hosted_turn = True
             self._sync_record(
                 actor.snapshot(),
                 acp_session_id=acp_sid,
@@ -731,9 +822,10 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
 
         self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
         handle = self._turn_handles.get(sid)
-        if handle is not None and not handle.dispatched:
+        if handle is not None and (cancel_turn or not handle.dispatched):
             handle.interrupted = True
-            self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+            if not handle.dispatched:
+                self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
 
         bg_recovery = (
             (not cancel_turn)
@@ -741,7 +833,14 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             else bool(allow_background_recovery)
         )
         if not reap_host:
-            snap = await actor.detach(cancel_turn=cancel_turn)
+            driver = actor.driver
+            client = getattr(driver, "acp_client", None) if driver is not None else None
+            force_adopted = (
+                sid in self._adopted_hosts
+                or bool(getattr(client, "adopted_hosted_turn", False))
+                or actor.reattached_host
+            )
+            snap = await actor.detach(cancel_turn=cancel_turn, force_cancel=force_adopted)
             self._adopted_hosts.discard(sid)
             self._sync_record(snap, background_recovery_enabled=bg_recovery)
             return self._view_from_record(self._require_record(sid), snapshot=snap)
@@ -826,27 +925,39 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         sid = record.session_id
         if force:
             return await self.end_session(sid, force=True, dedup_key=dedup_key)
-        actor = await self._ensure_actor_for_record(record)
-        bg_tasks = self._active_background_tasks(actor)
-        if bg_tasks:
-            from agent_bridge.session_manager import SessionBusyError
+        async with self._turn_lock_for(sid):
+            fresh = self._require_record(sid)
+            actor = await self._ensure_actor_for_record(fresh)
+            if actor.driver is None and (
+                fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
+            ):
+                reattached = await actor.try_reattach(passive=True)
+                if reattached is not None:
+                    self._adopted_hosts.add(sid)
+                elif actor.snapshot().state is not SessionState.STOPPED:
+                    from agent_bridge.session_manager import SessionBusyError
 
-            raise SessionBusyError(sid, bg_tasks)
-        adopted_live = await self._is_adopted_turn_live(sid, actor)
-        if adopted_live:
-            from agent_bridge.session_manager import SessionBusyError
+                    raise SessionBusyError(sid, [])
+            bg_tasks = self._active_background_tasks(actor)
+            if bg_tasks:
+                from agent_bridge.session_manager import SessionBusyError
 
-            raise SessionBusyError(sid, [])
-        snap = await actor.stop_if_idle(
-            dedup_key=dedup_key,
-            extra_busy_check=lambda: (
-                self._has_active_turn_task(sid)
-                or self._registry.count_pending_prompts(sid) > 0
-                or bool(self._active_background_tasks(actor))
-                or sid in self._adopted_hosts
-            ),
-        )
-        return self._retire_ended_session(sid, snap)
+                raise SessionBusyError(sid, bg_tasks)
+            adopted_live = await self._is_adopted_turn_live(sid, actor)
+            if adopted_live:
+                from agent_bridge.session_manager import SessionBusyError
+
+                raise SessionBusyError(sid, [])
+            snap = await actor.stop_if_idle(
+                dedup_key=dedup_key,
+                extra_busy_check=lambda: (
+                    self._has_active_turn_task(sid)
+                    or self._registry.count_pending_prompts(sid) > 0
+                    or bool(self._active_background_tasks(actor))
+                    or sid in self._adopted_hosts
+                ),
+            )
+            return self._retire_ended_session(sid, snap)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

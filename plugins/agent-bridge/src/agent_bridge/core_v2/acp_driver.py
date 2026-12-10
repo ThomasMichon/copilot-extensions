@@ -40,6 +40,7 @@ class AcpDriverConfig:
     effort_override: str | None = None
     suppress_replay: bool = True
     initial_last_acked: int = 0
+    default_adopt: bool = False
 
 
 class _TrackingHostClient:
@@ -340,12 +341,28 @@ class AcpSessionDriver:
         prompt: str,
         *,
         dedup_key: str | None = None,
+        cancelled_check: Callable[[], bool] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Connect (if needed) and execute one ACP prompt turn."""
-        acp_sid = await self.connect()
+        if cancelled_check is not None and cancelled_check():
+            return {
+                "stop_reason": "interrupted",
+                "acp_session_id": self._acp_session_id,
+                "last_acked": self.last_acked,
+            }
+        acp_sid = await self.connect(adopt=self._config.default_adopt)
+        if cancelled_check is not None and cancelled_check():
+            return {
+                "stop_reason": "interrupted",
+                "acp_session_id": acp_sid,
+                "last_acked": self.last_acked,
+            }
         client = self._acp_client
         if client is None:
             raise RuntimeError("AcpSessionDriver is not connected")
+        if on_dispatch is not None:
+            on_dispatch()
         raw = await client.send_prompt(prompt)
         result: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {"result": raw}
         result.setdefault("acp_session_id", acp_sid)

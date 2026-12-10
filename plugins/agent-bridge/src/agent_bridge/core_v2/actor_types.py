@@ -82,3 +82,29 @@ class _QueuedPrompt:
     dedup_key: str | None
     future: asyncio.Future[dict[str, Any]]
     cancelled_check: Callable[[], bool] | None = None
+    on_dispatch: Callable[[], None] | None = None
+
+
+async def invoke_driver_turn(driver: SessionDriver, item: _QueuedPrompt) -> dict[str, Any]:
+    """Invoke ``driver.run_turn`` forwarding optional cancellation/dispatch fences."""
+    import inspect
+
+    params = inspect.signature(driver.run_turn).parameters
+    kwargs: dict[str, Any] = {"dedup_key": item.dedup_key}
+    if "cancelled_check" in params:
+        kwargs["cancelled_check"] = item.cancelled_check
+    if "on_dispatch" in params:
+        kwargs["on_dispatch"] = item.on_dispatch
+    elif item.on_dispatch is not None:
+        item.on_dispatch()
+    return await driver.run_turn(item.prompt, **kwargs)
+
+
+async def invoke_driver_interrupt(driver: SessionDriver, *, force: bool = False) -> None:
+    """Invoke ``driver.interrupt`` forwarding ``force=True`` when supported."""
+    import inspect
+
+    if force and "force" in inspect.signature(driver.interrupt).parameters:
+        await driver.interrupt(force=True)  # type: ignore[call-arg]
+    else:
+        await driver.interrupt()

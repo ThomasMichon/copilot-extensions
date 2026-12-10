@@ -52,13 +52,19 @@ def supports_core_v2_target(
         return False
     if target.uses_worktree_owner:
         return False
+    if target.type == "local" and target.local_plugin_preparation:
+        return False
     if target.type == "ssh" and not target.host:
         return False
     if isinstance(target.codespace, dict) and target.codespace.get("name"):
-        return True
+        # CodeSpace targets require provider credential-relay provisioning
+        # (_resolve_relay_launch_env + provision_prelude) handled by legacy.
+        return False
     if isinstance(target.container, dict) and target.container.get("name"):
         return isinstance(target.container.get("ssh"), dict)
     if target.type == "ssh":
+        if target.auth_hooks:
+            return False
         from agent_bridge.session_host.ssh_transport import far_side_ssh_supported
 
         return far_side_ssh_supported(target)
@@ -136,24 +142,9 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             f"elevated={target.elevated!r}, uses_worktree_owner={target.uses_worktree_owner!r})"
         )
     merged_env = _merged_env(target, metadata)
+    from agent_bridge.portable_policy import selected_context
 
-    if isinstance(target.codespace, dict) and target.codespace.get("name"):
-        from agent_bridge.session_host.codespace_transport import CodeSpaceTransport
-
-        cs_name = str(target.codespace["name"])
-        cs_repo = str(target.codespace.get("repo") or "")
-        remote = CodeSpaceTransport(cs_name, cs_repo)
-        return DriverRemoteVenueTransport(
-            remote,
-            venue_id=f"codespace:{cs_name}",
-            child_argv=_remote_guest_argv(target, metadata, provider_meta=target.codespace),
-            cwd=target.cwd,
-            base_env=merged_env or None,
-            capabilities=VenueCapabilities(
-                allow_passive_probe=True,
-                allow_wake_on_reconcile=False,
-            ),
-        )
+    policy_context = selected_context()
 
     if isinstance(target.container, dict) and target.container.get("name"):
         from agent_bridge.session_host.container_transport import ContainerTransport
@@ -168,12 +159,24 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_state_cmd, list)
             else []
         )
-        remote_c = ContainerTransport(c_name, dict(ssh_cfg), state_command=state_cmd)
+        raw_forwards = target.container.get("reverse_forwards")
+        reverse_forwards = (
+            [str(item) for item in raw_forwards]
+            if isinstance(raw_forwards, list)
+            else []
+        )
+        remote_c = ContainerTransport(
+            c_name,
+            dict(ssh_cfg),
+            state_command=state_cmd,
+            reverse_forwards=reverse_forwards,
+        )
         return DriverRemoteVenueTransport(
             remote_c,
             venue_id=f"container:{c_name}",
             child_argv=_remote_guest_argv(target, metadata, provider_meta=target.container),
             cwd=target.cwd,
+            policy_context=policy_context,
             base_env=merged_env or None,
             capabilities=VenueCapabilities(
                 allow_passive_probe=True,
@@ -185,11 +188,19 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         from agent_bridge.session_host.ssh_transport import MeshSshTransport
 
         remote_ssh = MeshSshTransport(target.host)
+        raw_shell = target.ssh_shell
+        login_shell = (
+            raw_shell.strip().lower()
+            if isinstance(raw_shell, str) and raw_shell.strip()
+            else "bash"
+        )
         return DriverRemoteVenueTransport(
             remote_ssh,
             venue_id=f"ssh:{target.host}",
             child_argv=_remote_guest_argv(target, metadata),
             cwd=target.cwd,
+            policy_context=policy_context,
+            login_shell=login_shell,
             base_env=merged_env or None,
             capabilities=VenueCapabilities(
                 allow_passive_probe=True,
@@ -201,5 +212,6 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         child_argv=_local_child_argv(target, metadata),
         venue_id="local",
         cwd=target.cwd,
+        policy_context=policy_context,
         base_env=merged_env or None,
     )

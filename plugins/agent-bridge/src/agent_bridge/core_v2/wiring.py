@@ -48,6 +48,7 @@ def create_core_v2_facade(
         cfg = facade._acp_driver_config_for(
             sid,
             initial_last_acked=initial_last_acked,
+            default_adopt=bool(actor is not None and actor.reattached_host),
         )
 
         def _on_transport_lost() -> None:

@@ -27,6 +27,8 @@ from .actor_types import (
     _QueuedPrompt,
     cancel_and_drain,
     close_driver_or_connected,
+    invoke_driver_interrupt,
+    invoke_driver_turn,
 )
 from .operations import (
     AsyncOperationCoordinator,
@@ -106,6 +108,7 @@ class SessionActor:
         self._detach_generation = 0
         self._active_detaches = 0
         self._confirmed_stopped = False
+        self._reattached_host = False
         self._closing = False
 
     @property
@@ -115,6 +118,10 @@ class SessionActor:
     @property
     def driver(self) -> SessionDriver | None:
         return self._driver
+
+    @property
+    def reattached_host(self) -> bool:
+        return self._reattached_host
 
     def has_pending_work(self) -> bool:
         """True when a turn is running, queued in memory, or mid-admission."""
@@ -146,10 +153,11 @@ class SessionActor:
             last_acked=last_acked,
         )
 
-    def _bind_connected(self, connected: ConnectedHost) -> None:
+    def _bind_connected(self, connected: ConnectedHost, *, reattached: bool = False) -> None:
         self._connected = connected
         self._registration = connected.registration
         self._launch_id = connected.registration.launch_id
+        self._reattached_host = reattached
         self._driver = self._driver_factory(connected)
         self._last_error = None
         self._state = SessionState.IDLE
@@ -158,6 +166,7 @@ class SessionActor:
     async def _close_local_connection(self) -> None:
         driver = self._driver
         connected = self._connected
+        self._reattached_host = False
         if driver is not None:
             self._last_acked = max(self._last_acked, driver.last_acked)
         driver_close = getattr(driver, "close", None) if driver is not None else None
@@ -237,7 +246,7 @@ class SessionActor:
             self._state = SessionState.RUNNING
             driver = self._driver
             try:
-                result = await driver.run_turn(item.prompt, dedup_key=item.dedup_key)
+                result = await invoke_driver_turn(driver, item)
                 self._last_acked = max(self._last_acked, driver.last_acked)
                 if not item.future.done():
                     item.future.set_result(result)
@@ -270,14 +279,7 @@ class SessionActor:
             self._reconnect_task = None
 
     async def ensure(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
-        """Ensure a live, connected SessionHost exists for this session.
-
-        Rediscovers any already-running Copilot Driver SessionHost on the target
-        via registration files before launching a new one. Concurrent or retried
-        calls sharing ``dedup_key`` converge on one execution; replaying an
-        already-succeeded key after a bridge restart reconciles the recorded
-        Host without blindly launching a duplicate.
-        """
+        """Ensure a live, connected SessionHost exists, rediscovering survivors first."""
         if self._closing:
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
         if self._stopping or self._active_detaches > 0:
@@ -396,7 +398,7 @@ class SessionActor:
                 if self._connected is not None:
                     await reconcile.connected.close()
                     return self.snapshot()
-                self._bind_connected(reconcile.connected)
+                self._bind_connected(reconcile.connected, reattached=True)
                 return self.snapshot()
             if reconcile.outcome is ReconcileOutcome.ABSENT:
                 self._state = SessionState.STOPPED
@@ -464,7 +466,7 @@ class SessionActor:
                         self._confirmed_stopped = False
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
             if reconcile.outcome is ReconcileOutcome.RECONNECTED and reconcile.connected is not None:
-                self._bind_connected(reconcile.connected)
+                self._bind_connected(reconcile.connected, reattached=True)
                 return self.snapshot()
             if reconcile.outcome is ReconcileOutcome.UNREACHABLE:
                 self._state = SessionState.DISCONNECTED
@@ -543,7 +545,7 @@ class SessionActor:
                 if attached.outcome is ReconcileOutcome.UNREACHABLE:
                     await self.on_disconnect(reason)
                 raise TransportUnavailableError(f"Launched SessionHost could not be attached: {reason}")
-            self._bind_connected(attached.connected)
+            self._bind_connected(attached.connected, reattached=False)
             return self.snapshot()
 
     async def submit(
@@ -553,6 +555,7 @@ class SessionActor:
         dedup_key: str | None = None,
         retry_failed: bool = False,
         cancelled_check: Callable[[], bool] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Submit a prompt to the session's FIFO queue, deduplicating matching keys."""
         if self._closing:
@@ -603,7 +606,7 @@ class SessionActor:
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             effective_seq = self._claim_key_admission_seq(seq, dedup_key)
             self._insert_queued(
-                _QueuedPrompt(effective_seq, prompt, dedup_key, fut, cancelled_check)
+                _QueuedPrompt(effective_seq, prompt, dedup_key, fut, cancelled_check, on_dispatch)
             )
             self._ensure_drain_running()
             return await fut
@@ -652,10 +655,7 @@ class SessionActor:
             self._queue = kept
         driver = self._driver
         if driver is not None and (self._state is SessionState.RUNNING or force):
-            if force and "force" in inspect.signature(driver.interrupt).parameters:
-                await driver.interrupt(force=True)  # type: ignore[call-arg]
-            else:
-                await driver.interrupt()
+            await invoke_driver_interrupt(driver, force=force)
 
     async def on_child_exit(self, exit_code: int) -> None:
         """Handle a reported Host child exit by closing the dead driver and transitioning STOPPED."""
@@ -716,6 +716,7 @@ class SessionActor:
                 if self._connected is not None:
                     await result.connected.close()
                     return
+                self._reattached_host = True
                 driver = self._driver_factory(result.connected)
                 connect_fn = getattr(driver, "connect", None)
                 if callable(connect_fn):
@@ -725,12 +726,15 @@ class SessionActor:
                         else:
                             await connect_fn()
                     except Exception as exc:
+                        self._reattached_host = False
                         self._last_error = f"adopt-failed:{exc}"
                         await close_driver_or_connected(driver, result.connected)
                         backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
                         await self._sleep_fn(backoff)
                         continue
                 if self._reconnect_aborted(gen) or self._connected is not None:
+                    if self._connected is None:
+                        self._reattached_host = False
                     await close_driver_or_connected(driver, result.connected)
                     return
                 self._connected = result.connected
@@ -760,12 +764,7 @@ class SessionActor:
                 item.future.set_exception(exc)
 
     async def stop(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
-        """Idempotently stop the SessionHost and transition to ``STOPPED``.
-
-        If the remote transport is unavailable while stopping, Host identity is
-        retained and ``TransportUnavailableError`` is raised so a subsequent
-        call (or keyed retry with ``retry_failed=True``) can finish stopping it.
-        """
+        """Idempotently stop the SessionHost and transition to ``STOPPED``."""
         if self._closing:
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
 
@@ -825,13 +824,8 @@ class SessionActor:
 
         return await self._stop_impl()
 
-    async def detach(self, *, cancel_turn: bool = False) -> SessionSnapshot:
-        """Detach locally and transition to ``STOPPED`` without reaping the Host.
-
-        Increments ``_detach_generation`` rather than ``_stop_generation`` so an
-        in-flight ``ensure()`` closes only its local connection without calling
-        ``stop_host()``. The actor remains reusable for later resume/reattach.
-        """
+    async def detach(self, *, cancel_turn: bool = False, force_cancel: bool = False) -> SessionSnapshot:
+        """Detach locally and transition to ``STOPPED`` without reaping the Host."""
         if self._closing:
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
         self._active_detaches += 1
@@ -839,9 +833,12 @@ class SessionActor:
         try:
             async with self._stop_lock:
                 await self._cancel_reconnect_task()
-                if cancel_turn and self._driver is not None and self._state is SessionState.RUNNING:
+                force = bool(force_cancel or self._reattached_host)
+                if cancel_turn and self._driver is not None and (
+                    self._state is SessionState.RUNNING or force
+                ):
                     with contextlib.suppress(Exception):
-                        await self._driver.interrupt()
+                        await invoke_driver_interrupt(self._driver, force=force)
                 if self._drain_task is not None and not self._drain_task.done():
                     self._drain_task.cancel()
                     await asyncio.gather(self._drain_task, return_exceptions=True)

@@ -189,6 +189,30 @@ class _FacadeOpsMixin:
             return ["background"]
         return []
 
+    async def _adopt_if_reattached(
+        self,
+        session_id: str,
+        actor: SessionActor,
+        *,
+        acp_session_id: str | None,
+    ) -> bool:
+        """Adopt a surviving reattached Host without issuing ``session/load``."""
+        facade = cast("CoreV2SessionFacade", self)
+        if not actor.reattached_host:
+            return False
+        facade._adopted_hosts.add(session_id)
+        if actor.driver is not None:
+            with contextlib.suppress(Exception):
+                await facade._connect_driver_if_supported(
+                    actor,
+                    adopt=bool(acp_session_id),
+                )
+            client = getattr(actor.driver, "acp_client", None)
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    client.adopted_hosted_turn = True
+        return True
+
     async def _is_adopted_turn_live(self, session_id: str, actor: SessionActor) -> bool:
         """Bounded Host inspection for a reattached Host that may still run an adopted turn.
 
@@ -451,12 +475,22 @@ class _FacadeOpsMixin:
                 cwd=fresh.cwd,
                 use_core_v2=True,
                 metadata=succ_meta,
+                replace_session_id=sid,
             )
             succ_id = str(successor.session_id)
             facade._registry.merge_metadata(sid, {"successor_session_id": succ_id})
+            db = facade._legacy_db()
+            if db is not None and callable(getattr(db, "link_succession", None)):
+                facade._ensure_db_session_row(db, facade._registry.get(sid), sid)
+                facade._ensure_db_session_row(db, facade._registry.get(succ_id), succ_id)
+                with contextlib.suppress(Exception):
+                    db.link_succession(sid, succ_id, time.time())
             handoff_data = {
                 "predecessor_session_id": sid,
+                "predecessor_id": sid,
                 "successor_session_id": succ_id,
+                "successor_id": succ_id,
+                "rolled_to": succ_id,
                 "reason": reason or "manual",
                 "handoff_token": handoff_token,
             }
@@ -488,7 +522,9 @@ class _FacadeOpsMixin:
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
-        reattached = 0
+        budget = max(0.0, float(remote_recovery_timeout))
+        deadline = time.monotonic() + budget
+        eligible = []
         for record in facade._registry.list_all():
             sid = record.session_id
             facade._restore_progress_from_events(sid)
@@ -505,30 +541,59 @@ class _FacadeOpsMixin:
                 )
             if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
                 continue
-            actor = await facade._ensure_actor_for_record(record)
-            snap = await actor.try_reattach(passive=True)
-            if snap is not None:
+            eligible.append(record)
+
+        async def _reattach_one(record: Any) -> bool:
+            sid = record.session_id
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                actor = await facade._ensure_actor_for_record(record)
+                snap = await asyncio.wait_for(
+                    actor.try_reattach(passive=True),
+                    timeout=remaining,
+                )
+                if snap is None:
+                    return False
                 facade._adopted_hosts.add(sid)
                 acp_sid: str | None = None
-                with contextlib.suppress(Exception):
-                    acp_sid = await facade._connect_driver_if_supported(
-                        actor,
-                        adopt=bool(record.acp_session_id),
-                    )
+                rem_connect = deadline - time.monotonic()
+                if rem_connect > 0.0:
+                    with contextlib.suppress(Exception):
+                        acp_sid = await asyncio.wait_for(
+                            facade._connect_driver_if_supported(
+                                actor,
+                                adopt=bool(record.acp_session_id),
+                            ),
+                            timeout=rem_connect,
+                        )
                 driver = actor.driver
                 client = getattr(driver, "acp_client", None) if driver is not None else None
                 if client is not None:
                     with contextlib.suppress(Exception):
                         client.adopted_hosted_turn = True
                 facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
-                reattached += 1
                 facade._schedule_pending_drain(sid)
+                return True
+            except Exception as exc:
+                log.debug("v2 reattach failed for %s: %s", sid, exc)
+                return False
+
+        reattached = 0
+        if budget > 0.0 and eligible:
+            outcomes = await asyncio.gather(
+                *(_reattach_one(rec) for rec in eligible),
+                return_exceptions=True,
+            )
+            reattached += sum(1 for item in outcomes if item is True)
+
         legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)
         if callable(legacy_reattach):
             params = inspect.signature(legacy_reattach).parameters
             fwd: dict[str, Any] = {}
             if "remote_recovery_timeout" in params:
-                fwd["remote_recovery_timeout"] = remote_recovery_timeout
+                fwd["remote_recovery_timeout"] = max(0.0, deadline - time.monotonic())
             if "claim_hosts" in params:
                 fwd["claim_hosts"] = claim_hosts
             if "recover_cold" in params:
@@ -563,9 +628,32 @@ class _FacadeOpsMixin:
             actor = facade._engine.get_actor(record.session_id)
             if (
                 (actor is not None and actor.snapshot().state is SessionState.RUNNING)
+                or (actor is None and record.state is SessionState.RUNNING)
                 or facade._has_active_turn_task(record.session_id)
+                or record.session_id in facade._adopted_hosts
             ):
                 running.append(record.session_id)
+        return running
+
+    async def _v2_running_session_ids_async(
+        self,
+        *,
+        exclude_session_id: str | None = None,
+    ) -> list[str]:
+        facade = cast("CoreV2SessionFacade", self)
+        running: list[str] = []
+        for record in facade._registry.list_all():
+            sid = record.session_id
+            if sid == exclude_session_id:
+                continue
+            actor = facade._engine.get_actor(sid)
+            if (
+                (actor is not None and actor.snapshot().state is SessionState.RUNNING)
+                or (actor is None and record.state is SessionState.RUNNING)
+                or facade._has_active_turn_task(sid)
+                or (actor is not None and await facade._is_adopted_turn_live(sid, actor))
+            ):
+                running.append(sid)
         return running
 
     async def drain(
@@ -593,16 +681,27 @@ class _FacadeOpsMixin:
 
         v2_preserved: list[str] = []
         if cancel_mode:
-            for sid in facade._v2_running_session_ids(exclude_session_id=exclude_session_id):
+            for sid in await facade._v2_running_session_ids_async(
+                exclude_session_id=exclude_session_id
+            ):
                 actor = facade._engine.get_actor(sid)
                 if actor is not None:
+                    driver = actor.driver
+                    client = getattr(driver, "acp_client", None) if driver is not None else None
+                    force_adopted = (
+                        sid in facade._adopted_hosts
+                        or bool(getattr(client, "adopted_hosted_turn", False))
+                        or actor.reattached_host
+                    )
                     try:
-                        await actor.interrupt()
+                        await actor.interrupt(force=force_adopted)
                     except Exception as exc:
                         if v2_error is None:
                             v2_error = exc
         else:
-            v2_preserved = facade._v2_running_session_ids(exclude_session_id=exclude_session_id)
+            v2_preserved = await facade._v2_running_session_ids_async(
+                exclude_session_id=exclude_session_id
+            )
 
         legacy_drain = getattr(facade._legacy, "drain", None)
         if callable(legacy_drain):
@@ -623,7 +722,7 @@ class _FacadeOpsMixin:
         sleep_step = max(0.01, min(float(poll), 0.25))
         while time.monotonic() < deadline:
             v2_busy_now = (
-                facade._v2_running_session_ids(exclude_session_id=exclude_session_id)
+                await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id)
                 if cancel_mode
                 else []
             )
@@ -632,7 +731,7 @@ class _FacadeOpsMixin:
             await asyncio.sleep(sleep_step)
 
         v2_still_busy = (
-            facade._v2_running_session_ids(exclude_session_id=exclude_session_id)
+            await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id)
             if cancel_mode
             else []
         )
@@ -653,6 +752,123 @@ class _FacadeOpsMixin:
         if v2_error is not None:
             raise v2_error
         return legacy_result
+
+    def has_v2_sessions(self) -> bool:
+        """True when any ``core_v2``-owned session exists or is mid-start/mid-admission."""
+        facade = cast("CoreV2SessionFacade", self)
+        return (
+            bool(facade._registry.list_all())
+            or facade._active_v2_starts > 0
+            or facade._active_v2_admissions > 0
+        )
+
+    def busy_sessions(self) -> list[str]:
+        """Union of legacy and ``core_v2`` busy session IDs."""
+        facade = cast("CoreV2SessionFacade", self)
+        legacy_fn = getattr(facade._legacy, "busy_sessions", None)
+        busy: set[str] = set(legacy_fn() if callable(legacy_fn) else ())
+        for record in facade._registry.list_all():
+            sid = record.session_id
+            actor = facade._engine.get_actor(sid)
+            if (
+                (actor is not None and actor.snapshot().state is SessionState.RUNNING)
+                or (actor is None and record.state is SessionState.RUNNING)
+                or facade._has_active_turn_task(sid)
+                or sid in facade._adopted_hosts
+                or bool(facade._active_background_tasks(actor))
+                or (
+                    record.venue_id != "local"
+                    and (
+                        actor is not None
+                        and actor.driver is not None
+                        and actor.snapshot().state is not SessionState.IDLE
+                    )
+                )
+            ):
+                busy.add(sid)
+        return sorted(busy)
+
+    @property
+    def live_host_count(self) -> int:
+        """Count of live legacy plus ``core_v2`` Session Hosts."""
+        facade = cast("CoreV2SessionFacade", self)
+        legacy_count = int(getattr(facade._legacy, "live_host_count", 0))
+        v2_count = 0
+        for record in facade._registry.list_all():
+            actor = facade._engine.get_actor(record.session_id)
+            if (
+                (actor is not None and actor.driver is not None)
+                or record.state in (SessionState.IDLE, SessionState.RUNNING, SessionState.DISCONNECTED)
+                or (record.state is SessionState.STOPPED and record.background_recovery_enabled)
+            ):
+                v2_count += 1
+        return legacy_count + v2_count
+
+    async def _check_hosting_policy(
+        self,
+        target_or_record: Any,
+        *,
+        operation: str,
+    ) -> None:
+        """Enforce installation-qualified ``hosting_policy`` for v2 launches and resumes."""
+        from agent_bridge.hosting_policy import require_target_hosting
+        from agent_bridge.transport import SpawnTarget
+
+        if isinstance(target_or_record, SpawnTarget):
+            target = target_or_record
+        else:
+            target = deserialize_spawn_target(
+                target_or_record.metadata.get("target"),
+                target_or_record.cwd,
+            )
+        await require_target_hosting(target, operation=operation)
+
+    def _find_active_ws_conflict(
+        self,
+        ws_key: tuple[str, ...],
+        *,
+        include_legacy: bool = True,
+    ) -> tuple[str, Any, str | None, bool] | None:
+        """Find any active v2 (reserved or registered) or legacy occupant of ``ws_key``."""
+        from agent_bridge.session_manager import _ACTIVE_STATES, _workspace_key
+
+        from .session_view import STATE_TO_STATUS
+
+        facade = cast("CoreV2SessionFacade", self)
+        reserved_sid = facade._reserved_ws_keys.get(ws_key)
+        if reserved_sid is not None:
+            return (reserved_sid, None, None, True)
+        for rec in facade._registry.list_all():
+            meta = rec.metadata
+            raw_agent = meta.get("agent_name")
+            rec_agent = str(raw_agent) if isinstance(raw_agent, str) and raw_agent else None
+            raw_caller = meta.get("caller_id")
+            rec_caller = str(raw_caller) if isinstance(raw_caller, str) and raw_caller else None
+            rec_target = deserialize_spawn_target(meta.get("target"), rec.cwd)
+            if _workspace_key(rec_agent, rec_target, rec_caller) == ws_key:
+                return (rec.session_id, STATE_TO_STATUS[rec.state], rec.acp_session_id, False)
+        if include_legacy:
+            for sess in facade._legacy.list_sessions():
+                if getattr(sess, "status", None) not in _ACTIVE_STATES:
+                    continue
+                s_target = getattr(sess, "target", None)
+                if s_target is None:
+                    continue
+                if (
+                    _workspace_key(
+                        getattr(sess, "agent_name", None),
+                        s_target,
+                        getattr(sess, "caller_id", None),
+                    )
+                    == ws_key
+                ):
+                    return (
+                        str(sess.session_id),
+                        sess.status,
+                        getattr(sess, "acp_session_id", None),
+                        False,
+                    )
+        return None
 
     async def shutdown_core_v2(self) -> None:
         """Final non-destructive teardown of the ``core_v2`` engine, transports, and registry."""

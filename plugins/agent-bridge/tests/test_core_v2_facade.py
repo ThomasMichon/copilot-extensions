@@ -737,9 +737,11 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     )
 
     # Positional SpawnTarget + structured options are forwarded and serialized cleanly (Thread 9).
+    ws_project = str(tmp_path / "ws-project")
+    (tmp_path / "ws-project").mkdir()
     target = SpawnTarget(
         type="local",
-        cwd="/ws/project",
+        cwd=ws_project,
         explicit_cwd=True,
         worktree_id="wt-1",
         project="demo",
@@ -758,7 +760,7 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     )
     assert v2_view.engine_kind == "core_v2"
     assert v2_view.status is SessionStatus.IDLE
-    assert v2_view.target.cwd == "/ws/project"
+    assert v2_view.target.cwd == ws_project
     assert v2_view.target.worktree_id == "wt-1"
     assert captured_meta["v2-1"]["mcp_servers"] == [{"type": "stdio", "name": "m1", "command": "mcp"}]
     assert captured_meta["v2-1"]["env_overrides"] == {"FOO": "bar"}
@@ -773,7 +775,7 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     assert start_resp.session_id == "v2-1"
     info = _session_info(v2_view, None)
     assert info.session_id == "v2-1"
-    assert info.target_dir == "/ws/project"
+    assert info.target_dir == ws_project
     assert info.worktree_id == "wt-1"
     assert info.agent_name == "demo-agent"
 
@@ -783,7 +785,7 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
         assert (reg_db.stat().st_mode & 0o077) == 0
 
     with pytest.raises(ValueError, match="already owned by legacy"):
-        await facade1.start_session(session_id="legacy-pre")
+        await facade1.start_session(session_id="legacy-pre", cwd=ws_project)
 
     ids = {s.session_id for s in facade1.list_sessions()}
     assert ids == {"v2-1", "legacy-pre"}
@@ -836,7 +838,7 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
 
     # Persisted CoreV2SessionView serializes cleanly even before reattach.
     restarted_view = facade2.get_session("v2-1")
-    assert _session_info(restarted_view, None).target_dir == "/ws/project"
+    assert _session_info(restarted_view, None).target_dir == ws_project
 
     # New session after rollback routes to legacy_manager.
     post_rollback = await facade2.start_session(session_id="legacy-post")
@@ -902,7 +904,11 @@ async def test_facade_create_key_dedup_without_session_id_and_conflict_rejection
     facade._engine._driver_factory = lambda c: _StubDriver(c)
 
     try:
-        t1 = SpawnTarget(type="local", cwd="/ws/a")
+        ws_a = tmp_path / "ws-a"
+        ws_b = tmp_path / "ws-diff"
+        ws_a.mkdir()
+        ws_b.mkdir()
+        t1 = SpawnTarget(type="local", cwd=str(ws_a))
         v1 = await facade.start_session(t1, agent_name="a1", dedup_key="create-k1")
         v2 = await facade.start_session(t1, agent_name="a1", dedup_key="create-k1")
         assert v1.session_id == v2.session_id
@@ -911,7 +917,7 @@ async def test_facade_create_key_dedup_without_session_id_and_conflict_rejection
         # Conflicting create payload for same dedup_key raises OperationConflictError.
         with pytest.raises(OperationConflictError):
             await facade.start_session(
-                SpawnTarget(type="local", cwd="/ws/different"),
+                SpawnTarget(type="local", cwd=str(ws_b)),
                 agent_name="a1",
                 dedup_key="create-k1",
             )
@@ -952,7 +958,7 @@ async def test_facade_native_binding_no_resume_exact_stop_and_durable_pending_qu
         enabled=True,
     )
 
-    await facade1.start_session(session_id="v2-q", cwd="/ws")
+    await facade1.start_session(session_id="v2-q", cwd=str(tmp_path))
 
     # Native-session binding enforced before sending (Thread 10).
     with pytest.raises(ValueError, match="expected_native_mismatch"):
@@ -1121,7 +1127,7 @@ async def test_drain_runs_legacy_even_when_v2_interrupt_raises(tmp_path: Path) -
         enabled=True,
     )
     try:
-        await facade.start_session(session_id="v2-err", cwd="/ws")
+        await facade.start_session(session_id="v2-err", cwd=str(tmp_path))
         await facade.submit_prompt("v2-err", "running")
         await drivers[0].in_turn.wait()
 

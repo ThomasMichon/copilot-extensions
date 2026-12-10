@@ -63,13 +63,17 @@ class _FacadePromptsMixin:
             "session_state_changed",
             {"status": SessionStatus.RUNNING.value, "turn_index": turn_index},
         )
-        handle.dispatched = True
-        facade._registry.update_turn_status(session_id, turn_index, "dispatched")
+
+        def _on_dispatch() -> None:
+            handle.dispatched = True
+            facade._registry.update_turn_status(session_id, turn_index, "dispatched")
+
         try:
             result = await actor.submit(
                 prompt,
                 dedup_key=dedup_key,
                 cancelled_check=_is_interrupted,
+                on_dispatch=_on_dispatch,
             )
         except Exception as exc:
             facade._registry.update_turn_status(session_id, turn_index, "failed")
@@ -170,6 +174,11 @@ class _FacadePromptsMixin:
                             try:
                                 snap = await actor.ensure()
                                 facade._sync_record(snap)
+                                await facade._adopt_if_reattached(
+                                    session_id,
+                                    actor,
+                                    acp_session_id=record.acp_session_id,
+                                )
                             except Exception as exc:
                                 log.debug("Pending drain deferred for %s: %s", session_id, exc)
                                 next_delay = min(max(delay * 2.0, 0.25), 5.0)
@@ -416,8 +425,18 @@ class _FacadePromptsMixin:
                         f"{SessionNotRunningError.code}: Session {sid} has no running client"
                     )
                 if snap.state is SessionState.STOPPED:
+                    await facade._check_hosting_policy(fresh, operation="resume")
                     snap = await actor.ensure()
                     facade._sync_record(snap, background_recovery_enabled=True)
+                    await facade._adopt_if_reattached(
+                        sid,
+                        actor,
+                        acp_session_id=fresh.acp_session_id,
+                    )
+                    if await facade._is_adopted_turn_live(sid, actor):
+                        from agent_bridge.adopted_turn import AdoptedTurnBusyError
+
+                        raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
 
                 return await facade._admit_turn_locked(
                     sid,
@@ -506,8 +525,29 @@ class _FacadePromptsMixin:
                         f"{SessionNotRunningError.code}: Session {sid} has no running client"
                     )
                 if snap.state is SessionState.STOPPED:
+                    await facade._check_hosting_policy(fresh, operation="resume")
                     snap = await actor.ensure()
                     facade._sync_record(snap, background_recovery_enabled=True)
+                    await facade._adopt_if_reattached(
+                        sid,
+                        actor,
+                        acp_session_id=fresh.acp_session_id,
+                    )
+                    if await facade._is_adopted_turn_live(sid, actor):
+                        qid, pos = facade._registry.enqueue_pending_prompt(
+                            sid,
+                            prompt,
+                            caller_id=caller_id,
+                            dedup_key=dedup_key,
+                        )
+                        facade._schedule_pending_drain(sid, delay=0.25)
+                        return {
+                            "queued": True,
+                            "queue_id": qid,
+                            "position": pos,
+                            "status": SessionStatus.RUNNING.value,
+                            "session_id": sid,
+                        }
                 # Recheck drain gate right before allocation after any await above.
                 if facade._is_draining():
                     qid, pos = facade._registry.enqueue_pending_prompt(
