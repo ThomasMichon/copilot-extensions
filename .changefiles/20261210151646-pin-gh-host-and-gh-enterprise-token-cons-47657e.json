@@ -1,0 +1,9 @@
+{
+  "comment": "Pin GH_HOST and GH_ENTERPRISE_TOKEN consistently across all GitHubProvider, observation, review-gate, and bar-snapshot gh calls",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
