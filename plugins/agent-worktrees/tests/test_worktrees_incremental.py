@@ -1248,4 +1248,32 @@ def test_repeated_symlink_alias_mutations_avoid_fleet_realpath_scans(
     assert producer.publish_active_project(rt, allow_incremental=True) == 10
     assert calls["classified"] == ["wt-02"]
     assert rt.last_publish_was_incremental("demo") is True
+
+    # Retarget the symlink from wt-02 to wt-05: a full publication invalidates the
+    # alias cache off state_lock so the next mutation routes to wt-05 with at most
+    # 1 realpath() call (never a fleet scan), and repeats stay cached at 0 calls.
+    single_alias = tmp_path / "active-alias"
+    single_alias.symlink_to(wt_root / "wt-02", target_is_directory=True)
+    retarget_file = str(single_alias / "src" / "app.py")
+    realpath_calls.clear()
+    rt.invalidate_targets([retarget_file], fallback_cwd=str(single_alias))
+    assert len(realpath_calls) == 1
+    assert rt.take_changed_projects(resolver) == {"demo"}
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert calls["classified"] == ["wt-02"]
+
+    single_alias.unlink()
+    single_alias.symlink_to(wt_root / "wt-05", target_is_directory=True)
+    assert producer.publish_active_project(rt, allow_incremental=False) == 10
+
+    realpath_calls.clear()
+    for _ in range(3):
+        rt.invalidate_targets([retarget_file], fallback_cwd=str(single_alias))
+    assert len(realpath_calls) == 1
+    assert rt.take_changed_projects(resolver) == {"demo"}
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert calls["classified"] == ["wt-05"]
+    assert rt.last_publish_was_incremental("demo") is True
     rt.shutdown()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
@@ -254,14 +255,22 @@ class SnapshotRootIndex:
     """Cached lexical + canonical worktree-root index refreshed off ``state_lock``."""
 
     _ALIAS_CACHE_LIMIT = 512
+    _DEFAULT_ALIAS_TTL_S = 30.0
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        alias_ttl: float = _DEFAULT_ALIAS_TTL_S,
+    ) -> None:
+        self._clock = clock
+        self._alias_ttl = max(0.0, float(alias_ttl))
         self._lock = threading.Lock()
         self._project_paths: dict[str, tuple[str, ...]] = {}
         self._root_real_cache: dict[str, str] = {}
         self._norm_roots: tuple[tuple[str, str], ...] = ()
         self._real_roots: tuple[tuple[str, str], ...] = ()
-        self._alias_cache: dict[str, str | None] = {}
+        self._alias_cache: dict[str, tuple[str | None, float]] = {}
 
     def _rebuild_locked(self) -> None:
         norm_roots: list[tuple[str, str]] = []
@@ -288,16 +297,21 @@ class SnapshotRootIndex:
         self._real_roots = tuple(real_roots)
         self._alias_cache.clear()
 
-    def set_project(self, project: str, record_heads: dict[str, dict[str, Any]]) -> None:
+    def set_project(
+        self, project: str, record_heads: dict[str, dict[str, Any]],
+        *, refresh_canonical: bool = False,
+    ) -> None:
         raw_paths = tuple(
             str(h["workspace"]) for h in record_heads.values() if h.get("workspace")
         )
         with self._lock:
-            if self._project_paths.get(project) == raw_paths:
+            if not refresh_canonical and self._project_paths.get(project) == raw_paths:
                 return
-            missing = [p for p in raw_paths if p not in self._root_real_cache]
+            to_resolve = list(raw_paths) if refresh_canonical else [
+                p for p in raw_paths if p not in self._root_real_cache
+            ]
         resolved: dict[str, str] = {}
-        for raw in missing:
+        for raw in to_resolve:
             try:
                 r_norm = os.path.normcase(os.path.realpath(raw)).rstrip("/\\")
             except OSError:
@@ -305,7 +319,14 @@ class SnapshotRootIndex:
             if r_norm:
                 resolved[raw] = r_norm
         with self._lock:
-            self._root_real_cache.update(resolved)
+            if refresh_canonical:
+                for raw in raw_paths:
+                    if raw in resolved:
+                        self._root_real_cache[raw] = resolved[raw]
+                    else:
+                        self._root_real_cache.pop(raw, None)
+            else:
+                self._root_real_cache.update(resolved)
             self._project_paths[project] = raw_paths
             self._rebuild_locked()
 
@@ -339,6 +360,7 @@ class SnapshotRootIndex:
             real_roots = self._real_roots
         if not norm_roots:
             return (), False
+        now = self._clock()
         matched: list[str] = []
         matched_seen: set[str] = set()
         all_matched = True
@@ -351,30 +373,30 @@ class SnapshotRootIndex:
             norm = os.path.normcase(os.path.normpath(candidate)).rstrip("/\\")
             hit = self._prefix_match(norm, norm_roots)
             if hit is None and real_roots:
+                cached_entry: tuple[str | None, float] | None = None
                 with self._lock:
-                    cached = self._alias_cache.get(norm, _MISSING) if self._norm_roots is norm_roots else _MISSING
-                if cached is not _MISSING:
-                    hit = cached
+                    if self._norm_roots is norm_roots:
+                        cached_entry = self._alias_cache.get(norm)
+                if cached_entry is not None and now < cached_entry[1]:
+                    hit = cached_entry[0]
                 else:
                     try:
                         cand_real = os.path.normcase(os.path.realpath(candidate)).rstrip("/\\")
                     except OSError:
                         cand_real = ""
                     hit = self._prefix_match(cand_real, real_roots) if cand_real else None
-                    with self._lock:
-                        if self._norm_roots is norm_roots:
-                            if len(self._alias_cache) >= self._ALIAS_CACHE_LIMIT:
-                                self._alias_cache.clear()
-                            self._alias_cache[norm] = hit
+                    if self._alias_ttl > 0:
+                        with self._lock:
+                            if self._norm_roots is norm_roots:
+                                if len(self._alias_cache) >= self._ALIAS_CACHE_LIMIT:
+                                    self._alias_cache.clear()
+                                self._alias_cache[norm] = (hit, now + self._alias_ttl)
             if hit is None:
                 all_matched = False
             elif hit not in matched_seen:
                 matched_seen.add(hit)
                 matched.append(hit)
         return tuple(matched), (any_path and all_matched)
-
-
-_MISSING: Any = object()
 
 
 def settle_unready_tokens(

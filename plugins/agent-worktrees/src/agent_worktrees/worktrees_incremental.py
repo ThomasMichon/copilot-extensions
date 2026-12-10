@@ -231,9 +231,9 @@ class IncrementalPublicationState:
             snap = self._snapshots.get(project)
             return str(h["workspace"]) if snap and (h := snap.record_heads.get(worktree_id)) and h.get("workspace") else None
 
-    def put(self, project: str, snapshot: ProjectPublishSnapshot) -> None:
+    def put(self, project: str, snapshot: ProjectPublishSnapshot, *, full: bool = False) -> None:
         with self._lock: self._snapshots[project] = snapshot
-        self.root_index.set_project(project, snapshot.record_heads)
+        self.root_index.set_project(project, snapshot.record_heads, refresh_canonical=full)
 
     def discard(self, project: str) -> None:
         with self._lock: self._snapshots.pop(project, None); self._targets.pop(project, None)
