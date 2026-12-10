@@ -55,7 +55,7 @@ def check(path: Path) -> None:
 
 
 def _require_running_harness(record: WorktreeRecord, holder_pid: int | None) -> None:
-    from . import launch_seed_state, locks, procs, reclaim, sessions, tracking
+    from . import launch_seed_state, locks, paired_allocation_location, procs, reclaim, sessions, tracking
 
     current = tracking.load_record(record.yaml_path)
     if any(getattr(current, field) != getattr(record, field) for field in (
@@ -64,7 +64,8 @@ def _require_running_harness(record: WorktreeRecord, holder_pid: int | None) -> 
         raise LaunchAdmissionBusy("Harness allocation changed during recovery admission")
     head = current.resolved_head_session
     if (
-        not holder_pid or not current.creation_nonce or current.kind != "session"
+        not holder_pid or not current.creation_nonce
+        or current.kind not in paired_allocation_location.PAIRABLE_KINDS
         or current.status != "active" or current.pair_role == "knowledge"
         or not head or current.pending_seed or current.pending_handoffs
         or launch_seed_state.peek(record.yaml_path, read_only=True) is not None
