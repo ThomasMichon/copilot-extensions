@@ -24,6 +24,7 @@ for _entry in (str(_TOOLS_DIR), str(_VERSIONED_RUNTIME_DIR)):
         sys.path.insert(0, _entry)
 
 import prepare_runtime_source as preparation
+from source_preparation_process import procutil_module
 import versioned_runtime_publication as runtime_publication
 
 MANIFEST_NAME = "promoted-footprint.json"
@@ -344,14 +345,31 @@ def write_owner_marker(output: Path) -> Path:
     return marker
 
 
+def check_trusted_directory(path: Path) -> None:
+    """Verify ``path`` is user-owned and not writable by other users."""
+    ordinary(path)
+    try:
+        procutil_module("python_cache_permissions").check(path)
+    except OSError as error:
+        raise LocalPromotionError(
+            f"Promoted-footprint directory failed ownership/permission check ({path}): {error}"
+        ) from error
+
+
 def assert_safe_replace_target(output: Path) -> None:
-    """Refuse to overwrite a non-empty directory that is not owned by local promotion."""
+    """Refuse to overwrite or reuse untrusted or unrelated directories."""
     if not os.path.lexists(output):
         return
     ordinary(output)
     info = output.lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise LocalPromotionError(f"--output exists and is not a directory: {output}")
+    check_trusted_directory(output)
+    generations_root = output / GENERATIONS_DIR
+    if os.path.lexists(generations_root):
+        if not generations_root.is_dir() or generations_root.is_symlink():
+            raise LocalPromotionError(f"Generations path is not an ordinary directory: {generations_root}")
+        check_trusted_directory(generations_root)
     entries = list(output.iterdir())
     if not entries:
         return

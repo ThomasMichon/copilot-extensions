@@ -743,6 +743,27 @@ def test_promote_local_refuses_unsafe_targets_and_invalid_inputs(
         producer.promote_local(repo, unrelated, commit=dev_commit, uv="/fake/uv")
     assert (unrelated / "important.txt").is_file()
 
+    # Group/world-writable pre-existing --output and generations/ are refused before reuse or publish.
+    if sys.platform != "win32":
+        writable_out = tmp_path / "writable-out"
+        writable_out.mkdir()
+        writable_out.chmod(0o777)
+        try:
+            with pytest.raises(producer.LocalPromotionError, match="ownership/permission"):
+                producer.promote_local(repo, writable_out, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+        finally:
+            writable_out.chmod(0o700)
+
+        trusted_out = tmp_path / "trusted-then-writable-gen"
+        producer.promote_local(repo, trusted_out, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+        gen_dir = trusted_out / "generations"
+        gen_dir.chmod(0o777)
+        try:
+            with pytest.raises(producer.LocalPromotionError, match="ownership/permission"):
+                producer.promote_local(repo, trusted_out, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+        finally:
+            gen_dir.chmod(0o700)
+
     # Symlink output
     real_dir = tmp_path / "real-dir"
     real_dir.mkdir()

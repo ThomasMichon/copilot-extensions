@@ -682,9 +682,11 @@ def promote_local(
             _fs.ordinary(generations_root)
             created_generations = not os.path.lexists(generations_root)
             if created_generations:
-                generations_root.mkdir(mode=0o700)
+                procutil_module("_daemon_instance_owner").mkdir_private(generations_root)
             elif not generations_root.is_dir():
                 raise LocalPromotionError(f"Generations path is not a directory: {generations_root}")
+            else:
+                _fs.check_trusted_directory(generations_root)
 
             generation_path = generations_root / gen_id
             _rename_directory(staged, generation_path, deadline=effective_deadline)
