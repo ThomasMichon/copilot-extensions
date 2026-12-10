@@ -396,14 +396,28 @@ class AsyncOperationCoordinator:
     def __init__(self, store: OperationStore) -> None:
         self._store = store
         self._in_flight: dict[tuple[str, str], asyncio.Task[OperationRecord]] = {}
-        self._register_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._register_locks: dict[tuple[str, str], list[Any]] = {}
+        self._registrations: set[asyncio.Task[Any]] = set()
 
-    def _get_register_lock(self, key: tuple[str, str]) -> asyncio.Lock:
-        lock = self._register_locks.get(key)
-        if lock is None:
+    def _borrow_register_lock(self, key: tuple[str, str]) -> asyncio.Lock:
+        entry = self._register_locks.get(key)
+        if entry is None:
             lock = asyncio.Lock()
-            self._register_locks[key] = lock
-        return lock
+            self._register_locks[key] = [lock, 1]
+            return lock
+        entry[1] = int(entry[1]) + 1
+        lock_obj: asyncio.Lock = entry[0]
+        return lock_obj
+
+    def _release_register_lock(self, key: tuple[str, str]) -> None:
+        entry = self._register_locks.get(key)
+        if entry is None:
+            return
+        remaining = int(entry[1]) - 1
+        if remaining <= 0:
+            self._register_locks.pop(key, None)
+        else:
+            entry[1] = remaining
 
     async def run(
         self,
@@ -417,64 +431,80 @@ class AsyncOperationCoordinator:
     ) -> ExecuteResult:
         """Acquire or converge on ``(scope, dedup_key)`` and run ``fn`` if won."""
         key = (scope, dedup_key)
-        task_to_await: asyncio.Task[OperationRecord] | None = None
-        executed = False
 
-        async with self._get_register_lock(key):
-            acq = await asyncio.to_thread(
-                self._store.acquire,
-                scope=scope,
-                dedup_key=dedup_key,
-                kind=kind,
-                payload=payload,
-                retry_failed=retry_failed,
-            )
-            if not acq.acquired:
-                existing_task = self._in_flight.get(key)
-                if existing_task is not None and acq.record.status is OperationStatus.PENDING:
-                    task_to_await = existing_task
-                else:
-                    return ExecuteResult(executed=False, record=acq.record)
-            else:
-                executed = True
-
-                async def _execute() -> OperationRecord:
-                    try:
-                        result = await fn()
-                    except Exception as exc:
-                        return await asyncio.to_thread(
-                            self._store.fail,
-                            scope=scope,
-                            dedup_key=dedup_key,
-                            error=f"{type(exc).__name__}: {exc}",
-                        )
-                    return await asyncio.to_thread(
-                        self._store.complete,
+        async def _acquire_and_register() -> tuple[bool, asyncio.Task[OperationRecord] | None, OperationRecord]:
+            lock = self._borrow_register_lock(key)
+            try:
+                async with lock:
+                    acq = await asyncio.to_thread(
+                        self._store.acquire,
                         scope=scope,
                         dedup_key=dedup_key,
-                        result=result,
+                        kind=kind,
+                        payload=payload,
+                        retry_failed=retry_failed,
                     )
+                    if not acq.acquired:
+                        existing_task = self._in_flight.get(key)
+                        if existing_task is not None and acq.record.status is OperationStatus.PENDING:
+                            return False, existing_task, acq.record
+                        return False, None, acq.record
 
-                def _cleanup(_done: asyncio.Task[OperationRecord], k: tuple[str, str] = key) -> None:
-                    self._in_flight.pop(k, None)
-                    lock = self._register_locks.get(k)
-                    if lock is not None and not lock.locked():
-                        self._register_locks.pop(k, None)
+                    async def _execute() -> OperationRecord:
+                        try:
+                            result = await fn()
+                        except Exception as exc:
+                            return await asyncio.to_thread(
+                                self._store.fail,
+                                scope=scope,
+                                dedup_key=dedup_key,
+                                error=f"{type(exc).__name__}: {exc}",
+                            )
+                        return await asyncio.to_thread(
+                            self._store.complete,
+                            scope=scope,
+                            dedup_key=dedup_key,
+                            result=result,
+                        )
 
-                task: asyncio.Task[OperationRecord] = asyncio.create_task(_execute())
-                self._in_flight[key] = task
-                task.add_done_callback(_cleanup)
-                task_to_await = task
+                    task: asyncio.Task[OperationRecord] = asyncio.create_task(_execute())
+
+                    def _cleanup(done: asyncio.Task[OperationRecord], k: tuple[str, str] = key) -> None:
+                        if self._in_flight.get(k) is done:
+                            self._in_flight.pop(k, None)
+
+                    self._in_flight[key] = task
+                    task.add_done_callback(_cleanup)
+                    return True, task, acq.record
+            finally:
+                self._release_register_lock(key)
+
+        reg_task: asyncio.Task[tuple[bool, asyncio.Task[OperationRecord] | None, OperationRecord]] = (
+            asyncio.create_task(_acquire_and_register())
+        )
+        self._registrations.add(reg_task)
+        reg_task.add_done_callback(self._registrations.discard)
+
+        executed, task_to_await, initial_record = await asyncio.shield(reg_task)
+        if task_to_await is None:
+            return ExecuteResult(executed=False, record=initial_record)
 
         record = await asyncio.shield(task_to_await)
         return ExecuteResult(executed=executed, record=record)
 
     async def shutdown(self) -> None:
         """Cancel and await any still-running internal tasks during daemon shutdown."""
-        tasks = list(self._in_flight.values())
-        for task in tasks:
+        pending = list(self._registrations) + list(self._in_flight.values())
+        for task in pending:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Cancel any execution task spawned right as a registration task finished.
+        stragglers = list(self._in_flight.values())
+        for task in stragglers:
+            task.cancel()
+        if stragglers:
+            await asyncio.gather(*stragglers, return_exceptions=True)
+        self._registrations.clear()
         self._in_flight.clear()
         self._register_locks.clear()

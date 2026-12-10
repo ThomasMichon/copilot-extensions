@@ -253,3 +253,154 @@ def test_async_coordinator_simultaneous_burst_and_waiter_cancellation(tmp_path: 
             await coord.shutdown()
 
     asyncio.run(_run())
+
+
+def test_async_coordinator_cancel_during_blocked_acquire_still_executes(tmp_path: Path) -> None:
+    import threading
+
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        entered_acquire = threading.Event()
+        release_acquire = threading.Event()
+        ran = asyncio.Event()
+
+        with OperationStore(db_path) as store:
+            original_acquire = store.acquire
+
+            def slow_acquire(**kwargs: Any) -> Any:
+                if kwargs.get("dedup_key") == "cancel-mid-acquire":
+                    entered_acquire.set()
+                    release_acquire.wait(timeout=5.0)
+                return original_acquire(**kwargs)
+
+            store.acquire = slow_acquire  # type: ignore[method-assign]
+            coord = AsyncOperationCoordinator(store)
+
+            async def work() -> dict[str, Any]:
+                ran.set()
+                return {"done": True}
+
+            caller = asyncio.create_task(
+                coord.run(scope="s", dedup_key="cancel-mid-acquire", kind="submit", payload={"p": 1}, fn=work)
+            )
+            await asyncio.to_thread(entered_acquire.wait, 5.0)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+
+            # Unblock SQLite acquisition; coordinator must still register & complete work.
+            release_acquire.set()
+            await asyncio.wait_for(ran.wait(), timeout=5.0)
+
+            store.acquire = original_acquire  # type: ignore[method-assign]
+            replay = await coord.run(
+                scope="s", dedup_key="cancel-mid-acquire", kind="submit", payload={"p": 1}, fn=work
+            )
+            assert replay.executed is False
+            assert replay.record.status is OperationStatus.SUCCEEDED
+            assert replay.record.result == {"done": True}
+            await coord.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_async_coordinator_old_failed_callback_does_not_evict_retry_task(tmp_path: Path) -> None:
+    import threading
+
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        fail_committed = threading.Event()
+        release_fail_return = threading.Event()
+        retry_started = asyncio.Event()
+        release_retry = asyncio.Event()
+        attempt = 0
+
+        async def work() -> dict[str, Any]:
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                raise RuntimeError("boom")
+            retry_started.set()
+            await release_retry.wait()
+            return {"attempt": 2}
+
+        with OperationStore(db_path) as store:
+            original_fail = store.fail
+
+            def slow_fail(**kwargs: Any) -> Any:
+                rec = original_fail(**kwargs)
+                fail_committed.set()
+                release_fail_return.wait(timeout=5.0)
+                return rec
+
+            store.fail = slow_fail  # type: ignore[method-assign]
+            coord = AsyncOperationCoordinator(store)
+
+            first_caller = asyncio.create_task(
+                coord.run(scope="s", dedup_key="retry-race", kind="submit", payload={"a": 1}, fn=work)
+            )
+            await asyncio.to_thread(fail_committed.wait, 5.0)
+
+            # Retry begins after FAILED committed to SQLite, while old task is still returning.
+            key = ("s", "retry-race")
+            retry_caller = asyncio.create_task(
+                coord.run(
+                    scope="s",
+                    dedup_key="retry-race",
+                    kind="submit",
+                    payload={"a": 1},
+                    fn=work,
+                    retry_failed=True,
+                )
+            )
+            await asyncio.wait_for(retry_started.wait(), timeout=5.0)
+            live_retry_task = coord._in_flight[key]
+
+            # Let the old failed task finish and run its real done callback.
+            release_fail_return.set()
+            first_res = await first_caller
+            assert first_res.record.status is OperationStatus.FAILED
+            await asyncio.sleep(0)
+
+            # The old callback must NOT have evicted the live retry task.
+            assert coord._in_flight.get(key) is live_retry_task
+
+            # Concurrent duplicate still converges on the live retry task.
+            dup_caller = asyncio.create_task(
+                coord.run(scope="s", dedup_key="retry-race", kind="submit", payload={"a": 1}, fn=work)
+            )
+            await asyncio.sleep(0.02)
+            release_retry.set()
+            r_retry, r_dup = await asyncio.gather(retry_caller, dup_caller)
+            assert r_retry.record.status is OperationStatus.SUCCEEDED
+            assert r_dup.record.status is OperationStatus.SUCCEEDED
+            assert r_dup.executed is False
+            assert r_dup.record.result == {"attempt": 2}
+            store.fail = original_fail  # type: ignore[method-assign]
+            await coord.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_async_coordinator_reclaims_register_locks_on_all_exit_paths(tmp_path: Path) -> None:
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        with OperationStore(db_path) as store:
+            store.acquire(scope="s", dedup_key="prior-pending", kind="k", payload=1)
+            store.acquire(scope="s", dedup_key="already-done", kind="k", payload=2)
+            store.complete(scope="s", dedup_key="already-done", result={"ok": True})
+
+            coord = AsyncOperationCoordinator(store)
+
+            async def noop() -> dict[str, Any]:
+                return {"ok": True}
+
+            await coord.run(scope="s", dedup_key="prior-pending", kind="k", payload=1, fn=noop)
+            await coord.run(scope="s", dedup_key="already-done", kind="k", payload=2, fn=noop)
+            with pytest.raises(OperationConflictError):
+                await coord.run(scope="s", dedup_key="already-done", kind="k", payload=999, fn=noop)
+
+            assert coord._register_locks == {}
+            await coord.shutdown()
+
+    asyncio.run(_run())
