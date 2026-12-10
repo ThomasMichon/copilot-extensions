@@ -328,8 +328,19 @@ def write_owner_marker(output: Path) -> Path:
     if _is_valid_owner_marker(marker):
         return marker
     ordinary(marker)
-    payload = json.dumps({"schema": OWNER_MARKER_SCHEMA, "version": 1}, sort_keys=True) + "\n"
-    marker.write_text(payload, encoding="utf-8")
+    payload = (json.dumps({"schema": OWNER_MARKER_SCHEMA, "version": 1}, sort_keys=True) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(marker, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LocalPromotionError(f"Owner marker is not a regular file: {marker}")
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(payload)
+            stream.flush()
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return marker
 
 
@@ -410,15 +421,42 @@ def write_selector_temp(output: Path, manifest: dict[str, Any]) -> Path:
 
 
 def _retired_timestamp(marker: Path, *, now: float) -> float:
-    if marker.is_file() and not marker.is_symlink():
-        try:
-            value = float(marker.read_text(encoding="utf-8").strip())
-            if math.isfinite(value):
-                return value
-        except (OSError, ValueError):
-            pass
     try:
-        marker.write_text(f"{now:.6f}\n", encoding="utf-8")
+        ordinary(marker)
+    except LocalPromotionError:
+        return now
+    if os.path.lexists(marker):
+        try:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return now
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(marker, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return now
+                with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                    fd = -1
+                    value = float(stream.read(64).strip())
+                if math.isfinite(value):
+                    return value
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except (OSError, ValueError):
+            return now
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(marker, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return now
+            with os.fdopen(fd, "wb") as stream:
+                fd = -1
+                stream.write(f"{now:.6f}\n".encode("utf-8"))
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError:
         pass
     return now

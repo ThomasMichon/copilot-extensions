@@ -623,6 +623,20 @@ def test_promote_local_strips_posix_setuptools_residue_in_source_but_keeps_apps_
     assert repaired["action"] == "promoted"
 
 
+def test_retired_timestamp_refuses_symlink_marker_without_touching_target(tmp_path: Path) -> None:
+    outside_target = tmp_path / "outside-sentinel.txt"
+    outside_target.write_text("do-not-truncate\n", encoding="utf-8")
+    marker = tmp_path / ".gen-1.retired"
+    try:
+        marker.symlink_to(outside_target)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    now = 1700000000.0
+    observed = producer_fs._retired_timestamp(marker, now=now)
+    assert observed == now
+    assert outside_target.read_text(encoding="utf-8") == "do-not-truncate\n"
+
+
 def test_promote_local_preserves_live_output_when_selector_replace_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
