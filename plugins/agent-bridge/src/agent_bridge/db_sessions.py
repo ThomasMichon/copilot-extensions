@@ -26,6 +26,17 @@ class _SessionsMixin:
             f"({self._retained_recovery_held_predicate()})", (session_id,),
         ))
 
+    def has_retained_custody(self, session_id: str) -> bool:
+        self = cast("Database", self)
+        recovery_held = self._retained_recovery_held_predicate()
+        return bool(self.execute_read(
+            "SELECT 1 FROM sessions WHERE id=? AND "
+            f"(runtime_custody_json IS NOT NULL OR ({recovery_held})) "
+            "UNION ALL SELECT 1 FROM turns WHERE session_id=? "
+            "AND runtime_custody_json IS NOT NULL",
+            (session_id, session_id),
+        ))
+
     def _retained_recovery_held_predicate(self, conn: sqlite3.Connection | None = None) -> str:
         self = cast("Database", self)
         conn = self._get_conn() if conn is None else conn
@@ -372,7 +383,7 @@ class _SessionsMixin:
             )
         return [dict(r) for r in rows]
 
-    def delete_session(self, session_id: str) -> None:
+    def delete_session(self, session_id: str, *, release_ownership: bool = False) -> None:
         self = cast("Database", self)
         self.flush()
         with self._write_lock:
@@ -404,6 +415,10 @@ class _SessionsMixin:
 
                 removed(conn, session_id)
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
+                if release_ownership:
+                    conn.execute(
+                        "DELETE FROM worktree_ownership WHERE session_id=?", (session_id,),
+                    )
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
                 conn.commit()
             except BaseException:
