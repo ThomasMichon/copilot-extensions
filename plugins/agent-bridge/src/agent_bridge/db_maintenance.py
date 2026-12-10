@@ -37,7 +37,7 @@ class _MaintenanceMixin:
             return []
         placeholders = ",".join("?" for _ in statuses)
         rows = self.execute_read(
-            f"SELECT id FROM sessions WHERE status IN ({placeholders}) "
+            f"SELECT id, target_json FROM sessions WHERE status IN ({placeholders}) "
             "AND runtime_custody_json IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id=sessions.id "
             "AND turns.runtime_custody_json IS NOT NULL) "
@@ -46,7 +46,27 @@ class _MaintenanceMixin:
             (*statuses, cutoff_ts),
         )
         retained = self.gc_retained_relationship_session_ids()
-        return [r["id"] for r in rows if r["id"] not in retained]
+        eligible: list[str] = []
+        for r in rows:
+            if r["id"] in retained:
+                continue
+            if self._is_core_v2_target_json(r["target_json"]):
+                continue
+            eligible.append(r["id"])
+        return eligible
+
+    @staticmethod
+    def _is_core_v2_target_json(raw: object) -> bool:
+        if not isinstance(raw, str) or "_core_v2_owned" not in raw:
+            return False
+        import json
+
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return False
+        venue = parsed.get("venue") if isinstance(parsed, dict) else None
+        return isinstance(venue, dict) and venue.get("_core_v2_owned") is True
 
     def gc_status_summary(self, statuses: list[str]) -> dict[str, float | int | None]:
         """Summarize the retained population for the configured GC statuses."""

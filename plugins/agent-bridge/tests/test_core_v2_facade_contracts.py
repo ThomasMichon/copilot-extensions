@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+import types
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agent_bridge.core_v2.acp_driver import AcpSessionDriver
+from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
 from agent_bridge.core_v2.actor import SessionState, SessionStoppedError
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
 from agent_bridge.core_v2.engine import SessionEngine
@@ -473,8 +475,13 @@ async def test_round2_facade_contracts_permissions_model_mcp_events_resume_drain
     }
     assert connect_calls[-1] is True  # adopt=True on reattach!
 
-    # Thread 18: stop then resume_session rebinds permission_callback!
-    await facade2.stop_session("v2-rich", reap_host=False)
+    # Thread 18 + Round 3 #5: non-forced stop refuses active background tasks; force=True stops,
+    # and resume_session rebinds permission_callback!
+    from agent_bridge.session_manager import SessionBusyError
+
+    with pytest.raises(SessionBusyError):
+        await facade2.stop_session("v2-rich", reap_host=False)
+    await facade2.stop_session("v2-rich", force=True, reap_host=False)
     new_perm = lambda *_a: None  # noqa: E731
     resumed = await facade2.resume_session("v2-rich", permission_callback=new_perm)
     assert resumed.status is SessionStatus.IDLE
@@ -536,6 +543,425 @@ def test_transport_builder_guest_argv_env_and_launch_cursor_reset(tmp_path: Path
         driver = facade._engine._driver_factory(connected_new)
         assert isinstance(driver, AcpSessionDriver)
         assert driver.last_acked == 0
+        # Round 3 #18: production wiring supplies on_child_exit callback!
+        assert driver._on_child_exit is not None
     finally:
         facade._registry.close()
         facade._engine._store.close()
+
+
+@pytest.mark.asyncio
+async def test_round3_platform_driver_cleanup_reconnect_adopt_and_child_exit(
+    tmp_path: Path,
+) -> None:
+    # Round 3 #10: local targets delegate to legacy on non-Linux platforms; remote SSH stays supported.
+    assert supports_core_v2_target(None, platform="win32") is False
+    assert supports_core_v2_target(SpawnTarget(type="local", cwd="/ws"), platform="darwin") is False
+    assert supports_core_v2_target(SpawnTarget(type="local", cwd="/ws"), platform="linux") is True
+    assert (
+        supports_core_v2_target(SpawnTarget(type="ssh", host="box", cwd="/ws"), platform="win32")
+        is True
+    )
+
+    # Round 3 #11: AcpSessionDriver retains partially initialized resources when connect AND cleanup fail,
+    # preserves cleanup failure, and allows retryable close() to finish cleanup.
+    class _PartialClient:
+        def __init__(self) -> None:
+            self.shutdown_attempts = 0
+            self.fail_shutdown_once = True
+            self._on_permission: Any = None
+            self.auto_approve = True
+
+        async def start_streams(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def new_session(self, **_kw: Any) -> str:
+            raise RuntimeError("new_session boom")
+
+        async def shutdown(self) -> None:
+            self.shutdown_attempts += 1
+            if self.fail_shutdown_once:
+                self.fail_shutdown_once = False
+                raise OSError("transient shutdown fail")
+
+    class _PartialStreams:
+        def __init__(self) -> None:
+            self.reader = object()
+            self.writer = object()
+            self.on_transport_lost: Any = None
+            self.on_child_exit: Any = None
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    partial_client = _PartialClient()
+    partial_streams = _PartialStreams()
+    reg = HostRegistration("s-partial", _LAUNCH_A, 51000, 1234, 50, _BOOT_ID)
+    connected = ConnectedHost(
+        registration=reg,
+        tunnel=DirectTunnel("127.0.0.1", 51000),
+        attachment=_Attachment(),
+    )
+
+    async def _open_partial(*_a: Any, **_kw: Any) -> _PartialStreams:
+        return partial_streams
+
+    drv = AcpSessionDriver(
+        connected,
+        AcpDriverConfig(cwd="/ws"),
+        acp_client_factory=lambda **_kw: partial_client,
+        streams_opener=_open_partial,
+    )
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        await drv.connect()
+    assert drv._acp_client is partial_client
+    assert partial_client.shutdown_attempts == 1
+    # Retryable close() finishes cleaning up the retained partial client!
+    await drv.close()
+    assert partial_client.shutdown_attempts == 2
+    assert partial_streams.closed is True
+
+    # Round 3 #17 & #18: automatic reconnect completes ACP adoption (adopt=True) before IDLE,
+    # and wired child_exit transitions actor to STOPPED and persists STOPPED in registry!
+    adopt_flags: list[bool] = []
+    tr = _Transport()
+    db_path = tmp_path / "wired.db"
+    legacy = _LegacyStub()
+
+    class _AdoptTrackingDriver:
+        def __init__(self, conn: ConnectedHost, on_exit: Any) -> None:
+            self._conn = conn
+            self._on_exit = on_exit
+            self.last_acked = 0
+            self.closed = False
+            self.acp_client = types.SimpleNamespace(
+                active_background_tasks=[],
+                has_active_background_tasks=False,
+                _on_permission=None,
+                auto_approve=True,
+            )
+
+        async def connect(self, *, adopt: bool = False) -> str:
+            adopt_flags.append(adopt)
+            return f"acp-{self._conn.registration.session_id}"
+
+        async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+            return {"ok": True, "prompt": prompt}
+
+        async def interrupt(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+            await self._conn.close()
+
+    facade_ref: list[CoreV2SessionFacade] = []
+
+    def _df(conn: ConnectedHost) -> _AdoptTrackingDriver:
+        sid = conn.registration.session_id
+
+        def _exit(code: int) -> None:
+            actor = facade_ref[0]._engine.get_actor(sid)
+            if actor is not None:
+                async def _go() -> None:
+                    await actor.on_child_exit(code)
+                    facade_ref[0]._sync_record(actor.snapshot(), background_recovery_enabled=False)
+
+                asyncio.get_running_loop().create_task(_go())
+
+        return _AdoptTrackingDriver(conn, _exit)
+
+    engine = SessionEngine(
+        tmp_path / "ops-wired.db",
+        reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+        driver_factory=_df,
+    )
+    reg_store = SessionRegistryStore(db_path)
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine,
+        registry=reg_store,
+        transport_factory=lambda _sid, _m: tr,
+        enabled=True,
+    )
+    facade_ref.append(facade)
+    try:
+        await facade.start_session(SpawnTarget(type="local", cwd="/ws"), session_id="s-auto")
+        actor = engine.get_actor("s-auto")
+        assert actor is not None
+        assert adopt_flags == [False]
+        # Trigger transport disconnect -> automatic _reconnect_loop MUST call connect(adopt=True)!
+        await actor.on_disconnect("ssh-drop")
+        for _ in range(50):
+            if actor.snapshot().state is SessionState.IDLE and len(adopt_flags) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert actor.snapshot().state is SessionState.IDLE
+        assert adopt_flags[-1] is True
+
+        # Trigger child exit -> actor transitions STOPPED, closes dead driver, persists STOPPED!
+        live_drv = actor.driver
+        assert isinstance(live_drv, _AdoptTrackingDriver)
+        live_drv._on_exit(1)
+        for _ in range(50):
+            if actor.snapshot().state is SessionState.STOPPED:
+                break
+            await asyncio.sleep(0.01)
+        assert actor.snapshot().state is SessionState.STOPPED
+        assert live_drv.closed is True
+        rec = reg_store.get("s-auto")
+        assert rec is not None and rec.state is SessionState.STOPPED
+    finally:
+        await facade.shutdown_core_v2()
+
+
+@pytest.mark.asyncio
+async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_id_and_ops(
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.session_manager import DaemonDrainingError, SessionBusyError
+
+    db = Database(tmp_path / "bridge-r3.db")
+    db.start_writer()
+    legacy = _LegacyStub(db=db)
+    legacy._context_thresholds = {"warning": 75.0, "critical": 90.0}  # type: ignore[attr-defined]
+    tr = _Transport()
+    run_turn_calls: list[str] = []
+    fail_next_turn = False
+    inspect_response: dict[str, Any] = {
+        "state": "responsive",
+        "snapshot": {"turn_in_flight": True, "turn_tracking_reliable": True},
+    }
+    elicitation_calls: list[tuple[str, Any, str]] = []
+    permission_calls: list[tuple[str, str]] = []
+    resync_replays: list[bool] = []
+    facade_box: list[CoreV2SessionFacade] = []
+
+    class _InspectableClient:
+        def __init__(self, sid: str) -> None:
+            self.sid = sid
+            self.active_background_tasks: list[str] = []
+            self.has_active_background_tasks = False
+            self._on_permission: Any = None
+            self.auto_approve = True
+            self.adopted_hosted_turn = False
+
+        def resolve_elicitation(
+            self, tool_call_id: str, content: Any, *, action: str = "accept", **_kw: Any
+        ) -> bool:
+            elicitation_calls.append((tool_call_id, content, action))
+            return True
+
+        def resolve_permission(self, request_id: str, option_id: str) -> bool:
+            permission_calls.append((request_id, option_id))
+            return True
+
+    class _InspectableAttachment(_Attachment):
+        def __init__(self) -> None:
+            super().__init__()
+            self.client = self
+
+        async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+            return dict(inspect_response)
+
+    async def _attach_inspectable(
+        _host: str, _port: int, _reg: HostRegistration, _target: Any,
+    ) -> _InspectableAttachment:
+        return _InspectableAttachment()
+
+    class _RichDriver:
+        def __init__(self, conn: ConnectedHost) -> None:
+            self._connected = conn
+            self.sid = conn.registration.session_id
+            self.last_acked = 0
+            self.acp_client = _InspectableClient(self.sid)
+
+        def set_permission_callback(self, cb: Any, *, auto_approve: bool | None = None) -> None:
+            self.acp_client._on_permission = cb
+            if auto_approve is not None:
+                self.acp_client.auto_approve = auto_approve
+
+        async def connect(self, *, adopt: bool = False, suppress_replay: bool | None = None) -> str:
+            if suppress_replay is False:
+                resync_replays.append(True)
+                facade_box[0]._event_log_for(self.sid).append(
+                    "agent_message", {"text": "replayed-history", "history_replay": True}
+                )
+            return f"acp-native-{self.sid}"
+
+        async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+            nonlocal fail_next_turn
+            run_turn_calls.append(prompt)
+            if fail_next_turn:
+                fail_next_turn = False
+                raise RuntimeError("pre-send acp init failure")
+            return {"ok": True, "prompt": prompt}
+
+        async def interrupt(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            await self._connected.close()
+
+    reg_db = tmp_path / "core_v2_r3.db"
+    engine1 = SessionEngine(
+        tmp_path / "ops_r3.db",
+        reconciler=RegistrationReconciler(attach_fn=_attach_inspectable),
+        driver_factory=_RichDriver,
+    )
+    facade1 = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine1,
+        registry=SessionRegistryStore(reg_db),
+        transport_factory=lambda _sid, _m: tr,
+        enabled=True,
+    )
+    facade_box.append(facade1)
+
+    try:
+        # Create WITHOUT permission callback initially.
+        v = await facade1.start_session(SpawnTarget(type="local", cwd="/ws"), session_id="s-r3")
+        assert v.acp_session_id == "acp-native-s-r3"
+
+        # Round 3 #1: history-parent row exists in DB for EventLog, but is excluded from legacy
+        # list_sessions() AND excluded from legacy gc_eligible_session_ids()!
+        facade1._event_log_for("s-r3").append("custom", {"k": "v"})
+        db.flush()
+        assert db.get_session("s-r3") is not None
+        assert all(r["id"] != "s-r3" for r in db.list_sessions())
+        assert "s-r3" not in db.gc_eligible_session_ids(["idle", "stopped", "running"], time.time() + 99999)
+
+        # Round 3 #13: resolve v2 session by native ACP ID (preserving exact=True)!
+        by_native = facade1.get_session("acp-native-s-r3")
+        assert by_native is not None and by_native.session_id == "s-r3"
+        assert facade1.get_session("acp-native-s-r3", exact=True) is None
+
+        # Round 3 #2: submit_prompt() followed IMMEDIATELY by interrupt_turn() without yielding
+        # drops the unsent turn BEFORE actor.submit() is ever called!
+        await facade1.submit_prompt("acp-native-s-r3", "must-never-send")
+        await facade1.interrupt_turn("acp-native-s-r3")
+        await facade1.wait_turn("s-r3")
+        assert "must-never-send" not in run_turn_calls
+        assert any(
+            e.event == "turn_complete" and e.data.get("stop_reason") == "interrupted"
+            for e in facade1._event_log_for("s-r3").get_events(0)
+        )
+
+        # Round 3 #7: pre-send/submit failure emits canonical `error` event with `message`!
+        fail_next_turn = True
+        await facade1.submit_prompt("s-r3", "boom-prompt")
+        with pytest.raises(RuntimeError, match="pre-send acp init failure"):
+            await facade1.wait_turn("s-r3")
+        assert any(
+            e.event == "error" and "pre-send acp init failure" in str(e.data.get("message", ""))
+            for e in facade1._event_log_for("s-r3").get_events(0)
+        )
+
+        # Round 3 #12: ACP events reduce into progress, usage (preserving model on model=None), and thresholds!
+        facade1._reduce_acp_event("s-r3", "agent_message", {"text": "PROGRESS: phase=build"})
+        facade1._reduce_acp_event(
+            "s-r3",
+            "usage_update",
+            {"context_size": 1000, "context_used": 800, "model": "gpt-5.4"},
+        )
+        facade1._reduce_acp_event(
+            "s-r3",
+            "usage_update",
+            {"context_size": 1000, "context_used": 820, "model": None},
+        )
+        view_after_usage = facade1.get_session("s-r3")
+        assert view_after_usage.progress.get("phase") == "build"
+        assert view_after_usage.usage_model == "gpt-5.4"
+        assert view_after_usage.context_used == 820
+        assert any(
+            e.event == "context_threshold" and e.data.get("level") == "warning"
+            for e in facade1._event_log_for("s-r3").get_events(0)
+        )
+
+        # Round 3 #16: interactive answer_ask_user, answer_permission, and resync_session work on v2!
+        assert await facade1.answer_ask_user("acp-native-s-r3", "tc-1", {"ok": True}) is True
+        assert await facade1.answer_permission("acp-native-s-r3", "req-1", "allow_once") is True
+        assert elicitation_calls == [("tc-1", {"ok": True}, "accept")]
+        assert permission_calls == [("req-1", "allow_once")]
+        rebuilt_cnt = await facade1.resync_session("s-r3")
+        assert rebuilt_cnt >= 1 and resync_replays == [True]
+
+        # Round 3 #14: resume_session refuses worktree_writer on v2 BEFORE side effects!
+        with pytest.raises(ValueError, match="worktree_writer"):
+            await facade1.resume_session("s-r3", worktree_writer=object())
+
+        # Round 3 #4: resume_session rejects while draining!
+        facade1.set_draining(True)
+        with pytest.raises(DaemonDrainingError):
+            await facade1.resume_session("s-r3")
+        facade1.set_draining(False)
+
+        # Round 3 #3 & #15: resume with permission_callback on ALREADY-CONNECTED driver rebinds live
+        # client AND persists requires_manual_permission for next restart!
+        rebound_cb = lambda *_a: None  # noqa: E731
+        await facade1.resume_session("s-r3", permission_callback=rebound_cb)
+        actor1 = engine1.get_actor("s-r3")
+        assert actor1 is not None and actor1.driver is not None
+        assert actor1.driver.acp_client._on_permission is rebound_cb  # type: ignore[attr-defined]
+
+        # Round 3 #9: simulate persisted 'admitted' (never dispatched) + 'dispatched' (unknown send) turns!
+        facade1._registry.allocate_turn_index("s-r3", prompt="never-sent-before-crash", dedup_key="dk-admit")
+        idx_disp, _ = facade1._registry.allocate_turn_index("s-r3", prompt="sent-before-crash", dedup_key="dk-disp")
+        facade1._registry.update_turn_status("s-r3", idx_disp, "dispatched")
+
+        # Round 3 #16: handoff_session spawns fresh v2 successor and detaches predecessor!
+        succ = await facade1.handoff_session("s-r3", reason="test-handoff", seed=False)
+        assert succ.session_id != "s-r3"
+        assert facade1.get_session("s-r3").status is SessionStatus.STOPPED
+        assert any(e.event == "session_handoff" for e in facade1._event_log_for("s-r3").get_events(0))
+
+        # Resume s-r3 again so restart sees it active and reattaches.
+        await facade1.resume_session("s-r3", drain=False)
+        await facade1.shutdown_core_v2()
+
+        # Restart facade2: verify #3 (auto_approve=False), #6 (adopted turn blocks end_session_if_idle),
+        # #9 (admitted turn dispatched, dispatched turn marked unknown_interrupted without re-sending),
+        # #12 (usage/progress survived restart)!
+        engine2 = SessionEngine(
+            tmp_path / "ops_r3.db",
+            reconciler=RegistrationReconciler(attach_fn=_attach_inspectable),
+            driver_factory=_RichDriver,
+        )
+        facade2 = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=engine2,
+            registry=SessionRegistryStore(reg_db),
+            transport_factory=lambda _sid, _m: tr,
+            enabled=True,
+        )
+        facade_box[0] = facade2
+        assert facade2._acp_driver_config_for("s-r3").auto_approve is False
+        restarted_view = facade2.get_session("s-r3")
+        assert restarted_view.usage_model == "gpt-5.4"
+        assert restarted_view.progress.get("phase") == "build"
+
+        run_turn_calls.clear()
+        await facade2.reattach_session_hosts()
+        # Wait briefly for admitted-turn drain recovery.
+        for _ in range(50):
+            if "never-sent-before-crash" in run_turn_calls and not facade2._has_active_turn_task("s-r3"):
+                break
+            await asyncio.sleep(0.01)
+        assert "never-sent-before-crash" in run_turn_calls
+        assert "sent-before-crash" not in run_turn_calls
+        assert len(facade2._registry.list_turns_by_status("s-r3", "unknown_interrupted")) == 1
+
+        # Round 3 #6: end_session_if_idle refuses while adopted Host reports turn_in_flight=True,
+        # and succeeds once Host confirms turn_in_flight=False & turn_tracking_reliable=True!
+        with pytest.raises(SessionBusyError):
+            await facade2.end_session_if_idle("s-r3")
+        inspect_response = {
+            "state": "responsive",
+            "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True},
+        }
+        ended = await facade2.end_session_if_idle("s-r3")
+        assert ended.status is SessionStatus.STOPPED
+        await facade2.shutdown_core_v2()
+    finally:
+        db.close()

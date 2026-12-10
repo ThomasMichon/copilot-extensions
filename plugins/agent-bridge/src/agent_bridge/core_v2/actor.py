@@ -12,13 +12,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
+from .actor_types import (
+    DriverFactory as DriverFactory,
+    SessionDriver as SessionDriver,
+    SessionSnapshot as SessionSnapshot,
+    SessionState as SessionState,
+    SessionStoppedError as SessionStoppedError,
+    _QueuedPrompt,
+)
 from .operations import (
     AsyncOperationCoordinator,
     OperationStatus,
@@ -35,55 +42,6 @@ from .transports import (
     VenueTransport,
     select_registration,
 )
-
-
-class SessionState(str, Enum):
-    """Lifecycle states owned by a single ``SessionActor``."""
-
-    IDLE = "idle"
-    RUNNING = "running"
-    DISCONNECTED = "disconnected"
-    STOPPED = "stopped"
-
-
-class SessionStoppedError(RuntimeError):
-    """Raised when a queued operation cannot run because the session stopped."""
-
-
-@runtime_checkable
-class SessionDriver(Protocol):
-    """Execution boundary over a connected Copilot Driver SessionHost/ACP front."""
-
-    @property
-    def last_acked(self) -> int: ...
-
-    async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]: ...
-
-    async def interrupt(self) -> None: ...
-
-
-DriverFactory = Callable[[ConnectedHost], SessionDriver]
-
-
-@dataclass(frozen=True)
-class SessionSnapshot:
-    """Immutable read-only view of a ``SessionActor``."""
-
-    session_id: str
-    venue_id: str
-    state: SessionState
-    launch_id: str | None
-    last_acked: int
-    queued_prompts: int
-    last_error: str | None
-
-
-@dataclass
-class _QueuedPrompt:
-    seq: int
-    prompt: str
-    dedup_key: str | None
-    future: asyncio.Future[dict[str, Any]]
 
 
 class SessionActor:
@@ -669,6 +627,23 @@ class SessionActor:
         if driver is not None and self._state is SessionState.RUNNING:
             await driver.interrupt()
 
+    async def on_child_exit(self, exit_code: int) -> None:
+        """Handle a reported Host child exit by closing the dead driver and transitioning STOPPED."""
+        if self._closing:
+            return
+        async with self._stop_lock:
+            await self._cancel_reconnect_task()
+            self._last_error = f"child-exited:{exit_code}"
+            self._state = SessionState.STOPPED
+            self._confirmed_stopped = True
+            self._fail_queued(
+                SessionStoppedError(
+                    f"Session {self.session_id!r} child exited (code={exit_code})"
+                )
+            )
+            with contextlib.suppress(Exception):
+                await self._close_local_connection()
+
     async def on_disconnect(self, reason: str | None = None) -> None:
         """Handle transport/SSH loss without stopping the remote SessionHost.
 
@@ -683,31 +658,79 @@ class SessionActor:
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.create_task(self._reconnect_loop())
 
+    def _reconnect_aborted(self, gen: int) -> bool:
+        return (
+            self._closing
+            or self._stopping
+            or self._state is SessionState.STOPPED
+            or self._stop_generation != gen
+        )
+
     async def _reconnect_loop(self) -> None:
         gen = self._stop_generation
-        result = await self._reconciler.wait_and_reconnect(
-            self._target(),
-            self._transport,
-            initial_backoff_s=self._reconnect_initial_backoff_s,
-            max_backoff_s=self._reconnect_max_backoff_s,
-            passive=True,
-            sleep_fn=self._sleep_fn,
-        )
-        if self._closing or self._stopping or self._state is SessionState.STOPPED or self._stop_generation != gen:
-            if result.connected is not None:
-                await result.connected.close()
-            return
-        if result.outcome is ReconcileOutcome.RECONNECTED and result.connected is not None:
-            if self._connected is not None:
-                await result.connected.close()
+        backoff = self._reconnect_initial_backoff_s
+        while not self._reconnect_aborted(gen):
+            result = await self._reconciler.wait_and_reconnect(
+                self._target(),
+                self._transport,
+                initial_backoff_s=backoff,
+                max_backoff_s=self._reconnect_max_backoff_s,
+                passive=True,
+                sleep_fn=self._sleep_fn,
+            )
+            if self._reconnect_aborted(gen):
+                if result.connected is not None:
+                    await result.connected.close()
                 return
-            self._bind_connected(result.connected)
-        elif result.outcome is ReconcileOutcome.ABSENT:
-            self._state = SessionState.STOPPED
-            self._last_error = result.reason
-            self._fail_queued(SessionStoppedError("SessionHost is no longer running on target"))
-        else:
+            if result.outcome is ReconcileOutcome.RECONNECTED and result.connected is not None:
+                if self._connected is not None:
+                    await result.connected.close()
+                    return
+                driver = self._driver_factory(result.connected)
+                connect_fn = getattr(driver, "connect", None)
+                if callable(connect_fn):
+                    try:
+                        if "adopt" in inspect.signature(connect_fn).parameters:
+                            await connect_fn(adopt=True)
+                        else:
+                            await connect_fn()
+                    except Exception as exc:
+                        self._last_error = f"adopt-failed:{exc}"
+                        close_fn = getattr(driver, "close", None)
+                        if callable(close_fn):
+                            with contextlib.suppress(Exception):
+                                await close_fn()
+                        else:
+                            with contextlib.suppress(Exception):
+                                await result.connected.close()
+                        backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
+                        await self._sleep_fn(backoff)
+                        continue
+                if self._reconnect_aborted(gen) or self._connected is not None:
+                    close_fn = getattr(driver, "close", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            await close_fn()
+                    else:
+                        with contextlib.suppress(Exception):
+                            await result.connected.close()
+                    return
+                self._connected = result.connected
+                self._registration = result.connected.registration
+                self._launch_id = result.connected.registration.launch_id
+                self._driver = driver
+                self._last_error = None
+                self._confirmed_stopped = False
+                self._state = SessionState.IDLE
+                self._ensure_drain_running()
+                return
+            if result.outcome is ReconcileOutcome.ABSENT:
+                self._state = SessionState.STOPPED
+                self._last_error = result.reason
+                self._fail_queued(SessionStoppedError("SessionHost is no longer running on target"))
+                return
             self._last_error = result.reason or result.outcome.value
+            return
 
     def _fail_queued(self, exc: Exception) -> None:
         while self._queue:

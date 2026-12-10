@@ -109,6 +109,11 @@ class CoreV2SessionView:
         client: Any = None,
         prompt_task: Any = None,
         progress: dict[str, Any] | None = None,
+        context_size: int | None = None,
+        context_used: int | None = None,
+        usage_model: str | None = None,
+        last_usage_at: float | None = None,
+        last_output_at: float | None = None,
     ) -> None:
         self.session_id = session_id
         self.name = name
@@ -127,13 +132,13 @@ class CoreV2SessionView:
         self.last_error = last_error
         self.pid = pid
         self.turn_count = turn_count
-        self.context_size: int | None = None
-        self.context_used: int | None = None
-        self.usage_model: str | None = None
-        self.last_usage_at: float | None = None
+        self.context_size: int | None = context_size
+        self.context_used: int | None = context_used
+        self.usage_model: str | None = usage_model
+        self.last_usage_at: float | None = last_usage_at
         self.created_at = created_at
         self.updated_at = updated_at
-        self.last_output_at: float | None = None
+        self.last_output_at: float | None = last_output_at
         self.last_heartbeat_at: float | None = None
         self.subscriber_count = 0
         self.event_log = event_log if event_log is not None else EventLog()
@@ -210,6 +215,21 @@ def build_session_view(
     caller_id = str(raw_caller) if isinstance(raw_caller, str) and raw_caller else None
     raw_csid = meta.get("caller_session_id")
     caller_session_id = str(raw_csid) if isinstance(raw_csid, str) and raw_csid else None
+    raw_ctx_size = meta.get("context_size")
+    context_size = int(raw_ctx_size) if isinstance(raw_ctx_size, int) and not isinstance(raw_ctx_size, bool) else None
+    raw_ctx_used = meta.get("context_used")
+    context_used = int(raw_ctx_used) if isinstance(raw_ctx_used, int) and not isinstance(raw_ctx_used, bool) else None
+    raw_model = meta.get("usage_model")
+    usage_model = str(raw_model) if isinstance(raw_model, str) and raw_model else None
+    raw_last_usage = meta.get("last_usage_at")
+    last_usage_at = float(raw_last_usage) if isinstance(raw_last_usage, (int, float)) else None
+    raw_last_output = meta.get("last_output_at")
+    last_output_at = float(raw_last_output) if isinstance(raw_last_output, (int, float)) else None
+    merged_progress: dict[str, Any] = {}
+    if isinstance(meta.get("progress"), Mapping):
+        merged_progress.update(meta["progress"])
+    if progress:
+        merged_progress.update(progress)
     return CoreV2SessionView(
         session_id=record.session_id,
         name=name,
@@ -233,7 +253,12 @@ def build_session_view(
         event_log=event_log,
         client=client,
         prompt_task=prompt_task,
-        progress=progress,
+        progress=merged_progress,
+        context_size=context_size,
+        context_used=context_used,
+        usage_model=usage_model,
+        last_usage_at=last_usage_at,
+        last_output_at=last_output_at,
     )
 
 
@@ -318,11 +343,17 @@ class SessionRegistryStore:
                 turn_index INTEGER NOT NULL,
                 prompt TEXT NOT NULL,
                 dedup_key TEXT,
+                status TEXT NOT NULL DEFAULT 'admitted',
                 created_at REAL NOT NULL,
                 PRIMARY KEY (session_id, turn_index)
             )
             """
         )
+        turn_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(v2_turns)")}
+        if "status" not in turn_cols:
+            self._conn.execute(
+                "ALTER TABLE v2_turns ADD COLUMN status TEXT NOT NULL DEFAULT 'admitted'"
+            )
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS v2_pending_prompts (
@@ -394,12 +425,13 @@ class SessionRegistryStore:
         self,
         session_id: str,
         *,
+        prompt: str | None = None,
         dedup_key: str | None = None,
         payload_hash: str | None = None,
     ) -> tuple[int, bool]:
         """Atomically allocate a zero-based ``turn_index`` (or return prior index for ``dedup_key``).
 
-        Returns ``(turn_index, is_new)``. Raises ``OperationPayloadConflictError``
+        Returns ``(turn_index, is_new)``. Raises ``OperationConflictError``
         if ``dedup_key`` was previously bound to a different prompt payload.
         """
         now = time.time()
@@ -433,6 +465,13 @@ class SessionRegistryStore:
                     "UPDATE v2_sessions SET turn_count = ?, updated_at = ? WHERE session_id = ?",
                     (turn_index + 1, now, session_id),
                 )
+                if prompt is not None:
+                    self._conn.execute(
+                        "INSERT INTO v2_turns "
+                        "(session_id, turn_index, prompt, dedup_key, status, created_at) "
+                        "VALUES (?, ?, ?, ?, 'admitted', ?)",
+                        (session_id, turn_index, prompt, dedup_key, now),
+                    )
                 if dedup_key is not None:
                     self._conn.execute(
                         "INSERT INTO v2_turn_keys "
@@ -446,6 +485,49 @@ class SessionRegistryStore:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+
+    def update_turn_status(self, session_id: str, turn_index: int, status: str) -> None:
+        """Advance durable dispatch/settlement status on a ``v2_turns`` record."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
+                (status, session_id, int(turn_index)),
+            )
+
+    def peek_next_admitted_turn(self, session_id: str) -> dict[str, Any] | None:
+        """Return the oldest admitted-but-never-dispatched turn for ``session_id``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT turn_index, prompt, dedup_key, created_at FROM v2_turns "
+                "WHERE session_id = ? AND status = 'admitted' ORDER BY turn_index ASC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "turn_index": int(row["turn_index"]),
+                "prompt": str(row["prompt"]),
+                "dedup_key": str(row["dedup_key"]) if row["dedup_key"] is not None else None,
+                "created_at": float(row["created_at"]),
+            }
+
+    def list_turns_by_status(self, session_id: str, status: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT turn_index, prompt, dedup_key, status, created_at FROM v2_turns "
+                "WHERE session_id = ? AND status = ? ORDER BY turn_index ASC",
+                (session_id, status),
+            ).fetchall()
+            return [
+                {
+                    "turn_index": int(r["turn_index"]),
+                    "prompt": str(r["prompt"]),
+                    "dedup_key": str(r["dedup_key"]) if r["dedup_key"] is not None else None,
+                    "status": str(r["status"]),
+                    "created_at": float(r["created_at"]),
+                }
+                for r in rows
+            ]
 
     def enqueue_pending_prompt(
         self,
@@ -737,6 +819,47 @@ class SessionRegistryStore:
                 "UPDATE v2_sessions SET acp_session_id = ?, updated_at = ? WHERE session_id = ?",
                 (acp_session_id, now, session_id),
             )
+
+    def get_by_acp_session_id(self, acp_session_id: str) -> CoreV2SessionRecord | None:
+        """Look up a ``core_v2`` session by its native ACP conversation ID."""
+        if not acp_session_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM v2_sessions WHERE acp_session_id = ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (acp_session_id,),
+            ).fetchone()
+            return self._row_to_record(row) if row is not None else None
+
+    def merge_metadata(self, session_id: str, patch: Mapping[str, Any]) -> None:
+        """Atomically merge key/value entries into a session's durable ``metadata_json``."""
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT metadata_json FROM v2_sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return
+                try:
+                    raw = json.loads(str(row["metadata_json"] or "{}"))
+                    meta = raw if isinstance(raw, dict) else {}
+                except ValueError:
+                    meta = {}
+                meta.update(patch)
+                self._conn.execute(
+                    "UPDATE v2_sessions SET metadata_json = ?, updated_at = ? WHERE session_id = ?",
+                    (json.dumps(meta, sort_keys=True, separators=(",", ":")), now, session_id),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def update_runtime(
         self,

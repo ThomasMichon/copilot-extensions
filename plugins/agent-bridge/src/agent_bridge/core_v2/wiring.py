@@ -57,10 +57,30 @@ def create_core_v2_facade(
                         actor.on_disconnect("acp-transport-lost")
                     )
 
+        def _on_child_exit(exit_code: int) -> None:
+            if actor is None:
+                return
+
+            async def _handle_exit() -> None:
+                await actor.on_child_exit(exit_code)
+                facade._sync_record(actor.snapshot(), background_recovery_enabled=False)
+                facade._event_log_for(sid).append(
+                    "session_state_changed",
+                    {
+                        "status": "stopped",
+                        "trigger": "child_exit",
+                        "exit_code": exit_code,
+                    },
+                )
+
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(_handle_exit())
+
         return AcpSessionDriver(
             connected,
             cfg,
             on_transport_lost=_on_transport_lost,
+            on_child_exit=_on_child_exit,
         )
 
     engine = SessionEngine(db_path, driver_factory=_driver_factory)

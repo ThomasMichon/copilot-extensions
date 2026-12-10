@@ -10,7 +10,6 @@ callbacks cleanly to ``SessionActor``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -117,6 +116,8 @@ class AcpSessionDriver:
             initial_acked=config.initial_last_acked,
         )
         self._acp_session_id: str | None = config.acp_session_id
+        self._permission_callback: Any | None = config.permission_callback
+        self._auto_approve: bool = config.auto_approve
         self._child_exit_code: int | None = None
         self._transport_lost_seen = False
         self._child_exit_forwarded_to: Any = None
@@ -129,6 +130,23 @@ class AcpSessionDriver:
         self._client_closed = False
         self._streams_closed = False
         self._host_closed = False
+
+    def set_permission_callback(
+        self,
+        permission_callback: Any | None,
+        *,
+        auto_approve: bool | None = None,
+    ) -> None:
+        """Rebind the permission callback (and auto-approve posture) on live or future clients."""
+        self._permission_callback = permission_callback
+        if auto_approve is not None:
+            self._auto_approve = bool(auto_approve)
+        elif permission_callback is not None:
+            self._auto_approve = True
+        for client in (self._acp_client, self._connecting_client):
+            if client is not None:
+                client._on_permission = permission_callback
+                client.auto_approve = self._auto_approve
 
     @property
     def last_acked(self) -> int:
@@ -187,16 +205,41 @@ class AcpSessionDriver:
             except Exception:
                 log.debug("on_child_exit callback raised", exc_info=True)
 
-    async def connect(self, *, adopt: bool = False) -> str:
+    async def connect(
+        self,
+        *,
+        adopt: bool = False,
+        suppress_replay: bool | None = None,
+    ) -> str:
         """Initialize ACP streams and create, load, or adopt the ACP conversation idempotently."""
         async with self._connect_lock:
             if self._closed:
                 raise RuntimeError("AcpSessionDriver is closed")
-            if self._acp_client is not None and self._acp_session_id is not None:
+            if (
+                self._acp_client is not None
+                and self._streams is not None
+                and not self._client_closed
+                and not self._streams_closed
+                and self._acp_session_id is not None
+            ):
                 return self._acp_session_id
+
+            # Finish tearing down any partial resources retained from an earlier failed connect
+            # before allocating replacements so resources are never orphaned or leaked.
+            if self._acp_client is not None and not self._client_closed:
+                await self._acp_client.shutdown()
+                self._acp_client = None
+                self._client_closed = True
+            if self._streams is not None and not self._streams_closed:
+                await self._streams.aclose()
+                self._streams = None
+                self._streams_closed = True
 
             streams: AcpStreams | None = None
             client: Any = None
+            eff_suppress_replay = (
+                self._config.suppress_replay if suppress_replay is None else bool(suppress_replay)
+            )
             try:
                 streams = await self._streams_opener(
                     self._tracking,
@@ -208,8 +251,8 @@ class AcpSessionDriver:
 
                 client = self._acp_client_factory(
                     on_event=self._config.on_acp_event,
-                    permission_callback=self._config.permission_callback,
-                    auto_approve=self._config.auto_approve,
+                    permission_callback=self._permission_callback,
+                    auto_approve=self._auto_approve,
                     model_override=self._config.model_override,
                     effort_override=self._config.effort_override,
                 )
@@ -240,7 +283,7 @@ class AcpSessionDriver:
                         await client.load_session(
                             cwd=self._config.cwd,
                             session_id=self._acp_session_id,
-                            suppress_replay=self._config.suppress_replay,
+                            suppress_replay=eff_suppress_replay,
                             mcp_servers=mcp_list,
                         )
                 else:
@@ -266,14 +309,27 @@ class AcpSessionDriver:
                 if self._transport_lost_seen:
                     self._forward_transport_lost(client)
                 return self._acp_session_id
-            except BaseException:
+            except BaseException as exc:
                 self._connecting_client = None
+                cleanup_errors: list[BaseException] = []
                 if client is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         await client.shutdown()
+                    except Exception as ce:
+                        self._acp_client = client
+                        self._client_closed = False
+                        cleanup_errors.append(ce)
                 if streams is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         await streams.aclose()
+                    except Exception as se:
+                        self._streams = streams
+                        self._streams_closed = False
+                        cleanup_errors.append(se)
+                if cleanup_errors:
+                    raise RuntimeError(
+                        f"ACP connect failed ({exc}) and cleanup failed ({cleanup_errors[0]})"
+                    ) from exc
                 raise
 
     async def run_turn(

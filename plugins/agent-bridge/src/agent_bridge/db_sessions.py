@@ -370,7 +370,11 @@ class _SessionsMixin:
             rows = self.execute_read(
                 "SELECT * FROM sessions ORDER BY updated_at DESC"
             )
-        return [dict(r) for r in rows]
+        return [
+            dict(r)
+            for r in rows
+            if not self._is_core_v2_target_json(r["target_json"])
+        ]
 
     def delete_session(self, session_id: str) -> None:
         self = cast("Database", self)

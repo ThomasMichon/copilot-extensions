@@ -1,0 +1,566 @@
+"""ACP event projection, adopted-turn checks, and interactive/resync/handoff ops for ``core_v2``."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import logging
+import time
+from typing import TYPE_CHECKING, Any, cast
+
+from agent_bridge import adopted_turn
+from agent_bridge.events import EventLog
+
+from .actor import SessionActor, SessionState
+from .session_view import deserialize_spawn_target
+
+if TYPE_CHECKING:
+    from .facade import CoreV2SessionFacade
+
+log = logging.getLogger("agent-bridge.core-v2.facade")
+
+
+class _FacadeOpsMixin:
+    """ACP event reduction, background/adopted busy checks, and interactive/resync/handoff ops."""
+
+    def _reduce_acp_event(self, session_id: str, event_type: str, data: dict[str, Any]) -> None:
+        """Journal an ACP event and update progress, usage, and context-threshold state."""
+        facade = cast("CoreV2SessionFacade", self)
+        event_log = facade._event_log_for(session_id)
+        event_log.append(event_type, data)
+
+        if data.get("history_replay") is True:
+            return
+
+        now = time.time()
+        meta_patch: dict[str, Any] = {"last_output_at": now}
+
+        if event_type == "agent_message":
+            from agent_bridge.session_manager import _parse_progress_markers
+
+            markers = _parse_progress_markers(str(data.get("text", "")))
+            if markers:
+                prog = facade._progress.setdefault(session_id, {})
+                prog.update(markers)
+                meta_patch["progress"] = dict(prog)
+
+        if event_type == "usage_update":
+            rec = facade._registry.get(session_id)
+            prev_meta = rec.metadata if rec is not None else {}
+            ctx_size = (
+                data.get("context_size")
+                if "context_size" in data
+                else prev_meta.get("context_size")
+            )
+            ctx_used = (
+                data.get("context_used")
+                if "context_used" in data
+                else prev_meta.get("context_used")
+            )
+            incoming_model = data.get("model")
+            usage_model = (
+                str(incoming_model)
+                if isinstance(incoming_model, str) and incoming_model
+                else prev_meta.get("usage_model")
+            )
+            meta_patch["context_size"] = ctx_size
+            meta_patch["context_used"] = ctx_used
+            if usage_model:
+                meta_patch["usage_model"] = usage_model
+            meta_patch["last_usage_at"] = now
+
+            db = facade._legacy_db()
+            if db is not None and callable(getattr(db, "update_session_usage", None)):
+                with contextlib.suppress(Exception):
+                    db.update_session_usage(
+                        session_id,
+                        context_size=ctx_size,
+                        context_used=ctx_used,
+                        usage_model=usage_model,
+                        now=now,
+                    )
+
+            if (
+                isinstance(ctx_size, int)
+                and ctx_size > 0
+                and isinstance(ctx_used, int)
+                and ctx_used >= 0
+            ):
+                pct = (ctx_used / ctx_size) * 100.0
+                thresholds = getattr(facade._legacy, "_context_thresholds", None)
+                if isinstance(thresholds, dict):
+                    crossed = facade._crossed_thresholds.setdefault(session_id, set())
+                    for level, threshold_pct in thresholds.items():
+                        if (
+                            isinstance(threshold_pct, (int, float))
+                            and pct >= float(threshold_pct)
+                            and level not in crossed
+                        ):
+                            crossed.add(str(level))
+                            event_log.append(
+                                "context_threshold",
+                                {
+                                    "level": str(level),
+                                    "pct": round(pct, 1),
+                                    "context_used": ctx_used,
+                                    "context_size": ctx_size,
+                                },
+                            )
+
+        with contextlib.suppress(Exception):
+            facade._registry.merge_metadata(session_id, meta_patch)
+
+    def _restore_progress_from_events(self, session_id: str) -> None:
+        """Rebuild in-memory progress projection from durable metadata and EventLog."""
+        facade = cast("CoreV2SessionFacade", self)
+        prog = facade._progress.setdefault(session_id, {})
+        rec = facade._registry.get(session_id)
+        if rec is not None and isinstance(rec.metadata.get("progress"), dict):
+            prog.update(rec.metadata["progress"])
+        for ev in facade._event_log_for(session_id).get_events(0):
+            if ev.event == "agent_message" and ev.data.get("history_replay") is not True:
+                from agent_bridge.session_manager import _parse_progress_markers
+
+                markers = _parse_progress_markers(str(ev.data.get("text", "")))
+                if markers:
+                    prog.update(markers)
+
+    @staticmethod
+    def _active_background_tasks(actor: SessionActor | None) -> list[str]:
+        if actor is None or actor.driver is None:
+            return []
+        client = getattr(actor.driver, "acp_client", None)
+        if client is None:
+            return []
+        tasks = getattr(client, "active_background_tasks", None)
+        if isinstance(tasks, list):
+            return list(tasks)
+        if getattr(client, "has_active_background_tasks", False):
+            return ["background"]
+        return []
+
+    async def _is_adopted_turn_live(self, session_id: str, actor: SessionActor) -> bool:
+        """Bounded Host inspection for a reattached Host that may still run an adopted turn.
+
+        Follows ``adopted_turn.py`` fail-closed semantics: only a Host explicitly
+        reporting ``turn_in_flight=False`` with ``turn_tracking_reliable=True``
+        clears the adopted mark. Any unknown/unreachable/uninspectable Host counts
+        as live so conditional teardown never kills an in-flight turn.
+        """
+        facade = cast("CoreV2SessionFacade", self)
+        driver = actor.driver
+        client = getattr(driver, "acp_client", None) if driver is not None else None
+        marked = (
+            session_id in facade._adopted_hosts
+            or bool(getattr(client, "adopted_hosted_turn", False))
+        )
+        if not marked:
+            return False
+
+        # Inspect the attached SessionHostClient (or compatible mock) with a bounded timeout.
+        connected = getattr(driver, "_connected", None) if driver is not None else None
+        attachment = getattr(connected, "attachment", None) if connected is not None else None
+        hc = getattr(attachment, "client", attachment) if attachment is not None else None
+        state: bool | None = None
+        if hc is not None:
+            inspect_fn = getattr(hc, "inspect", None)
+            if callable(inspect_fn):
+                try:
+                    observed = await inspect_fn(timeout=adopted_turn.INSPECT_TIMEOUT_S)
+                except Exception:
+                    observed = None
+                if isinstance(observed, dict) and observed.get("state") == "responsive":
+                    snap = observed.get("snapshot") or {}
+                    val = snap.get("turn_in_flight")
+                    if val is True:
+                        state = True
+                    elif val is False and snap.get("turn_tracking_reliable") is True:
+                        state = False
+            else:
+                state = await adopted_turn.hosted_turn_state(hc)
+
+        if state is False:
+            facade._adopted_hosts.discard(session_id)
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    client.adopted_hosted_turn = False
+            return False
+        return True
+
+    async def answer_ask_user(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        content: dict[str, Any] | None,
+        *,
+        action: str = "accept",
+        request_id: str | None = None,
+    ) -> bool:
+        """Resolve a parked ``ask_user`` elicitation on a v2 or legacy live session."""
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._resolve_v2_record(session_id)
+        if record is None:
+            return bool(
+                await facade._legacy.answer_ask_user(
+                    session_id,
+                    tool_call_id,
+                    content,
+                    action=action,
+                    request_id=request_id,
+                )
+            )
+        sid = record.session_id
+        actor = facade._engine.get_actor(sid)
+        client = getattr(actor.driver, "acp_client", None) if actor and actor.driver else None
+        if client is None:
+            raise ValueError(f"Session {sid} has no live ACP client")
+        kwargs: dict[str, Any] = {"action": action}
+        if request_id is not None:
+            kwargs["request_id"] = request_id
+        return bool(client.resolve_elicitation(tool_call_id, content, **kwargs))
+
+    async def answer_permission(
+        self,
+        session_id: str,
+        request_id: str,
+        option_id: str,
+    ) -> bool:
+        """Resolve a correlated permission request on a v2 or legacy live session."""
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._resolve_v2_record(session_id)
+        if record is None:
+            return bool(await facade._legacy.answer_permission(session_id, request_id, option_id))
+        sid = record.session_id
+        actor = facade._engine.get_actor(sid)
+        client = getattr(actor.driver, "acp_client", None) if actor and actor.driver else None
+        if client is None:
+            raise ValueError(f"Session {sid} has no live ACP client")
+        return bool(client.resolve_permission(request_id, option_id))
+
+    async def resync_session(self, session_id: str) -> int:
+        """Rebuild a v2 session's event log from authoritative ACP replay, or delegate legacy."""
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._resolve_v2_record(session_id)
+        if record is None:
+            return int(await facade._legacy.resync_session(session_id))
+        if facade._is_draining():
+            from agent_bridge.session_manager import DaemonDrainingError
+
+            raise DaemonDrainingError("session")
+        sid = record.session_id
+        async with facade._turn_lock_for(sid):
+            fresh = facade._require_record(sid)
+            if not fresh.acp_session_id:
+                raise ValueError(f"Session {sid} has no ACP conversation ID to resync")
+            actor = await facade._ensure_actor_for_record(fresh)
+            if (
+                actor.snapshot().state is SessionState.RUNNING
+                or facade._has_active_turn_task(sid)
+                or await facade._is_adopted_turn_live(sid, actor)
+            ):
+                raise ValueError(f"Session {sid} is running; cannot resync mid-turn")
+
+            # Detach local connection only (preserving Host), replace EventLog, then
+            # reconnect with suppress_replay=False to capture full authoritative replay.
+            await actor.detach(cancel_turn=False)
+            fresh_log = EventLog()
+            facade._event_logs[sid] = fresh_log
+            await actor.ensure()
+            driver = actor.driver
+            connect_fn = getattr(driver, "connect", None) if driver is not None else None
+            if callable(connect_fn):
+                params = inspect.signature(connect_fn).parameters
+                kw: dict[str, Any] = {}
+                if "adopt" in params:
+                    kw["adopt"] = False
+                if "suppress_replay" in params:
+                    kw["suppress_replay"] = False
+                await connect_fn(**kw)
+            facade._sync_record(actor.snapshot(), background_recovery_enabled=True)
+            return len(fresh_log.get_events(0))
+
+    async def handoff_session(
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+        seed: bool = True,
+        seed_text: str | None = None,
+        handoff_token: str | None = None,
+    ) -> Any:
+        """Hand off a v2 session to a fresh successor (spawn-then-retire), or delegate legacy."""
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._resolve_v2_record(session_id)
+        if record is None:
+            return await facade._legacy.handoff_session(
+                session_id,
+                reason=reason,
+                seed=seed,
+                seed_text=seed_text,
+                handoff_token=handoff_token,
+            )
+        if facade._is_draining():
+            from agent_bridge.session_manager import DaemonDrainingError
+
+            raise DaemonDrainingError("session")
+        sid = record.session_id
+        if sid in facade._handoffs_in_progress:
+            raise ValueError(f"Session {sid} handoff is already in progress")
+        facade._handoffs_in_progress.add(sid)
+        try:
+            meta = dict(record.metadata)
+            target = deserialize_spawn_target(meta.get("target"), record.cwd)
+            successor = await facade.start_session(
+                target=target,
+                agent_name=meta.get("agent_name"),
+                caller_id=meta.get("caller_id"),
+                caller_session_id=meta.get("caller_session_id"),
+                permission_callback=facade._permission_callbacks.get(sid),
+                mcp_servers=meta.get("mcp_servers"),
+                copilot_args=meta.get("copilot_args"),
+                env_overrides=meta.get("env_overrides"),
+                caller_owner_ref=meta.get("caller_owner_ref"),
+                model=meta.get("model"),
+                effort=meta.get("effort"),
+                cwd=record.cwd,
+                use_core_v2=True,
+                metadata={"predecessor_session_id": sid},
+            )
+            succ_id = str(successor.session_id)
+            facade._registry.merge_metadata(sid, {"successor_session_id": succ_id})
+            handoff_data = {
+                "predecessor_session_id": sid,
+                "successor_session_id": succ_id,
+                "reason": reason or "manual",
+                "handoff_token": handoff_token,
+            }
+            facade._event_log_for(sid).append("session_handoff", handoff_data)
+            facade._event_log_for(succ_id).append("session_handoff", handoff_data)
+            if seed and seed_text:
+                await facade.submit_prompt(succ_id, seed_text)
+            await facade.stop_session(
+                sid,
+                reap_host=False,
+                cancel_turn=False,
+                allow_background_recovery=False,
+            )
+            return successor
+        finally:
+            facade._handoffs_in_progress.discard(sid)
+
+    async def reattach_session_hosts(
+        self,
+        *,
+        remote_recovery_timeout: float = 60.0,
+        claim_hosts: bool = True,
+        recover_cold: bool = True,
+    ) -> int:
+        """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
+        facade = cast("CoreV2SessionFacade", self)
+        reattached = 0
+        for record in facade._registry.list_all():
+            sid = record.session_id
+            facade._restore_progress_from_events(sid)
+            for unknown_turn in facade._registry.list_turns_by_status(sid, "dispatched"):
+                facade._registry.update_turn_status(
+                    sid, int(unknown_turn["turn_index"]), "unknown_interrupted"
+                )
+                facade._event_log_for(sid).append(
+                    "turn_recovery_unknown",
+                    {
+                        "turn_index": int(unknown_turn["turn_index"]),
+                        "dedup_key": unknown_turn.get("dedup_key"),
+                    },
+                )
+            if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
+                continue
+            actor = await facade._ensure_actor_for_record(record)
+            snap = await actor.try_reattach(passive=True)
+            if snap is not None:
+                facade._adopted_hosts.add(sid)
+                acp_sid: str | None = None
+                with contextlib.suppress(Exception):
+                    acp_sid = await facade._connect_driver_if_supported(
+                        actor,
+                        adopt=bool(record.acp_session_id),
+                    )
+                driver = actor.driver
+                client = getattr(driver, "acp_client", None) if driver is not None else None
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        client.adopted_hosted_turn = True
+                facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
+                reattached += 1
+                facade._schedule_pending_drain(sid)
+        legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)
+        if callable(legacy_reattach):
+            params = inspect.signature(legacy_reattach).parameters
+            fwd: dict[str, Any] = {}
+            if "remote_recovery_timeout" in params:
+                fwd["remote_recovery_timeout"] = remote_recovery_timeout
+            if "claim_hosts" in params:
+                fwd["claim_hosts"] = claim_hosts
+            if "recover_cold" in params:
+                fwd["recover_cold"] = recover_cold
+            reattached += int(await legacy_reattach(**fwd))
+        return reattached
+
+    def set_draining(
+        self,
+        value: bool,
+        *,
+        reason: str | None = None,
+        source: str | None = None,
+    ) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        facade._legacy.set_draining(value, reason=reason, source=source)
+        if not value:
+            facade._wake_queued_sessions()
+
+    def set_private_draining(self, value: bool) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        facade._legacy.set_private_draining(value)
+        if not value:
+            facade._wake_queued_sessions()
+
+    def _v2_running_session_ids(self, *, exclude_session_id: str | None = None) -> list[str]:
+        facade = cast("CoreV2SessionFacade", self)
+        running: list[str] = []
+        for record in facade._registry.list_all():
+            if record.session_id == exclude_session_id:
+                continue
+            actor = facade._engine.get_actor(record.session_id)
+            if (
+                (actor is not None and actor.snapshot().state is SessionState.RUNNING)
+                or facade._has_active_turn_task(record.session_id)
+            ):
+                running.append(record.session_id)
+        return running
+
+    async def drain(
+        self,
+        *,
+        timeout: float = 300.0,
+        poll: float = 1.0,
+        force: bool = False,
+        reason: str | None = None,
+        source: str = "drain-endpoint",
+        exclude_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Open the reversible drain gate across v2 and legacy without closing stores."""
+        facade = cast("CoreV2SessionFacade", self)
+        v2_error: BaseException | None = None
+        legacy_result: dict[str, Any] = {"drained": True}
+        legacy_error: BaseException | None = None
+        cancel_mode = bool(getattr(facade._legacy, "_cancel_turns_on_redeploy", False))
+        deadline = time.monotonic() + max(0.0, float(timeout))
+
+        set_draining = getattr(facade._legacy, "set_draining", None)
+        if callable(set_draining):
+            with contextlib.suppress(Exception):
+                set_draining(True, reason=reason, source=source)
+
+        v2_preserved: list[str] = []
+        if cancel_mode:
+            for sid in facade._v2_running_session_ids(exclude_session_id=exclude_session_id):
+                actor = facade._engine.get_actor(sid)
+                if actor is not None:
+                    try:
+                        await actor.interrupt()
+                    except Exception as exc:
+                        if v2_error is None:
+                            v2_error = exc
+        else:
+            v2_preserved = facade._v2_running_session_ids(exclude_session_id=exclude_session_id)
+
+        legacy_drain = getattr(facade._legacy, "drain", None)
+        if callable(legacy_drain):
+            try:
+                raw_res = await legacy_drain(
+                    timeout=timeout,
+                    poll=poll,
+                    force=force,
+                    reason=reason,
+                    source=source,
+                    exclude_session_id=exclude_session_id,
+                )
+                if isinstance(raw_res, dict):
+                    legacy_result = dict(raw_res)
+            except Exception as exc:
+                legacy_error = exc
+
+        sleep_step = max(0.01, min(float(poll), 0.25))
+        while time.monotonic() < deadline:
+            v2_busy_now = (
+                facade._v2_running_session_ids(exclude_session_id=exclude_session_id)
+                if cancel_mode
+                else []
+            )
+            if not v2_busy_now and facade._active_v2_starts <= 0 and facade._active_v2_admissions <= 0:
+                break
+            await asyncio.sleep(sleep_step)
+
+        v2_still_busy = (
+            facade._v2_running_session_ids(exclude_session_id=exclude_session_id)
+            if cancel_mode
+            else []
+        )
+        if v2_still_busy or facade._active_v2_starts > 0 or facade._active_v2_admissions > 0:
+            legacy_result["drained"] = bool(force)
+            if "clean" in legacy_result:
+                legacy_result["clean"] = False
+            legacy_result["v2_busy"] = v2_still_busy
+        if v2_preserved:
+            legacy_result["v2_preserved"] = v2_preserved
+
+        if v2_error is not None and legacy_error is not None:
+            raise RuntimeError(
+                f"drain failed in both core_v2 ({v2_error}) and legacy ({legacy_error})"
+            ) from v2_error
+        if legacy_error is not None:
+            raise legacy_error
+        if v2_error is not None:
+            raise v2_error
+        return legacy_result
+
+    async def shutdown_core_v2(self) -> None:
+        """Final non-destructive teardown of the ``core_v2`` engine, transports, and registry."""
+        facade = cast("CoreV2SessionFacade", self)
+        facade._closed = True
+        errors: list[BaseException] = []
+        for drain_task in list(facade._drain_tasks):
+            if not drain_task.done():
+                drain_task.cancel()
+        if facade._drain_tasks:
+            await asyncio.gather(*facade._drain_tasks, return_exceptions=True)
+            facade._drain_tasks.clear()
+        for task in list(facade._turn_tasks.values()):
+            if not task.done():
+                task.cancel()
+        if facade._turn_tasks:
+            await asyncio.gather(*facade._turn_tasks.values(), return_exceptions=True)
+            facade._turn_tasks.clear()
+        try:
+            await facade._engine.shutdown()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            try:
+                for transport in list(facade._transports.values()):
+                    aclose = getattr(transport, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception as exc:
+                            errors.append(exc)
+            finally:
+                with contextlib.suppress(Exception):
+                    facade._registry.close()
+        if len(errors) == 1:
+            raise errors[0]
+        if len(errors) > 1:
+            summary = "; ".join(str(err) for err in errors)
+            raise RuntimeError(
+                f"core_v2 shutdown encountered {len(errors)} errors: {summary}"
+            ) from errors[0]

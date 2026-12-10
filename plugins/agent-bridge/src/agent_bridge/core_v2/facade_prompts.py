@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_bridge.session_status import SessionStatus
@@ -18,6 +19,16 @@ if TYPE_CHECKING:
 log = logging.getLogger("agent-bridge.core-v2.facade")
 
 
+@dataclass
+class _TurnHandle:
+    """Mutable fence tracking whether an admitted facade turn has reached ``actor.submit()``."""
+
+    turn_index: int
+    generation: int
+    dispatched: bool = False
+    interrupted: bool = False
+
+
 class _FacadePromptsMixin:
     """Turn admission, background execution, and durable pending-prompt draining."""
 
@@ -29,16 +40,34 @@ class _FacadePromptsMixin:
         *,
         turn_index: int,
         dedup_key: str | None,
+        handle: _TurnHandle,
     ) -> dict[str, Any]:
         facade = cast("CoreV2SessionFacade", self)
         event_log = facade._event_log_for(session_id)
+        if handle.interrupted or facade._turn_generations.get(session_id, 0) != handle.generation:
+            facade._registry.update_turn_status(session_id, turn_index, "interrupted")
+            event_log.append(
+                "turn_complete",
+                {"turn_index": turn_index, "stop_reason": "interrupted"},
+            )
+            return {"stop_reason": "interrupted", "turn_index": turn_index}
         start_evt = event_log.append("turn_start", {"turn_index": turn_index, "prompt": prompt})
+        handle.dispatched = True
+        facade._registry.update_turn_status(session_id, turn_index, "dispatched")
         try:
             result = await actor.submit(prompt, dedup_key=dedup_key)
         except Exception as exc:
+            facade._registry.update_turn_status(session_id, turn_index, "failed")
             facade._sync_record(actor.snapshot())
             event_log.append("turn_error", {"turn_index": turn_index, "error": str(exc)})
+            emitted = event_log.get_events(start_evt.id)
+            if not any(evt.event in ("error", "turn_complete") for evt in emitted):
+                event_log.append(
+                    "error",
+                    {"message": str(exc), "turn_index": turn_index},
+                )
             raise
+        facade._registry.update_turn_status(session_id, turn_index, "completed")
         acp_sid = result.get("acp_session_id") if isinstance(result, dict) else None
         facade._sync_record(
             actor.snapshot(),
@@ -71,64 +100,90 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         if facade._closed or facade._is_draining():
             return
-        if facade._registry.count_pending_prompts(session_id) <= 0:
+        has_work = (
+            facade._registry.peek_next_admitted_turn(session_id) is not None
+            or facade._registry.count_pending_prompts(session_id) > 0
+        )
+        if not has_work:
             return
         if facade._has_active_turn_task(session_id):
             return
 
         async def _drain_next() -> None:
-            async with facade._turn_lock_for(session_id):
-                while True:
-                    if facade._closed or facade._is_draining():
-                        return
-                    if facade._has_active_turn_task(session_id):
-                        return
-                    record = facade._registry.get(session_id)
-                    if record is None or record.state is SessionState.STOPPED:
-                        return
-                    nxt = facade._registry.peek_next_pending_prompt(session_id)
-                    if nxt is None:
-                        return
-                    actor = await facade._ensure_actor_for_record(record)
-                    snap = actor.snapshot()
-                    if snap.state is SessionState.RUNNING:
-                        return
-                    # Ensure live connection BEFORE removing the durable queued prompt,
-                    # so a recovery failure never discards the prompt.
-                    if snap.state is SessionState.DISCONNECTED or actor.driver is None:
-                        try:
-                            snap = await actor.ensure()
-                            facade._sync_record(snap)
-                        except Exception as exc:
-                            log.debug("Pending drain deferred for %s: %s", session_id, exc)
+            facade._active_v2_admissions += 1
+            try:
+                async with facade._turn_lock_for(session_id):
+                    while True:
+                        if facade._closed or facade._is_draining():
                             return
-                    prompt_text = str(nxt["prompt"])
-                    q_key = nxt.get("dedup_key")
-                    committed = facade._registry.commit_pending_prompt_as_turn(
-                        session_id,
-                        int(nxt["id"]),
-                        prompt=prompt_text,
-                        dedup_key=q_key,
-                        payload_hash=canonical_payload_hash({"prompt": prompt_text}),
-                    )
-                    if committed is None:
-                        continue
-                    turn_index, is_new = committed
-                    if not is_new:
-                        # Already-admitted dedup_key: skip and continue draining next distinct prompt.
-                        continue
-                    facade._event_log_for(session_id).append(
-                        "prompt_dequeued",
-                        {"queue_id": nxt["id"], "caller_id": nxt["caller_id"]},
-                    )
-                    facade._start_turn_task(
-                        session_id,
-                        actor,
-                        prompt_text,
-                        turn_index=turn_index,
-                        dedup_key=q_key,
-                    )
-                    return
+                        if facade._has_active_turn_task(session_id):
+                            return
+                        record = facade._registry.get(session_id)
+                        if record is None or record.state is SessionState.STOPPED:
+                            return
+                        # Recover never-dispatched admitted turns before draining newly queued prompts.
+                        admitted = facade._registry.peek_next_admitted_turn(session_id)
+                        nxt = (
+                            None
+                            if admitted is not None
+                            else facade._registry.peek_next_pending_prompt(session_id)
+                        )
+                        if admitted is None and nxt is None:
+                            return
+                        actor = await facade._ensure_actor_for_record(record)
+                        snap = actor.snapshot()
+                        if snap.state is SessionState.RUNNING:
+                            return
+                        # Ensure live connection BEFORE removing a durable queued prompt,
+                        # so a recovery failure never discards the prompt.
+                        if snap.state is SessionState.DISCONNECTED or actor.driver is None:
+                            try:
+                                snap = await actor.ensure()
+                                facade._sync_record(snap)
+                            except Exception as exc:
+                                log.debug("Pending drain deferred for %s: %s", session_id, exc)
+                                return
+                        if facade._closed or facade._is_draining():
+                            return
+                        if admitted is not None:
+                            facade._start_turn_task(
+                                session_id,
+                                actor,
+                                str(admitted["prompt"]),
+                                turn_index=int(admitted["turn_index"]),
+                                dedup_key=admitted.get("dedup_key"),
+                            )
+                            return
+                        assert nxt is not None
+                        prompt_text = str(nxt["prompt"])
+                        q_key = nxt.get("dedup_key")
+                        committed = facade._registry.commit_pending_prompt_as_turn(
+                            session_id,
+                            int(nxt["id"]),
+                            prompt=prompt_text,
+                            dedup_key=q_key,
+                            payload_hash=canonical_payload_hash({"prompt": prompt_text}),
+                        )
+                        if committed is None:
+                            continue
+                        turn_index, is_new = committed
+                        if not is_new:
+                            # Already-admitted dedup_key: skip and continue draining next distinct prompt.
+                            continue
+                        facade._event_log_for(session_id).append(
+                            "prompt_dequeued",
+                            {"queue_id": nxt["id"], "caller_id": nxt["caller_id"]},
+                        )
+                        facade._start_turn_task(
+                            session_id,
+                            actor,
+                            prompt_text,
+                            turn_index=turn_index,
+                            dedup_key=q_key,
+                        )
+                        return
+            finally:
+                facade._active_v2_admissions -= 1
 
         with contextlib.suppress(RuntimeError):
             drain_task: asyncio.Task[None] = asyncio.get_running_loop().create_task(_drain_next())
@@ -145,6 +200,11 @@ class _FacadePromptsMixin:
         dedup_key: str | None,
     ) -> None:
         facade = cast("CoreV2SessionFacade", self)
+        handle = _TurnHandle(
+            turn_index=turn_index,
+            generation=facade._turn_generations.get(session_id, 0),
+        )
+        facade._turn_handles[session_id] = handle
         task = asyncio.create_task(
             facade._run_turn_background(
                 session_id,
@@ -152,6 +212,7 @@ class _FacadePromptsMixin:
                 prompt,
                 turn_index=turn_index,
                 dedup_key=dedup_key,
+                handle=handle,
             )
         )
         facade._turn_tasks[session_id] = task
@@ -159,6 +220,8 @@ class _FacadePromptsMixin:
         def _on_done(done_task: asyncio.Task[dict[str, Any]]) -> None:
             if facade._turn_tasks.get(session_id) is done_task:
                 facade._turn_tasks.pop(session_id, None)
+            if facade._turn_handles.get(session_id) is handle:
+                facade._turn_handles.pop(session_id, None)
             if not done_task.cancelled():
                 exc = done_task.exception()
                 if exc is not None:
@@ -178,9 +241,14 @@ class _FacadePromptsMixin:
         dedup_key: str | None = None,
     ) -> int:
         facade = cast("CoreV2SessionFacade", self)
+        if facade._is_draining():
+            from agent_bridge.session_manager import DaemonDrainingError
+
+            raise DaemonDrainingError("turn")
         p_hash = canonical_payload_hash({"prompt": prompt})
         turn_index, is_new = facade._registry.allocate_turn_index(
             session_id,
+            prompt=prompt,
             dedup_key=dedup_key,
             payload_hash=p_hash,
         )
@@ -198,7 +266,9 @@ class _FacadePromptsMixin:
     async def wait_turn(self, session_id: str) -> dict[str, Any] | None:
         """Await the currently running background turn task for ``session_id``, if any."""
         facade = cast("CoreV2SessionFacade", self)
-        task = facade._turn_tasks.get(session_id)
+        record = facade._resolve_v2_record(session_id)
+        sid = record.session_id if record is not None else session_id
+        task = facade._turn_tasks.get(sid)
         if task is None:
             return None
         return await asyncio.shield(task)
@@ -240,7 +310,7 @@ class _FacadePromptsMixin:
         **kwargs: Any,
     ) -> int:
         facade = cast("CoreV2SessionFacade", self)
-        record = facade._registry.get(session_id)
+        record = facade._resolve_v2_record(session_id)
         if record is None:
             return int(
                 await facade._legacy.submit_prompt(
@@ -251,6 +321,7 @@ class _FacadePromptsMixin:
                     **kwargs,
                 )
             )
+        sid = record.session_id
         if facade._is_draining():
             from agent_bridge.session_manager import DaemonDrainingError
 
@@ -258,51 +329,59 @@ class _FacadePromptsMixin:
 
         from agent_bridge.session_prompts import SessionNotRunningError, SessionStoppedError
 
-        async with facade._turn_lock_for(session_id):
-            fresh = facade._require_record(session_id)
-            if expected_native_session_id is not None:
-                if (
-                    not expected_native_session_id
-                    or fresh.acp_session_id != expected_native_session_id
-                ):
-                    raise ValueError(
-                        "expected_native_mismatch: retained native conversation changed"
+        facade._active_v2_admissions += 1
+        try:
+            async with facade._turn_lock_for(sid):
+                if facade._is_draining():
+                    from agent_bridge.session_manager import DaemonDrainingError
+
+                    raise DaemonDrainingError("turn")
+                fresh = facade._require_record(sid)
+                if expected_native_session_id is not None:
+                    if (
+                        not expected_native_session_id
+                        or fresh.acp_session_id != expected_native_session_id
+                    ):
+                        raise ValueError(
+                            "expected_native_mismatch: retained native conversation changed"
+                        )
+                    no_resume = True
+
+                if dedup_key is not None:
+                    existing_turn = facade._peek_existing_turn_key(
+                        sid,
+                        dedup_key,
+                        canonical_payload_hash({"prompt": prompt}),
                     )
-                no_resume = True
+                    if existing_turn is not None:
+                        return existing_turn
 
-            if dedup_key is not None:
-                existing_turn = facade._peek_existing_turn_key(
-                    session_id,
-                    dedup_key,
-                    canonical_payload_hash({"prompt": prompt}),
-                )
-                if existing_turn is not None:
-                    return existing_turn
+                actor = await facade._ensure_actor_for_record(fresh)
+                snap = actor.snapshot()
+                if snap.state is SessionState.RUNNING or facade._has_active_turn_task(sid):
+                    raise ValueError(f"Session {sid} is running, not idle")
+                if facade._registry.count_pending_prompts(sid) > 0:
+                    raise ValueError(f"Session {sid} has queued prompts, not idle")
+                if no_resume and snap.state is SessionState.STOPPED:
+                    raise SessionStoppedError(
+                        f"{SessionStoppedError.code}: Session {sid} is stopped"
+                    )
+                if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
+                    raise SessionNotRunningError(
+                        f"{SessionNotRunningError.code}: Session {sid} has no running client"
+                    )
+                if snap.state is SessionState.STOPPED:
+                    snap = await actor.ensure()
+                    facade._sync_record(snap, background_recovery_enabled=True)
 
-            actor = await facade._ensure_actor_for_record(fresh)
-            snap = actor.snapshot()
-            if snap.state is SessionState.RUNNING or facade._has_active_turn_task(session_id):
-                raise ValueError(f"Session {session_id} is running, not idle")
-            if facade._registry.count_pending_prompts(session_id) > 0:
-                raise ValueError(f"Session {session_id} has queued prompts, not idle")
-            if no_resume and snap.state is SessionState.STOPPED:
-                raise SessionStoppedError(
-                    f"{SessionStoppedError.code}: Session {session_id} is stopped"
+                return await facade._admit_turn_locked(
+                    sid,
+                    actor,
+                    prompt,
+                    dedup_key=dedup_key,
                 )
-            if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
-                raise SessionNotRunningError(
-                    f"{SessionNotRunningError.code}: Session {session_id} has no running client"
-                )
-            if snap.state is SessionState.STOPPED:
-                snap = await actor.ensure()
-                facade._sync_record(snap, background_recovery_enabled=True)
-
-            return await facade._admit_turn_locked(
-                session_id,
-                actor,
-                prompt,
-                dedup_key=dedup_key,
-            )
+        finally:
+            facade._active_v2_admissions -= 1
 
     async def submit_or_queue_prompt(
         self,
@@ -315,7 +394,7 @@ class _FacadePromptsMixin:
         **kwargs: Any,
     ) -> dict[str, Any]:
         facade = cast("CoreV2SessionFacade", self)
-        record = facade._registry.get(session_id)
+        record = facade._resolve_v2_record(session_id)
         if record is None:
             return dict(
                 await facade._legacy.submit_or_queue_prompt(
@@ -326,87 +405,110 @@ class _FacadePromptsMixin:
                     **kwargs,
                 )
             )
+        sid = record.session_id
 
         from agent_bridge.session_prompts import SessionNotRunningError, SessionStoppedError
 
-        async with facade._turn_lock_for(session_id):
-            fresh = facade._require_record(session_id)
-            actor = await facade._ensure_actor_for_record(fresh)
-            snap = actor.snapshot()
-            if dedup_key is not None:
-                existing_turn = facade._peek_existing_turn_key(
-                    session_id,
-                    dedup_key,
-                    canonical_payload_hash({"prompt": prompt}),
+        facade._active_v2_admissions += 1
+        try:
+            async with facade._turn_lock_for(sid):
+                fresh = facade._require_record(sid)
+                actor = await facade._ensure_actor_for_record(fresh)
+                snap = actor.snapshot()
+                if dedup_key is not None:
+                    existing_turn = facade._peek_existing_turn_key(
+                        sid,
+                        dedup_key,
+                        canonical_payload_hash({"prompt": prompt}),
+                    )
+                    if existing_turn is not None:
+                        return {
+                            "queued": False,
+                            "turn_index": existing_turn,
+                            "status": STATE_TO_STATUS[snap.state].value,
+                            "session_id": sid,
+                        }
+                if no_resume and snap.state is SessionState.STOPPED:
+                    raise SessionStoppedError(
+                        f"{SessionStoppedError.code}: Session {sid} is stopped"
+                    )
+                must_queue = (
+                    snap.state is SessionState.RUNNING
+                    or facade._has_active_turn_task(sid)
+                    or facade._registry.count_pending_prompts(sid) > 0
+                    or facade._is_draining()
                 )
-                if existing_turn is not None:
+                if must_queue:
+                    qid, pos = facade._registry.enqueue_pending_prompt(
+                        sid,
+                        prompt,
+                        caller_id=caller_id,
+                        dedup_key=dedup_key,
+                    )
                     return {
-                        "queued": False,
-                        "turn_index": existing_turn,
+                        "queued": True,
+                        "queue_id": qid,
+                        "position": pos,
                         "status": STATE_TO_STATUS[snap.state].value,
-                        "session_id": session_id,
+                        "session_id": sid,
                     }
-            if no_resume and snap.state is SessionState.STOPPED:
-                raise SessionStoppedError(
-                    f"{SessionStoppedError.code}: Session {session_id} is stopped"
-                )
-            must_queue = (
-                snap.state is SessionState.RUNNING
-                or facade._has_active_turn_task(session_id)
-                or facade._registry.count_pending_prompts(session_id) > 0
-                or facade._is_draining()
-            )
-            if must_queue:
-                qid, pos = facade._registry.enqueue_pending_prompt(
-                    session_id,
+                if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
+                    raise SessionNotRunningError(
+                        f"{SessionNotRunningError.code}: Session {sid} has no running client"
+                    )
+                if snap.state is SessionState.STOPPED:
+                    snap = await actor.ensure()
+                    facade._sync_record(snap, background_recovery_enabled=True)
+                # Recheck drain gate right before allocation after any await above.
+                if facade._is_draining():
+                    qid, pos = facade._registry.enqueue_pending_prompt(
+                        sid,
+                        prompt,
+                        caller_id=caller_id,
+                        dedup_key=dedup_key,
+                    )
+                    return {
+                        "queued": True,
+                        "queue_id": qid,
+                        "position": pos,
+                        "status": STATE_TO_STATUS[actor.snapshot().state].value,
+                        "session_id": sid,
+                    }
+                turn_index = await facade._admit_turn_locked(
+                    sid,
+                    actor,
                     prompt,
-                    caller_id=caller_id,
                     dedup_key=dedup_key,
                 )
                 return {
-                    "queued": True,
-                    "queue_id": qid,
-                    "position": pos,
-                    "status": STATE_TO_STATUS[snap.state].value,
-                    "session_id": session_id,
+                    "queued": False,
+                    "turn_index": turn_index,
+                    "status": SessionStatus.RUNNING.value,
+                    "session_id": sid,
                 }
-            if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
-                raise SessionNotRunningError(
-                    f"{SessionNotRunningError.code}: Session {session_id} has no running client"
-                )
-            if snap.state is SessionState.STOPPED:
-                snap = await actor.ensure()
-                facade._sync_record(snap, background_recovery_enabled=True)
-            turn_index = await facade._admit_turn_locked(
-                session_id,
-                actor,
-                prompt,
-                dedup_key=dedup_key,
-            )
-            return {
-                "queued": False,
-                "turn_index": turn_index,
-                "status": SessionStatus.RUNNING.value,
-                "session_id": session_id,
-            }
+        finally:
+            facade._active_v2_admissions -= 1
 
     def list_pending_queue(self, session_id: str) -> list[dict[str, Any]]:
         facade = cast("CoreV2SessionFacade", self)
-        if facade._registry.get(session_id) is not None:
-            return facade._registry.list_pending_prompts(session_id)
+        record = facade._resolve_v2_record(session_id)
+        if record is not None:
+            return facade._registry.list_pending_prompts(record.session_id)
         return list(facade._legacy.list_pending_queue(session_id))
 
     def remove_pending_prompt(self, session_id: str, queue_id: int) -> bool:
         facade = cast("CoreV2SessionFacade", self)
-        if facade._registry.get(session_id) is not None:
-            return facade._registry.remove_pending_prompt(session_id, queue_id)
+        record = facade._resolve_v2_record(session_id)
+        if record is not None:
+            return facade._registry.remove_pending_prompt(record.session_id, queue_id)
         return bool(facade._legacy.remove_pending_prompt(session_id, queue_id))
 
     def clear_pending_queue(self, session_id: str) -> None:
         facade = cast("CoreV2SessionFacade", self)
-        if facade._registry.get(session_id) is not None:
-            cleared = facade._registry.clear_pending_prompts(session_id)
+        record = facade._resolve_v2_record(session_id)
+        if record is not None:
+            cleared = facade._registry.clear_pending_prompts(record.session_id)
             if cleared > 0:
-                facade._event_log_for(session_id).append("queue_cleared", {"cleared": cleared})
+                facade._event_log_for(record.session_id).append("queue_cleared", {"cleared": cleared})
             return
         facade._legacy.clear_pending_queue(session_id)

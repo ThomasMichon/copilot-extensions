@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -29,20 +30,24 @@ def supports_core_v2_target(
     target: SpawnTarget | None,
     *,
     extra_kwargs: Mapping[str, Any] | None = None,
+    platform: str | None = None,
 ) -> bool:
     """Return whether ``target`` and launch kwargs are supported natively by ``core_v2``.
 
     Unsupported shapes (``remote-acp`` peer links, elevated subdaemons,
-    unresolved project/worktree targets requiring ``uses_worktree_owner``, and
-    retained workspace-creation/parity callbacks) delegate to the legacy
-    ``SessionManager`` instead of silently changing execution venue.
+    unresolved project/worktree targets requiring ``uses_worktree_owner``,
+    retained workspace-creation/parity callbacks, and local targets on
+    non-Linux platforms where the v2 subreaper launcher is unavailable)
+    delegate to the legacy ``SessionManager`` instead of silently failing or
+    changing execution venue.
     """
+    eff_platform = sys.platform if platform is None else platform
     if extra_kwargs:
         for key in _LEGACY_ONLY_START_KWARGS:
             if extra_kwargs.get(key) is not None:
                 return False
     if target is None:
-        return True
+        return eff_platform.startswith("linux")
     if target.type == "remote-acp" or target.elevated:
         return False
     if target.uses_worktree_owner:
@@ -53,7 +58,11 @@ def supports_core_v2_target(
         return True
     if isinstance(target.container, dict) and target.container.get("name"):
         return isinstance(target.container.get("ssh"), dict)
-    return target.type in {"local", "command", "ssh"}
+    if target.type == "ssh":
+        return True
+    if target.type in {"local", "command"}:
+        return eff_platform.startswith("linux")
+    return False
 
 
 def _merged_env(target: SpawnTarget, metadata: Mapping[str, Any]) -> dict[str, str]:
