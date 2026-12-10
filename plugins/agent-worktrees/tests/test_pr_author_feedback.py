@@ -837,3 +837,42 @@ def test_retry_during_preflight_outage_preserves_consumed_uncertainty_and_confli
     )
     assert conflict_gt["reason"] == "operation-conflict"
     assert conflict_gt["actions"]["comment"]["status"] == "not-attempted"
+
+    # Confirmed write followed by outage replay preserves ok=True + receipt and attaches refresh error.
+    gh_backend2 = _GitHubBackend()
+    gh_confirmed = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="confirmed-outage-gh", body="Confirmed body",
+        token="tok", state_dir=tmp_path, runner=gh_backend2.runner,
+    )
+    assert gh_confirmed["ok"] is True
+    gh_confirmed_replay = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="confirmed-outage-gh", body="Confirmed body",
+        token="tok", state_dir=tmp_path, runner=gh_outage,
+    )
+    assert gh_confirmed_replay["ok"] is True
+    assert gh_confirmed_replay["reconciled"] is True
+    assert gh_confirmed_replay["actions"]["comment"]["status"] == "confirmed"
+    assert gh_confirmed_replay["receipt"]["id"] == 100
+    assert "github unreachable" in gh_confirmed_replay["reconciliation_error"]
+
+    gt_backend2 = _GiteaBackend()
+    gt_confirmed = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="confirmed-outage-gt", body="Confirmed body",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend2.curl,
+    )
+    assert gt_confirmed["ok"] is True
+    gt_confirmed_replay = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="confirmed-outage-gt", body="Confirmed body",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_outage,
+    )
+    assert gt_confirmed_replay["ok"] is True
+    assert gt_confirmed_replay["reconciled"] is True
+    assert gt_confirmed_replay["actions"]["comment"]["status"] == "confirmed"
+    assert gt_confirmed_replay["receipt"]["id"] == 500
+    assert gt_confirmed_replay["reconciliation_error"]

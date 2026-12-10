@@ -377,7 +377,7 @@ class _GitHubFeedbackExecutor:
             return res
         original = prior.get("result")
         post_receipt = prior.get("post_receipt")
-        if isinstance(original, dict) and not original.get("ok"):
+        if isinstance(original, dict):
             res = deepcopy(original)
             if res.get("receipt") is None and isinstance(post_receipt, dict):
                 res["receipt"] = deepcopy(post_receipt)
