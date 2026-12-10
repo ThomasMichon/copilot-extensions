@@ -489,3 +489,77 @@ def test_failed_tunnel_close_after_attach_failure_is_retained_and_settled_before
         assert created_tunnels[1].closed is True
 
     asyncio.run(_run())
+
+
+def test_reconcile_waits_for_concurrent_close_pending_tunnels_before_reopening() -> None:
+    close_entered = asyncio.Event()
+    release_close = asyncio.Event()
+
+    @dataclass
+    class _BlockingTunnel:
+        local_host: str = "127.0.0.1"
+        local_port: int = 40001
+        close_calls: int = 0
+        closed: bool = False
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            if self.close_calls == 1:
+                raise OSError("initial close failed")
+            if self.close_calls == 2:
+                close_entered.set()
+                await release_close.wait()
+                raise OSError("second close also failed")
+            self.closed = True
+
+    async def _run() -> None:
+        reg = _sample_reg()
+        created: list[_BlockingTunnel] = []
+
+        @dataclass
+        class _CustomTransport(_FakeTransport):
+            async def open_tunnel(self, r: HostRegistration) -> TunnelHandle:
+                t = _BlockingTunnel(local_port=40001 + len(created))
+                created.append(t)
+                return t
+
+        transport = _CustomTransport(registrations_by_attempt=[[reg]])
+        attach_attempts = 0
+
+        async def attach_fn(*_: Any) -> _FakeAttachment:
+            nonlocal attach_attempts
+            attach_attempts += 1
+            if attach_attempts == 1:
+                raise far_side_v2.FarSideError("unavailable")
+            return _FakeAttachment(last_acked=0)
+
+        reconciler = RegistrationReconciler(attach_fn=attach_fn)
+        target = SessionHostTarget(session_id="sess-1", secret_hex="f" * 64, launch_id=reg.launch_id)
+
+        # First reconcile fails attach and fails close -> retains tunnel 1.
+        r1 = await reconciler.reconcile_once(target, transport)
+        assert r1.outcome is ReconcileOutcome.UNREACHABLE
+        assert len(created) == 1
+
+        # Start close_pending_tunnels() which blocks inside tunnel.close() and will fail.
+        cleanup_task = asyncio.create_task(reconciler.close_pending_tunnels())
+        await asyncio.wait_for(close_entered.wait(), timeout=5.0)
+
+        # Concurrent reconcile_once() must wait for cleanup_task rather than opening a second tunnel.
+        reconcile_task = asyncio.create_task(reconciler.reconcile_once(target, transport))
+        await asyncio.sleep(0.02)
+        assert not reconcile_task.done()
+        assert len(created) == 1
+
+        # Let cleanup_task fail; reconcile_task then runs its own retry (call #3 -> succeeds) and opens tunnel 2.
+        release_close.set()
+        await cleanup_task
+        r2 = await asyncio.wait_for(reconcile_task, timeout=5.0)
+        assert r2.outcome is ReconcileOutcome.RECONNECTED
+        assert created[0].closed is True
+        assert len(created) == 2
+        assert reconciler._cleanup_locks == {}
+        assert r2.connected is not None
+        await r2.connected.close()
+
+    asyncio.run(_run())

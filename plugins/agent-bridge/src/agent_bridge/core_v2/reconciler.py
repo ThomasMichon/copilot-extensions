@@ -145,6 +145,32 @@ class RegistrationReconciler:
     def __init__(self, *, attach_fn: AttachFn = attach_driver_v2) -> None:
         self._attach_fn = attach_fn
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
+        self._cleanup_locks: dict[str, list[Any]] = {}
+
+    def _borrow_cleanup_lock(self, session_id: str) -> asyncio.Lock:
+        entry = self._cleanup_locks.get(session_id)
+        if entry is None:
+            lock = asyncio.Lock()
+            self._cleanup_locks[session_id] = [lock, 1]
+            return lock
+        entry[1] = int(entry[1]) + 1
+        lock_obj: asyncio.Lock = entry[0]
+        return lock_obj
+
+    def _release_cleanup_lock(self, session_id: str) -> None:
+        entry = self._cleanup_locks.get(session_id)
+        if entry is None:
+            return
+        remaining = int(entry[1]) - 1
+        if remaining <= 0:
+            self._cleanup_locks.pop(session_id, None)
+        else:
+            entry[1] = remaining
+
+    def _retain_tunnel(self, session_id: str, tunnel: TunnelHandle) -> None:
+        bucket = self._unclosed_tunnels.setdefault(session_id, [])
+        if tunnel not in bucket:
+            bucket.append(tunnel)
 
     async def _close_or_retain(self, session_id: str, tunnel: TunnelHandle) -> bool:
         """Close ``tunnel``, retaining it under ``session_id`` if cleanup fails or cancels."""
@@ -152,31 +178,35 @@ class RegistrationReconciler:
             await tunnel.close()
             return True
         except Exception:
-            self._unclosed_tunnels.setdefault(session_id, []).append(tunnel)
+            self._retain_tunnel(session_id, tunnel)
             return False
         except BaseException:
-            self._unclosed_tunnels.setdefault(session_id, []).append(tunnel)
+            self._retain_tunnel(session_id, tunnel)
             raise
 
     async def _settle_unclosed_tunnels(self, session_id: str) -> bool:
-        """Retry cleanup for any previously unclosed tunnels for ``session_id``."""
-        pending = self._unclosed_tunnels.pop(session_id, [])
-        if not pending:
-            return True
-        remaining: list[TunnelHandle] = []
-        for idx, tunnel in enumerate(pending):
-            try:
-                await tunnel.close()
-            except Exception:
-                remaining.append(tunnel)
-            except BaseException:
-                remaining.extend(pending[idx:])
-                self._unclosed_tunnels[session_id] = remaining + self._unclosed_tunnels.get(session_id, [])
-                raise
-        if remaining:
-            self._unclosed_tunnels[session_id] = remaining + self._unclosed_tunnels.get(session_id, [])
-            return False
-        return True
+        """Serialize and retry cleanup for any unclosed tunnels for ``session_id``."""
+        lock = self._borrow_cleanup_lock(session_id)
+        try:
+            async with lock:
+                pending = list(self._unclosed_tunnels.get(session_id, ()))
+                if not pending:
+                    return True
+                all_closed = True
+                for tunnel in pending:
+                    try:
+                        await tunnel.close()
+                    except Exception:
+                        all_closed = False
+                    else:
+                        bucket = self._unclosed_tunnels.get(session_id)
+                        if bucket is not None and tunnel in bucket:
+                            bucket.remove(tunnel)
+                            if not bucket:
+                                self._unclosed_tunnels.pop(session_id, None)
+                return all_closed and not self._unclosed_tunnels.get(session_id)
+        finally:
+            self._release_cleanup_lock(session_id)
 
     async def close_pending_tunnels(self) -> None:
         """Attempt to settle all retained unclosed tunnels across all sessions."""
