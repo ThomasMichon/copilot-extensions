@@ -107,6 +107,11 @@ class RegistryState:
                 durable_collision = False
                 protocol = entry.get("notification_protocol") if isinstance(entry, dict) else None
                 legacy_cwd = protocol == LEGACY_CALLBACK_CWD
+                has_cwd = (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("notify"), dict)
+                    and "cwd" in entry["notify"]
+                )
                 has_ack_fields = isinstance(entry, dict) and any(
                     field in entry for field in (
                         "pending", "registration_id", "deadline_at", "continuous", "queued",
@@ -311,6 +316,6 @@ class RegistryState:
                 except (KeyError, TypeError, ValueError, OverflowError):
                     if strict:
                         raise ValueError("invalid persisted watch subscription") from None
-                    if opted_in or legacy_cwd or durable_collision:
+                    if opted_in or legacy_cwd or has_cwd or durable_collision:
                         raise ValueError("invalid persisted acknowledged subscription") from None
             return restored

@@ -9,6 +9,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, Protocol
 
+from agent_procutil.owned_process import OwnedCleanupError
+
 from .watch_notification import event_payload
 from .watch_registry import FiredEvent, WatchRegistry
 from .watch_storage import StateCommitUncertain
@@ -44,6 +46,7 @@ class Deliveries:
         self.legacy_outcomes: deque[dict[str, str | int | bool | None]] = deque(maxlen=128)
         self.legacy_evicted = 0
         self.legacy_fenced = False
+        self.unsettled_cleanups: list[OwnedCleanupError] = []
         if retained_legacy is not None:
             with retained_legacy.lock:
                 if any(thread.is_alive() for thread in retained_legacy._native_threads):
@@ -53,7 +56,9 @@ class Deliveries:
                 self.legacy_evicted = retained_legacy.legacy_evicted
                 self.max_workers = retained_legacy.max_workers
                 self.legacy_fenced = retained_legacy.legacy_fenced
+                self.unsettled_cleanups.extend(retained_legacy.unsettled_cleanups)
                 retained_legacy.legacy_queue.clear()
+                retained_legacy.unsettled_cleanups.clear()
                 retained_legacy.legacy_fenced = True
 
     def fence_legacy(self) -> None:
@@ -187,6 +192,10 @@ class Deliveries:
                 error = None if result == 0 else "callback_nonzero"
         except subprocess.TimeoutExpired:
             error = "callback_timeout"
+        except OwnedCleanupError as cleanup_error:
+            error = "callback_error"
+            with self.lock:
+                self.unsettled_cleanups.append(cleanup_error)
         except Exception:
             error = "callback_error"
         finally:
@@ -250,6 +259,10 @@ class Deliveries:
                         error = None if type(result) is int and result == 0 else "callback_nonzero"
                     except subprocess.TimeoutExpired:
                         error = "callback_timeout"
+                    except OwnedCleanupError as cleanup_error:
+                        error = "callback_error"
+                        with self.lock:
+                            self.unsettled_cleanups.append(cleanup_error)
                     except Exception:
                         error = "callback_error"
                     with self.transaction:
@@ -359,9 +372,23 @@ class Deliveries:
                 if worker.ident is not None and worker is not threading.current_thread():
                     worker.join(max(0.0, deadline - time.monotonic()))
         with self.lock:
+            pending_cleanups = list(self.unsettled_cleanups)
+        still_unsettled: list[OwnedCleanupError] = []
+        for cleanup_error in pending_cleanups:
+            try:
+                cleanup_error.retry_cleanup(deadline=deadline)
+            except Exception:
+                still_unsettled.append(cleanup_error)
+        with self.lock:
+            self.unsettled_cleanups = [
+                item for item in self.unsettled_cleanups
+                if item not in pending_cleanups or item in still_unsettled
+            ]
             native = threading.enumerate()
             live = [worker.name for worker in self._native_threads if worker in native]
             self._native_threads.intersection_update(native)
             if self.legacy_queue and not (preserve_queued and self.legacy_fenced):
                 live.append(f"pr-notify:legacy-queued({len(self.legacy_queue)})")
+            if self.unsettled_cleanups:
+                live.append(f"pr-notify:unsettled-cleanup({len(self.unsettled_cleanups)})")
         return live

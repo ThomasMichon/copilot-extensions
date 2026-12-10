@@ -559,3 +559,153 @@ def test_v2_restore_refuses_malformed_or_contradictory_cwd_entries_strictly(
             strict=True,
         )
     assert registry.status() == {}
+
+
+def test_legacy_cwd_owned_cleanup_error_retains_custody_until_settled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_pull_requests import watch_notification
+
+    root = tmp_path / "state"
+    sub_dir = tmp_path / "sub-dir"
+    root.mkdir()
+    sub_dir.mkdir()
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+
+    retry_attempts = 0
+
+    def retry_fn(_deadline: float) -> None:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        if retry_attempts == 1:
+            raise OSError("child job still terminating")
+
+    cleanup_error = OwnedCleanupError(None, cleanup_retry=retry_fn)
+
+    def fail_owned(*_args: Any, **_kwargs: Any) -> Any:
+        raise cleanup_error
+
+    monkeypatch.setattr(watch_notification, "run_owned", fail_owned)
+
+    snapshots = {1: PRSnapshot(pr_state="open", merged=False, head_sha="a" * 40)}
+    owner = _active_writer(root, fetch=lambda _r, n: snapshots[n], poll_interval=0.02)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.activate(timeout=3)
+        assert owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 1,
+            "subscriber_id": "cleanup-sub",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(sub_dir)},
+        })["registered"] is True
+
+        snapshots[1] = PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40)
+        _wait_until(
+            lambda: len(owner.compute("status", {})["legacy_callback_history"]["outcomes"]) == 1,
+            timeout=5.0,
+        )
+        assert owner.daemon._deliveries.unsettled_cleanups == [cleanup_error]
+
+        # First drain fails cleanup retry and MUST retain writer.lock custody.
+        with pytest.raises(TimeoutError, match="unsettled-cleanup"):
+            owner.drain_and_release(timeout=0.5)
+        assert owner.writer_held
+        assert retry_attempts == 1
+        assert owner.daemon._deliveries.unsettled_cleanups == [cleanup_error]
+
+        # Second drain settles the retained cleanup and releases custody cleanly.
+        owner.drain_and_release(timeout=3.0)
+        assert not owner.writer_held
+        assert retry_attempts == 2
+        assert owner.daemon._deliveries.unsettled_cleanups == []
+    finally:
+        owner.close(timeout=3)
+
+
+def test_poll_loop_persist_refusal_rolls_back_legacy_cwd_with_original_storage_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.watch_registry import WatchKey
+    from agent_pull_requests.watch_storage import StateWriteRefused
+
+    root = tmp_path / "state"
+    sub_dir = tmp_path / "sub-dir"
+    root.mkdir()
+    sub_dir.mkdir()
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+
+    snapshots = {1: PRSnapshot(pr_state="open", merged=False, head_sha="a" * 40)}
+    owner = _active_writer(root, fetch=lambda _r, n: snapshots[n], poll_interval=0.02)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.activate(timeout=3)
+        assert owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 1,
+            "subscriber_id": "sub-rollback",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(sub_dir)},
+        })["registered"] is True
+
+        key = WatchKey("owner/repo", 1)
+        _wait_until(
+            lambda: (
+                (sub := owner.daemon._registry.subscriber(key, "sub-rollback")) is not None
+                and sub.baseline is not None
+            ),
+            timeout=5.0,
+        )
+        sub_before = owner.daemon._registry.subscriber(key, "sub-rollback")
+        assert sub_before is not None
+        original_sid = sub_before.storage_id
+        original_baseline = sub_before.baseline
+
+        # Force definite persistence refusal when the merged transition fires.
+        refused = False
+
+        def fail_write(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal refused
+            refused = True
+            raise StateWriteRefused("controlled definite write refusal")
+
+        monkeypatch.setattr(watch_transition_active, "write_private", fail_write)
+        snapshots[1] = PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40)
+        _wait_until(lambda: refused and not owner.read_ready, timeout=5.0)
+
+        restored = owner.daemon._registry.subscriber(key, "sub-rollback")
+        assert restored is not None
+        assert restored.storage_id == original_sid
+        assert restored.callback_context is True
+        assert restored.acknowledged is False
+        assert restored.notify["cwd"] == str(sub_dir)
+        assert restored.baseline == original_baseline
+    finally:
+        owner.close(timeout=3)
+
+
+def test_unversioned_legacy_list_with_notify_cwd_fails_reattach_explicitly(
+    tmp_path: Path,
+) -> None:
+    sub_dir = tmp_path / "caller-dir"
+    sub_dir.mkdir()
+    legacy_path = watch_state_paths(tmp_path).legacy_subscriptions
+    original = (json.dumps([{
+        "repo": "owner/repo",
+        "number": 1,
+        "subscriber_id": "unversioned-cwd",
+        "until": [MERGED],
+        "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(sub_dir)},
+    }]) + "\n").encode("utf-8")
+    legacy_path.write_bytes(original)
+
+    with pytest.raises(ValueError, match="invalid persisted acknowledged subscription"):
+        WatchDaemon(
+            fetch=lambda *_: pytest.fail("must not fetch on refused reattach"),
+            state_root=tmp_path,
+        )
+    assert legacy_path.read_bytes() == original

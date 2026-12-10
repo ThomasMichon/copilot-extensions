@@ -829,6 +829,16 @@ class WatchDaemon:
                 with self._persist_lock:
                     before = self._registry.revision()
                     previous = self._registry.snapshot_state()
+                    previous_sids = {
+                        (
+                            entry["repo"], entry["number"], entry["subscriber_id"],
+                            entry.get("worktrees_command", ""),
+                        ): self._registry.storage_id_for(
+                            entry["repo"], entry["number"], entry["subscriber_id"],
+                            entry.get("worktrees_command", ""),
+                        )
+                        for entry in previous
+                    }
                     fired = (
                         self._registry.apply_snapshot(
                             key, snap, fetch_revision=fetch_revision,
@@ -844,7 +854,7 @@ class WatchDaemon:
                                     self._deliveries.legacy(event)
                             raise
                         except OSError:
-                            self._registry.restore_state([
+                            missing = [
                                 entry for entry in previous
                                 if self._registry.subscriber(
                                     WatchKey(
@@ -852,7 +862,21 @@ class WatchDaemon:
                                         entry.get("worktrees_command", ""),
                                     ), entry["subscriber_id"],
                                 ) is None
-                            ])
+                            ]
+                            if missing:
+                                sids = tuple(
+                                    sid for entry in missing
+                                    if (sid := previous_sids.get((
+                                        entry["repo"], entry["number"], entry["subscriber_id"],
+                                        entry.get("worktrees_command", ""),
+                                    ))) is not None
+                                )
+                                rollback = VersionedSubscriptions(
+                                    missing,
+                                    storage_ids=sids if len(sids) == len(missing) else None,
+                                    allow_callback_cwd=self._supports_callback_cwd,
+                                )
+                                self._registry.restore_state(rollback)
                             raise
             except OSError:
                 self._shutdown_event.wait(timeout=self._poll_interval)
