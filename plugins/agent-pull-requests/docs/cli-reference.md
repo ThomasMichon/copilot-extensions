@@ -47,6 +47,30 @@ agent-pull-requests attribution decode <token-or-marker> --worktrees-command <pa
 - `attribution decode` delegates `enc=` decryption to `<worktrees-command>
   identity-github decode`.
 
+## Native `associations`
+
+```text
+agent-pull-requests associations [--worktree <id>] [--claimant-dir <abs-path>] [--live] --worktrees-command <attributable-command> [--json]
+```
+
+Surfaces a worktree's durable PR associations (`record.prs`) and claimed
+cross-repo PR obligations (`kind: "pr"` claims) as primary work state through
+the selected Worktrees owner without creating a second store or forge client.
+
+- Resolves the claimant worktree via `get worktree-id` when `--worktree` is
+  omitted, honoring `--claimant-dir <abs-path>` (with inherited `GIT_*`
+  selectors stripped) for arbitrary-CWD operation.
+- Negotiates `companion-pr-observations-v1` (`--pr-associations`) from
+  `worktree-status-bundle` first; old or rolled-back runtimes refuse cleanly
+  before invoking `--pr-associations`.
+- Emits the version-1 `agent-pull-requests.pr-associations` envelope separating
+  tracked `associations` from claimed cross-repo `pr_claims` (with `held`
+  status).
+- With `--live`, enriches bound tracked associations via deduplicated on-demand
+  native `pr-watch snapshot` calls through the same Worktrees runtime, verifying
+  provider identity and reporting any per-entry failure honestly (`live_complete:
+  false`, exit 1) without inventing stale state as live.
+
 ## Native `diff`
 
 ```text

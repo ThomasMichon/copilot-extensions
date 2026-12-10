@@ -122,6 +122,9 @@ def _read(args: argparse.Namespace, prefix: list[str]) -> tuple[int, dict[str, A
 def run(
     args: argparse.Namespace, *, prefix_factory: Callable[[], list[str]] | None = None,
 ) -> int:
+    if args.command == "associations":
+        from .native_associations import run as associations_run
+        return int(associations_run(args, prefix_factory))
     if args.command == "diff":
         from .native_diff import run as diff_run
         return int(cast(Callable[..., int], diff_run)(args, prefix_factory))
