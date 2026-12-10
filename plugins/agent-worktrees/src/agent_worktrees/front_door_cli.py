@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Callable, cast
 
 from agent_procutil import no_window_kwargs  # noqa: F401 -- compatibility override seam
 
@@ -30,16 +31,16 @@ from .project_routing import (
 )
 
 
-def _core():
+def _core() -> Any:
     from . import __main__ as core
 
     return core
 
 
-def agenda_project_unavailable(argv, message: str) -> int:
+def agenda_project_unavailable(argv: list[str], message: str) -> int:
     from .agenda_cli import project_unavailable
 
-    return project_unavailable(argv, message)
+    return int(cast(Callable[[list[str], str], int], project_unavailable)(argv, message))
 
 
 def unavailable_project_response(argv: list[str], message: str) -> int | None:
@@ -53,31 +54,35 @@ def unavailable_project_response(argv: list[str], message: str) -> int | None:
         "worktree-observations", "worktree-observation-history",
         "agenda-read", "agenda-publish", "agenda-feed",
         "pr-author-ready", "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen",
+        "pr-author-comment", "pr-author-review",
     }:
         return project_resolution_failure(argv, RuntimeError(message))
     return None
 
 
-def project_resolution_failure(argv, error: Exception) -> int:
+def project_resolution_failure(argv: list[str], error: Exception) -> int:
     if argv and argv[0] == "pr-complete" and any(
         word.split("=", 1)[0] in ("--repo", "--expected-branch", "--expected-head") for word in argv[1:]
     ):
         from .pr_source_complete import project_unavailable
-        return project_unavailable(argv, str(error))
-    if argv and argv[0] in ("pr-author-ready", "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen"):
+        return int(cast(Callable[[list[str], str], int], project_unavailable)(argv, str(error)))
+    if argv and argv[0] in (
+        "pr-author-ready", "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen",
+        "pr-author-comment", "pr-author-review",
+    ):
         from .pr_author_cli import readiness_project_unavailable
 
         return readiness_project_unavailable(argv, str(error))
     if argv and argv[0] in {"worktree-data-read", "worktree-data-allocate"}:
         from .worktree_data_cli import project_unavailable
 
-        return project_unavailable(argv, str(error))
+        return int(cast(Callable[[list[str], str], int], project_unavailable)(argv, str(error)))
     if argv and argv[0] in {"agenda-read", "agenda-publish", "agenda-feed"}:
         return agenda_project_unavailable(argv, str(error))
     if argv and argv[0] in {"worktree-observations", "worktree-observation-history"}:
         from .owner_observation_cli import project_unavailable
 
-        return project_unavailable(argv, str(error))
+        return int(cast(Callable[[list[str], str], int], project_unavailable)(argv, str(error)))
     if not argv or argv[0] != "record":
         raise error
     from . import output
@@ -90,7 +95,7 @@ def project_resolution_failure(argv, error: Exception) -> int:
     return 1
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: Any) -> Any:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
         return candidate
@@ -103,7 +108,8 @@ def policy_invocation(args: list[str]) -> tuple[list[str], str | None] | None:
     if args[:1] == ["agent-policy"]:
         return args[1:], None
     if args and (args[0] in {"--project", "-p"} or args[0].startswith("--project=")):
-        remaining, project = _extract_project_flag(args)
+        extract = cast(Callable[[list[str]], tuple[list[str], str | None]], _extract_project_flag)
+        remaining, project = extract(args)
         if remaining[:1] == ["agent-policy"]:
             return remaining[1:], project
     return None
@@ -184,7 +190,8 @@ def _caller_project_worktree(anchor: Path) -> Path | None:
     from . import invocation_project
 
     try:
-        if not invocation_project._cwd_is_inside_project(anchor):
+        inside_project = cast(Callable[[Path], bool], invocation_project._cwd_is_inside_project)
+        if not inside_project(anchor):
             return None
         done = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -239,7 +246,7 @@ def _worktrees_verbs() -> set[str]:
     from routing so a plugin slug can never shadow a real worktrees verb."""
     override = _core_helper("_worktrees_verbs", _worktrees_verbs)
     if override is not _worktrees_verbs:
-        return override()
+        return cast(set[str], override())
     global _WORKTREES_VERBS
     if _WORKTREES_VERBS is None:
         try:
@@ -474,7 +481,9 @@ def cmd_help_unrouted(requested: str | None = None) -> int:
         projects = inst.read_projects_registry().get("projects", {})
     except Exception:
         projects = {}
-    cwd_anchor = _git_toplevel(_safe_cwd())
+    safe_cwd = cast(Callable[[], Path], _safe_cwd)
+    git_toplevel = cast(Callable[[Path], Path | None], _git_toplevel)
+    cwd_anchor = git_toplevel(safe_cwd())
 
     matched: str | None = None
     if cwd_anchor is not None:

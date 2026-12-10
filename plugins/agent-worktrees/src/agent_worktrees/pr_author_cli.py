@@ -43,7 +43,8 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     from .pr_thread_resolution import parse_thread_id
 
     for name in ("pr-author-capabilities", "pr-update", "pr-push", "pr-author-ready",
-                 "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen"):
+                 "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen",
+                 "pr-author-comment", "pr-author-review"):
         parser = sub.add_parser(name, help={
             "pr-author-capabilities": "Report target-qualified author operations without mutation",
             "pr-update": "Repair existing PR metadata without creating or pushing",
@@ -52,11 +53,23 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             "pr-author-nudge": "Request the explicit target's configured automated reviewer without a comment",
             "pr-thread-resolve": "Close one native discussion (ADO/GitHub) with exact candidate/thread expectations",
             "pr-thread-reopen": "Reopen one native discussion (ADO/GitHub) with exact candidate/thread expectations",
+            "pr-author-comment": "Post one candidate-fenced PR comment (GitHub/Gitea) with receipt readback",
+            "pr-author-review": "Submit one candidate-fenced PR review (GitHub/Gitea) with receipt readback",
         }[name], allow_abbrev=False)
         parser.add_argument("--repo", required=True)
         parser.add_argument("--config")
         parser.add_argument("--json", action="store_true")
         if name == "pr-author-capabilities":
+            continue
+        if name in ("pr-author-comment", "pr-author-review"):
+            parser.add_argument("--number", required=True, type=int)
+            parser.add_argument("--expected-head", required=True)
+            parser.add_argument("--operation-id", required=True)
+            if name == "pr-author-review":
+                parser.add_argument("--event", required=True)
+            feedback_body = parser.add_mutually_exclusive_group(required=(name == "pr-author-comment"))
+            feedback_body.add_argument("--body")
+            feedback_body.add_argument("--body-file")
             continue
         if name in ("pr-thread-resolve", "pr-thread-reopen"):
             parser.add_argument("--number", required=True, type=int)
@@ -92,6 +105,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
     pr = resolution.repo_config.pr
     all_providers = pr.enabled and pr.provider in ("azure-devops", "github", "gitea")
     thread_supported = pr.enabled and pr.provider in ("azure-devops", "github")
+    feedback_supported = pr.enabled and pr.provider in ("github", "gitea")
     return {
         "schema": SCHEMA, "version": 1, "repo": repository, "provider": pr.provider,
         "operations": {
@@ -104,6 +118,8 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
             "reviewer-request": pr.enabled and pr.provider == "github",
             "thread-resolve": thread_supported,
             "thread-reopen": thread_supported,
+            "comment-post": feedback_supported,
+            "review-submit": feedback_supported,
             "local-source-complete": all_providers,
         },
         "source_adapter": "reachable-workspace" if all_providers else None,
@@ -156,6 +172,14 @@ def readiness_project_unavailable(argv: list[str], message: str) -> int:
     elif args.command == "pr-author-nudge":
         from . import pr_reviewer_request
         result = pr_reviewer_request.outcome(args.repo, args.number, error=message)
+    elif args.command in ("pr-author-comment", "pr-author-review"):
+        from . import pr_author_feedback
+        result = pr_author_feedback.outcome(
+            "review" if args.command == "pr-author-review" else "comment",
+            args.repo, args.number, args.expected_head, args.operation_id,
+            event=str(getattr(args, "event", "")),
+            reason="project-unavailable", error=message,
+        )
     else:
         result = pr_readiness.outcome(args.repo, args.number, error=message)
     output._json_output(result) if args.json else print(result)
@@ -206,6 +230,60 @@ def cmd_nudge(args: argparse.Namespace) -> int:
         result = pr_reviewer_request.nudge(config, args.repo, args.number)
     except (ValueError, OSError, ProviderError) as exc:
         result = pr_reviewer_request.outcome(args.repo, args.number, error=str(exc))
+    output._json_output(result) if args.json else print(result)
+    return 0 if result["ok"] else 1
+
+
+def _read_feedback_body(args: argparse.Namespace) -> str:
+    if getattr(args, "body_file", None):
+        return Path(args.body_file).read_bytes().decode("utf-8")
+    raw = getattr(args, "body", None)
+    return "" if raw is None else str(raw)
+
+
+def cmd_comment(args: argparse.Namespace) -> int:
+    """Post one explicit candidate-fenced PR comment without silent fallback."""
+    from . import pr_author_feedback, pr_cli
+
+    try:
+        _, error = pr_cli.require_claimant_worktree("pr-author-comment")
+        if error:
+            raise ValueError(error)
+        config = load_author_config(args.config, args.repo, claimant=True)
+        body = _read_feedback_body(args)
+        result = pr_author_feedback.post_comment(
+            config, args.repo, args.number,
+            expected_head=args.expected_head, operation_id=args.operation_id, body=body,
+        )
+    except (ValueError, OSError, UnicodeDecodeError, ProviderError) as exc:
+        result = pr_author_feedback.outcome(
+            "comment", args.repo, args.number, args.expected_head, args.operation_id,
+            error=str(exc),
+        )
+    output._json_output(result) if args.json else print(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    """Submit one explicit candidate-fenced PR review without silent fallback."""
+    from . import pr_author_feedback, pr_cli
+
+    try:
+        _, error = pr_cli.require_claimant_worktree("pr-author-review")
+        if error:
+            raise ValueError(error)
+        config = load_author_config(args.config, args.repo, claimant=True)
+        body = _read_feedback_body(args)
+        result = pr_author_feedback.submit_review(
+            config, args.repo, args.number,
+            expected_head=args.expected_head, operation_id=args.operation_id,
+            event=args.event, body=body,
+        )
+    except (ValueError, OSError, UnicodeDecodeError, ProviderError) as exc:
+        result = pr_author_feedback.outcome(
+            "review", args.repo, args.number, args.expected_head, args.operation_id,
+            event=str(args.event), error=str(exc),
+        )
     output._json_output(result) if args.json else print(result)
     return 0 if result["ok"] else 1
 
