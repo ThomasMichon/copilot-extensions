@@ -35,27 +35,38 @@ def _commit_all(directory: Path, message: str) -> str:
     return _git(directory, "rev-parse", "HEAD")
 
 
-def _pipeline_state(dev_head: str | None = None) -> dict[str, object]:
+def _pipeline_state(
+    dev_head: str | None = None,
+    *,
+    main_before: str | None = None,
+    paused: bool = False,
+    pause_reason: str | None = None,
+) -> dict[str, object]:
     head = dev_head or ("a" * 40)
     return {
         "schema": pf.PIPELINE_STATE_SCHEMA,
         "version": 1,
-        "paused": False,
-        "pause_reason": None,
+        "paused": paused,
+        "pause_reason": pause_reason,
         "last_promotion": {
             "dev_head": head,
-            "main_before": "b" * 40,
+            "main_before": main_before or ("b" * 40),
             "release_id": head,
             "tag": f"promote-dev-{head}",
         },
     }
 
 
-def _local_manifest(apps: list[str] | None = None, wheels_dir: str | None = "wheels") -> dict[str, object]:
+def _local_manifest(
+    apps: list[str] | None = None,
+    wheels_dir: str | None = "wheels",
+    *,
+    kind: str = "local-promotion",
+) -> dict[str, object]:
     doc: dict[str, object] = {
         "schema": pf.LOCAL_MANIFEST_SCHEMA,
         "version": pf.LOCAL_MANIFEST_VERSION,
-        "kind": "local-promotion",
+        "kind": kind,
         "source_commit": "a" * 40,
         "source_tree": "b" * 40,
         "apps": apps if apps is not None else ["worktree-manager"],
@@ -121,18 +132,38 @@ def test_validate_promoted_commit_accepts_pipeline_state_and_snapshot_and_refuse
     with pytest.raises(pf.PromotedFootprintError, match="raw source footprint"):
         pf.validate_promoted_commit(repo, raw_dev)
 
-    # 3. Genuine promoted commit with release-pipeline-state and no .changefiles passes.
+    # 3. Genuine promoted commit whose parent matches last_promotion.main_before passes.
     (repo / ".changefiles" / "sample.json").unlink()
     (repo / ".changefiles").rmdir()
+    state_file.write_text(json.dumps(_pipeline_state(main_before=raw_dev)), encoding="utf-8")
     promoted = _commit_all(repo, "promoted main")
     observed = pf.validate_promoted_commit(repo, promoted)
     assert observed["kind"] == "promoted-commit"
     assert observed["commit"] == promoted
     assert observed["marker"] == pf.PIPELINE_STATE_PATH
 
-    # 4. Promotion-snapshot commit carrying promoted-footprint.json passes.
+    # 3b. Control-only pause/resume commit on top of promoted Main also passes.
+    state_file.write_text(
+        json.dumps(_pipeline_state(main_before=raw_dev, paused=True, pause_reason="maintenance")),
+        encoding="utf-8",
+    )
+    paused_commit = _commit_all(repo, "pause promotion")
+    observed_paused = pf.validate_promoted_commit(repo, paused_commit)
+    assert observed_paused["kind"] == "promoted-commit"
+    assert observed_paused["commit"] == paused_commit
+
+    # 3c. Unpromoted source edit on top of promoted Main inheriting pipeline state fails closed.
+    (repo / "README.md").write_text("unpromoted edit\n", encoding="utf-8")
+    unpromoted_on_main = _commit_all(repo, "unpromoted source edit on top of main")
+    with pytest.raises(pf.PromotedFootprintError, match="unpromoted changes"):
+        pf.validate_promoted_commit(repo, unpromoted_on_main)
+
+    # 4. Promotion-snapshot commit carrying promoted-footprint.json passes (wheels_dir optional).
     state_file.unlink()
-    (repo / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(_local_manifest()), encoding="utf-8")
+    (repo / pf.LOCAL_MANIFEST_NAME).write_text(
+        json.dumps(_local_manifest(wheels_dir=None, kind="promotion-snapshot")),
+        encoding="utf-8",
+    )
     snapshot = _commit_all(repo, "promotion snapshot")
     observed_snap = pf.validate_promoted_commit(repo, snapshot)
     assert observed_snap["kind"] == "promoted-snapshot-commit"
@@ -144,6 +175,21 @@ def test_validate_promoted_commit_accepts_pipeline_state_and_snapshot_and_refuse
     corrupt = _commit_all(repo, "corrupt state")
     with pytest.raises(pf.PromotedFootprintError, match="Duplicate"):
         pf.validate_promoted_commit(repo, corrupt)
+
+
+@pytest.mark.parametrize("bad_wheels", [None, "", "C:/external-wheels", "C:wheels", "/abs/wheels", "../outside"])
+def test_local_promotion_manifest_requires_footprint_relative_wheels_dir(bad_wheels: str | None) -> None:
+    manifest = _local_manifest(wheels_dir=None, kind="local-promotion")
+    if bad_wheels is not None:
+        manifest["wheels_dir"] = bad_wheels
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_local_manifest(manifest)
+
+    # Explicit null wheels_dir is also refused for local-promotion.
+    manifest_null = _local_manifest(wheels_dir=None, kind="local-promotion")
+    manifest_null["wheels_dir"] = None
+    with pytest.raises(pf.PromotedFootprintError, match="requires a nonempty wheels_dir"):
+        pf.validate_local_manifest(manifest_null)
 
 
 def test_validate_promoted_directory_accepts_local_promotion_and_checkout_and_refuses_raw_source(
@@ -188,13 +234,25 @@ def test_validate_promoted_directory_accepts_local_promotion_and_checkout_and_re
         pf.validate_promoted_directory(Path("relative-dir"))
 
 
-def test_resolve_registered_promoted_folder(tmp_path: Path) -> None:
+def test_resolve_registered_promoted_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
     registry = tmp_path / "registry"
     registry.mkdir()
     promoted = tmp_path / "promoted-folder"
     (promoted / "apps" / "worktree-manager").mkdir(parents=True)
     (promoted / "wheels").mkdir()
     (promoted / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(_local_manifest()), encoding="utf-8")
+
+    home_promoted = fake_home / "suite-home-promoted"
+    (home_promoted / "apps" / "worktree-manager").mkdir(parents=True)
+    (home_promoted / "wheels").mkdir()
+    (home_promoted / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(_local_manifest()), encoding="utf-8")
 
     raw = tmp_path / "raw-worktree"
     (raw / ".changefiles").mkdir(parents=True)
@@ -204,6 +262,7 @@ def test_resolve_registered_promoted_folder(tmp_path: Path) -> None:
         json.dumps({
             "repos": {
                 "suite-promoted": {"class": "reference", platform_key: str(promoted)},
+                "suite-home": {"class": "reference", platform_key: "~/suite-home-promoted"},
                 "suite-raw": {"class": "reference", platform_key: str(raw)},
             },
         }),
@@ -213,6 +272,10 @@ def test_resolve_registered_promoted_folder(tmp_path: Path) -> None:
     folder, metadata = pf.resolve_registered_promoted_folder("suite-promoted", registry)
     assert folder == promoted
     assert metadata["kind"] == "local-promotion"
+
+    home_folder, home_meta = pf.resolve_registered_promoted_folder("suite-home", registry)
+    assert home_folder == home_promoted
+    assert home_meta["kind"] == "local-promotion"
 
     with pytest.raises(pf.PromotedFootprintError, match="raw source footprint"):
         pf.resolve_registered_promoted_folder("suite-raw", registry)

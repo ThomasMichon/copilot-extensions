@@ -100,6 +100,7 @@ def main() -> None:
         harness._git(
             args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", str(folder), str(checkout),
         )
+        harness._git(checkout, "remote", "set-url", "origin", url)
     else:
         _, url = harness._github(selection["repository"])
         checkout = args.workspace / "source"

@@ -110,3 +110,63 @@ def test_onboard_refuses_raw_source_commit_before_release_preparation(tmp_path: 
             patch("worktree_manager.bootstrap_harness._git", side_effect=fake_clone), \
             pytest.raises(promoted_footprint.PromotedFootprintError, match="raw source footprint"):
         onboard.main()
+
+
+def test_onboard_registered_checkout_restores_github_origin(tmp_path: Path) -> None:
+    import json
+    from worktree_manager import harness_state, promoted_footprint
+    from worktree_manager.bootstrap_harness import _git
+
+    source = tmp_path / "registered-promoted"
+    source.mkdir()
+    _git(source, "init", "-q", "-b", "main")
+    _git(source, "config", "user.name", "Fixture")
+    _git(source, "config", "user.email", "fixture@example.invalid")
+    _git(source, "remote", "add", "origin", "https://github.com/example/suite.git")
+    _git(source, "commit", "-q", "--allow-empty", "-m", "main before")
+    before_sha = _git(source, "rev-parse", "HEAD")
+    state_file = source / promoted_footprint.PIPELINE_STATE_PATH
+    state_file.parent.mkdir(parents=True)
+    dev_head = "a" * 40
+    state_file.write_text(
+        json.dumps({
+            "schema": promoted_footprint.PIPELINE_STATE_SCHEMA,
+            "version": 1,
+            "paused": False,
+            "pause_reason": None,
+            "last_promotion": {
+                "dev_head": dev_head,
+                "main_before": before_sha,
+                "release_id": dev_head,
+                "tag": f"promote-dev-{dev_head}",
+            },
+        }),
+        encoding="utf-8",
+    )
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "promoted main")
+
+    root = tmp_path / "root"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    platform_key = harness_state._platform_key()
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {"suite-promoted": {"class": "reference", platform_key: str(source)}}}),
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    argv = ["onboard", "--root", str(root), "--workspace", str(workspace), "--srcroot", str(tmp_path)]
+
+    with patch("sys.argv", argv), \
+            patch("worktree_manager.bootstrap_harness.refresh_registrations", return_value=None), \
+            patch("worktree_manager.runtime_source_repository.read", return_value={
+                "repository": "suite-promoted",
+                "repository_kind": "registered",
+                "reference": "main",
+            }), \
+            patch("bootstrap_manager_release.prepare", side_effect=RuntimeError("stop-after-clone")), \
+            pytest.raises(RuntimeError, match="stop-after-clone"):
+        onboard.main()
+
+    assert _git(workspace / "source", "remote", "get-url", "origin") == "https://github.com/example/suite"

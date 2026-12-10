@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import subprocess
@@ -137,11 +137,30 @@ def _validate_pipeline_state(state: dict[str, Any]) -> dict[str, Any]:
         not isinstance(last, dict)
         or not isinstance(last.get("dev_head"), str)
         or _SHA40.fullmatch(last["dev_head"]) is None
-        or not isinstance(last.get("release_id"), str)
-        or not last["release_id"]
+        or not isinstance(last.get("main_before"), str)
+        or _SHA40.fullmatch(last["main_before"]) is None
+        or last.get("release_id") != last["dev_head"]
+        or last.get("tag") != "promote-dev-" + last["dev_head"]
     ):
         raise PromotedFootprintError("Promotion state lacks valid last_promotion provenance")
     return state
+
+
+def _validate_relative_wheels_dir(wheels_dir: Any) -> str:
+    if (
+        not isinstance(wheels_dir, str)
+        or not wheels_dir
+        or wheels_dir != wheels_dir.strip()
+        or wheels_dir.startswith(("/", "\\"))
+        or "\\" in wheels_dir
+        or ":" in wheels_dir
+        or PurePosixPath(wheels_dir).is_absolute()
+        or PureWindowsPath(wheels_dir).is_absolute()
+        or bool(PureWindowsPath(wheels_dir).drive)
+        or ".." in PurePosixPath(wheels_dir).parts
+    ):
+        raise PromotedFootprintError("Promoted-footprint manifest has an invalid wheels_dir")
+    return wheels_dir
 
 
 def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -168,16 +187,12 @@ def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     ):
         raise PromotedFootprintError("Promoted-footprint manifest requires a bounded unique apps list")
     wheels_dir = manifest.get("wheels_dir")
-    if wheels_dir is not None:
-        if (
-            not isinstance(wheels_dir, str)
-            or not wheels_dir
-            or wheels_dir != wheels_dir.strip()
-            or wheels_dir.startswith(("/", "\\"))
-            or "\\" in wheels_dir
-            or ".." in Path(wheels_dir).parts
-        ):
-            raise PromotedFootprintError("Promoted-footprint manifest has an invalid wheels_dir")
+    if kind == "local-promotion":
+        if wheels_dir is None:
+            raise PromotedFootprintError("Local-promotion manifest requires a nonempty wheels_dir")
+        _validate_relative_wheels_dir(wheels_dir)
+    elif wheels_dir is not None:
+        _validate_relative_wheels_dir(wheels_dir)
     return manifest
 
 
@@ -218,6 +233,89 @@ def _parse_ls_tree(raw: str) -> dict[str, tuple[str, str, str]]:
     return entries
 
 
+def _read_commit_json(
+    checkout: Path, run_git: Callable[..., str], entry: tuple[str, str, str], marker: str,
+) -> dict[str, Any]:
+    mode, obj_kind, blob = entry
+    if mode != "100644" or obj_kind != "blob":
+        raise PromotedFootprintError(f"Promoted-footprint marker {marker} must be a regular blob")
+    size_text = run_git(checkout, "cat-file", "-s", blob).strip()
+    try:
+        size = int(size_text)
+    except ValueError as error:
+        raise PromotedFootprintError(f"Unreadable blob size for {marker}") from error
+    if size > MAX_METADATA_BYTES:
+        raise PromotedFootprintError(f"Promoted-footprint marker {marker} exceeds 1 MiB")
+    blob_text = run_git(checkout, "cat-file", "blob", blob)
+    try:
+        parsed = json.loads(blob_text, object_pairs_hook=_unique_object_pairs)
+    except ValueError as error:
+        raise PromotedFootprintError(f"Invalid JSON in {marker}: {error}") from error
+    if not isinstance(parsed, dict):
+        raise PromotedFootprintError(f"Promoted-footprint marker {marker} must be a JSON object")
+    return parsed
+
+
+def _commit_pipeline_state(
+    checkout: Path, commit: str, run_git: Callable[..., str],
+) -> tuple[str, dict[str, Any]]:
+    parents = run_git(checkout, "show", "-s", "--format=%P", commit).split()
+    if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
+        raise PromotedFootprintError(
+            f"Commit {commit[:12]} has no single-parent promotion provenance"
+        )
+    entries = _parse_ls_tree(run_git(checkout, "ls-tree", "-z", commit, "--", PIPELINE_STATE_PATH))
+    entry = entries.get(PIPELINE_STATE_PATH)
+    if entry is None:
+        raise PromotedFootprintError(f"Commit {commit[:12]} is missing {PIPELINE_STATE_PATH}")
+    return parents[0], _validate_pipeline_state(
+        _read_commit_json(checkout, run_git, entry, PIPELINE_STATE_PATH)
+    )
+
+
+def _validate_pipeline_history(
+    checkout: Path, commit: str, state: dict[str, Any], run_git: Callable[..., str],
+) -> dict[str, Any]:
+    """Verify ``commit`` is the recorded promotion commit or a control-only descendant."""
+    parents = run_git(checkout, "show", "-s", "--format=%P", commit).split()
+    if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
+        raise PromotedFootprintError(
+            f"Commit {commit[:12]} has no single-parent promotion provenance"
+        )
+    parent = parents[0]
+    promotion = state["last_promotion"]
+    current = commit
+    current_state = state
+    controls = {"paused", "pause_reason"}
+    for _ in range(64):
+        if promotion["main_before"] == parent:
+            return state
+        if type(current_state.get("paused")) is not bool or not (
+            current_state.get("pause_reason") is None
+            or isinstance(current_state.get("pause_reason"), str)
+        ):
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} differs from its recorded promotion provenance"
+            )
+        previous_parent, previous_state = _commit_pipeline_state(checkout, parent, run_git)
+        changed = run_git(
+            checkout, "diff-tree", "--no-commit-id", "--name-only", "-r", parent, current,
+        ).splitlines()
+        if (
+            {key: value for key, value in current_state.items() if key not in controls}
+            != {key: value for key, value in previous_state.items() if key not in controls}
+            or changed != [PIPELINE_STATE_PATH]
+        ):
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} contains unpromoted changes after its recorded promotion; "
+                "only promoted footprints are valid install-sources"
+            )
+        current, parent, current_state = parent, previous_parent, previous_state
+    raise PromotedFootprintError(
+        f"Commit {commit[:12]} control history exceeds its validation bound"
+    )
+
+
 def validate_promoted_commit(
     checkout: Path, commit: str, *, git: Callable[..., str] | None = None,
 ) -> dict[str, Any]:
@@ -235,33 +333,25 @@ def validate_promoted_commit(
             f"Commit {commit[:12]} is a raw source footprint (.changefiles present); "
             "only promoted footprints are valid install-sources"
         )
-    for marker, validator, kind in (
-        (PIPELINE_STATE_PATH, _validate_pipeline_state, "promoted-commit"),
-        (LOCAL_MANIFEST_NAME, validate_local_manifest, "promoted-snapshot-commit"),
-    ):
-        entry = entries.get(marker)
-        if entry is None:
-            continue
-        mode, obj_kind, blob = entry
-        if mode != "100644" or obj_kind != "blob":
-            raise PromotedFootprintError(f"Promoted-footprint marker {marker} must be a regular blob")
-        size_text = run_git(checkout, "cat-file", "-s", blob).strip()
-        try:
-            size = int(size_text)
-        except ValueError as error:
-            raise PromotedFootprintError(f"Unreadable blob size for {marker}") from error
-        if size > MAX_METADATA_BYTES:
-            raise PromotedFootprintError(f"Promoted-footprint marker {marker} exceeds 1 MiB")
-        blob_text = run_git(checkout, "cat-file", "blob", blob)
-        try:
-            parsed = json.loads(blob_text, object_pairs_hook=_unique_object_pairs)
-        except ValueError as error:
-            raise PromotedFootprintError(f"Invalid JSON in {marker}: {error}") from error
-        if not isinstance(parsed, dict):
-            raise PromotedFootprintError(f"Promoted-footprint marker {marker} must be a JSON object")
-        validated = validator(parsed)
-        key = "pipeline_state" if marker == PIPELINE_STATE_PATH else "manifest"
-        return {"kind": kind, "commit": commit, "marker": marker, key: validated}
+    pipeline_entry = entries.get(PIPELINE_STATE_PATH)
+    if pipeline_entry is not None:
+        state = _validate_pipeline_state(
+            _read_commit_json(checkout, run_git, pipeline_entry, PIPELINE_STATE_PATH)
+        )
+        _validate_pipeline_history(checkout, commit, state, run_git)
+        return {
+            "kind": "promoted-commit", "commit": commit,
+            "marker": PIPELINE_STATE_PATH, "pipeline_state": state,
+        }
+    manifest_entry = entries.get(LOCAL_MANIFEST_NAME)
+    if manifest_entry is not None:
+        manifest = validate_local_manifest(
+            _read_commit_json(checkout, run_git, manifest_entry, LOCAL_MANIFEST_NAME)
+        )
+        return {
+            "kind": "promoted-snapshot-commit", "commit": commit,
+            "marker": LOCAL_MANIFEST_NAME, "manifest": manifest,
+        }
     raise PromotedFootprintError(
         f"Commit {commit[:12]} is not a promoted footprint "
         f"(missing {PIPELINE_STATE_PATH} or {LOCAL_MANIFEST_NAME}); "
@@ -296,9 +386,9 @@ def validate_promoted_directory(directory: Path) -> dict[str, Any]:
         if wheels_rel is not None:
             wheels_path = target / wheels_rel
             _ordinary(wheels_path)
-            if not wheels_path.is_dir():
+            if not wheels_path.is_dir() or not wheels_path.resolve().is_relative_to(target.resolve()):
                 raise PromotedFootprintError(
-                    f"Promoted-footprint wheels directory is missing or not a directory: {wheels_path}"
+                    f"Promoted-footprint wheels directory is missing or outside footprint: {wheels_path}"
                 )
         for app in manifest["apps"]:
             candidates = (target / "apps" / app, target / "footprint" / "apps" / app)
@@ -356,6 +446,6 @@ def resolve_registered_promoted_folder(name: str, registry_root: Path) -> tuple[
         raise PromotedFootprintError(
             f"Registered promoted-footprint repository {name!r} has no {platform_key} path"
         )
-    folder = Path(raw_path)
+    folder = Path(raw_path).expanduser()
     metadata = validate_promoted_directory(folder)
     return folder, metadata
