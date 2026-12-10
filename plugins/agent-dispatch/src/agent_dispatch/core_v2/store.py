@@ -123,7 +123,11 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             attempt=int(row["attempt"] or 0),
             created_at=float(row["created_at"] or 0.0),
             updated_at=float(row["updated_at"] or 0.0),
-            not_before=float(row["not_before"]) if row["not_before"] is not None else None,
+            not_before=(
+                float(row["not_before"])
+                if row["not_before"] is not None and float(row["not_before"]) > 0.0
+                else None
+            ),
             pending_dedup_key=(
                 str(row["pending_dedup_key"]) if row["pending_dedup_key"] is not None else None
             ),
@@ -359,7 +363,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 )
                 self._conn.execute(
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
-                    "attempt = ?, pending_dedup_key = ?, not_before = NULL, updated_at = ? "
+                    "attempt = ?, pending_dedup_key = ?, not_before = 0.0, updated_at = ? "
                     "WHERE id = ?",
                     (worker, lease_until, next_attempt, dedup_key, ts, task_id),
                 )
@@ -385,6 +389,9 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         worker: str,
         *,
         lease_seconds: float = 900.0,
+        expected_attempt: int | None = None,
+        expected_owner: str | None = None,
+        expected_attachment_id: int | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
         """Renew a held lease or adopt an expired held lease for a verified live session."""
@@ -400,6 +407,24 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     raise TaskStoreError(
                         f"Cannot adopt/renew task {task_id!r} in status {task.status.value!r}"
                     )
+                if expected_attempt is not None and task.attempt != expected_attempt:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} attempt changed ({task.attempt} != {expected_attempt})"
+                    )
+                if expected_owner is not None and task.owner != expected_owner:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} owner changed ({task.owner!r} != {expected_owner!r})"
+                    )
+                if expected_attachment_id is not None:
+                    active = self._conn.execute(
+                        "SELECT id FROM task_attachments "
+                        "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if active is None or int(active["id"]) != expected_attachment_id:
+                        raise LeaseOwnershipError(
+                            f"Task {task_id!r} active attachment changed before lease renewal"
+                        )
                 expired = task.lease_until is not None and task.lease_until <= ts
                 if task.owner != worker and not expired:
                     raise LeaseOwnershipError(
@@ -492,8 +517,14 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     self._conn.execute("ROLLBACK")
                 raise
 
-    def release_expired_leases(self, *, now: float | None = None) -> list[str]:
-        """Return expired ``claimed``/``started`` tasks to ``queued`` atomically."""
+    def release_expired_leases(
+        self,
+        *,
+        repo: str | None = None,
+        target: str | None = None,
+        now: float | None = None,
+    ) -> list[str]:
+        """Return expired ``claimed``/``started`` tasks in scope to ``queued`` atomically."""
         ts = time.time() if now is None else float(now)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -501,8 +532,10 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 rows = self._conn.execute(
                     "SELECT id, status, owner FROM tasks "
                     "WHERE status IN ('claimed', 'started') "
-                    "AND lease_until IS NOT NULL AND lease_until <= ?",
-                    (ts,),
+                    "AND lease_until IS NOT NULL AND lease_until <= ? "
+                    "AND (? IS NULL OR repo = ?) "
+                    "AND (? IS NULL OR target IS NULL OR target = ?)",
+                    (ts, repo, repo, target, target),
                 ).fetchall()
                 released: list[str] = []
                 for row in rows:
@@ -586,7 +619,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         now: float | None = None,
     ) -> TaskRecordV2:
         ts = time.time() if now is None else float(now)
-        not_before = (ts + max(0.0, float(retry_after))) if retry_after is not None else None
+        not_before = (ts + max(0.0, float(retry_after))) if retry_after is not None else 0.0
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -776,12 +809,24 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 if task.pending_worktree_id:
                     self._conn.execute(
                         "INSERT OR IGNORE INTO v2_workspace_cleanups "
-                        "(worktree_id, task_id, created_at) VALUES (?, ?, ?)",
-                        (task.pending_worktree_id, task_id, ts),
+                        "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (task.pending_worktree_id, task_id, task.repo, task.target, ts),
                     )
+                if task.pending_dedup_key:
+                    has_active_att = self._conn.execute(
+                        "SELECT 1 FROM task_attachments "
+                        "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if has_active_att is None:
+                        self._conn.execute(
+                            "INSERT OR IGNORE INTO v2_session_cleanups "
+                            "(dedup_key, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
+                            (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                        )
                 self._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
-                    "not_before = NULL, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "updated_at = ? WHERE id = ?",
                     (target_status.value, result_json, ts, task_id),
                 )

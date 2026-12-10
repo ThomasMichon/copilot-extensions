@@ -67,6 +67,8 @@ class KeyedBridgeClient(Protocol):
 
     def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None: ...
 
+    def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool: ...
+
 
 @runtime_checkable
 class WorkspaceAuthority(Protocol):
@@ -137,9 +139,11 @@ class SupervisorV2:
         ts = time.time() if now is None else float(now)
         report = CycleReport()
 
-        # 1. Drain deferred workspace-cleanup obligations via agent-worktrees.
+        # 1a. Drain deferred workspace-cleanup obligations in scope via agent-worktrees.
         if self._workspaces is not None:
-            for wt_id, tid in self._store.list_workspace_cleanups():
+            for wt_id, tid in self._store.list_workspace_cleanups(
+                repo=self._repo, target=self._target
+            ):
                 try:
                     if self._workspaces.release_workspace(wt_id, task_id=tid):
                         self._store.complete_workspace_cleanup(wt_id)
@@ -148,16 +152,38 @@ class SupervisorV2:
                     log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
                     report.errors.append(f"workspace_cleanup:{tid}:{exc}")
 
-        # 2. Reconcile active attachments BEFORE expiring leases so a still-live
+        # 1b. Drain deferred keyed session-teardown obligations (e.g. task abandoned after
+        # an uncertain ensure_session timeout before attachment was bound).
+        for pending_dk, tid in self._store.list_session_cleanups(
+            repo=self._repo, target=self._target
+        ):
+            try:
+                if self._bridge.stop_session_by_dedup_key(
+                    pending_dk,
+                    stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
+                ):
+                    self._store.complete_session_cleanup(pending_dk)
+            except Exception as exc:
+                log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
+                report.errors.append(f"session_cleanup:{tid}:{exc}")
+
+        # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
-        for att in self._store.list_active_attachments():
+        for att in self._store.list_active_attachments(repo=self._repo, target=self._target):
             task = self._store.get_task(att.task_id)
             if task is None:
                 if att.worktree_id is not None:
+                    if self._workspaces is None:
+                        continue
                     self._store.enqueue_workspace_cleanup(
                         att.worktree_id, task_id=att.task_id, now=ts
                     )
-                self._store.detach_active_attachment(att.task_id, reason="task_missing", now=ts)
+                self._store.detach_active_attachment(
+                    att.task_id,
+                    reason="task_missing",
+                    expected_attachment_id=att.id,
+                    now=ts,
+                )
                 continue
 
             if task.status in CONCLUDED_STATUSES:
@@ -172,15 +198,23 @@ class SupervisorV2:
                     if awaiting_verification:
                         # Retain workspace & attachment until acceptance or abandonment.
                         continue
-                    if att.worktree_id is not None and self._workspaces is not None:
+                    if att.worktree_id is not None:
+                        if self._workspaces is None:
+                            # Retain attachment until a workspace authority can adjudicate release.
+                            continue
                         released = self._workspaces.release_workspace(
                             att.worktree_id,
                             task_id=task.id,
                         )
                         if not released:
                             continue
-                    self._store.detach_active_attachment(task.id, reason="concluded", now=ts)
-                    report.cleaned_attachments.append(task.id)
+                    if self._store.detach_active_attachment(
+                        task.id,
+                        reason="concluded",
+                        expected_attachment_id=att.id,
+                        now=ts,
+                    ):
+                        report.cleaned_attachments.append(task.id)
                 except Exception as exc:
                     log.warning("Cleanup failed for concluded task %s: %s", task.id, exc)
                     report.errors.append(f"cleanup:{task.id}:{exc}")
@@ -198,30 +232,36 @@ class SupervisorV2:
                     continue
 
                 if status is None or status.state.lower() not in _LIVE_SESSION_STATES:
-                    if att.worktree_id is not None:
-                        self._store.enqueue_workspace_cleanup(
-                            att.worktree_id, task_id=task.id, now=ts
-                        )
-                    self._store.detach_active_attachment(task.id, reason="session_gone", now=ts)
-                    self._store.yield_task(
+                    reconciled = self._store.reconcile_lost_attachment(
                         task.id,
-                        None if expired else self._supervisor_id,
+                        supervisor_id=self._supervisor_id,
+                        expected_attachment_id=att.id,
+                        expected_bridge_session_id=att.bridge_session_id,
+                        expected_attempt=task.attempt,
+                        expected_owner=task.owner,
+                        detach_reason="session_gone",
                         note="bridge_session_gone",
-                        preserve_pending=False,
                         now=ts,
                     )
-                    report.requeued_lost_sessions.append(task.id)
+                    if reconciled:
+                        report.requeued_lost_sessions.append(task.id)
                 else:
-                    # Adopt/renew the local lease while bridge reports a live/reconnecting session.
-                    self._store.adopt_or_renew_lease(
-                        task.id,
-                        self._supervisor_id,
-                        lease_seconds=self._lease_seconds,
-                        now=ts,
-                    )
+                    # Adopt/renew the local lease only if attempt, owner, and attachment are unchanged.
+                    with contextlib.suppress(LeaseOwnershipError):
+                        self._store.adopt_or_renew_lease(
+                            task.id,
+                            self._supervisor_id,
+                            lease_seconds=self._lease_seconds,
+                            expected_attempt=task.attempt,
+                            expected_owner=task.owner,
+                            expected_attachment_id=att.id,
+                            now=ts,
+                        )
 
-        # 3. Reclaim any remaining expired local leases (unattached or unreachable).
-        report.expired_leases.extend(self._store.release_expired_leases(now=ts))
+        # 3. Reclaim any remaining expired local leases in scope (unattached or unreachable).
+        report.expired_leases.extend(
+            self._store.release_expired_leases(repo=self._repo, target=self._target, now=ts)
+        )
 
         # 4. Dispatch eligible queued tasks up to max_concurrent.
         active_count = self._active_held_count()

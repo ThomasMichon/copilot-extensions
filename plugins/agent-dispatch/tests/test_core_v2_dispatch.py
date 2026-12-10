@@ -173,6 +173,7 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
             owner TEXT,
             lease_expires_at REAL,
             attempts INTEGER,
+            not_before REAL NOT NULL DEFAULT 0,
             created_at REAL,
             updated_at REAL
         )
@@ -246,6 +247,16 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
         )
         assert dup.created is False
         assert dup.task.id == fresh.task.id
+
+        # Claiming, yielding, and completing on a legacy NOT NULL not_before DB all succeed!
+        claimed_legacy = store.claim_next("w-new", now=96.0)
+        assert claimed_legacy is not None and claimed_legacy.id == "hist-held"
+        yielded_legacy = store.yield_task("hist-held", "w-new", now=97.0)
+        assert yielded_legacy.status is TaskStatusV2.QUEUED and yielded_legacy.not_before is None
+        reclaimed_legacy = store.claim_next("w-new", now=98.0)
+        assert reclaimed_legacy is not None and reclaimed_legacy.id == "hist-held"
+        done_legacy = store.complete_task("hist-held", worker="w-new", now=99.0)
+        assert done_legacy.status is TaskStatusV2.COMPLETED
     finally:
         store.close()
 
@@ -334,6 +345,14 @@ class _FakeKeyedBridge:
     def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
         self.stop_calls.append((bridge_session_id, dedup_key))
         self.states[bridge_session_id] = "stopped"
+
+    def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:
+        ref = self.sessions_by_key.get(dedup_key)
+        if ref is None:
+            return True
+        self.stop_calls.append((ref.session_id, stop_dedup_key))
+        self.states[ref.session_id] = "stopped"
+        return True
 
 
 @dataclass
@@ -525,5 +544,142 @@ def test_supervisor_v2_lease_expiry_adoption_verified_submit_takeover_timeout_an
         workspaces.allow_release = True
         sup.run_cycle(now=370.0)
         assert all(wt != old_wt for wt, _tid in store.list_workspace_cleanups())
+    finally:
+        store.close()
+
+
+def test_supervisor_v2_abandon_after_timeout_scoping_takeover_race_and_no_workspace_authority(
+    tmp_path: Path,
+) -> None:
+    store = TaskStoreV2(tmp_path / "dispatch.db")
+    try:
+        # 1. Abandoning a task between ensure_session timeout and retry stops the orphaned worker.
+        bridge1 = _FakeKeyedBridge()
+        ws1 = _FakeWorkspaceAuthority()
+        sup1 = SupervisorV2(
+            store=store,
+            bridge=bridge1,
+            workspaces=ws1,
+            supervisor_id="sup-a",
+            repo="org/repo-a",
+            max_concurrent=2,
+            lease_seconds=30.0,
+        )
+        t_ab = store.create_task(repo="org/repo-a", prompt="timeout-then-abandon", now=10.0).task
+        orig_ensure = bridge1.ensure_session
+
+        def timeout_once(**kw: object) -> BridgeSessionRef:
+            orig_ensure(**kw)  # type: ignore[arg-type]
+            raise TimeoutError("lost response after remote create")
+
+        bridge1.ensure_session = timeout_once  # type: ignore[method-assign]
+        sup1.run_cycle(now=10.0)
+        created_sid = next(iter(bridge1.states))
+        assert bridge1.states[created_sid] == "running"
+        bridge1.ensure_session = orig_ensure  # type: ignore[method-assign]
+
+        # Abandon while queued (still holding pending_dedup_key + pending_worktree_id).
+        store.abandon_task(t_ab.id, note="cancelled", now=15.0)
+        assert len(store.list_session_cleanups(repo="org/repo-a")) == 1
+        assert len(store.list_workspace_cleanups(repo="org/repo-a")) == 1
+        sup1.run_cycle(now=20.0)
+        assert bridge1.states[created_sid] == "stopped"
+        assert store.list_session_cleanups(repo="org/repo-a") == []
+        assert store.list_workspace_cleanups(repo="org/repo-a") == []
+
+        # 2. Scoped supervisors for repo A and repo B never adopt/expire/clean each other's work.
+        bridge_b = _FakeKeyedBridge()
+        ws_b = _FakeWorkspaceAuthority()
+        sup_b = SupervisorV2(
+            store=store,
+            bridge=bridge_b,
+            workspaces=ws_b,
+            supervisor_id="sup-b",
+            repo="org/repo-b",
+            max_concurrent=2,
+            lease_seconds=30.0,
+        )
+        t_b = store.create_task(repo="org/repo-b", prompt="repo b work", now=30.0).task
+        sup_b.run_cycle(now=30.0)
+        b_before = store.get_task(t_b.id)
+        assert b_before is not None and b_before.owner == "sup-b" and b_before.lease_until == 60.0
+        # Advance past t_b's lease expiry; running sup1 (repo-a) must NOT adopt or expire t_b!
+        r_a = sup1.run_cycle(now=100.0)
+        assert r_a.expired_leases == []
+        b_after_a = store.get_task(t_b.id)
+        assert b_after_a is not None and b_after_a.owner == "sup-b" and b_after_a.lease_until == 60.0
+        # Running sup_b DOES adopt/renew its own expired live task.
+        sup_b.run_cycle(now=100.0)
+        b_after_b = store.get_task(t_b.id)
+        assert b_after_b is not None and b_after_b.owner == "sup-b" and b_after_b.lease_until == 130.0
+
+        # 3. Delayed status probe returning gone after another supervisor replaced the attempt
+        # must NOT detach or requeue the successor's live attempt.
+        t_race = store.create_task(repo="org/repo-a", prompt="race", now=200.0).task
+        sup1.run_cycle(now=200.0)
+        att1 = store.active_attachment(t_race.id)
+        assert att1 is not None
+
+        sup_a2 = SupervisorV2(
+            store=store,
+            bridge=bridge1,
+            workspaces=ws1,
+            supervisor_id="sup-a2",
+            repo="org/repo-a",
+            max_concurrent=2,
+            lease_seconds=30.0,
+        )
+        takeover_done = False
+        orig_probe = bridge1.get_session_status
+
+        def delayed_probe_with_takeover(sid: str) -> BridgeSessionStatus | None:
+            nonlocal takeover_done
+            if sid == att1.bridge_session_id and not takeover_done:
+                takeover_done = True
+                # While sup1's probe is in flight, sup_a2 replaces expired attempt 1 with attempt 2!
+                store.reconcile_lost_attachment(
+                    t_race.id,
+                    supervisor_id="sup-a2",
+                    expected_attachment_id=att1.id,
+                    expected_bridge_session_id=att1.bridge_session_id,
+                    expected_attempt=1,
+                    expected_owner="sup-a",
+                    now=250.0,
+                )
+                sup_a2.run_cycle(now=251.0)
+                return None  # Old probe finally returns gone!
+            return orig_probe(sid)
+
+        bridge1.get_session_status = delayed_probe_with_takeover  # type: ignore[method-assign]
+        r_stale = sup1.run_cycle(now=252.0)
+        bridge1.get_session_status = orig_probe  # type: ignore[method-assign]
+        assert t_race.id not in r_stale.requeued_lost_sessions
+        t_race_now = store.get_task(t_race.id)
+        assert t_race_now is not None
+        assert t_race_now.status is TaskStatusV2.STARTED
+        assert t_race_now.attempt == 2
+        assert t_race_now.owner == "sup-a2"
+        att2 = store.active_attachment(t_race.id)
+        assert att2 is not None and att2.id != att1.id
+
+        # 4. Concluded task with workspace when workspaces=None retains attachment until authority runs.
+        store.complete_task(t_race.id, worker="sup-a2", now=260.0)
+        sup_no_ws = SupervisorV2(
+            store=store,
+            bridge=bridge1,
+            workspaces=None,
+            supervisor_id="sup-no-ws",
+            repo="org/repo-a",
+            max_concurrent=2,
+            lease_seconds=30.0,
+        )
+        r_no_ws = sup_no_ws.run_cycle(now=265.0)
+        assert r_no_ws.cleaned_attachments == []
+        assert bridge1.states[att2.bridge_session_id] == "stopped"
+        assert store.active_attachment(t_race.id) is not None
+        # Once a supervisor WITH workspace authority runs, workspace releases and attachment detaches.
+        r_with_ws = sup_a2.run_cycle(now=270.0)
+        assert t_race.id in r_with_ws.cleaned_attachments
+        assert store.active_attachment(t_race.id) is None
     finally:
         store.close()

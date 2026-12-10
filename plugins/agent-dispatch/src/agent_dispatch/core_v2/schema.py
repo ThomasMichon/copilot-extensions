@@ -24,7 +24,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("attempt", "INTEGER NOT NULL DEFAULT 0"),
     ("created_at", "REAL NOT NULL DEFAULT 0"),
     ("updated_at", "REAL NOT NULL DEFAULT 0"),
-    ("not_before", "REAL"),
+    ("not_before", "REAL NOT NULL DEFAULT 0"),
     ("pending_dedup_key", "TEXT"),
     ("pending_worktree_id", "TEXT"),
 )
@@ -54,7 +54,7 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             attempt INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL DEFAULT 0,
-            not_before REAL,
+            not_before REAL NOT NULL DEFAULT 0,
             pending_dedup_key TEXT,
             pending_worktree_id TEXT
         )
@@ -162,6 +162,27 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS v2_workspace_cleanups (
             worktree_id TEXT PRIMARY KEY,
             task_id TEXT NOT NULL,
+            repo TEXT,
+            target TEXT,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    wc_cols = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(v2_workspace_cleanups)")
+    }
+    if "repo" not in wc_cols:
+        conn.execute("ALTER TABLE v2_workspace_cleanups ADD COLUMN repo TEXT")
+    if "target" not in wc_cols:
+        conn.execute("ALTER TABLE v2_workspace_cleanups ADD COLUMN target TEXT")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS v2_session_cleanups (
+            dedup_key TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            repo TEXT,
+            target TEXT,
             created_at REAL NOT NULL
         )
         """
