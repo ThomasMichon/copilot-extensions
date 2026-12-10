@@ -2626,22 +2626,30 @@ find no resident and stay without one until something else called
 `_ensure_status_monitor()`. On the native Windows PowerShell path, every such
 hook then reported that it could not evaluate policy.
 
-Both tool-hook paths now ask the selected runtime to start an absent
-resident. The Python client does it when its request found no
-`status-monitor.lock` or nothing accepted on the published endpoint; the
-native PowerShell path does the same and starts the request through WMI so it
-is not tied to the hook's process tree. The request
-(`hook_runtime.request_resident_ensure`) is rate-limited to one per 30 seconds
-through `~/.agent-worktrees/status-monitor-ensure.requested`, never waits,
-and runs only when the selected runtime's packaged
-`hook-runtime-contract.json` declares `resident-ensure-v1`. It launches
-`status-monitor-ensure`, which calls the ordinary `_ensure_status_monitor()`
-boundary: enablement, resident-recovery holds and single-active ownership
-stay with the runtime, and it never reaps. Older runtimes that do not declare
-the capability are left unchanged. The current event is still answered by its
+Both pre-tool hook paths now ask the selected runtime to start an absent
+resident. The Python client does it when its request got no answer and
+`hook_runtime.ensure_absent_resident` finds no `status-monitor.lock`, or a
+loopback endpoint that refuses a 0.2-second connect. A live resident that
+declines an event is not absent. The native PowerShell path does the same,
+but only with the resolved interpreter of the selected `versions\` slot and
+only when that slot's packaged contract declares the capability.
+
+`hook_runtime.request_resident_ensure` first takes this interval's single
+attempt: an exclusive `status-monitor-ensure.requested.claim` file guards the
+check and update of `~/.agent-worktrees/status-monitor-ensure.requested`, so
+overlapping hooks start at most one request per 30 seconds. Unsupported
+runtimes and failed starts spend the attempt too. When the selected runtime's
+packaged `hook-runtime-contract.json` declares `resident-ensure-v1`, it runs
+`status-monitor-ensure` as an ordinary child of the hook and waits for it for
+at most 8 seconds. The request is never detached or launched through WMI. That
+command calls the ordinary `_ensure_status_monitor()` boundary: enablement,
+resident-recovery holds, single-active ownership and the monitor's durable,
+attributed launch stay with the runtime, and it never reaps. It took about
+1.6 seconds on a Windows host. Older runtimes that do not declare the
+capability are left unchanged. The current event is still answered by its
 existing path (local fallback or the unavailable notice); later events reach
-the restarted resident. Contextual installations
-(`COPILOT_EXTENSIONS_CONTEXT`) are out of scope.
+the restarted resident. Post-tool events and contextual installations
+(`COPILOT_EXTENSIONS_CONTEXT`) do not ask.
 
 A version bump publishes a fresh `~/.agent-worktrees/versions/<v>` slot and
 calls `status-monitor-restart` (`_restart_status_monitor`) from that new

@@ -160,7 +160,9 @@ function Invoke-ResidentPostTool {
             [int]$socket.GetSocketOption(
                 [Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::Error) -ne 0) {
             # Nothing accepted on the published endpoint: the rendezvous is stale.
-            try { Request-SelectedResidentEnsure -Runtime (Get-PostToolRuntimeRoot) } catch {}
+            if ($Kind -ceq 'preToolUse') {
+                try { Request-SelectedResidentEnsure -Runtime (Get-PostToolRuntimeRoot) } catch {}
+            }
             return $null
         }
         $offset = 0
@@ -239,12 +241,29 @@ function Invoke-ResidentPostTool {
     }
 }
 
+function Start-SelectedResidentEnsure {
+    param([string]$Python, [string]$Arguments)
+    # An ordinary, owned child; the runtime's ensure boundary does any durable monitor launch.
+    $info = [Diagnostics.ProcessStartInfo]::new($Python, $Arguments)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.WorkingDirectory = $env:SystemRoot
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardInput.Close()
+        $null = $process.WaitForExit(9000)
+    } finally { $process.Dispose() }
+}
+
 function Request-SelectedResidentEnsure {
     param([string]$Runtime)
     # Ask only; the selected runtime keeps enablement, recovery holds and ownership.
     if ($env:COPILOT_EXTENSIONS_CONTEXT) { return }
+    $marker = [IO.Path]::Combine($Runtime, 'status-monitor-ensure.requested')
     try {
-        $marker = [IO.Path]::Combine($Runtime, 'status-monitor-ensure.requested')
         if ([IO.File]::Exists($marker)) {
             $age = ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($marker)).TotalSeconds
             if ($age -ge 0 -and $age -lt 30) { return }
@@ -264,14 +283,12 @@ function Request-SelectedResidentEnsure {
             'Lib\site-packages\agent_worktrees\_runtime_assets\scripts\hook-runtime-contract.json')
         if (-not [IO.File]::Exists($contract) -or
             -not [IO.File]::ReadAllText($contract).Contains('"resident-ensure-v1"')) { return }
-        # WMI starts the request outside this hook's process tree and job.
-        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
-        $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-            CommandLine = '"' + $python + '" -I -S -B "' + $client + '" residentEnsure "' + $Runtime.TrimEnd('\') + '"'
-            CurrentDirectory = $env:SystemRoot
-            ProcessStartupInformation = $startup
-        } -ErrorAction Stop
-    } catch {}
+        Start-SelectedResidentEnsure -Python $python -Arguments (
+            '-I -S -B "' + $client + '" residentEnsure "' + $Runtime.TrimEnd('\') + '"')
+    } catch {
+        # A failed start still spends this interval's attempt.
+        try { [IO.File]::WriteAllText($marker, '') } catch {}
+    }
 }
 
 function Invoke-SelectedResidentToolHook {
@@ -292,7 +309,7 @@ function Invoke-SelectedResidentToolHook {
     $snapshot = $null
     $endpoint = Read-PostToolBoundedJson ([IO.Path]::Combine($runtime, 'status-monitor.lock')) 16384 ([ref]$snapshot)
     if ($null -eq $endpoint) {
-        Request-SelectedResidentEnsure -Runtime $runtime
+        if ($Kind -ceq 'preToolUse') { Request-SelectedResidentEnsure -Runtime $runtime }
         throw 'Selected resident rendezvous is unavailable'
     }
     $endpoint = ConvertFrom-ManagedWorktreesJson $snapshot

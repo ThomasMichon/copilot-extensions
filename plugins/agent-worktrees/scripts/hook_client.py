@@ -855,8 +855,8 @@ def decide(
         return {"_stderr": _POST_UNCONFIRMED}
     if remote is not None:
         return remote
-    if kind in {"preToolUse", "postToolUse"} and not contextual and (runtime := _selected_runtime_root(home)):
-        getattr(_RUNTIME, "ensure_absent_resident", bool)(runtime)  # rate-limited, detached, never raises
+    if kind == "preToolUse" and not contextual and (runtime := _selected_runtime_root(home)):
+        getattr(_RUNTIME, "ensure_absent_resident", bool)(runtime)  # claimed, bounded, never raises
     if kind == "sessionStart" and not contextual and _resident_started(payload, home):
         return {}
     if kind == "preToolUse":

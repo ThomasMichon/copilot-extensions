@@ -2744,23 +2744,30 @@ def test_native_tool_hook_requests_ensure_for_absent_resident(
         f". '{escaped}'\n"
         "$script:launches = [Collections.Generic.List[string]]::new()\n"
         "$script:python = 'C:\\elsewhere\\python.exe'\n"
+        "$script:startFails = $false\n"
         "function Get-ManagedWorktreesPython { $script:python }\n"
-        "function New-CimInstance { 'startup' }\n"
-        "function Invoke-CimMethod { param($ClassName, $MethodName, $Arguments, $ErrorAction)\n"
-        "  $script:launches.Add($Arguments.CommandLine) }\n"
-        "function Invoke-Case {\n"
-        "  try { $null = Invoke-SelectedResidentToolHook -Kind postToolUse -Raw '{}' } catch {}\n"
+        "function Start-SelectedResidentEnsure { param([string]$Python, [string]$Arguments)\n"
+        "  if ($script:startFails) { throw 'start failed' }\n"
+        "  $script:launches.Add('\"' + $Python + '\" ' + $Arguments) }\n"
+        "function Invoke-Case([string]$Kind = 'preToolUse') {\n"
+        "  try { $null = Invoke-SelectedResidentToolHook -Kind $Kind -Raw '{}' } catch {}\n"
         "  $script:launches.Count }\n"
         "$foreign = Invoke-Case\n"
         f"$script:python = '{str(slot_python).replace(chr(39), chr(39) * 2)}'\n"
+        "$post = Invoke-Case 'postToolUse'\n"
         "$missing = Invoke-Case\n"
         f"[IO.File]::WriteAllText('{marker}', '')\n"
         "$limited = Invoke-Case\n"
         f"[IO.File]::Delete('{marker}')\n"
         f"[IO.File]::WriteAllText('{lock}', '{stale}')\n"
         "$stale = Invoke-Case\n"
-        "[Console]::Out.Write((ConvertTo-Json @{foreign=$foreign; missing=$missing; limited=$limited;"
-        " stale=$stale; commands=@($script:launches)} -Compress))\n",
+        f"[IO.File]::Delete('{marker}')\n"
+        "$script:startFails = $true\n"
+        "$null = Invoke-Case\n"
+        f"$failedThrottled = [IO.File]::Exists('{marker}')\n"
+        "[Console]::Out.Write((ConvertTo-Json @{foreign=$foreign; post=$post; missing=$missing;"
+        " limited=$limited; stale=$stale; failedThrottled=$failedThrottled;"
+        " commands=@($script:launches)} -Compress))\n",
         encoding="utf-8",
     )
     env = os.environ.copy()
@@ -2773,12 +2780,42 @@ def test_native_tool_hook_requests_ensure_for_absent_resident(
     )
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
-    # Only the selected slot's declared runtime is asked; then once per interval.
-    assert (observed["foreign"], observed["missing"], observed["limited"], observed["stale"]) == (0, 1, 1, 2)
+    # Only pre-tool events ask, only the selected slot's declared runtime, once per interval.
+    assert (observed["foreign"], observed["post"], observed["missing"], observed["limited"],
+            observed["stale"], observed["failedThrottled"]) == (0, 0, 1, 1, 2, True)
     client = admitted_protocol_script.with_name("hook_client.py")
     for command in observed["commands"]:
         assert command.startswith(f'"{slot_python}" -I -S -B ')
         assert command.endswith(f'"{client}" residentEnsure "{root}"')
+
+
+@pytest.mark.portfolio_tier("T2")
+@pytest.mark.effect("process")
+@pytest.mark.effect("filesystem")
+@pytest.mark.skipif(os.name != "nt", reason="native Windows tool-hook path")
+def test_native_ensure_request_is_an_owned_waited_child(tmp_path: Path, admitted_protocol_script: Path) -> None:
+    from agent_procutil import no_window_kwargs
+
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if shell is None:
+        pytest.skip("PowerShell unavailable")
+    done = tmp_path / "done.txt"
+    child = tmp_path / "child.py"
+    child.write_text(f"import time\ntime.sleep(1)\nopen({str(done)!r}, 'w').write('x')\n", encoding="utf-8")
+    harness = tmp_path / "start.ps1"
+    harness.write_text(
+        f". '{str(admitted_protocol_script).replace(chr(39), chr(39) * 2)}'\n"
+        f"Start-SelectedResidentEnsure -Python '{sys.executable}' -Arguments '\"{child}\"'\n"
+        f"[Console]::Out.Write([IO.File]::Exists('{done}'))\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    # The request finished before the hook continued, and wrote nothing to the hook's output.
+    assert result.stdout == "True"
 
 
 @pytest.mark.portfolio_tier("T2")

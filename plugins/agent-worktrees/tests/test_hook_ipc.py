@@ -3396,30 +3396,48 @@ def test_absent_resident_tool_hook_requests_runtime_ensure_once(
             "hook_generation": "g", "hook_capabilities": ["native-tool-policy-v1"],
         }), encoding="utf-8")
     launches: list[tuple[list[str], dict[str, Any]]] = []
-    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: launches.append((argv, kwargs)))
+    waits: list[float] = []
+
+    def popen(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        launches.append((argv, kwargs))
+        return SimpleNamespace(wait=lambda timeout: waits.append(timeout))
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(hook_client, "_fallback_pre", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(hook_client, "_fallback_post", lambda *_args, **_kwargs: {})
     event = {"sessionId": "plain-cli", "cwd": str(tmp_path), "toolName": "edit", "toolArgs": {}}
     assert hook_client.decide("preToolUse", event, home=tmp_path) == {}
-    assert hook_client.decide("postToolUse", event, home=tmp_path) == {}
+    assert hook_client.decide("preToolUse", event, home=tmp_path) == {}
+    # One attempt per interval, whatever the number of tool events or runtime support.
+    assert (root / "status-monitor-ensure.requested").exists()
+    assert not (root / "status-monitor-ensure.requested.claim").exists()
     if capabilities and "resident-ensure-v1" in capabilities:
-        # One request per interval, whatever the number of tool events.
         assert len(launches) == 1
         argv, kwargs = launches[0]
         assert argv == [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
         assert kwargs["cwd"] != str(root)  # never hold the runtime directory open
         assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        assert "start_new_session" not in kwargs and not kwargs["creationflags"] & 0x01000208
+        # The hook owns and bounds the request; it is never detached.
+        assert waits == [hook_client._RUNTIME._RESIDENT_ENSURE_WAIT_S]
     else:
         assert not launches
-        assert not (root / "status-monitor-ensure.requested").exists()
 
 
 def test_resident_ensure_request_rate_limit_expires(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     root, _python = _selected_slot(tmp_path, ["resident-ensure-v1"])
     launches: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "Popen", lambda argv, **_kwargs: launches.append(argv))
+
+    def popen(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        launches.append(argv)
+        return SimpleNamespace(wait=lambda timeout: None)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
     request = hook_client._RUNTIME.request_resident_ensure
     clock = time.time()
+    claim = root / "status-monitor-ensure.requested.claim"
+    claim.touch()  # an overlapping hook holds this interval's claim
+    assert not request(root, now=lambda: clock)
+    claim.unlink()
     assert request(root, now=lambda: clock)
     assert not request(root, now=lambda: clock + 29)
     assert request(root, now=lambda: clock + 31)

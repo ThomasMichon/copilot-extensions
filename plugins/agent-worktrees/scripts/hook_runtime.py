@@ -432,54 +432,68 @@ def resident_started(runtime: Path, launch_key: str) -> bool:
 RESIDENT_ENSURE_CAPABILITY = "resident-ensure-v1"
 _RESIDENT_ENSURE_MARKER = "status-monitor-ensure.requested"
 _RESIDENT_ENSURE_INTERVAL_S = 30.0
+_RESIDENT_ENSURE_WAIT_S = 8.0
 
 
-def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.time) -> bool:
-    """Ask the selected runtime to start an absent resident; never wait for it.
-
-    The runtime's ``status-monitor-ensure`` keeps enablement, recovery holds and
-    single-active ownership; this side only rate-limits the request and starts it
-    when the selected runtime declares support.
-    """
+def _claim_resident_ensure(runtime: Path, now: Callable[[], float]) -> bool:
+    """Atomically take this interval's single attempt, supported or not."""
     marker = runtime / _RESIDENT_ENSURE_MARKER
+    claim = runtime / (_RESIDENT_ENSURE_MARKER + ".claim")
     try:
-        if 0 <= now() - marker.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
-            return False
+        if not 0 <= now() - claim.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
+            claim.unlink()  # left by an interrupted claimant
     except FileNotFoundError:
         pass
+    try:
+        descriptor = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            if 0 <= now() - marker.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
+                return False
+        except FileNotFoundError:
+            pass
+        marker.touch()
+        os.utime(marker, (now(), now()))
+        return True
+    finally:
+        os.close(descriptor)
+        claim.unlink(missing_ok=True)
+
+
+def request_resident_ensure(
+    runtime: Path, *, now: Callable[[], float] = time.time, wait_s: float = _RESIDENT_ENSURE_WAIT_S,
+) -> bool:
+    """Run the selected runtime's ``status-monitor-ensure`` as an owned, bounded child.
+
+    That command keeps enablement, recovery holds, single-active ownership and the
+    monitor's durable launch. This side takes at most one attempt per interval
+    across processes, and only runs it when the selected runtime declares support.
+    """
+    try:
+        if not _claim_resident_ensure(runtime, now):
+            return False
     except OSError:
         return False
     python = runtime_python(runtime)
     if python is None or RESIDENT_ENSURE_CAPABILITY not in (lifecycle_capabilities(python) or []):
         return False
-    try:
-        marker.touch()
-        os.utime(marker, (now(), now()))
-    except OSError:
-        return False
     import subprocess
 
-    argv = [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
-    options: dict[str, object] = {
-        "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-        "cwd": os.environ.get("SystemRoot", "C:\\Windows") if os.name == "nt" else "/", "close_fds": True,
-    }
-    if os.name == "nt":
-        # Outlive a hook job when it allows breakaway; the monitor itself is launched durably.
-        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200,
-        )
-        for flags in (detached | 0x01000000, detached):
-            try:
-                subprocess.Popen(argv, creationflags=flags, **options)  # type: ignore[call-overload]
-                return True
-            except OSError:
-                continue
-        return False
     try:
-        subprocess.Popen(argv, start_new_session=True, **options)  # type: ignore[call-overload]
+        process = subprocess.Popen(
+            [str(python), "-m", "agent_worktrees", "status-monitor-ensure"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=os.environ.get("SystemRoot", "C:\\Windows") if os.name == "nt" else "/",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except OSError:
         return False
+    try:
+        process.wait(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        pass  # still this hook's child; never killed or detached here
     return True
 
 
