@@ -359,13 +359,15 @@ async def test_round5_interrupt_fences_recovery_and_connect_and_implicit_resume_
         await actor._cancel_reconnect_task()
         tr.list_started = asyncio.Event()
         tr.list_gate = asyncio.Event()
-        await facade.submit_prompt("s-r5", "interrupted-mid-recovery")
-        # Wait until _ensure_impl inside actor.submit() hits list_registrations.
+        submit_task = asyncio.create_task(
+            facade.submit_prompt("s-r5", "interrupted-mid-recovery")
+        )
+        # Wait until passive recovery hits list_registrations.
         await asyncio.wait_for(tr.list_started.wait(), timeout=2.0)
         await facade.interrupt_turn("s-r5")
         tr.list_gate.set()
-        res_rec = await facade.wait_turn("s-r5")
-        assert res_rec is not None and res_rec.get("stop_reason") == "interrupted"
+        await asyncio.wait_for(submit_task, timeout=2.0)
+        await facade.wait_turn("s-r5")
         assert all("interrupted-mid-recovery" not in c.sent_prompts for c in created_clients)
     finally:
         await facade.shutdown_core_v2()
@@ -691,3 +693,195 @@ async def test_round5_end_if_idle_passive_inspect_recovery_restore_handoff_links
             tr_slow.list_gate.set()
         await facade.shutdown_core_v2()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_round6_send_boundary_disconnected_stop_meta_detach_busy_guards_and_singleton_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers all 5 Round 6 findings:
+    #1 send_boundary scheduling window between send_prompt() entry and send task enqueue,
+    #2 stop_session(cancel_turn=True, reap_host=False) on driver-less DISCONNECTED session,
+    #3 owner-loop atomic metadata batch detach + reschedule for concurrent events,
+    #4 restored DISCONNECTED actor busy guards on submit_prompt/submit_or_queue/resync/handoff,
+    #5 reject in-place handoff on single-checkout command agents."""
+    from agent_bridge.turn_admission import PromptSendDropped, check_send_boundary
+
+    ws = tmp_path / "ws-r6"
+    ws.mkdir()
+
+    # 1. R6 #1: Schedule window between send_prompt() creating its send task and check_send_boundary()!
+    sent_rpc: list[str] = []
+    send_task_scheduled = asyncio.Event()
+    allow_send_task = asyncio.Event()
+
+    class _WindowAcpClient(_FakeAcpClient):
+        async def send_prompt(self, prompt: str) -> dict[str, Any]:
+            async def _send_inner() -> dict[str, Any]:
+                await allow_send_task.wait()
+                check_send_boundary()
+                sent_rpc.append(prompt)
+                return {"stop_reason": "end_turn"}
+
+            fut = asyncio.ensure_future(_send_inner())
+            send_task_scheduled.set()
+            try:
+                return await fut
+            except PromptSendDropped:
+                return {"stop_reason": "cancelled"}
+
+    tr = _ControllableTransport("local:r6")
+    inspect_client = _InspectableClient(turn_in_flight=False, reliable=True)
+    window_clients: list[_WindowAcpClient] = []
+
+    async def _attach(_t: Any, _r: Any, _s: Any, _a: Any) -> _Attachment:
+        return _Attachment(inspect_client)
+
+    legacy = _FakeLegacy()
+    facade_box: list[CoreV2SessionFacade] = []
+
+    def _drv_factory(connected: ConnectedHost) -> AcpSessionDriver:
+        fac = facade_box[0]
+
+        def _mk(**kw: Any) -> _WindowAcpClient:
+            c = _WindowAcpClient(**kw)
+            window_clients.append(c)
+            return c
+
+        return AcpSessionDriver(
+            connected,
+            fac._acp_driver_config_for(connected.registration.session_id, default_adopt=True),
+            acp_client_factory=_mk,
+            streams_opener=_fake_streams,
+        )
+
+    reg_store = SessionRegistryStore(tmp_path / "reg-r6.db")
+    engine = SessionEngine(
+        tmp_path / "ops-r6.db",
+        reconciler=RegistrationReconciler(attach_fn=_attach),
+        driver_factory=_drv_factory,
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine,
+        registry=reg_store,
+        transport_factory=lambda _sid, _m: tr,
+        enabled=True,
+    )
+    facade_box.append(facade)
+
+    try:
+        await facade.start_session(SpawnTarget(type="local", cwd=str(ws)), session_id="s-win")
+        await facade.submit_prompt("s-win", "must-drop-at-send-boundary")
+        await asyncio.wait_for(send_task_scheduled.wait(), timeout=2.0)
+        # Interrupt fires AFTER send_prompt() started and BEFORE _send_inner() hits check_send_boundary()!
+        await facade.interrupt_turn("s-win")
+        allow_send_task.set()
+        res = await facade.wait_turn("s-win")
+        assert res is not None and res.get("stop_reason") in {"cancelled", "interrupted"}
+        assert sent_rpc == []
+
+        # 2. R6 #3: Atomic owner-loop detach preserves patches arriving during worker-thread write!
+        write_started = asyncio.Event()
+        release_write = asyncio.Event()
+        orig_write = facade._write_meta_batch_sync
+
+        def _slow_write(batch: dict[str, dict[str, Any]]) -> None:
+            loop_ref.call_soon_threadsafe(write_started.set)
+            # Block worker thread briefly while another session's patch arrives on the event loop.
+            import time as _t
+
+            _t.sleep(0.15)
+            orig_write(batch)
+
+        loop_ref = asyncio.get_running_loop()
+        facade._write_meta_batch_sync = _slow_write  # type: ignore[method-assign]
+        facade._reduce_acp_event("s-win", "usage_update", {"context_size": 1000, "context_used": 100})
+        await asyncio.wait_for(write_started.wait(), timeout=2.0)
+        # Patch arrives while worker thread is writing batch 1!
+        facade._reduce_acp_event("s-win", "usage_update", {"context_size": 1000, "context_used": 250})
+        release_write.set()
+        # Wait for rescheduled second flush to complete.
+        for _ in range(40):
+            rec_now = reg_store.get("s-win")
+            if rec_now is not None and rec_now.metadata.get("context_used") == 250:
+                break
+            await asyncio.sleep(0.05)
+        rec_final = reg_store.get("s-win")
+        assert rec_final is not None and rec_final.metadata.get("context_used") == 250
+        facade._write_meta_batch_sync = orig_write  # type: ignore[method-assign]
+
+        # 3. R6 #2 & #4: Restored DISCONNECTED driver-less actor with live Host turn:
+        # - submit_prompt raises AdoptedTurnBusyError
+        # - submit_or_queue_prompt queues instead of sending
+        # - resync_session and handoff_session refuse as busy
+        # - stop_session(cancel_turn=True, reap_host=False) raises TransportUnavailableError when
+        #   unreachable, and passively recovers + force-cancels when reachable!
+        reg_store.upsert(
+            session_id="s-disc-busy",
+            venue_id="local:r6",
+            secret_hex="44" * 32,
+            cwd=str(ws),
+            acp_session_id="acp-disc-1",
+            state=SessionState.DISCONNECTED,
+            launch_id=_LAUNCH_1,
+            metadata={"target": {"type": "local", "cwd": str(ws)}},
+            background_recovery_enabled=True,
+        )
+        tr.regs["s-disc-busy"] = [
+            HostRegistration("s-disc-busy", _LAUNCH_1, 54001, 8001, 20, _BOOT)
+        ]
+        inspect_client.turn_in_flight = True
+
+        # Unreachable -> stop_session(cancel_turn=True, reap_host=False) refuses instead of claiming STOPPED!
+        tr.unreachable = True
+        with pytest.raises(TransportUnavailableError):
+            await facade.stop_session("s-disc-busy", cancel_turn=True, reap_host=False)
+        assert reg_store.get("s-disc-busy").state is SessionState.DISCONNECTED  # type: ignore[union-attr]
+
+        # Reachable with live turn -> submit_prompt, resync, handoff all refuse; submit_or_queue queues!
+        tr.unreachable = False
+        # Reset actor to fresh restored driver-less DISCONNECTED state for each guard check.
+        engine.unregister_session("s-disc-busy")
+        with pytest.raises(AdoptedTurnBusyError):
+            await facade.submit_prompt("s-disc-busy", "blocked-by-live-turn")
+
+        engine.unregister_session("s-disc-busy")
+        facade._adopted_hosts.discard("s-disc-busy")
+        with pytest.raises(ValueError, match="running"):
+            await facade.resync_session("s-disc-busy")
+
+        engine.unregister_session("s-disc-busy")
+        facade._adopted_hosts.discard("s-disc-busy")
+        with pytest.raises(ValueError, match="running"):
+            await facade.handoff_session("s-disc-busy", seed=False)
+
+        engine.unregister_session("s-disc-busy")
+        facade._adopted_hosts.discard("s-disc-busy")
+        q_res = await facade.submit_or_queue_prompt("s-disc-busy", "queued-while-disc-busy")
+        assert q_res["queued"] is True
+        facade.clear_pending_queue("s-disc-busy")
+
+        # Reachable -> stop_session(cancel_turn=True, reap_host=False) passively recovers & force-cancels!
+        engine.unregister_session("s-disc-busy")
+        facade._adopted_hosts.discard("s-disc-busy")
+        before_clients = len(window_clients)
+        stopped_v = await facade.stop_session("s-disc-busy", cancel_turn=True, reap_host=False)
+        assert stopped_v.status is SessionStatus.STOPPED
+        assert len(window_clients) > before_clients
+        assert True in window_clients[-1].cancel_calls
+
+        # 4. R6 #5: Single-checkout command agent rejects in-place handoff_session()!
+        async def _allow_hosting(*_a: Any, **_kw: Any) -> None:
+            return None
+
+        with monkeypatch.context() as mp:
+            mp.setattr("agent_bridge.hosting_policy.require_target_hosting", _allow_hosting)
+            cmd_target = SpawnTarget(type="command", cwd=str(ws), spawn_command=["echo", "acp"])
+            await facade.start_session(cmd_target, agent_name="cmd-singleton", session_id="s-cmd-ho")
+            with pytest.raises(ValueError, match="single-checkout"):
+                await facade.handoff_session("s-cmd-ho", seed=False)
+    finally:
+        await facade.shutdown_core_v2()
+

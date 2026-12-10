@@ -16,10 +16,39 @@ from dataclasses import dataclass
 from typing import Any
 
 from agent_bridge.session_host.acp_adapter import AcpStreams, open_acp_streams
+from agent_bridge.turn_admission import PromptSendDropped, SendGate, _send_gate
 
 from .reconciler import ConnectedHost
 
 log = logging.getLogger("agent-bridge.core-v2.acp-driver")
+
+
+class _CallbackSendGate(SendGate):
+    """``SendGate`` bridging ``core_v2`` cancellation/dispatch callbacks into ``check_send_boundary()``."""
+
+    def __init__(
+        self,
+        session_id: str,
+        cancelled_check: Callable[[], bool] | None,
+        on_dispatch: Callable[[], None] | None,
+    ) -> None:
+        self._session_id = session_id
+        self._cancelled_check = cancelled_check
+        self._on_dispatch = on_dispatch
+        self.closed = False
+        self.spent = False
+
+    def check(self) -> None:
+        self.spent = True
+        if self.closed or (self._cancelled_check is not None and self._cancelled_check()):
+            self.closed = True
+            raise PromptSendDropped(
+                f"Session {self._session_id} turn was interrupted before its prompt was sent"
+            )
+        if self._on_dispatch is not None:
+            cb = self._on_dispatch
+            self._on_dispatch = None
+            cb()
 
 AcpClientFactory = Callable[..., Any]
 StreamsOpener = Callable[..., Awaitable[AcpStreams]]
@@ -126,6 +155,7 @@ class AcpSessionDriver:
         self._streams: AcpStreams | None = None
         self._acp_client: Any = None
         self._connecting_client: Any = None
+        self._active_send_gate: _CallbackSendGate | None = None
         self._connect_lock = asyncio.Lock()
         self._closed = False
         self._client_closed = False
@@ -361,9 +391,29 @@ class AcpSessionDriver:
         client = self._acp_client
         if client is None:
             raise RuntimeError("AcpSessionDriver is not connected")
-        if on_dispatch is not None:
+        gate = _CallbackSendGate(
+            self._connected.registration.session_id,
+            cancelled_check,
+            on_dispatch,
+        )
+        token = _send_gate.set(gate)
+        prev_gate = self._active_send_gate
+        self._active_send_gate = gate
+        try:
+            try:
+                raw = await client.send_prompt(prompt)
+            except PromptSendDropped:
+                return {
+                    "stop_reason": "interrupted",
+                    "acp_session_id": acp_sid,
+                    "last_acked": self.last_acked,
+                }
+        finally:
+            if self._active_send_gate is gate:
+                self._active_send_gate = prev_gate
+            _send_gate.reset(token)
+        if not gate.spent and on_dispatch is not None and not gate.closed:
             on_dispatch()
-        raw = await client.send_prompt(prompt)
         result: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {"result": raw}
         result.setdefault("acp_session_id", acp_sid)
         result["last_acked"] = self.last_acked
@@ -373,6 +423,9 @@ class AcpSessionDriver:
 
     async def interrupt(self, *, force: bool = False) -> None:
         """Cancel an in-flight ACP prompt turn without killing the SessionHost."""
+        gate = self._active_send_gate
+        if gate is not None:
+            gate.closed = True
         client = self._acp_client
         if client is None:
             return

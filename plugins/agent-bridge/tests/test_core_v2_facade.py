@@ -1061,7 +1061,7 @@ async def test_restored_disconnected_codespace_skips_passive_wake_then_recovers_
         session_id="cs-sleep",
         venue_id="codespace:sleeping",
         secret_hex="b" * 64,
-        cwd="/workspaces/cs",
+        cwd=str(tmp_path),
         state=SessionState.DISCONNECTED,
         launch_id=_LAUNCH_ID,
     )

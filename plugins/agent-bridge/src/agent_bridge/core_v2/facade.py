@@ -833,6 +833,25 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             else bool(allow_background_recovery)
         )
         if not reap_host:
+            if (
+                cancel_turn
+                and actor.driver is None
+                and (record.state is not SessionState.STOPPED or record.background_recovery_enabled)
+            ):
+                reattached = await actor.try_reattach(passive=True)
+                if reattached is not None:
+                    self._adopted_hosts.add(sid)
+                    await self._adopt_if_reattached(
+                        sid,
+                        actor,
+                        acp_session_id=record.acp_session_id,
+                    )
+                elif actor.snapshot().state is not SessionState.STOPPED:
+                    from .transports import TransportUnavailableError
+
+                    raise TransportUnavailableError(
+                        f"Cannot cancel active turn on {sid}: SessionHost is unreachable"
+                    )
             driver = actor.driver
             client = getattr(driver, "acp_client", None) if driver is not None else None
             force_adopted = (

@@ -23,6 +23,25 @@ log = logging.getLogger("agent-bridge.core-v2.facade")
 class _FacadeOpsMixin:
     """ACP event reduction, background/adopted busy checks, and interactive/resync/handoff ops."""
 
+    def _detach_meta_patches(self) -> dict[str, dict[str, Any]]:
+        """Atomically detach a deep copy of pending metadata patches on the owner loop."""
+        facade = cast("CoreV2SessionFacade", self)
+        batch = {
+            sid: dict(patch)
+            for sid, patch in facade._pending_meta_patches.items()
+            if patch
+        }
+        facade._pending_meta_patches.clear()
+        return batch
+
+    def _write_meta_batch_sync(self, batch: dict[str, dict[str, Any]]) -> None:
+        """Persist a detached metadata batch to SQLite (safe for worker threads)."""
+        facade = cast("CoreV2SessionFacade", self)
+        for sid, patch in batch.items():
+            if patch and facade._registry.get(sid) is not None:
+                with contextlib.suppress(Exception):
+                    facade._registry.merge_metadata(sid, patch)
+
     def _schedule_meta_flush(self) -> None:
         """Schedule a single coalesced background flush of hot metadata projections."""
         facade = cast("CoreV2SessionFacade", self)
@@ -33,26 +52,29 @@ class _FacadeOpsMixin:
             return
 
         async def _flush_later() -> None:
+            current = asyncio.current_task()
             try:
                 await asyncio.sleep(0.1)
-                await asyncio.to_thread(facade._flush_meta_patches_sync)
+                batch = facade._detach_meta_patches()
+                if batch:
+                    await asyncio.to_thread(facade._write_meta_batch_sync, batch)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.debug("Coalesced metadata flush failed", exc_info=True)
+            finally:
+                if facade._meta_flush_task is current:
+                    facade._meta_flush_task = None
+                if facade._pending_meta_patches and not facade._closed:
+                    facade._schedule_meta_flush()
 
         with contextlib.suppress(RuntimeError):
             facade._meta_flush_task = asyncio.get_running_loop().create_task(_flush_later())
 
     def _flush_meta_patches_sync(self) -> None:
-        """Persist any queued in-memory projection patches to SQLite."""
+        """Persist any queued in-memory projection patches to SQLite on the owner loop."""
         facade = cast("CoreV2SessionFacade", self)
-        pending = dict(facade._pending_meta_patches)
-        facade._pending_meta_patches.clear()
-        for sid, patch in pending.items():
-            if patch and facade._registry.get(sid) is not None:
-                with contextlib.suppress(Exception):
-                    facade._registry.merge_metadata(sid, patch)
+        facade._write_meta_batch_sync(facade._detach_meta_patches())
 
     def _reduce_acp_event(self, session_id: str, event_type: str, data: dict[str, Any]) -> None:
         """Journal an ACP event and update progress, usage, and context-threshold state."""
@@ -213,16 +235,37 @@ class _FacadeOpsMixin:
                     client.adopted_hosted_turn = True
         return True
 
-    async def _is_adopted_turn_live(self, session_id: str, actor: SessionActor) -> bool:
+    async def _is_adopted_turn_live(
+        self,
+        session_id: str,
+        actor: SessionActor,
+        *,
+        recover_disconnected: bool = False,
+    ) -> bool:
         """Bounded Host inspection for a reattached Host that may still run an adopted turn.
 
         Follows ``adopted_turn.py`` fail-closed semantics: only a Host explicitly
         reporting ``turn_in_flight=False`` with ``turn_tracking_reliable=True``
         clears the adopted mark. Any unknown/unreachable/uninspectable Host counts
-        as live so conditional teardown never kills an in-flight turn.
+        as live so conditional teardown or admission never clobbers an in-flight turn.
         """
         facade = cast("CoreV2SessionFacade", self)
         driver = actor.driver
+        if recover_disconnected and driver is None and actor.snapshot().state is SessionState.DISCONNECTED:
+            reattached = await actor.try_reattach(passive=True)
+            if reattached is not None:
+                facade._adopted_hosts.add(session_id)
+                rec = facade._registry.get(session_id)
+                await facade._adopt_if_reattached(
+                    session_id,
+                    actor,
+                    acp_session_id=rec.acp_session_id if rec is not None else None,
+                )
+                driver = actor.driver
+            elif actor.snapshot().state is SessionState.STOPPED:
+                return False
+            else:
+                return True
         client = getattr(driver, "acp_client", None) if driver is not None else None
         marked = (
             session_id in facade._adopted_hosts
@@ -362,7 +405,7 @@ class _FacadeOpsMixin:
             if (
                 actor.snapshot().state is SessionState.RUNNING
                 or facade._has_active_turn_task(sid)
-                or await facade._is_adopted_turn_live(sid, actor)
+                or await facade._is_adopted_turn_live(sid, actor, recover_disconnected=True)
             ):
                 raise ValueError(f"Session {sid} is running; cannot resync mid-turn")
 
@@ -447,16 +490,27 @@ class _FacadeOpsMixin:
         try:
             async with facade._turn_lock_for(sid):
                 fresh = facade._require_record(sid)
+                meta = dict(fresh.metadata)
+                target = deserialize_spawn_target(meta.get("target"), fresh.cwd)
+                from agent_bridge.session_manager import _workspace_key
+
+                raw_agent = meta.get("agent_name")
+                rec_agent = str(raw_agent) if isinstance(raw_agent, str) and raw_agent else None
+                raw_caller = meta.get("caller_id")
+                rec_caller = str(raw_caller) if isinstance(raw_caller, str) and raw_caller else None
+                if _workspace_key(rec_agent, target, rec_caller):
+                    raise ValueError(
+                        f"Session {sid} is a single-checkout (command) agent; "
+                        "in-place handoff for those is not yet supported"
+                    )
                 actor = await facade._ensure_actor_for_record(fresh)
                 if (
                     actor.snapshot().state is SessionState.RUNNING
                     or facade._has_active_turn_task(sid)
-                    or await facade._is_adopted_turn_live(sid, actor)
+                    or await facade._is_adopted_turn_live(sid, actor, recover_disconnected=True)
                 ):
                     raise ValueError(f"Session {sid} is running; cannot hand off mid-turn")
 
-            meta = dict(fresh.metadata)
-            target = deserialize_spawn_target(meta.get("target"), fresh.cwd)
             succ_meta: dict[str, Any] = {"predecessor_session_id": sid}
             if meta.get("requires_manual_permission"):
                 succ_meta["requires_manual_permission"] = True
@@ -475,7 +529,6 @@ class _FacadeOpsMixin:
                 cwd=fresh.cwd,
                 use_core_v2=True,
                 metadata=succ_meta,
-                replace_session_id=sid,
             )
             succ_id = str(successor.session_id)
             facade._registry.merge_metadata(sid, {"successor_session_id": succ_id})

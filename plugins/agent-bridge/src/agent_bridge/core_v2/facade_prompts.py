@@ -90,7 +90,10 @@ class _FacadePromptsMixin:
                 {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
             )
             raise
-        if isinstance(result, dict) and result.get("stop_reason") == "interrupted":
+        if isinstance(result, dict) and (
+            result.get("stop_reason") == "interrupted"
+            or (result.get("stop_reason") == "cancelled" and _is_interrupted())
+        ):
             facade._registry.update_turn_status(session_id, turn_index, "interrupted")
         else:
             facade._registry.update_turn_status(session_id, turn_index, "completed")
@@ -379,11 +382,56 @@ class _FacadePromptsMixin:
 
         facade._active_v2_admissions += 1
         try:
+            # Recover/adopt/inspect a driver-less DISCONNECTED actor OUTSIDE _turn_lock_for
+            # so interrupt_turn() is never blocked by slow SSH recovery, while fencing
+            # admission against concurrent interrupts and busy/unknown surviving Hosts.
+            admitted_gen = facade._turn_generations.get(sid, 0)
+            if not no_resume and expected_native_session_id is None:
+                pre_rec = facade._require_record(sid)
+                pre_actor = await facade._ensure_actor_for_record(pre_rec)
+                if (
+                    pre_actor.driver is None
+                    and pre_actor.snapshot().state is SessionState.DISCONNECTED
+                ):
+                    busy_after = await facade._is_adopted_turn_live(
+                        sid, pre_actor, recover_disconnected=True
+                    )
+                    if facade._turn_generations.get(sid, 0) != admitted_gen:
+                        turn_idx, _ = facade._registry.allocate_turn_index(
+                            sid,
+                            prompt=prompt,
+                            dedup_key=dedup_key,
+                            payload_hash=canonical_payload_hash({"prompt": prompt}),
+                        )
+                        facade._registry.update_turn_status(sid, turn_idx, "interrupted")
+                        facade._event_log_for(sid).append(
+                            "turn_complete",
+                            {"turn_index": turn_idx, "stop_reason": "interrupted"},
+                        )
+                        return turn_idx
+                    if busy_after:
+                        from agent_bridge.adopted_turn import AdoptedTurnBusyError
+
+                        raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
+
             async with facade._turn_lock_for(sid):
                 if facade._is_draining():
                     from agent_bridge.session_manager import DaemonDrainingError
 
                     raise DaemonDrainingError("turn")
+                if facade._turn_generations.get(sid, 0) != admitted_gen:
+                    turn_idx, _ = facade._registry.allocate_turn_index(
+                        sid,
+                        prompt=prompt,
+                        dedup_key=dedup_key,
+                        payload_hash=canonical_payload_hash({"prompt": prompt}),
+                    )
+                    facade._registry.update_turn_status(sid, turn_idx, "interrupted")
+                    facade._event_log_for(sid).append(
+                        "turn_complete",
+                        {"turn_index": turn_idx, "stop_reason": "interrupted"},
+                    )
+                    return turn_idx
                 fresh = facade._require_record(sid)
                 if expected_native_session_id is not None:
                     if (
@@ -498,10 +546,16 @@ class _FacadePromptsMixin:
                         f"{SessionStoppedError.code}: Session {sid} is stopped"
                     )
                 adopted_busy = await facade._is_adopted_turn_live(sid, actor)
+                disconnected_unverified = (
+                    not no_resume
+                    and actor.driver is None
+                    and snap.state is SessionState.DISCONNECTED
+                )
                 must_queue = (
                     snap.state is SessionState.RUNNING
                     or facade._has_active_turn_task(sid)
                     or adopted_busy
+                    or disconnected_unverified
                     or sid in facade._handoffs_in_progress
                     or facade._registry.count_pending_prompts(sid) > 0
                     or facade._is_draining()
@@ -513,6 +567,8 @@ class _FacadePromptsMixin:
                         caller_id=caller_id,
                         dedup_key=dedup_key,
                     )
+                    if disconnected_unverified:
+                        facade._schedule_pending_drain(sid)
                     return {
                         "queued": True,
                         "queue_id": qid,
