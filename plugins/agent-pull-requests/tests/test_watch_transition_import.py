@@ -246,8 +246,10 @@ def test_interrupted_after_candidate_publish_reimports_final_legacy_on_retry(
     _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=b"[]\n")
     real_write = watch_transition_import.write_private
 
-    def fail_active(*_args: Any, **_kwargs: Any) -> None:
-        raise OSError("controlled crash before active journal commit")
+    def fail_active(path: Path, data: Document, **kwargs: Any) -> None:
+        if path == paths.journal:
+            raise OSError("controlled crash before active journal commit")
+        real_write(path, data, **kwargs)
 
     first = _writer(tmp_path)
     try:
@@ -376,29 +378,156 @@ def test_final_write_guards_refuse_concurrent_mutation_or_lost_custody(
     paths = watch_state_paths(tmp_path)
     _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=b"[]\n")
     owner = _writer(tmp_path)
-    real_atomic = watch_transition_import._atomic_write_json
     real_write = watch_transition_import.write_private
 
-    def raced_candidate(path: Path, data: object, **kwargs: Any) -> None:
-        if stage == "candidate-legacy-changed":
+    def raced_write(path: Path, data: Document, **kwargs: Any) -> None:
+        if path == paths.isolated_subscriptions and stage == "candidate-legacy-changed":
             paths.legacy_subscriptions.write_bytes(b" [] \n")
-        real_atomic(path, data, **kwargs)
-
-    def raced_commit(path: Path, data: Document, **kwargs: Any) -> None:
-        if stage == "commit-custody-lost":
+        elif path == paths.journal and stage == "commit-custody-lost":
             owner._lease.release()
-        elif stage == "commit-candidate-tampered":
+        elif path == paths.journal and stage == "commit-candidate-tampered":
             tampered = paths.isolated_subscriptions.read_bytes() + b" "
             paths.isolated_subscriptions.write_bytes(tampered)
         real_write(path, data, **kwargs)
 
-    monkeypatch.setattr(watch_transition_import, "_atomic_write_json", raced_candidate)
-    monkeypatch.setattr(watch_transition_import, "write_private", raced_commit)
+    monkeypatch.setattr(watch_transition_import, "write_private", raced_write)
     try:
         with pytest.raises(PermissionError):
             owner.import_sealed_state_transition(timeout=3)
         assert json.loads(paths.journal.read_bytes())["phase"] == "sealed-legacy"
         assert not owner.read_ready and not owner.daemon.effects_enabled
+    finally:
+        owner.close(timeout=3)
+
+
+def test_import_preserves_complete_v2_legacy_envelope_partitions_and_extensions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    envelope: Document = {
+        "schema": "agent-pull-requests.watch-subscriptions",
+        "version": 2,
+        "activeStateVersion": 1,
+        "engineGeneration": WATCH_ENGINE_GENERATION,
+        "envelopeExtension": {"retained": True},
+        "stateByVersion": {
+            "1": {
+                "subscriptions": [_sample_subscription()],
+                "partitionExtension": "keep-v1-ext",
+            },
+            "2": {
+                "subscriptionsById": {"sub-99": {"cwd": "/retained/path"}},
+                "pending": {"preserved": True},
+            },
+        },
+    }
+    legacy_bytes = (json.dumps(envelope) + "\n").encode("utf-8")
+    _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=legacy_bytes)
+    owner = _writer(tmp_path)
+    try:
+        active = owner.import_sealed_state_transition(timeout=3)
+        assert active["phase"] == "active"
+        isolated = json.loads(paths.isolated_subscriptions.read_bytes())
+        assert isolated == envelope
+    finally:
+        owner.close(timeout=3)
+
+
+def test_abandoned_staging_tmp_reconciled_under_writer_lock_but_refused_when_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    entries = [_sample_subscription()]
+    legacy = (json.dumps(entries) + "\n").encode("utf-8")
+    _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=legacy)
+
+    # Simulate abrupt crash before replacement leaving a recognized staging temp file.
+    paths.isolated_subscriptions.parent.mkdir(mode=0o700)
+    abandoned = paths.isolated_subscriptions.parent / ".subscriptions.json.crashed123.tmp"
+    abandoned.write_bytes(b"{partial")
+
+    # Unknown files under sealed-legacy must still refuse before acquisition.
+    unknown = paths.isolated_subscriptions.parent / "stray.json"
+    unknown.write_bytes(b"{}")
+    blocked = _writer(tmp_path)
+    try:
+        with pytest.raises(PermissionError, match="unexpected entries"):
+            blocked.import_sealed_state_transition(timeout=3)
+        assert not blocked.writer_held and abandoned.exists()
+    finally:
+        blocked.close(timeout=3)
+    unknown.unlink()
+
+    # With only the recognized abandoned staging file, retry cleans it under writer.lock.
+    owner = _writer(tmp_path)
+    try:
+        active = owner.import_sealed_state_transition(timeout=3)
+        assert active["phase"] == "active"
+        assert not abandoned.exists()
+        isolated_dir = paths.isolated_subscriptions.parent
+        assert list(isolated_dir.iterdir()) == [paths.isolated_subscriptions]
+        isolated = json.loads(paths.isolated_subscriptions.read_bytes())
+        assert isolated["stateByVersion"]["1"]["subscriptions"] == entries
+    finally:
+        owner.close(timeout=3)
+
+    # Once active is committed, even a recognized staging temp file must refuse recovery.
+    abandoned.write_bytes(b"{stray-after-active")
+    reader = _writer(tmp_path)
+    try:
+        with pytest.raises(PermissionError, match="unexpected entries"):
+            reader.import_sealed_state_transition(timeout=3)
+        assert not reader.writer_held
+    finally:
+        reader.close(timeout=3)
+
+
+def test_candidate_publishes_via_durable_write_private_before_active_journal_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    _setup_windows_sealed(tmp_path, monkeypatch, version=2, legacy=b"[]\n")
+    events: list[tuple[str, str]] = []
+    real_write = watch_transition_import.write_private
+    real_confirm = watch_transition_import.confirm_private
+
+    def tracked_write(path: Path, data: Document, **kwargs: Any) -> None:
+        events.append(("write", path.name))
+        real_write(path, data, **kwargs)
+
+    def tracked_confirm(path: Path) -> None:
+        events.append(("confirm", path.name))
+        real_confirm(path)
+
+    # First exercise durable candidate publication failure: journal must stay sealed-legacy.
+    def fail_candidate(path: Path, data: Document, **kwargs: Any) -> None:
+        if path == paths.isolated_subscriptions:
+            raise OSError("controlled durable candidate write failure")
+        real_write(path, data, **kwargs)
+
+    failed = _writer(tmp_path)
+    try:
+        with monkeypatch.context() as broken:
+            broken.setattr(watch_transition_import, "write_private", fail_candidate)
+            with pytest.raises(OSError, match="controlled durable candidate write failure"):
+                failed.import_sealed_state_transition(timeout=3)
+        assert json.loads(paths.journal.read_bytes())["phase"] == "sealed-legacy"
+        assert not paths.isolated_subscriptions.exists()
+    finally:
+        failed.close(timeout=3)
+
+    # Next verify exact durability ordering: candidate write + confirm before journal commit.
+    monkeypatch.setattr(watch_transition_import, "write_private", tracked_write)
+    monkeypatch.setattr(watch_transition_import, "confirm_private", tracked_confirm)
+    owner = _writer(tmp_path)
+    try:
+        active = owner.import_sealed_state_transition(timeout=3)
+        assert active["phase"] == "active"
+        assert events == [
+            ("write", paths.isolated_subscriptions.name),
+            ("confirm", paths.isolated_subscriptions.name),
+            ("write", paths.journal.name),
+        ]
     finally:
         owner.close(timeout=3)
 

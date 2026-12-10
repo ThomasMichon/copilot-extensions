@@ -23,8 +23,10 @@ from .watch_installation import WatchInstallation
 from .watch_private import (
     _sync_directory,
     _windows_private,
-    confirm_private,
     require_private,
+)
+from .watch_private import (
+    confirm_private as confirm_private,
 )
 from .watch_private import (
     write_private as write_private,
@@ -43,9 +45,6 @@ from .watch_storage import (
     _subscription_entries,
     _unique_object,
     watch_state_paths,
-)
-from .watch_storage import (
-    _atomic_write_json as _atomic_write_json,
 )
 from .watch_transition import _FIELDS, _confirm_pin, _pin_identity, _validate_record
 from .watch_transition_recovery import _validate_scope
@@ -109,6 +108,18 @@ def _validate_import_metadata(value: object) -> Document:
     return cast(Document, value)
 
 
+def _is_staging_tmp(paths: WatchStatePaths, entry: Path) -> bool:
+    if (
+        not entry.name.startswith(f".{paths.isolated_subscriptions.name}.")
+        or not entry.name.endswith(".tmp")
+    ):
+        return False
+    info = entry.lstat()
+    return stat.S_ISREG(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+    )
+
+
 def _inspect_isolated_dir(
     paths: WatchStatePaths, *, require_present: bool, allow_staging_tmp: bool = False,
 ) -> bytes | None:
@@ -126,26 +137,32 @@ def _inspect_isolated_dir(
     elif info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise PermissionError("watch isolated state directory must be owner-private")
     entries = list(directory.iterdir())
-    staging = []
     for entry in entries:
         if entry == paths.isolated_subscriptions:
             continue
-        if (
-            allow_staging_tmp
-            and entry.name.startswith(f".{paths.isolated_subscriptions.name}.")
-            and entry.name.endswith(".tmp")
-            and stat.S_ISREG(entry.lstat().st_mode)
-            and not (getattr(entry.lstat(), "st_file_attributes", 0) & _REPARSE_POINT)
-        ):
-            staging.append(entry)
+        if allow_staging_tmp and _is_staging_tmp(paths, entry):
             continue
         raise PermissionError("watch isolated state directory has unexpected entries")
-    if len(staging) > 1:
-        raise PermissionError("watch isolated state directory has unexpected staging files")
     raw = _regular_bytes(paths.isolated_subscriptions, max_bytes=None)
     if require_present and raw is None:
         raise PermissionError("watch active isolated subscriptions file is missing")
     return raw
+
+
+def _cleanup_abandoned_staging(paths: WatchStatePaths) -> None:
+    directory = paths.isolated_subscriptions.parent
+    if not os.path.lexists(directory):
+        return
+    removed = False
+    for entry in list(directory.iterdir()):
+        if entry == paths.isolated_subscriptions:
+            continue
+        if not _is_staging_tmp(paths, entry):
+            raise PermissionError("watch isolated state directory has unexpected entries")
+        entry.unlink()
+        removed = True
+    if removed and sys.platform != "win32":
+        _sync_directory(directory)
 
 
 def _validate_isolated_subscriptions(raw: bytes) -> Document:
@@ -168,10 +185,12 @@ def _validate_isolated_subscriptions(raw: bytes) -> Document:
     return cast(Document, data)
 
 
-def _read_final_legacy(paths: WatchStatePaths) -> tuple[bytes | None, list[dict[str, Any]]]:
+def _read_final_legacy(
+    paths: WatchStatePaths,
+) -> tuple[bytes | None, Document | None, list[dict[str, Any]]]:
     raw = _regular_bytes(paths.legacy_subscriptions, max_bytes=None)
     if raw is None:
-        return None, []
+        return None, None, []
     try:
         parsed = json.loads(
             raw.decode("utf-8"),
@@ -183,19 +202,26 @@ def _read_final_legacy(paths: WatchStatePaths) -> tuple[bytes | None, list[dict[
         WatchRegistry().restore_state(entries, strict=True)
     except (ValueError, UnicodeError) as error:
         raise PermissionError(f"watch final legacy source is invalid: {error}") from None
-    return raw, entries
+    envelope = cast(Document, parsed) if isinstance(parsed, dict) else None
+    return raw, envelope, entries
 
 
-def _build_isolated_candidate(entries: list[dict[str, Any]]) -> tuple[Document, bytes]:
-    document: Document = {
-        "schema": _SUBSCRIPTIONS_SCHEMA,
-        "version": 2,
-        "activeStateVersion": 1,
-        "engineGeneration": WATCH_ENGINE_GENERATION,
-        "stateByVersion": {
-            "1": {"subscriptions": entries},
-        },
-    }
+def _build_isolated_candidate(
+    envelope: Document | None, entries: list[dict[str, Any]],
+) -> tuple[Document, bytes]:
+    document: Document = (
+        envelope
+        if envelope is not None
+        else {
+            "schema": _SUBSCRIPTIONS_SCHEMA,
+            "version": 2,
+            "activeStateVersion": 1,
+            "engineGeneration": WATCH_ENGINE_GENERATION,
+            "stateByVersion": {
+                "1": {"subscriptions": entries},
+            },
+        }
+    )
     raw = json.dumps(document, allow_nan=False).encode("utf-8")
     _validate_isolated_subscriptions(raw)
     return document, raw
@@ -309,14 +335,13 @@ def _write_isolated_candidate(
     elif created:
         _sync_directory(directory)
         _sync_directory(root)
-    _inspect_isolated_dir(paths, require_present=False)
-    _atomic_write_json(
+    _inspect_isolated_dir(paths, require_present=False, allow_staging_tmp=False)
+    write_private(
         paths.isolated_subscriptions, candidate,
-        before_replace=before_replace, create_parent=False,
+        before_publish=before_replace, create_parent=False,
     )
-    if sys.platform != "win32":
-        _sync_directory(directory)
-    written = _inspect_isolated_dir(paths, require_present=True)
+    confirm_private(paths.isolated_subscriptions)
+    written = _inspect_isolated_dir(paths, require_present=True, allow_staging_tmp=False)
     if written is None:
         raise PermissionError("watch written isolated subscriptions file disappeared")
     _validate_isolated_subscriptions(written)
@@ -332,7 +357,9 @@ def import_sealed(
     from .watch_windows_sealing import _acquire_barrier_lease, _identity
 
     validate()
-    prior, original_bytes = _read_import_state(root, installation, guard)
+    prior, original_bytes = _read_import_state(
+        root, installation, guard, allow_staging_tmp=True,
+    )
     paths = watch_state_paths(root)
     identity = _record_identity(prior["lease"])
     controller: Document = {"kind": "legacy", "stateRoot": str(root)}
@@ -341,8 +368,8 @@ def import_sealed(
     origin = prior if prior["version"] == 1 else prior["origin"]
 
     if prior["phase"] == "sealed-legacy":
-        legacy_raw, entries = _read_final_legacy(paths)
-        candidate_doc, candidate_raw = _build_isolated_candidate(entries)
+        legacy_raw, legacy_envelope, entries = _read_final_legacy(paths)
+        candidate_doc, candidate_raw = _build_isolated_candidate(legacy_envelope, entries)
         candidate_digest = _sha256_hex(candidate_raw)
         import_meta: Document = {
             "sourceDigest": _sha256_hex(b"" if legacy_raw is None else legacy_raw),
@@ -372,7 +399,10 @@ def import_sealed(
         raise ValueError("watch active transition journal exceeds its bounded size")
 
     validate()
-    if _read_import_state(root, installation, guard)[1] != original_bytes:
+    allow_tmp = prior["phase"] == "sealed-legacy"
+    if _read_import_state(
+        root, installation, guard, allow_staging_tmp=allow_tmp,
+    )[1] != original_bytes:
         raise PermissionError("watch import journal changed before barrier acquisition")
     check_deadline()
     _acquire_barrier_lease(root, prior, lease)
@@ -394,7 +424,7 @@ def import_sealed(
         custody()
         check_deadline()
 
-    check_journal(original_bytes)
+    check_journal(original_bytes, allow_staging_tmp=allow_tmp)
     _confirm_pin(root, identity)
 
     if prior["phase"] == "active":
@@ -412,9 +442,12 @@ def import_sealed(
     if candidate_doc is None:
         raise PermissionError("watch sealed import candidate is unavailable")
 
+    _cleanup_abandoned_staging(paths)
+    check_journal(original_bytes, allow_staging_tmp=False)
+
     def before_candidate_replace() -> None:
         check_journal(original_bytes, allow_staging_tmp=True)
-        current_legacy, _ = _read_final_legacy(paths)
+        current_legacy, _, _ = _read_final_legacy(paths)
         if current_legacy != legacy_raw:
             raise PermissionError("watch final legacy source changed during import")
         check_deadline()
@@ -427,7 +460,7 @@ def import_sealed(
 
     def before_active_commit() -> None:
         check_journal(original_bytes, allow_staging_tmp=False)
-        current_legacy, _ = _read_final_legacy(paths)
+        current_legacy, _, _ = _read_final_legacy(paths)
         if current_legacy != legacy_raw:
             raise PermissionError("watch final legacy source changed during import")
         isolated_raw = _inspect_isolated_dir(paths, require_present=True)
