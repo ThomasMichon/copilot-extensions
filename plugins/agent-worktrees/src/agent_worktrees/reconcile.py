@@ -1871,6 +1871,12 @@ def build_plan(
                 if diagnostic is not None:
                     diagnostics.append(diagnostic)
                     continue
+                from .reconcile_application_footprint import application_footprint_runtime_diagnostic
+
+                app_diag = application_footprint_runtime_diagnostic(name, runtime_env)
+                if app_diag is not None:
+                    diagnostics.append(app_diag)
+                    continue
                 try:
                     built = runtime_installer_argv(
                         pdir,

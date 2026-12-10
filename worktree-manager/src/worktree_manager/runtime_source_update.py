@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import application_footprints
 from . import engine_client as ec
@@ -73,7 +74,7 @@ def _source_options(arguments: list[str]) -> argparse.Namespace:
     return options
 
 
-def _targets(inventory: dict, arguments: list[str]) -> list[str]:
+def _targets(inventory: dict[str, Any], arguments: list[str]) -> list[str]:
     from .installation_updates import _engine_rows
 
     capability = inventory.get("runtime_sources")
@@ -105,11 +106,13 @@ def _targets(inventory: dict, arguments: list[str]) -> list[str]:
     return sorted(names)
 
 
-def _application_profiles(inventory: dict, names: list[str]) -> dict[str, dict | None]:
+def _application_profiles(
+    inventory: dict[str, Any], names: list[str],
+) -> dict[str, dict[str, Any] | None]:
     profiles = inventory["runtime_sources"].get("application_profiles")
     if not isinstance(profiles, dict):
         raise ValueError("Selected engine lacks owned application profile inventory; update its tooling")
-    result = {}
+    result: dict[str, dict[str, Any] | None] = {}
     for name in names:
         row = profiles.get(name)
         if row is None:
@@ -157,7 +160,7 @@ def prepare_suite(
     try:
         inventory = ec.run_json(
             project, ["update", "--inventory", "--json"], engine_command=command,
-            **({"environment": environment} if environment is not None else {}),
+            environment=environment,
         )
     except ec.EngineError as error:
         raise ec.EngineError(

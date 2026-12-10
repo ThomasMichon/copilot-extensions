@@ -189,7 +189,7 @@ def test_real_consumer_legacy_path_and_env_reaches_new_runtime(tmp_path: Path) -
         assert "ENGINE=\n" in proc.stdout.replace("\r\n", "\n")
         assert "ARGS=alpha,beta" in proc.stdout
 
-        # Also verify resolve-runtime.ps1 dot-source contract
+        # Also verify resolve-runtime.ps1 dot-source contract (explicit + default root + AwPy alias)
         rr_ps1 = tmp_path / ".agent-worktrees" / "bin" / "resolve-runtime.ps1"
         rr_proc = subprocess.run(
             [
@@ -197,14 +197,61 @@ def test_real_consumer_legacy_path_and_env_reaches_new_runtime(tmp_path: Path) -
                 (
                     f"$env:AGENT_RT_ROOT = '{tmp_path / '.worktree-manager'}'; "
                     f". '{rr_ps1}'; "
-                    'Write-Output "PY=$AgentRtPy"; Write-Output "RT=$env:AGENT_RT_ROOT"'
+                    'Write-Output "PY=$AgentRtPy"; Write-Output "AW=$AwPy"; Write-Output "RT=$env:AGENT_RT_ROOT"'
                 ),
             ],
             env=env, capture_output=True, text=True, timeout=30, check=False,
         )
         assert rr_proc.returncode == 0, rr_proc.stderr
         assert str(slot / ".venv" / "Scripts" / "python.exe") in rr_proc.stdout
+        assert f"AW={slot / '.venv' / 'Scripts' / 'python.exe'}" in rr_proc.stdout
         assert f"RT={expected_root}" in rr_proc.stdout
+
+        # Default root (AGENT_RT_ROOT unset) resolves agent-worktrees and sets AwPy
+        rr_default = subprocess.run(
+            [
+                shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                (
+                    "Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue; "
+                    f". '{rr_ps1}'; "
+                    'Write-Output "AW=$AwPy"'
+                ),
+            ],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert rr_default.returncode == 0, rr_default.stderr
+        aw_py = (
+            tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
+            / "versions" / "0.9.17-dev1" / ".venv" / "Scripts" / "python.exe"
+        )
+        assert f"AW={aw_py}" in rr_default.stdout
+
+        # CMD shim remaps ROOT, HOME, and INSTALL_DIR (including legacy descendants)
+        (slot / "worktree-manager.cmd").write_text(
+            "@echo off\r\n"
+            "echo ROOT=%WORKTREE_MANAGER_ROOT%\r\n"
+            "echo HOME=%WORKTREE_MANAGER_HOME%\r\n"
+            "echo INSTALL=%WORKTREE_MANAGER_INSTALL_DIR%\r\n"
+            "exit /b 9\r\n",
+            encoding="utf-8",
+        )
+        legacy_slot_cmd = (
+            tmp_path / ".worktree-manager" / "versions" / "0.9.16-dev1" / "worktree-manager.cmd"
+        )
+        cmd_env = {
+            **env,
+            "WORKTREE_MANAGER_ROOT": str(tmp_path / ".worktree-manager"),
+            "WORKTREE_MANAGER_HOME": str(tmp_path / ".worktree-manager" / "sub"),
+            "WORKTREE_MANAGER_INSTALL_DIR": str(tmp_path / ".worktree-manager"),
+        }
+        cmd_proc = subprocess.run(
+            ["cmd.exe", "/c", str(legacy_slot_cmd)],
+            env=cmd_env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert cmd_proc.returncode == 9, cmd_proc.stderr
+        assert f"ROOT={expected_root}" in cmd_proc.stdout
+        assert f"HOME={expected_root}\\sub" in cmd_proc.stdout
+        assert f"INSTALL={expected_root}" in cmd_proc.stdout
     else:
         (slot / "worktree-manager.sh").write_text(
             "#!/bin/sh\n"

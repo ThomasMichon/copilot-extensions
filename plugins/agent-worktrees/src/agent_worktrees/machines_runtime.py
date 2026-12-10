@@ -60,7 +60,11 @@ def selected(
         installation = reconcile.resolve_runtime_installation(
             "agent-machines", payload, **({"budget": budget} if budget is not None else {}),
         )
-        if installation.actual_mode != "legacy" or installation.status != "ready" or installation.context is not None:
+        if (
+            installation.actual_mode not in {"legacy", "application"}
+            or installation.status != "ready"
+            or installation.context is not None
+        ):
             raise ValueError("Machines observation requires the selected installation's native context")
         root = installation.runtime_root
         python = _peer_launch._peer_python_inprocess({

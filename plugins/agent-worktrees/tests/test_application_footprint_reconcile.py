@@ -67,3 +67,41 @@ def test_plan_module_and_engine_skip_legacy_installer_when_selector_new_without_
     assert eng_step.status == "SKIPPED (application footprint; run worktree-manager update)"
     assert eng_step.blocked is False
     assert eng_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
+
+
+def test_install_footprint_rejects_malformed_selector_values(tmp_path: Path) -> None:
+    from agent_worktrees.reconcile_application_footprint import install_footprint
+
+    assert install_footprint(tmp_path) == "legacy"
+    _set_selector(tmp_path, "bogus")
+    with pytest.raises(ValueError, match="Unrecognized install-footprint selector"):
+        install_footprint(tmp_path)
+
+
+def test_machines_runtime_accepts_application_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import machines_runtime
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+    payload = _fake_plugin(tmp_path, "agent-machines")
+    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-machines"
+    slot = app_root / "versions" / "0.5.0"
+    (slot / ".venv" / "Scripts").mkdir(parents=True)
+    fake_py = slot / ".venv" / "Scripts" / "python.exe"
+    fake_py.write_text("", encoding="utf-8")
+    (app_root / "current-version").write_text("0.5.0\n", encoding="utf-8")
+    monkeypatch.setattr(machines_runtime, "_payload_root", lambda _p: payload)
+    monkeypatch.setattr(
+        machines_runtime,
+        "selected",
+        machines_runtime.selected,
+    )
+    from agent_worktrees import _peer_launch
+
+    monkeypatch.setattr(_peer_launch, "_peer_python_inprocess", lambda _meta: fake_py)
+    prefix, _env, python = machines_runtime.selected()
+    assert python == fake_py
+    assert prefix[0] == str(fake_py)

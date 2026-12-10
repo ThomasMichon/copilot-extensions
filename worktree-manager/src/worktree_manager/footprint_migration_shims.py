@@ -121,24 +121,37 @@ def _sh_launcher_shim(app: str, cmd: str) -> str:
 
 
 def _cmd_launcher_shim(app: str, cmd: str) -> str:
-    root_env = _root_env_names(app)[0]
+    env_vars = _root_env_names(app)
+    remap_calls = "".join(f"call :ce_remap {var}\r\n" for var in env_vars)
     return (
         "@echo off\r\n"
         f"REM {SHIM_MARKER}\r\n"
-        "setlocal DisableDelayedExpansion\r\n"
+        "setlocal EnableDelayedExpansion\r\n"
         f'set "CE_NEW_ROOT=%USERPROFILE%\\.copilot-extensions\\apps\\{app}"\r\n'
         f'set "CE_LEGACY_ROOT=%USERPROFILE%\\.{app}"\r\n'
-        f"if defined {root_env} (\r\n"
-        f'    set "CE_PIN=%{root_env}:/=\\%"\r\n'
-        f'    if /I "%CE_PIN%"=="%CE_LEGACY_ROOT%" set "{root_env}=%CE_NEW_ROOT%"\r\n'
-        ")\r\n"
+        f"{remap_calls}"
         "if defined WORKTREE_MANAGER_ENGINE_ARGV (\r\n"
-        '    echo "%WORKTREE_MANAGER_ENGINE_ARGV%" | findstr /I "\\.agent-worktrees" >nul'
+        '    echo "!WORKTREE_MANAGER_ENGINE_ARGV!" | findstr /I "\\.agent-worktrees" >nul'
         ' && set "WORKTREE_MANAGER_ENGINE_ARGV="\r\n'
         ")\r\n"
         'set /p CE_VER=<"%CE_NEW_ROOT%\\current-version"\r\n'
         f'call "%CE_NEW_ROOT%\\versions\\%CE_VER%\\{cmd}.cmd" %*\r\n'
         "exit /b %ERRORLEVEL%\r\n"
+        ":ce_remap\r\n"
+        'set "CE_VAR=%~1"\r\n'
+        'if not defined %CE_VAR% exit /b 0\r\n'
+        'set "CE_VAL=!%CE_VAR%:/=\\!"\r\n'
+        'if "!CE_VAL:~-1!"=="\\" set "CE_VAL=!CE_VAL:~0,-1!"\r\n'
+        'if /I "!CE_VAL!"=="!CE_LEGACY_ROOT!" (\r\n'
+        '    set "%CE_VAR%=!CE_NEW_ROOT!"\r\n'
+        '    exit /b 0\r\n'
+        ")\r\n"
+        'set "CE_PREFIX=!CE_LEGACY_ROOT!\\"\r\n'
+        'set "CE_TAIL=!CE_VAL:*%CE_PREFIX%=!"\r\n'
+        'if /I "!CE_PREFIX!!CE_TAIL!"=="!CE_VAL!" (\r\n'
+        '    set "%CE_VAR%=!CE_NEW_ROOT!\\!CE_TAIL!"\r\n'
+        ")\r\n"
+        "exit /b 0\r\n"
     )
 
 
@@ -148,22 +161,22 @@ def _resolve_runtime_ps1_shim() -> str:
         f"# {follow.MARKER}\n"
         "param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal')\n"
         "$AgentRtPy = $null\n"
-        "$_rtRoot = $env:AGENT_RT_ROOT\n"
-        "if ($_rtRoot) {\n"
-        "    $profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
-        "    $leaf = (Split-Path -Leaf $_rtRoot).TrimStart('.')\n"
-        "    $candidate = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') $leaf\n"
-        "    $verFile = Join-Path $candidate 'current-version'\n"
-        "    if (Test-Path -LiteralPath $verFile -PathType Leaf) {\n"
-        "        $ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
-        "        $slot = Join-Path (Join-Path $candidate 'versions') $ver\n"
-        "        foreach ($rel in @('.venv\\Scripts\\python.exe', '.venv\\bin\\python')) {\n"
-        "            $py = Join-Path $slot $rel\n"
-        "            if (Test-Path -LiteralPath $py -PathType Leaf) {\n"
-        "                $env:AGENT_RT_ROOT = $candidate\n"
-        "                $AgentRtPy = $py\n"
-        "                break\n"
-        "            }\n"
+        "$AwPy = $null\n"
+        "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
+        "$_rtRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Join-Path $profileRoot '.agent-worktrees' }\n"
+        "$leaf = (Split-Path -Leaf $_rtRoot).TrimStart('.')\n"
+        "$candidate = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') $leaf\n"
+        "$verFile = Join-Path $candidate 'current-version'\n"
+        "if (Test-Path -LiteralPath $verFile -PathType Leaf) {\n"
+        "    $ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
+        "    $slot = Join-Path (Join-Path $candidate 'versions') $ver\n"
+        "    foreach ($rel in @('.venv\\Scripts\\python.exe', '.venv\\bin\\python')) {\n"
+        "        $py = Join-Path $slot $rel\n"
+        "        if (Test-Path -LiteralPath $py -PathType Leaf) {\n"
+        "            $env:AGENT_RT_ROOT = $candidate\n"
+        "            $AgentRtPy = $py\n"
+        "            $AwPy = $py\n"
+        "            break\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -176,24 +189,25 @@ def _resolve_runtime_sh_shim() -> str:
         f"# {SHIM_MARKER}\n"
         f"# {follow.MARKER}\n"
         'AGENT_RT_PY=""\n'
-        '_rt_root="${AGENT_RT_ROOT:-}"\n'
-        'if [ -n "$_rt_root" ]; then\n'
-        '    _rt_profile="${HOME:-${USERPROFILE:-}}"\n'
-        '    _rt_leaf="${_rt_root##*/}"\n'
-        '    _rt_leaf="${_rt_leaf#.}"\n'
-        '    _rt_app="$_rt_profile/.copilot-extensions/apps/$_rt_leaf"\n'
-        '    if [ -f "$_rt_app/current-version" ]; then\n'
-        '        _rt_ver="$(tr -d \' \\t\\r\\n\' < "$_rt_app/current-version")"\n'
-        '        _rt_slot="$_rt_app/versions/$_rt_ver"\n'
-        '        if [ -x "$_rt_slot/.venv/bin/python" ]; then\n'
-        '            AGENT_RT_ROOT="$_rt_app"\n'
-        '            export AGENT_RT_ROOT\n'
-        '            AGENT_RT_PY="$_rt_slot/.venv/bin/python"\n'
-        '        elif [ -f "$_rt_slot/.venv/Scripts/python.exe" ]; then\n'
-        '            AGENT_RT_ROOT="$_rt_app"\n'
-        '            export AGENT_RT_ROOT\n'
-        '            AGENT_RT_PY="$_rt_slot/.venv/Scripts/python.exe"\n'
-        "        fi\n"
+        'AW_PY=""\n'
+        '_rt_profile="${HOME:-${USERPROFILE:-}}"\n'
+        '_rt_root="${AGENT_RT_ROOT:-$_rt_profile/.agent-worktrees}"\n'
+        '_rt_leaf="${_rt_root##*/}"\n'
+        '_rt_leaf="${_rt_leaf#.}"\n'
+        '_rt_app="$_rt_profile/.copilot-extensions/apps/$_rt_leaf"\n'
+        'if [ -f "$_rt_app/current-version" ]; then\n'
+        '    _rt_ver="$(tr -d \' \\t\\r\\n\' < "$_rt_app/current-version")"\n'
+        '    _rt_slot="$_rt_app/versions/$_rt_ver"\n'
+        '    if [ -x "$_rt_slot/.venv/bin/python" ]; then\n'
+        '        AGENT_RT_ROOT="$_rt_app"\n'
+        '        export AGENT_RT_ROOT\n'
+        '        AGENT_RT_PY="$_rt_slot/.venv/bin/python"\n'
+        '        AW_PY="$AGENT_RT_PY"\n'
+        '    elif [ -f "$_rt_slot/.venv/Scripts/python.exe" ]; then\n'
+        '        AGENT_RT_ROOT="$_rt_app"\n'
+        '        export AGENT_RT_ROOT\n'
+        '        AGENT_RT_PY="$_rt_slot/.venv/Scripts/python.exe"\n'
+        '        AW_PY="$AGENT_RT_PY"\n'
         "    fi\n"
         "fi\n"
     )
@@ -204,8 +218,9 @@ def _resolve_runtime_cmd_shim() -> str:
         "@echo off\r\n"
         f"REM {SHIM_MARKER}\r\n"
         'set "AGENT_RT_PY="\r\n'
-        "if not defined AGENT_RT_ROOT exit /b 0\r\n"
-        'for %%I in ("%AGENT_RT_ROOT%") do set "_CE_LEAF=%%~nxI"\r\n'
+        'set "AW_PY="\r\n'
+        'if defined AGENT_RT_ROOT (set "_CE_ROOT=%AGENT_RT_ROOT%") else (set "_CE_ROOT=%USERPROFILE%\\.agent-worktrees")\r\n'
+        'for %%I in ("%_CE_ROOT%") do set "_CE_LEAF=%%~nxI"\r\n'
         'if "%_CE_LEAF:~0,1%"=="." set "_CE_LEAF=%_CE_LEAF:~1%"\r\n'
         'set "_CE_APP=%USERPROFILE%\\.copilot-extensions\\apps\\%_CE_LEAF%"\r\n'
         'if not exist "%_CE_APP%\\current-version" exit /b 0\r\n'
@@ -214,6 +229,7 @@ def _resolve_runtime_cmd_shim() -> str:
         'if exist "%_CE_PY%" (\r\n'
         '    set "AGENT_RT_ROOT=%_CE_APP%"\r\n'
         '    set "AGENT_RT_PY=%_CE_PY%"\r\n'
+        '    set "AW_PY=%_CE_PY%"\r\n'
         ")\r\n"
     )
 
@@ -404,6 +420,9 @@ def install(home: Path, *, enabled: bool | None = None) -> dict[str, Any]:
                 entries[key] = {"path": key, "existed": False, "createdDirs": created_dirs}
         else:
             _ensure_parent_dirs(target)
+        # Persist the backup mapping before replacing the target so a mid-run
+        # write/chmod failure still has a durable restoration record on rollback/retry.
+        _save_ledger(home, entries)
         _atomic_write(target, content)
         if executable and os.name != "nt":
             target.chmod(0o755)

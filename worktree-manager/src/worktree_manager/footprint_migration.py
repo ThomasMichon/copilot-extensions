@@ -17,6 +17,7 @@ quiesce and the drain end processes the invoking session depends on;
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import secrets
@@ -846,10 +847,16 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
         })
-        _switch_and_verify(context, steps, journal, "legacy", "new")
+        _run(context, "legacy-shims-remove", lambda: shims.remove(home))
+        try:
+            _switch_and_verify(context, steps, journal, "legacy", "new")
+        except Exception:
+            if read_selector(home) == "new":
+                with contextlib.suppress(OSError, ValueError):
+                    shims.install(home)
+            raise
         journal["state"] = "rolled-back"
         states.write_journal(home, journal)
-        _run(context, "legacy-shims-remove", lambda: shims.remove(home))
         receipt = _receipt(context, journal, "rolled-back")
         # The legacy footprint is selected again: give it back its own resolvers.
         forwarding.report_unforward(receipt, [
