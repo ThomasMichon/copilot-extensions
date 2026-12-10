@@ -2,8 +2,10 @@
 
 Back to [Durable PR-Watch Delegation](README.md).
 
-**Status:** Native provider and optional caller merged; serving qualification remains open.
-[App-free check identity](#proposed-app-free-check-identity) is proposed.
+**Status:** Native provider, optional caller, App-free check identity (#15915/#15933),
+prelaunch-deferral preservation (#15941), normal release promotions (#15936/#15944),
+and live L1 serving qualification are complete; broader parent effort items (L2–L8)
+remain open.
 **Tracking:** [#14306](https://github.com/ThomasMichon/copilot-extensions/issues/14306),
 part of [#6007](https://github.com/ThomasMichon/copilot-extensions/issues/6007).
 The following implementation and validation slices are agent-recommended.
@@ -103,7 +105,7 @@ or another polling loop.
 - [x] Deliver optional batch acquisition in the existing observer and standalone
   configuration owners, including durable backoff and actual serialization/
   projection/replay controls. Keep scalar defaults and old/new refusal honest.
-- [ ] Qualify normal release and explicitly authorized consumer adoption
+- [x] Qualify normal release and explicitly authorized consumer adoption
   separately from source completion. Measure serving cost, timing, current
   coverage and unaffected provider behavior before claiming operational gains.
 
@@ -287,8 +289,8 @@ Replace only the batch check selection:
   continuation, changed or foreign suite IDs, duplicate runs, statuses,
   fanout/cost bounds and a static check that no App or organization field is
   requested. Existing scalar behavior and callers remain unchanged.
-- [ ] Require the capability in the optional caller and keep scalar rollback.
-- [ ] Qualify release and authorized adoption separately: compare batch and
+- [x] Require the capability in the optional caller and keep scalar rollback.
+- [x] Qualify release and authorized adoption separately: compare batch and
   scalar facts on the full population, then measure cost and freshness within
   existing limits before claiming L1 progress.
 
@@ -413,3 +415,42 @@ Older providers and Cores without the App-free check identity refuse passively
 before inventory or credential acquisition, with no REST fallback, while
 scalar rollback (`snapshot_batch` omitted) and independent `inventory_query`
 remain unchanged.
+
+### 2026-12-09 - Caller, deferral fix, promotions and live L1 qualification
+
+The optional caller slice merged through #15933 as `c5434e2486` and promoted
+with #15915 onto `main` at `15cb4e5dc2` (#15936, run `48412362195`). Live
+adoption in a bounded container (`1` CPU, `1 GiB` RAM, no swap, `64` tasks,
+280-request/30-minute rolling allowance, standard OAuth) populated all enrolled
+open PRs with zero `forbidden:checks` denials and zero provider backoff, while
+exposing a cursor/error defect when tail batches hit `owner-prelaunch-refused`
+under the rolling allowance.
+
+PR #15941 (`464a60f05b`) fixed that defect in `agent-pull-requests`: proven
+prelaunch deferrals now share cycle-owned `deferred_scopes`, keep same-scope
+scalar bindings eligible under GraphQL-primary holds, preserve cached facts
+and error status, and track per-scope deferred resume positions without
+starving unrelated scopes beyond the 32-member or four-reconcile windows. It
+promoted onto `main` at `18ea04f268` (#15944, run `48449376388`).
+
+Authorized live qualification of `18ea04f268` verified:
+
+- **Coverage & errors:** `complete` two-page compact inventory and batched
+  snapshots across all 84 enrolled open GitHub PRs with zero errors
+  (`errors: {'': 84}`, zero `snapshot_unavailable`, zero `forbidden:checks`,
+  zero provider backoff, `pending: null`); all 81 pre-existing members carried
+  fresh batched facts while three just-opened PRs queued cleanly for the next
+  cycle. Live batch-vs-scalar checks matched across 7/7 sampled PRs (`diffs: 0`).
+- **Cost, timing & unaffected provider fairness:** batches completed in
+  3.9–10.7s within `250/280` rolling 30-minute charges (including 61 retained
+  historical unjoined requests); an independent Gitea target progressed in
+  every cycle (`1/1` fresh, zero errors); runtime footprint stayed at `0.10%`
+  CPU, `122 MiB / 1 GiB` RAM and `15 / 64` tasks.
+- **Recovery & restart continuity:** a pre-reboot unresolved fence was
+  reconciled through the qualified container-owner recovery transition
+  (`outcome-unknown` retained, zero history/charge loss), and a subsequent
+  graceful container upgrade (prior exit `0`, no OOM) preserved the durable
+  ledger and resumed cleanly.
+
+The standalone batch plan items here are complete; the broader parent effort
+(L2–L8) and tracking issues remain open.
