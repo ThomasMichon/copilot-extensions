@@ -624,6 +624,22 @@ def test_promote_with_candidate_branch_never_touches_main_directly(tmp_path: Pat
     assert admitted_rb["kind"] == "promoted-commit"
     assert admitted_rb["commit"] == rb["revert_commit"]
 
+    # Force re-promoting the same dev_head after a rollback retains historical last_rollback
+    # while advancing main_before past the reverted promotion; admission must succeed.
+    repromoted = pr.promote(
+        repo=repo, dev_ref="origin/dev", main_ref="main", push=False, force=True,
+    )
+    assert repromoted["promoted"] is True
+    assert repromoted["dev_head"] == report["dev_head"]
+    _git(["update-ref", "refs/heads/main", repromoted["commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", repromoted["commit"]], repo)
+    admitted_repromoted = pf.validate_promoted_commit(repo, repromoted["commit"])
+    assert admitted_repromoted["kind"] == "promoted-commit"
+    assert admitted_repromoted["commit"] == repromoted["commit"]
+
+    # Restore main to the rollback commit and verify an unpromoted edit after rollback fails closed.
+    _git(["update-ref", "refs/heads/main", rb["revert_commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", rb["revert_commit"]], repo)
     _git(["checkout", "-q", "main"], repo)
     _git(["reset", "--hard", "-q", rb["revert_commit"]], repo)
     (repo / "README.md").write_text("unpromoted edit after rollback\n", encoding="utf-8")

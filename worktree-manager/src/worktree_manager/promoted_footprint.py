@@ -422,6 +422,10 @@ def _validate_rollback_commit(
         raise PromotedFootprintError(
             f"Rollback commit {commit[:12]} is not a descendant of reverted promotion {reverted[:12]}"
         )
+    # A force re-promotion of the same dev_head creates a new promotion whose main_before
+    # descends from the reverted promotion while retaining historical last_rollback.
+    if run_git(checkout, "merge-base", reverted, promotion["main_before"]).strip() == reverted:
+        return False
     reverted_parent, reverted_state = _commit_pipeline_state(checkout, reverted, run_git)
     if (
         reverted_state["last_promotion"]["dev_head"] != promotion["dev_head"]
