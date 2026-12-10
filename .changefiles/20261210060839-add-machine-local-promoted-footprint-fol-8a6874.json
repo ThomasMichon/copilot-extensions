@@ -1,0 +1,13 @@
+{
+  "comment": "Add machine-local promoted-footprint folder override and local wheel consumption",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

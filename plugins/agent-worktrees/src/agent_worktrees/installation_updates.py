@@ -107,7 +107,11 @@ def _can_update_payload(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
 
 def inventory() -> dict[str, Any]:
     from .project_update_controller import delegation_capability
-    from .update_driver_cli import TOOLCHAIN_REQUEST_CONTEXT, automatic_update_capabilities
+    from .update_driver_cli import (
+        PROMOTED_FOOTPRINT_REQUEST_CONTEXT,
+        TOOLCHAIN_REQUEST_CONTEXT,
+        automatic_update_capabilities,
+    )
     from .update_runtime_source import SOURCES_CONTRACT, SOURCES_SCHEMA
     from .update_runtime_target import TARGET_CONTRACT, TARGET_SCHEMA
 
@@ -180,6 +184,7 @@ def inventory() -> dict[str, Any]:
         "contract": TARGET_CONTRACT, "entries": rows,
         "execution_source": str(config.install_dir().resolve()),
         "toolchain_request_context": dict(TOOLCHAIN_REQUEST_CONTEXT),
+        "promoted_footprint_request_context": dict(PROMOTED_FOOTPRINT_REQUEST_CONTEXT),
         "automatic_update_capabilities": automatic_update_capabilities(),
         "project_controller_delegation": cast(Any, delegation_capability)(),
         "runtime_sources": {
