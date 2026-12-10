@@ -26,6 +26,7 @@ from ssh_manager import SSHProfileSource, get_default_manager
 
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .local_launch_arguments import append_local_launch_arguments as _append_local_launch_arguments
+from .local_launch_env import apply_local_launch_env_defaults as _apply_local_launch_env_defaults
 from .posix_fd_state import POWERSHELL_SCRUB, scrub_posix_fd_state
 from .procgroup import safe_killpg, terminate_windows_tree
 from . import resolver_job
@@ -574,8 +575,6 @@ async def resolve_local_launch(
         copilot = _find_copilot(env, cwd=target.cwd, explicit_path=target.copilot_path)
         cmd = [copilot]
         work_dir = target.cwd
-        # Project launches receive this default from agent-worktrees' launch env.
-        env.setdefault("COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES", str(100 * 1024 * 1024))
 
     require_path_hosting(work_dir)
     native_args = target.copilot_args
@@ -604,6 +603,13 @@ async def resolve_local_launch(
             native_args = _prepared_plugin_args(target, replacement)
             if target.elevated:
                 target.cwd = work_dir
+    if not target.uses_worktree_owner:
+        # Project launches receive these defaults from agent-worktrees' launch env.
+        _apply_local_launch_env_defaults(env, work_dir, plugin_args=native_args)
+    elif target.prepared_plugins is not None:
+        _apply_local_launch_env_defaults(
+            env, work_dir, plugin_args=native_args, include_rotation=False,
+        )
     # Assemble once after plugin preparation; envelope arguments are not an argv suffix.
     args = _append_local_launch_arguments(
         cmd, ["--acp", "--stdio", *native_args],

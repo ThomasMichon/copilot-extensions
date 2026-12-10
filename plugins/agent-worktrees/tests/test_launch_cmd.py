@@ -1120,6 +1120,105 @@ def test_build_env_keeps_inherited_event_log_rotation(
     assert env["COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"] == inherited
 
 
+def _install_agent_index(copilot_home: Path, *, global_enabled: bool | None = None) -> None:
+    plugin_dir = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-index"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps({"name": "agent-index", "version": "0.1.0"}), encoding="utf-8",
+    )
+    if global_enabled is not None:
+        (copilot_home / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": global_enabled}}),
+            encoding="utf-8",
+        )
+
+
+def test_build_env_disables_tgrep_only_when_agent_index_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copilot_home = tmp_path / "copilot"
+    project = tmp_path / "repo"
+    project.mkdir()
+    _install_agent_index(copilot_home, global_enabled=False)
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+    monkeypatch.delenv("USE_TGREP", raising=False)
+    monkeypatch.setattr(cfg, "project_dir", lambda: tmp_path / "proj")
+
+    assert "USE_TGREP" not in m._build_env(None, work_dir=str(project))
+
+    settings = project / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    assert m._build_env(None, work_dir=str(project))["USE_TGREP"] == "false"
+    assert m._build_env(None, {"USE_TGREP": "true"}, work_dir=str(project))["USE_TGREP"] == "true"
+
+    # Global enablement applies unless the project explicitly disables agent-index.
+    _install_agent_index(copilot_home, global_enabled=True)
+    settings.write_text(
+        json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": False}}),
+        encoding="utf-8",
+    )
+    assert "USE_TGREP" not in m._build_env(None, work_dir=str(project))
+    settings.unlink()
+    assert m._build_env(None, work_dir=str(project))["USE_TGREP"] == "false"
+
+
+def test_build_env_resolves_agent_index_from_effective_copilot_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active_home = tmp_path / "copilot-active"
+    inactive_home = tmp_path / "copilot-inactive"
+    _install_agent_index(active_home, global_enabled=True)
+    _install_agent_index(inactive_home, global_enabled=False)
+    monkeypatch.delenv("USE_TGREP", raising=False)
+    monkeypatch.setattr(cfg, "project_dir", lambda: tmp_path / "proj")
+
+    # Active parent home overridden by inactive repo/profile COPILOT_HOME stays unset.
+    monkeypatch.setenv("COPILOT_HOME", str(active_home))
+    assert "USE_TGREP" not in m._build_env(None, {"COPILOT_HOME": str(inactive_home)})
+    inactive_profile = cfg.CopilotProfile(
+        name="p", label="p", env={"COPILOT_HOME": str(inactive_home)},
+    )
+    assert "USE_TGREP" not in m._build_env(inactive_profile)
+
+    # An explicitly empty COPILOT_HOME override resets to ~/.copilot rather than inheriting parent.
+    default_user_home = tmp_path / "default-user"
+    _install_agent_index(default_user_home / ".copilot", global_enabled=False)
+    monkeypatch.setattr(Path, "home", lambda: default_user_home)
+    assert "USE_TGREP" not in m._build_env(None, {"COPILOT_HOME": ""})
+    empty_profile = cfg.CopilotProfile(name="e", label="e", env={"COPILOT_HOME": ""})
+    assert "USE_TGREP" not in m._build_env(empty_profile)
+
+    # Inactive parent home overridden by active repo/profile COPILOT_HOME disables tgrep,
+    # while explicit USE_TGREP overrides still win.
+    monkeypatch.setenv("COPILOT_HOME", str(inactive_home))
+    assert m._build_env(None, {"COPILOT_HOME": str(active_home)})["USE_TGREP"] == "false"
+    active_profile = cfg.CopilotProfile(
+        name="p", label="p", env={"COPILOT_HOME": str(active_home)},
+    )
+    assert m._build_env(active_profile)["USE_TGREP"] == "false"
+    assert (
+        m._build_env(None, {"COPILOT_HOME": str(active_home), "USE_TGREP": "true"})["USE_TGREP"]
+        == "true"
+    )
+
+
+@pytest.mark.parametrize("inherited", ["", "true", "false"])
+def test_build_env_keeps_inherited_use_tgrep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str,
+) -> None:
+    copilot_home = tmp_path / "copilot"
+    _install_agent_index(copilot_home, global_enabled=True)
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+    monkeypatch.setattr(cfg, "project_dir", lambda: tmp_path / "proj")
+    monkeypatch.setenv("USE_TGREP", inherited)
+    env = m._build_env(None)
+    assert env["USE_TGREP"] == inherited
+
+
 def test_build_env_reuses_launch_policy_for_hooks_and_ownership(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
