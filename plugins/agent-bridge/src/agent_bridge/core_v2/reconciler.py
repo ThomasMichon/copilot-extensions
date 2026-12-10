@@ -139,18 +139,49 @@ def _identity_matches(reg: HostRegistration, target: SessionHostTarget) -> bool:
     return True
 
 
-async def _close_tunnel_safely(tunnel: TunnelHandle) -> None:
-    try:
-        await tunnel.close()
-    except Exception:
-        pass
-
-
 class RegistrationReconciler:
     """Rediscovers live SessionHosts from target registration files and reconnects."""
 
     def __init__(self, *, attach_fn: AttachFn = attach_driver_v2) -> None:
         self._attach_fn = attach_fn
+        self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
+
+    async def _close_or_retain(self, session_id: str, tunnel: TunnelHandle) -> bool:
+        """Close ``tunnel``, retaining it under ``session_id`` if cleanup fails or cancels."""
+        try:
+            await tunnel.close()
+            return True
+        except Exception:
+            self._unclosed_tunnels.setdefault(session_id, []).append(tunnel)
+            return False
+        except BaseException:
+            self._unclosed_tunnels.setdefault(session_id, []).append(tunnel)
+            raise
+
+    async def _settle_unclosed_tunnels(self, session_id: str) -> bool:
+        """Retry cleanup for any previously unclosed tunnels for ``session_id``."""
+        pending = self._unclosed_tunnels.pop(session_id, [])
+        if not pending:
+            return True
+        remaining: list[TunnelHandle] = []
+        for idx, tunnel in enumerate(pending):
+            try:
+                await tunnel.close()
+            except Exception:
+                remaining.append(tunnel)
+            except BaseException:
+                remaining.extend(pending[idx:])
+                self._unclosed_tunnels[session_id] = remaining + self._unclosed_tunnels.get(session_id, [])
+                raise
+        if remaining:
+            self._unclosed_tunnels[session_id] = remaining + self._unclosed_tunnels.get(session_id, [])
+            return False
+        return True
+
+    async def close_pending_tunnels(self) -> None:
+        """Attempt to settle all retained unclosed tunnels across all sessions."""
+        for session_id in list(self._unclosed_tunnels):
+            await self._settle_unclosed_tunnels(session_id)
 
     async def reconcile_once(
         self,
@@ -173,6 +204,8 @@ class RegistrationReconciler:
                 return ReconcileResult(outcome=ReconcileOutcome.UNREACHABLE, reason=str(exc) or "target-unreachable")
             if awake is False:
                 return ReconcileResult(outcome=ReconcileOutcome.SKIPPED_SLEEPING, reason="target-stopped")
+            if awake is not True:
+                return ReconcileResult(outcome=ReconcileOutcome.UNREACHABLE, reason="target-awake-unknown")
 
         try:
             registrations = await transport.list_registrations(target.session_id)
@@ -194,6 +227,13 @@ class RegistrationReconciler:
                 reason="registration-identity-mismatch",
             )
 
+        if not await self._settle_unclosed_tunnels(target.session_id):
+            return ReconcileResult(
+                outcome=ReconcileOutcome.UNREACHABLE,
+                registration=reg,
+                reason="pending-tunnel-cleanup",
+            )
+
         try:
             tunnel = await transport.open_tunnel(reg)
         except TransportUnavailableError as exc:
@@ -206,7 +246,7 @@ class RegistrationReconciler:
         try:
             attachment = await self._attach_fn(tunnel.local_host, tunnel.local_port, reg, target)
         except far_side_v2.FarSideError as exc:
-            await _close_tunnel_safely(tunnel)
+            await self._close_or_retain(target.session_id, tunnel)
             if exc.code in {"unavailable", "timed_out"}:
                 return ReconcileResult(
                     outcome=ReconcileOutcome.UNREACHABLE,
@@ -219,14 +259,14 @@ class RegistrationReconciler:
                 reason=exc.code,
             )
         except (TransportUnavailableError, OSError) as exc:
-            await _close_tunnel_safely(tunnel)
+            await self._close_or_retain(target.session_id, tunnel)
             return ReconcileResult(
                 outcome=ReconcileOutcome.UNREACHABLE,
                 registration=reg,
                 reason=str(exc) or type(exc).__name__,
             )
         except BaseException:
-            await _close_tunnel_safely(tunnel)
+            await self._close_or_retain(target.session_id, tunnel)
             raise
 
         return ReconcileResult(

@@ -404,3 +404,88 @@ def test_wait_and_reconnect_validates_positive_backoff_and_clamps_initial_delay(
         assert sleeps == [1.0]
 
     asyncio.run(_run())
+
+
+def test_unknown_target_awake_state_defers_as_unreachable_without_waking() -> None:
+    async def _run() -> None:
+        transport = _FakeTransport(
+            venue_id="codespace:cs-unknown",
+            capabilities=VenueCapabilities(allow_wake_on_reconcile=False),
+            awake=None,
+            registrations_by_attempt=[[_sample_reg()]],
+        )
+        reconciler = RegistrationReconciler(attach_fn=lambda *_: asyncio.sleep(0))
+        target = SessionHostTarget(session_id="sess-1", secret_hex="f" * 64)
+
+        res = await reconciler.reconcile_once(target, transport, passive=True)
+        assert res.outcome is ReconcileOutcome.UNREACHABLE
+        assert res.reason == "target-awake-unknown"
+        assert transport.awake_calls == 1
+        assert transport.list_calls == 0
+
+    asyncio.run(_run())
+
+
+def test_failed_tunnel_close_after_attach_failure_is_retained_and_settled_before_reopen() -> None:
+    @dataclass
+    class _RetainedTunnel:
+        local_host: str = "127.0.0.1"
+        local_port: int = 40001
+        fail_closes_remaining: int = 0
+        close_calls: int = 0
+        closed: bool = False
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            if self.fail_closes_remaining > 0:
+                self.fail_closes_remaining -= 1
+                raise OSError("tunnel close failed")
+            self.closed = True
+
+    async def _run() -> None:
+        reg = _sample_reg()
+        created_tunnels: list[_RetainedTunnel] = []
+
+        @dataclass
+        class _CustomTransport(_FakeTransport):
+            async def open_tunnel(self, r: HostRegistration) -> TunnelHandle:
+                fail_n = 2 if not created_tunnels else 0
+                t = _RetainedTunnel(local_port=40001 + len(created_tunnels), fail_closes_remaining=fail_n)
+                created_tunnels.append(t)
+                return t
+
+        transport = _CustomTransport(registrations_by_attempt=[[reg]])
+        attach_attempts = 0
+
+        async def attach_fn(*_: Any) -> _FakeAttachment:
+            nonlocal attach_attempts
+            attach_attempts += 1
+            if attach_attempts == 1:
+                raise far_side_v2.FarSideError("unavailable")
+            return _FakeAttachment(last_acked=0)
+
+        reconciler = RegistrationReconciler(attach_fn=attach_fn)
+        target = SessionHostTarget(session_id="sess-1", secret_hex="f" * 64, launch_id=reg.launch_id)
+
+        # Attempt 1: attach fails, tunnel.close() also fails -> tunnel retained.
+        r1 = await reconciler.reconcile_once(target, transport)
+        assert r1.outcome is ReconcileOutcome.UNREACHABLE
+        assert len(created_tunnels) == 1
+        assert created_tunnels[0].closed is False
+
+        # Attempt 2: retry of retained tunnel close still fails -> refuses to open a 2nd tunnel.
+        r2 = await reconciler.reconcile_once(target, transport)
+        assert r2.outcome is ReconcileOutcome.UNREACHABLE
+        assert r2.reason == "pending-tunnel-cleanup"
+        assert len(created_tunnels) == 1
+
+        # Attempt 3: retained tunnel close succeeds -> opens 2nd tunnel and reconnects cleanly.
+        r3 = await reconciler.reconcile_once(target, transport)
+        assert r3.outcome is ReconcileOutcome.RECONNECTED
+        assert created_tunnels[0].closed is True
+        assert len(created_tunnels) == 2
+        assert r3.connected is not None
+        await r3.connected.close()
+        assert created_tunnels[1].closed is True
+
+    asyncio.run(_run())
