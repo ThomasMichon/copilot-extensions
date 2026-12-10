@@ -109,6 +109,8 @@ class GitHubProvider:
         env: dict[str, str] = {}
         if token:
             env["GH_TOKEN"] = token
+            if host and host != "github.com":
+                env["GH_ENTERPRISE_TOKEN"] = token
         if host:
             # `gh pr merge`/`gh pr merge --auto` have no `--hostname` flag (unlike
             # `gh api`) -- GH_HOST is the only way to pin them to a non-default
@@ -132,10 +134,7 @@ class GitHubProvider:
             args.append("--draft")
         for label in scope.labels:
             args += ["--label", label]
-        host = self.authority_endpoint(scope.api_base)
-        env = self._env(token, host=host)
-        if token and host != "github.com":
-            env["GH_ENTERPRISE_TOKEN"] = token
+        env = self._env(token, host=self.authority_endpoint(scope.api_base))
         proc = run_cli(args, env=env)
         if proc.returncode != 0:
             raise ProviderError(
@@ -244,7 +243,7 @@ class GitHubProvider:
                 "--body",
                 marker,
             ],
-            env=self._env(token),
+            env=self._env(token, host=self.authority_endpoint(api_base)),
         )
         if proc.returncode != 0:
             return (
@@ -258,15 +257,15 @@ class GitHubProvider:
         token: str | None = None,
     ) -> str:
         """Remove ``label`` from an existing PR via ``gh api``."""
-        _ = api_base
+        host = self.authority_endpoint(api_base)
         label_path = quote(label, safe="")
         proc = run_cli(
             [
-                "gh", "api",
+                "gh", "api", "--hostname", host,
                 "--method", "DELETE",
                 f"/repos/{repo}/issues/{number}/labels/{label_path}",
             ],
-            env=self._env(token),
+            env=self._env(token, host=host),
         )
         if proc.returncode == 0:
             return ""
@@ -281,10 +280,10 @@ class GitHubProvider:
         wip_title_prefixes: tuple[str, ...] = (),
     ) -> str:
         """Move a native draft PR to ready-for-review via ``gh pr ready``."""
-        _ = (api_base, title, wip_title_prefixes)
+        _ = (title, wip_title_prefixes)
         proc = run_cli(
             ["gh", "pr", "ready", str(number), "--repo", repo],
-            env=self._env(token),
+            env=self._env(token, host=self.authority_endpoint(api_base)),
         )
         if proc.returncode == 0:
             return ""
@@ -326,7 +325,7 @@ class GitHubProvider:
             )
 
         def read_env() -> dict[str, str]:
-            return self._env(token) if credentials is None else github_environment(credentials)
+            return self._env(token, host=host) if credentials is None else github_environment(credentials)
 
         native_read = github_reader(run_cli, credentials)
         proc = native_read(
@@ -424,7 +423,7 @@ class GitHubProvider:
             sanitized_errors=credential_env is not None,
             invoke=lambda argv: invoke_cli(
                 github_request(argv, api_base),
-                env=credential_env() if credential_env is not None else self._env(token),
+                env=credential_env() if credential_env is not None else self._env(token, host=host),
                 **({"max_stdout_bytes": 1_048_576} if credential_env is not None else {}),
             ),
         )
@@ -447,7 +446,7 @@ class GitHubProvider:
         def read(argv: list[str]) -> Any:
             proc = invoke_cli(
                 github_request(argv, api_base),
-                env=credential_env() if credential_env is not None else self._env(token),
+                env=credential_env() if credential_env is not None else self._env(token, host=host),
                 **({"max_stdout_bytes": 1_048_576} if credential_env is not None else {}),
             )
             if (
@@ -550,7 +549,7 @@ class GitHubProvider:
                 f"repos/{repo}/issues/{number}/labels",
                 "-f", f"labels[]={automerge_label}",
             ],
-            env=self._env(token),
+            env=self._env(token, host=host),
         )
         if proc.returncode != 0:
             return (
@@ -747,7 +746,7 @@ class GitHubProvider:
         host = self.authority_endpoint(api_base)
         proc = run_cli(
             ["gh", "api", "--hostname", host, f"repos/{repo}"],
-            env=self._env(token),
+            env=self._env(token, host=host),
         )
         if proc.returncode != 0:
             return RepoPolicy(
@@ -773,7 +772,7 @@ class GitHubProvider:
             pproc = run_cli(
                 ["gh", "api", "--hostname", host,
                  f"repos/{repo}/branches/{default_branch}/protection"],
-                env=self._env(token),
+                env=self._env(token, host=host),
             )
             if pproc.returncode == 0:
                 try:
@@ -828,7 +827,7 @@ class GitHubProvider:
         host = self.authority_endpoint(api_base)
         who = run_cli(
             ["gh", "api", "--hostname", host, "user", "--jq", ".login"],
-            env=self._env(token),
+            env=self._env(token, host=host),
         )
         if who.returncode != 0:
             return None
@@ -846,7 +845,7 @@ class GitHubProvider:
         host = self.authority_endpoint(api_base)
         proc = run_cli(
             ["gh", "api", "--hostname", host, "-X", "POST", f"repos/{repo}/forks"],
-            env=self._env(token),
+            env=self._env(token, host=host),
         )
         if proc.returncode != 0:
             return None
@@ -885,7 +884,9 @@ class GitHubProvider:
         owner, name = repo.split("/", 1)
         return owner, name
 
-    def _graphql(self, query: str, token: str | None, **fields: Any) -> tuple[dict[str, Any], str]:
+    def _graphql(
+        self, query: str, token: str | None, *, host: str = "", **fields: Any
+    ) -> tuple[dict[str, Any], str]:
         if self._report_capture is not None:
             if query != self._THREADS_QUERY:
                 raise ProviderError("scoped report transport only supports thread reads")
@@ -893,11 +894,11 @@ class GitHubProvider:
             cap_threads: Any = github_report_capture.threads
             captured, cap_err = cap_threads(self._report_capture, query, fields)
             return (dict(captured) if isinstance(captured, dict) else {}), str(cap_err)
-        args = ["gh", "api", "graphql", "-f", f"query={query}"]
+        args = ["gh", "api", "graphql", *(("--hostname", host) if host else ()), "-f", f"query={query}"]
         for k, v in fields.items():
             # -F coerces ints/bools; string node ids also pass fine via -F.
             args += ["-F", f"{k}={v}"]
-        proc = run_cli(args, env=self._env(token))
+        proc = run_cli(args, env=self._env(token, host=host))
         if proc.returncode != 0:
             return {}, (proc.stderr.strip() or proc.stdout.strip())
         try:
@@ -916,10 +917,10 @@ class GitHubProvider:
         opaque node ids, so ``CommentThread.id`` is a display index; :meth:`resolve_threads`
         re-fetches node ids (it resolves all active threads, not by index).
         """
-        _ = api_base
         owner, name = self._split_owner_name(repo)
         data, err = self._graphql(
-            self._THREADS_QUERY, token, owner=owner, name=name, number=number
+            self._THREADS_QUERY, token, host=self.authority_endpoint(api_base),
+            owner=owner, name=name, number=number,
         )
         if err:
             return ThreadsResult(supported=True, error=f"gh graphql threads: {err}")
@@ -967,10 +968,11 @@ class GitHubProvider:
         """Resolve all active review threads via GraphQL. GitHub thread ids
         are opaque node ids, so ``thread_ids`` can't target individually;
         this resolves every currently unresolved thread instead."""
-        _ = (api_base, thread_ids)
+        _ = thread_ids
+        host = self.authority_endpoint(api_base)
         owner, name = self._split_owner_name(repo)
         data, err = self._graphql(
-            self._THREADS_QUERY, token, owner=owner, name=name, number=number
+            self._THREADS_QUERY, token, host=host, owner=owner, name=name, number=number
         )
         if err:
             return f"gh graphql threads: {err}"
@@ -982,7 +984,7 @@ class GitHubProvider:
         for t in nodes:
             if not isinstance(t, dict) or t.get("isResolved") or not t.get("id"):
                 continue
-            _res, merr = self._graphql(self._RESOLVE_MUTATION, token, id=t["id"])
+            _res, merr = self._graphql(self._RESOLVE_MUTATION, token, host=host, id=t["id"])
             if merr:
                 errors.append(merr)
         return "; ".join(errors)
@@ -1032,11 +1034,10 @@ class GitHubProvider:
         token: str | None = None,
     ) -> str:
         """Post a general PR comment via ``gh pr comment``."""
-        _ = api_base
         reject_copilot_mention(body)
         proc = run_cli(
             ["gh", "pr", "comment", str(number), "--repo", repo, "--body", body],
-            env=self._env(token),
+            env=self._env(token, host=self.authority_endpoint(api_base)),
         )
         if proc.returncode != 0:
             return (
@@ -1056,7 +1057,6 @@ class GitHubProvider:
         api_base: str = "", token: str | None = None,
     ) -> str:
         """Publish a review verdict via ``gh pr review``."""
-        _ = api_base
         flag = self._REVIEW_EVENT_FLAGS.get(event.upper())
         if flag is None:
             return (
@@ -1068,7 +1068,7 @@ class GitHubProvider:
         args = ["gh", "pr", "review", str(number), "--repo", repo, flag]
         if body:
             args += ["--body", body]
-        proc = run_cli(args, env=self._env(token))
+        proc = run_cli(args, env=self._env(token, host=self.authority_endpoint(api_base)))
         if proc.returncode != 0:
             return (
                 f"gh pr review #{number} failed for {repo}: "

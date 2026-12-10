@@ -84,7 +84,7 @@ def pull_review_gate(
     rproc = invoke(
         ["gh", "api", "--hostname", host,
          f"repos/{repo}/rules/branches/{quote(base_ref, safe='')}"],
-        env=provider._env(token),
+        env=provider._env(token, host=host),
     )
     if rproc.returncode != 0:
         return True, None
@@ -106,7 +106,7 @@ def pull_review_gate(
     for ruleset_id in ruleset_ids:
         sproc = invoke(
             ["gh", "api", "--hostname", host, f"repos/{repo}/rulesets/{ruleset_id}"],
-            env=provider._env(token),
+            env=provider._env(token, host=host),
         )
         if sproc.returncode != 0:
             continue
