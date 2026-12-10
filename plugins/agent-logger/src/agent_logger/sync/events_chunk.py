@@ -775,8 +775,8 @@ def chunk_session(
                     raise RuntimeError(
                         f"refusing to overwrite existing segment {seg_final_path.name}"
                     )
-                durable_replace(seg_tmp_path, seg_final_path)
                 moved_segments.append(seg_final_path)
+                durable_replace(seg_tmp_path, seg_final_path)
 
             # Conservatively mark publication attempted BEFORE durable_replace so
             # even an interrupt arriving immediately after the rename completes
