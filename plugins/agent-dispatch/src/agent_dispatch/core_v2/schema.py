@@ -27,6 +27,7 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("not_before", "REAL NOT NULL DEFAULT 0"),
     ("pending_dedup_key", "TEXT"),
     ("pending_worktree_id", "TEXT"),
+    ("execution_key", "TEXT"),
 )
 
 
@@ -76,7 +77,8 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 updated_at REAL NOT NULL DEFAULT 0,
                 not_before REAL NOT NULL DEFAULT 0,
                 pending_dedup_key TEXT,
-                pending_worktree_id TEXT
+                pending_worktree_id TEXT,
+                execution_key TEXT
             )
             """
         )
@@ -151,13 +153,12 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             """
         )
         att_cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(task_attachments)")}
-        if "bridge_session_id" not in att_cols:
-            _add_column_if_missing(conn, "task_attachments", "bridge_session_id", "TEXT", att_cols)
-            if "session_id" in att_cols:
-                conn.execute(
-                    "UPDATE task_attachments SET bridge_session_id = session_id "
-                    "WHERE bridge_session_id IS NULL"
-                )
+        _add_column_if_missing(conn, "task_attachments", "bridge_session_id", "TEXT", att_cols)
+        if "session_id" in att_cols:
+            conn.execute(
+                "UPDATE task_attachments SET bridge_session_id = session_id "
+                "WHERE bridge_session_id IS NULL AND session_id IS NOT NULL"
+            )
         _add_column_if_missing(conn, "task_attachments", "detach_reason", "TEXT", att_cols)
 
         conn.execute(
@@ -206,6 +207,17 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             str(row["name"]) for row in conn.execute("PRAGMA table_info(v2_session_cleanups)")
         }
         _add_column_if_missing(conn, "v2_session_cleanups", "bridge_session_id", "TEXT", sc_cols)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_workspace_key_cleanups (
+                dedup_key TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                repo TEXT,
+                target TEXT,
+                created_at REAL NOT NULL
+            )
+            """
+        )
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:

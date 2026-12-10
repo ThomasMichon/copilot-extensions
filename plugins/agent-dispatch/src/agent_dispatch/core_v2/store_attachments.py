@@ -23,6 +23,28 @@ if TYPE_CHECKING:
 class _StoreAttachmentsMixin:
     """Inbox, owner-fenced attachments, deferred workspace cleanups, and event reads."""
 
+    def count_active_slots(
+        self,
+        *,
+        owner: str,
+        repo: str | None = None,
+        target: str | None = None,
+    ) -> int:
+        """Exact SQL count of held tasks owned by ``owner`` plus unresolved queued launches in scope."""
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            row = store._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tasks "
+                "WHERE (? IS NULL OR repo = ?) "
+                "AND (? IS NULL OR target IS NULL OR target = ?) "
+                "AND ("
+                "  (status IN ('claimed', 'started') AND owner = ?) "
+                "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL)"
+                ")",
+                (repo, repo, target, target, owner),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
     def post_inbox(
         self,
         task_id: str,
@@ -417,6 +439,35 @@ class _StoreAttachmentsMixin:
             )
             return cur.rowcount > 0
 
+    def list_workspace_key_cleanups(
+        self,
+        *,
+        repo: str | None = None,
+        target: str | None = None,
+    ) -> list[tuple[str, str]]:
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            rows = store._conn.execute(
+                "SELECT wc.dedup_key, wc.task_id "
+                "FROM v2_workspace_key_cleanups wc "
+                "LEFT JOIN tasks t ON t.id = wc.task_id "
+                "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
+                "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
+                "     OR COALESCE(wc.target, t.target) = ?) "
+                "ORDER BY wc.created_at ASC",
+                (repo, repo, target, target),
+            ).fetchall()
+            return [(str(r["dedup_key"]), str(r["task_id"])) for r in rows]
+
+    def complete_workspace_key_cleanup(self, dedup_key: str) -> bool:
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            cur = store._conn.execute(
+                "DELETE FROM v2_workspace_key_cleanups WHERE dedup_key = ?",
+                (dedup_key,),
+            )
+            return cur.rowcount > 0
+
     def detach_active_attachment(
         self,
         task_id: str,
@@ -502,7 +553,7 @@ class _StoreAttachmentsMixin:
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                     "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                    "updated_at = ? WHERE id = ?",
+                    "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (ts, task_id),
                 )
                 store._audit(

@@ -85,6 +85,7 @@ class TaskRecordV2:
     not_before: float | None = None
     pending_dedup_key: str | None = None
     pending_worktree_id: str | None = None
+    execution_key: str | None = None
 
 
 @dataclass(frozen=True)

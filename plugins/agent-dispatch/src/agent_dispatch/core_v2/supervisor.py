@@ -78,6 +78,8 @@ class WorkspaceAuthority(Protocol):
 
     def release_workspace(self, worktree_id: str, *, task_id: str) -> bool: ...
 
+    def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool: ...
+
 
 @dataclass
 class CycleReport:
@@ -127,23 +129,11 @@ class SupervisorV2:
         self._lease_seconds = lease_seconds
 
     def _active_held_count(self) -> int:
-        active = 0
-        for st in (TaskStatusV2.CLAIMED, TaskStatusV2.STARTED):
-            for task in self._store.list_tasks(repo=self._repo, status=st, limit=1000):
-                if task.owner == self._supervisor_id and (
-                    self._target is None or task.target is None or task.target == self._target
-                ):
-                    active += 1
-        # Also count unresolved queued launches (e.g. ensure_session timed out after remote create)
-        # in this supervisor's scope so repeated timeouts cannot exceed max_concurrent.
-        for task in self._store.list_tasks(
-            repo=self._repo, status=TaskStatusV2.QUEUED, limit=1000
-        ):
-            if task.pending_dedup_key is not None and (
-                self._target is None or task.target is None or task.target == self._target
-            ):
-                active += 1
-        return active
+        return self._store.count_active_slots(
+            owner=self._supervisor_id,
+            repo=self._repo,
+            target=self._target,
+        )
 
     def run_cycle(self, *, now: float | None = None) -> CycleReport:
         """Execute one idempotent reconcile + dispatch cycle."""
@@ -162,6 +152,16 @@ class SupervisorV2:
                 except Exception as exc:
                     log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
                     report.errors.append(f"workspace_cleanup:{tid}:{exc}")
+            for ws_dk, tid in self._store.list_workspace_key_cleanups(
+                repo=self._repo, target=self._target
+            ):
+                try:
+                    if self._workspaces.release_workspace_by_dedup_key(ws_dk, task_id=tid):
+                        self._store.complete_workspace_key_cleanup(ws_dk)
+                        report.cleaned_attachments.append(tid)
+                except Exception as exc:
+                    log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
+                    report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
 
         # 1b. Drain deferred session-teardown obligations (e.g. task abandoned after
         # an uncertain ensure_session timeout, or yielded after attachment binding).
@@ -319,10 +319,12 @@ class SupervisorV2:
                 consumes_new_slot = True
             dedup_key = claimed.pending_dedup_key or session_dedup_key_for(claimed)
             freshly_allocated_wt: str | None = None
+            workspace_attempted = False
             launch_attempted = False
             try:
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
+                    workspace_attempted = True
                     worktree_id = self._workspaces.ensure_workspace(
                         repo=claimed.repo,
                         task_id=claimed.id,
@@ -374,16 +376,17 @@ class SupervisorV2:
                 log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
                 report.errors.append(f"dispatch:{claimed.id}:{exc}")
                 backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
+                preserve_key = launch_attempted or workspace_attempted
                 with contextlib.suppress(LeaseOwnershipError):
                     self._store.yield_task(
                         claimed.id,
                         self._supervisor_id,
                         note=f"dispatch_error:{type(exc).__name__}",
                         retry_after=backoff,
-                        preserve_pending=launch_attempted,
+                        preserve_pending=preserve_key,
                         now=ts,
                     )
-                if launch_attempted and consumes_new_slot:
+                if preserve_key and consumes_new_slot:
                     active_count += 1
                 continue
 

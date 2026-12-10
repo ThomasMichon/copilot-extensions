@@ -67,7 +67,7 @@ __all__ = [
 _TASK_SELECT_COLS = (
     "id, repo, dedup_key, status, prompt, payload, result, target, "
     "owner, lease_until, require_verification, attempt, created_at, updated_at, "
-    "not_before, pending_dedup_key, pending_worktree_id"
+    "not_before, pending_dedup_key, pending_worktree_id, execution_key"
 )
 
 
@@ -133,6 +133,9 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             ),
             pending_worktree_id=(
                 str(row["pending_worktree_id"]) if row["pending_worktree_id"] is not None else None
+            ),
+            execution_key=(
+                str(row["execution_key"]) if row["execution_key"] is not None else None
             ),
         )
 
@@ -366,9 +369,9 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 )
                 self._conn.execute(
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
-                    "attempt = ?, pending_dedup_key = ?, target = COALESCE(target, ?), "
-                    "not_before = 0.0, updated_at = ? WHERE id = ?",
-                    (worker, lease_until, next_attempt, dedup_key, target, ts, task_id),
+                    "attempt = ?, pending_dedup_key = ?, execution_key = ?, "
+                    "target = COALESCE(target, ?), not_before = 0.0, updated_at = ? WHERE id = ?",
+                    (worker, lease_until, next_attempt, dedup_key, dedup_key, target, ts, task_id),
                 )
                 self._audit(
                     task_id,
@@ -716,7 +719,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "updated_at = ? WHERE id = ?",
+                        "execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
                 self._audit(
@@ -745,6 +748,8 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         result: Mapping[str, Any] | None = None,
         note: str | None = None,
         request_id: str | None = None,
+        expected_execution_key: str | None = None,
+        expected_attempt: int | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
         """Transition a held task to ``submitted`` (releasing active dedup if unverified)."""
@@ -755,6 +760,8 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             result=result,
             note=note or "submit",
             request_id=request_id,
+            expected_execution_key=expected_execution_key,
+            expected_attempt=expected_attempt,
             now=now,
         )
 
@@ -766,6 +773,8 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         result: Mapping[str, Any] | None = None,
         note: str | None = None,
         request_id: str | None = None,
+        expected_execution_key: str | None = None,
+        expected_attempt: int | None = None,
         now: float | None = None,
     ) -> TaskRecordV2:
         """Transition a held or submitted task to terminal ``completed`` (releasing dedup)."""
@@ -776,6 +785,8 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             result=result,
             note=note or "complete",
             request_id=request_id,
+            expected_execution_key=expected_execution_key,
+            expected_attempt=expected_attempt,
             now=now,
         )
 
@@ -795,6 +806,8 @@ class TaskStoreV2(_StoreAttachmentsMixin):
             result=None,
             note=note or "abandon",
             request_id=request_id,
+            expected_execution_key=None,
+            expected_attempt=None,
             now=now,
         )
 
@@ -807,6 +820,8 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         result: Mapping[str, Any] | None,
         note: str,
         request_id: str | None,
+        expected_execution_key: str | None,
+        expected_attempt: int | None,
         now: float | None,
     ) -> TaskRecordV2:
         ts = time.time() if now is None else float(now)
@@ -850,6 +865,19 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                         raise LeaseOwnershipError(
                             f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
                         )
+                    if (
+                        expected_execution_key is not None
+                        and task.execution_key != expected_execution_key
+                    ):
+                        raise LeaseOwnershipError(
+                            f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
+                            f"(current {task.execution_key!r})"
+                        )
+                    if expected_attempt is not None and task.attempt != expected_attempt:
+                        raise LeaseOwnershipError(
+                            f"Stale attempt {expected_attempt} for task {task_id!r} "
+                            f"(current {task.attempt})"
+                        )
                 elif target_status is TaskStatusV2.COMPLETED:
                     if task.status not in (
                         TaskStatusV2.CLAIMED,
@@ -862,6 +890,19 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     if worker is not None and task.status in HELD_STATUSES and task.owner != worker:
                         raise LeaseOwnershipError(
                             f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
+                        )
+                    if (
+                        expected_execution_key is not None
+                        and task.execution_key != expected_execution_key
+                    ):
+                        raise LeaseOwnershipError(
+                            f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
+                            f"(current {task.execution_key!r})"
+                        )
+                    if expected_attempt is not None and task.attempt != expected_attempt:
+                        raise LeaseOwnershipError(
+                            f"Stale attempt {expected_attempt} for task {task_id!r} "
+                            f"(current {task.attempt})"
                         )
                 elif target_status is TaskStatusV2.ABANDONED:
                     if task.status in TERMINAL_STATUSES:
@@ -900,6 +941,13 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                             "VALUES (?, ?, NULL, ?, ?, ?)",
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts),
                         )
+                        if not task.pending_worktree_id and not awaiting_verification:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
+                                "(dedup_key, task_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                            )
                 next_pending_wt = task.pending_worktree_id if awaiting_verification else None
                 self._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "

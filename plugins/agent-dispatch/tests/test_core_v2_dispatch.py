@@ -386,6 +386,13 @@ class _FakeWorkspaceAuthority:
         self.release_calls.append((worktree_id, task_id))
         return self.allow_release
 
+    def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+        wt = self.allocated.get(dedup_key)
+        if wt is None:
+            return True
+        self.release_calls.append((wt, task_id))
+        return self.allow_release
+
 
 def test_supervisor_v2_dispatches_keyed_reconciles_and_delegates_cleanup(tmp_path: Path) -> None:
     store = TaskStoreV2(tmp_path / "dispatch.db")
@@ -930,5 +937,138 @@ def test_round4_concurrent_migration_prebinding_yield_max_concurrent_and_abandon
         sup.run_cycle(now=205.0)
         assert (orphan_wt, t_ab.id) in ws.release_calls
         assert store.list_workspace_cleanups(repo="org/repo") == []
+    finally:
+        store.close()
+
+
+def test_round5_reopen_attachment_backfill_execution_key_fence_sql_slots_and_workspace_timeout(
+    tmp_path: Path,
+) -> None:
+    # 1. Upgrade -> legacy writer inserts attachment with session_id only -> reopen backfills!
+    leg_db = tmp_path / "reopen-legacy.db"
+    c0 = sqlite3.connect(str(leg_db))
+    c0.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, repo TEXT, status TEXT, prompt TEXT)")
+    c0.execute(
+        "CREATE TABLE task_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "task_id TEXT NOT NULL, session_id TEXT NOT NULL, worktree_id TEXT, "
+        "attached_at REAL NOT NULL, detached_at REAL)"
+    )
+    c0.execute("INSERT INTO tasks (id, repo, status, prompt) VALUES ('t1', 'org/repo', 'started', 'w')")
+    c0.commit()
+    c0.close()
+    s1 = TaskStoreV2(leg_db)
+    s1.close()
+    # Now legacy writer inserts a row setting ONLY session_id (bridge_session_id is NULL).
+    c1 = sqlite3.connect(str(leg_db))
+    c1.execute(
+        "INSERT INTO task_attachments (task_id, session_id, worktree_id, attached_at) "
+        "VALUES ('t1', 'legacy-sess-99', 'wt-99', 50.0)"
+    )
+    c1.commit()
+    c1.close()
+    s2 = TaskStoreV2(leg_db)
+    try:
+        att = s2.active_attachment("t1")
+        assert att is not None and att.bridge_session_id == "legacy-sess-99"
+    finally:
+        s2.close()
+
+    store = TaskStoreV2(tmp_path / "dispatch-r5.db")
+    try:
+        # 2. Same-supervisor replacement: attempt 1's stale execution_key is rejected on submit/complete,
+        # while attempt 2's execution_key succeeds!
+        bridge = _FakeKeyedBridge()
+        ws = _FakeWorkspaceAuthority()
+        sup = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            workspaces=ws,
+            supervisor_id="sup-1",
+            repo="org/repo",
+            target="host-a",
+            max_concurrent=1,
+            lease_seconds=30.0,
+        )
+        t = store.create_task(repo="org/repo", prompt="work", target="host-a", now=10.0).task
+        sup.run_cycle(now=10.0)
+        t_a1 = store.get_task(t.id)
+        assert t_a1 is not None and t_a1.execution_key is not None
+        exec_1 = t_a1.execution_key
+        # Yield attempt 1 and dispatch attempt 2 under the SAME supervisor!
+        store.yield_task(t.id, "sup-1", now=15.0)
+        sup.run_cycle(now=20.0)
+        t_a2 = store.get_task(t.id)
+        assert t_a2 is not None and t_a2.execution_key is not None and t_a2.execution_key != exec_1
+        exec_2 = t_a2.execution_key
+        # Stale worker from attempt 1 cannot overwrite attempt 2's result!
+        with pytest.raises(LeaseOwnershipError):
+            store.submit_task(
+                t.id, "sup-1", result={"stale": True}, expected_execution_key=exec_1, now=25.0
+            )
+        assert store.get_task(t.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+        # Current worker from attempt 2 succeeds cleanly!
+        done = store.submit_task(
+            t.id, "sup-1", result={"ok": True}, expected_execution_key=exec_2, now=26.0
+        )
+        assert done.status is TaskStatusV2.SUBMITTED
+        sup.run_cycle(now=27.0)
+
+        # 3. Exact scoped SQL slot count: 1,005 older host-B tasks MUST NOT hide host-A's timed-out launch!
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            store._conn.executemany(
+                "INSERT INTO tasks (id, repo, status, prompt, target, created_at, updated_at) "
+                "VALUES (?, 'org/repo', 'queued', 'host-b', 'host-b', ?, ?)",
+                [(f"b-{i:04d}", 100.0 + i * 0.001, 100.0) for i in range(1005)],
+            )
+            store._conn.execute("COMMIT")
+        t_a_to = store.create_task(repo="org/repo", prompt="a-timeout", target="host-a", now=200.0).task
+        t_a_2 = store.create_task(repo="org/repo", prompt="a-second", target="host-a", now=201.0).task
+        orig_ensure = bridge.ensure_session
+
+        def timeout_a_once(**kw: object) -> BridgeSessionRef:
+            orig_ensure(**kw)  # type: ignore[arg-type]
+            if kw.get("task_id") == t_a_to.id:
+                raise TimeoutError("host-a lost response")
+            return orig_ensure(**kw)  # type: ignore[arg-type]
+
+        bridge.ensure_session = timeout_a_once  # type: ignore[method-assign]
+        sup.run_cycle(now=200.0)
+        bridge.ensure_session = orig_ensure  # type: ignore[method-assign]
+        # Exact SQL count sees the 1 pending launch despite 1,005 older host-B tasks!
+        assert store.count_active_slots(owner="sup-1", repo="org/repo", target="host-a") == 1
+        assert sup.run_cycle(now=205.0).dispatched == []
+        # Abandon t_a_to and t_a_2 cleanly to reset queue for test 4.
+        store.abandon_task(t_a_to.id, now=206.0)
+        store.abandon_task(t_a_2.id, now=206.0)
+        sup.run_cycle(now=207.0)
+
+        # 4. ensure_workspace() allocates remotely then times out -> preserves dedup_key for retry
+        # AND supports keyed cleanup on abandonment!
+        t_ws = store.create_task(repo="org/repo", prompt="ws-timeout", target="host-a", now=300.0).task
+        orig_ws = ws.ensure_workspace
+        ws_timed_out = False
+
+        def timeout_ws_once(*, repo: str, task_id: str, dedup_key: str) -> str:
+            nonlocal ws_timed_out
+            wt = orig_ws(repo=repo, task_id=task_id, dedup_key=dedup_key)
+            if task_id == t_ws.id and not ws_timed_out:
+                ws_timed_out = True
+                raise TimeoutError("workspace create response lost")
+            return wt
+
+        ws.ensure_workspace = timeout_ws_once  # type: ignore[method-assign]
+        sup.run_cycle(now=300.0)
+        ws.ensure_workspace = orig_ws  # type: ignore[method-assign]
+        t_ws_after = store.get_task(t_ws.id)
+        assert t_ws_after is not None and t_ws_after.pending_dedup_key is not None
+        saved_ws_key = t_ws_after.pending_dedup_key
+        allocated_wt = ws.allocated[saved_ws_key]
+        # Abandon before retry -> keyed workspace cleanup releases allocated_wt!
+        store.abandon_task(t_ws.id, now=305.0)
+        assert any(dk == saved_ws_key for dk, _tid in store.list_workspace_key_cleanups(repo="org/repo", target="host-a"))
+        sup.run_cycle(now=310.0)
+        assert (allocated_wt, t_ws.id) in ws.release_calls
+        assert store.list_workspace_key_cleanups(repo="org/repo", target="host-a") == []
     finally:
         store.close()
