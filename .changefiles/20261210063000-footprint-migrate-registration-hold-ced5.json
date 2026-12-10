@@ -1,0 +1,9 @@
+{
+  "comment": "Hold (disable without deleting) OS autostart registrations naming migrated application roots during footprint migrate quiesce and align them to the selected footprint on switch, unswitch, keep, and resume, keeping SSH carriers untouched (ThomasMichon/copilot-extensions#15967)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
