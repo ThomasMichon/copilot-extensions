@@ -70,6 +70,7 @@ name: Good
 on:
   pull_request:
     branches: [dev]
+    paths: ["plugins/sample/**"]
 concurrency:
   group: sample-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -161,6 +162,7 @@ name: Include exclude
 on:
   pull_request:
     branches: [dev]
+    paths: ["plugins/sample/**"]
 concurrency:
   group: ie-${{ github.ref }}
   cancel-in-progress: true
@@ -188,6 +190,7 @@ name: Include macOS entries
 on:
   pull_request:
     branches: [dev]
+    paths: ["plugins/sample/**"]
 concurrency:
   group: im-${{ github.ref }}
   cancel-in-progress: true
@@ -222,6 +225,7 @@ name: Metadata only include
 on:
   pull_request:
     branches: [dev]
+    paths: ["plugins/sample/**"]
 concurrency:
   group: mi-${{ github.ref }}
   cancel-in-progress: true
@@ -247,6 +251,7 @@ name: Mac gated
 on:
   pull_request:
     branches: [dev]
+    paths: ["plugins/sample/**"]
 concurrency:
   group: mac-${{ github.ref }}
   cancel-in-progress: true
@@ -374,6 +379,7 @@ name: Dynamic gated
 on:
   pull_request:
     branches: [dev]
+    paths: ["plugins/sample/**"]
 concurrency:
   group: dyn-${{ github.ref }}
   cancel-in-progress: true
@@ -394,6 +400,64 @@ jobs:
 """,
     )
     assert MODULE.check_workflow(gated_dynamic) == []
+
+
+def test_broad_pr_paths_uv_cache_and_pr_timeout_are_enforced(tmp_path: Path) -> None:
+    unfiltered = _write(
+        tmp_path,
+        "unfiltered-pr.yml",
+        """
+name: Unfiltered
+on:
+  pull_request:
+    branches: [dev]
+concurrency:
+  group: u-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+""",
+    )
+    errors = MODULE.check_workflow(unfiltered)
+    assert any("narrow paths:" in err for err in errors)
+    assert any("enable-cache" in err for err in errors)
+    assert any("timeout-minutes: 240" in err for err in errors)
+
+    catch_all = _write(
+        tmp_path,
+        "catch-all.yml",
+        """
+name: Catch all
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - plugins/**
+      - libs/**
+concurrency:
+  group: c-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || 240 }}
+    steps:
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+          enable-cache: false
+""",
+    )
+    errors2 = MODULE.check_workflow(catch_all)
+    assert any("catch-all glob" in err for err in errors2)
+    assert not any("enable-cache" in err for err in errors2)
+    assert not any("timeout-minutes" in err for err in errors2)
 
 
 def test_validate_directory_skips_lock_yaml_files(tmp_path: Path) -> None:

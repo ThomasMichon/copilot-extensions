@@ -21,7 +21,25 @@ WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 
 MAX_UNSCOPED_PR_JOBS = 12
 MAX_UNSCOPED_PR_MACOS_JOBS = 4
+MAX_PR_JOB_TIMEOUT_MINUTES = 60
 MIN_SCHEDULE_GAP_MINUTES = 360  # 6 hours
+
+# Workflows allowed to trigger on every pull_request without narrow path scoping.
+BROAD_PR_TRIGGER_ALLOWLIST: frozenset[str] = frozenset({
+    "ci.yml",
+    "pr-signal.yml",
+})
+
+# Whole-tree catch-all path globs prohibited on specialized pull_request workflows.
+BROAD_PR_PATH_GLOBS: frozenset[str] = frozenset({
+    "*",
+    "**",
+    "plugins/**",
+    "libs/**",
+    "services/**",
+    "worktree-manager/**",
+    "fleet-manager/**",
+})
 
 # Workflows that intentionally use non-cancelling or deferred concurrency rules.
 # Keep this allowlist minimal; remove entries once migrated.
@@ -97,6 +115,47 @@ def _has_dynamic_matrix(job: dict[str, Any]) -> bool:
             for value in matrix.values()
         )
     return False
+
+
+def _pull_request_paths(events: dict[str, Any]) -> list[str] | None:
+    pr = events.get("pull_request")
+    if not isinstance(pr, dict):
+        return None
+    paths = pr.get("paths")
+    if not isinstance(paths, list):
+        return None
+    return [str(item).strip() for item in paths if str(item).strip()]
+
+
+def _jobs_missing_uv_cache_flag(jobs: dict[str, dict[str, Any]]) -> list[str]:
+    missing: list[str] = []
+    for job_name, job in jobs.items():
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses", "")).strip()
+            if not uses.startswith("astral-sh/setup-uv"):
+                continue
+            with_cfg = step.get("with")
+            if not isinstance(with_cfg, dict) or "enable-cache" not in with_cfg:
+                missing.append(job_name)
+                break
+    return missing
+
+
+def _jobs_exceeding_pr_timeout(jobs: dict[str, dict[str, Any]]) -> list[tuple[str, int]]:
+    over: list[tuple[str, int]] = []
+    for job_name, job in jobs.items():
+        raw = job.get("timeout-minutes")
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text.isdigit() and int(text) > MAX_PR_JOB_TIMEOUT_MINUTES:
+            over.append((job_name, int(text)))
+    return over
 
 
 def _cancel_enabled(concurrency: Any) -> bool:
@@ -347,7 +406,34 @@ def check_workflow(path: Path) -> list[str]:
             "(before..after includes merged dev commits); use pull_request (branches: [dev]) instead"
         )
 
+    if is_pr and path.name not in BROAD_PR_TRIGGER_ALLOWLIST:
+        pr_paths = _pull_request_paths(events)
+        if not pr_paths:
+            errors.append(
+                f"{path.name}: pull_request workflow must declare narrow paths: scoping "
+                "(only core required/signal workflows may run on every PR)"
+            )
+        else:
+            broad = [p for p in pr_paths if p in BROAD_PR_PATH_GLOBS]
+            if broad:
+                errors.append(
+                    f"{path.name}: pull_request paths contains broad catch-all glob(s) "
+                    f"{broad}; scope paths tightly to this workflow's own subsystem and use "
+                    "schedule/workflow_dispatch for full-roster runs"
+                )
+
     if is_pr or is_pr_push:
+        for job_name in _jobs_missing_uv_cache_flag(jobs):
+            errors.append(
+                f"{path.name}: job '{job_name}' uses astral-sh/setup-uv without explicit "
+                "with.enable-cache (set enable-cache: true, or explicit false for cold-cache tests)"
+            )
+        for job_name, timeout in _jobs_exceeding_pr_timeout(jobs):
+            errors.append(
+                f"{path.name}: job '{job_name}' sets literal timeout-minutes: {timeout} "
+                f"exceeding PR limit {MAX_PR_JOB_TIMEOUT_MINUTES}; lower the timeout or bound "
+                "pull_request runs via expression"
+            )
         total_expanded = 0
         unscoped_expanded = 0
         unscoped_macos_expanded = 0
