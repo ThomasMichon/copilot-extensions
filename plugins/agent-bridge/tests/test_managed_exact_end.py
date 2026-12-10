@@ -34,6 +34,15 @@ pytestmark = pytest.mark.contract(
 )
 
 
+@pytest.fixture(autouse=True)
+def _block_worktree_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent zero-turn worktree cleanup from touching the host Worktrees registry."""
+    monkeypatch.setattr(
+        "agent_bridge.session_lifecycle._cleanup_worktree",
+        AsyncMock(side_effect=AssertionError("exact end attempted workspace cleanup")),
+    )
+
+
 def _make_local_session(
     tmp_path: Path,
     tmp_db: Database,
@@ -268,7 +277,7 @@ def test_exact_end_reports_lifecycle_busy_when_lock_contended(
     tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, session, _client, _marker = _make_local_session(tmp_path, tmp_db)
-    monkeypatch.setattr(exact, "_LOCK_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(exact, "_END_TIMEOUT_SECONDS", 0.01)
 
     async def exercise() -> None:
         async with session._turn_start_lock:
@@ -277,6 +286,72 @@ def test_exact_end_reports_lifecycle_busy_when_lock_contended(
 
     asyncio.run(exercise())
     assert manager.get_session("managed-original", exact=True) is session
+
+
+def test_exact_end_if_idle_rejects_unattached_recovered_host_and_adopted_live_host(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Recovered unattached Host (session marked STOPPED after restart, Host still running).
+    manager, session, _client, _marker = _make_local_session(
+        tmp_path, tmp_db, status=SessionStatus.STOPPED,
+    )
+    session.client = None
+    monkeypatch.setattr(
+        "agent_bridge.pending_stop.unattached_launch",
+        lambda _mgr, _sess: object(),
+    )
+    with TestClient(_api(manager)) as api:
+        unattached_resp = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": "native-original", "if_idle": True},
+        )
+    assert unattached_resp.status_code == 409
+    assert unattached_resp.json()["detail"] == {"code": "native_end_not_idle"}
+    assert manager.get_session("managed-original", exact=True) is session
+    assert tmp_db.get_worktree_ownership("wt-example") is not None
+
+    # 2. Reattached adopted Host (session marked IDLE after restart, Host turn live/unknown).
+    monkeypatch.setattr("agent_bridge.pending_stop.unattached_launch", lambda _m, _s: None)
+    session.status = SessionStatus.IDLE
+    tmp_db.update_session_status(session.session_id, "idle", time.time())
+    monkeypatch.setattr(manager, "_hosted_turn_live", AsyncMock(return_value=True))
+    with TestClient(_api(manager)) as api:
+        adopted_resp = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": "native-original", "if_idle": True},
+        )
+    assert adopted_resp.status_code == 409
+    assert adopted_resp.json()["detail"] == {"code": "native_end_not_idle"}
+    assert manager.get_session("managed-original", exact=True) is session
+    assert tmp_db.get_worktree_ownership("wt-example") is not None
+
+
+def test_exact_end_bounds_stalled_teardown_releases_locks_and_retains_ownership(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, session, client, _marker = _make_local_session(tmp_path, tmp_db)
+    monkeypatch.setattr(exact, "_END_TIMEOUT_SECONDS", 0.05)
+
+    async def stalled_close() -> None:
+        await asyncio.sleep(5.0)
+
+    conn = Mock()
+    conn.close = AsyncMock(side_effect=stalled_close)
+    client._connection = conn
+
+    async def exercise() -> None:
+        with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
+            await exact.end_exact(manager, session.session_id, "native-original")
+        # Locks are released promptly after timeout so later lifecycle calls are not blocked.
+        assert not session._turn_start_lock.locked()
+        assert not session._lifecycle_lock.locked()
+
+    asyncio.run(exercise())
+    assert manager.get_session("managed-original", exact=True) is session
+    assert session.client is client
+    assert tmp_db.get_session("managed-original") is not None
+    owner = tmp_db.get_worktree_ownership("wt-example")
+    assert owner is not None and owner["session_id"] == "managed-original"
 
 
 def test_exact_end_reports_unconfirmed_when_postcondition_fails(

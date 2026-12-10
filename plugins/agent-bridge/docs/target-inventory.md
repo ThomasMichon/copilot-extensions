@@ -567,19 +567,22 @@ and non-managed CLI/mux targets, and never fall back to legacy
 
 The provider accepts only the exact managed record ID, never a name, prefix,
 workspace handle or native alias. Under the shared turn-start, teardown-fence
-and lifecycle locks (bounded by a ten-second lock timeout), its existing local
-owner verifies that the in-memory object, persisted row and attached client
-still hold `native_session_id`, rejects non-local or relationship-owned targets
-(`native_end_owner_unsupported`), retained runtime/recovery custody
-(`native_end_custody_held`), active background sub-agents (`native_end_busy`),
-and (when `if_idle` is set) running turns (`native_end_not_idle`) or queued
-prompts (`native_end_pending_prompts`) before teardown. Confirmed teardown
+and lifecycle locks (bounded across lock acquisition and teardown by one
+ten-second deadline), its existing local owner verifies that the in-memory
+object, persisted row and attached client still hold `native_session_id`,
+rejects non-local or relationship-owned targets (`native_end_owner_unsupported`),
+retained runtime/recovery custody (`native_end_custody_held`), active
+background sub-agents (`native_end_busy`), and (when `if_idle` is set) running
+turns, unresolved unattached or adopted Host turns (`native_end_not_idle`), or
+queued prompts (`native_end_pending_prompts`) before teardown. Confirmed
+teardown preserves the workspace (skipping zero-turn worktree cleanup) and
 returns `status: "ended"`, `assignment_released: true`,
 `history_preserved: true`: Bridge removes the managed record and releases its
 worktree ownership without deleting Copilot native conversation history or
-unrelated owners/messages. Unconfirmed teardown, unstructured post-attempt
-server failures and transport drops report `native_end_unconfirmed` (502)
-without automatic retry.
+unrelated owners/messages. Unconfirmed teardown, stalled cleanup timeouts,
+unstructured post-attempt server failures and transport drops retain
+unfinished ownership and report `native_end_unconfirmed` (502) without
+automatic retry.
 
 ### Ordinary selector defaults and legacy support
 

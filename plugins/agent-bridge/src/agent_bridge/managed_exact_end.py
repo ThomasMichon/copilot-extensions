@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
 
 CAPABILITY = "managed_exact_end"
-_LOCK_TIMEOUT_SECONDS = 10.0
+_END_TIMEOUT_SECONDS = 10.0
 router = APIRouter(tags=["sessions"])
 
 
@@ -78,7 +78,7 @@ async def end_exact(
     if session.has_active_background_tasks:
         raise SessionBusyError(session_id, session.active_background_tasks)
 
-    deadline = asyncio.get_running_loop().time() + _LOCK_TIMEOUT_SECONDS
+    deadline = asyncio.get_running_loop().time() + _END_TIMEOUT_SECONDS
     worktree_id: str | None = None
     async with contextlib.AsyncExitStack() as locks:
         try:
@@ -102,6 +102,17 @@ async def end_exact(
                 raise ValueError("native_end_not_idle")
             if manager.db.count_pending_prompts(session_id) > 0:
                 raise ValueError("native_end_pending_prompts")
+            from . import pending_stop
+
+            if pending_stop.unattached_launch(manager, session) is not None:
+                raise ValueError("native_end_not_idle")
+            try:
+                async with deadline_scope(deadline):
+                    hosted_live = await manager._hosted_turn_live(session)
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise ValueError("native_end_not_idle") from exc
+            if hosted_live:
+                raise ValueError("native_end_not_idle")
         worktree_id = session.target.worktree_id
         from .creation_worktree_writer import JOURNAL_KEY
 
@@ -121,17 +132,21 @@ async def end_exact(
                 )
         fence.commit()
         try:
-            await manager._quiesce_session(
-                session,
-                preserve_workspace=True,
-                expected_native_session_id=native_session_id,
-            )
+            async with deadline_scope(deadline):
+                await manager._quiesce_session(
+                    session,
+                    preserve_workspace=True,
+                    expected_native_session_id=native_session_id,
+                )
         except SessionBusyError:
             raise
         except Exception as exc:
             raise RuntimeError("native_end_unconfirmed") from exc
         try:
-            await manager._end_session_owned(session_id, force=False)
+            async with deadline_scope(deadline):
+                await manager._end_session_owned(
+                    session_id, force=False, preserve_workspace=True,
+                )
         except (KeyError, RuntimeCustodyError, SessionBusyError):
             raise
         except Exception as exc:
