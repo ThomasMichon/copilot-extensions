@@ -522,7 +522,7 @@ def resolve_registered_promoted_folder(
         raise PromotedFootprintError(
             f"Registered promoted-footprint repository {name!r} is not present in repos.yaml"
         )
-    platform_key = harness_state._platform_key()
+    platform_key = harness_state._exact_platform_key()
     raw_path = entry.get(platform_key)
     if not isinstance(raw_path, str) or not raw_path:
         raise PromotedFootprintError(

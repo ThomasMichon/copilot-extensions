@@ -149,7 +149,7 @@ def test_onboard_registered_checkout_restores_github_origin(tmp_path: Path) -> N
     root = tmp_path / "root"
     registry = root / "registry"
     registry.mkdir(parents=True)
-    platform_key = harness_state._platform_key()
+    platform_key = harness_state._exact_platform_key()
     (registry / "repos.yaml").write_text(
         json.dumps({"repos": {"suite-promoted": {"class": "reference", platform_key: str(source)}}}),
         encoding="utf-8",
@@ -215,7 +215,7 @@ def test_onboard_registered_detached_checkout_uses_validated_commit_not_main(tmp
     root = tmp_path / "root"
     registry = root / "registry"
     registry.mkdir(parents=True)
-    platform_key = harness_state._platform_key()
+    platform_key = harness_state._exact_platform_key()
     (registry / "repos.yaml").write_text(
         json.dumps({"repos": {"suite-detached": {"class": "reference", platform_key: str(source)}}}),
         encoding="utf-8",

@@ -336,7 +336,7 @@ def test_resolve_registered_promoted_folder(
     raw = tmp_path / "raw-worktree"
     (raw / ".changefiles").mkdir(parents=True)
 
-    platform_key = harness_state._platform_key()
+    platform_key = harness_state._exact_platform_key()
     (registry / "repos.yaml").write_text(
         json.dumps({
             "repos": {
@@ -361,3 +361,46 @@ def test_resolve_registered_promoted_folder(
 
     with pytest.raises(pf.PromotedFootprintError, match="not present"):
         pf.resolve_registered_promoted_folder("missing-repo", registry)
+
+
+def test_resolve_registered_promoted_folder_uses_exact_registry_platform_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    wsl_folder = tmp_path / "wsl-promoted"
+    linux_folder = tmp_path / "linux-promoted"
+    for target in (wsl_folder, linux_folder):
+        (target / "apps" / "worktree-manager").mkdir(parents=True)
+        (target / "wheels").mkdir()
+        (target / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(_local_manifest()), encoding="utf-8")
+
+    (registry / "repos.yaml").write_text(
+        json.dumps({
+            "repos": {
+                "dual-entry": {
+                    "class": "reference",
+                    "linux": str(linux_folder),
+                    "wsl": str(wsl_folder),
+                },
+                "linux-only": {
+                    "class": "reference",
+                    "linux": str(linux_folder),
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # WSL must select the wsl key (never fall back to linux).
+    monkeypatch.setattr(harness_state, "_exact_platform_key", lambda: "wsl")
+    folder, _meta = pf.resolve_registered_promoted_folder("dual-entry", registry)
+    assert folder == wsl_folder
+    with pytest.raises(pf.PromotedFootprintError, match="no wsl path"):
+        pf.resolve_registered_promoted_folder("linux-only", registry)
+
+    # macOS uses the registry's linux key (not macos).
+    monkeypatch.setattr(harness_state, "_exact_platform_key", lambda: "linux")
+    monkeypatch.setattr(harness_state, "_platform_key", lambda: "macos")
+    folder_mac, _meta_mac = pf.resolve_registered_promoted_folder("linux-only", registry)
+    assert folder_mac == linux_folder
