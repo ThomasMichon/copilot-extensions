@@ -341,17 +341,50 @@ def test_owned_cleanup_error_settles_or_transfers_custody_without_replay(
     assert len(settled_deadlines) == 1
     assert len(calls) == 2
 
-    class _UnsettledCleanupError(OwnedCleanupError):
+    class _TimeoutCleanupError(OwnedCleanupError):
         def __init__(self) -> None:
             subprocess.SubprocessError.__init__(self, "cleanup still blocked")
 
         def retry_cleanup(self, *, deadline: float) -> None:
-            raise self
+            raise TimeoutError("timed out waiting for child exit")
 
-    calls2 = _stub_run(monkeypatch, _caps(provider="github"), _UnsettledCleanupError())
-    with pytest.raises(_UnsettledCleanupError):
+    unsettled_post = _TimeoutCleanupError()
+    calls2 = _stub_run(monkeypatch, _caps(provider="github"), unsettled_post)
+    with pytest.raises(OwnedCleanupError) as post_exc:
         cli.main([
             "comment", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
             "--operation-id", "op-c1", "--body", "hello", "--worktrees-command", aw_cmd, "--json",
         ])
+    assert post_exc.value is unsettled_post
     assert len(calls2) == 2
+
+    # Probe-stage OwnedCleanupError: settled -> not-attempted refusal; unsettled -> propagates exact owner.
+    settled_probe_deadlines: list[float] = []
+
+    class _SettlingProbeCleanupError(OwnedCleanupError):
+        def __init__(self) -> None:
+            subprocess.SubprocessError.__init__(self, "probe cleanup pending")
+
+        def retry_cleanup(self, *, deadline: float) -> None:
+            settled_probe_deadlines.append(deadline)
+
+    calls3 = _stub_run(monkeypatch, _SettlingProbeCleanupError(), _comment_receipt())
+    rc3 = cli.main([
+        "comment", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
+        "--operation-id", "op-c1", "--body", "hello", "--worktrees-command", aw_cmd, "--json",
+    ])
+    assert rc3 == 1
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["actions"]["comment"]["status"] == "not-attempted"
+    assert len(settled_probe_deadlines) == 1
+    assert len(calls3) == 1
+
+    unsettled_probe = _TimeoutCleanupError()
+    calls4 = _stub_run(monkeypatch, unsettled_probe, _comment_receipt())
+    with pytest.raises(OwnedCleanupError) as probe_exc:
+        cli.main([
+            "comment", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
+            "--operation-id", "op-c1", "--body", "hello", "--worktrees-command", aw_cmd, "--json",
+        ])
+    assert probe_exc.value is unsettled_probe
+    assert len(calls4) == 1

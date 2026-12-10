@@ -6,7 +6,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from typing import Any
+
+from agent_procutil.owned_process import OwnedCleanupError
 
 from .native_command import run_command
 
@@ -127,6 +130,15 @@ def capability(args: Any, prefix: list[str], operation: str | None = None) -> di
             timeout=20.0,
             **run_kwargs,
         )
+    except OwnedCleanupError as cleanup_error:
+        try:
+            cleanup_error.retry_cleanup(deadline=time.monotonic() + 5.0)
+        except Exception as retry_exc:
+            raise cleanup_error from retry_exc
+        raise ValueError(
+            "Native author capability probe failed before dispatch after delayed cleanup settlement; "
+            "no author operation was attempted"
+        ) from None
     except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ValueError(
             f"Native author capability probe failed before dispatch: {exc}; "
@@ -187,6 +199,8 @@ def readiness_failure(repo: str, number: int, error: str, *,
 def run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     try:
         return _run(args, prefix)
+    except OwnedCleanupError:
+        raise
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
         if args.command != "update":
             raise

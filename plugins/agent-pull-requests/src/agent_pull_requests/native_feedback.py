@@ -214,7 +214,10 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
         _validate(parsed, args, provider, response.returncode, canonical_event=canonical_event)
         return response.returncode, parsed
     except OwnedCleanupError as cleanup_error:
-        cleanup_error.retry_cleanup(deadline=time.monotonic() + 5.0)
+        try:
+            cleanup_error.retry_cleanup(deadline=time.monotonic() + 5.0)
+        except Exception as retry_exc:
+            raise cleanup_error from retry_exc
         return 1, failure(
             args,
             (
