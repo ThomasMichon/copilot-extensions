@@ -420,10 +420,11 @@ def test_real_thread_read_process_uses_actual_target_provider_and_preserves_evid
         from contextlib import ExitStack
         sys.path.insert(0, sys.argv.pop(1))
         from agent_worktrees import __main__ as cli, config, pr_config, pr_read_context, pr_cli, providers
-        from agent_worktrees.providers.github import GitHubProvider
+        from agent_worktrees.providers import github_threads
         from agent_worktrees.providers.gitea import GiteaProvider
-        from agent_worktrees.providers.azure_devops import AzureDevOpsProvider
+        from agent_worktrees.providers.gitea_pagination import CountedResponse
         from agent_worktrees.providers.azure_observation_reads import AdoReader, Collection
+        import subprocess
         case = sys.argv.pop(1)
         provider_name = "azure-devops" if case.startswith("ado-") else case
         endpoint = "https://forge.example/target"
@@ -440,21 +441,30 @@ def test_real_thread_read_process_uses_actual_target_provider_and_preserves_evid
         def account(slug, prcfg):
             assert slug == "example/repository" and prcfg is repo.pr
             return "synthetic-fixture"
-        def graphql(self, query, token, **values):
-            assert "mutation" not in query
-            assert values == {"owner": "example", "name": "repository", "number": 7}
+        def gh_cli(args, **kwargs):
+            joined = " ".join(args)
+            assert args[:5] == ["gh", "api", "--hostname", "forge.example", "graphql"]
+            assert "mutation" not in joined
+            assert "owner=example" in args and "name=repository" in args and "number=7" in args
             reads.append("github")
-            return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
-                {"isResolved": False, "path": "example.py", "comments": {"nodes": [
-                    {"author": {"login": "reviewer"}, "body": "Body --untrusted λ"}
-                ]}}
-            ]}}}}}, ""
+            payload = {"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [
+                    {"id": "PRRT_5", "isResolved": False, "isOutdated": False, "path": "example.py",
+                     "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+                         {"id": "PRRC_1", "author": {"login": "reviewer"}, "body": "Body --untrusted λ"}
+                     ]}}
+                ],
+            }}}}}
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
         def curl(self, method, url, token, **kwargs):
             assert method == "GET" and "/repos/example/repository/pulls/7/reviews" in url
             assert url.startswith(endpoint)
             reads.append("gitea")
-            return 200, json.dumps([{"body": "Body --untrusted λ", "user": {"login": "reviewer"},
-                                    "path": "example.py"}] if url.endswith("/comments") else [{"id": 5}])
+            if url.endswith("/comments"):
+                return 200, json.dumps([{"id": 9, "body": "Body --untrusted λ",
+                                         "user": {"login": "reviewer"}, "path": "example.py"}])
+            return CountedResponse(200, json.dumps([{"id": 5}]), total_count=1)
         def pr(self):
             reads.append("pr")
             return {"createdBy": {"id": "author"}, "repository": {
@@ -481,7 +491,7 @@ def test_real_thread_read_process_uses_actual_target_provider_and_preserves_evid
                 (pr_config, "resolve_repo_config_for_slug", resolve),
                 (pr_cli, "require_claimant_worktree", forbidden),
                 (providers, "account_token_for_slug", account),
-                (GitHubProvider, "_graphql", graphql), (GiteaProvider, "_curl", curl),
+                (github_threads, "run_cli", gh_cli), (GiteaProvider, "_curl", curl),
                 (AdoReader, "__init__", lambda self, *args, **kwargs: None),
                 (AdoReader, "pr", pr), (AdoReader, "threads", threads),
             ]:
@@ -515,7 +525,7 @@ def test_real_thread_read_process_uses_actual_target_provider_and_preserves_evid
         assert body["complete"] is False and body["error"] == "partial page"
     else:
         assert body["threads"][0]["comments"][0]["text"] == "Body --untrusted λ"
-        assert body["complete"] is (True if body["provider"] == "azure-devops" else None)
+        assert body["complete"] is True
     if provider_case == "ado-changed":
         assert body["candidate_changed"] is True
         assert body["observed_head_sha"] == "a" * 40 and body["head_sha"] == "b" * 40

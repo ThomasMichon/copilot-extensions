@@ -1,0 +1,9 @@
+{
+  "comment": "Add paginated, fail-closed L5 thread reports with native identities for Gitea and GitHub",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
