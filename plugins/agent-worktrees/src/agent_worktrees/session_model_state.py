@@ -158,7 +158,7 @@ class SessionModelSelection:
             fallback.reasoning_effort if same_or_unset_model else None
         )
         fusion = self.fusion_tier or (fallback.fusion_tier if same_or_unset_model else None)
-        if fusion is not None and not _is_fusion_model(model):
+        if fusion is not None and model is not None and not _is_fusion_model(model):
             fusion = None
         context = self.context_tier or fallback.context_tier
         return SessionModelSelection(
@@ -345,7 +345,11 @@ class _MutableState:
     def freeze(self) -> SessionModelSelection:
         if self.uncertain:
             return SessionModelSelection()
-        fusion = self.fusion_tier if _is_fusion_model(self.model) else None
+        fusion = (
+            self.fusion_tier
+            if self.model is None or _is_fusion_model(self.model)
+            else None
+        )
         return SessionModelSelection(
             model=self.model,
             reasoning_effort=self.reasoning_effort,
@@ -388,7 +392,7 @@ def _apply_event(state: _MutableState, ev: Mapping[str, object]) -> bool:
     else:
         if effort is not None:
             state.reasoning_effort = effort
-        if fusion is not None and _is_fusion_model(state.model):
+        if fusion is not None and (state.model is None or _is_fusion_model(state.model)):
             state.fusion_tier = fusion
 
     if context is not None:

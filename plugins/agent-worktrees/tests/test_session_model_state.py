@@ -238,6 +238,24 @@ def test_persisted_selection_seeds_cold_start_and_resume_fallback(
     ]
 
 
+def test_resume_tier_only_fallback_preserved_only_for_explicit_auto(
+    _isolated_copilot_home: Path,
+) -> None:
+    tier_only = sms.SessionModelSelection(fusion_tier="max")
+    # Without an effective auto model, tier-only fallback emits no --fusion-tier.
+    assert prefs.resolve_launch_pref_flags(
+        [], resuming=True, resume_session=_SESSION_ID, persisted_selection=tier_only,
+    ) == []
+    # With explicit --model auto, merge_fallback retains fusion_tier and to_cli_flags emits it.
+    assert prefs.resolve_launch_pref_flags(
+        ["--model", "auto"], resuming=True, resume_session=_SESSION_ID, persisted_selection=tier_only,
+    ) == ["--fusion-tier", "max"]
+    # With explicit named model, tier-only fallback is still omitted.
+    assert prefs.resolve_launch_pref_flags(
+        ["--model", "gemini-4-neon"], resuming=True, resume_session=_SESSION_ID, persisted_selection=tier_only,
+    ) == []
+
+
 def test_tracking_record_round_trips_and_deregister_captures_model(
     tmp_path: Path, _isolated_copilot_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
