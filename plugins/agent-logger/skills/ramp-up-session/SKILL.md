@@ -84,6 +84,23 @@ infers whole-lifetime efficiency from samples. The coordinator keeps synthesis
 and intervention authority; this is not an automatic fleet-audit trigger.
 The takeover steps below do not apply to that mode.
 
+### Bounded live remote-session reads (`--live`)
+
+To audit an **active** local or remote session incrementally without writing an
+ephemeral digest directory or waking the session, invoke `ramp-up-session` in
+live mode:
+
+```bash
+<ramp_argv0> --machine <host> --session <uuid> --live [--since <line:N|ISO>] [--max-chars <N>] --json
+```
+
+When `--machine` names another host, `--session` now delegates over SSH to that
+host alongside `--live`, `--since`, and `--max-chars`. The returned JSON digest
+is strictly bounded by `--max-chars` and includes recent turns/tool outcomes
+since the cursor, any unresolved `ask_user` / elicitation prompt verbatim with
+its schema options and defaults, extracted PR references, checkpoint delta, and
+a `cursor` token (`line:<N>`) for incremental follow-up reads.
+
 **Ramping in reads a potentially huge transcript. Do it in a sub-agent, not in
 your own context.** A dormant session can carry hundreds of turns; pulling that
 into the main session defeats the purpose (you'd flood the very context you're
