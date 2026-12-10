@@ -479,6 +479,14 @@ class GiteaProvider:
             head_url=source["head_url"],
         )
 
+    def observe_branch(
+        self, repo: str, branch: str, *, api_base: str = "", token: str | None = None
+    ) -> dict[str, str]:
+        """Read an exact authoritative remote branch tip via Gitea's branches API."""
+        from .gitea_observation import observe_branch
+
+        return observe_branch(self, repo, branch, api_base=api_base, token=token)
+
     def observe_head(
         self, repo: str, number: int, *, api_base: str = "", token: str | None = None
     ) -> PullResult:

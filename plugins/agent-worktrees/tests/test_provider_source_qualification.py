@@ -1,0 +1,134 @@
+"""L5 branch observation and qualified-create/source-push capability controls."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+from typing import Any
+
+import pytest
+
+from agent_worktrees import config as cfg, pr_author_cli, pr_config, pr_foreign_checks
+from agent_worktrees.providers import gitea
+from agent_worktrees.providers.base import ProviderError
+
+HEAD_SHA = "a" * 40
+BASE_SHA = "b" * 40
+
+
+def _proc(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(["curl"], returncode, stdout, stderr)
+
+
+def test_gitea_observe_branch_returns_exact_lowercase_tip(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _ = kwargs
+        captured.append(args)
+        payload = json.dumps({"name": "feature/my+branch", "commit": {"id": "A" * 40}})
+        return _proc(stdout=f"{payload}\n200")
+
+    monkeypatch.setattr(gitea, "run_cli", fake_run)
+    observed = gitea.GiteaProvider().observe_branch(
+        "octo/widget",
+        "refs/heads/feature/my+branch",
+        api_base="https://gitea.example",
+        token="tok",
+    )
+    assert observed == {
+        "repository": "octo/widget",
+        "branch": "feature/my+branch",
+        "head_sha": "a" * 40,
+    }
+    url = captured[0][captured[0].index("-X") + 2]
+    assert url == "https://gitea.example/api/v1/repos/octo/widget/branches/feature/my%2Bbranch"
+
+
+@pytest.mark.parametrize("repo,branch,token", [
+    ("not-a-slug", "main", "tok"),
+    ("a/b/c", "main", "tok"),
+    ("octo/widget", "", "tok"),
+    ("octo/widget", "refs/tags/v1", "tok"),
+    ("octo/widget", "feature/../main", "tok"),
+    ("octo/widget", "feature//main", "tok"),
+    ("octo/widget", "feature?x=1", "tok"),
+    ("octo/widget", "feature#frag", "tok"),
+    ("octo/widget", "main", None),
+])
+def test_gitea_observe_branch_rejects_invalid_inputs_before_curl(
+    monkeypatch: pytest.MonkeyPatch, repo: str, branch: str, token: str | None,
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("must not invoke curl")
+
+    monkeypatch.setattr(gitea, "run_cli", fail)
+    with pytest.raises(ProviderError):
+        gitea.GiteaProvider().observe_branch(
+            repo, branch, api_base="https://gitea.example", token=token,
+        )
+
+
+@pytest.mark.parametrize("status,body", [
+    (404, '{"message":"not found"}'),
+    (200, "not-json"),
+    (200, "[]"),
+    (200, json.dumps({"name": "other", "commit": {"id": HEAD_SHA}})),
+    (200, json.dumps({"name": "topic", "commit": None})),
+    (200, json.dumps({"name": "topic", "commit": {"id": "0" * 40}})),
+    (200, json.dumps({"name": "topic", "commit": {"id": "short"}})),
+])
+def test_gitea_observe_branch_rejects_bad_responses(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: str,
+) -> None:
+    monkeypatch.setattr(gitea, "run_cli", lambda args, **kw: _proc(stdout=f"{body}\n{status}"))
+    with pytest.raises(ProviderError):
+        gitea.GiteaProvider().observe_branch(
+            "octo/widget", "topic", api_base="https://gitea.example", token="tok",
+        )
+
+
+def test_foreign_checks_observe_uses_gitea_observe_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = json.dumps({"name": "feature/x", "commit": {"id": HEAD_SHA}})
+    monkeypatch.setattr(gitea, "run_cli", lambda args, **kw: _proc(stdout=f"{payload}\n200"))
+    sha = pr_foreign_checks.observe(
+        gitea.GiteaProvider(), "octo/widget", "feature/x",
+        api_base="https://gitea.example", token="tok",
+    )
+    assert sha == HEAD_SHA
+
+
+@pytest.mark.parametrize("provider,enabled,expected", [
+    ("azure-devops", True, True),
+    ("github", True, True),
+    ("gitea", True, True),
+    ("github", False, False),
+    ("gitea", False, False),
+])
+def test_author_capabilities_advertise_qualified_create_and_source_push_for_all_real_providers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, enabled: bool, expected: bool,
+) -> None:
+    target = cfg.RepoConfig(
+        anchor=str(tmp_path),
+        worktree_root=str(tmp_path / "worktrees"),
+        pr=cfg.PRConfig(enabled=enabled, provider=provider, repository="octo/widget"),
+    )
+    config = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test",
+        platform="linux",
+        repo_name="caller",
+        repos={"caller": target},
+    )
+    monkeypatch.setattr(
+        pr_config,
+        "resolve_repo_config_for_slug",
+        lambda *a, **k: pr_config.ForeignRepoResolution(target, "octo/widget"),
+    )
+    caps = pr_author_cli.capabilities(config, "octo/widget")
+    assert caps["operations"]["qualified-create"] is expected
+    assert caps["operations"]["source-push"] is expected
+    assert caps["source_adapter"] == ("reachable-workspace" if expected else None)
+    # Gitea still keeps worker-policy-config False (credentials are local-only).
+    assert caps["operations"]["worker-policy-config"] is (enabled and provider in ("azure-devops", "github"))
