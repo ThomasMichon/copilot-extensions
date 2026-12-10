@@ -251,8 +251,12 @@ class HookFactsPublisher:
             desired: dict[str, bytes] = {}
             drop_wts: set[str] = set()
             for raw_removed in removed_ids:
+                if raw_removed == "@anchor":
+                    continue
                 drop_wts.add(segment(raw_removed, "hook fact worktree"))
             for row in rows:
+                if row.get("id") == "@anchor":
+                    continue
                 wt = segment(row["id"], "hook fact worktree")
                 raw = self._encode(project, row, projection, record_heads)
                 if raw is not None:

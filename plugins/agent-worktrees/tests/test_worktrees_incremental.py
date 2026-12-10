@@ -364,6 +364,15 @@ def test_hook_facts_publish_incremental_updates_only_changed_and_removed(tmp_pat
     assert not file_a.exists()
     assert file_b.is_file()
 
+    # Updating or removing @anchor must be skipped cleanly without withdrawing unrelated live facts.
+    assert pub.publish_incremental(
+        "demo",
+        {"worktrees": [_row("@anchor", live=True, rev=3)], "projection": base_proj},
+        removed_ids=("@anchor",),
+    ) is True
+    assert pub.error is None
+    assert file_b.is_file()
+
 
 def test_point_refresh_runs_incrementally_and_issues_matching_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
