@@ -680,18 +680,26 @@ the immutable v2 journal origin/scope, physical barrier topology, pin, and
 owner-private `watch-state/subscriptions.json` v2 envelope before and after
 acquiring `writer.lock`, keeping effects disabled until separate `activate()`.
 Live mutations replace only the admitted `stateByVersion["1"]` partition via
-owner-private atomic `write_private`, preserving unknown top-level keys,
-unselected `stateByVersion` partitions, partition extensions, and
-`engineGeneration` even when every subscription is removed. Higher or lowered
+owner-private atomic `write_private` using adopted topology identities with
+explicit invalidation (zero per-write directory scans), preserving unknown
+top-level keys, unselected `stateByVersion` partitions, partition extensions,
+and `engineGeneration` even when every subscription is removed. Abandoned
+`.subscriptions.json.*.tmp` write-staging files left by an interrupted writer
+are allowed during preflight and reconciled under `writer.lock` without using
+their bytes as authority. Post-publication verification failures in
+`write_private()` classify as `StateCommitUncertain` so registration and
+cancellation report ambiguous outcomes without rolling back committed disk
+state. Higher or lowered
 `engineGeneration`, corrupt/missing/stray/world-readable isolated files,
 concurrent partition edits, lost `writer.lock` custody, or post-adoption journal
 tampering refuse without falling back to `watch-subscriptions.json`, rolling
 back unpersisted mutations and fencing guarded work. Ordinary
 `read_subscriptions_state`, `write_subscriptions_state`, `WatchWriter.adopt`,
 CLI entry, and map/cwd writes remain unchanged and fenced. Actor-free and
-native-POSIX refusal controls pass in `test_watch_transition_active.py` (23
-cases); native Windows execution, POSIX execution-domain boot crossing, ordinary
-startup selection, and `subscriber_cwd/v1` writes remain open gates.
+native-POSIX refusal controls pass in `test_watch_transition_active.py` (25
+cases); native Windows execution, POSIX
+execution-domain boot crossing, ordinary startup selection, and
+`subscriber_cwd/v1` writes remain open gates.
 
 The contained Windows historical-source packet merged in #13681 exercises both
 journal versions against all six pinned historical closures, including three released-source

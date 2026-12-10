@@ -220,6 +220,11 @@ def write_private(
             else:
                 os.link(temporary, path)
         _sync_directory(path.parent)
-        require_private(path)
+        try:
+            require_private(path)
+        except OSError as error:
+            raise StateCommitUncertain(
+                "watch capability post-publication verification is uncertain",
+            ) from error
     finally:
         temporary.unlink(missing_ok=True)

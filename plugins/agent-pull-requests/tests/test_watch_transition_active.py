@@ -22,7 +22,6 @@ from agent_pull_requests.watch_private import write_private
 from agent_pull_requests.watch_registry import WatchKey, WatchRegistry
 from agent_pull_requests.watch_storage import (
     WATCH_ENGINE_GENERATION,
-    StateCommitUncertain,
     StateWriteRefused,
     read_subscriptions_state,
     watch_state_paths,
@@ -320,7 +319,6 @@ def test_active_handoff_and_resume_enforce_writer_lock_exclusion(
         "missing-isolated",
         "corrupt-isolated-json",
         "stray-file",
-        "abandoned-tmp",
         "symlink-isolated-dir",
         "world-readable-isolated",
     ],
@@ -363,8 +361,6 @@ def test_corrupt_or_incompatible_active_root_refuses_before_acquiring_writer_loc
             paths.isolated_subscriptions.chmod(0o600)
     elif fault == "stray-file":
         (paths.isolated_subscriptions.parent / "extra.json").write_bytes(b"{}")
-    elif fault == "abandoned-tmp":
-        (paths.isolated_subscriptions.parent / ".subscriptions.json.old.tmp").write_bytes(b"{}")
     elif fault == "symlink-isolated-dir":
         target = tmp_path / "other"
         target.mkdir()
@@ -450,30 +446,182 @@ def test_active_final_write_guard_refuses_and_fences_without_clobbering(
         owner.close(timeout=3)
 
 
-def test_active_uncertain_commit_reports_ambiguous_registration(
+def test_write_private_post_publication_require_private_failure_is_uncertain_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.watch_storage import StateCommitUncertain
+
+    path = tmp_path / "custody.json"
+    write_private(path, {"revision": 1})
+    real_require = watch_private.require_private
+    calls = 0
+
+    def fail_post_publish(target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        # Call 1 checks destination; call 2 checks temp file; call 3 is post-replace.
+        if target == path and calls == 3:
+            raise PermissionError("post-publication stat/ACL verification failed")
+        real_require(target)
+
+    monkeypatch.setattr(watch_private, "require_private", fail_post_publish)
+    with pytest.raises(StateCommitUncertain, match="post-publication"):
+        write_private(path, {"revision": 2})
+    assert json.loads(path.read_text()) == {"revision": 2}
+
+
+def test_active_post_publication_require_private_failure_reports_ambiguous_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths = watch_state_paths(tmp_path)
     _commit_active_root(tmp_path, monkeypatch, legacy_doc=[])
+    real_require = watch_private.require_private
+
+    def fail_on_post_publish_write() -> Any:
+        calls = 0
+
+        def check(target: Path) -> None:
+            nonlocal calls
+            if target == paths.isolated_subscriptions:
+                calls += 1
+                # Call 1 is pre-publication check on existing destination; call 2 is post-replace.
+                if calls == 2:
+                    raise PermissionError("simulated post-replace verification error")
+            real_require(target)
+
+        return check
+
     owner = _writer(tmp_path)
-    real_write = watch_transition_active.write_private
-
-    def uncertain_write(path: Path, doc: Document, **kwargs: Any) -> None:
-        real_write(path, doc, **kwargs)
-        if path == paths.isolated_subscriptions:
-            raise StateCommitUncertain("controlled post-replace dir fsync failure")
-
     try:
         owner.adopt_active_state_transition(timeout=3)
         owner.activate(timeout=3)
-        monkeypatch.setattr(watch_transition_active, "write_private", uncertain_write)
-        reply = owner.compute("register", _registration("ambiguous-sub"))
+        with monkeypatch.context() as patched:
+            patched.setattr(watch_private, "require_private", fail_on_post_publish_write())
+            reply = owner.compute("register", _registration("ambiguous-sub"))
         assert reply["ambiguous_registration"] is True
         assert not owner.read_ready
         assert not owner.daemon.effects_enabled
         on_disk = json.loads(paths.isolated_subscriptions.read_bytes())
         subs = on_disk["stateByVersion"]["1"]["subscriptions"]
         assert subs[0]["subscriber_id"] == "ambiguous-sub"
+    finally:
+        owner.close(timeout=3)
+
+    # Same real post-publication failure during cancellation must report ambiguous_cancellation.
+    second = _writer(tmp_path)
+    try:
+        second.adopt_active_state_transition(timeout=3)
+        second.activate(timeout=3)
+        with monkeypatch.context() as patched:
+            patched.setattr(watch_private, "require_private", fail_on_post_publish_write())
+            cancel_reply = second.compute("unregister", _registration("ambiguous-sub"))
+        assert cancel_reply["ambiguous_cancellation"] is True
+        assert not second.read_ready
+        assert not second.daemon.effects_enabled
+        on_disk = json.loads(paths.isolated_subscriptions.read_bytes())
+        assert on_disk["stateByVersion"]["1"]["subscriptions"] == []
+    finally:
+        second.close(timeout=3)
+
+
+def test_active_adoption_reconciles_abandoned_write_staging_tmp_under_writer_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    _commit_active_root(tmp_path, monkeypatch, legacy_doc=[_sample_subscription("committed-1")])
+
+    # Simulate an abrupt crash during write_private after creating a staging temp file.
+    abandoned = paths.isolated_subscriptions.parent / ".subscriptions.json.crashed99.tmp"
+    abandoned.write_bytes(b'{"corrupt_staging": true')
+    if sys.platform != "win32":
+        abandoned.chmod(0o600)
+
+    # An unknown stray file beside the staging temp still refuses before acquiring writer.lock.
+    stray = paths.isolated_subscriptions.parent / "unknown.json"
+    stray.write_bytes(b"{}")
+    blocked = _writer(tmp_path)
+    try:
+        with pytest.raises(PermissionError, match="unexpected entries"):
+            blocked.adopt_active_state_transition(timeout=2)
+        assert not blocked.writer_held
+        assert abandoned.exists()
+    finally:
+        blocked.close(timeout=2)
+    stray.unlink()
+
+    # With only recognized abandoned staging files, adoption reconciles under writer.lock
+    # and loads solely the committed subscriptions.json authority.
+    recovered = _writer(tmp_path)
+    try:
+        recovered.adopt_active_state_transition(timeout=3)
+        assert recovered.writer_held and recovered.read_ready
+        assert not abandoned.exists()
+        assert list(paths.isolated_subscriptions.parent.iterdir()) == [
+            paths.isolated_subscriptions,
+        ]
+        assert recovered.compute("status", {})["subscribers"] == {
+            "owner/repo#42": ["committed-1"],
+        }
+        recovered.activate(timeout=3)
+        assert recovered.compute("register", _registration("after-recovery"))["registered"] is True
+    finally:
+        recovered.close(timeout=3)
+
+
+def test_active_writes_reuse_adopted_topology_with_zero_directory_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    _commit_active_root(tmp_path, monkeypatch, legacy_doc=[])
+    owner = _writer(tmp_path)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.activate(timeout=3)
+
+        iterdir_calls = 0
+        validate_root_calls = 0
+        dir_acl_calls = 0
+        real_iterdir = Path.iterdir
+        real_validate = watch_transition_active._validate_active_root
+        real_win_priv = watch_transition_active._windows_private
+
+        def counted_iterdir(self: Path) -> Any:
+            nonlocal iterdir_calls
+            iterdir_calls += 1
+            return real_iterdir(self)
+
+        def counted_validate(*args: Any, **kwargs: Any) -> Any:
+            nonlocal validate_root_calls
+            validate_root_calls += 1
+            return real_validate(*args, **kwargs)
+
+        def counted_win_priv(*args: Any, **kwargs: Any) -> Any:
+            nonlocal dir_acl_calls
+            dir_acl_calls += 1
+            return real_win_priv(*args, **kwargs)
+
+        monkeypatch.setattr(Path, "iterdir", counted_iterdir)
+        monkeypatch.setattr(watch_transition_active, "_validate_active_root", counted_validate)
+        monkeypatch.setattr(watch_transition_active, "_windows_private", counted_win_priv)
+
+        assert owner.compute("register", _registration("fast-1", number=1))["registered"] is True
+        assert owner.compute("register", _registration("fast-2", number=2))["registered"] is True
+        assert owner.compute(
+            "unregister", _registration("fast-1", number=1),
+        )["unregistered"] is True
+
+        assert iterdir_calls == 0
+        assert validate_root_calls == 0
+        assert dir_acl_calls == 0
+
+        # Explicit invalidation blocks further reads/writes until fresh re-adoption.
+        assert owner._active_authority is not None
+        owner._active_authority.invalidate()
+        with pytest.raises((StateWriteRefused, PermissionError)):
+            owner.compute("register", _registration("blocked-after-invalidate", number=3))
+        assert not owner.read_ready
+        subs = json.loads(paths.isolated_subscriptions.read_bytes())["stateByVersion"]["1"]
+        assert len(subs["subscriptions"]) == 1
     finally:
         owner.close(timeout=3)
 
@@ -491,20 +639,33 @@ def test_active_shutdown_restart_generation_validates_isolated_state(
         low = owner.compute("shutdown", {"restart_engine_generation": WATCH_ENGINE_GENERATION - 1})
         assert "error" in low
 
-        # Upgraded isolated state with higher engineGeneration refuses restart admission.
+        # Upgraded isolated state with higher engineGeneration refuses restart admission
+        # and invalidates the adopted authority until fresh re-adoption.
         upgraded = json.loads(paths.isolated_subscriptions.read_bytes())
         upgraded["engineGeneration"] = WATCH_ENGINE_GENERATION + 1
         write_private(paths.isolated_subscriptions, upgraded, create_parent=False)
         refused = owner.compute("shutdown", {"restart_engine_generation": WATCH_ENGINE_GENERATION})
         assert "error" in refused
 
-        # Restore compatible isolated state; matching generation shutdown succeeds.
+        # Restoring compatible isolated state still refuses on the invalidated authority;
+        # a fresh active adoption succeeds and admits matching-generation shutdown.
         upgraded["engineGeneration"] = WATCH_ENGINE_GENERATION
         write_private(paths.isolated_subscriptions, upgraded, create_parent=False)
-        ok = owner.compute("shutdown", {"restart_engine_generation": WATCH_ENGINE_GENERATION})
-        assert ok == {"shutting_down": True}
+        still_invalid = owner.compute(
+            "shutdown", {"restart_engine_generation": WATCH_ENGINE_GENERATION},
+        )
+        assert "error" in still_invalid
     finally:
         owner.close(timeout=3)
+
+    fresh = _writer(tmp_path)
+    try:
+        fresh.adopt_active_state_transition(timeout=3)
+        fresh.activate(timeout=3)
+        ok = fresh.compute("shutdown", {"restart_engine_generation": WATCH_ENGINE_GENERATION})
+        assert ok == {"shutting_down": True}
+    finally:
+        fresh.close(timeout=3)
 
 
 def test_active_adoption_rechecks_authority_and_rejects_non_quiescent_or_unexpected_guard(

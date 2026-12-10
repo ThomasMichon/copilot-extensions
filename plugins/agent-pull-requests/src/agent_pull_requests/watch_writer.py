@@ -140,6 +140,8 @@ class WatchWriter:
         self._assert_process()
         self._strict_custody = True
         self._read_ready = False
+        if self._active_authority is not None:
+            self._active_authority.invalidate()
         self.daemon.stop_guarded_work()
 
     def _check_callback_effects(self) -> None:
@@ -362,19 +364,13 @@ class WatchWriter:
         )
 
         def read_isolated() -> list[dict[str, Any]]:
-            return read_active_subscriptions(
-                self.root, self._lease,
-                expected_journal=authority.journal_bytes,
-                expected_lease_identity=authority.lease_identity,
-            )
+            return read_active_subscriptions(self.root, self._lease, authority)
 
         def write_isolated(
             entries: list[dict[str, Any]], before_replace: Callable[[], None] | None,
         ) -> None:
             write_active_subscriptions(
-                self.root, self._lease, entries,
-                expected_journal=authority.journal_bytes,
-                expected_lease_identity=authority.lease_identity,
+                self.root, self._lease, entries, authority,
                 before_replace=before_replace,
             )
 
@@ -569,6 +565,8 @@ class WatchWriter:
             self._remaining(deadline)
             self._validate("release", deadline)
             self._lease.release()
+            if self._active_authority is not None:
+                self._active_authority.invalidate()
             self._read_ready = False
 
     def resume(self, *, timeout: float) -> None:
@@ -653,6 +651,8 @@ class WatchWriter:
             self.daemon.close(timeout=self._remaining(deadline))
             self._remaining(deadline)
             self._lease.release()
+            if self._active_authority is not None:
+                self._active_authority.invalidate()
             self._read_ready = False
             self._closed = True
 
@@ -664,5 +664,7 @@ class WatchWriter:
             self.daemon.close(timeout=self._remaining(deadline))
             self._validate("withdraw", deadline)
             self._lease.release()
+            if self._active_authority is not None:
+                self._active_authority.invalidate()
             self._read_ready = False
             self._closed = True
