@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urlparse, urlunparse
 
 from ..pr_ado_remediation import Ledger, RemediationError, digest
 from ..pr_author_feedback import outcome
@@ -33,6 +34,20 @@ class GiteaFeedbackRejected(ProviderError):
 
 def _positive_int(value: object) -> int | None:
     return value if type(value) is int and 0 < value <= 2**63 - 1 else None
+
+
+def _normalize_gitea_endpoint(api_base: str) -> str:
+    """Lowercase only scheme and hostname; preserve case-sensitive deployment path."""
+    parsed = urlparse(api_base.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return api_base.rstrip("/")
+    netloc = f"[{host}]" if ":" in host else host
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    path = parsed.path.rstrip("/")
+    return urlunparse((scheme, netloc, path, "", "", ""))
 
 
 def _parse_json(body: str) -> Any:
@@ -318,21 +333,70 @@ class _GiteaFeedbackExecutor:
             "submitted_at": str(readback.get("submitted_at") or post_receipt.get("submitted_at") or ""),
         }
 
+    def _consumed_outage(
+        self, prior: dict[str, Any], caller_hash: str, exc: Exception,
+    ) -> dict[str, Any]:
+        """Preserve consumed uncertainty when preflight refresh fails during an outage."""
+        if prior.get("caller_hash") != caller_hash:
+            res = self.result(
+                reason="operation-conflict",
+                error="Operation ID already binds another target, action, head or payload",
+            )
+            res["original_operation"] = deepcopy(prior.get("result"))
+            return res
+        original = prior.get("result")
+        post_receipt = prior.get("post_receipt")
+        if isinstance(original, dict) and not original.get("ok"):
+            res = deepcopy(original)
+            if res.get("receipt") is None and isinstance(post_receipt, dict):
+                res["receipt"] = deepcopy(post_receipt)
+            res["reconciled"] = True
+            res["reconciliation_error"] = str(exc)
+            return res
+        res = self.result(
+            status="unknown",
+            reason="reconciliation-unavailable",
+            error=f"Operation was already consumed and cannot be verified during outage: {exc}",
+            receipt=deepcopy(post_receipt) if isinstance(post_receipt, dict) else None,
+        )
+        res["reconciled"] = True
+        return res
+
     def run(self) -> dict[str, Any]:
-        actor = self._read_actor()
-        self.actor = actor
-        repo_id, pr_state, merged, head_sha = self._read_pull()
-        self.observed_head = head_sha
-        target = "gitea-" + digest([self.api_base.lower(), repo_id, self.number])
+        endpoint = _normalize_gitea_endpoint(self.api_base)
         ledger_target = "feedback-operations"
         key = "feedback:" + digest(self.operation_id)
-        request_hash = digest([
-            "gitea", target, actor, self.kind, self.expected_head, self.event, self.body,
+        caller_hash = digest([
+            "gitea", endpoint, self.repo.casefold(), self.number,
+            self.kind, self.expected_head, self.event, self.body,
         ])
         with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
             prior = deepcopy(ledger.records.get(key))
         if prior is not None:
+            try:
+                actor = self._read_actor()
+                self.actor = actor
+                repo_id, _, _, head_sha = self._read_pull()
+                self.observed_head = head_sha
+            except (
+                ValueError, TypeError, KeyError, AttributeError,
+                OSError, RuntimeError, subprocess.SubprocessError,
+            ) as exc:
+                return self._consumed_outage(prior, caller_hash, exc)
+            target = "gitea-" + digest([endpoint, repo_id, self.number])
+            request_hash = digest([
+                "gitea", target, actor, self.kind, self.expected_head, self.event, self.body,
+            ])
             return self._consumed(ledger_target, key, prior, request_hash)
+
+        actor = self._read_actor()
+        self.actor = actor
+        repo_id, pr_state, merged, head_sha = self._read_pull()
+        self.observed_head = head_sha
+        target = "gitea-" + digest([endpoint, repo_id, self.number])
+        request_hash = digest([
+            "gitea", target, actor, self.kind, self.expected_head, self.event, self.body,
+        ])
 
         if merged or pr_state != "open":
             return self.result(
@@ -357,6 +421,7 @@ class _GiteaFeedbackExecutor:
                 ledger.consume(
                     key,
                     request_hash,
+                    caller_hash=caller_hash,
                     target=target,
                     actor=actor,
                     expected_head=self.expected_head,
@@ -378,9 +443,11 @@ class _GiteaFeedbackExecutor:
                 receipt=post_receipt,
             )
             with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
-                ledger.update(
-                    key, state="in_flight", post_receipt=post_receipt, result=post_pending,
-                )
+                existing = ledger.records.get(key)
+                if not (isinstance(existing, dict) and existing.get("state") == "verified"):
+                    ledger.update(
+                        key, state="in_flight", post_receipt=post_receipt, result=post_pending,
+                    )
             verified = (
                 self._verify_review(post_receipt)
                 if self.kind == "review"
@@ -402,6 +469,11 @@ class _GiteaFeedbackExecutor:
                 error=str(exc), receipt=post_receipt,
             )
         with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
+            existing = ledger.records.get(key)
+            if isinstance(existing, dict) and existing.get("state") == "verified":
+                verified_result = existing.get("result")
+                if isinstance(verified_result, dict) and verified_result.get("ok") is True:
+                    return deepcopy(verified_result)
             update_fields: dict[str, Any] = {
                 "state": "verified" if res["ok"] else "unknown",
                 "result": res,

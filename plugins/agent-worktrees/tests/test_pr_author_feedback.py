@@ -654,3 +654,186 @@ def test_cli_feedback_returns_json_envelope_when_project_unavailable(
     assert out_r["reason"] == "project-unavailable"
     assert out_r["event"] == "APPROVED"
     assert out_r["actions"]["review"]["status"] == "not-attempted"
+
+
+def test_gitea_preserves_case_sensitive_deployment_path_in_ledger_identity(tmp_path: Path) -> None:
+    backend = _GiteaBackend()
+    prov = gitea_mod.GiteaProvider()
+
+    first = gitea_feedback.post_comment(
+        prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="path-case-op", body="Same body",
+        api_base="https://Gitea.Local/Team", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=backend.curl,
+    )
+    assert first["ok"] is True
+    assert len(backend.writes) == 1
+
+    # Different scheme/host case with identical path reconciles without another write.
+    reconciled = gitea_feedback.post_comment(
+        prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="path-case-op", body="Same body",
+        api_base="HTTPS://gitea.local/Team/", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=backend.curl,
+    )
+    assert reconciled["ok"] is True
+    assert reconciled["reconciled"] is True
+    assert len(backend.writes) == 1
+
+    # Different path case (/team vs /Team) must conflict rather than returning /Team's receipt.
+    conflict = gitea_feedback.post_comment(
+        prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="path-case-op", body="Same body",
+        api_base="https://gitea.local/team", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=backend.curl,
+    )
+    assert conflict["ok"] is False
+    assert conflict["reason"] == "operation-conflict"
+    assert conflict["actions"]["comment"]["status"] == "not-attempted"
+    assert len(backend.writes) == 1
+
+
+def test_failed_original_readback_does_not_overwrite_verified_replay(tmp_path: Path) -> None:
+    # GitHub overlapping original + replay race.
+    gh_backend = _GitHubBackend()
+    gh_prov = github_mod.GitHubProvider()
+    triggered_gh = False
+
+    def racing_gh_runner(
+        args: list[str], *, env: dict[str, str] | None = None,
+        input_text: str | None = None, **kw: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal triggered_gh
+        method = args[args.index("-X") + 1]
+        path = args[-1]
+        if method == "GET" and path.startswith(f"repos/{GH_REPO}/issues/comments/") and not triggered_gh:
+            triggered_gh = True
+            replay = github_feedback.post_comment(
+                gh_prov, GH_REPO, 7,
+                expected_head=HEAD_SHA, operation_id="race-gh-1", body="Race body",
+                token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+            )
+            assert replay["ok"] is True
+            assert replay["reconciled"] is True
+            # Now fail the original caller's readback GET.
+            return subprocess.CompletedProcess(args, 1, _http(503, {"message": "late readback failure"}), "")
+        return gh_backend.runner(args, env=env, input_text=input_text, **kw)
+
+    gh_orig = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="race-gh-1", body="Race body",
+        token="tok", state_dir=tmp_path, runner=racing_gh_runner,
+    )
+    assert gh_orig["ok"] is True
+    assert gh_orig["receipt"]["id"] == 100
+    assert len(gh_backend.writes) == 1
+
+    # Gitea overlapping original + replay race.
+    gt_backend = _GiteaBackend()
+    gt_prov = gitea_mod.GiteaProvider()
+    triggered_gt = False
+
+    def racing_gt_curl(
+        method: str, url: str, token: str, *, payload: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
+        nonlocal triggered_gt
+        if method == "GET" and f"/api/v1/repos/{GITEA_REPO}/issues/comments/" in url and not triggered_gt:
+            triggered_gt = True
+            replay = gitea_feedback.post_comment(
+                gt_prov, GITEA_REPO, 9,
+                expected_head=HEAD_SHA, operation_id="race-gt-1", body="Race body",
+                api_base="https://gitea.local", token="gitea-secret",
+                state_dir=tmp_path, curl_runner=gt_backend.curl,
+            )
+            assert replay["ok"] is True
+            assert replay["reconciled"] is True
+            return 503, json.dumps({"message": "late readback failure"})
+        return gt_backend.curl(method, url, token, payload=payload)
+
+    gt_orig = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="race-gt-1", body="Race body",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=racing_gt_curl,
+    )
+    assert gt_orig["ok"] is True
+    assert gt_orig["receipt"]["id"] == 500
+    assert len(gt_backend.writes) == 1
+
+
+def test_retry_during_preflight_outage_preserves_consumed_uncertainty_and_conflicts(
+    tmp_path: Path,
+) -> None:
+    # GitHub: POST loses response, then /user is down on retry.
+    gh_backend = _GitHubBackend()
+    gh_backend.drop_write_response = True
+    gh_prov = github_mod.GitHubProvider()
+
+    first_gh = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="outage-gh-1", body="Once",
+        token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert first_gh["actions"]["comment"]["status"] == "unknown"
+    assert len(gh_backend.writes) == 1
+
+    def gh_outage(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise OSError("github unreachable")
+
+    retry_gh = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="outage-gh-1", body="Once",
+        token="tok", state_dir=tmp_path, runner=gh_outage,
+    )
+    assert retry_gh["ok"] is False
+    assert retry_gh["reconciled"] is True
+    assert retry_gh["actions"]["comment"]["status"] == "unknown"
+    assert retry_gh["reason"] != "preflight-refused"
+
+    conflict_gh = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="outage-gh-1", body="Different",
+        token="tok", state_dir=tmp_path, runner=gh_outage,
+    )
+    assert conflict_gh["reason"] == "operation-conflict"
+    assert conflict_gh["actions"]["comment"]["status"] == "not-attempted"
+
+    # Gitea: POST succeeds with failed readback, then /user is down on retry.
+    gt_backend = _GiteaBackend()
+    gt_backend.readback_fail_once = True
+    gt_prov = gitea_mod.GiteaProvider()
+
+    first_gt = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="outage-gt-1", body="Once",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert first_gt["actions"]["comment"]["status"] == "unknown"
+    assert first_gt["receipt"]["id"] == 500
+
+    def gt_outage(
+        method: str, url: str, token: str, *, payload: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
+        return 503, json.dumps({"message": "gitea down"})
+
+    retry_gt = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="outage-gt-1", body="Once",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_outage,
+    )
+    assert retry_gt["ok"] is False
+    assert retry_gt["reconciled"] is True
+    assert retry_gt["actions"]["comment"]["status"] == "unknown"
+    assert retry_gt["receipt"]["id"] == 500
+    assert retry_gt["reason"] != "preflight-refused"
+
+    conflict_gt = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="outage-gt-1", body="Different",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_outage,
+    )
+    assert conflict_gt["reason"] == "operation-conflict"
+    assert conflict_gt["actions"]["comment"]["status"] == "not-attempted"

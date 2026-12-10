@@ -364,23 +364,71 @@ class _GitHubFeedbackExecutor:
             "submitted_at": str(readback.get("submitted_at") or post_receipt.get("submitted_at") or ""),
         }
 
+    def _consumed_outage(
+        self, prior: dict[str, Any], caller_hash: str, exc: Exception,
+    ) -> dict[str, Any]:
+        """Preserve consumed uncertainty when preflight refresh fails during an outage."""
+        if prior.get("caller_hash") != caller_hash:
+            res = self.result(
+                reason="operation-conflict",
+                error="Operation ID already binds another target, action, head or payload",
+            )
+            res["original_operation"] = deepcopy(prior.get("result"))
+            return res
+        original = prior.get("result")
+        post_receipt = prior.get("post_receipt")
+        if isinstance(original, dict) and not original.get("ok"):
+            res = deepcopy(original)
+            if res.get("receipt") is None and isinstance(post_receipt, dict):
+                res["receipt"] = deepcopy(post_receipt)
+            res["reconciled"] = True
+            res["reconciliation_error"] = str(exc)
+            return res
+        res = self.result(
+            status="unknown",
+            reason="reconciliation-unavailable",
+            error=f"Operation was already consumed and cannot be verified during outage: {exc}",
+            receipt=deepcopy(post_receipt) if isinstance(post_receipt, dict) else None,
+        )
+        res["reconciled"] = True
+        return res
+
     def run(self) -> dict[str, Any]:
         if self.body:
             reject_copilot_mention(self.body, what=f"pr-author-{self.kind}")
+        ledger_target = "feedback-operations"
+        key = "feedback:" + digest(self.operation_id)
+        caller_hash = digest([
+            "github", self.host, self.repo.casefold(), self.number,
+            self.kind, self.expected_head, self.event, self.body,
+        ])
+        with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
+            prior = deepcopy(ledger.records.get(key))
+        if prior is not None:
+            try:
+                actor = self._read_actor()
+                self.actor = actor
+                repo_id, _, _, head_sha = self._read_pull()
+                self.observed_head = head_sha
+            except (
+                ValueError, TypeError, KeyError, AttributeError,
+                OSError, RuntimeError, subprocess.SubprocessError,
+            ) as exc:
+                return self._consumed_outage(prior, caller_hash, exc)
+            target = "github-" + digest([self.host, repo_id, self.number])
+            request_hash = digest([
+                "github", target, actor, self.kind, self.expected_head, self.event, self.body,
+            ])
+            return self._consumed(ledger_target, key, prior, request_hash)
+
         actor = self._read_actor()
         self.actor = actor
         repo_id, pr_state, merged, head_sha = self._read_pull()
         self.observed_head = head_sha
         target = "github-" + digest([self.host, repo_id, self.number])
-        ledger_target = "feedback-operations"
-        key = "feedback:" + digest(self.operation_id)
         request_hash = digest([
             "github", target, actor, self.kind, self.expected_head, self.event, self.body,
         ])
-        with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
-            prior = deepcopy(ledger.records.get(key))
-        if prior is not None:
-            return self._consumed(ledger_target, key, prior, request_hash)
 
         if merged or pr_state != "open":
             return self.result(
@@ -405,6 +453,7 @@ class _GitHubFeedbackExecutor:
                 ledger.consume(
                     key,
                     request_hash,
+                    caller_hash=caller_hash,
                     target=target,
                     actor=actor,
                     expected_head=self.expected_head,
@@ -426,9 +475,11 @@ class _GitHubFeedbackExecutor:
                 receipt=post_receipt,
             )
             with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
-                ledger.update(
-                    key, state="in_flight", post_receipt=post_receipt, result=post_pending,
-                )
+                existing = ledger.records.get(key)
+                if not (isinstance(existing, dict) and existing.get("state") == "verified"):
+                    ledger.update(
+                        key, state="in_flight", post_receipt=post_receipt, result=post_pending,
+                    )
             verified = (
                 self._verify_review(post_receipt)
                 if self.kind == "review"
@@ -450,6 +501,11 @@ class _GitHubFeedbackExecutor:
                 error=str(exc), receipt=post_receipt,
             )
         with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
+            existing = ledger.records.get(key)
+            if isinstance(existing, dict) and existing.get("state") == "verified":
+                verified_result = existing.get("result")
+                if isinstance(verified_result, dict) and verified_result.get("ok") is True:
+                    return deepcopy(verified_result)
             update_fields: dict[str, Any] = {
                 "state": "verified" if res["ok"] else "unknown",
                 "result": res,
