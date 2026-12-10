@@ -619,3 +619,68 @@ def test_historical_root_sessions_are_validated_and_match_after_handoff() -> Non
         [{"cell": "host-a/linux", "status": "ok", "observation": obs}],
     )
     assert any(s["evidence"] == "session-binding" and old_sid in s["sessions"] for s in sigs)
+
+
+def test_git_dir_isolation_unresolved_base_ref_bare_refs_and_no_bare_codename_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Build two separate repos; point inherited GIT_DIR at the OTHER repo
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(other)], check=True, capture_output=True)
+    for args in (("config", "user.email", "t@e"), ("config", "user.name", "T")):
+        subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
+    (other / "o.txt").write_text("other\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(other), "add", "o.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(other), "commit", "-m", "other"], check=True, capture_output=True)
+    other_head = subprocess.run(
+        ["git", "-C", str(other), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
+    for args in (("config", "user.email", "t@e"), ("config", "user.name", "T")):
+        subprocess.run(["git", "-C", str(seed), *args], check=True, capture_output=True)
+    (seed / "s.txt").write_text("seed\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "s.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "seed"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "checkout", "-b", "pr/upstream-other"], check=True, capture_output=True)
+    (seed / "u.txt").write_text("upstream\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "u.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "upstream"], check=True, capture_output=True)
+    upstream_pr_sha = subprocess.run(
+        ["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    subprocess.run(["git", "-C", str(seed), "checkout", "main"], check=True, capture_output=True)
+
+    bare = tmp_path / "target.git"
+    subprocess.run(["git", "clone", "--bare", str(seed), str(bare)], check=True, capture_output=True)
+
+    fake_entry = SimpleNamespace(name="widgets", remote=f"https://github.com/{REPO}.git", default_branch="main")
+    monkeypatch.setattr(repos, "list_repos", lambda: [fake_entry])
+    monkeypatch.setattr(repos, "registered_entry_root", lambda entry: bare)
+    # Conflicting inherited GIT_DIR must be ignored by isolated collection!
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+
+    conf = cfg.Config(srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="widgets")
+    sig = pr_sweep_signals.collect_local_git_signals(REPO, conf)
+    assert sig is not None
+    # Neither other_head (from inherited GIT_DIR) nor mirrored pr/upstream-other may appear!
+    assert all(r["sha"] != other_head for r in sig["local_refs"])
+    assert all(r["ref"] != "refs/heads/pr/upstream-other" for r in sig["local_refs"])
+
+    # Unresolved explicit base_ref must NOT fall back to main
+    enriched = pr_sweep_signals.enrich_pr_rows_from_local_git(
+        REPO,
+        [{"number": 95, "head_sha": upstream_pr_sha, "base_ref": "nonexistent-release"}],
+        match_patch_id=True,
+        has_root_sessions=True,
+    )
+    assert "patch_id" not in enriched[0] and "commit_sessions" not in enriched[0]
+
+    # Bare custom codename ending in 4 hex chars (`quiet-dead`) on a legacy 32-hex worktree
+    # must NOT be promoted to codename-exact!
+    assert pr_sweep_signals._matches_suffixed_handle(
+        "quiet-dead", "host-a-20260101-000000-" + "a" * 32, "quiet-dead",
+    ) is False

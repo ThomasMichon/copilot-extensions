@@ -105,7 +105,7 @@ def _git_dir_args(anchor: Path) -> tuple[str, ...]:
 
 
 def _batch_existing_commits(anchor: Path, shas: set[str]) -> set[str]:
-    """Check existence of all candidate commit SHAs in ONE git cat-file call."""
+    """Check existence of all candidate commit SHAs in ONE isolated git cat-file call."""
     if not shas:
         return set()
     from agent_procutil import no_window_kwargs
@@ -115,6 +115,7 @@ def _batch_existing_commits(anchor: Path, shas: set[str]) -> set[str]:
         ["git", *_git_dir_args(anchor), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
         input="\n".join(sorted(shas)) + "\n",
         cwd=str(anchor),
+        env=git_ops.repository_identity_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -136,7 +137,10 @@ def _resolve_base_ref(anchor: Path, branch_name: str) -> str:
     """Resolve ``origin/<branch_name>`` or local ``<branch_name>`` (or ``""``)."""
     gd = _git_dir_args(anchor)
     for candidate in (f"origin/{branch_name}", branch_name):
-        chk = git_ops.git(*gd, "rev-parse", "--verify", candidate, cwd=str(anchor), check=False, timeout=5)
+        chk = git_ops.git(
+            *gd, "rev-parse", "--verify", candidate,
+            cwd=str(anchor), check=False, timeout=5, isolated_repository=True,
+        )
         if chk.returncode == 0:
             return candidate
     return ""
@@ -149,13 +153,17 @@ def _patch_id_for_anchor(anchor: Path, base: str, head: str) -> str:
     from agent_procutil import no_window_kwargs
     import subprocess
 
-    diff = git_ops.git(*gd, "diff", f"{base}..{head}", cwd=str(anchor), check=False, timeout=30)
+    diff = git_ops.git(
+        *gd, "diff", f"{base}..{head}",
+        cwd=str(anchor), check=False, timeout=30, isolated_repository=True,
+    )
     if diff.returncode != 0 or not diff.stdout:
         return ""
     pid = subprocess.run(
         ["git", "patch-id", "--stable"],
         input=diff.stdout,
         cwd=str(anchor),
+        env=git_ops.repository_identity_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -234,14 +242,25 @@ def enrich_pr_rows_from_local_git(
         base_commit = ""
         base_sha = str(row.get("base_sha") or "")
         if base_sha and base_sha in existing_commits:
-            mb = git_ops.git(*gd, "merge-base", base_sha, head_sha, cwd=anchor_str, check=False, timeout=10)
+            mb = git_ops.git(
+                *gd, "merge-base", base_sha, head_sha,
+                cwd=anchor_str, check=False, timeout=10, isolated_repository=True,
+            )
             if mb.returncode == 0 and mb.stdout.strip():
                 base_commit = mb.stdout.strip()
         if not base_commit:
-            target_base_name = str(row.get("base_ref") or default_branch)
-            ref_target = _base_ref_for(target_base_name) or _base_ref_for(default_branch)
+            explicit_base_ref = str(row.get("base_ref") or "")
+            # When an explicit base_ref is named on the PR, never silently fall
+            # back to the default branch if that target ref is absent locally.
+            if explicit_base_ref:
+                ref_target = _base_ref_for(explicit_base_ref)
+            else:
+                ref_target = _base_ref_for(default_branch)
             if ref_target:
-                mb = git_ops.git(*gd, "merge-base", ref_target, head_sha, cwd=anchor_str, check=False, timeout=10)
+                mb = git_ops.git(
+                    *gd, "merge-base", ref_target, head_sha,
+                    cwd=anchor_str, check=False, timeout=10, isolated_repository=True,
+                )
                 if mb.returncode == 0 and mb.stdout.strip():
                     base_commit = mb.stdout.strip()
 
@@ -254,7 +273,7 @@ def enrich_pr_rows_from_local_git(
         if need_sessions:
             log_proc = git_ops.git(
                 *gd, "log", "-n", "50", "--format=%B", f"{base_commit}..{head_sha}",
-                cwd=anchor_str, check=False, timeout=10,
+                cwd=anchor_str, check=False, timeout=10, isolated_repository=True,
             )
             if log_proc.returncode == 0 and log_proc.stdout:
                 found_sessions = sorted(set(_COPILOT_SESSION_RE.findall(log_proc.stdout)))
@@ -309,9 +328,11 @@ def collect_local_git_signals(
     anchor, default_branch = resolved
     anchor_str = str(anchor)
     gd = _git_dir_args(anchor)
+    is_bare_anchor = bool(gd)
 
     wt_proc = git_ops.git(
-        *gd, "worktree", "list", "--porcelain", cwd=anchor_str, check=False, timeout=15,
+        *gd, "worktree", "list", "--porcelain",
+        cwd=anchor_str, check=False, timeout=15, isolated_repository=True,
     )
     worktrees: list[dict[str, Any]] = []
     if wt_proc.returncode == 0 and wt_proc.stdout:
@@ -350,7 +371,10 @@ def collect_local_git_signals(
                 if not is_anchor:
                     patch_by_base: dict[str, str] = {}
                     for bname, ref_target in target_bases:
-                        mb = git_ops.git(*gd, "merge-base", ref_target, head, cwd=anchor_str, check=False, timeout=10)
+                        mb = git_ops.git(
+                            *gd, "merge-base", ref_target, head,
+                            cwd=anchor_str, check=False, timeout=10, isolated_repository=True,
+                        )
                         base_sha = mb.stdout.strip() if mb.returncode == 0 else ""
                         if base_sha and base_sha != head:
                             pid = _patch_id_for_anchor(anchor, base_sha, head)
@@ -364,10 +388,17 @@ def collect_local_git_signals(
                         entry["patch_ids"] = patch_by_base
             worktrees.append(entry)
 
+    # For a direct bare clone, `refs/heads/*` mirrors upstream branches (e.g.
+    # `refs/heads/pr/*` from other machines). Restrict bare-anchor ref evidence
+    # strictly to locally owned `refs/heads/worktree/*` and `refs/agent-worktrees/*`.
+    ref_namespaces = (
+        ("refs/heads/worktree", "refs/agent-worktrees")
+        if is_bare_anchor else ("refs/heads", "refs/agent-worktrees")
+    )
     ref_proc = git_ops.git(
         *gd, "for-each-ref", "--format=%(objectname) %(refname)",
-        "refs/heads", "refs/agent-worktrees",
-        cwd=anchor_str, check=False, timeout=15,
+        *ref_namespaces,
+        cwd=anchor_str, check=False, timeout=15, isolated_repository=True,
     )
     local_refs: list[dict[str, str]] = []
     if ref_proc.returncode == 0 and ref_proc.stdout:
@@ -428,9 +459,7 @@ def _matches_suffixed_handle(handle: str, worktree_id: str, codename: str) -> bo
     short = codename_attribution.worktree_short_id(worktree_id)
     if worktree_id == handle:
         return True
-    if codename and codename == bare and short == suffix:
-        return True
-    return bool(codename and codename_attribution.public_codename(codename, worktree_id) == handle)
+    return bool(codename and codename == bare and short == suffix)
 
 
 def correlate_pr_signals(

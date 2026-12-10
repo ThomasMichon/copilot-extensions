@@ -120,7 +120,12 @@ Version-1 JSON uses schema `copilot-extensions.repository-pr-sweep`.
 - `prs[].decrypted_owner` surfaces the decrypted `enc=` identity payload when
   a local shared identity key is available.
 - Remote cell observations execute concurrently (bounded thread pool) while
-  preserving deterministic cell ordering in the output.
+  preserving deterministic cell ordering in the output. PR-side local Git
+  enrichment (`patch_id` and `Copilot-Session` trailers) runs only when the
+  local cell is selected and already has the PR's Git objects locally (no
+  extra provider API calls); remote-only sweeps still correlate via Tier-0
+  `enc=` decryption, claims, tracked records, local worktree HEAD SHAs, and
+  suffixed codenames.
 - `associations` retains matching non-open claims and candidates separately.
   Not being in an open census does not distinguish merged from closed.
 - `summary` reports count, oldest, unclaimed-by-observed-graph count, and
