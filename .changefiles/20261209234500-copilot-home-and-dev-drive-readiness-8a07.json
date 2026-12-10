@@ -1,0 +1,49 @@
+{
+  "comment": "Honor COPILOT_HOME across venue-copilot, copilot-driver-core, and agent-worktrees payload preparation, and add Windows Dev Drive storage advisories to agent-machines doctor and setup guidance",
+  "changes": [
+    {
+      "plugin": "libs/venue-copilot",
+      "type": "patch"
+    },
+    {
+      "plugin": "libs/copilot-driver-core",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

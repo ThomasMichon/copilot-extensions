@@ -37,6 +37,7 @@ pytestmark = pytest.mark.contract("agent_bridge.target_preferences")
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
+        "COPILOT_HOME",
         "AGENT_BRIDGE_ACP_MODEL", "AGENT_CODESPACES_ACP_MODEL",
         "AGENT_BRIDGE_ACP_EFFORT", "AGENT_CODESPACES_ACP_EFFORT",
         "AGENT_BRIDGE_ACP_CONTEXT", "AGENT_CODESPACES_ACP_CONTEXT",
@@ -419,6 +420,32 @@ def test_failed_restore_keeps_the_prior_confirmed_intent() -> None:
         run(value._apply_model_config(options(), resuming=True))
     assert value.confirmed_preferences == {"model": "saved"}
     assert not any(kind == "preference_selected" for kind, _ in events)
+
+
+def test_execution_receipt_honors_copilot_home_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    default_home = tmp_path / "user"
+    (default_home / ".copilot").mkdir(parents=True)
+    (default_home / ".copilot" / "settings.json").write_text(
+        json.dumps({"model": "default-model"}), encoding="utf-8",
+    )
+    dev_drive = tmp_path / "dev-drive-copilot"
+    dev_drive.mkdir()
+    (dev_drive / "settings.json").write_text(
+        json.dumps({"model": "dev-drive-model", "effortLevel": "high"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: default_home)
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+
+    receipt = execution_settings(
+        ["copilot"],
+        {"COPILOT_HOME": str(dev_drive)},
+        child_pid=123,
+    )
+    assert receipt["status"] == "resolved"
+    assert receipt["values"]["model"] == "dev-drive-model"
+    assert receipt["values"]["reasoning_effort"] == "high"
 
 
 def test_grouped_advertised_model_choice_is_verified() -> None:
