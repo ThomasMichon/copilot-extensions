@@ -239,3 +239,68 @@ def test_cli_stop_bridge_enforces_shared_command_deadline_across_phases(
     assert seen_timeouts == [bridge_stop_cli._STOP_TIMEOUT_SECONDS - 12.0]
     ok_payload = json.loads(capsys.readouterr().out)
     assert ok_payload["status"] == "stopped"
+
+
+def test_client_stop_managed_exact_normalizes_unstructured_http_500_via_real_request_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+    from email.message import Message
+
+    client = BridgeClient("http://fixture", token="fixture")
+    seen_urls: list[str] = []
+
+    class _HealthResp:
+        status = 200
+
+        def __enter__(self) -> _HealthResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"managed_exact_stop": 1},
+            }).encode("utf-8")
+
+    def fake_open(req: Any, **_kwargs: Any) -> Any:
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/health"):
+            return _HealthResp()
+        if req.full_url.endswith("/sessions/busy-one/stop/exact"):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                409,
+                "Conflict",
+                Message(),
+                io.BytesIO(json.dumps({"detail": {"code": "native_stop_busy"}}).encode("utf-8")),
+            )
+        raise urllib.error.HTTPError(
+            req.full_url,
+            500,
+            "Internal Server Error",
+            Message(),
+            io.BytesIO(b"<html>upstream proxy failure</html>"),
+        )
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", fake_open)
+    with pytest.raises(BridgeClientError) as refused:
+        client.stop_managed_exact("managed-original", "native-original")
+    assert refused.value.status == 502
+    assert isinstance(refused.value.detail, dict)
+    assert refused.value.detail["code"] == "native_stop_unconfirmed"
+
+    with pytest.raises(BridgeClientError) as explicit_refusal:
+        client.stop_managed_exact("busy-one", "native-original")
+    assert explicit_refusal.value.status == 409
+    assert explicit_refusal.value.detail == {"code": "native_stop_busy"}
+    assert seen_urls == [
+        "http://fixture/health",
+        "http://fixture/api/v1/sessions/managed-original/stop/exact",
+        "http://fixture/health",
+        "http://fixture/api/v1/sessions/busy-one/stop/exact",
+    ]

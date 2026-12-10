@@ -71,6 +71,16 @@ def stop(
             ):
                 raise unknown()
             return result
+    except BridgeClientError as exc:
+        if attempted and exc.status >= 500:
+            detail = exc.detail
+            if not (
+                isinstance(detail, dict)
+                and isinstance(detail.get("code"), str)
+                and detail["code"]
+            ):
+                raise unknown() from exc
+        raise
     except (
         BridgeConnectionError, OSError, http.client.HTTPException, UnicodeError,
         json.JSONDecodeError, ReadDeadlineExpired, KeyboardInterrupt,
