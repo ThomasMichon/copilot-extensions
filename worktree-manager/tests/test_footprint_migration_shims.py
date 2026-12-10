@@ -749,6 +749,7 @@ def test_engine_repair_allocates_fresh_generation_when_existing_slot_is_damaged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the installed agent-worktrees slot is damaged (e.g. bin/setup.sh deleted), repair selects a fresh .repair.<hex> generation."""
+    import importlib
     from types import SimpleNamespace
 
     from worktree_manager import (
@@ -810,9 +811,9 @@ def test_engine_repair_allocates_fresh_generation_when_existing_slot_is_damaged(
         _construction_metadata=lambda *_a, **_kw: None,
     )
     fake_loader = SimpleNamespace(_load=lambda *_a, **_kw: fake_owner)
-    real_import_module = application_footprints.importlib.import_module
+    real_import_module = importlib.import_module
     monkeypatch.setattr(
-        application_footprints.importlib,
+        importlib,
         "import_module",
         lambda name, *a, **kw: fake_loader if name == "runtime_application_install" else real_import_module(name, *a, **kw),
     )
