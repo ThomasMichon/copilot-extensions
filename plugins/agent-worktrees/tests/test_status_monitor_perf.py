@@ -499,6 +499,50 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
         git_classification_memo.clear()
 
 
+def test_roster_publish_cadence_skips_unrelated_fresh_projects_on_targeted_early_wake() -> None:
+    import threading
+
+    from agent_worktrees.status_monitor_roster_demand import RosterPublishCadence
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0])
+    external = {"proj-a", "proj-b"}
+
+    # Startup sweep (not woke_early): publishes every demanded project.
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a", "proj-b"}
+    cadence.record_published("proj-a")
+    cadence.record_published("proj-b")
+
+    # Early wake targeted at proj-a 5s later: skips fresh proj-b.
+    wake = threading.Event()
+    wake.set()
+    clock[0] = 105.0
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+
+    # Wait time schedules for proj-b's remaining backstop (25s), not a fresh 30s.
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(25.0)
+
+    # A newly demanded project is published immediately even on a targeted wake.
+    assert cadence.select_projects(
+        external | {"proj-c"}, {"proj-a"}, set(), interval=30.0,
+    ) == {"proj-a", "proj-c"}
+
+    # Untargeted early wake (e.g. handoffWake) still publishes every external project.
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a", "proj-b"}
+
+    # Once proj-b reaches its 30s backstop, even a proj-a wake includes overdue proj-b.
+    clock[0] = 130.0
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == {"proj-a", "proj-b"}
+
+    # Reset (adopt/undrain) clears history and publishes every project immediately.
+    cadence.record_published("proj-a")
+    cadence.record_published("proj-b")
+    cadence.reset()
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == {"proj-a", "proj-b"}
+
+
 def test_oversized_record_cache_omission_logs_concise_warning_without_traceback(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:

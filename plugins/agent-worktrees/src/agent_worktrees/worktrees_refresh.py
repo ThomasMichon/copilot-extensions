@@ -91,6 +91,13 @@ class RefreshRequests:
                 and value["receipt"] is None and value["error"] is None
             )
 
+    def pending_projects(self) -> set[str]:
+        with self._lock:
+            return {
+                value["project"] for value in self._requests.values()
+                if value["receipt"] is None and value["error"] is None
+            }
+
     def reject(self, request_id: str, message: str, *, code: str = "invalid-request") -> None:
         with self._lock:
             item = self._requests.get(request_id)
