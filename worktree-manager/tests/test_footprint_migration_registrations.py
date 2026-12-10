@@ -291,6 +291,75 @@ def test_systemd_backend_scans_disables_and_enables_unit_and_timer(tmp_path: Pat
     assert ["start", "agent-logger.timer"] in calls
 
 
+def test_systemd_socket_service_key_and_oneshot_activating_substate(home: Path) -> None:
+    unit_dir = home / ".config" / "systemd" / "user"
+    write(
+        unit_dir / "custom-bridge.socket",
+        "[Socket]\nListenStream=%t/custom.sock\nService=legacy-worker.service\n",
+    )
+    write(
+        unit_dir / "legacy-worker.service",
+        f"[Service]\nExecStart={home.as_posix()}/.agent-bridge/bin/agent-bridge start\n",
+    )
+    write(
+        unit_dir / "agent-logger.service",
+        f"[Service]\nType=oneshot\nExecStart={home.as_posix()}/.agent-logger/bin/agent-logger sync\n",
+    )
+    write(
+        unit_dir / "agent-dispatch.service",
+        f"[Service]\nRestart=on-failure\n"
+        f"ExecStart={home.as_posix()}/.agent-dispatch/bin/agent-dispatch serve\n",
+    )
+    active = {
+        "custom-bridge.socket": "active",
+        "legacy-worker.service": "inactive",
+        "agent-logger.service": "activating",
+        "agent-dispatch.service": "activating",
+    }
+    substates = {
+        "agent-logger.service": "start",
+        "agent-dispatch.service": "auto-restart",
+    }
+    calls: list[list[str]] = []
+
+    def fake_systemctl(args: Sequence[str]) -> tuple[int, str]:
+        calls.append(list(args))
+        if args[0] == "is-active":
+            return 0, "\n".join(active.get(name, "inactive") for name in args[1:]) + "\n"
+        if args[:3] == ["show", "--property=SubState", "--value"]:
+            return 0, "\n".join(substates.get(name, "dead") for name in args[3:]) + "\n"
+        if args[0] == "stop":
+            active[args[1]] = "inactive"
+            return 0, ""
+        return 0, ""
+
+    backend = backends.SystemdBackend(unit_dir, systemctl=fake_systemctl)
+    scanned = {item.key: item for item in backend.scan()}
+
+    # Socket follows Service= (not Unit=) so it resolves legacy-worker.service's ExecStart.
+    sock = scanned["systemd-unit:custom-bridge.socket"]
+    assert "Service=legacy-worker.service" in sock.command
+    assert ".agent-bridge" in sock.command
+    assert sock.hold_active is True
+
+    # Executing Type=oneshot (activating/start) must NOT be stopped by autostart hold.
+    logger_svc = scanned["systemd-unit:agent-logger.service"]
+    assert logger_svc.hold_active is False
+
+    # Pending restart backoff (activating/auto-restart) IS stopped by autostart hold.
+    dispatch_svc = scanned["systemd-unit:agent-dispatch.service"]
+    assert dispatch_svc.hold_active is True
+
+    manager = regs.Registrations(home, backend, windows=False)
+    held = manager.hold("m-substate", regs.LEGACY)["held"]
+    assert "systemd-unit:custom-bridge.socket" in held
+    assert "systemd-unit:agent-dispatch.service" in held
+    assert "systemd-unit:agent-logger.service" not in held
+    assert ["stop", "custom-bridge.socket"] in calls
+    assert ["stop", "agent-dispatch.service"] in calls
+    assert ["stop", "agent-logger.service"] not in calls
+
+
 # -- Registrations ledger -----------------------------------------------------
 
 
@@ -625,6 +694,8 @@ def test_pending_restart_systemd_service_held_stopped_and_restored(home: Path) -
         calls.append(list(args))
         if args[0] == "is-active":
             return 0, "\n".join(state.get(n, "inactive") for n in args[1:])
+        if args[:3] == ["show", "--property=SubState", "--value"]:
+            return 0, "\n".join("auto-restart" for _ in args[3:])
         if args[0] == "stop":
             state[args[1]] = "inactive"
             return 0, ""

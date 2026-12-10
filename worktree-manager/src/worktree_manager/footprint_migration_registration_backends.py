@@ -297,9 +297,10 @@ class SystemdBackend:
         if path.is_symlink():
             lines.insert(0, f"# file {os.readlink(path)}")
         if path.suffix in _ACTIVATORS:
-            target = next((value for key, value in _unit_lines(path) if key == "Unit"),
+            target_key = "Service" if path.suffix == ".socket" else "Unit"
+            target = next((value for key, value in _unit_lines(path) if key == target_key),
                           f"{path.stem}.service")
-            lines.insert(0, f"Unit={target}")
+            lines.insert(0, f"{target_key}={target}")
             if target in units and target != name:
                 lines.append(self._command(target, units))
         return "\n".join(lines)
@@ -319,26 +320,49 @@ class SystemdBackend:
             )
         return dict(zip(names, states))
 
-    @staticmethod
-    def _stop_on_hold(name: str, state: str) -> bool:
-        """Stop triggers (.timer/.socket/.path) when live, and .service only when activating.
+    def _substates(self, names: Sequence[str]) -> dict[str, str]:
+        if not names:
+            return {}
+        try:
+            code, out = self.systemctl(["show", "--property=SubState", "--value", *names])
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RegistrationError(f"systemctl --user show SubState failed: {error}") from error
+        substates = out.split()
+        if code != 0 or len(substates) != len(names):
+            raise RegistrationError(
+                f"systemctl --user show SubState returned {len(substates)} values for {len(names)} "
+                f"units (exit {code}): {out.strip()}",
+            )
+        return dict(zip(names, substates))
 
-        An already-active .service (e.g. agent-bridge or dispatch) may host live sessions;
-        its shutdown belongs to footprint_migration_services / operator drain, not autostart hold.
+    @staticmethod
+    def _stop_on_hold(name: str, state: str, substate: str = "") -> bool:
+        """Stop triggers (.timer/.socket/.path) when live, and .service only in restart backoff.
+
+        An active .service (e.g. agent-bridge) or an executing startup/oneshot .service
+        (e.g. agent-logger sync) belongs to its lifecycle owner or drain, not autostart hold.
+        Only a .service sitting in activating/auto-restart is a pending autostart trigger.
         """
         if name.endswith(".service"):
-            return state == "activating"
+            return state == "activating" and substate == "auto-restart"
         return state in _LIVE_STATES
 
     def scan(self) -> list[Registration]:
         units = self._units()
         links = self._links()
         states = self._states(list(units))
+        activating_services = [
+            name for name, state in states.items()
+            if name.endswith(".service") and state == "activating"
+        ]
+        substates = self._substates(activating_services)
         return [
             Registration(
                 SYSTEMD_UNIT, name, self._command(name, units), enabled=bool(links.get(name)),
                 running=states.get(name, "") in _LIVE_STATES,
-                hold_active=self._stop_on_hold(name, states.get(name, "")),
+                hold_active=self._stop_on_hold(
+                    name, states.get(name, ""), substates.get(name, ""),
+                ),
             )
             for name in units
         ]
