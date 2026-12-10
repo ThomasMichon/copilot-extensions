@@ -108,6 +108,7 @@ class _SessionStartMixin:
         dispatch_origin: dict[str, Any] | None = None,
         placement_anchor_dir: str | None = None,
         allow_additional_anchor: bool = False,
+        placement_guarded: bool = False,
     ) -> Session:
         """Create and start a new agent session.
 
@@ -211,7 +212,7 @@ class _SessionStartMixin:
         prepared_local_launch = None
         if target.type == "local":
             from .local_launch_preparation import prepare
-            from .placement_admission import check_placement_before_start
+            from .placement_admission import check_placement_before_start, norm_path
             from .venue_plugins import with_controller_origin
 
             check_placement_before_start(
@@ -341,6 +342,11 @@ class _SessionStartMixin:
             runtime_admission=acquisition_launch.admission if acquisition_launch is not None else None,
             background_recovery_enabled=session.background_recovery_enabled,
             placement_worktree_id=target.worktree_id if target.type == "local" else None,
+            placement_explicit_dir=(
+                norm_path(target.cwd)
+                if target.type == "local" and target.explicit_cwd and not target.worktree_id
+                else None
+            ),
             placement_anchor_dir=placement_anchor_dir if target.type == "local" else None,
             allow_additional_anchor=allow_additional_anchor,
             exclude_session_ids=(replace_session_id,) if replace_session_id else (),

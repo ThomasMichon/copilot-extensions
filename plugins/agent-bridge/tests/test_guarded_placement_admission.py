@@ -171,6 +171,7 @@ def test_head_guard_recognizes_native_acp_id_and_live_cli_sessions(
     with pytest.raises(HTTPException) as native_blocked:
         sessions_route._enforce_worktree_head_guard("wt-1", manager)
     assert native_blocked.value.status_code == 409
+    assert isinstance(native_blocked.value.detail, dict)
     assert native_blocked.value.detail["reason"] == "worktree_head_active"
 
     # 2. Ground-layer head naming a fresh live CLI session blocks create.
@@ -194,6 +195,7 @@ def test_head_guard_recognizes_native_acp_id_and_live_cli_sessions(
     with pytest.raises(HTTPException) as live_blocked:
         sessions_route._enforce_worktree_head_guard("wt-2", manager)
     assert live_blocked.value.status_code == 409
+    assert isinstance(live_blocked.value.detail, dict)
     assert live_blocked.value.detail["reason"] == "worktree_head_active"
 
     # 3. Unknown orphaned ghost head still fails open.
@@ -203,7 +205,7 @@ def test_head_guard_recognizes_native_acp_id_and_live_cli_sessions(
             active=True, occupied=True, head_session="ghost-unknown", state="active", tracked=True,
         ),
     )
-    assert sessions_route._enforce_worktree_head_guard("wt-3", manager) is None
+    sessions_route._enforce_worktree_head_guard("wt-3", manager)
 
 
 def test_atomic_placement_admission_survives_stop_failure_restart_and_releases_on_end(
@@ -536,4 +538,283 @@ def test_isolated_full_create_list_send_read_stop_resume_end_lifecycle(
         )
         assert recreated.status_code == 201
         assert recreated.json()["session_id"] != sid
+
+
+def test_starting_managed_session_and_live_cli_registration_mutually_exclude_across_connections(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Both commit orders between STARTING managed create and live CLI register are mutually exclusive."""
+    other_conn = Database(tmp_db.db_path)
+    try:
+        # Order A: managed STARTING insert reserves ownership -> CLI registration on separate DB returns 'reserved'.
+        target_a = SpawnTarget(
+            type="local", cwd=str(tmp_path), project="example", worktree_id="wt-order-a",
+            explicit_cwd=True,
+        )
+        tmp_db.create_session(
+            "managed-starting-a", "a", "example", str(tmp_path), "local", "starting", time.time(),
+            target_json=target_a.to_json(),
+            placement_worktree_id="wt-order-a",
+        )
+        cli_status = other_conn.register_live_session(
+            session_id="cli-a",
+            machine="box",
+            worktree_id="wt-order-a",
+            repo="example",
+            branch="worktree/wt-order-a",
+            cwd=str(tmp_path),
+            pid=1111,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_status == "reserved"
+
+        # Order B: CLI live registration commits first -> managed STARTING insert on separate DB raises placement_assigned.
+        target_b = SpawnTarget(
+            type="local", cwd=str(tmp_path), project="example", worktree_id="wt-order-b",
+            explicit_cwd=True,
+        )
+        cli_b = other_conn.register_live_session(
+            session_id="cli-b",
+            machine="box",
+            worktree_id="wt-order-b",
+            repo="example",
+            branch="worktree/wt-order-b",
+            cwd=str(tmp_path),
+            pid=2222,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_b == "live"
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            tmp_db.create_session(
+                "managed-starting-b", "b", "example", str(tmp_path), "local", "starting",
+                time.time(),
+                target_json=target_b.to_json(),
+                placement_worktree_id="wt-order-b",
+            )
+        assert blocked.value.code == "placement_assigned"
+    finally:
+        other_conn.close()
+
+
+def test_target_dir_only_create_cannot_bypass_existing_worktree_assignment(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-wt-dir"])
+    wt_dir = tmp_path / "wt-existing"
+    wt_dir.mkdir()
+    manager, _existing = _seed_session(
+        tmp_path, tmp_db,
+        session_id="managed-wt", native_id="native-wt", worktree_id="wt-existing",
+        cwd=wt_dir, status=SessionStatus.STOPPED,
+    )
+    dir_only_target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id=None, explicit_cwd=True,
+    )
+
+    async def exercise() -> None:
+        with pytest.raises(PlacementAdmissionError) as refused:
+            await manager.start_session(dir_only_target, agent_name="example")
+        assert refused.value.code == "placement_assigned"
+        assert refused.value.extra.get("worktree_id") == "wt-existing"
+
+    asyncio.run(exercise())
+
+
+def test_direct_anchor_with_ordinary_worktree_id_or_agentless_post_requires_break_glass(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    anchor_dir = tmp_path / "anchor-repo"
+    anchor_dir.mkdir()
+    cfg = SimpleNamespace(
+        name="example", project="example", type="local", cwd=str(anchor_dir),
+        supports_worktrees=True,
+    )
+    resolver = SimpleNamespace(agents={"example": cfg})
+    manager = SessionManager(tmp_db)
+
+    # 1. Agent-less POST targeting the registered anchor (project=None -> uses_worktree_owner=False).
+    agentless_target = SpawnTarget(type="local", cwd=str(anchor_dir))
+    with pytest.raises(PlacementAdmissionError) as agentless_refused:
+        enforce_anchor_policy(
+            StartSessionRequest(target_dir=str(anchor_dir)), agentless_target, resolver, manager,
+        )
+    assert agentless_refused.value.code == "anchor_direct_requires_break_glass"
+
+    # 2. Ordinary worktree_id with explicit_cwd pointing at the registered anchor.
+    ordinary_wt_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example", worktree_id="wt-spoof",
+        explicit_cwd=True,
+    )
+    with pytest.raises(PlacementAdmissionError) as wt_refused:
+        enforce_anchor_policy(
+            StartSessionRequest(agent="example", worktree_id="wt-spoof", target_dir=str(anchor_dir)),
+            ordinary_wt_target, resolver, manager, agent_name="example",
+        )
+    assert wt_refused.value.code == "anchor_direct_requires_break_glass"
+
+
+def test_core_v2_routes_guarded_local_worktree_and_anchor_starts_to_legacy_owner() -> None:
+    from agent_bridge.core_v2.transport_builder import supports_core_v2_target
+
+    assert supports_core_v2_target(
+        SpawnTarget(type="local", cwd="/ws", worktree_id="wt-1"),
+        extra_kwargs={"placement_guarded": True},
+        platform="linux",
+    ) is False
+    assert supports_core_v2_target(
+        SpawnTarget(type="local", cwd="/ws", explicit_cwd=True),
+        extra_kwargs={"placement_guarded": True},
+        platform="linux",
+    ) is False
+    assert supports_core_v2_target(
+        SpawnTarget(type="local", cwd="/ws"),
+        extra_kwargs={"placement_anchor_dir": "/ws"},
+        platform="linux",
+    ) is False
+    assert supports_core_v2_target(
+        SpawnTarget(type="local", cwd="/ws"),
+        extra_kwargs={"allow_additional_anchor": True},
+        platform="linux",
+    ) is False
+
+
+def test_additional_anchor_with_canonical_anchor_key_bypasses_active_head_not_pending(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-anchor-2"])
+    anchor_dir = tmp_path / "example-anchor"
+    anchor_dir.mkdir()
+    manager, _existing = _seed_session(
+        tmp_path, tmp_db,
+        session_id="anchor-1", native_id="native-anchor-1",
+        worktree_id="example@anchor", cwd=anchor_dir, status=SessionStatus.IDLE,
+    )
+    cfg = SimpleNamespace(
+        name="example", project="example", type="local", cwd=str(anchor_dir),
+        supports_worktrees=True,
+    )
+
+    class _AnchorResolver:
+        agents = {"example": cfg}
+
+        async def resolve_async(self, agent_name: str, **_kw: Any) -> SpawnTarget:
+            return SpawnTarget(type="local", cwd=str(anchor_dir), project="example")
+
+    app = FastAPI()
+    app.state.session_manager = manager
+    app.state.resolver = _AnchorResolver()
+    app.state.ready = True
+    app.include_router(sessions_route.router)
+
+    # 1. Active anchor head with canonical example@anchor + additional-anchor succeeds.
+    monkeypatch.setattr(
+        worktree_head, "resolve_head",
+        lambda _wid: HeadInfo(
+            active=True, occupied=True, head_session="native-anchor-1", state="active", tracked=True,
+        ),
+    )
+    with TestClient(app) as api:
+        ok = api.post(
+            "/api/v1/sessions",
+            json={
+                "agent": "example",
+                "worktree_id": "example@anchor",
+                "anchor_direct": True,
+                "anchor_break_glass": "additional-anchor",
+                "force_new": True,
+            },
+        )
+        assert ok.status_code == 201
+
+        # 2. Pending handoff on example@anchor still refuses even with additional-anchor.
+        monkeypatch.setattr(
+            worktree_head, "resolve_head",
+            lambda _wid: HeadInfo(active=False, occupied=True, tracked=True),
+        )
+        pending = api.post(
+            "/api/v1/sessions",
+            json={
+                "agent": "example",
+                "worktree_id": "example@anchor",
+                "anchor_direct": True,
+                "anchor_break_glass": "additional-anchor",
+                "force_new": True,
+            },
+        )
+        assert pending.status_code == 409
+        assert pending.json()["detail"]["reason"] == "worktree_head_pending"
+
+
+def test_remote_acp_rejects_anchor_break_glass_options_before_effects(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.remote_acp_sessions import has_local_launch_options
+
+    req = StartSessionRequest(
+        agent="remote-acp:peer",
+        anchor_direct=True,
+        anchor_break_glass="direct-anchor",
+    )
+    assert has_local_launch_options(req) is True
+
+    connect_called = AsyncMock(side_effect=AssertionError("remote ACP session must not open"))
+    monkeypatch.setattr("agent_bridge.remote_acp_sessions.connect_remote_session", connect_called)
+    manager = SessionManager(tmp_db)
+    app = FastAPI()
+    app.state.session_manager = manager
+    app.state.resolver = SimpleNamespace(
+        agents={},
+        remote_acp_catalog=SimpleNamespace(targets={"peer": object()}),
+    )
+    app.state.ready = True
+    app.include_router(sessions_route.router)
+
+    with TestClient(app) as api:
+        resp = api.post(
+            "/api/v1/sessions",
+            json={
+                "agent": "remote-acp:peer",
+                "anchor_direct": True,
+                "anchor_break_glass": "direct-anchor",
+            },
+        )
+    assert resp.status_code == 422
+    connect_called.assert_not_awaited()
+    assert manager.list_sessions() == []
+
+
+def test_cli_create_with_anchor_break_glass_does_not_hit_singleton_pre_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import resume_handoff_cli
+
+    called_reject: list[bool] = []
+    monkeypatch.setattr(
+        resume_handoff_cli, "reject_singleton_create",
+        lambda **_kw: called_reject.append(True),
+    )
+    forwarded: list[dict[str, Any]] = []
+
+    class _FakeClient:
+        def get_session(self, _t: str) -> None:
+            return None
+
+        def get_session_by_id(self, _t: str) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: _FakeClient())
+    monkeypatch.setattr(cli, "_caller_id_for", lambda _a: None)
+    monkeypatch.setattr(
+        cli, "_resolve_target",
+        lambda _c, _t, **kw: (forwarded.append(kw), "sid-anchor")[1],
+    )
+    monkeypatch.setattr(cli, "_connection_identity", lambda _c, _s: {"session_id": "sid-anchor"})
+    monkeypatch.setattr(cli, "_print_connection_identity", lambda _i: None)
+    cli.main(["create", "singleton-repo", "--anchor", "--break-glass", "direct-anchor"])
+    assert called_reject == []
+    assert forwarded and forwarded[0]["anchor_direct"] is True
+    assert forwarded[0]["anchor_break_glass"] == "direct-anchor"
+
 

@@ -31,7 +31,7 @@ class SessionStartClientMixin(_Base):
         from .startup_observation import current
 
         send = self._request
-        body = ()
+        body: tuple[dict[str, Any], ...] = ()
         if worktree_writer is not None:
             from .acquisition_contract import WorktreeWriterRequirement
             from .client_protocol_floor import protocol_floored_request
@@ -69,10 +69,15 @@ class SessionStartClientMixin(_Base):
                     allow_retry=False,
                 ) or {},
             )
+        if retained_recovery is not None:
+            return send(
+                "POST", f"/api/v1/sessions/{session_id}/resume", *body,
+                request_timeout=request_timeout,
+                allow_retry=False,
+            ) or {}
         return send(
             "POST", f"/api/v1/sessions/{session_id}/resume", *body,
             request_timeout=request_timeout,
-            **({"allow_retry": False} if retained_recovery is not None else {}),
         ) or {}
 
     def start_session(
@@ -182,7 +187,7 @@ class SessionStartClientMixin(_Base):
         elif creation_prompt is not None:
             raise ValueError("creation_prompt requires creation_key")
         from .protocol import TARGET_PREFERENCES_PROTOCOL_VERSION
-        from .session_preferences import SOURCE_ENV, CONTEXT_ENV, SOURCES
+        from agent_remote_driver.session_preferences import CONTEXT_ENV, SOURCE_ENV, SOURCES
 
         selected_source = preference_source if preference_source is not None else (env or {}).get(SOURCE_ENV)
         if selected_source is not None and selected_source not in SOURCES:

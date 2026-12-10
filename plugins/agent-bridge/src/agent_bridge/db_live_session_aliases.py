@@ -76,7 +76,7 @@ _REGISTER_SQL = (
     "  SELECT 1 FROM worktree_ownership wo "
     "  JOIN sessions s ON s.id = wo.session_id "
     "  WHERE wo.worktree_id = ? AND ? IS NOT NULL "
-    "    AND s.status IN ('running', 'idle')"
+    "    AND s.status IN ('created', 'starting', 'running', 'idle')"
     ") "
     "ON CONFLICT(session_id) DO UPDATE SET "
     # A heartbeat that omits metadata (only the id, while the extension's own

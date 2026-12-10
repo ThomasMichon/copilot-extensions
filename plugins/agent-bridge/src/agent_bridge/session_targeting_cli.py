@@ -793,9 +793,10 @@ def _cmd_create(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(2)
-    from .resume_handoff_cli import reject_singleton_create
+    if not anchor_direct:
+        from .resume_handoff_cli import reject_singleton_create
 
-    reject_singleton_create(client=client, target=target, match_agents=core._match_agents)
+        reject_singleton_create(client=client, target=target, match_agents=core._match_agents)
 
     try:
         session_id = core._resolve_target(

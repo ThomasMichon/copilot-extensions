@@ -469,28 +469,15 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
 # Session states considered "alive"/reusable for caller affinity. Terminal
 # states are excluded -- reusing one would hand back a no-process session.
 def _enforce_worktree_head_guard(
-    worktree_id: str, mgr: SessionManager | None = None,
+    worktree_id: str, mgr: SessionManager | None = None, *, allow_active_anchor: bool = False,
 ) -> None:
-    """Refuse a create into a worktree with an active head or pending handoff.
-
-    Derives the head from agent-worktrees. When occupied, raises
-    ``HTTPException`` 409 enumerating the three deliberate resolutions
-    (reuse / handoff / sunset); the sole take-over mechanism is
-    ``resume ... --force`` (agent-bridge-cold-resume Phase 3). Fails
-    **open**: an untracked worktree or unreadable ground layer yields
-    ``occupied=False``.
-
-    An asserted ``active`` head naming a session id is cross-checked,
-    when ``mgr`` is supplied, against agent-bridge's own live session
-    store: a pointer can go stale (a session ended or never existed
-    here, with no conclude told to the ground layer), leaving a phantom
-    "active" head blocking creation forever. Absent entirely, treat it
-    as unverifiable -- only a known session still blocks.
-    """
+    """Refuse a create into a worktree with an active head or pending handoff."""
     from ..worktree_head import resolve_head
 
     head = resolve_head(worktree_id)
     if not head.occupied:
+        return
+    if head.active and allow_active_anchor:
         return
     if head.active and head.head_session and mgr is not None:
         from ..placement_admission import known_worktree_session_ids
@@ -656,7 +643,15 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
     # agent-worktrees; fails open if unreadable. Sibling of
     # `resume_worktree`'s `live_cli_holds_worktree` liveness guard.
     if req.worktree_id and req.creation_key is None:
-        _enforce_worktree_head_guard(req.worktree_id, mgr)
+        from ..singleton_anchor import repo_name_from_anchor_key
+
+        _enforce_worktree_head_guard(
+            req.worktree_id, mgr,
+            allow_active_anchor=bool(
+                req.anchor_direct and req.anchor_break_glass == "additional-anchor"
+                and repo_name_from_anchor_key(req.worktree_id)
+            ),
+        )
 
     if agent_name:
         # Resolve agent via registry
@@ -738,6 +733,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
             caller_owner_ref=req.caller_owner_ref, model=req.model, effort=req.effort,
             parity_fault=req.parity_fault, placement_anchor_dir=placement_anchor_dir,
             allow_additional_anchor=allow_additional_anchor,
+            placement_guarded=target.type == "local" and bool(target.worktree_id or target.explicit_cwd or placement_anchor_dir),
         )
     except PlacementAdmissionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc

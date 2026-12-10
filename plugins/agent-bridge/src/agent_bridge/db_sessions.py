@@ -68,6 +68,7 @@ class _SessionsMixin:
         runtime_admission: RuntimeAdmission | None = None,
         _on_create: Callable[[sqlite3.Connection], None] | None = None,
         placement_worktree_id: str | None = None,
+        placement_explicit_dir: str | None = None,
         placement_anchor_dir: str | None = None,
         allow_additional_anchor: bool = False,
         exclude_session_ids: tuple[str, ...] = (),
@@ -88,7 +89,11 @@ class _SessionsMixin:
              now, now, acp_session_id, admission_document(runtime_admission))
         if _on_create is not None and runtime_admission is not None:
             raise ValueError("Ordinary native import cannot borrow runtime admission")
-        if placement_worktree_id is not None or placement_anchor_dir is not None:
+        if (
+            placement_worktree_id is not None
+            or placement_explicit_dir is not None
+            or placement_anchor_dir is not None
+        ):
             from .placement_admission import assert_placement_free_in_tx
 
             with self._runtime_transaction(
@@ -99,6 +104,7 @@ class _SessionsMixin:
                 assert_placement_free_in_tx(
                     conn,
                     worktree_id=placement_worktree_id,
+                    explicit_dir=placement_explicit_dir,
                     anchor_dir=placement_anchor_dir,
                     allow_additional_anchor=allow_additional_anchor,
                     require_no_anchor_custody=placement_anchor_dir is not None,
@@ -107,6 +113,12 @@ class _SessionsMixin:
                     retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
                 )
                 conn.execute(statement, parameters)
+                if placement_worktree_id is not None and not allow_additional_anchor:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO worktree_ownership "
+                        "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                        (placement_worktree_id, session_id, now, now),
+                    )
                 if _on_create is not None:
                     _on_create(conn)
             return

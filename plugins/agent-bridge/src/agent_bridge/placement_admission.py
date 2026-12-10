@@ -108,7 +108,7 @@ def _anchor_session_ids(
     managed: list[tuple[str, str]] = []
     for row in conn.execute(
         "SELECT id, status, target_dir, json_extract(target_json, '$.worktree_id') AS wid "
-        "FROM sessions WHERE status != 'ended' AND target_type = 'local'",
+        "FROM sessions WHERE status != 'ended' AND successor_id IS NULL AND target_type = 'local'",
     ).fetchall():
         sid = row["id"]
         if sid in exclude:
@@ -135,6 +135,7 @@ def assert_placement_free_in_tx(
     conn: sqlite3.Connection,
     *,
     worktree_id: str | None = None,
+    explicit_dir: str | None = None,
     anchor_dir: str | None = None,
     allow_additional_anchor: bool = False,
     require_no_anchor_custody: bool = False,
@@ -177,7 +178,7 @@ def assert_placement_free_in_tx(
     if worktree_id:
         for row in conn.execute(
             "SELECT id, status FROM sessions "
-            "WHERE status != 'ended' AND target_type = 'local' "
+            "WHERE status != 'ended' AND successor_id IS NULL AND target_type = 'local' "
             "AND json_extract(target_json, '$.worktree_id') = ?",
             (worktree_id,),
         ).fetchall():
@@ -191,7 +192,9 @@ def assert_placement_free_in_tx(
                     existing_status=row["status"],
                 )
         for row in conn.execute(
-            "SELECT session_id FROM worktree_ownership WHERE worktree_id = ?",
+            "SELECT wo.session_id FROM worktree_ownership wo "
+            "JOIN sessions s ON s.id = wo.session_id "
+            "WHERE wo.worktree_id = ? AND s.status != 'ended' AND s.successor_id IS NULL",
             (worktree_id,),
         ).fetchall():
             if row["session_id"] not in exclude:
@@ -214,6 +217,39 @@ def assert_placement_free_in_tx(
                     f"Workspace {worktree_id} has a live session ({row['session_id']}); "
                     "attach/resume it or end it before creating another",
                     worktree_id=worktree_id,
+                    existing_session_id=row["session_id"],
+                )
+
+    if explicit_dir and not worktree_id and not anchor_dir:
+        for row in conn.execute(
+            "SELECT id, status, target_dir, json_extract(target_json, '$.worktree_id') AS wid "
+            "FROM sessions WHERE status != 'ended' AND successor_id IS NULL "
+            "AND target_type = 'local' AND target_dir IS NOT NULL "
+            "AND json_extract(target_json, '$.worktree_id') IS NOT NULL",
+        ).fetchall():
+            if row["id"] not in exclude and norm_path(row["target_dir"]) == explicit_dir:
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Directory {explicit_dir} belongs to assigned workspace {row['wid']} "
+                    f"({row['id']}); resume it or explicitly end it before creating another",
+                    worktree_id=row["wid"],
+                    existing_session_id=row["id"],
+                    existing_status=row["status"],
+                )
+        for row in conn.execute(
+            "SELECT session_id, worktree_id, cwd, status, updated_at "
+            "FROM live_sessions WHERE cwd IS NOT NULL AND worktree_id IS NOT NULL",
+        ).fetchall():
+            if (
+                row["session_id"] not in exclude
+                and norm_path(row["cwd"]) == explicit_dir
+                and live_session_is_fresh(dict(row), ts, LIVE_SESSION_STALE_SECONDS)
+            ):
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Directory {explicit_dir} has a live session ({row['session_id']}) "
+                    f"for workspace {row['worktree_id']}; attach/resume or end it first",
+                    worktree_id=row["worktree_id"],
                     existing_session_id=row["session_id"],
                 )
 
@@ -257,14 +293,24 @@ def check_placement_before_start(
     if target.type != "local":
         return
     worktree_id = target.worktree_id
-    if not worktree_id and not placement_anchor_dir:
+    explicit_dir = (
+        norm_path(target.cwd)
+        if target.explicit_cwd and not worktree_id and not placement_anchor_dir
+        else None
+    )
+    if not worktree_id and not explicit_dir and not placement_anchor_dir:
         return
     exclude = {sid for sid in exclude_session_ids if sid}
-    if not allow_additional_anchor and worktree_id:
+    if not allow_additional_anchor:
         for existing in manager._sessions.values():
-            if existing.session_id in exclude or existing.status.value == "ended":
+            if (
+                existing.session_id in exclude
+                or existing.status.value == "ended"
+                or getattr(existing, "successor_id", None) is not None
+                or existing.target.type != "local"
+            ):
                 continue
-            if existing.target.type == "local" and existing.target.worktree_id == worktree_id:
+            if worktree_id and existing.target.worktree_id == worktree_id:
                 raise PlacementAdmissionError(
                     "placement_assigned",
                     f"Workspace {worktree_id} already has an assigned bridge "
@@ -273,11 +319,26 @@ def check_placement_before_start(
                     existing_session_id=existing.session_id,
                     existing_status=existing.status.value,
                 )
+            if (
+                explicit_dir
+                and existing.target.worktree_id
+                and norm_path(existing.target.cwd) == explicit_dir
+            ):
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Directory {explicit_dir} belongs to assigned workspace "
+                    f"{existing.target.worktree_id} ({existing.session_id}); "
+                    "resume it or explicitly end it before creating another",
+                    worktree_id=existing.target.worktree_id,
+                    existing_session_id=existing.session_id,
+                    existing_status=existing.status.value,
+                )
     with manager.db._write_lock:
         conn = manager.db._get_conn()
         assert_placement_free_in_tx(
             conn,
             worktree_id=worktree_id,
+            explicit_dir=explicit_dir,
             anchor_dir=placement_anchor_dir,
             allow_additional_anchor=allow_additional_anchor,
             require_no_anchor_custody=placement_anchor_dir is not None,
@@ -344,7 +405,7 @@ def enforce_anchor_policy(
     supports_worktrees = getattr(matched_cfg, "supports_worktrees", None) is True
     explicit_anchor_key = repo_name_from_anchor_key(target.worktree_id or "") is not None
     is_worktree_capable_anchor = bool(
-        supports_worktrees and (anchor_direct or explicit_anchor_key or (target.explicit_cwd and not target.worktree_id))
+        supports_worktrees and (anchor_direct or explicit_anchor_key or not target.uses_worktree_owner)
     )
 
     if is_worktree_capable_anchor and not anchor_direct:

@@ -460,6 +460,7 @@ class _SessionHandoffMixin:
                 mcp_servers=[dict(server) for server in session.mcp_servers],
                 model=session.model_override,
                 effort=session.effort_override,
+                **({"replace_session_id": session_id} if "replace_session_id" not in start_options else {}),
                 **start_options,
             )
         if successor.status != SessionStatus.IDLE:
