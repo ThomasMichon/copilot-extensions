@@ -1,0 +1,9 @@
+{
+  "comment": "Add negotiated exact local managed end provider and opt-in --bridge end CLI selector",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
