@@ -584,9 +584,15 @@ async def ingest_live_events(
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
+    from ..live_turn_state import (
+        apply_live_turn_state,
+        apply_replayed_turn_state,
+        snapshot_seen_ids,
+    )
+
+    already_seen = snapshot_seen_ids(store, session_id) if not replay else frozenset()
     ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
     record_consumption(db, session_id, raw)
-    from ..live_turn_state import apply_live_turn_state, apply_replayed_turn_state
 
     if replay:  # an older history, replayed: never overwrites live state or latest_progress
         apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
@@ -594,7 +600,9 @@ async def ingest_live_events(
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     from ..status_producers import represented
     represented(db, session_id, raw)
-    apply_live_turn_state(db, store, session_id, raw, now=time.time())
+    apply_live_turn_state(
+        db, store, session_id, raw, now=time.time(), already_seen=already_seen
+    )
     log = store.get(session_id)
     beat = progress_from_events(
         raw, _parse_progress(registration.get("latest_progress")), ts=time.time(),

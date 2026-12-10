@@ -74,12 +74,32 @@ def derive_turn_state(
     return state, saw_activity
 
 
-def saw_turn_end(raw_events: list[dict[str, Any]]) -> bool:
-    """True when any non-subagent event in *raw_events* ended a model turn."""
-    return any(
-        not is_subagent_event(event) and event.get("type") == _TURN_END_TYPE
-        for event in raw_events
-    )
+def snapshot_seen_ids(store: Any, session_id: str) -> frozenset[str]:
+    """Snapshot already-ingested SDK event IDs for *session_id* before ingest."""
+    seen_map = getattr(store, "_seen_ids", None)
+    if not isinstance(seen_map, dict):
+        return frozenset()
+    lock = getattr(store, "_lock", None)
+    if lock is not None:
+        with lock:
+            return frozenset(seen_map.get(session_id) or ())
+    return frozenset(seen_map.get(session_id) or ())
+
+
+def saw_turn_end(
+    raw_events: list[dict[str, Any]],
+    *,
+    already_seen: frozenset[str] = frozenset(),
+) -> bool:
+    """True when any newly observed non-subagent event in *raw_events* ended a model turn."""
+    for event in raw_events:
+        if is_subagent_event(event) or event.get("type") != _TURN_END_TYPE:
+            continue
+        eid = event.get("id")
+        if isinstance(eid, str) and eid and eid in already_seen:
+            continue
+        return True
+    return False
 
 
 def last_turn_end_timestamp(raw_events: list[dict[str, Any]]) -> float | None:
@@ -160,11 +180,12 @@ def apply_live_turn_state(
     raw: list[dict[str, Any]],
     *,
     now: float,
+    already_seen: frozenset[str] = frozenset(),
 ) -> None:
     """Fold a live event batch into ``turn_state``, ``last_activity_at``, and ``last_turn_completed_at``."""
     prior = (db.get_live_session(session_id) or {}).get("turn_state")
     new_state, saw_activity = derive_turn_state(raw, prior_state=prior)
-    turn_ended = saw_turn_end(raw)
+    turn_ended = saw_turn_end(raw, already_seen=already_seen)
     log = store.get(session_id)
     if (
         new_state == "idle"
@@ -173,7 +194,6 @@ def apply_live_turn_state(
     ):
         new_state = "running"
         saw_activity = True
-        turn_ended = False
     if new_state != prior or saw_activity or turn_ended:
         db.update_live_turn_state(
             session_id,

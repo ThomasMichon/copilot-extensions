@@ -83,7 +83,7 @@ def test_replay_initializes_unset_turn_state_and_transient_backfill_retries(tmp_
         repo="r", branch="b", pid=202, role=None, now=t0,
     )
 
-    # Simulate transient refusal (session_stale) then recovery on next heartbeat.
+    # Simulate actual transient refusal ("stale") then recovery on next heartbeat.
     class _TransientDb:
         def __init__(self) -> None:
             self.calls = 0
@@ -92,7 +92,7 @@ def test_replay_initializes_unset_turn_state_and_transient_backfill_retries(tmp_
         def enqueue_live_message_if_fresh(self, sid: str, **kw: Any) -> tuple[int | None, str | None]:
             self.calls += 1
             if self.calls == 1:
-                return None, "session_stale"
+                return None, "stale"
             self.enqueued.append((sid, str(kw["kind"])))
             return 1, None
 
@@ -279,3 +279,102 @@ def test_schema_v52_includes_live_sessions_last_turn_completed_at(tmp_path: Path
         assert row is not None and int(row[0]) == SCHEMA_VERSION
     finally:
         db.close()
+
+
+def test_duplicate_turn_end_does_not_advance_and_open_tool_preserves_completion(
+    tmp_db: Database,
+) -> None:
+    client, store, bf = _client(tmp_db)
+    now = bf.started_at + 1.0
+    tmp_db.register_live_session(
+        "sess-dup", machine="m", cwd="/w", worktree_id="wt-dup",
+        repo="r", branch="b", pid=501, role=None, now=now,
+    )
+    # Open root tool + root turn_end keeps turn_state running AND records completion time.
+    r1 = client.post(
+        "/api/v1/live-sessions/sess-dup/events",
+        json={
+            "events": [
+                {"type": "tool.execution_start", "id": "ts-open", "data": {"toolCallId": "tc-open", "toolName": "bash"}},
+                {"type": "assistant.turn_end", "id": "te-open", "data": {}},
+            ]
+        },
+    )
+    assert r1.status_code == 200
+    info1 = client.get("/api/v1/live-sessions/sess-dup").json()
+    assert info1["turn_state"] == "running"
+    completed1 = info1["last_turn_completed_at"]
+    assert isinstance(completed1, float)
+
+    # Close tool and complete another turn, then repost the exact same turn_end ID.
+    r2 = client.post(
+        "/api/v1/live-sessions/sess-dup/events",
+        json={
+            "events": [
+                {"type": "tool.execution_complete", "id": "tc-done", "data": {"toolCallId": "tc-open", "success": True}},
+                {"type": "assistant.turn_end", "id": "te-final", "data": {}},
+            ]
+        },
+    )
+    assert r2.status_code == 200
+    info2 = client.get("/api/v1/live-sessions/sess-dup").json()
+    assert info2["turn_state"] == "idle"
+    completed2 = info2["last_turn_completed_at"]
+    assert isinstance(completed2, float) and completed2 >= completed1
+
+    time.sleep(0.02)
+    r_dup = client.post(
+        "/api/v1/live-sessions/sess-dup/events",
+        json={"events": [{"type": "assistant.turn_end", "id": "te-final", "data": {}}]},
+    )
+    assert r_dup.status_code == 200
+    assert r_dup.json()["ingested"] == 0
+    info3 = client.get("/api/v1/live-sessions/sess-dup").json()
+    assert info3["last_turn_completed_at"] == completed2
+
+    # Batches held while backfill is pending still record state and completion time.
+    t0 = bf.started_at - 20.0
+    tmp_db.register_live_session(
+        "sess-held", machine="m", cwd="/w", worktree_id="wt-held",
+        repo="r", branch="b", pid=502, role=None, now=t0,
+    )
+    reg_held = tmp_db.get_live_session("sess-held")
+    assert reg_held is not None
+    assert bf.maybe_start(tmp_db, store, reg_held, now=time.time())
+    r_held = client.post(
+        "/api/v1/live-sessions/sess-held/events",
+        json={"events": [{"type": "assistant.turn_end", "id": "te-held", "data": {}}]},
+    )
+    assert r_held.status_code == 200
+    assert r_held.json()["ingested"] == 0
+    info_held = client.get("/api/v1/live-sessions/sess-held").json()
+    assert info_held["turn_state"] == "idle"
+    assert isinstance(info_held["last_turn_completed_at"], float)
+
+
+def test_same_process_session_id_rollover_preserves_last_turn_completed_at(
+    tmp_db: Database,
+) -> None:
+    now = time.time()
+    pstart = now - 30.0
+    assert tmp_db.create_cli_mode_reservation("wt-roll", now=now) is not None
+    assert (
+        tmp_db.register_live_session(
+            "sess-old", machine="m", cwd="/w", worktree_id="wt-roll",
+            repo="r", branch="b", pid=601, role=None, now=now, process_started_at=pstart,
+        )
+        == "live"
+    )
+    tmp_db.update_live_turn_state(
+        "sess-old", turn_state="idle", last_activity_at=now - 5.0, last_turn_completed_at=now - 5.0,
+    )
+    assert (
+        tmp_db.register_live_session(
+            "sess-new", machine="m", cwd="/w", worktree_id="wt-roll",
+            repo="r", branch="b", pid=601, role=None, now=now + 1.0, process_started_at=pstart,
+        )
+        == "live"
+    )
+    row = tmp_db.get_live_session("sess-new")
+    assert row is not None
+    assert row["last_turn_completed_at"] == now - 5.0
