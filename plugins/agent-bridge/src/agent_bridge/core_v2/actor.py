@@ -350,8 +350,10 @@ class SessionActor:
                     await reconcile.connected.close()
                 if not self._closing and reconcile.registration is not None:
                     try:
-                        await self._transport.stop_host(reconcile.registration)
+                        stopped = await self._transport.stop_host(reconcile.registration)
                     except TransportUnavailableError:
+                        stopped = False
+                    if not stopped:
                         self._registration = reconcile.registration
                         self._launch_id = reconcile.registration.launch_id
                         self._confirmed_stopped = False
@@ -397,10 +399,13 @@ class SessionActor:
             if self._closing or self._stopping or self._stop_generation != admitted_gen:
                 if not self._closing:
                     try:
-                        await self._transport.stop_host(reg)
+                        stopped = await self._transport.stop_host(reg)
                     except TransportUnavailableError:
+                        stopped = False
+                    if not stopped:
                         self._registration = reg
                         self._launch_id = reg.launch_id
+                        self._confirmed_stopped = False
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during launch")
             self._launch_id = reg.launch_id
             self._registration = reg
@@ -414,10 +419,13 @@ class SessionActor:
                     await attached.connected.close()
                 if not self._closing:
                     try:
-                        await self._transport.stop_host(reg)
+                        stopped = await self._transport.stop_host(reg)
                     except TransportUnavailableError:
+                        stopped = False
+                    if not stopped:
                         self._registration = reg
                         self._launch_id = reg.launch_id
+                        self._confirmed_stopped = False
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during attach")
             if attached.outcome is not ReconcileOutcome.RECONNECTED or attached.connected is None:
                 reason = attached.reason or attached.outcome.value
@@ -650,9 +658,14 @@ class SessionActor:
                 preferred_launch_id=self._launch_id,
             )
         if reg is not None:
-            # Propagate TransportUnavailableError without clearing _registration/_launch_id
-            # so callers can retry termination once the transport recovers.
-            await self._transport.stop_host(reg)
+            # Retain Host identity and raise TransportUnavailableError if stop_host() fails
+            # or returns False so callers can retry termination once the Host can be stopped.
+            stopped = await self._transport.stop_host(reg)
+            if not stopped:
+                self._registration = reg
+                self._launch_id = reg.launch_id
+                self._confirmed_stopped = False
+                raise TransportUnavailableError(f"SessionHost stop was not confirmed for launch {reg.launch_id}")
         self._registration = None
         self._launch_id = None
         self._last_error = None

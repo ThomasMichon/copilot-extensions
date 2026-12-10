@@ -1306,3 +1306,46 @@ def test_stale_pending_stop_retry_does_not_trip_stopping_during_replacement_atta
         await engine2.shutdown()
 
     asyncio.run(_run())
+
+
+def test_stop_retains_host_identity_when_stop_host_returns_false(tmp_path: Path) -> None:
+    @dataclass
+    class _FalseOnceStopTransport(_FakeVenueTransport):
+        return_false_stops: int = 1
+
+        async def stop_host(self, reg: HostRegistration) -> bool:
+            if self.return_false_stops > 0:
+                self.return_false_stops -= 1
+                return False
+            return await super().stop_host(reg)
+
+    async def _run() -> None:
+        transport = _FalseOnceStopTransport()
+
+        async def fake_attach(*_: Any) -> _FakeDriver:
+            return _FakeDriver()
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor = engine.register_session(session_id="sess-false-stop", transport=transport, secret_hex=_SECRET_A)
+        snap = await actor.ensure()
+        assert snap.launch_id is not None
+
+        # First keyed stop returns False -> identity retained and operation fails so retry can terminate.
+        with pytest.raises(RuntimeError, match="not confirmed"):
+            await actor.stop(dedup_key="stop-false")
+        assert actor.snapshot().launch_id == snap.launch_id
+        assert len(transport.registrations) == 1
+
+        # Explicit keyed retry completes termination cleanly.
+        stopped = await actor.stop(dedup_key="stop-false", retry_failed=True)
+        assert stopped.state is SessionState.STOPPED
+        assert stopped.launch_id is None
+        assert transport.stops == 1
+        assert transport.registrations == []
+        await engine.shutdown()
+
+    asyncio.run(_run())
