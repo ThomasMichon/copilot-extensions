@@ -96,6 +96,12 @@ class GitHubReadyBackend:
                 return subprocess.CompletedProcess(args, 1, "", "connection reset")
             if self.fault == "malformed":
                 return subprocess.CompletedProcess(args, 0, "not-json", "")
+            if self.fault == "list-data":
+                return subprocess.CompletedProcess(args, 0, json.dumps({"data": [1]}), "")
+            if self.fault == "list-mutation":
+                return subprocess.CompletedProcess(
+                    args, 0, json.dumps({"data": {"markPullRequestReadyForReview": [1]}}), "",
+                )
             if self.fault != "still-draft":
                 self.pull["isDraft"] = False
             mutated = dict(self.pull)
@@ -109,9 +115,13 @@ class GitHubReadyBackend:
             )
 
         if "pullRequest(number:$number)" in query:
+            if not self.mutations and self.fault == "preflight-list-data":
+                return subprocess.CompletedProcess(args, 0, json.dumps({"data": [1]}), "")
             if self.mutations:
                 if self.fault == "readback-error":
                     return subprocess.CompletedProcess(args, 1, "", "readback transport failure")
+                if self.fault == "readback-list-data":
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"data": [1]}), "")
                 if self.fault == "readback-merged":
                     self.pull["state"] = "MERGED"
                 if self.fault == "readback-wrong-id":
@@ -241,8 +251,11 @@ def test_github_ready_refuses_mismatched_repository_slug(
     ("timeout", "unknown"),
     ("transport", "unknown"),
     ("malformed", "unknown"),
+    ("list-data", "unknown"),
+    ("list-mutation", "unknown"),
     ("wrong-id", "unknown"),
     ("readback-error", "unknown"),
+    ("readback-list-data", "unknown"),
     ("readback-merged", "unknown"),
     ("readback-wrong-id", "unknown"),
 ])
@@ -258,6 +271,20 @@ def test_github_ready_classifies_rejection_vs_unknown_without_replay(
     assert result["actions"]["draft"]["status"] == expected_status
     assert result["error"]
     assert backend.mutations == [PR_ID]
+
+
+def test_github_ready_preflight_list_data_returns_not_attempted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    backend = GitHubReadyBackend(is_draft=True)
+    backend.fault = "preflight-list-data"
+    _configure(monkeypatch, tmp_path, backend)
+
+    result = github_readiness.ready(_github_provider(), REPO, 7, token="gh-fixture-token")
+    assert result["ok"] is False
+    assert result["actions"]["draft"]["status"] == "not-attempted"
+    assert result["error"]
+    assert not backend.mutations
 
 
 def test_github_ready_normalizes_ghes_and_api_github_endpoints(

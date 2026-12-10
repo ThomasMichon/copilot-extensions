@@ -148,7 +148,8 @@ def ready(
                 int_fields={"number": number},
                 runner=runner,
             )
-            repository = (payload.get("data") or {}).get("repository")
+            data = payload.get("data")
+            repository = data.get("repository") if isinstance(data, dict) else None
             if not isinstance(repository, dict):
                 raise ProviderError("GitHub readiness repository evidence is unavailable")
             slug = repository.get("nameWithOwner")
@@ -173,7 +174,9 @@ def ready(
             runner=runner,
             mutation_field="markPullRequestReadyForReview",
         )
-        mutated = ((payload.get("data") or {}).get("markPullRequestReadyForReview") or {}).get("pullRequest")
+        data = payload.get("data")
+        mutation_obj = data.get("markPullRequestReadyForReview") if isinstance(data, dict) else None
+        mutated = mutation_obj.get("pullRequest") if isinstance(mutation_obj, dict) else None
         _validate_pull(mutated, number=number, expected_id=pr_id)
         after = read_pull(expected_id=pr_id)
         if after["isDraft"]:
