@@ -564,8 +564,13 @@ def test_rollback_partial_shim_removal_failure_reinstates_or_holds_maintenance(
     assert run(migration.apply, home_a, steps_a)["outcome"] == "applied"
 
     reinstated: list[Path] = []
+
+    def _reinstate(h: Path, **_kw: object) -> dict[str, str]:
+        reinstated.append(h)
+        return {"status": "installed"}
+
     monkeypatch.setattr(shims, "remove", lambda _h: (_ for _ in ()).throw(OSError("partial remove")))
-    monkeypatch.setattr(shims, "install", lambda h, **_kw: (reinstated.append(h), {"status": "installed"})[1])
+    monkeypatch.setattr(shims, "install", _reinstate)
     res_a = run(migration.rollback, home_a, FakeSteps(home_a))
     assert res_a["outcome"] == "failed"
     assert reinstated == [home_a]
