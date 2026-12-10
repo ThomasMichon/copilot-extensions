@@ -162,5 +162,10 @@ def resolve_launch_pref_flags(
             continue
         if _flag_already_present(combined, flag):
             continue
+        if flag == "--fusion-tier":
+            _, effective_model = session_model_state._flag_value(combined, "--model")
+            if not session_model_state._is_fusion_model(effective_model):
+                continue
         flags.extend([flag, value])
+        combined.extend([flag, value])
     return flags
