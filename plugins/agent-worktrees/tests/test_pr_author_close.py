@@ -269,7 +269,8 @@ def test_gitea_close_and_readback_recovery(tmp_path: Path) -> None:
             writes.append("close")
             assert payload == {"state": "closed"}
             pr_state["state"] = "closed"
-            return 200, json.dumps({"state": "closed", "html_url": f"{GT_BASE}/{GT_REPO}/pulls/12"})
+            # Gitea returns HTTP 201 Created on successful PR PATCH.
+            return 201, json.dumps({"state": "closed", "html_url": f"{GT_BASE}/{GT_REPO}/pulls/12"})
         raise AssertionError(f"unexpected curl: {method} {url}")
 
     first = pr_close_exec.close_gitea(
@@ -588,5 +589,50 @@ def test_cli_cmd_close_rejects_explicit_empty_comment_file(
     assert payload["ok"] is False
     assert payload["actions"] == {"comment": {"status": "not-attempted"}, "close": {"status": "not-attempted"}}
     assert "comment-file" in payload["error"]
+
+
+def test_gitea_default_curl_uses_payload_stdin_and_accepts_201(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = gitea_mod.GiteaProvider()
+    pr_state = {"state": "open"}
+    curl_calls: list[tuple[str, bool]] = []
+
+    def fake_provider_curl(
+        method: str, url: str, token: str, *, payload: Any = None, payload_stdin: bool = False,
+    ) -> tuple[int, str]:
+        _ = token
+        curl_calls.append((method, payload_stdin))
+        if method == "GET" and url.endswith("/api/v1/user"):
+            return 200, json.dumps({"login": "author-bot"})
+        if method == "GET" and "/pulls/15" in url:
+            return 200, json.dumps({
+                "number": 15, "state": pr_state["state"], "merged": False,
+                "html_url": f"{GT_BASE}/{GT_REPO}/pulls/15",
+                "base": {"repo": {"id": 44, "full_name": GT_REPO}},
+                "head": {"sha": HEAD_SHA},
+            })
+        if method == "POST" and "/comments" in url:
+            assert payload_stdin is True
+            assert isinstance(payload, dict) and payload.get("body")
+            return 201, json.dumps({"id": 612, "html_url": f"{GT_BASE}/{GT_REPO}/pulls/15#issuecomment-612"})
+        if method == "PATCH" and "/pulls/15" in url:
+            assert payload_stdin is True
+            pr_state["state"] = "closed"
+            return 201, json.dumps({"state": "closed", "html_url": f"{GT_BASE}/{GT_REPO}/pulls/15"})
+        raise AssertionError(f"unexpected curl: {method} {url}")
+
+    monkeypatch.setattr(provider, "_curl", fake_provider_curl)
+    res = pr_close_exec.close_gitea(
+        provider, GT_REPO, 15, expected_head=HEAD_SHA, operation_id="op-gt-stdin-201",
+        comment="Large UTF-8 comment " + ("é" * 200),
+        api_base=GT_BASE, token="tok", state_dir=tmp_path,
+    )
+    assert res["ok"] is True
+    assert res["actions"] == {"comment": {"status": "confirmed"}, "close": {"status": "confirmed"}}
+    assert ("POST", True) in curl_calls
+    assert ("PATCH", True) in curl_calls
+    assert ("GET", False) in curl_calls
+
 
 

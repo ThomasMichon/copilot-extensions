@@ -220,7 +220,9 @@ class _GiteaCloseAdapter:
         if self.curl_runner is not None:
             status, body = self.curl_runner(method, url, self.token, payload)
         else:
-            status, body = self.provider._curl(method, url, self.token, payload=payload)
+            status, body = self.provider._curl(
+                method, url, self.token, payload=payload, payload_stdin=payload is not None,
+            )
         parsed = _parse_json(body)
         detail = ""
         if isinstance(parsed, dict) and parsed.get("message"):
@@ -286,7 +288,7 @@ class _GiteaCloseAdapter:
         )
         if status in _GITHUB_GITEA_REJECTIONS:
             raise CloseWriteRejected(f"Gitea rejected PR close (HTTP {status}): {detail}")
-        if status != 200 or not isinstance(updated, dict):
+        if status not in (200, 201) or not isinstance(updated, dict):
             raise RemediationError(f"Gitea PR close returned HTTP {status}: {detail}")
         return {"state": str(updated.get("state") or "").lower(), "url": str(updated.get("html_url") or "")}
 
