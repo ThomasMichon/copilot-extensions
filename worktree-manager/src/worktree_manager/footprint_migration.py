@@ -114,7 +114,9 @@ class Context:
         suite = os.path.normcase(str(self.suite))
         return [root for root in roots if os.path.normcase(str(root)) != suite]
 
-    def census_options(self, *, incoming: bool = False) -> dict[str, Any]:
+    def census_options(
+        self, *, incoming: bool = False, include_leases: bool = True,
+    ) -> dict[str, Any]:
         roots = self.census_roots(incoming=incoming)
         return {
             "protected": [self.home / f".{app}" for app in states.SSH_CARRIERS],
@@ -126,7 +128,7 @@ class Context:
             "writers": services.state_writers(roots),
             "hosted": services.hosted_session,
             "waiting": self.fence_waiters,
-            "leased": None if incoming else self.writer_leases,
+            "leased": self.writer_leases if include_leases else None,
         }
 
     def writer_leases(self) -> set[tuple[int, str]]:
@@ -330,7 +332,8 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
             "processes": [_process_record(process) for process in found.hosting],
         })
     incoming_found = processes.census(
-        context.census_roots(incoming=True), **context.census_options(incoming=True),
+        context.census_roots(incoming=True),
+        **context.census_options(incoming=True, include_leases=False),
     )
     incoming_blockers, incoming_refusal = services.incoming_writer_blockers(incoming_found.holders)
     if incoming_refusal is not None:

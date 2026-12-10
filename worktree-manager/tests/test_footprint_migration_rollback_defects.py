@@ -408,4 +408,44 @@ def test_e12_rollback_plan_refuses_when_incoming_service_is_already_running(home
                for h in incoming_refusals[0]["holders"])
 
 
+def test_unswitch_compensation_drain_retains_writer_leases(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incoming plan census skips unscoped leases, but unswitch() drain retains them."""
+    from worktree_manager import footprint_follow as follow
+
+    dispatch_profile(home)
+    leased_pid = 88421
+    leased_proc = ProcessInfo(
+        pid=leased_pid, parent=1,
+        exe=r"C:\Python312\python.exe",
+        cmdline='python.exe -c "shared_writer()"',
+    )
+    write(follow.writers_folder(home) / f"{leased_pid}.-", "{}\n")
+    monkeypatch.setattr(follow, "_alive", lambda pid: pid == leased_pid)
+
+    world = World(home)
+    world.running["leased-writer"] = leased_proc
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+
+    # 1. Plan's incoming census disables unscoped leases so an outgoing shared-interpreter
+    #    lease is not misreported as an incoming-writers-running blocker.
+    planned = run(migration.plan, home, steps, enumerator=world.enumerate)
+    assert not [r for r in planned["refusals"] if r["reason"] == "incoming-writers-running"]
+
+    # 2. unswitch() compensation drain retains writer leases, blocking launcher restoration
+    #    while a shared-interpreter writer attributed only by its lease is still alive.
+    context = migration.Context(
+        home=home, direction=migration.FORWARD, state=states.build_map(home),
+        migration_id="20261210T090000Z-lease111", enumerator=world.enumerate,
+        drain_timeout=0.05, drain_interval=0.01,
+    )
+    steps.activated = True
+    with pytest.raises(receivers.StepFailed) as exc_info:
+        steps.unswitch(context)
+    assert str(leased_pid) in str(exc_info.value)
+
+
+
 
