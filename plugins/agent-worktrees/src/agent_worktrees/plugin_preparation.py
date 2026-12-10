@@ -9,9 +9,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
+from typing import Any, cast
 
 from dropin_registry import ScanAuthority
 from plugin_activation import (
+    PluginDeclarations,
     activation_custody, activation_preservation_pending,
     current_declarations, declared_payload_roots, validate_identity,
 )
@@ -38,9 +40,10 @@ def _digest(value: object) -> str:
     ).encode("utf-8")).hexdigest()
 
 
-def _native_source(descriptor: dict, base: Path):
-    normalized = context.normalize_source(descriptor, base)
-    native = context.normalize_source({
+def _native_source(descriptor: dict[str, Any], base: Path) -> Any:
+    ctx = cast(Any, context)
+    normalized = ctx.normalize_source(descriptor, base)
+    native = ctx.normalize_source({
         key: value for key, value in descriptor.items() if key not in {"kind", "canonical"}
     }, base)
     if normalized != native:
@@ -48,7 +51,7 @@ def _native_source(descriptor: dict, base: Path):
     return native
 
 
-def _source_options(descriptor: dict, base: Path, kind: str) -> dict:
+def _source_options(descriptor: dict[str, Any], base: Path, kind: str) -> dict[str, Any]:
     for key in ("sha", "path"):
         if key in descriptor and (not isinstance(descriptor[key], str) or not descriptor[key].strip()):
             raise PreparationError("Marketplace acquisition selectors must be non-empty strings.")
@@ -87,7 +90,7 @@ def _resolve_copilot_root(home: Path | None) -> tuple[Path, Path]:
 
 def _selection(
     project: Path, home: Path, copilot_root: Path, include_tool_profile: bool,
-):
+) -> tuple[PluginDeclarations, dict[str, Any], frozenset[str]]:
     declared = current_declarations(home=home, copilot_home=copilot_root, project_root=project)
     if declared.authority is ScanAuthority.INDETERMINATE:
         raise PreparationError("Plugin declarations are incomplete or invalid.")
@@ -120,7 +123,7 @@ def _selection(
                 != {key: value for key, value in previous_definition.items() if key != "source"}
             ):
                 raise PreparationError("Tool profile conflicts with a declared marketplace source.")
-            context._get_declarations(name, copilot_root, project)
+            cast(Any, context)._get_declarations(name, copilot_root, project)
         marketplaces[name] = definition
         bases[name] = project
     settings = RepoPluginSettings(enabled=enabled, marketplaces=marketplaces)
@@ -134,13 +137,13 @@ def _selection(
     ), binding, isolated
 
 
-def _prepared_home(copilot_root: Path, source: str, definition: dict) -> Path:
+def _prepared_home(copilot_root: Path, source: str, definition: dict[str, Any]) -> Path:
     root = _installation_home(copilot_root / "prepared-payloads", source, definition)
     profile._safe_path(copilot_root.resolve(), root)
     return root
 
 
-def _prepared_root(native_home: Path, source: str, definition: dict) -> Path | None:
+def _prepared_root(native_home: Path, source: str, definition: dict[str, Any]) -> Path | None:
     name, marketplace = split_source(source)
     root = native_home / "installed-plugins" / marketplace / name
     profile._safe_path(native_home, root)
@@ -171,8 +174,9 @@ def _prepared_root(native_home: Path, source: str, definition: dict) -> Path | N
 
 def observe(
     project: Path, *, home: Path | None = None, include_tool_profile: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Availability is source-qualified; no acquisition or self-provisioning."""
+    ctx = cast(Any, context)
     resolved_home, copilot_root = _resolve_copilot_root(home)
     project = project.resolve(strict=True)
     if not project.is_dir():
@@ -194,7 +198,7 @@ def observe(
         ).settings.marketplaces
         if include_tool_profile else declared.settings.marketplaces
     )
-    rows = []
+    rows: list[dict[str, Any]] = []
     for source in sources:
         validate_identity(source)
         name, marketplace = split_source(source)
@@ -202,7 +206,7 @@ def observe(
         descriptor = definition.get("source") if isinstance(definition, dict) else None
         if not isinstance(descriptor, dict):
             raise PreparationError("Every enabled plugin requires a declared marketplace source.")
-        normalized = (_native_source if include_tool_profile else context.normalize_source)(
+        normalized = (_native_source if include_tool_profile else ctx.normalize_source)(
             descriptor, declared.marketplace_bases[marketplace],
         )
         native_home = (
@@ -210,9 +214,9 @@ def observe(
             if source in isolated else copilot_root
         )
         if source not in isolated and marketplace in active_marketplaces:
-            context._get_declarations(marketplace, copilot_root, project)
-        expected = context.source_identity(normalized, marketplace)["fingerprint"]
-        row = {
+            ctx._get_declarations(marketplace, copilot_root, project)
+        expected = ctx.source_identity(normalized, marketplace)["fingerprint"]
+        row: dict[str, Any] = {
             "source": source, "sourceFingerprint": expected, "state": "needed",
             "reason": "", "payloadRoot": None,
         }
@@ -225,7 +229,7 @@ def observe(
         root = _prepared_root(native_home, source, definition) if source in isolated else roots[source]
         if root is not None:
             if normalized.kind != "directory":
-                actual = context.resolve_payload_source(
+                actual = ctx.resolve_payload_source(
                     payload_root=root, plugin_id=name,
                     copilot_home=native_home,
                     project_root=None if source in isolated else project, environment={},
@@ -274,7 +278,7 @@ def observe(
 def prepare(
     project: Path, expected_digest: str, *, home: Path | None = None,
     include_tool_profile: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Acquire missing payloads only; readiness/installation stay with their owners."""
     resolved_home, copilot_root = _resolve_copilot_root(home)
     project = project.resolve(strict=True)
@@ -282,10 +286,10 @@ def prepare(
     if not expected_digest or initial["planDigest"] != expected_digest:
         raise PreparationError("Payload preparation plan changed; inspect it again.")
     missing = {row["source"] for row in initial["entries"] if row["state"] == "needed"}
-    outcomes = []
+    outcomes: list[dict[str, str]] = []
     result = initial
 
-    def revalidate() -> dict:
+    def revalidate() -> dict[str, Any]:
         latest = observe(project, home=home, include_tool_profile=include_tool_profile)
         if latest["selectionDigest"] != initial["selectionDigest"] or any(
             row["state"] == "needed" and row["source"] not in missing
@@ -316,7 +320,7 @@ def prepare(
                 raise PreparationError("Native Copilot acquisition is unavailable.")
             name, marketplace = split_source(source)
 
-            def still_missing():
+            def still_missing() -> None:
                 latest = revalidate()
                 if next(
                     row for row in latest["entries"] if row["source"] == source
@@ -349,7 +353,7 @@ def prepare(
     return {**result, "mode": "apply", "outcomes": outcomes}
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     parser = sub.add_parser(
         "prepare-plugin-payloads", allow_abbrev=False,
         help="Inspect or explicitly acquire missing enabled payloads without changing activation",
@@ -360,7 +364,7 @@ def add_parsers(sub) -> None:
     parser.add_argument("--include-tool-profile", action="store_true")
 
 
-def command(args) -> int:
+def command(args: Any) -> int:
     try:
         if not args.apply and args.expected_plan_digest is not None:
             raise PreparationError("A plan digest is used only with explicit apply.")
