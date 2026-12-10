@@ -89,13 +89,13 @@ def add_subscribe_parser(
 
 
 def _registration_echo_valid(
-    result: dict[str, Any],
+    result: Any,
     *,
     acknowledged: bool,
     uses_callback_cwd: bool,
     captured_cwd: str | None,
 ) -> bool:
-    if result.get("registered") is not True:
+    if not isinstance(result, dict) or result.get("registered") is not True or "error" in result:
         return False
     if acknowledged and (
         result.get("notification_protocol") != ACKNOWLEDGED_NOTIFICATIONS
@@ -201,9 +201,15 @@ def subscribe(
         elif uses_callback_cwd:
             payload["notification_protocol"] = LEGACY_CALLBACK_CWD
         result = request("register", payload)
+        is_definite_error = (
+            isinstance(result, dict)
+            and not result.get("registered")
+            and isinstance(result.get("error"), str)
+            and bool(result["error"].strip())
+        )
         if (
             (acknowledged or uses_callback_cwd)
-            and result.get("registered")
+            and not is_definite_error
             and not _registration_echo_valid(
                 result,
                 acknowledged=acknowledged,
@@ -219,7 +225,7 @@ def subscribe(
                 "ambiguous_registration": True,
                 "repo": args.repo, "number": args.number, "subscriber_id": args.subscriber_id,
             }
-        if command and result.get("registered") and (
+        if command and isinstance(result, dict) and result.get("registered") and (
             result.get("snapshot_protocol") != "agent-worktrees.pr-snapshot/v1"
             or (continuous and result.get("continuous") is not True)
         ):
@@ -230,4 +236,4 @@ def subscribe(
     except ValueError as exc:
         result = {"error": str(exc)}
     print(json.dumps(result, indent=2, sort_keys=True) if args.json else result)
-    return 0 if result.get("registered") else 1
+    return 0 if isinstance(result, dict) and result.get("registered") is True else 1

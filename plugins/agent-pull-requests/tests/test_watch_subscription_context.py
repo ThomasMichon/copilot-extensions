@@ -395,7 +395,25 @@ def test_missing_subscriber_cwd_capability_refuses_without_fallback(
 
 
 @pytest.mark.parametrize(("acknowledged", "response"), [
-    # Legacy mode missing/mismatched echoes or invented ACK identity.
+    # Legacy mode missing/mismatched echoes, missing/null registered, or invented ACK identity.
+    (False, {}),
+    (False, {
+        "notification_protocol": LEGACY_CALLBACK_CWD,
+        "callback_context_protocol": SUBSCRIBER_CWD, "callback_cwd": "__CWD__",
+    }),
+    (False, {
+        "registered": None, "notification_protocol": LEGACY_CALLBACK_CWD,
+        "callback_context_protocol": SUBSCRIBER_CWD, "callback_cwd": "__CWD__",
+    }),
+    (False, {
+        "registered": False, "notification_protocol": LEGACY_CALLBACK_CWD,
+        "callback_context_protocol": SUBSCRIBER_CWD, "callback_cwd": "__CWD__",
+    }),
+    (False, {
+        "registered": True, "error": "contradictory",
+        "notification_protocol": LEGACY_CALLBACK_CWD,
+        "callback_context_protocol": SUBSCRIBER_CWD, "callback_cwd": "__CWD__",
+    }),
     (False, {"registered": True}),
     (False, {"registered": True, "notification_protocol": LEGACY_CALLBACK_CWD}),
     (False, {
@@ -415,7 +433,12 @@ def test_missing_subscriber_cwd_capability_refuses_without_fallback(
         "callback_context_protocol": SUBSCRIBER_CWD, "callback_cwd": "__CWD__",
         "registration_id": "invented-ack-id",
     }),
-    # Acknowledged mode missing/mismatched cwd echo or registration_id.
+    # Acknowledged mode missing/null registered or missing/mismatched cwd echo or registration_id.
+    (True, {
+        "registered": None, "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+        "registration_id": "reg-1", "callback_context_protocol": SUBSCRIBER_CWD,
+        "callback_cwd": "__CWD__",
+    }),
     (True, {
         "registered": True, "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
         "registration_id": "reg-1",
