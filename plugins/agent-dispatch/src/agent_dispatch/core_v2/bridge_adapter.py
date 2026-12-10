@@ -9,6 +9,7 @@ app names, slots, or routes are introduced.
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from agent_dispatch import install_paths, peer_launch
 
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
@@ -35,20 +38,60 @@ def build_authorization_header(token: str) -> str:
     return f"{_AUTH_SCHEME} {token}"
 
 
-def _default_bridge_config_dir() -> Path:
-    return Path.home() / ".agent-bridge"
+def resolve_bridge_config_dir(
+    explicit_config_dir: Path | str | None = None,
+    *,
+    environ: dict[str, str] | None = None,
+) -> Path:
+    """Resolve ``agent-bridge``'s state/config directory respecting installation context & overrides."""
+    if explicit_config_dir is not None:
+        return Path(explicit_config_dir).expanduser()
+    env = dict(os.environ) if environ is None else dict(environ)
+    raw_context = env.get(peer_launch.CONTEXT_ENV, "")
+    if raw_context:
+        try:
+            _peer, peer_env, _py = peer_launch._resolve_peer(
+                "agent-dispatch",
+                install_paths.install_dir(),
+                raw_context,
+                "agent-bridge",
+                allow_native=False,
+            )
+        except Exception as exc:
+            raise BridgeAdapterError(
+                f"agent-bridge scoped peer resolution failed: {exc}"
+            ) from exc
+        scoped_dir = peer_env.get("AGENT_BRIDGE_CONFIG_DIR") or peer_env.get(
+            "AGENT_BRIDGE_INSTALL_DIR"
+        )
+        if not scoped_dir:
+            raise BridgeAdapterError("scoped agent-bridge peer environment lacks config directory")
+        return Path(scoped_dir).expanduser()
+    override = env.get("AGENT_BRIDGE_CONFIG_DIR") or env.get("AGENT_BRIDGE_INSTALL_DIR")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".agent-bridge"  # marketplace-isolation: allow legacy-compatibility
 
 
-def _discover_bridge_connection(config_dir: Path) -> tuple[str, str]:
-    try:
-        from zdd.routing import read_active_endpoint
+def _discover_bridge_connection(
+    config_dir: Path,
+    *,
+    environ: dict[str, str] | None = None,
+) -> tuple[str, str]:
+    env = os.environ if environ is None else environ
+    explicit_url = env.get("AGENT_BRIDGE_BASE_URL")
+    if explicit_url:
+        base_url = explicit_url.rstrip("/")
+    else:
+        try:
+            from zdd.routing import read_active_endpoint
 
-        endpoint = read_active_endpoint(config_dir, verify_listener=True)
-    except Exception as exc:
-        raise BridgeAdapterError("agent-bridge endpoint discovery is unavailable") from exc
-    if endpoint is None:
-        raise BridgeAdapterError("agent-bridge has no active local endpoint")
-    base_url = str(endpoint.base_url).rstrip("/")
+            endpoint = read_active_endpoint(config_dir, verify_listener=True)
+        except Exception as exc:
+            raise BridgeAdapterError("agent-bridge endpoint discovery is unavailable") from exc
+        if endpoint is None:
+            raise BridgeAdapterError("agent-bridge has no active local endpoint")
+        base_url = str(endpoint.base_url).rstrip("/")
     try:
         raw_auth = yaml.safe_load((config_dir / "auth.yaml").read_text(encoding="utf-8")) or {}
         token = str(raw_auth.get("token") or "") if isinstance(raw_auth, dict) else ""
@@ -80,14 +123,15 @@ class HttpKeyedBridgeClient:
     ) -> None:
         self._explicit_base_url = base_url.rstrip("/") if base_url else None
         self._explicit_token = token
-        self._config_dir = Path(config_dir) if config_dir is not None else _default_bridge_config_dir()
+        self._explicit_config_dir = Path(config_dir).expanduser() if config_dir is not None else None
         self._timeout_s = max(1.0, float(timeout_s))
         self._http_opener = http_opener or _default_http_opener
 
     def _connection(self) -> tuple[str, str]:
         if self._explicit_base_url is not None and self._explicit_token is not None:
             return self._explicit_base_url, self._explicit_token
-        disc_url, disc_token = _discover_bridge_connection(self._config_dir)
+        resolved_dir = resolve_bridge_config_dir(self._explicit_config_dir)
+        disc_url, disc_token = _discover_bridge_connection(resolved_dir)
         return (
             self._explicit_base_url if self._explicit_base_url is not None else disc_url,
             self._explicit_token if self._explicit_token is not None else disc_token,
@@ -136,15 +180,23 @@ class HttpKeyedBridgeClient:
         prompt: str,
         task_id: str,
     ) -> BridgeSessionRef:
-        """Idempotently create/reuse one bridge session via ``caller_id=dedup_key`` and deliver turn 0."""
+        """Atomically create/reuse one bridge session via receiver-enforced ``creation_key``."""
+        if not target and worktree_id:
+            raise ValueError(
+                f"Cannot bind worktree_id={worktree_id!r} without a target agent "
+                f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
+            )
         payload: dict[str, Any] = {
             "caller_id": dedup_key,
+            "creation_key": dedup_key,
             "force_new": False,
         }
         if target:
             payload["agent"] = target
         if worktree_id:
             payload["worktree_id"] = worktree_id
+        if prompt and prompt.strip():
+            payload["creation_prompt"] = prompt
 
         _status, created = self._request_json("POST", "/api/v1/sessions", body=payload)
         if not isinstance(created, dict) or not created.get("session_id"):
@@ -152,55 +204,6 @@ class HttpKeyedBridgeClient:
         session_id = str(created["session_id"])
         returned_wt = created.get("worktree_id")
         resolved_wt = str(returned_wt) if isinstance(returned_wt, str) and returned_wt else worktree_id
-
-        # Deliver the initial prompt only when the session has not yet started its first turn,
-        # so keyed retries after a lost response converge without submitting a duplicate turn.
-        if prompt and prompt.strip():
-            quoted_sid = urllib.parse.quote(session_id, safe="")
-            info_code, info = self._request_json(
-                "GET",
-                f"/api/v1/sessions/{quoted_sid}",
-                allow_statuses=frozenset({404}),
-            )
-            if info_code == 404 or not isinstance(info, dict):
-                raise BridgeAdapterError(
-                    f"agent-bridge session {session_id!r} disappeared before prompt delivery"
-                )
-            if resolved_wt is None and isinstance(info.get("worktree_id"), str) and info["worktree_id"]:
-                resolved_wt = str(info["worktree_id"])
-            turn_count = int(info.get("turn_count") or 0)
-            curr_status = str(info.get("status") or "").lower()
-            if turn_count == 0 and curr_status != "running":
-                t_code, _t_body = self._request_json(
-                    "POST",
-                    f"/api/v1/sessions/{quoted_sid}/turns",
-                    body={
-                        "prompt": prompt,
-                        "caller_id": dedup_key,
-                        "queue": False,
-                    },
-                    allow_statuses=frozenset({409}),
-                )
-                if t_code == 409:
-                    # Re-check whether a concurrent retry already admitted turn 0.
-                    recheck_code, recheck = self._request_json(
-                        "GET",
-                        f"/api/v1/sessions/{quoted_sid}",
-                        allow_statuses=frozenset({404}),
-                    )
-                    if not (
-                        recheck_code == 200
-                        and isinstance(recheck, dict)
-                        and (
-                            int(recheck.get("turn_count") or 0) > 0
-                            or str(recheck.get("status") or "").lower() == "running"
-                        )
-                    ):
-                        raise BridgeAdapterError(
-                            f"agent-bridge rejected initial turn for {session_id!r} (409) "
-                            f"without an active turn (task={task_id})"
-                        )
-
         return BridgeSessionRef(session_id=session_id, worktree_id=resolved_wt)
 
     def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:

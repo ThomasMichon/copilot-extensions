@@ -90,10 +90,14 @@ def run_supervisor_v2_loop(
         if max_cycles is not None and cycle >= max_cycles:
             break
         try:
-            reports.append(supervisor.run_cycle(now=clock_fn()))
+            cycle_report = supervisor.run_cycle(now=clock_fn())
         except Exception as exc:
             log.warning("core_v2 supervisor cycle %d failed: %s", cycle, exc, exc_info=True)
-            reports.append(CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"]))
+            cycle_report = CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"])
+        if max_cycles is None:
+            reports = [cycle_report]
+        else:
+            reports.append(cycle_report)
         cycle += 1
         if max_cycles is not None and cycle >= max_cycles:
             break

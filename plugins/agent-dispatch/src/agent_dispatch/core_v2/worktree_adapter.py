@@ -63,6 +63,30 @@ def _extract_last_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+KeyedLookup = Callable[[str, str], str | None]
+
+
+def _normalize_remote_slug(remote: str) -> str | None:
+    """Extract normalized ``owner/repo`` from a git remote URL, or ``None``."""
+    raw = remote.strip().rstrip("/")
+    if not raw:
+        return None
+    if raw.endswith(".git"):
+        raw = raw[:-4]
+    if "://" in raw:
+        path = raw.split("://", 1)[1].split("/", 1)
+        if len(path) == 2 and path[1]:
+            parts = [p for p in path[1].split("/") if p]
+            if len(parts) >= 2:
+                return f"{parts[-2]}/{parts[-1]}".lower()
+    elif ":" in raw:
+        path_part = raw.split(":", 1)[1].strip("/")
+        parts = [p for p in path_part.split("/") if p]
+        if len(parts) >= 2:
+            return f"{parts[-2]}/{parts[-1]}".lower()
+    return None
+
+
 class WorktreesWorkspaceAuthority:
     """Concrete ``WorkspaceAuthority`` shelling out to ``agent-worktrees``."""
 
@@ -73,11 +97,17 @@ class WorktreesWorkspaceAuthority:
         runner: CommandRunner | None = None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         no_pair: bool = True,
+        default_project: str | None = None,
+        project_map: dict[str, str] | None = None,
+        keyed_lookup: KeyedLookup | None = None,
     ) -> None:
         self._explicit_prefix = list(launch_prefix) if launch_prefix is not None else None
         self._runner = runner or _default_runner
         self._timeout_s = max(5.0, float(timeout_s))
         self._no_pair = bool(no_pair)
+        self._default_project = default_project
+        self._project_map: dict[str, str] = dict(project_map or {})
+        self._keyed_lookup = keyed_lookup
 
     def _prefix(self) -> list[str]:
         if self._explicit_prefix is not None:
@@ -87,14 +117,63 @@ class WorktreesWorkspaceAuthority:
             raise WorkspaceAdapterError("agent-worktrees CLI is not available on this host")
         return list(resolved)
 
+    def resolve_project(self, repo: str | None) -> str:
+        """Resolve a task ``repo`` (registered project name or ``owner/repo`` slug) to a Worktrees project."""
+        if not repo or not repo.strip():
+            if self._default_project:
+                return self._default_project
+            raise WorkspaceAdapterError("Cannot invoke agent-worktrees without an owning repo/project")
+        key = repo.strip()
+        cached = self._project_map.get(key)
+        if cached:
+            return cached
+        if "/" not in key and "\\" not in key:
+            return key
+        argv = [*self._prefix(), "repos", "list", "--json"]
+        res = self._runner(argv, self._timeout_s)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise WorkspaceAdapterError(
+                f"agent-worktrees repos list failed resolving {key!r} (rc={res.returncode}): {detail}"
+            )
+        payload = _extract_last_json_object(res.stdout or "")
+        repos = payload.get("repos") if isinstance(payload, dict) else None
+        if not isinstance(repos, list):
+            raise WorkspaceAdapterError(
+                f"agent-worktrees repos list returned no repos array while resolving {key!r}"
+            )
+        target_slug = key.lower()
+        matches: list[str] = []
+        for entry in repos:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.strip() or "/" in name:
+                continue
+            if name.lower() == target_slug:
+                matches.append(name)
+                continue
+            remote = entry.get("remote")
+            if isinstance(remote, str) and _normalize_remote_slug(remote) == target_slug:
+                matches.append(name)
+        unique = list(dict.fromkeys(matches))
+        if len(unique) != 1:
+            raise WorkspaceAdapterError(
+                f"Repository {key!r} did not resolve uniquely to a registered agent-worktrees project "
+                f"(matches={unique!r})"
+            )
+        self._project_map[key] = unique[0]
+        return unique[0]
+
     def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
         """Allocate or reuse a worktree idempotently via ``agent-worktrees --creation-key``."""
         if not repo or not repo.strip():
             raise ValueError("repo must be a non-empty string")
+        project = self.resolve_project(repo)
         argv = [
             *self._prefix(),
             "-p",
-            repo,
+            project,
             "create",
             "--creation-key",
             dedup_key,
@@ -107,30 +186,39 @@ class WorktreesWorkspaceAuthority:
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "").strip()
             raise WorkspaceAdapterError(
-                f"agent-worktrees create failed for repo={repo!r} task={task_id!r} "
+                f"agent-worktrees create failed for project={project!r} task={task_id!r} "
                 f"(rc={res.returncode}): {detail}"
             )
         wt_id = _extract_worktree_id(payload)
         if not wt_id:
             raise WorkspaceAdapterError(
-                f"agent-worktrees create returned no worktree id for repo={repo!r} task={task_id!r}"
+                f"agent-worktrees create returned no worktree id for project={project!r} task={task_id!r}"
             )
         return wt_id
 
-    def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
-        """Request ordinary safe finalization through ``agent-worktrees finalize``.
+    def release_workspace(
+        self,
+        worktree_id: str,
+        *,
+        task_id: str,
+        repo: str | None = None,
+    ) -> bool:
+        """Request ordinary safe finalization through ``agent-worktrees -p <project> finalize``.
 
-        Never passes ``--abandon`` or deletes directories directly: if
-        ``agent-worktrees`` refuses due to unmerged work, open PRs, or active
-        obligations, returns ``False`` so the cleanup record is retained.
+        Never passes ``--abandon`` or Dispatch-closeout ``--dispatch-task-id``
+        flags (which forbid ``--worktree-id``): if ``agent-worktrees`` refuses
+        due to unmerged work, open PRs, or active obligations, returns ``False``
+        so the cleanup record is retained.
         """
+        _ = task_id
+        project = self.resolve_project(repo)
         argv = [
             *self._prefix(),
+            "-p",
+            project,
             "finalize",
             "--worktree-id",
             worktree_id,
-            "--dispatch-task-id",
-            task_id,
             "--json",
         ]
         res = self._runner(argv, self._timeout_s)
@@ -155,37 +243,29 @@ class WorktreesWorkspaceAuthority:
             return True
         return False
 
-    def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
-        """Locate any worktree created with ``creation_key == dedup_key`` and finalize it safely."""
-        argv = [*self._prefix(), "list", "--json", "--fresh"]
-        res = self._runner(argv, self._timeout_s)
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip()
-            raise WorkspaceAdapterError(
-                f"agent-worktrees list failed while reconciling {dedup_key!r} "
-                f"(rc={res.returncode}): {detail}"
-            )
-        payload = _extract_last_json_object(res.stdout or "")
-        worktrees = payload.get("worktrees") if isinstance(payload, dict) else None
-        if not isinstance(worktrees, list):
-            raise WorkspaceAdapterError("agent-worktrees list returned no worktrees array")
-        all_released = True
-        for row in worktrees:
-            if not isinstance(row, dict):
-                continue
-            row_key = row.get("creation_key")
-            if not isinstance(row_key, str):
-                meta = row.get("metadata")
-                row_key = meta.get("creation_key") if isinstance(meta, dict) else None
-            if row_key != dedup_key:
-                continue
-            status = str(row.get("status") or "").lower()
-            if status in {"finalized", "cleaned", "removed"}:
-                continue
-            wt_id = str(row.get("id") or "")
-            if wt_id and not self.release_workspace(wt_id, task_id=task_id):
-                all_released = False
-        return all_released
+    def release_workspace_by_dedup_key(
+        self,
+        dedup_key: str,
+        *,
+        task_id: str,
+        repo: str | None = None,
+    ) -> bool:
+        """Resolve an unknown worktree ID by ``dedup_key`` via owner-supported lookup.
+
+        ``agent-worktrees list --json`` does not expose ``creation_key`` (keyed
+        allocation receipts live in ``creation_requests.py``). When no owner-
+        supported lookup resolves ``dedup_key`` conclusively, returns ``False``
+        so the supervisor retains the cleanup obligation rather than discarding it.
+        """
+        project = self.resolve_project(repo)
+        if self._keyed_lookup is None:
+            return False
+        resolved = self._keyed_lookup(project, dedup_key)
+        if resolved is None:
+            return False
+        if resolved == "":
+            return True
+        return self.release_workspace(resolved, task_id=task_id, repo=repo)
 
 
 def _extract_worktree_id(payload: dict[str, Any] | None) -> str | None:

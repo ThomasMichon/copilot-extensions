@@ -6,6 +6,7 @@ from .bridge_adapter import (
     BridgeAdapterError,
     HttpKeyedBridgeClient,
     build_authorization_header,
+    resolve_bridge_config_dir,
 )
 from .runtime import (
     CORE_V2_ENV,
@@ -75,6 +76,7 @@ __all__ = [
     "build_authorization_header",
     "core_v2_enabled_from_env",
     "create_supervisor_v2",
+    "resolve_bridge_config_dir",
     "run_supervisor_v2_loop",
     "session_dedup_key_for",
     "stop_dedup_key_for",
