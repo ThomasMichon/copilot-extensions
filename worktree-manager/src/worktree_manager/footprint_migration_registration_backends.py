@@ -54,7 +54,9 @@ class RegistrationError(RuntimeError):
 class Registration:
     """One autostart: its kind, its name, the text it runs, and whether it is enabled.
 
-    ``running`` is None when the backend cannot tell.
+    ``running`` is None when the backend cannot tell. ``hold_active`` is True when
+    holding autostart must also stop a live trigger or pending-restart unit (never an
+    already-active ``.service`` whose live processes belong to the lifecycle policy).
     """
 
     kind: str
@@ -62,6 +64,7 @@ class Registration:
     command: str
     enabled: bool
     running: bool | None = None
+    hold_active: bool = False
 
     @property
     def key(self) -> str:
@@ -301,7 +304,7 @@ class SystemdBackend:
                 lines.append(self._command(target, units))
         return "\n".join(lines)
 
-    def _active(self, names: Sequence[str]) -> dict[str, bool]:
+    def _states(self, names: Sequence[str]) -> dict[str, str]:
         if not names:
             return {}
         try:
@@ -314,16 +317,28 @@ class SystemdBackend:
                 f"systemctl --user is-active returned {len(states)} states for {len(names)} "
                 f"units (exit {code}): {out.strip()}",
             )
-        return {name: state in _LIVE_STATES for name, state in zip(names, states)}
+        return dict(zip(names, states))
+
+    @staticmethod
+    def _stop_on_hold(name: str, state: str) -> bool:
+        """Stop triggers (.timer/.socket/.path) when live, and .service only when activating.
+
+        An already-active .service (e.g. agent-bridge or dispatch) may host live sessions;
+        its shutdown belongs to footprint_migration_services / operator drain, not autostart hold.
+        """
+        if name.endswith(".service"):
+            return state == "activating"
+        return state in _LIVE_STATES
 
     def scan(self) -> list[Registration]:
         units = self._units()
         links = self._links()
-        active = self._active(list(units))
+        states = self._states(list(units))
         return [
             Registration(
                 SYSTEMD_UNIT, name, self._command(name, units), enabled=bool(links.get(name)),
-                running=active.get(name),
+                running=states.get(name, "") in _LIVE_STATES,
+                hold_active=self._stop_on_hold(name, states.get(name, "")),
             )
             for name in units
         ]
@@ -332,7 +347,7 @@ class SystemdBackend:
         links = self._links().get(registration.name, [])
         return {
             "links": [{"path": str(link), "target": os.readlink(link)} for link in links],
-            "active": bool(registration.running),
+            "active": bool(registration.hold_active),
         }
 
     def _call(self, *arguments: str) -> None:

@@ -149,9 +149,9 @@ def _failure(error: BaseException) -> str:
 
 
 def _needs_hold(registration: Registration) -> bool:
-    """True when the registration can start a writer — enabled, or live/pending in systemd."""
+    """True when the registration can start a writer — enabled, or a holdable systemd trigger."""
     return registration.enabled or (
-        registration.kind == SYSTEMD_UNIT and bool(registration.running)
+        registration.kind == SYSTEMD_UNIT and bool(registration.hold_active)
     )
 
 

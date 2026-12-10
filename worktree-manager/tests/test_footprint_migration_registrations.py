@@ -647,3 +647,51 @@ def test_pending_restart_systemd_service_held_stopped_and_restored(home: Path) -
     assert state["agent-dispatch.service"] == "active"
     assert regs.read_ledger(home) == {}
 
+
+def test_active_bridge_systemd_service_suspends_autostart_without_stopping_live_service(
+    home: Path,
+) -> None:
+    """Holding an active agent-bridge.service unlinks .wants/ but never calls systemctl stop."""
+    unit_dir = home / ".config" / "systemd" / "user"
+    wants = unit_dir / "default.target.wants"
+    wants.mkdir(parents=True)
+    svc = write(
+        unit_dir / "agent-bridge.service",
+        f"[Service]\nExecStart={home.as_posix()}/.agent-bridge/bin/agent-bridge start\n",
+    )
+    try:
+        os.symlink(str(svc), wants / "agent-bridge.service")
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable on this host: {error}")
+
+    state = {"agent-bridge.service": "active"}
+    calls: list[list[str]] = []
+
+    def fake_systemctl(args: Sequence[str]) -> tuple[int, str]:
+        calls.append(list(args))
+        if args[0] == "is-active":
+            return 0, "\n".join(state.get(n, "inactive") for n in args[1:])
+        if args[0] == "stop":
+            state[args[1]] = "inactive"
+            return 0, ""
+        if args[0] == "start":
+            state[args[1]] = "active"
+            return 0, ""
+        return 0, ""
+
+    backend = backends.SystemdBackend(unit_dir, systemctl=fake_systemctl)
+    controller = regs.Registrations(home, backend, windows=False)
+    held = controller.hold("m1", "legacy")
+    assert held["held"] == ["systemd-unit:agent-bridge.service"]
+    assert not (wants / "agent-bridge.service").exists()
+    assert ["stop", "agent-bridge.service"] not in calls
+    assert state["agent-bridge.service"] == "active"
+
+    restored, errors = controller.align("m1", "legacy")
+    assert errors == []
+    assert restored["enabled"] == ["systemd-unit:agent-bridge.service"]
+    assert (wants / "agent-bridge.service").is_symlink()
+    assert ["start", "agent-bridge.service"] not in calls
+    assert regs.read_ledger(home) == {}
+
+
