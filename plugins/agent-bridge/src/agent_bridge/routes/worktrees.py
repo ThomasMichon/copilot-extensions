@@ -176,7 +176,11 @@ class WorktreeDiscoveryCache:
 
     def _sync_sources(self, resolver: AgentResolver | None) -> None:
         self._cache = self._refresh.sync_sources(
-            resolver, self._cache, self._classify_unsupported, self._fresh_unsupported,
+            resolver,
+            self._cache,
+            self._classify_unsupported,
+            self._fresh_unsupported,
+            self._passive_unsupported,
         )
 
     def render_snapshot(self) -> dict[str, Any]:

@@ -365,3 +365,42 @@ async def test_passive_fallback_caches_unsupported_option_and_skips_fresh_refres
     finally:
         await cache.stop()
 
+
+async def test_passive_unsupported_cache_clears_on_source_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    original = resolver_for("local", project="old-project")
+    replaced = resolver_for("local", project="new-project")
+    calls: list[tuple[str, list[str]]] = []
+    stale_doc = envelope(
+        availability={"status": "stale", "reason": "project cleanup pending"},
+        worktrees=[{"id": "wt-replaced"}],
+    )
+
+    async def source(project: str, args: list[str], **_kwargs: object) -> tuple[str | None, str]:
+        calls.append((project, list(args)))
+        if project == "old-project" and "--passive" in args:
+            return None, "usage: sample list\nerror: unrecognized arguments: --passive"
+        if project == "new-project" and "--passive" in args:
+            return json.dumps(stale_doc), ""
+        return None, "timed out waiting for current roster"
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        cache._sync_sources(original)
+        await cache._do_crawl(original, epoch=cache._refresh.epoch, classify=False)
+        assert "local" in cache._passive_unsupported
+
+        calls.clear()
+        cache._sync_sources(replaced)
+        assert "local" not in cache._passive_unsupported
+        await cache._do_crawl(replaced, epoch=cache._refresh.epoch, classify=False)
+        assert [row.id for row in cache.get_all()["local"]] == ["wt-replaced"]
+        assert calls == [
+            ("new-project", ["list", "--json", "--mux-details"]),
+            ("new-project", ["list", "--json", "--passive"]),
+        ]
+    finally:
+        await cache.stop()
+
