@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from .acp_driver import (
+    AcpClientFactory,
+    AcpDriverConfig,
+    AcpSessionDriver,
+    StreamsOpener,
+)
 from .actor import (
     DriverFactory,
     SessionActor,
@@ -18,6 +24,15 @@ from .driver_transport import (
     ForwardTunnel,
     RelayFactory,
     SecretLookup,
+)
+from .facade import (
+    CORE_V2_ENV,
+    CoreV2SessionFacade,
+    CoreV2SessionRecord,
+    CoreV2SessionView,
+    SessionRegistryStore,
+    TransportFactory,
+    core_v2_enabled_from_env,
 )
 from .local_driver_transport import LocalDriverVenueTransport
 from .operations import (
@@ -51,11 +66,18 @@ from .transports import (
 )
 
 __all__ = [
+    "CORE_V2_ENV",
+    "AcpClientFactory",
+    "AcpDriverConfig",
+    "AcpSessionDriver",
     "AcquireResult",
     "AsyncOperationCoordinator",
     "AttachFn",
     "BundleBuilder",
     "ConnectedHost",
+    "CoreV2SessionFacade",
+    "CoreV2SessionRecord",
+    "CoreV2SessionView",
     "DirectTunnel",
     "DriverFactory",
     "DriverRemoteVenueTransport",
@@ -77,14 +99,18 @@ __all__ = [
     "SessionDriver",
     "SessionEngine",
     "SessionHostTarget",
+    "SessionRegistryStore",
     "SessionSnapshot",
     "SessionState",
     "SessionStoppedError",
+    "StreamsOpener",
+    "TransportFactory",
     "TransportUnavailableError",
     "TunnelHandle",
     "VenueCapabilities",
     "VenueTransport",
     "attach_driver_v2",
+    "core_v2_enabled_from_env",
     "payload_hash",
     "registration_from_driver_hint",
     "select_registration",

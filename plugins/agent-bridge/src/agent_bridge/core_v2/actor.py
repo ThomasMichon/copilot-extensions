@@ -323,6 +323,39 @@ class SessionActor:
         await self._ensure_impl(admitted_gen=admitted_gen, allow_launch=True)
         return self.snapshot()
 
+    async def try_reattach(self, *, passive: bool = True) -> SessionSnapshot | None:
+        """Passively rediscover and attach an existing live Host without ever launching one."""
+        admitted_gen = self._stop_generation
+        async with self._ensure_lock:
+            if (
+                self._closing
+                or self._stopping
+                or self._confirmed_stopped
+                or self._stop_generation != admitted_gen
+            ):
+                return None
+            if self._connected is not None and self._state in (
+                SessionState.IDLE,
+                SessionState.RUNNING,
+            ):
+                return self.snapshot()
+            reconcile = await self._reconciler.reconcile_once(
+                self._target(),
+                self._transport,
+                passive=passive,
+            )
+            if self._closing or self._stopping or self._stop_generation != admitted_gen:
+                if reconcile.connected is not None:
+                    await reconcile.connected.close()
+                return None
+            if (
+                reconcile.outcome is ReconcileOutcome.RECONNECTED
+                and reconcile.connected is not None
+            ):
+                self._bind_connected(reconcile.connected)
+                return self.snapshot()
+            return None
+
     async def _ensure_impl(self, *, admitted_gen: int, allow_launch: bool) -> SessionSnapshot:
         async with self._ensure_lock:
             if self._closing:
