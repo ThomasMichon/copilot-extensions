@@ -355,7 +355,7 @@ def _main_commits_for_dev_head(
 ) -> list[str]:
     """Locate first-parent ``main`` commits from ``stop_at``..``main_tip`` recording ``dev_head``."""
     listed = run_git(
-        checkout, "log", "--first-parent", "-S", dev_head, "--format=%H",
+        checkout, "log", "--first-parent", "-S", stop_at, "--format=%H",
         f"{stop_at}..{main_tip}", "--", PIPELINE_STATE_PATH,
     ).splitlines()
     candidates = list(dict.fromkeys([*listed, stop_at]))
