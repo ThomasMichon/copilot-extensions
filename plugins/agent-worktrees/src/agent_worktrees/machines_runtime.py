@@ -57,8 +57,10 @@ def selected(
         payload = _payload_root(project_root)
         if payload is None:
             raise ValueError("Machines payload is unavailable; use Installation & Updates")
-        installation = reconcile.resolve_runtime_installation(
-            "agent-machines", payload, **({"budget": budget} if budget is not None else {}),
+        installation = (
+            reconcile.resolve_runtime_installation("agent-machines", payload, budget=budget)
+            if budget is not None
+            else reconcile.resolve_runtime_installation("agent-machines", payload)
         )
         if (
             installation.actual_mode not in {"legacy", "application"}
@@ -67,12 +69,13 @@ def selected(
         ):
             raise ValueError("Machines observation requires the selected installation's native context")
         root = installation.runtime_root
-        python = _peer_launch._peer_python_inprocess({
+        resolved_python = _peer_launch._peer_python_inprocess({
             "pluginId": "agent-machines", "pluginRoot": str(root),
             "versionsRoot": str(root / "versions"), "payloadRoot": str(payload),
         })
-        if python is None:
+        if resolved_python is None:
             raise ValueError("Machines has no observable completed runtime")
+        python = resolved_python
         prefix = [str(python), "-I", "-B", "-X", "utf8", "-m", "agent_machines"]
         environment = _peer_launch.legacy_peer_environment(dict(os.environ))
     return prefix, environment, python
