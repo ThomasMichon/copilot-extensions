@@ -440,6 +440,11 @@ def validate_promoted_directory(
         manifest = validate_local_manifest(
             _read_ordinary_json(local_manifest_path, label=LOCAL_MANIFEST_NAME)
         )
+        if manifest["kind"] != "local-promotion":
+            raise PromotedFootprintError(
+                f"Directory {target} uses unsupported manifest kind {manifest['kind']!r}; "
+                "local promoted-footprint folders require kind='local-promotion'"
+            )
         wheels_rel = manifest.get("wheels_dir")
         if wheels_rel is not None:
             wheels_path = target / wheels_rel

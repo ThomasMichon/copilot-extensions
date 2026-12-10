@@ -101,12 +101,20 @@ def main() -> None:
         harness._git(
             args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", str(folder), str(checkout),
         )
+        if selection.get("requested_reference") is None:
+            validated_commit = metadata["commit"]
+            harness._git(checkout, "fetch", "--no-tags", "--", str(folder), validated_commit)
+            commit = harness._git(
+                checkout, "rev-parse", "--verify", "--end-of-options", validated_commit + "^{commit}",
+            )
+        else:
+            commit = resolve_commit(checkout, reference)
         harness._git(checkout, "remote", "set-url", "origin", url)
     else:
         _, url = harness._github(selection["repository"])
         checkout = args.workspace / "source"
         harness._git(args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", url, str(checkout))
-    commit = resolve_commit(checkout, reference)
+        commit = resolve_commit(checkout, reference)
     promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
     print(f"Selected {url} {reference} at {commit}", flush=True)
 

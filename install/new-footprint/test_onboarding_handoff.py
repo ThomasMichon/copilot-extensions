@@ -170,3 +170,76 @@ def test_onboard_registered_checkout_restores_github_origin(tmp_path: Path) -> N
         onboard.main()
 
     assert _git(workspace / "source", "remote", "get-url", "origin") == "https://github.com/example/suite"
+
+
+def test_onboard_registered_detached_checkout_uses_validated_commit_not_main(tmp_path: Path) -> None:
+    import json
+    from worktree_manager import harness_state, promoted_footprint
+    from worktree_manager.bootstrap_harness import _git
+
+    source = tmp_path / "registered-detached"
+    source.mkdir()
+    _git(source, "init", "-q", "-b", "main")
+    _git(source, "config", "user.name", "Fixture")
+    _git(source, "config", "user.email", "fixture@example.invalid")
+    _git(source, "remote", "add", "origin", "https://github.com/example/suite.git")
+    _git(source, "commit", "-q", "--allow-empty", "-m", "main before")
+    before_sha = _git(source, "rev-parse", "HEAD")
+    state_file = source / promoted_footprint.PIPELINE_STATE_PATH
+    state_file.parent.mkdir(parents=True)
+    dev_head = "a" * 40
+    state_file.write_text(
+        json.dumps({
+            "schema": promoted_footprint.PIPELINE_STATE_SCHEMA,
+            "version": 1,
+            "paused": False,
+            "pause_reason": None,
+            "last_promotion": {
+                "dev_head": dev_head,
+                "main_before": before_sha,
+                "release_id": dev_head,
+                "tag": f"promote-dev-{dev_head}",
+            },
+        }),
+        encoding="utf-8",
+    )
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "promoted commit A")
+    promoted_a = _git(source, "rev-parse", "HEAD")
+    # Advance local main to an unpromoted commit B, then detach HEAD back to promoted commit A.
+    (source / "extra.txt").write_text("unpromoted main tip\n", encoding="utf-8")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "unpromoted main tip B")
+    _git(source, "checkout", "-q", "--detach", promoted_a)
+
+    root = tmp_path / "root"
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    platform_key = harness_state._platform_key()
+    (registry / "repos.yaml").write_text(
+        json.dumps({"repos": {"suite-detached": {"class": "reference", platform_key: str(source)}}}),
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    argv = ["onboard", "--root", str(root), "--workspace", str(workspace), "--srcroot", str(tmp_path)]
+    captured: list[str] = []
+
+    def capture_prepare(_checkout: Path, commit: str, *_args: object) -> Path:
+        captured.append(commit)
+        raise RuntimeError("stop-after-select")
+
+    with patch("sys.argv", argv), \
+            patch("worktree_manager.bootstrap_harness.refresh_registrations", return_value=None), \
+            patch("worktree_manager.runtime_source_repository.read", return_value={
+                "repository": "suite-detached",
+                "repository_kind": "registered",
+                "requested_reference": None,
+                "reference": "main",
+            }), \
+            patch("bootstrap_manager_release.prepare", side_effect=capture_prepare), \
+            pytest.raises(RuntimeError, match="stop-after-select"):
+        onboard.main()
+
+    assert captured == [promoted_a]
+    assert _git(workspace / "source", "remote", "get-url", "origin") == "https://github.com/example/suite"

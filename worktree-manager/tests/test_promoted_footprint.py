@@ -234,6 +234,16 @@ def test_validate_promoted_directory_accepts_local_promotion_and_checkout_and_re
     assert observed["kind"] == "local-promotion"
     assert observed["marker"] == pf.LOCAL_MANIFEST_NAME
 
+    # 3b. Directory with kind='promotion-snapshot' is refused fail-closed.
+    snap_dir = tmp_path / "snapshot-dir"
+    (snap_dir / "apps" / "worktree-manager").mkdir(parents=True)
+    (snap_dir / pf.LOCAL_MANIFEST_NAME).write_text(
+        json.dumps(_local_manifest(wheels_dir=None, kind="promotion-snapshot")),
+        encoding="utf-8",
+    )
+    with pytest.raises(pf.PromotedFootprintError, match="kind='local-promotion'"):
+        pf.validate_promoted_directory(snap_dir)
+
     # 4. Promoted checkout folder must be a clean Git checkout at a verified promoted commit.
     non_git = tmp_path / "copied-state-non-git"
     copied_state = non_git / pf.PIPELINE_STATE_PATH
