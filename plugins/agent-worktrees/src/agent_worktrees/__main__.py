@@ -3464,10 +3464,9 @@ def _monitor_sweep(
                         continue
                     cfg.set_active_project(project)
                     config_scope = _config_cache.project_scope(config_cache_for_project, project)
-                    # One per-project config cache for the listing AND the handoff
-                    # processing below (a cutover spawn loads config per record).
+                    # One per-project config cache for the listing AND handoff processing.
                     with config_scope:
-                        records = tracking.list_records(cfg.tracking_dir())
+                        records = tracking.list_records(cfg.tracking_dir(), copy_records=False) if getattr(tracking.list_records, "__module__", "").endswith(".tracking") else tracking.list_records(cfg.tracking_dir())
                         for record in records:
                             worktree_path = getattr(record, "worktree_path", None)
                             if worktree_path:
@@ -3491,7 +3490,7 @@ def _monitor_sweep(
                             if (segment_cache is not None and git_ops._windows_observation()
                                     and segment_cache.observation_blocked(project, worktree_path)):
                                 continue
-                            _monitor_maybe_process_handoff_record(record, governance=governance)
+                            import copy as _copy; _monitor_maybe_process_handoff_record(_copy.deepcopy(record), governance=governance)
                 except _StatusMonitorGovernanceDeferred:
                     raise
                 except Exception:

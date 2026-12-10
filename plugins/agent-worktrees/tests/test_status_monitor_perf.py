@@ -499,6 +499,179 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
         git_classification_memo.clear()
 
 
+def test_roster_publish_cadence_skips_unrelated_fresh_projects_on_targeted_early_wake() -> None:
+    import threading
+
+    from agent_worktrees.status_monitor_roster_demand import RosterPublishCadence
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0])
+    external = {"proj-a", "proj-b"}
+
+    # Startup sweep (not woke_early): publishes every demanded project.
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a", "proj-b"}
+    cadence.record_published("proj-a")
+    cadence.record_published("proj-b")
+
+    # Early wake targeted at proj-a 5s later: skips fresh proj-b.
+    wake = threading.Event()
+    wake.set()
+    clock[0] = 105.0
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == {"proj-a"}
+    cadence.record_published("proj-a")
+
+    # Wait time schedules for proj-b's remaining backstop (25s), not a fresh 30s.
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(25.0)
+
+    # A newly demanded project is published immediately even on a targeted wake.
+    assert cadence.select_projects(
+        external | {"proj-c"}, {"proj-a"}, set(), interval=30.0,
+    ) == {"proj-a", "proj-c"}
+
+    # Untargeted early wake (e.g. handoffWake) still publishes every external project.
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a", "proj-b"}
+
+    # Once proj-b reaches its 30s backstop, even a proj-a wake includes overdue proj-b.
+    clock[0] = 130.0
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == {"proj-a", "proj-b"}
+
+    # Reset (adopt/undrain) clears history and publishes every project immediately.
+    cadence.record_published("proj-a")
+    cadence.record_published("proj-b")
+    cadence.reset()
+    assert cadence.select_projects(external, {"proj-a"}, set(), interval=30.0) == {"proj-a", "proj-b"}
+
+
+def test_roster_publish_cadence_paces_failing_project_without_dragging_healthy_projects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from agent_worktrees import config as cfg
+    from agent_worktrees.status_monitor_roster_demand import RosterPublishCadence
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0])
+    external = {"healthy", "broken"}
+
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"healthy", "broken"}
+    with cfg.project_scope("healthy"):
+        assert cadence.publish_active(lambda: 1) == 1
+    with cfg.project_scope("broken"):
+        with pytest.raises(RuntimeError, match="transient failure"):
+            cadence.publish_active(lambda: (_ for _ in ()).throw(RuntimeError("transient failure")))
+
+    # Failed project is not marked published, yet wait does not collapse to 0.1s.
+    assert "broken" not in cadence._published_at
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(30.0)
+
+    # Targeted early wake for healthy at t=105 refreshes only healthy.
+    wake = threading.Event()
+    wake.set()
+    clock[0] = 105.0
+    assert cadence.wait(wake, external, interval=30.0) is True
+    assert cadence.select_projects(external, {"healthy"}, set(), interval=30.0) == {"healthy"}
+    with cfg.project_scope("healthy"):
+        assert cadence.publish_active(lambda: 1) == 1
+    assert cadence.wait_seconds(external, interval=30.0) == pytest.approx(25.0)
+
+    # Periodic timeout at t=130 retries only broken; fresh healthy is not republished.
+    clock[0] = 130.0
+    assert cadence.wait(threading.Event(), external, interval=30.0, wait_fn=lambda _e, _s: False) is False
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"broken"}
+
+    # A previously observed project that loses all mux sessions and external demand
+    # must not pin wait_seconds() to 0.1s once its old timestamp becomes overdue.
+    clock[0] = 200.0
+    assert cadence.select_projects({"healthy"}, set(), set(), interval=30.0) == {"healthy"}
+    with cfg.project_scope("healthy"):
+        assert cadence.publish_active(lambda: 1) == 1
+    with cfg.project_scope("tmux-only"):
+        assert cadence.publish_active(lambda: 1) == 1
+    # Next sweep: tmux-only has lost its last session and is neither in external
+    # nor visited by publish_active(). Advance past its old 200+30 due time.
+    clock[0] = 240.0
+    assert cadence.select_projects({"healthy"}, set(), set(), interval=30.0) == {"healthy"}
+    with cfg.project_scope("healthy"):
+        assert cadence.publish_active(lambda: 1) == 1
+    assert cadence.wait_seconds({"healthy"}, interval=30.0) == pytest.approx(30.0)
+    # Next sweep prunes tmux-only's stale timestamps completely.
+    cadence.select_projects({"healthy"}, set(), set(), interval=30.0)
+    assert "tmux-only" not in cadence._published_at
+    assert "tmux-only" not in cadence._attempted_at
+
+
+def test_monitor_sweep_with_two_live_tmux_projects_skips_fresh_sibling_publisher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import threading
+
+    from agent_worktrees import __main__ as core, config as cfg, tracking
+    from agent_worktrees.status_monitor_roster_demand import RosterPublishCadence
+
+    wt_a = tmp_path / "wt-a"
+    wt_b = tmp_path / "wt-b"
+    wt_a.mkdir()
+    wt_b.mkdir()
+    reg_dir = tmp_path / "registry"
+    reg_dir.mkdir()
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0])
+    published_calls: list[str] = []
+
+    monkeypatch.setattr(core, "_monitor_registry_dir", lambda: reg_dir)
+    monkeypatch.setattr(core, "_read_monitor_registry", lambda _d: {"wt-a": str(wt_a), "wt-b": str(wt_b)})
+    monkeypatch.setattr(
+        core, "_monitor_list_sessions",
+        lambda _mux: {"wt-a": (1, "inc-a"), "wt-b": (1, "inc-b")},
+    )
+    monkeypatch.setattr(core, "_monitor_mux_set", lambda *_a, **_k: True)
+    monkeypatch.setattr(core, "_render_status_context", lambda *_a, **_k: "ctx")
+    monkeypatch.setattr(core, "_render_status_segment", lambda *_a, **_k: "seg")
+    monkeypatch.setattr(core, "_monitor_maybe_trigger_handoff_cutover", lambda *_a, **_k: None)
+    monkeypatch.setattr(tracking, "list_records", lambda *_a, **_k: [])
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda _p: None)
+    monkeypatch.setattr(
+        "agent_worktrees.status_monitor_discovery.discover_connected_worktrees",
+        lambda *_a, **_k: {},
+    )
+    session_projects = {
+        os.path.normcase(os.path.realpath(str(wt_a))): "proj-a",
+        os.path.normcase(os.path.realpath(str(wt_b))): "proj-b",
+    }
+
+    def publisher() -> int:
+        published_calls.append(cfg.project_name())
+        return 1
+
+    # Sweep 1 (startup): both live tmux projects publish.
+    selected_1 = cadence.select_projects({"proj-a", "proj-b"}, set(), set(), interval=30.0)
+    core._monitor_sweep(
+        "tmux", "tok", "pfx", set(), interval=30.0, picker_projects=selected_1,
+        session_projects=session_projects,
+        roster_publisher=lambda: cadence.publish_active(publisher),
+    )
+    assert published_calls == ["proj-a", "proj-b"]
+
+    # Sweep 2 (targeted early wake for proj-a at t=105): both sessions are still live
+    # in tmux, but fresh proj-b's publisher must not be invoked.
+    published_calls.clear()
+    wake = threading.Event()
+    wake.set()
+    clock[0] = 105.0
+    assert cadence.wait(wake, {"proj-a", "proj-b"}, interval=30.0) is True
+    selected_2 = cadence.select_projects({"proj-a", "proj-b"}, {"proj-a"}, set(), interval=30.0)
+    core._monitor_sweep(
+        "tmux", "tok", "pfx", set(), interval=30.0, picker_projects=selected_2,
+        session_projects=session_projects,
+        roster_publisher=lambda: cadence.publish_active(publisher),
+    )
+    assert published_calls == ["proj-a"]
+
+
 def test_oversized_record_cache_omission_logs_concise_warning_without_traceback(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:

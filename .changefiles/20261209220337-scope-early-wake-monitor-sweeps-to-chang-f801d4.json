@@ -1,0 +1,9 @@
+{
+  "comment": "Scope early-wake monitor sweeps to changed or due projects and avoid tracking-record deepcopies in monitor discovery and handoff scans",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
