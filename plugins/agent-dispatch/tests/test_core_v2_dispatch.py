@@ -160,7 +160,8 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
     db_path = tmp_path / "legacy-dispatch.db"
     conn = sqlite3.connect(str(db_path))
     # Simulate an existing legacy agent-dispatch database with multiple historical
-    # rows sharing (repo, dedup_key) and legacy task_attachments(session_id).
+    # rows sharing (repo, dedup_key), legacy lease_expires_at/attempts on a held task,
+    # and legacy task_attachments(session_id TEXT NOT NULL).
     conn.execute(
         """
         CREATE TABLE tasks (
@@ -169,6 +170,9 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
             dedup_key TEXT,
             status TEXT,
             prompt TEXT,
+            owner TEXT,
+            lease_expires_at REAL,
+            attempts INTEGER,
             created_at REAL,
             updated_at REAL
         )
@@ -187,13 +191,14 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
         """
     )
     conn.executemany(
-        "INSERT INTO tasks (id, repo, dedup_key, status, prompt, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tasks (id, repo, dedup_key, status, prompt, owner, lease_expires_at, attempts, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            ("hist-1", "org/repo", "recurring:k", "completed", "run 1", 10.0, 20.0),
-            ("hist-2", "org/repo", "recurring:k", "abandoned", "run 2", 30.0, 40.0),
-            ("hist-3", "org/repo", "recurring:k", "dead_letter", "run 3", 50.0, 60.0),
-            ("hist-4", "org/repo", "recurring:k", "submitted", "run 4", 70.0, 80.0),
+            ("hist-1", "org/repo", "recurring:k", "completed", "run 1", "w1", None, 1, 10.0, 20.0),
+            ("hist-2", "org/repo", "recurring:k", "abandoned", "run 2", "w1", None, 1, 30.0, 40.0),
+            ("hist-3", "org/repo", "recurring:k", "dead_letter", "run 3", "w1", None, 2, 50.0, 60.0),
+            ("hist-4", "org/repo", "recurring:k", "submitted", "run 4", "w1", None, 1, 70.0, 80.0),
+            ("hist-held", "org/repo", "held:k", "started", "held run", "w-old", 85.0, 3, 75.0, 80.0),
         ],
     )
     conn.execute(
@@ -207,21 +212,30 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
     store = TaskStoreV2(db_path)
     try:
         rows = store.list_tasks(repo="org/repo")
-        assert [r.id for r in rows] == ["hist-1", "hist-2", "hist-3", "hist-4"]
+        assert [r.id for r in rows] == ["hist-1", "hist-2", "hist-3", "hist-4", "hist-held"]
+        held = store.get_task("hist-held")
+        assert held is not None and held.lease_until == 85.0 and held.attempt == 3
+        # Backfilled legacy lease expires cleanly!
+        assert store.release_expired_leases(now=90.0) == ["hist-held"]
+
         atts = store.list_attachments("hist-1")
         assert len(atts) == 1
         assert atts[0].bridge_session_id == "bridge-old-1"
         assert atts[0].worktree_id == "wt-old-1"
+
+        # Writing a NEW attachment on the upgraded legacy DB satisfies legacy session_id NOT NULL!
+        new_att = store.attach_session("hist-held", bridge_session_id="bridge-new-1", worktree_id="wt-new-1", now=91.0)
+        assert new_att.bridge_session_id == "bridge-new-1"
 
         # New recurring task reusing the historical dedup_key succeeds cleanly.
         fresh = store.create_task(
             repo="org/repo",
             prompt="run 5",
             dedup_key="recurring:k",
-            now=90.0,
+            now=92.0,
         )
         assert fresh.created is True
-        assert len(store.list_tasks(repo="org/repo")) == 5
+        assert len(store.list_tasks(repo="org/repo")) == 6
 
         # While run 5 is active, another run with the same key deduplicates onto run 5.
         dup = store.create_task(
@@ -248,9 +262,11 @@ def test_leases_inbox_and_idempotent_attachments(tmp_path: Path) -> None:
         with pytest.raises(LeaseOwnershipError):
             store.renew_lease(t.id, "w2", now=110.0)
 
-        # Inbox messages post and atomically consume once.
+        # Inbox messages enforce current ownership and atomically consume once.
         store.post_inbox(t.id, body="steer 1", sender="op", now=106.0)
         store.post_inbox(t.id, body="steer 2", sender="op", now=107.0)
+        with pytest.raises(LeaseOwnershipError):
+            store.take_inbox(t.id, "w2", now=107.5)
         taken = store.take_inbox(t.id, "w1", now=108.0)
         assert [m.body for m in taken] == ["steer 1", "steer 2"]
         assert store.take_inbox(t.id, "w1", now=109.0) == []
@@ -399,9 +415,115 @@ def test_supervisor_v2_dispatches_keyed_reconciles_and_delegates_cleanup(tmp_pat
         # Once workspace authority allows release, cleanup finishes and detaches cleanly.
         workspaces.allow_release = True
         r_clean = sup.run_cycle(now=70.0)
-        assert r_clean.cleaned_attachments == [active_id]
+        assert active_id in r_clean.cleaned_attachments
         assert store.active_attachment(active_id) is None
         # And the remaining queued task gets dispatched.
         assert store.get_task(other_id) is not None
+    finally:
+        store.close()
+
+
+def test_supervisor_v2_lease_expiry_adoption_verified_submit_takeover_timeout_and_backoff(
+    tmp_path: Path,
+) -> None:
+    store = TaskStoreV2(tmp_path / "dispatch.db")
+    bridge = _FakeKeyedBridge()
+    workspaces = _FakeWorkspaceAuthority()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        max_concurrent=2,
+        lease_seconds=30.0,
+    )
+    try:
+        # 1. Cycle gap beyond lease expiry adopts live session without duplicating!
+        t_live = store.create_task(
+            repo="org/repo",
+            prompt="long task",
+            dedup_key="live:1",
+            require_verification=True,
+            now=10.0,
+        ).task
+        sup.run_cycle(now=10.0)
+        assert len(bridge.ensure_calls) == 1
+        # Jump well past lease_until (10 + 30 = 40 -> now = 200): session still running -> adopted!
+        r_adopt = sup.run_cycle(now=200.0)
+        assert r_adopt.expired_leases == []
+        assert len(bridge.ensure_calls) == 1
+        adopted_task = store.get_task(t_live.id)
+        assert adopted_task is not None and adopted_task.lease_until == 230.0
+
+        # 2. Verified SUBMITTED retains workspace & attachment until COMPLETED!
+        store.submit_task(t_live.id, "sup-1", result={"pr": 1}, now=210.0)
+        workspaces.release_calls.clear()
+        sup.run_cycle(now=215.0)
+        assert workspaces.release_calls == []
+        assert store.active_attachment(t_live.id) is not None
+        # Once confirmed COMPLETED, workspace releases and attachment detaches.
+        store.complete_task(t_live.id, now=220.0)
+        sup.run_cycle(now=225.0)
+        assert len(workspaces.release_calls) == 1
+        assert store.active_attachment(t_live.id) is None
+
+        # 3. Uncertain ensure_session timeout preserves pending_dedup_key + pending_worktree_id
+        # so retry converges on ONE remote session & ONE workspace, and failing task doesn't starve next!
+        t_flaky = store.create_task(repo="org/repo", prompt="flaky", dedup_key="flaky:1", now=300.0).task
+        t_ok = store.create_task(repo="org/repo", prompt="healthy", dedup_key="ok:1", now=301.0).task
+        flaky_created = False
+        orig_ensure = bridge.ensure_session
+
+        def timeout_after_remote_create(**kw: object) -> BridgeSessionRef:
+            nonlocal flaky_created
+            ref = orig_ensure(**kw)  # type: ignore[arg-type]
+            if kw.get("task_id") == t_flaky.id and not flaky_created:
+                flaky_created = True
+                raise TimeoutError("response timed out after remote create")
+            return ref
+
+        bridge.ensure_session = timeout_after_remote_create  # type: ignore[method-assign]
+        r_mixed = sup.run_cycle(now=310.0)
+        # Healthy t_ok STILL dispatched in the same cycle despite t_flaky failing (no starvation)!
+        assert r_mixed.dispatched == [t_ok.id]
+        flaky_after_fail = store.get_task(t_flaky.id)
+        assert flaky_after_fail is not None
+        assert flaky_after_fail.pending_dedup_key is not None
+        assert flaky_after_fail.pending_worktree_id is not None
+        saved_key = flaky_after_fail.pending_dedup_key
+        saved_wt = flaky_after_fail.pending_worktree_id
+        # Before backoff expires, t_flaky is not retried.
+        assert sup.run_cycle(now=315.0).dispatched == []
+        # After backoff expires, t_flaky reuses exact saved_key & saved_wt -> converges on same session!
+        r_retry = sup.run_cycle(now=340.0)
+        assert r_retry.dispatched == [t_flaky.id]
+        assert bridge.ensure_calls.count(saved_key) == 2
+        att_flaky = store.active_attachment(t_flaky.id)
+        assert att_flaky is not None and att_flaky.worktree_id == saved_wt
+
+        # 4. Stale delayed launch cannot overwrite successor's attachment!
+        with pytest.raises(LeaseOwnershipError):
+            store.bind_attachment_and_start(
+                t_ok.id,
+                "stale-sup",
+                expected_attempt=1,
+                bridge_session_id="stale-bridge",
+                worktree_id="stale-wt",
+                now=350.0,
+            )
+        assert store.active_attachment(t_ok.id) is not None
+        assert store.active_attachment(t_ok.id).bridge_session_id != "stale-bridge"  # type: ignore[union-attr]
+
+        # 5. Dead session retains deferred cleanup obligation for old workspace until authority accepts.
+        old_wt = att_flaky.worktree_id
+        assert old_wt is not None
+        bridge.states[att_flaky.bridge_session_id] = "stopped"
+        workspaces.allow_release = False
+        sup.run_cycle(now=360.0)
+        assert any(wt == old_wt for wt, _tid in store.list_workspace_cleanups())
+        workspaces.allow_release = True
+        sup.run_cycle(now=370.0)
+        assert all(wt != old_wt for wt, _tid in store.list_workspace_cleanups())
     finally:
         store.close()

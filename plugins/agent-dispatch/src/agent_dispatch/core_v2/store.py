@@ -43,6 +43,7 @@ from .models import (
     payload_hash,
 )
 from .schema import migrate_core_v2_schema
+from .store_attachments import _StoreAttachmentsMixin
 
 __all__ = [
     "ACTIVE_DEDUP_STATUSES",
@@ -63,7 +64,14 @@ __all__ = [
 ]
 
 
-class TaskStoreV2:
+_TASK_SELECT_COLS = (
+    "id, repo, dedup_key, status, prompt, payload, result, target, "
+    "owner, lease_until, require_verification, attempt, created_at, updated_at, "
+    "not_before, pending_dedup_key, pending_worktree_id"
+)
+
+
+class TaskStoreV2(_StoreAttachmentsMixin):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
     def __init__(self, db_path: Path | str) -> None:
@@ -84,6 +92,10 @@ class TaskStoreV2:
         self._conn.execute("PRAGMA busy_timeout=5000")
         with self._lock:
             migrate_core_v2_schema(self._conn)
+            att_cols = {
+                str(r["name"]) for r in self._conn.execute("PRAGMA table_info(task_attachments)")
+            }
+            self._attachments_has_legacy_session_id = "session_id" in att_cols
         if sys.platform != "win32" and self._db_path.exists():
             os.chmod(self._db_path, 0o600)
 
@@ -111,13 +123,18 @@ class TaskStoreV2:
             attempt=int(row["attempt"] or 0),
             created_at=float(row["created_at"] or 0.0),
             updated_at=float(row["updated_at"] or 0.0),
+            not_before=float(row["not_before"]) if row["not_before"] is not None else None,
+            pending_dedup_key=(
+                str(row["pending_dedup_key"]) if row["pending_dedup_key"] is not None else None
+            ),
+            pending_worktree_id=(
+                str(row["pending_worktree_id"]) if row["pending_worktree_id"] is not None else None
+            ),
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
         row = self._conn.execute(
-            "SELECT id, repo, dedup_key, status, prompt, payload, result, target, "
-            "owner, lease_until, require_verification, attempt, created_at, updated_at "
-            "FROM tasks WHERE id = ?",
+            f"SELECT {_TASK_SELECT_COLS} FROM tasks WHERE id = ?",  # noqa: S608
             (task_id,),
         ).fetchone()
         return self._row_to_task(row) if row is not None else None
@@ -140,8 +157,7 @@ class TaskStoreV2:
 
     def _find_active_dedup_occupant(self, repo: str, dedup_key: str) -> TaskRecordV2 | None:
         rows = self._conn.execute(
-            "SELECT id, repo, dedup_key, status, prompt, payload, result, target, "
-            "owner, lease_until, require_verification, attempt, created_at, updated_at "
+            f"SELECT {_TASK_SELECT_COLS} "  # noqa: S608
             "FROM tasks WHERE repo = ? AND dedup_key = ? AND ("
             "  status IN ('proposed','queued','claimed','started','suspended') "
             "  OR (status = 'submitted' AND require_verification = 1)"
@@ -296,8 +312,7 @@ class TaskStoreV2:
         status_val = status.value if status is not None else None
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, repo, dedup_key, status, prompt, payload, result, target, "
-                "owner, lease_until, require_verification, attempt, created_at, updated_at "
+                f"SELECT {_TASK_SELECT_COLS} "  # noqa: S608
                 "FROM tasks "
                 "WHERE (? IS NULL OR repo = ?) "
                 "AND (? IS NULL OR status = ?) "
@@ -316,29 +331,37 @@ class TaskStoreV2:
         lease_seconds: float = 900.0,
         now: float | None = None,
     ) -> TaskRecordV2 | None:
-        """Atomically claim the oldest queued eligible task for ``worker``."""
+        """Atomically claim the oldest eligible queued task (honoring ``not_before``)."""
         ts = time.time() if now is None else float(now)
         lease_until = ts + max(1.0, float(lease_seconds))
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._conn.execute(
-                    "SELECT id, attempt FROM tasks "
+                    "SELECT id, attempt, pending_dedup_key FROM tasks "
                     "WHERE status = 'queued' "
+                    "AND (not_before IS NULL OR not_before <= ?) "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
                     "ORDER BY created_at ASC, id ASC LIMIT 1",
-                    (repo, repo, target, target),
+                    (ts, repo, repo, target, target),
                 ).fetchone()
                 if row is None:
                     self._conn.execute("COMMIT")
                     return None
                 task_id = str(row["id"])
                 next_attempt = int(row["attempt"] or 0) + 1
+                existing_key = row["pending_dedup_key"]
+                dedup_key = (
+                    str(existing_key)
+                    if isinstance(existing_key, str) and existing_key
+                    else f"dispatch:{task_id}:attempt:{next_attempt}"
+                )
                 self._conn.execute(
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
-                    "attempt = ?, updated_at = ? WHERE id = ?",
-                    (worker, lease_until, next_attempt, ts, task_id),
+                    "attempt = ?, pending_dedup_key = ?, not_before = NULL, updated_at = ? "
+                    "WHERE id = ?",
+                    (worker, lease_until, next_attempt, dedup_key, ts, task_id),
                 )
                 self._audit(
                     task_id,
@@ -351,6 +374,81 @@ class TaskStoreV2:
                 claimed = self._select_task(task_id)
                 self._conn.execute("COMMIT")
                 return claimed
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def adopt_or_renew_lease(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        lease_seconds: float = 900.0,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Renew a held lease or adopt an expired held lease for a verified live session."""
+        ts = time.time() if now is None else float(now)
+        lease_until = ts + max(1.0, float(lease_seconds))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = self._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if task.status not in HELD_STATUSES:
+                    raise TaskStoreError(
+                        f"Cannot adopt/renew task {task_id!r} in status {task.status.value!r}"
+                    )
+                expired = task.lease_until is not None and task.lease_until <= ts
+                if task.owner != worker and not expired:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
+                    )
+                self._conn.execute(
+                    "UPDATE tasks SET owner = ?, lease_until = ?, updated_at = ? WHERE id = ?",
+                    (worker, lease_until, ts, task_id),
+                )
+                updated = self._select_task(task_id)
+                self._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def record_pending_workspace(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        worktree_id: str,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Durably record an allocated workspace before invoking ``bridge.ensure_session()``."""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = self._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if task.status not in HELD_STATUSES or task.owner != worker or task.attempt != expected_attempt:
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} ownership changed before workspace persistence"
+                    )
+                self._conn.execute(
+                    "UPDATE tasks SET pending_worktree_id = ?, updated_at = ? WHERE id = ?",
+                    (worktree_id, ts, task_id),
+                )
+                updated = self._select_task(task_id)
+                self._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
@@ -483,9 +581,12 @@ class TaskStoreV2:
         worker: str | None = None,
         *,
         note: str | None = None,
+        retry_after: float | None = None,
+        preserve_pending: bool = False,
         now: float | None = None,
     ) -> TaskRecordV2:
         ts = time.time() if now is None else float(now)
+        not_before = (ts + max(0.0, float(retry_after))) if retry_after is not None else None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -500,11 +601,19 @@ class TaskStoreV2:
                     raise LeaseOwnershipError(
                         f"Task {task_id!r} is owned by {task.owner!r}, not {worker!r}"
                     )
-                self._conn.execute(
-                    "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                    "updated_at = ? WHERE id = ?",
-                    (ts, task_id),
-                )
+                if preserve_pending:
+                    self._conn.execute(
+                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                        "not_before = ?, updated_at = ? WHERE id = ?",
+                        (not_before, ts, task_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                        "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "updated_at = ? WHERE id = ?",
+                        (not_before, ts, task_id),
+                    )
                 self._audit(
                     task_id,
                     ts=ts,
@@ -664,9 +773,16 @@ class TaskStoreV2:
                         else None
                     )
                 )
+                if task.pending_worktree_id:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                        "(worktree_id, task_id, created_at) VALUES (?, ?, ?)",
+                        (task.pending_worktree_id, task_id, ts),
+                    )
                 self._conn.execute(
-                    "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, updated_at = ? "
-                    "WHERE id = ?",
+                    "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
+                    "not_before = NULL, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "updated_at = ? WHERE id = ?",
                     (target_status.value, result_json, ts, task_id),
                 )
                 self._audit(
@@ -693,218 +809,3 @@ class TaskStoreV2:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
-
-    def post_inbox(
-        self,
-        task_id: str,
-        *,
-        body: str,
-        kind: str = "steer",
-        sender: str | None = None,
-        now: float | None = None,
-    ) -> InboxEntryV2:
-        ts = time.time() if now is None else float(now)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if self._select_task(task_id) is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                cur = self._conn.execute(
-                    "INSERT INTO task_inbox (task_id, kind, sender, body, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (task_id, kind, sender, body, ts),
-                )
-                entry_id = int(cur.lastrowid or 0)
-                self._conn.execute("COMMIT")
-                return InboxEntryV2(
-                    id=entry_id,
-                    task_id=task_id,
-                    kind=kind,
-                    sender=sender,
-                    body=body,
-                    created_at=ts,
-                    consumed_at=None,
-                    consumed_by=None,
-                )
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
-
-    def take_inbox(
-        self,
-        task_id: str,
-        worker: str,
-        *,
-        now: float | None = None,
-    ) -> list[InboxEntryV2]:
-        ts = time.time() if now is None else float(now)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = self._conn.execute(
-                    "SELECT id, task_id, kind, sender, body, created_at "
-                    "FROM task_inbox WHERE task_id = ? AND consumed_at IS NULL "
-                    "ORDER BY id ASC",
-                    (task_id,),
-                ).fetchall()
-                entries: list[InboxEntryV2] = []
-                for r in rows:
-                    self._conn.execute(
-                        "UPDATE task_inbox SET consumed_at = ?, consumed_by = ? WHERE id = ?",
-                        (ts, worker, int(r["id"])),
-                    )
-                    entries.append(
-                        InboxEntryV2(
-                            id=int(r["id"]),
-                            task_id=str(r["task_id"]),
-                            kind=str(r["kind"]),
-                            sender=str(r["sender"]) if r["sender"] is not None else None,
-                            body=str(r["body"]),
-                            created_at=float(r["created_at"]),
-                            consumed_at=ts,
-                            consumed_by=worker,
-                        )
-                    )
-                self._conn.execute("COMMIT")
-                return entries
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
-
-    def attach_session(
-        self,
-        task_id: str,
-        *,
-        bridge_session_id: str,
-        worktree_id: str | None = None,
-        detach_reason: str = "replaced",
-        now: float | None = None,
-    ) -> AttachmentV2:
-        """Idempotently attach ``(bridge_session_id, worktree_id)`` to ``task_id``."""
-        ts = time.time() if now is None else float(now)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if self._select_task(task_id) is None:
-                    raise KeyError(f"Task {task_id!r} not found")
-                active = self._conn.execute(
-                    "SELECT id, task_id, bridge_session_id, worktree_id, attached_at, "
-                    "detached_at, detach_reason FROM task_attachments "
-                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if (
-                    active is not None
-                    and str(active["bridge_session_id"] or "") == bridge_session_id
-                    and (
-                        (str(active["worktree_id"]) if active["worktree_id"] is not None else None)
-                        == worktree_id
-                    )
-                ):
-                    self._conn.execute("COMMIT")
-                    return self._row_to_attachment(active)
-                if active is not None:
-                    self._conn.execute(
-                        "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
-                        "WHERE task_id = ? AND detached_at IS NULL",
-                        (ts, detach_reason, task_id),
-                    )
-                cur = self._conn.execute(
-                    "INSERT INTO task_attachments "
-                    "(task_id, bridge_session_id, worktree_id, attached_at, detached_at, detach_reason) "
-                    "VALUES (?, ?, ?, ?, NULL, NULL)",
-                    (task_id, bridge_session_id, worktree_id, ts),
-                )
-                att_id = int(cur.lastrowid or 0)
-                self._conn.execute("COMMIT")
-                return AttachmentV2(
-                    id=att_id,
-                    task_id=task_id,
-                    bridge_session_id=bridge_session_id,
-                    worktree_id=worktree_id,
-                    attached_at=ts,
-                    detached_at=None,
-                    detach_reason=None,
-                )
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
-
-    def detach_active_attachment(
-        self,
-        task_id: str,
-        *,
-        reason: str = "concluded",
-        now: float | None = None,
-    ) -> bool:
-        ts = time.time() if now is None else float(now)
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
-                "WHERE task_id = ? AND detached_at IS NULL",
-                (ts, reason, task_id),
-            )
-            return cur.rowcount > 0
-
-    def _row_to_attachment(self, row: sqlite3.Row) -> AttachmentV2:
-        return AttachmentV2(
-            id=int(row["id"]),
-            task_id=str(row["task_id"]),
-            bridge_session_id=str(row["bridge_session_id"] or ""),
-            worktree_id=str(row["worktree_id"]) if row["worktree_id"] is not None else None,
-            attached_at=float(row["attached_at"]),
-            detached_at=float(row["detached_at"]) if row["detached_at"] is not None else None,
-            detach_reason=str(row["detach_reason"]) if row["detach_reason"] is not None else None,
-        )
-
-    def active_attachment(self, task_id: str) -> AttachmentV2 | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT id, task_id, bridge_session_id, worktree_id, attached_at, "
-                "detached_at, detach_reason FROM task_attachments "
-                "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
-            return self._row_to_attachment(row) if row is not None else None
-
-    def list_active_attachments(self) -> list[AttachmentV2]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, task_id, bridge_session_id, worktree_id, attached_at, "
-                "detached_at, detach_reason FROM task_attachments "
-                "WHERE detached_at IS NULL ORDER BY attached_at ASC, id ASC"
-            ).fetchall()
-            return [self._row_to_attachment(r) for r in rows]
-
-    def list_attachments(self, task_id: str) -> list[AttachmentV2]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, task_id, bridge_session_id, worktree_id, attached_at, "
-                "detached_at, detach_reason FROM task_attachments "
-                "WHERE task_id = ? ORDER BY attached_at DESC, id DESC",
-                (task_id,),
-            ).fetchall()
-            return [self._row_to_attachment(r) for r in rows]
-
-    def list_events(self, task_id: str) -> list[TaskEventV2]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, task_id, ts, from_status, to_status, worker, note "
-                "FROM task_events WHERE task_id = ? ORDER BY id ASC",
-                (task_id,),
-            ).fetchall()
-            return [
-                TaskEventV2(
-                    id=int(r["id"]),
-                    task_id=str(r["task_id"]),
-                    ts=float(r["ts"]),
-                    from_status=str(r["from_status"]) if r["from_status"] is not None else None,
-                    to_status=str(r["to_status"]),
-                    worker=str(r["worker"]) if r["worker"] is not None else None,
-                    note=str(r["note"]) if r["note"] is not None else None,
-                )
-                for r in rows
-            ]

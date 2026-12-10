@@ -82,6 +82,9 @@ class TaskRecordV2:
     attempt: int
     created_at: float
     updated_at: float
+    not_before: float | None = None
+    pending_dedup_key: str | None = None
+    pending_worktree_id: str | None = None
 
 
 @dataclass(frozen=True)

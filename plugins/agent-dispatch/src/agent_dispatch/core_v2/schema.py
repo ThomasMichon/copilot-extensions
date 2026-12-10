@@ -24,6 +24,9 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("attempt", "INTEGER NOT NULL DEFAULT 0"),
     ("created_at", "REAL NOT NULL DEFAULT 0"),
     ("updated_at", "REAL NOT NULL DEFAULT 0"),
+    ("not_before", "REAL"),
+    ("pending_dedup_key", "TEXT"),
+    ("pending_worktree_id", "TEXT"),
 )
 
 
@@ -50,7 +53,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             require_verification INTEGER NOT NULL DEFAULT 0,
             attempt INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL DEFAULT 0,
-            updated_at REAL NOT NULL DEFAULT 0
+            updated_at REAL NOT NULL DEFAULT 0,
+            not_before REAL,
+            pending_dedup_key TEXT,
+            pending_worktree_id TEXT
         )
         """
     )
@@ -58,6 +64,17 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
     for col_name, col_decl in _REQUIRED_TASK_COLUMNS:
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_decl}")
+    # Backfill legacy lease and attempt columns so migrated held tasks expire accurately.
+    if "lease_expires_at" in existing_cols:
+        conn.execute(
+            "UPDATE tasks SET lease_until = lease_expires_at "
+            "WHERE lease_until IS NULL AND lease_expires_at IS NOT NULL"
+        )
+    if "attempts" in existing_cols:
+        conn.execute(
+            "UPDATE tasks SET attempt = attempts "
+            "WHERE attempt = 0 AND attempts IS NOT NULL AND attempts > 0"
+        )
 
     cur_idx = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_dedup'"
@@ -137,6 +154,15 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             response_json TEXT NOT NULL DEFAULT '{}',
             created_at REAL NOT NULL,
             PRIMARY KEY (scope, request_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS v2_workspace_cleanups (
+            worktree_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            created_at REAL NOT NULL
         )
         """
     )

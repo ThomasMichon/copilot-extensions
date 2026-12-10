@@ -13,6 +13,7 @@ liveness/proof-of-death layers:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from typing import Protocol, runtime_checkable
 from .store import (
     CONCLUDED_STATUSES,
     HELD_STATUSES,
+    LeaseOwnershipError,
     TaskRecordV2,
     TaskStatusV2,
     TaskStoreV2,
@@ -135,30 +137,47 @@ class SupervisorV2:
         ts = time.time() if now is None else float(now)
         report = CycleReport()
 
-        # 1. Reclaim expired local leases atomically in SQLite.
-        report.expired_leases.extend(self._store.release_expired_leases(now=ts))
+        # 1. Drain deferred workspace-cleanup obligations via agent-worktrees.
+        if self._workspaces is not None:
+            for wt_id, tid in self._store.list_workspace_cleanups():
+                try:
+                    if self._workspaces.release_workspace(wt_id, task_id=tid):
+                        self._store.complete_workspace_cleanup(wt_id)
+                        report.cleaned_attachments.append(tid)
+                except Exception as exc:
+                    log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
+                    report.errors.append(f"workspace_cleanup:{tid}:{exc}")
 
-        # 2. Reconcile active attachments via agent-bridge + agent-worktrees.
+        # 2. Reconcile active attachments BEFORE expiring leases so a still-live
+        # bridge session surviving a supervisor pause is adopted rather than duplicated.
         for att in self._store.list_active_attachments():
             task = self._store.get_task(att.task_id)
             if task is None:
+                if att.worktree_id is not None:
+                    self._store.enqueue_workspace_cleanup(
+                        att.worktree_id, task_id=att.task_id, now=ts
+                    )
                 self._store.detach_active_attachment(att.task_id, reason="task_missing", now=ts)
                 continue
 
             if task.status in CONCLUDED_STATUSES:
+                awaiting_verification = (
+                    task.status is TaskStatusV2.SUBMITTED and task.require_verification
+                )
                 try:
                     self._bridge.stop_session(
                         att.bridge_session_id,
                         dedup_key=stop_dedup_key_for(task.id, att.bridge_session_id),
                     )
+                    if awaiting_verification:
+                        # Retain workspace & attachment until acceptance or abandonment.
+                        continue
                     if att.worktree_id is not None and self._workspaces is not None:
                         released = self._workspaces.release_workspace(
                             att.worktree_id,
                             task_id=task.id,
                         )
                         if not released:
-                            # Workspace authority declined cleanup (e.g. uncommitted work); keep
-                            # attachment visible so a later cycle retries once safe.
                             continue
                     self._store.detach_active_attachment(task.id, reason="concluded", now=ts)
                     report.cleaned_attachments.append(task.id)
@@ -167,34 +186,44 @@ class SupervisorV2:
                     report.errors.append(f"cleanup:{task.id}:{exc}")
                 continue
 
-            if task.status in HELD_STATUSES and task.owner == self._supervisor_id:
+            if task.status in HELD_STATUSES:
+                expired = task.lease_until is not None and task.lease_until <= ts
+                if task.owner != self._supervisor_id and not expired:
+                    continue
                 try:
                     status = self._bridge.get_session_status(att.bridge_session_id)
                 except Exception as exc:
-                    # Transient bridge read error: do not prematurely kill or requeue.
                     log.debug("Status probe deferred for %s: %s", task.id, exc)
                     report.errors.append(f"probe:{task.id}:{exc}")
                     continue
 
                 if status is None or status.state.lower() not in _LIVE_SESSION_STATES:
+                    if att.worktree_id is not None:
+                        self._store.enqueue_workspace_cleanup(
+                            att.worktree_id, task_id=task.id, now=ts
+                        )
                     self._store.detach_active_attachment(task.id, reason="session_gone", now=ts)
                     self._store.yield_task(
                         task.id,
-                        self._supervisor_id,
+                        None if expired else self._supervisor_id,
                         note="bridge_session_gone",
+                        preserve_pending=False,
                         now=ts,
                     )
                     report.requeued_lost_sessions.append(task.id)
                 else:
-                    # Keep local lease fresh while bridge reports a live/reconnecting session.
-                    self._store.renew_lease(
+                    # Adopt/renew the local lease while bridge reports a live/reconnecting session.
+                    self._store.adopt_or_renew_lease(
                         task.id,
                         self._supervisor_id,
                         lease_seconds=self._lease_seconds,
                         now=ts,
                     )
 
-        # 3. Dispatch eligible queued tasks up to max_concurrent.
+        # 3. Reclaim any remaining expired local leases (unattached or unreachable).
+        report.expired_leases.extend(self._store.release_expired_leases(now=ts))
+
+        # 4. Dispatch eligible queued tasks up to max_concurrent.
         active_count = self._active_held_count()
         while active_count < self._max_concurrent:
             claimed = self._store.claim_next(
@@ -206,14 +235,23 @@ class SupervisorV2:
             )
             if claimed is None:
                 break
-            dedup_key = session_dedup_key_for(claimed)
+            dedup_key = claimed.pending_dedup_key or session_dedup_key_for(claimed)
             try:
-                worktree_id: str | None = None
-                if self._workspaces is not None:
+                worktree_id = claimed.pending_worktree_id
+                if worktree_id is None and self._workspaces is not None:
                     worktree_id = self._workspaces.ensure_workspace(
                         repo=claimed.repo,
                         task_id=claimed.id,
                         dedup_key=dedup_key,
+                    )
+                    # Persist workspace allocation BEFORE invoking agent-bridge so an
+                    # uncertain failure or subsequent abandon still cleans it up.
+                    self._store.record_pending_workspace(
+                        claimed.id,
+                        self._supervisor_id,
+                        expected_attempt=claimed.attempt,
+                        worktree_id=worktree_id,
+                        now=ts,
                     )
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
@@ -222,24 +260,34 @@ class SupervisorV2:
                     prompt=claimed.prompt,
                     task_id=claimed.id,
                 )
-                self._store.attach_session(
+                self._store.bind_attachment_and_start(
                     claimed.id,
+                    self._supervisor_id,
+                    expected_attempt=claimed.attempt,
                     bridge_session_id=ref.session_id,
                     worktree_id=ref.worktree_id or worktree_id,
                     now=ts,
                 )
-                self._store.start_task(claimed.id, self._supervisor_id, now=ts)
                 report.dispatched.append(claimed.id)
                 active_count += 1
+            except LeaseOwnershipError as exc:
+                log.warning("Delayed launch rejected after takeover for %s: %s", claimed.id, exc)
+                report.errors.append(f"stale_launch:{claimed.id}:{exc}")
+                continue
             except Exception as exc:
                 log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
                 report.errors.append(f"dispatch:{claimed.id}:{exc}")
-                self._store.yield_task(
-                    claimed.id,
-                    self._supervisor_id,
-                    note=f"dispatch_error:{type(exc).__name__}",
-                    now=ts,
-                )
-                break
+                backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
+                with_preserve = True
+                with contextlib.suppress(LeaseOwnershipError):
+                    self._store.yield_task(
+                        claimed.id,
+                        self._supervisor_id,
+                        note=f"dispatch_error:{type(exc).__name__}",
+                        retry_after=backoff,
+                        preserve_pending=with_preserve,
+                        now=ts,
+                    )
+                continue
 
         return report
