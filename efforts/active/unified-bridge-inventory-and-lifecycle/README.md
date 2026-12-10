@@ -107,23 +107,24 @@ defects from older installed-peer gaps before changing code. Preserve the
 original messages, native identities, source owners and resource holds.
 
 - **Kind:** completion
-
-- **Kind:** completion
 - **Now:** Bridge `0.13.15-dev1` is live on the retained local host with the
   reviewed #15846 cross-machine contact fix and #15865 discovery guidance
   verified, reader-first stored-stop compatibility preserved (`reader=1`,
   `WRITE_VERSION=0`), and the native update queue empty
-  ([2026-12-09 journal](journal/2026/12.09-reorganize-and-book2-adoption.md)).
+  ([2026-12-09 journal](journal/2026/12.09-reorganize-and-retained-host-adoption.md)).
   The fresh disposable CLI acceptance lane stopped at a native Worktrees launch
   timeout (`exit 3`, `session_reason: unregistered`, `session_id: null`, no
   Bridge 503/409); ACP was not attempted and the workspace checkout is retained
-  for evidence. Next clean pathway: (1) publish this reorganized effort and
-  journal, (2) verify installed `0.13.15-dev1` non-launch surfaces while
-  routing the native launch blocker to its owner, (3) finish Phase 3 `stop`/`end`
+  for evidence. Next clean pathway (honoring Goal's Priority 1 ordering while
+  working around owner-held remote adoption): (1) publish this reorganized
+  effort and journal, (2) unblock Priority 1 queued idle-delivery live
+  attribution and verify installed `0.13.15-dev1` non-launch surfaces while
+  fixing the native launch/observation blockers, (3) finish Phase 3 `stop`/`end`
   selectors and exact local managed `stop`, (4) implement Phase 4 guarded
-  creation and placement continuity, and (5) complete fleet rollout and real
-  CLI/ACP acceptance. Full chronological PR, promotion and earlier adoption
-  history lives in [delivery-history.md](delivery-history.md).
+  creation and placement continuity, and (5) complete remaining fleet rollout
+  and real CLI/ACP acceptance. Full chronological PR, promotion and earlier
+  adoption history lives in [delivery-history.md](delivery-history.md).
+- **Return:** finish the remaining selector, guarded lifecycle, qualification
   and release gates below, then return the driving worktree to its retained
   earlier objectives. Do not equate this source slice with receiving recovery.
 
@@ -223,11 +224,14 @@ approvals are preserved without modification in
 
 Completed PR, promotion SHA and qualification records are archived in
 [delivery-history.md](delivery-history.md) and the dated journal entries.
-Remaining work follows four dependency-ordered tracks:
-**Track A (Phase 3 remaining source & installed non-launch verification) →
-Track B (Phase 4 guarded creation & continuity) →
-Track C (Priority 1 idle delivery & Phase 5 fleet rollout) →
-Track D (Real CLI/ACP acceptance & closeout).**
+Remaining work follows four dependency-ordered tracks (preserving Goal's
+Priority 1 idle-delivery precedence, with independent source tracks advancing
+where remote receiver adoption is owner-held):
+**Track A (Priority 1 idle-delivery attribution, non-launch `0.13.15-dev1`
+verification & launch/observation blocker fixes) →
+Track B (Phase 3 remaining `stop`/`end` selectors & exact local managed stop) →
+Track C (Phase 4 guarded creation & continuity) →
+Track D (Phase 5 fleet rollout, real CLI/ACP acceptance & closeout).**
 
 ### Phase 1 - Review the contract and capture the inception
 
@@ -421,7 +425,7 @@ Dated pages retain every original journal entry. Linked canonical sub-docs:
 [scope-approvals.md](scope-approvals.md) (verbatim approval history) and
 [delivery-history.md](delivery-history.md) (PR/promotion archive through 2026-12-08).
 
-- [2026-12-09](journal/2026/12.09-reorganize-and-book2-adoption.md) - Retained-host `0.13.15-dev1` adoption, native CLI launch timeout and effort/agenda reorganization.
+- [2026-12-09](journal/2026/12.09-reorganize-and-retained-host-adoption.md) - Retained-host `0.13.15-dev1` adoption, native CLI launch timeout and effort/agenda reorganization.
 - [2026-12-08](journal/2026/12.08-cross-machine-contact.md) - Fleet inventory release and cross-machine contact correction.
 - [2026-12-07](journal/2026/12.07-bridge-footprint-guard.md) - Bridge footprint trim on Main, footprint guard merged, measured update pending.
 - [2026-12-06](journal/2026/12.06-bridge-0.11.19-rollout.md) - Bridge 0.11.19 rollout, freshness blocker and payload-trim direction.
