@@ -7,7 +7,7 @@
 - **Scope:** branch (a per-plugin vision under the
   [agent-fabric](../../agent-fabric/README.md) branch)
 - **Status:** Draft
-- **Last revised:** 2026-11-27
+- **Last revised:** 2026-12-09
 - **Reality docs:** [`docs/architecture.md`](../../../docs/architecture.md) ·
   the plugin's `plugins/agent-dispatch/` (skill `agent-dispatch`, `pick-and-claim`)
 
@@ -89,10 +89,12 @@ Coordination follows the service model's
 [user-owned boundary](../../plugin-services/README.md#user-owned-coordination-boundary):
 authorized local participants do not need a separate token identity per agent.
 Cross-container access authenticates at the network bridge's proxy wrapper,
-without exposing an unauthenticated service bypass. Task ownership, attachment
-incarnations and revisions still fence stale execution. A disconnect or timeout
-retains the original accepted work and unknown effects for recovery; it neither
-discards the task nor authorizes duplicate execution.
+without exposing an unauthenticated service bypass. Local task ownership and
+revisions serialize claims within the coordinator; across networked boundaries,
+anti-retry safety relies on caller-supplied deduplication keys, receiver
+tolerance for parallel or duplicate requests, and live rediscovery after
+disconnects rather than cross-network atomicity or distributed positive-proof
+fences.
 
 ### Logical machines and local execution authority
 
@@ -227,16 +229,13 @@ The coordinator only owns the queue; anything that *creates* a task is a
    journaler, an audit/backlog-filing agent, any calendar job), deterministically
    enough that re-firing the same occurrence does not duplicate it.
 
-Where production authority must move between implementations without overlap,
-the coordinator fences one permanent repo-lane + source domain through monotonic
-generations. The control plane, not a caller-asserted producer name, selects the
-next producer and grants it an opaque generation capability. Accepted producer
-requests have their own durable idempotency identity, distinct from the task
-subject's ordinary deduplication key, so retries remain safe across completion
-and handoff without reopening retired authority. A protected label has one
-coordinator-global owning repo+source scope; authority cannot transition while
-nonterminal pre-fence or mismatched work still carries that label, and rejected
-claim candidates remain observably audited rather than silently skipped.
+Where production authority moves between implementations, the coordinator can
+authorize the active producer for a repo-lane + source scope and deduplicate
+repeated submissions through caller-supplied deduplication keys (with an
+optional generation check where explicit cutover authorization is configured).
+Protected labels bind to their owning repo+source scope so unrelated callers
+cannot inject work into a guarded pool, without requiring a separate
+distributed proof chain for ordinary repeat-safe task creation.
 
 ### The lifecycle
 A task moves through a small set of states: **proposed → queued → claimed**
@@ -389,18 +388,15 @@ associations. Category is **not a pruning or retention policy**; separating
 presentation never deletes or shortens the history of either category.
 
 ### fenced-producer-cutover
-A production domain can be placed under permanent, coordinator-authenticated
-generation control. Scope identity follows the task's repo lane and source; an
-optional protected label binds back to that exact scope, so neither an alternate
-nor omitted caller-asserted source can place work in its pool. Unlabeled work
-outside the source remains ordinary queue work rather than implicitly authorized
-production. Label ownership is unique across the coordinator, and handoff
-refuses until every nonterminal task carrying the label has accepted provenance
-for its owning scope. A handoff retires the old generation monotonically and grants the
-selected successor a non-discoverable creation capability; request-level
-idempotency distinguishes transport retry from ordinary work deduplication, and
-replay still proves the named generation capability. Lost one-time authority is
-recovered by a new generation, never by revealing or reopening an old one.
+A production domain can optionally be placed under coordinator-authorized
+generation control when an explicit producer handoff is configured. Scope
+identity follows the task's repo lane and source, and an optional protected
+label binds back to that scope so alternate or omitted caller-asserted sources
+cannot place work in its pool. Handoff retires the prior generation
+monotonically and authorizes the successor; ordinary repeat-safe task creation
+and retry convergence rely on caller-supplied deduplication keys and receiver
+idempotency rather than requiring a second distributed proof protocol on every
+submission.
 
 ### acknowledged-execution-handoff
 
@@ -471,17 +467,14 @@ allocation for reclamation; absence from another host is never evidence that it
 is gone.
 
 The terminal task's inbound claim is released first. The supervisor then asks
-the ground layer to atomically re-check liveness, claims, follow-up state, and
-upstream safety at the removal boundary and reclaim that exact worktree through
-its safety-checked lifecycle. Unknown liveness, a concurrently resumed
-worktree, missing ground-layer capability, unmerged or uncommitted content, and
-failed cleanup remain visible and retryable; they are never interpreted as
-permission to delete. In particular, a supervisor never performs a destructive
-abandonment unwind on a dirty workspace after the knowledgeable worker is gone.
-Before that handoff, dispatch also proves that no other nonterminal task
-allocation still targets the same worktree, or projects the complete inbound
-claim set into the ground-layer atomic check. One terminal task can never make a
-shared worktree look unclaimed.
+the ground layer (`agent-worktrees`) to evaluate liveness, claims, follow-up
+state, and upstream safety under its own safety-checked lifecycle and reclaim
+the worktree when eligible. Unknown liveness, a concurrently resumed worktree,
+missing ground-layer capability, unmerged or uncommitted content, and failed
+cleanup remain visible and retryable; they are never interpreted as permission
+to delete. Dispatch passes its known nonterminal task associations for that
+worktree rather than duplicating the ground layer's workspace custody or
+requiring cross-process atomicity across both plugins.
 
 The producing service still owns its domain state — reservations, artifacts,
 external records, and the decision that the task is legitimately terminal.
@@ -829,9 +822,10 @@ the exact failure #2417 diagnosed and fixed.
 A coordinator is **opt-in federatable**: a node declares a role
 (`peer`/`coordinator`/`standby`/`satellite`) and a background runner keeps it
 present in a **directory** other instances discover through, funneling the
-claim plane through a **single, fenced-epoch coordinator** rather than a full
-peer mesh or a leader election — single-user federation has no Byzantine
-actors, so crash/partition tolerance plus dedup suffice. The directory is
+claim plane through a **single active coordinator** rather than a full peer
+mesh or consensus protocol — single-user federation has no Byzantine actors, so
+crash/partition tolerance, caller-supplied deduplication keys, and live
+rediscovery suffice. The directory is
 reached over a pluggable **rendezvous** (a hosted coordinator's own directory,
 or a single-user relay such as Dev Tunnels), so the same federation logic
 runs identically over either substrate. A `satellite` is the most-constrained
@@ -945,26 +939,26 @@ or disabling explicitly delegated work.
 ### pool-owned-assignment-startup
 
 A supervised **claimed** task is an allocation/startup responsibility, not proof
-that an agent already exists. Its pool retains the reservation through bounded
-startup attempts. Once a worker can receive the assignment, the existing
-supervision cadence nudges that same worker until it explicitly accepts or
-declines; delivery alone does not count as acceptance. Exhaustion returns the
-task to **queued** with its failure history intact. Outstanding startup effects
-are canceled or fenced before capacity is freed or replacement work can run;
-an unresolved effect remains a visible blocker, not an indefinite startup
-assignment or permission to launch twice.
+that an agent already exists. Its pool drives bounded startup attempts by
+calling `agent-bridge` with the task's stable deduplication key so retries and
+reconnections converge on the same session/workspace instead of spawning
+duplicates. Once a worker can receive the assignment, the existing supervision
+cadence nudges that same worker until it explicitly accepts or declines;
+delivery alone does not count as acceptance. Exhaustion returns the task to
+**queued** with its failure history intact. Unconfirmed remote startup effects
+are reconciled through live rediscovery and idempotent retry under the same
+deduplication key rather than blocking capacity indefinitely behind a
+cross-process startup fence.
 
 ### decline-explains-and-constrains-routing
 
 A worker's "not me" carries an explanation and machine-readable exclusions
 scoped to the unsuitable worktree, pool or machine. Every allocation boundary
 honors those exclusions, so the next selection does not repeat the rejected
-placement. The declining worker establishes its own workspace's closeout readiness before
-relinquishing the assignment. Its task obligation protects the workspace until
-unassignment and unbound requeue are confirmed; permanent finalization follows
-that settlement. Failed readiness or uncertain relinquishment retains an
-explicit accountable blocker. Readiness does not authorize removal while its
-runner is still alive, or bypass unrelated worktree obligations.
+placement. Dispatch releases its task assignment and lets `agent-worktrees`
+own workspace safety and cleanup eligibility; failed or uncertain cleanup
+remains visible and retryable without blocking task requeue indefinitely
+behind cross-plugin relinquishment proofs.
 
 ### retry-eligibility-prevents-placement-churn
 
@@ -1432,6 +1426,16 @@ parallel contract.
   `agent-dispatch-recipe-library`'s `extends:` mechanism.
 
 ## Provenance
+
+- **2026-12-09** — Aligned `agent-dispatch` with the suite-wide distributed
+  pragmatism invariant (`REVIEW.md`, `CONTRIBUTING.md`, `docs/patterns/README.md`,
+  and sibling visions): updated the coordination boundary, producer cutover,
+  `terminal-worktree-reclamation`, `cross-machine-federation`,
+  `pool-owned-assignment-startup`, and `decline-explains-and-constrains-routing`
+  to rely on local atomic claims, caller-supplied deduplication keys, receiver
+  duplicate tolerance, live rediscovery, and clean plugin ownership seams
+  (`agent-bridge` owns sessions; `agent-worktrees` owns workspace safety)
+  rather than cross-plugin positive-proof or startup-fencing chains.
 
 - **2026-10-05** — Added *inherits-runtime-service-invariants*: Direction 1
   of the `backporting-visions` design/service-invariant audit found this
