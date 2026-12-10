@@ -22,7 +22,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import {
   InFlightMessages, MainTurn, PendingInputNotice, REPLAY_MAX_BYTES, adoptSessionId, consumedMessageId,
@@ -515,7 +515,9 @@ export async function activateBridgeExtension({
   // tail of the session's own transcript (control:replay-history). The bridge
   // lands it before the live events it held meanwhile, and drops duplicates.
   async function replayHistory(sid) {
-    const path = join(homedir(), ".copilot", "session-state", sid, "events.jsonl");
+    const override = typeof process.env.COPILOT_HOME === "string" ? process.env.COPILOT_HOME.trim() : "";
+    const copilotHome = override && isAbsolute(override) ? override : join(homedir(), ".copilot");
+    const path = join(copilotHome, "session-state", sid, "events.jsonl");
     let text;
     const fh = await open(path, "r");
     try {

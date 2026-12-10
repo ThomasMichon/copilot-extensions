@@ -204,17 +204,16 @@ class WorktreesRuntime:
         self.hook_facts = hook_facts
         self.feed = WorktreesFeed(self)
         from .agenda_runtime import AgendaRuntime
-
-        self.agendas = AgendaRuntime(self)
         from .owner_observation_adapter import OwnerObservationAdapter
-
-        self.observations = OwnerObservationAdapter(self)
         from .owner_observation_native_intake import NativeIntake
-
-        self.native_observations = NativeIntake(self)
+        from .worktrees_incremental import IncrementalPublicationState
         from .worktrees_refresh import RefreshRequests
 
+        self.agendas = AgendaRuntime(self)
+        self.observations = OwnerObservationAdapter(self)
+        self.native_observations = NativeIntake(self)
         self.refreshes = RefreshRequests()
+        self.incremental = IncrementalPublicationState()
 
     @property
     def _read_elected(self) -> Callable[[], bool] | None:
@@ -269,6 +268,7 @@ class WorktreesRuntime:
                 self._dependent_projects.clear()
                 self._project_dependencies.clear()
                 self.refreshes.clear()
+                self.incremental.clear()
             self.feed.activate()
             self.agendas.activate()
             self.observations.activate()
@@ -289,6 +289,7 @@ class WorktreesRuntime:
             self._dependent_projects.clear()
             self._project_dependencies.clear()
             self.refreshes.clear()
+            self.incremental.clear()
         self.feed.close(reason)
         self.native_observations.close_admission()
         self.agendas.close(reason)
@@ -829,7 +830,10 @@ class WorktreesRuntime:
         active_claimed: Iterable[tuple[str, str]] | None = None,
         claim_dependencies: Iterable[str] | None = None,
         dependency_epochs: dict[str, int] | None = None,
+        incremental: tuple[Iterable[str], int] | None = None,
     ) -> None:
+        from . import worktrees_incremental
+
         project = _identity(project, name="project")
         started = self._now()
         if collected_from is not None:
@@ -845,9 +849,8 @@ class WorktreesRuntime:
                     store.generation, self._publication_epoch, self._project_epochs.get(project, 0),
                 )
             )
-        prepared = store.prepare(
-            project, (worktrees_reporting.publication_row(row) for row in rows),
-            observed_at=observed_at,
+        prepared = worktrees_incremental.prepare_for_publish(
+            store, project, rows, observed_at=observed_at, incremental=incremental,
         )
         with ExitStack() as publication:
             try:
@@ -869,9 +872,9 @@ class WorktreesRuntime:
                 self.native_observations.accepted(project)
                 self.observations.accepted(project)
                 if self.hook_facts is not None:
-                    self.hook_facts.publish(
-                        project, store.read(project, contract_version=2),
-                        record_heads=record_heads,
+                    worktrees_incremental.publish_hook_facts(
+                        self.hook_facts, store, project, prepared,
+                        incremental=incremental, record_heads=record_heads,
                     )
                 self.agendas.roster_changed(project)
             except ProjectionUnavailable as exc:
@@ -889,6 +892,7 @@ class WorktreesRuntime:
                 self._unready_demand.discard(project)
                 self._refreshed[project] = started
                 self._changed_pending.pop(project, None)
+            self.incremental.clear_targets(project)
             if refresh_requests:
                 self.refreshes.complete(project, refresh_requests, read=self.read_publication)
         self.feed.changed(project)
@@ -944,38 +948,39 @@ class WorktreesRuntime:
             self._changed_paths, self._changed_all = set(), False
             self._changed_projects.clear()
             published = set(self._refreshed)
+        from . import worktrees_incremental
+
         projects: set[str] = set()
+        targeted: dict[str, set[str]] = {}
+        full_projects: set[str] = set()
         if paths or everything or queued_parents:
             published |= self.store.published_projects()
-            projects |= queued_parents & published
-            unresolved = everything
-            for path in () if everything else paths:
-                try:
-                    project = resolve(path)
-                except Exception:
-                    project = None
-                if isinstance(project, str) and project:
-                    projects.add(project)
-                else:
-                    unresolved = True
-            if unresolved:
-                projects |= published
+            projects, targeted, full_projects = worktrees_incremental.resolve_changed_targets(
+                paths, everything=everything, queued_parents=queued_parents,
+                published=published, resolve=resolve,
+            )
         with self._lock:
             if not self._admitting:
                 return set()
             for project in projects:
                 self._changed_pending[project] = 0
-            for project, sweeps in list(self._changed_pending.items()):
-                if sweeps >= _CHANGED_RETRY_SWEEPS:
-                    del self._changed_pending[project]
-                else:
-                    self._changed_pending[project] = sweeps + 1
-            return set(self._changed_pending)
+            expired = [p for p, s in self._changed_pending.items() if s >= _CHANGED_RETRY_SWEEPS]
+            for project in expired:
+                del self._changed_pending[project]
+            for project in self._changed_pending:
+                self._changed_pending[project] += 1
+            pending = set(self._changed_pending)
+        if targeted or full_projects:
+            self.incremental.record_targets(targeted, full_projects)
+        for project in expired:
+            self.incremental.clear_targets(project)
+        return pending
 
     def publication_failed(self, project: str, error: Exception) -> None:
         project = _identity(project, name="project")
         with self._lock:
             self._publication_errors[project] = str(error)[:1024] or type(error).__name__
+        self.incremental.discard(project)
         self.observations.publication_failed(project, error)
         if self.hook_facts is not None:
             self.hook_facts.withdraw(project)

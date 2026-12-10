@@ -6,10 +6,11 @@
 #
 # NON-REQUIRED and never a promotion or publication prerequisite: required
 # pull-request and promotion testing stay unit-only (CONTRIBUTING.md "Test
-# Portfolio Discipline"). Pull requests run only the applications whose
-# sources changed (path-gated specialized suite). The daily schedule and a
-# manual dispatch without `ref` run the full roster against Main's exact
-# promoted apps/ bytes; a dispatch with `ref` runs that candidate instead.
+# Portfolio Discipline"). Automatic pull_request and schedule triggers are
+# disabled pending rearchitecture so this heavy multi-OS workflow does not
+# saturate the shared GitHub-hosted runner pool; run on demand via
+# workflow_dispatch (without `ref` to test Main's promoted apps/ bytes, or
+# with `ref` for a candidate).
 #
 # The producer's build toolchain comes from the governed package feed by
 # default and fails closed without it. GitHub-hosted runners have no such
@@ -23,34 +24,6 @@
 name: Footprint conformance
 
 on:
-  pull_request:
-    branches: [dev]
-    paths:
-      - .github/workflows/footprint-conformance.yml
-      - tools/footprint_conformance.py
-      - tools/footprint_conformance_guard.py
-      - tools/footprint_conformance_producer.py
-      - tools/footprint_conformance_roster.py
-      - tools/test_footprint_conformance.py
-      - tools/footprint_transition.py
-      - tools/test_footprint_transition.py
-      - tools/application_footprint.py
-      - tools/application_roster.py
-      - tools/bootstrap_manager_release.py
-      - tools/runtime_application_project.py
-      - tools/plugin_test_environment.py
-      - tools/plugin_test_lifecycle.py
-      - apps/**
-      - install/**
-      - libs/**
-      - plugins/**
-      - services/**
-      - worktree-manager/**
-      - fleet-manager/**
-      - "!**/*.md"
-      - "!**/tests/**"
-  schedule:
-    - cron: "23 7 * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -73,8 +46,8 @@ on:
         default: both
 
 concurrency:
-  group: footprint-conformance-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: footprint-conformance-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -95,17 +68,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - id: source
         name: Pin the exact source and composition mode
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.ref }}
         run: |
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          if [ "$EVENT_NAME" = pull_request ] || [ -n "$INPUT_REF" ]; then
+          if [ -n "$INPUT_REF" ]; then
             echo "mode=candidate" >> "$GITHUB_OUTPUT"
           else
             echo "mode=main" >> "$GITHUB_OUTPUT"
@@ -116,18 +88,12 @@ jobs:
       - id: select
         name: Map changes or inputs to applications
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           INPUT_APPS: ${{ inputs.apps }}
           INPUT_OS: ${{ inputs.os }}
         run: |
           set -euf
           args=()
-          if [ "$EVENT_NAME" = pull_request ]; then
-            git diff --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths.txt"
-            args+=(--changed-paths-file "$RUNNER_TEMP/changed-paths.txt")
-          elif [ -n "$INPUT_APPS" ]; then
+          if [ -n "$INPUT_APPS" ]; then
             for app in $INPUT_APPS; do args+=(--app "$app"); done
             args+=(--limit 0)
           else
@@ -153,7 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:

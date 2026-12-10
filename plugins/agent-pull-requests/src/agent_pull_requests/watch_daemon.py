@@ -28,7 +28,8 @@ from work_coalescing_singleton import CoalescingServer
 from .watch_contract import ALL_TRANSITIONS, DEFAULT_UNTIL, Baseline, PRSnapshot
 from .watch_delivery import Deliveries
 from .watch_notification import (
-    ACKNOWLEDGED_NOTIFICATIONS, CALLBACK_TIMEOUT, default_notify, positive_seconds, validate_notify,
+    ACKNOWLEDGED_NOTIFICATIONS, CALLBACK_TIMEOUT, LEGACY_CALLBACK_CWD, SUBSCRIBER_CWD,
+    default_notify, positive_seconds, validate_notify,
 )
 from .watch_registry import FiredEvent, WatchKey, WatchRegistry
 from .watch_storage import (
@@ -130,7 +131,10 @@ class WatchDaemon:
         native_fetch: NativeFetch | None = None,
         effect_guard: Callable[[], None] | None = None,
         on_storage_refusal: Callable[[], None] | None = None,
+        supports_callback_cwd: bool = False,
     ) -> None:
+        if supports_callback_cwd and persist:
+            raise ValueError("callback cwd persistence requires isolated v2 storage")
         self._registry = WatchRegistry()
         self._fetch = fetch
         self._native_fetch = native_fetch
@@ -146,6 +150,7 @@ class WatchDaemon:
         self._persist_lock = threading.RLock()
         self._persistence_guard: Callable[[], None] | None = None
         self._guarded_storage = False
+        self._supports_callback_cwd = supports_callback_cwd
         self._state_reader: Callable[[], list[dict[str, Any]]] | None = None
         self._state_writer: Callable[
             [list[dict[str, Any]], Callable[[], None] | None], None
@@ -209,6 +214,7 @@ class WatchDaemon:
             [list[dict[str, Any]], Callable[[], None] | None], None
         ] | None,
         timeout: float,
+        supports_callback_cwd: bool = False,
     ) -> None:
         """Bind an explicitly adopted storage authority under the persistence lock."""
         if not self._persist_lock.acquire(timeout=positive_seconds(timeout)):
@@ -216,6 +222,9 @@ class WatchDaemon:
         try:
             self._state_reader = read_state
             self._state_writer = write_state
+            self._supports_callback_cwd = supports_callback_cwd and (
+                read_state is not None and write_state is not None
+            )
             if read_state is not None or write_state is not None:
                 self._guarded_storage = True
         finally:
@@ -407,9 +416,17 @@ class WatchDaemon:
                         return {"error": "watch restart requires a compatible executor generation"}
                     if self._persist_enabled:
                         try:
-                            self._read_state()
+                            state_entries = self._read_state()
                         except (OSError, ValueError):
                             return {"error": "watch restart state admission refused"}
+                        if (
+                            isinstance(state_entries, VersionedSubscriptions)
+                            and state_entries.engine_generation is not None
+                            and requester < state_entries.engine_generation
+                        ):
+                            return {
+                                "error": "watch restart requires a compatible executor generation",
+                            }
                 with self._admission:
                     self._accepting_mutations = False
                     self._lifecycle_shutdown_event.set()
@@ -422,9 +439,16 @@ class WatchDaemon:
 
         try:
             protocol = payload.get("notification_protocol")
-            if "notification_protocol" in payload and protocol != ACKNOWLEDGED_NOTIFICATIONS:
+            if "notification_protocol" in payload and protocol not in (
+                ACKNOWLEDGED_NOTIFICATIONS, LEGACY_CALLBACK_CWD,
+            ):
                 raise ValueError("unsupported notification protocol")
             acknowledged = protocol == ACKNOWLEDGED_NOTIFICATIONS
+            legacy_cwd = protocol == LEGACY_CALLBACK_CWD
+            raw_notify = payload.get("notify", {})
+            wants_cwd = legacy_cwd or (isinstance(raw_notify, dict) and "cwd" in raw_notify)
+            if wants_cwd and not self._supports_callback_cwd:
+                raise ValueError("watch owner lacks subscriber_cwd/v1")
             if acknowledged and not self._persist_enabled:
                 raise ValueError("acknowledged notifications require durable state")
             number = payload.get("number")
@@ -456,7 +480,12 @@ class WatchDaemon:
                 raise ValueError("until must contain supported transitions")
             if continuous and not {"merged", "closed"} <= set(until):
                 raise ValueError("continuous notifications must observe both terminal states")
-            notify = validate_notify(payload.get("notify", {}), acknowledged)
+            notify = validate_notify(
+                raw_notify, acknowledged,
+                callback_cwd=wants_cwd and (acknowledged or legacy_cwd),
+                require_existing_cwd=wants_cwd,
+            )
+            callback_context = "cwd" in notify
             timeout = payload.get("timeout")
             if timeout is not None:
                 timeout = positive_seconds(timeout)
@@ -505,6 +534,8 @@ class WatchDaemon:
                     "registered": True, "registration_id": previous.registration_id,
                     "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
                     "snapshot_protocol": "agent-worktrees.pr-snapshot/v1", "continuous": True,
+                    **({"callback_context_protocol": SUBSCRIBER_CWD,
+                        "callback_cwd": notify["cwd"]} if callback_context else {}),
                 }
             sub = self._registry.register(
                 key, identity, until=tuple(until), notify=notify,
@@ -515,6 +546,7 @@ class WatchDaemon:
                     Baseline.from_snapshot(snap)
                     if command and not (snap.merged or snap.closed_unmerged) else None
                 ),
+                callback_context=callback_context,
             )
             terminal_event = self._registry.admit_terminal(key, identity, snap) if command else None
             try:
@@ -525,7 +557,8 @@ class WatchDaemon:
                 self._ensure_poller(key)
                 return {
                     "error": "registration durability is uncertain",
-                    "ambiguous_registration": True, "registration_id": sub.registration_id,
+                    "ambiguous_registration": True,
+                    **({"registration_id": sub.registration_id} if acknowledged else {}),
                 }
             except OSError:
                 self._registry.restore_registration(key, sub, previous)
@@ -533,19 +566,32 @@ class WatchDaemon:
         if terminal_event is not None:
             self._deliveries.resume()
         self._ensure_poller(key)
-        return (
-            {"registered": True, "registration_id": sub.registration_id,
-             "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
-             **({"snapshot_protocol": "agent-worktrees.pr-snapshot/v1",
-                 "continuous": continuous} if command else {})}
-            if acknowledged else {"registered": True}
+        cwd_echo = (
+            {"callback_context_protocol": SUBSCRIBER_CWD, "callback_cwd": notify["cwd"]}
+            if callback_context else {}
         )
+        if acknowledged:
+            return {
+                "registered": True, "registration_id": sub.registration_id,
+                "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+                **cwd_echo,
+                **({"snapshot_protocol": "agent-worktrees.pr-snapshot/v1",
+                    "continuous": continuous} if command else {}),
+            }
+        if legacy_cwd:
+            return {
+                "registered": True,
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                **cwd_echo,
+            }
+        return {"registered": True}
 
     def _capabilities(self) -> list[str]:
         from .watch_provider import CONTINUOUS_NOTIFICATIONS, NATIVE_SNAPSHOTS
 
         return [
             ACKNOWLEDGED_NOTIFICATIONS,
+            *([SUBSCRIBER_CWD] if self._supports_callback_cwd else []),
             *([NATIVE_SNAPSHOTS, CONTINUOUS_NOTIFICATIONS] if self._native_fetch else []),
         ]
 
@@ -791,6 +837,16 @@ class WatchDaemon:
                 with self._persist_lock:
                     before = self._registry.revision()
                     previous = self._registry.snapshot_state()
+                    previous_sids = {
+                        (
+                            entry["repo"], entry["number"], entry["subscriber_id"],
+                            entry.get("worktrees_command", ""),
+                        ): self._registry.storage_id_for(
+                            entry["repo"], entry["number"], entry["subscriber_id"],
+                            entry.get("worktrees_command", ""),
+                        )
+                        for entry in previous
+                    }
                     fired = (
                         self._registry.apply_snapshot(
                             key, snap, fetch_revision=fetch_revision,
@@ -806,7 +862,7 @@ class WatchDaemon:
                                     self._deliveries.legacy(event)
                             raise
                         except OSError:
-                            self._registry.restore_state([
+                            missing = [
                                 entry for entry in previous
                                 if self._registry.subscriber(
                                     WatchKey(
@@ -814,7 +870,21 @@ class WatchDaemon:
                                         entry.get("worktrees_command", ""),
                                     ), entry["subscriber_id"],
                                 ) is None
-                            ])
+                            ]
+                            if missing:
+                                sids = tuple(
+                                    sid for entry in missing
+                                    if (sid := previous_sids.get((
+                                        entry["repo"], entry["number"], entry["subscriber_id"],
+                                        entry.get("worktrees_command", ""),
+                                    ))) is not None
+                                )
+                                rollback = VersionedSubscriptions(
+                                    missing,
+                                    storage_ids=sids if len(sids) == len(missing) else None,
+                                    allow_callback_cwd=self._supports_callback_cwd,
+                                )
+                                self._registry.restore_state(rollback)
                             raise
             except OSError:
                 self._shutdown_event.wait(timeout=self._poll_interval)

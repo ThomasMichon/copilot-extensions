@@ -39,7 +39,17 @@ def _core() -> ModuleType:
 
 
 def _cmd_stop(args: argparse.Namespace) -> None:
+    from . import bridge_stop_cli
     from .client import BridgeClientError
+
+    try:
+        use_bridge = bridge_stop_cli.selected(args)
+    except argparse.ArgumentTypeError as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+    if use_bridge:
+        bridge_stop_cli.stop(args)
+        return
 
     client = _core()._get_client()
     if getattr(args, "grace", None) is not None or getattr(args, "json", False):
@@ -669,10 +679,12 @@ def _cmd_agent(args: argparse.Namespace) -> None:
 
 def register_session_lifecycle_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     stop_p = sub.add_parser("stop", help="Stop a session (with --grace, ask the agent to wind down first)")
-    stop_p.add_argument("session_id", help="Session ID")
+    stop_p.add_argument("session_id", help="Session ID (or exact bridge handle/native ID with --bridge)")
     stop_p.add_argument("--force", action="store_true", help="Tear down even with active background sub-agent tasks (kills them), skipping any --grace notice. Prefer waiting for them to finish.")
     stop_p.add_argument("--grace", type=_grace_seconds, default=None, metavar="SECONDS", help="Cooperative stop: queue a wind-down notice (never interrupting a running turn), wait up to SECONDS for the agent to act on it and settle, then stop the session either way. A notice still queued at the deadline is withdrawn.")
     stop_p.add_argument("--reap-host", action="store_true", help="Also retire the owned Session Host child instead of preserving it for reattachment")
+    from . import bridge_stop_cli
+    bridge_stop_cli.register(stop_p)
     stop_p.set_defaults(func=_cmd_stop)
 
     end_p = sub.add_parser("end", help="End (delete) a session")

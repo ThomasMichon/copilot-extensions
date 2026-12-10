@@ -893,6 +893,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         content_recheck=lambda: core._status_monitor_recheck(governance, "pre-mutation:render-status"),
                         publication_lock=state_lock, retry_epoch_conflicts=2,
                         publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
+                        allow_incremental=roster_cadence.incremental_allowed(core.cfg.project_name()),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
                     )),
                     roster_failure=worktrees_runtime.producer_failed,

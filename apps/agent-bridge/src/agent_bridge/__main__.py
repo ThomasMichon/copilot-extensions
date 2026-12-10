@@ -251,6 +251,14 @@ def _guard_project_scope(parser: argparse.ArgumentParser, args: argparse.Namespa
                 return
         except argparse.ArgumentTypeError as error:
             parser.error(str(error))
+    if command == "stop":
+        from .bridge_stop_cli import selected as stop_selected
+
+        try:
+            if stop_selected(args):
+                return
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
     parser.error(
         f"--project {args.project!r} is not meaningful for '{command or '(no command)'}': "
         f"it scopes only the project-addressed verbs ({'/'.join(sorted(_PROJECT_CONSUMING_VERBS))}). Remove --project, or use one of those verbs."

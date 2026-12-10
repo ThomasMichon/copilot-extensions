@@ -39,10 +39,12 @@ which explicitly.").
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from agent_procutil import no_window_kwargs
@@ -51,6 +53,10 @@ from . import claimant
 from . import config as cfg
 from . import machine_identity
 from .codename_attribution import split_codename_selector, worktree_short_id
+
+_PRE_RESOLVED_PROBES: contextvars.ContextVar[
+    dict[str, tuple[bool, tuple[str, str] | None]] | None
+] = contextvars.ContextVar("_PRE_RESOLVED_PROBES", default=None)
 
 #: Escape hatch: set truthy to disable the cross-machine SSH scan entirely
 #: (mirrors ``claimant.py``'s ``AGENT_WORKTREES_NO_REMOTE_CLAIMANT``), so a
@@ -189,13 +195,19 @@ def _probe_machine_response(
     string comparison) even when called directly rather than through
     :func:`resolve_codename_cross_machine`'s already-filtered scan.
     """
-    try:
-        config = cfg.load_config()
-    except Exception:
-        config = None
-    if config is not None and machine_identity.is_local_machine(machine_key, config):
-        return None
-    resolved = claimant.resolve_machine_ssh(machine_key)
+    pre_resolved = _PRE_RESOLVED_PROBES.get()
+    if pre_resolved is not None and machine_key in pre_resolved:
+        is_local, resolved = pre_resolved[machine_key]
+        if is_local:
+            return None
+    else:
+        try:
+            config = cfg.load_config()
+        except Exception:
+            config = None
+        if config is not None and machine_identity.is_local_machine(machine_key, config):
+            return None
+        resolved = claimant.resolve_machine_ssh(machine_key)
     if resolved is None:
         if strict:
             raise IncompleteCodenameLookupError(f"Codename lookup is unavailable on '{machine_key}'")
@@ -320,25 +332,55 @@ def resolve_codename_cross_machine(
     elif not isinstance(project, str) or not cfg._PROJECT_NAME_RE.fullmatch(project):
         return []
     try:
-        self_machine = cfg.load_config().machine
+        loaded_config = cfg.load_config()
+        self_machine = loaded_config.machine
     except Exception:
         if compound:
             raise IncompleteCodenameLookupError("Codename lookup local machine is unavailable")
+        loaded_config = None
         self_machine = None
     matches: list[RemoteCodenameMatch] = []
     keys = (
         _known_machine_keys(exclude=self_machine, strict=True)
         if compound else _known_machine_keys(exclude=self_machine)
     )
-    for machine_key in keys:
+    if not keys:
+        return matches
+
+    def _probe_one(machine_key: str) -> list[RemoteCodenameMatch]:
         if compound:
-            matches.extend(_probe_compound_machine(
+            return _probe_compound_machine(
                 machine_key, project, codename, *compound, timeout=timeout,
-            ))
-            continue
+            )
         worktree_id = _probe_machine(machine_key, project, codename, timeout=timeout)
-        if worktree_id:
-            matches.append(RemoteCodenameMatch(machine=machine_key, worktree_id=worktree_id))
+        return [RemoteCodenameMatch(machine=machine_key, worktree_id=worktree_id)] if worktree_id else []
+
+    if len(keys) == 1:
+        matches.extend(_probe_one(keys[0]))
+        return matches
+
+    # Pre-resolve config locality and SSH routes on the caller thread so worker
+    # threads never reload configuration or mutate process-global _ACTIVE_PROJECT.
+    pre_resolved: dict[str, tuple[bool, tuple[str, str] | None]] = {}
+    for key in keys:
+        is_local = (
+            loaded_config is not None
+            and machine_identity.is_local_machine(key, loaded_config)
+        )
+        route = None if is_local else claimant.resolve_machine_ssh(key)
+        pre_resolved[key] = (is_local, route)
+
+    token = _PRE_RESOLVED_PROBES.set(pre_resolved)
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, len(keys))) as pool:
+            futures = [
+                pool.submit(contextvars.copy_context().run, _probe_one, key)
+                for key in keys
+            ]
+            for fut in futures:
+                matches.extend(fut.result())
+    finally:
+        _PRE_RESOLVED_PROBES.reset(token)
     return matches
 
 

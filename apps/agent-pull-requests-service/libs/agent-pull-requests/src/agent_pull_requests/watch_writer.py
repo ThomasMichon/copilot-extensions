@@ -369,17 +369,25 @@ class WatchWriter:
         def read_isolated() -> list[dict[str, Any]]:
             return read_active_subscriptions(self.root, self._lease, authority)
 
+        def storage_id_for_entry(entry: dict[str, Any]) -> str | None:
+            return self.daemon._registry.storage_id_for(
+                str(entry["repo"]), int(entry["number"]), str(entry["subscriber_id"]),
+                str(entry.get("worktrees_command", "")),
+            )
+
         def write_isolated(
             entries: list[dict[str, Any]], before_replace: Callable[[], None] | None,
         ) -> None:
             write_active_subscriptions(
                 self.root, self._lease, entries, authority,
                 before_replace=before_replace,
+                storage_id_for_entry=storage_id_for_entry,
             )
 
         self.daemon.set_state_storage(
             read_state=read_isolated, write_state=write_isolated,
             timeout=self._remaining(deadline),
+            supports_callback_cwd=True,
         )
         self.daemon.reload_state(
             timeout=self._remaining(deadline),

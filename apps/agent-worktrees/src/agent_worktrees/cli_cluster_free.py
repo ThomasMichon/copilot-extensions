@@ -7,6 +7,7 @@ not just parser help: transitive deferred-global dependencies need runtime proof
 CLUSTER_FREE_MODULES: frozenset[str] = frozenset({
     "attribution_prepare_cli",
     "agenda_cli",
+    "identity_github_cli",
     "identity_vault_cli",
     "claims_cli",
     "cleanup_gc_cli",

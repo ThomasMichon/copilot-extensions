@@ -93,9 +93,15 @@ def execution_settings(
     values: dict[str, str] = {}
     sources: dict[str, str] = {}
     status = "resolved"
+    copilot_override = effective_env.get("COPILOT_HOME", "").strip()
+    copilot_home = (
+        Path(copilot_override)
+        if copilot_override and os.path.isabs(copilot_override)
+        else Path.home() / ".copilot"
+    )
     try:
         data = json.loads(strip_comments(
-            (Path.home() / ".copilot" / "settings.json").read_text(encoding="utf-8")
+            (copilot_home / "settings.json").read_text(encoding="utf-8")
         ))
         if not isinstance(data, dict):
             raise ValueError("settings must be an object")

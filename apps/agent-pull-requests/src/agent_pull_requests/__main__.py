@@ -769,7 +769,6 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     from .native_cli import MergeMethodAction, validate_selector
-    from .watch_contract import ALL_TRANSITIONS
 
     parser = argparse.ArgumentParser(
         prog="agent-pull-requests",
@@ -866,53 +865,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     watch_sub = watch.add_subparsers(dest="watch_command", required=True)
 
-    watch_subscribe = watch_sub.add_parser(
-        "subscribe",
-        help="register interest in a PR; returns immediately (boots the daemon if needed)",
-    )
-    watch_subscribe.add_argument("--repo", required=True, type=_validate_repo_slug)
-    watch_subscribe.add_argument("--number", required=True, type=int)
-    watch_subscribe.add_argument(
-        "--subscriber-id", required=True, help="caller-chosen unique id for this registration"
-    )
-    watch_subscribe.add_argument(
-        "--until",
-        action="append",
-        choices=ALL_TRANSITIONS,
-        help="transition(s) to wake on (default: merged, closed); repeatable",
-    )
-    watch_subscribe.add_argument(
-        "--timeout", type=float, default=None, help="also fire (timed_out) after this many seconds"
-    )
-    watch_subscribe.add_argument(
-        "--acknowledged-notifications", action="store_true",
-        help="opt in to durable at-least-once callbacks; exit 0 acknowledges the event",
-    )
-    watch_subscribe.add_argument(
-        "--notify-timeout", type=float, default=None,
-        help="acknowledged callback deadline in seconds (positive, at most 30; default: 30)",
-    )
-    watch_subscribe.add_argument(
-        "--notify-argv",
-        nargs="+",
-        metavar="ARGV",
-        help="command to run (no agent-pull-requests-specific meaning; the "
-        "fired event is passed as JSON on its stdin) when this fires -- "
-        "use an idempotent consumer when opting into acknowledged notifications",
-    )
-    watch_subscribe.add_argument(
-        "--notify-stdin", action="store_true",
-        help="read a bounded notify JSON specification from stdin (supports option-looking argv)",
-    )
-    watch_subscribe.add_argument("--json", action="store_true")
-    watch_subscribe.add_argument(
-        "--worktrees-command", help="absolute attributable command for native configured snapshots",
-    )
-    watch_subscribe.add_argument(
-        "--continuous", action="store_true",
-        help="retain native acknowledged subscription through terminal delivery",
-    )
-    watch_subscribe.set_defaults(handler=_cmd_watch_subscribe)
+    from .watch_subscription import add_subscribe_parser
+
+    add_subscribe_parser(watch_sub, repo_type=_validate_repo_slug, handler=_cmd_watch_subscribe)
 
     watch_unsubscribe = watch_sub.add_parser(
         "unsubscribe", help="cancel a registration or its pending delivery"

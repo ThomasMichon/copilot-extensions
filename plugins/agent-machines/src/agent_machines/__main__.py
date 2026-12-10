@@ -229,6 +229,8 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    from . import storage_advice as _storage_advice
+
     identity = _resolve_machine_identity(args)
     machine = identity.canonical
     reports = _layout.inspect_layouts(
@@ -236,6 +238,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         repo=args.repo,
         accepted_machines=identity.accepted,
     )
+    storage_advisories = _storage_advice.inspect_windows_storage()
     ok = all(report.ok for report in reports)
     if args.json:
         print(
@@ -247,6 +250,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     "machine_identity_warnings": list(identity.warnings),
                     "ok": ok,
                     "repos": [report.to_dict() for report in reports],
+                    "storage_advisories": storage_advisories,
                 },
                 indent=2,
             )
@@ -256,6 +260,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"doctor for {machine}")
     for warning in identity.warnings:
         print(f"  [advisory] machine-topology: {warning}")
+    for advisory in storage_advisories:
+        print(f"  [advisory] {advisory['code']}: {advisory['message']}")
     if not reports:
         print("  no adopted repos found")
         return 0
