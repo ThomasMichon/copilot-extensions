@@ -6,7 +6,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from typing import Any
+
+from agent_procutil.owned_process import OwnedCleanupError
 
 from .native_command import run_command
 
@@ -45,7 +48,10 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
 
     add_complete_parser(subparsers, repo_type, handler)
 
-    for name in ("author-capabilities", "update", "push", "ready", "nudge", "resolve-thread", "reopen-thread"):
+    for name in (
+        "author-capabilities", "update", "push", "ready", "nudge",
+        "resolve-thread", "reopen-thread", "comment", "review",
+    ):
         author = subparsers.add_parser(name, help={
             "author-capabilities": "read target-qualified native author capabilities",
             "update": "repair existing native PR metadata without pushing",
@@ -54,6 +60,8 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             "nudge": "request the target's configured automated reviewer without a comment",
             "resolve-thread": "close one exact native discussion (ADO/GitHub) through the selected Worktrees owner",
             "reopen-thread": "reopen one exact native discussion (ADO/GitHub) through the selected Worktrees owner",
+            "comment": "post one candidate-fenced PR comment (GitHub/Gitea) with receipt readback",
+            "review": "submit one candidate-fenced PR review (GitHub/Gitea) with receipt readback",
         }[name], allow_abbrev=False)
         author.add_argument("--repo", required=True, type=repo_type)
         author.add_argument("--worktrees-command", required=True, type=validate_selector)
@@ -66,6 +74,16 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
         author.add_argument("--json", action="store_true")
         author.set_defaults(handler=handler)
         if name == "author-capabilities":
+            continue
+        if name in ("comment", "review"):
+            author.add_argument("--number", required=True, type=int)
+            author.add_argument("--expected-head", required=True)
+            author.add_argument("--operation-id", required=True)
+            if name == "review":
+                author.add_argument("--event", required=True)
+            feedback_body = author.add_mutually_exclusive_group(required=(name == "comment"))
+            feedback_body.add_argument("--body")
+            feedback_body.add_argument("--body-file")
             continue
         if name in ("resolve-thread", "reopen-thread"):
             author.add_argument("--number", required=True, type=int)
@@ -112,6 +130,15 @@ def capability(args: Any, prefix: list[str], operation: str | None = None) -> di
             timeout=20.0,
             **run_kwargs,
         )
+    except OwnedCleanupError as cleanup_error:
+        try:
+            cleanup_error.retry_cleanup(deadline=time.monotonic() + 5.0)
+        except Exception as retry_exc:
+            raise cleanup_error from retry_exc
+        raise ValueError(
+            "Native author capability probe failed before dispatch after delayed cleanup settlement; "
+            "no author operation was attempted"
+        ) from None
     except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ValueError(
             f"Native author capability probe failed before dispatch: {exc}; "
@@ -133,6 +160,8 @@ def capability(args: Any, prefix: list[str], operation: str | None = None) -> di
         or operation == "reviewer-request" and body.get("provider") != "github"
         or operation in ("thread-resolve", "thread-reopen")
         and body.get("provider") not in ("azure-devops", "github")
+        or operation in ("comment-post", "review-submit")
+        and body.get("provider") not in ("github", "gitea")
         or options and body["operations"].get("worker-policy-config") is not True
     ):
         raise ValueError(
@@ -170,6 +199,8 @@ def readiness_failure(repo: str, number: int, error: str, *,
 def run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     try:
         return _run(args, prefix)
+    except OwnedCleanupError:
+        raise
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
         if args.command != "update":
             raise
@@ -187,6 +218,8 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
                 "claimant-dir": True,
                 "merge-consent": True,
                 "merge-dry-run": True,
+                "comment-post": True,
+                "review-submit": True,
             },
         }
     if args.command == "ready" and args.number < 1:
