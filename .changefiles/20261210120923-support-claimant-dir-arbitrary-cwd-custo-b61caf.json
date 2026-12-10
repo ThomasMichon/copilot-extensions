@@ -1,0 +1,9 @@
+{
+  "comment": "Support --claimant-dir arbitrary-CWD custody on native complete and cancel-creation commands.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
