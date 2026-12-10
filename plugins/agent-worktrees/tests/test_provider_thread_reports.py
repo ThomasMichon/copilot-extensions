@@ -172,10 +172,31 @@ def test_gitea_thread_report_without_total_count_marks_completeness_unknown(
 # ---------------------------------------------------------------------------
 
 
+def _new_github_provider(**kwargs: Any) -> github.GitHubProvider:
+    github_cls: Any = github.GitHubProvider
+    return github_cls(**kwargs)  # type: ignore[no-any-return]
+
+
+def test_github_graphql_queries_have_balanced_braces() -> None:
+    for query in (github_threads._PAGED_THREADS_QUERY, github_threads._PAGED_COMMENTS_QUERY):
+        depth = 0
+        opened = False
+        for index, char in enumerate(query):
+            if char == "{":
+                depth += 1
+                opened = True
+            elif char == "}":
+                depth -= 1
+                assert depth >= 0, f"unmatched closing brace at {index}: {query}"
+                if depth == 0:
+                    assert index == len(query) - 1, f"premature outer close at {index}: {query}"
+        assert opened and depth == 0, f"unclosed braces (depth={depth}): {query}"
+
+
 def test_github_thread_report_paginates_threads_and_nested_comments_with_ghes_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    provider = github.GitHubProvider()
+    provider = _new_github_provider()
     seen_args: list[list[str]] = []
 
     def fake_run_cli(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -293,7 +314,7 @@ def test_github_thread_report_paginates_threads_and_nested_comments_with_ghes_ho
 def test_github_thread_report_fails_closed_on_nested_comment_error_and_repeated_cursor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    provider = github.GitHubProvider()
+    provider = _new_github_provider()
 
     def failing_nested(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "PullRequestReviewThread" in " ".join(args):
@@ -353,7 +374,7 @@ def test_github_thread_report_fails_closed_on_nested_comment_error_and_repeated_
 def test_github_thread_report_rejects_invalid_api_base_and_sets_enterprise_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    provider = github.GitHubProvider()
+    provider = _new_github_provider()
     monkeypatch.setattr(
         github_threads, "run_cli",
         lambda *_a, **_k: pytest.fail("invalid api_base must not invoke gh"),
@@ -378,4 +399,60 @@ def test_github_thread_report_rejects_invalid_api_base_and_sets_enterprise_token
     assert captured_env["GH_ENTERPRISE_TOKEN"] == "tok-ghe"
     assert captured_env["GH_TOKEN"] == "tok-ghe"
     assert captured_env["GH_HOST"] == "ghe.example.com"
+
+
+def test_github_scoped_report_capture_paginates_and_preserves_native_identities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_calls: list[list[str]] = []
+
+    def fake_capture(args: list[str]) -> str:
+        captured_calls.append(args)
+        assert args[:4] == ["api", "--hostname", "github.com", "https://api.github.com/graphql"]
+        if "variables[threadId]=PRRT_1" in args:
+            assert "variables[after]=C1" in args
+            return json.dumps({
+                "data": {"node": {"comments": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"id": "PRRC_2", "databaseId": 302, "author": {"login": "dev"}, "body": "done"}],
+                }}},
+            })
+        if "variables[after]=T1" in args:
+            return json.dumps({
+                "data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{
+                        "id": "PRRT_2", "isResolved": True, "isOutdated": False, "path": "b.py",
+                        "comments": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [{"id": "PRRC_3", "databaseId": 303, "author": {"login": "rev"}, "body": "lgtm"}],
+                        },
+                    }],
+                }}}},
+            })
+        return json.dumps({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": True, "endCursor": "T1"},
+                "nodes": [{
+                    "id": "PRRT_1", "isResolved": False, "isOutdated": False, "path": "a.py",
+                    "comments": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "C1"},
+                        "nodes": [{"id": "PRRC_1", "databaseId": 301, "author": {"login": "rev"}, "body": "fix"}],
+                    },
+                }],
+            }}}},
+        })
+
+    monkeypatch.setattr(
+        github_threads, "run_cli",
+        lambda *_a, **_k: pytest.fail("scoped capture must not invoke raw run_cli"),
+    )
+    provider = _new_github_provider(report_capture=fake_capture)
+    report = thread_report(provider, "org/repo", 7)
+    assert report["complete"] is True
+    assert report["error"] == ""
+    assert [t["native_id"] for t in report["threads"]] == ["PRRT_1", "PRRT_2"]
+    assert [c["id"] for c in report["threads"][0]["comments"]] == ["PRRC_1", "PRRC_2"]
+    assert len(captured_calls) == 3
+
 

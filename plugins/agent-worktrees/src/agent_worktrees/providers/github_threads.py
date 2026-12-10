@@ -22,7 +22,7 @@ _PAGED_THREADS_QUERY = (
     "nodes{id isResolved isOutdated path line originalLine "
     "comments(first:50){pageInfo{hasNextPage endCursor}"
     "nodes{id databaseId author{login} body createdAt updatedAt "
-    "commit{oid} originalCommit{oid}}}}}}}"
+    "commit{oid} originalCommit{oid}}}}}}}}"
 )
 
 _PAGED_COMMENTS_QUERY = (
@@ -65,11 +65,19 @@ def _graphql_page(
     string_fields: dict[str, str],
     int_fields: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    if provider._report_capture is not None:
+        from . import github_report_capture
+
+        fields: dict[str, Any] = {**string_fields, **(int_fields or {})}
+        captured_payload, captured_err = github_report_capture.threads(
+            provider._report_capture, query, fields,
+        )
+        return dict(captured_payload) if isinstance(captured_payload, dict) else {}, str(captured_err)
     args = ["gh", "api", "--hostname", host, "graphql", "-f", f"query={query}"]
     for key, value in string_fields.items():
         args += ["-f", f"{key}={value}"]
-    for key, value in (int_fields or {}).items():
-        args += ["-F", f"{key}={value}"]
+    for int_key, int_value in (int_fields or {}).items():
+        args += ["-F", f"{int_key}={int_value}"]
     env = provider._env(token, host=host)
     if token:
         env.update({
@@ -122,17 +130,21 @@ def _comment_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _page_info(container: dict[str, Any]) -> tuple[bool, str | None, str]:
+def _page_info(
+    container: dict[str, Any], *, allow_absent: bool = False,
+) -> tuple[bool, str | None, bool, str]:
+    if "pageInfo" not in container and allow_absent:
+        return False, None, False, ""
     info = container.get("pageInfo")
     if not isinstance(info, dict) or type(info.get("hasNextPage")) is not bool:
-        return False, None, "missing GraphQL pageInfo"
+        return False, None, False, "missing GraphQL pageInfo"
     has_next = bool(info["hasNextPage"])
     cursor = info.get("endCursor")
     if has_next:
         if not isinstance(cursor, str) or not cursor:
-            return False, None, "GraphQL pageInfo hasNextPage without endCursor"
-        return True, cursor, ""
-    return False, None, ""
+            return False, None, False, "GraphQL pageInfo hasNextPage without endCursor"
+        return True, cursor, True, ""
+    return False, None, True, ""
 
 
 def _paginate_thread_comments(
@@ -142,31 +154,35 @@ def _paginate_thread_comments(
     token: str | None,
     thread_id: str,
     first_conn: dict[str, Any],
-) -> tuple[list[dict[str, Any]], str]:
+    allow_absent_page_info: bool = False,
+) -> tuple[list[dict[str, Any]], bool, str]:
     comments: list[dict[str, Any]] = []
     seen_cursors: set[str] = set()
     conn: dict[str, Any] = first_conn
+    page_info_verified = True
     for _ in range(_MAX_COMMENT_PAGES):
         nodes = conn.get("nodes")
         if not isinstance(nodes, list):
-            return comments, f"invalid comment nodes for thread {thread_id}"
+            return comments, False, f"invalid comment nodes for thread {thread_id}"
         for raw in nodes:
             if not isinstance(raw, dict):
-                return comments, f"invalid comment object in thread {thread_id}"
+                return comments, False, f"invalid comment object in thread {thread_id}"
             entry = _comment_entry(raw)
             if entry is not None:
                 comments.append(entry)
-        has_next, cursor, err = _page_info(conn)
+        has_next, cursor, verified, err = _page_info(conn, allow_absent=allow_absent_page_info)
         if err:
-            return comments, f"thread {thread_id} comments: {err}"
+            return comments, False, f"thread {thread_id} comments: {err}"
+        if not verified:
+            page_info_verified = False
         if not has_next:
-            return comments, ""
+            return comments, page_info_verified, ""
         assert cursor is not None
         if cursor in seen_cursors:
-            return comments, f"thread {thread_id} comments repeated cursor"
+            return comments, False, f"thread {thread_id} comments repeated cursor"
         seen_cursors.add(cursor)
         if not thread_id:
-            return comments, "cannot paginate comments without thread node id"
+            return comments, False, "cannot paginate comments without thread node id"
         payload, gql_err = _graphql_page(
             provider,
             host=host,
@@ -175,38 +191,13 @@ def _paginate_thread_comments(
             string_fields={"threadId": thread_id, "after": cursor},
         )
         if gql_err:
-            return comments, gql_err
+            return comments, False, gql_err
         node = (payload.get("data") or {}).get("node")
         next_conn = node.get("comments") if isinstance(node, dict) else None
         if not isinstance(next_conn, dict):
-            return comments, f"missing comments connection for thread {thread_id}"
+            return comments, False, f"missing comments connection for thread {thread_id}"
         conn = next_conn
-    return comments, f"thread {thread_id} comments exceeded page bound"
-
-
-def _legacy_capture_report(
-    provider: GitHubProvider, repo: str, number: int, *, api_base: str, token: str | None,
-) -> dict[str, Any]:
-    result = provider.get_comment_threads(repo, number, api_base=api_base, token=token)
-    return _report(
-        repo,
-        number,
-        supported=result.supported,
-        complete=False if result.error else None,
-        error=result.error,
-        threads=[
-            {
-                "id": thread.id,
-                "status": thread.status,
-                "file_path": thread.file_path,
-                "comments": [
-                    {"author": comment.author, "text": comment.content}
-                    for comment in thread.comments
-                ],
-            }
-            for thread in result.threads
-        ],
-    )
+    return comments, False, f"thread {thread_id} comments exceeded page bound"
 
 
 def get_report(
@@ -218,39 +209,42 @@ def get_report(
     token: str | None = None,
 ) -> dict[str, Any]:
     """Read all GitHub review threads and nested comments with cursor pagination."""
-    if provider._report_capture is not None:
-        return _legacy_capture_report(provider, repo, number, api_base=api_base, token=token)
+    scoped_capture = provider._report_capture is not None
     try:
         owner, name = provider._split_owner_name(repo)
     except ProviderError as exc:
         return _report(repo, number, supported=False, complete=False, error=str(exc), threads=[])
-    try:
-        if api_base:
-            configured = api_base.strip()
-            parsed = urlparse(configured if "://" in configured else "//" + configured)
-            if (
-                not parsed.hostname
-                or parsed.username
-                or parsed.password
-                or parsed.scheme not in ("", "http", "https")
-                or any(character.isspace() for character in parsed.netloc)
-            ):
-                raise ValueError("invalid configured endpoint")
-        host = provider.authority_endpoint(api_base)
-    except ValueError:
-        return _report(
-            repo,
-            number,
-            supported=False,
-            complete=False,
-            error="GitHub threads endpoint is invalid",
-            threads=[],
-        )
+    if scoped_capture:
+        host = "github.com"
+    else:
+        try:
+            if api_base:
+                configured = api_base.strip()
+                parsed = urlparse(configured if "://" in configured else "//" + configured)
+                if (
+                    not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or parsed.scheme not in ("", "http", "https")
+                    or any(character.isspace() for character in parsed.netloc)
+                ):
+                    raise ValueError("invalid configured endpoint")
+            host = provider.authority_endpoint(api_base)
+        except ValueError:
+            return _report(
+                repo,
+                number,
+                supported=False,
+                complete=False,
+                error="GitHub threads endpoint is invalid",
+                threads=[],
+            )
 
     threads: list[dict[str, Any]] = []
     seen_cursors: set[str] = set()
     after: str | None = None
     display_index = 0
+    completeness_verified = True
     for _ in range(_MAX_THREAD_PAGES):
         string_fields = {"owner": owner, "name": name}
         if after is not None:
@@ -299,17 +293,20 @@ def get_report(
                     error=f"missing comments connection on thread {native_id or display_index}",
                     threads=threads,
                 )
-            comments, comment_err = _paginate_thread_comments(
+            comments, comments_verified, comment_err = _paginate_thread_comments(
                 provider,
                 host=host,
                 token=token,
                 thread_id=native_id,
                 first_conn=comment_conn,
+                allow_absent_page_info=scoped_capture,
             )
             if comment_err:
                 return _report(
                     repo, number, supported=True, complete=False, error=comment_err, threads=threads,
                 )
+            if not comments_verified:
+                completeness_verified = False
             if not comments:
                 continue
             if node.get("isResolved"):
@@ -330,11 +327,20 @@ def get_report(
                 "resolvable": bool(native_id),
                 "comments": comments,
             })
-        has_next, cursor, err = _page_info(conn)
+        has_next, cursor, verified, err = _page_info(conn, allow_absent=scoped_capture)
         if err:
             return _report(repo, number, supported=True, complete=False, error=err, threads=threads)
+        if not verified:
+            completeness_verified = False
         if not has_next:
-            return _report(repo, number, supported=True, complete=True, error="", threads=threads)
+            return _report(
+                repo,
+                number,
+                supported=True,
+                complete=True if completeness_verified else None,
+                error="",
+                threads=threads,
+            )
         assert cursor is not None
         if cursor in seen_cursors:
             return _report(

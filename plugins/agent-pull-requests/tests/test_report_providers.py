@@ -40,7 +40,8 @@ def test_real_provider_reports_cross_optional_client_gateway_seam(
     reads: list[str] = []
     provider: Any
     if provider_name == "github":
-        provider = GitHubProvider()
+        github_provider_cls: Any = GitHubProvider
+        provider = github_provider_cls()
 
         def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
             assert argv == ["gh", "pr", "diff", "7", "--repo", scope["repo"]]
@@ -112,7 +113,8 @@ def test_real_provider_reports_cross_optional_client_gateway_seam(
     state["binding"] = replace(state["binding"], scope=scope, collect=collect)
     reader = ReportReader(reader.consumer_scope, scope, reader.resolve_binding, max_work_seconds=3)
     gateway.reports = {(old_client.binding.principal, old_client.binding.target): reader}
-    client = ReportClient(caller, route_prefix="", binding=old_client.binding, scope=scope)
+    report_client_cls: Any = ReportClient
+    client: Any = report_client_cls(caller, route_prefix="", binding=old_client.binding, scope=scope)
     before = store.path.read_bytes()
 
     async def scenario() -> None:
