@@ -25,7 +25,7 @@ configuration option.
 
 ```text
 agent-pull-requests status --repo <owner/repo> --number <n> [--json]
-agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--json]
+agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]
 agent-pull-requests merge  --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--json]
 agent-pull-requests wait   --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--json]
 agent-pull-requests attribution parse (--text <t> | --body-file <f>) [--json]
@@ -151,7 +151,7 @@ Reads one GitHub pull request and reports:
 ## `create`
 
 ```text
-agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--json]
+agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]
 ```
 
 Opens a pull request via `gh pr create --repo <owner/repo> --head <branch> ...`.
@@ -161,15 +161,16 @@ defaults to the repo's default branch when omitted. Returns the created PR's
 repo/number/url (parsed from `gh`'s printed PR URL).
 
 **Requires a claimant worktree.** Run this from the agent-worktrees worktree
-responsible for the work (the owning project is always the CWD, same
-contract `create-pr`/`pr-watch`/`pr-merge` enforce) -- refuses with an
-actionable message rather than silently opening an unowned PR when CWD
-doesn't trace to a tracked worktree. On success, auto-journals a `pr`-kind
-claim onto that worktree (`agent-worktrees claims add pr`) so `finalize`
-knows the cross-repo work is still outstanding; the result carries
+responsible for the work, or pass `--claimant-dir <abs-path>` pointing at that
+tracked worktree when invoking from an arbitrary working directory -- refuses
+with exit 2 rather than silently opening an unowned PR when neither CWD nor
+`--claimant-dir` traces to a tracked worktree. On success, auto-journals a
+`pr`-kind claim onto that worktree (`agent-worktrees claims add pr`) so
+`finalize` knows the cross-repo work is still outstanding; the result carries
 `claimed_by` (the worktree id) on success, or `claim_warning` when the
 journal step itself failed (the PR was still created -- that failure is
-never fatal to the create).
+never fatal to the create). `--claimant-dir` is rejected with
+`--worktrees-command` (native `create` retains its CWD-bound claimant contract).
 
 ## `merge`
 
@@ -314,17 +315,19 @@ For shutdown/restart boundaries, durability, and recovery detail, see
 
 ## Shared implementation details
 
-1. GitHub-only in this slice.
-2. All verbs shell out via `agent-worktrees repos gh <owner/repo> -- ...` to
-   reuse the existing account/token plumbing instead of inventing a second
-   auth path.
-3. An explicit `owner/repo` target works **without** a local checkout, but
-   the account-selection behavior still comes from `agent-worktrees`:
-   - registered repos can use pinned account data;
-   - unregistered repos fall back to owner-based resolution;
-   - org-owned repos whose actual `gh` login differs from the owner may still
-     warn and use ambient auth until this plugin grows its own lighter-weight
-     resolver.
+1. GitHub-only on the default route (other providers use `--worktrees-command`).
+2. All default GitHub verbs shell out via
+   `agent-worktrees repos gh --require-account <owner/repo> -- ...`, verifying
+   `agent_worktrees/repos-gh-v1.json` (`contract: "agent-worktrees.repos-gh"`,
+   `version: 1`, capability `"require-account"`) in the exact immutable
+   `agent-worktrees` runtime slot to be executed before launching.
+3. Legacy `agent-worktrees` runtimes lacking that descriptor, unmapped or
+   unverified GitHub accounts, and any `"using ambient auth"` diagnostic are
+   refused rather than falling back to ambient authentication.
+4. Claim-identity resolution (`get worktree-id`) and claim journaling
+   (`claims add pr`) route through the same-cell governed `agent-worktrees`
+   peer prefix when running in a governed installation cell, and accept
+   `--claimant-dir <abs-path>` for arbitrary-CWD `create`.
 
 ## Not implemented yet
 

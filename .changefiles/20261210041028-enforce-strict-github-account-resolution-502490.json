@@ -1,0 +1,9 @@
+{
+  "comment": "Enforce strict GitHub account resolution via repos-gh-v1 --require-account, refuse ambient auth, route governed claim calls through same-cell peer prefixes, and add --claimant-dir for arbitrary-CWD create",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
