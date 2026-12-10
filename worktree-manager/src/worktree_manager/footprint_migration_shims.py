@@ -632,20 +632,37 @@ def remove(home: Path) -> dict[str, Any]:
     entries = _load_ledger(home)
     if not entries:
         return {"status": "noop", "restored": 0, "removed": 0}
+    ordered = list(reversed(list(entries.values())))
+    validated_backups: dict[str, bytes] = {}
+    for entry in ordered:
+        if not entry.get("existed"):
+            continue
+        target = Path(entry["path"])
+        if target.is_file() and not target.is_symlink() and not _matches_installed(target.read_bytes(), entry):
+            continue
+        backup_raw = entry.get("backup")
+        if not isinstance(backup_raw, str) or not backup_raw:
+            raise RuntimeError(f"legacy shim backup path missing for {target}")
+        backup = Path(backup_raw)
+        if not backup.is_file():
+            raise RuntimeError(f"legacy shim backup file missing for {target}: {backup}")
+        data = backup.read_bytes()
+        expected_sha = entry.get("sha256")
+        if isinstance(expected_sha, str) and hashlib.sha256(data).hexdigest() != expected_sha:
+            raise RuntimeError(f"legacy shim backup corrupted for {target}: {backup}")
+        validated_backups[entry["path"]] = data
     restored = removed = skipped = 0
-    for entry in reversed(list(entries.values())):
+    for entry in ordered:
         target = Path(entry["path"])
         if target.is_file() and not target.is_symlink() and not _matches_installed(target.read_bytes(), entry):
             skipped += 1
             continue
         if entry.get("existed"):
-            backup = Path(entry["backup"])
-            if backup.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write(target, backup.read_bytes())
-                if os.name != "nt" and isinstance(entry.get("mode"), int):
-                    target.chmod(entry["mode"] & 0o777)
-                restored += 1
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(target, validated_backups[entry["path"]])
+            if os.name != "nt" and isinstance(entry.get("mode"), int):
+                target.chmod(entry["mode"] & 0o777)
+            restored += 1
         else:
             if target.exists() and not target.is_dir():
                 target.unlink()
@@ -671,6 +688,27 @@ def remove(home: Path) -> dict[str, Any]:
         except OSError:
             pass
     return {"status": "removed", "restored": restored, "removed": removed, "skipped": skipped}
+
+
+def reinstate_on_failure(
+    home: Path, *, selector: str, journal: dict[str, Any], field: str,
+    prefix: str, restart: list[str],
+) -> tuple[str, str] | None:
+    """Re-install legacy shims if rollback aborted while ``new`` stays selected."""
+    if selector != "new":
+        return None
+    try:
+        # Force reinstatement independently of COPILOT_FOOTPRINT_LEGACY_SHIMS=0:
+        # rollback already removed live shims while 'new' remains selected.
+        install(home, enabled=True)
+    except Exception as reinstate:  # noqa: BLE001 - hold maintenance on partial restore
+        journal.update(
+            state="legacy-shims-uncertain",
+            restart=restart,
+            **{field: f"{prefix}{type(reinstate).__name__}: {reinstate}"},
+        )
+        return ("legacy-shims-uncertain", "new")
+    return None
 
 
 def uncertain_recovery_message(

@@ -658,17 +658,24 @@ def test_failed_shim_restoration_during_switch_rollback_holds_maintenance(
 def test_repair_installation_accepts_marketplace_new_footprint_effective_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """With install-footprint=new and marketplace policy, _repair_installation compares effective_selection."""
+    """With install-footprint=new and marketplace policy, _repair_installation routes to apps/agent-worktrees."""
     from types import SimpleNamespace
 
     from worktree_manager import (
         application_footprints,
+        footprint_migration_shims,
         runtime_source_config,
+        runtime_source_prepare,
         runtime_source_update,
+        self_install,
         update_bootstrap,
     )
 
-    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "new")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setattr(self_install, "default_root", lambda: tmp_path / "wm-root")
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda *_a, **_kw: "new")
     monkeypatch.setattr(
         runtime_source_config,
         "configured_source",
@@ -677,16 +684,142 @@ def test_repair_installation_accepts_marketplace_new_footprint_effective_selecti
     effective = runtime_source_update.effective_selection(runtime_source_config.configured_source())
     assert effective == runtime_source_config.RuntimeSource("main")
 
-    sentinel = RuntimeError("reached-refresh-source")
+    # Legacy incumbent/installer must never run on the new application footprint.
+    monkeypatch.setattr(
+        update_bootstrap,
+        "_incumbent",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("legacy _incumbent called")),
+    )
+    monkeypatch.setattr(
+        update_bootstrap,
+        "_invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("legacy _invoke called")),
+    )
 
-    def fake_refresh(*_a: Any, **_kw: Any) -> Any:
-        raise sentinel
+    recorded: dict[str, Any] = {}
+    prepared_footprint = tmp_path / "prepared-footprint"
+    prepared_footprint.mkdir()
+    monkeypatch.setattr(runtime_source_prepare, "preparer", lambda: "fake-preparer")
+    monkeypatch.setattr(
+        runtime_source_prepare,
+        "prepare_footprint",
+        lambda _p, _rs, _dest, **_kw: prepared_footprint,
+    )
 
-    monkeypatch.setattr(update_bootstrap, "_refresh_source", fake_refresh)
+    def fake_plan(fp: Path, apps_root: Path, *, selected: tuple[str, ...]) -> tuple[Any, ...]:
+        recorded["plan_footprint"] = fp
+        recorded["plan_apps_root"] = apps_root
+        recorded["plan_selected"] = selected
+        return (SimpleNamespace(name="agent-worktrees", root=apps_root / "agent-worktrees"),)
+
+    def fake_install(apps: tuple[Any, ...], *, stage: bool, deadline: float) -> None:
+        recorded["installed"] = ([a.name for a in apps], stage)
+        assert deadline > 0
+        target = apps[0].root
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "current-version").write_text("0.9.99-dev1\n", encoding="utf-8")
+
+    monkeypatch.setattr(application_footprints, "plan", fake_plan)
+    monkeypatch.setattr(application_footprints, "install", fake_install)
+    monkeypatch.setattr(
+        footprint_migration_shims,
+        "install",
+        lambda h, **_kw: recorded.setdefault("shims_home", h),
+    )
+
     fake_resolved = SimpleNamespace(selection=effective)
     result = update_bootstrap._repair_installation(tmp_path, runtime_source=fake_resolved)  # type: ignore[arg-type]
-    assert result.exit_code != 0
-    err = capsys.readouterr().err
-    assert "Runtime source policy changed" not in err
-    assert "reached-refresh-source" in err
+    assert result.exit_code == 0, capsys.readouterr().err
+    assert recorded["plan_apps_root"] == home / ".copilot-extensions" / "apps"
+    assert recorded["plan_selected"] == ("agent-worktrees",)
+    assert recorded["installed"] == (["agent-worktrees"], False)
+    assert recorded["shims_home"] == home
+
+
+def test_rollback_compensation_forces_shim_reinstall_despite_opt_out_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """COPILOT_FOOTPRINT_LEGACY_SHIMS=0 set after migration must not skip rollback compensation reinstall."""
+    from _footprint_migration_fixtures import FakeSteps, isolate_home, legacy_profile, run
+
+    from worktree_manager import footprint_migration as migration
+
+    # Path 1: shims.remove() fails mid-rollback while opt-out env is set.
+    dir_a = tmp_path / "optout_remove"
+    dir_a.mkdir()
+    home_a = isolate_home(dir_a, monkeypatch)
+    legacy_profile(home_a)
+    assert run(migration.apply, home_a, FakeSteps(home_a))["outcome"] == "applied"
+    monkeypatch.setenv("COPILOT_FOOTPRINT_LEGACY_SHIMS", "0")
+    calls_a: list[bool | None] = []
+    real_install = shims.install
+
+    def spy_install_a(h: Path, *, enabled: bool | None = None) -> dict[str, Any]:
+        calls_a.append(enabled)
+        return real_install(h, enabled=enabled)
+
+    monkeypatch.setattr(shims, "remove", lambda _h: (_ for _ in ()).throw(OSError("partial remove")))
+    monkeypatch.setattr(shims, "install", spy_install_a)
+    res_a = run(migration.rollback, home_a, FakeSteps(home_a))
+    assert res_a["outcome"] == "failed"
+    assert calls_a == [True]
+
+    # Path 2: rollback verify fails after shims.remove() while opt-out env is set.
+    monkeypatch.undo()
+    dir_b = tmp_path / "optout_switch"
+    dir_b.mkdir()
+    home_b = isolate_home(dir_b, monkeypatch)
+    legacy_profile(home_b)
+    assert run(migration.apply, home_b, FakeSteps(home_b))["outcome"] == "applied"
+    monkeypatch.setenv("COPILOT_FOOTPRINT_LEGACY_SHIMS", "0")
+    calls_b: list[bool | None] = []
+
+    def spy_install_b(h: Path, *, enabled: bool | None = None) -> dict[str, Any]:
+        calls_b.append(enabled)
+        return real_install(h, enabled=enabled)
+
+    class FailingRollbackVerifySteps(FakeSteps):
+        def verify(self, context: Any) -> list[dict[str, Any]]:
+            return [{"reason": "forced-rollback-verify-failure"}]
+
+    monkeypatch.setattr(shims, "install", spy_install_b)
+    res_b = run(migration.rollback, home_b, FailingRollbackVerifySteps(home_b))
+    assert res_b["outcome"] == "failed"
+    assert calls_b == [True]
+
+
+def test_remove_raises_and_retains_ledger_when_backup_missing_or_corrupted(tmp_path: Path) -> None:
+    """Missing or corrupted backups must raise and preserve the shim ledger rather than deleting it."""
+    home = tmp_path / "home"
+    _seed_new_app(home, "worktree-manager", "0.9.16-dev1")
+    legacy_wm = home / ".worktree-manager" / "versions" / "0.9.16-dev1" / "worktree-manager.ps1"
+    legacy_wm.parent.mkdir(parents=True, exist_ok=True)
+    legacy_wm.write_text("# original legacy wm\n", encoding="utf-8")
+    (home / ".copilot-extensions").mkdir(parents=True, exist_ok=True)
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+    assert shims.install(home)["status"] == "installed"
+    ledger_file = shims.ledger_path(home)
+    assert ledger_file.is_file()
+    entries = json.loads(ledger_file.read_text(encoding="utf-8"))["entries"]
+    backup_entry = next(e for e in entries if e.get("existed") and e.get("backup"))
+    backup_path = Path(backup_entry["backup"])
+    original_bytes = backup_path.read_bytes()
+
+    # Corrupted backup raises and keeps ledger intact.
+    backup_path.write_bytes(b"corrupted-bytes")
+    with pytest.raises(RuntimeError, match="corrupted"):
+        shims.remove(home)
+    assert ledger_file.is_file()
+
+    # Missing backup raises and keeps ledger intact.
+    backup_path.unlink()
+    with pytest.raises(RuntimeError, match="missing"):
+        shims.remove(home)
+    assert ledger_file.is_file()
+
+    # Restoring the valid backup allows remove() to succeed cleanly.
+    backup_path.write_bytes(original_bytes)
+    assert shims.remove(home)["status"] == "removed"
+    assert not ledger_file.is_file()
+    assert legacy_wm.read_text(encoding="utf-8") == "# original legacy wm\n"
 
