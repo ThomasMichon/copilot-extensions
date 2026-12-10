@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve cached facts and fair rotation cursor on proven snapshot-batch prelaunch deferrals",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
