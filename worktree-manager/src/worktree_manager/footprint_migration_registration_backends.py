@@ -259,6 +259,9 @@ def _unit_lines(path: Path) -> list[tuple[str, str]]:
     return entries
 
 
+_LIVE_STATES = frozenset({"active", "activating", "reloading"})
+
+
 class SystemdBackend:
     """systemd user units in one unit directory."""
 
@@ -311,7 +314,7 @@ class SystemdBackend:
                 f"systemctl --user is-active returned {len(states)} states for {len(names)} "
                 f"units (exit {code}): {out.strip()}",
             )
-        return {name: state == "active" for name, state in zip(names, states)}
+        return {name: state in _LIVE_STATES for name, state in zip(names, states)}
 
     def scan(self) -> list[Registration]:
         units = self._units()
@@ -329,7 +332,7 @@ class SystemdBackend:
         links = self._links().get(registration.name, [])
         return {
             "links": [{"path": str(link), "target": os.readlink(link)} for link in links],
-            "active": bool(registration.running) and registration.name.endswith(_ACTIVATORS),
+            "active": bool(registration.running),
         }
 
     def _call(self, *arguments: str) -> None:

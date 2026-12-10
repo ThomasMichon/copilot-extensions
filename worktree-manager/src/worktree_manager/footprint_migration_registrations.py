@@ -149,11 +149,9 @@ def _failure(error: BaseException) -> str:
 
 
 def _needs_hold(registration: Registration) -> bool:
-    """True when the registration can start a writer — enabled, or an active systemd activator."""
+    """True when the registration can start a writer — enabled, or live/pending in systemd."""
     return registration.enabled or (
-        registration.kind == SYSTEMD_UNIT
-        and bool(registration.running)
-        and registration.name.endswith((".timer", ".socket", ".path"))
+        registration.kind == SYSTEMD_UNIT and bool(registration.running)
     )
 
 

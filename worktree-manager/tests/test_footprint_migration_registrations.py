@@ -608,3 +608,42 @@ def test_active_boot_disabled_systemd_timer_held_and_retried_after_start_failure
     # Boot enablement was NOT changed (no symlink created).
     assert not (unit_dir / "timers.target.wants").exists()
 
+
+def test_pending_restart_systemd_service_held_stopped_and_restored(home: Path) -> None:
+    """A .service in activating (Restart=on-failure / RestartSec) is stopped on hold and restored."""
+    unit_dir = home / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    write(
+        unit_dir / "agent-dispatch.service",
+        f"[Service]\nRestart=on-failure\nRestartSec=10\n"
+        f"ExecStart={home.as_posix()}/.agent-dispatch/bin/agent-dispatch serve\n",
+    )
+    state = {"agent-dispatch.service": "activating"}
+    calls: list[list[str]] = []
+
+    def fake_systemctl(args: Sequence[str]) -> tuple[int, str]:
+        calls.append(list(args))
+        if args[0] == "is-active":
+            return 0, "\n".join(state.get(n, "inactive") for n in args[1:])
+        if args[0] == "stop":
+            state[args[1]] = "inactive"
+            return 0, ""
+        if args[0] == "start":
+            state[args[1]] = "active"
+            return 0, ""
+        return 0, ""
+
+    backend = backends.SystemdBackend(unit_dir, systemctl=fake_systemctl)
+    controller = regs.Registrations(home, backend, windows=False)
+    held = controller.hold("m1", "legacy")
+    assert held["held"] == ["systemd-unit:agent-dispatch.service"]
+    assert ["stop", "agent-dispatch.service"] in calls
+    assert state["agent-dispatch.service"] == "inactive"
+
+    restored, errors = controller.align("m1", "legacy")
+    assert errors == []
+    assert restored["enabled"] == ["systemd-unit:agent-dispatch.service"]
+    assert ["start", "agent-dispatch.service"] in calls
+    assert state["agent-dispatch.service"] == "active"
+    assert regs.read_ledger(home) == {}
+
