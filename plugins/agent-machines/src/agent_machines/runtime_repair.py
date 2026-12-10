@@ -11,6 +11,9 @@ from typing import Protocol
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from agent_procutil.owned_budget import OwnedExecutionBudget
+from configuration_context.footprint import (
+    application_root, retained_runtime_sdk, worktrees_runtime_root,
+)
 from configuration_context.runtime import deployed_runtime_python
 
 from . import _peer_launch, resources
@@ -39,6 +42,40 @@ class EngineSelection:
     environment: dict[str, str]
 
 
+def _repair_environment() -> dict[str, str]:
+    environment = _peer_launch.legacy_peer_environment(dict(os.environ))
+    for key in (
+        "AGENT_CONFIGURATION_CONTEXT", "COPILOT_PLUGIN_INSTALL_STAGED",
+        "COPILOT_PLUGIN_STAGED_FROM",
+    ):
+        environment.pop(key, None)
+    return environment
+
+
+def _application_engine(application: Path) -> EngineSelection:
+    """The sibling Worktrees application, resolved through this slot's retained helper."""
+    root = worktrees_runtime_root(application)
+    marker = root / ".installation-ownership.json"
+    if marker.exists() or marker.is_symlink():
+        raise ValueError("application repair receiver has installation-cell ownership")
+    path = retained_runtime_sdk()
+    if path is None:
+        raise ValueError("automatic runtime repair has no retained runtime resolver")
+    from configuration_context.readiness import qualify_resolver
+
+    qualify_resolver(path, "agent-machines", "agent_machines")
+    sdk = _peer_launch._load_primitive(path, "_machines_repair_runtime")
+    python = sdk.resolve_python(root)
+    if python is None:
+        raise ValueError("automatic runtime repair has no ready installed Engine")
+    python = Path(python)
+    identity = _peer_launch.retained_runtime_identity(root, python, "agent_worktrees")
+    prefix = _peer_launch.retained_runtime_prefix(
+        root, python, "agent_worktrees", runtime_identity=identity,
+    )
+    return EngineSelection(prefix, root, _repair_environment())
+
+
 def select_engine(home: Path) -> EngineSelection:
     """Resolve the installed peer without provisioning or PATH discovery."""
     own_root = Path(os.environ.get("AGENT_RT_ROOT") or home / ".agent-machines")
@@ -57,18 +94,16 @@ def select_engine(home: Path) -> EngineSelection:
             prefix, Path(own["cellRoot"]) / "plugins" / "agent-worktrees",
             dict(os.environ),
         )
+    application = application_root("agent-machines", origin=__file__)
+    if application is not None:
+        return _application_engine(application)
     if own_root.resolve() != (home / ".agent-machines").resolve():
         raise ValueError("automatic runtime repair has no qualified Machines owner")
     root = home / ".agent-worktrees"
     marker = root / ".installation-ownership.json"
     if marker.exists() or marker.is_symlink():
         raise ValueError("legacy repair receiver has installation-cell ownership")
-    environment = _peer_launch.legacy_peer_environment(dict(os.environ))
-    for key in (
-        "AGENT_CONFIGURATION_CONTEXT", "COPILOT_PLUGIN_INSTALL_STAGED",
-        "COPILOT_PLUGIN_STAGED_FROM",
-    ):
-        environment.pop(key, None)
+    environment = _repair_environment()
     python = deployed_runtime_python(
         root, resolver=own_root / "bin" / (
             "resolve-runtime.ps1" if os.name == "nt" else "resolve-runtime.sh"

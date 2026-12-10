@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import yaml
 from configuration_context import context_from_owner, delivered_context, read_owner_context, ready_owner_prefix
+from configuration_context.footprint import (
+    application_root, retained_runtime_sdk, same_owner, worktrees_runtime_root,
+)
 from configuration_layers import Composition, ConfigurationError, Document, Layer, LayerOwner, compose, read_source
 
 from . import _peer_launch as _peer_launch
@@ -62,14 +65,15 @@ def load_native_config(
     return config
 
 
-def _legacy_report(root: Path) -> dict[str, object] | None:
+def _owner_peer_and_resolver(application: Path | None) -> tuple[Path, Path | None] | None:
+    if application is not None:
+        # The application footprint's owner is the sibling Worktrees application,
+        # resolved through the executing slot's retained helper.
+        return worktrees_runtime_root(application), retained_runtime_sdk()
     own_root = Path(os.environ.get("AGENT_RT_ROOT") or default_home_dir())
     legacy = Path.home() / ".agent-mcp"
-    peer = Path.home() / ".agent-worktrees"
-    if own_root.resolve() != legacy.resolve() or not peer.is_dir():
+    if own_root.resolve() != legacy.resolve():
         return None
-    if (peer / ".installation-ownership.json").exists():
-        raise _peer_launch.ContextRefused("legacy configuration owner has installation-cell ownership")
     path = own_root / "scripts" / "versioned_runtime.py"
     prefix_root = Path(sys.prefix)
     slot = prefix_root.parent if prefix_root.name == ".venv" else prefix_root
@@ -83,7 +87,17 @@ def _legacy_report(root: Path) -> dict[str, object] | None:
         retained = slot / ".runtime-bootstrap" / "versioned_runtime.py"
         if retained.is_file():
             path = retained
-    if not path.is_file():
+    return Path.home() / ".agent-worktrees", path
+
+
+def _legacy_report(root: Path) -> dict[str, object] | None:
+    selected = _owner_peer_and_resolver(application_root("agent-mcp", origin=__file__))
+    if selected is None or not selected[0].is_dir():
+        return None
+    peer, path = selected
+    if (peer / ".installation-ownership.json").exists():
+        raise _peer_launch.ContextRefused("legacy configuration owner has installation-cell ownership")
+    if path is None or not path.is_file():
         return None
     from configuration_context.readiness import qualify_resolver
 
@@ -127,10 +141,7 @@ def owner_report(root: Path) -> dict[str, object] | None:
         if own is not None:
             return report
         fresh = _legacy_report(root)
-        if fresh is None or any(
-            context_from_owner(fresh)[key] != context_from_owner(report)[key]
-            for key in ("repository_id", "installation_cell")
-        ):
+        if fresh is None or not same_owner(context_from_owner(fresh), context_from_owner(report)):
             raise ConfigurationError("delivered configuration has no matching qualified owner")
         return fresh
     if own is None:

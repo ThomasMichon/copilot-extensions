@@ -122,6 +122,14 @@ def _run_git(root: Path, *args: str) -> str | None:
     return output or None
 
 
+def application_registry() -> Path | None:
+    """The suite registry when this invocation runs from an application slot."""
+    from configuration_context.footprint import application_root, registry_root
+
+    application = application_root("agent-logger", origin=__file__)
+    return registry_root(application) if application is not None else None
+
+
 def _default_repos_yaml_root() -> Path:
     """Mirror agent-worktrees' own legacy registry-root fallback (see
     ``agent_worktrees.registry_paths._legacy_root``): honors ``$AGENT_HOME``
@@ -135,7 +143,13 @@ def _default_repos_yaml_root() -> Path:
     dependency plugins take on each other (agent-bridge's own repos.yaml
     resolution has this identical, pre-existing scope; see
     ``agent_bridge.agent_registry_common._REPOS_YAML_DEFAULT``).
+
+    An application slot always reads the suite registry: its sibling Worktrees
+    owner and ``tenancy._aw_home`` ignore inherited ``$AGENT_HOME`` pins.
     """
+    registry = application_registry()
+    if registry is not None:
+        return registry
     override = os.environ.get("AGENT_HOME", "").strip()
     if override:
         return Path(override) / ".agent-worktrees"  # marketplace-isolation: allow registry
