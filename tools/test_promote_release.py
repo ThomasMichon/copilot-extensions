@@ -610,6 +610,27 @@ def test_promote_with_candidate_branch_never_touches_main_directly(tmp_path: Pat
     assert after_landing["commit"] == report["commit"]
     with pytest.raises(pf.PromotedFootprintError):
         pf.validate_promoted_commit(repo, amended_candidate)
+
+    # An official rollback produced by rollback_release.revert restores pre-promotion
+    # content while retaining last_promotion + adding last_rollback; it must be admitted,
+    # whereas an unpromoted edit on top of the rollback must fail closed.
+    import rollback_release as rr
+
+    _git(["tag", "-a", report["source_tag"], "-m", "promote", squash_landed], repo)
+    rb = rr.revert(repo=repo, main_ref="main", reason="regression test", push=False)
+    _git(["update-ref", "refs/heads/main", rb["revert_commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", rb["revert_commit"]], repo)
+    admitted_rb = pf.validate_promoted_commit(repo, rb["revert_commit"])
+    assert admitted_rb["kind"] == "promoted-commit"
+    assert admitted_rb["commit"] == rb["revert_commit"]
+
+    _git(["checkout", "-q", "main"], repo)
+    _git(["reset", "--hard", "-q", rb["revert_commit"]], repo)
+    (repo / "README.md").write_text("unpromoted edit after rollback\n", encoding="utf-8")
+    tampered_after_rb = _commit(repo, "unpromoted edit after rollback")
+    _git(["update-ref", "refs/remotes/origin/main", tampered_after_rb], repo)
+    with pytest.raises(pf.PromotedFootprintError, match="unpromoted changes after rollback"):
+        pf.validate_promoted_commit(repo, tampered_after_rb)
     assert report["commit"][:8] not in report["tag_stem"]
 
 

@@ -396,6 +396,50 @@ def _verify_candidate_apps_binding(
             )
 
 
+def _validate_rollback_commit(
+    checkout: Path, commit: str, state: dict[str, Any], run_git: Callable[..., str],
+    *, deadline: float | None = None,
+) -> bool:
+    """Admit an official rollback on ``main`` whose content matches the reverted promotion's parent."""
+    rollback = state.get("last_rollback")
+    if not isinstance(rollback, dict):
+        return False
+    reverted = rollback.get("reverted_commit")
+    reverted_dev = rollback.get("reverted_dev_head")
+    promotion = state["last_promotion"]
+    # A subsequent promotion updates last_promotion.dev_head while keeping historical last_rollback.
+    if isinstance(reverted_dev, str) and reverted_dev != promotion["dev_head"]:
+        return False
+    if (
+        not isinstance(reverted, str) or _SHA40.fullmatch(reverted) is None
+        or reverted == commit
+        or reverted_dev != promotion["dev_head"]
+    ):
+        raise PromotedFootprintError(
+            f"Commit {commit[:12]} carries an invalid last_rollback provenance record"
+        )
+    if run_git(checkout, "merge-base", reverted, commit).strip() != reverted:
+        raise PromotedFootprintError(
+            f"Rollback commit {commit[:12]} is not a descendant of reverted promotion {reverted[:12]}"
+        )
+    reverted_parent, reverted_state = _commit_pipeline_state(checkout, reverted, run_git)
+    if (
+        reverted_state["last_promotion"]["dev_head"] != promotion["dev_head"]
+        or reverted_parent != promotion["main_before"]
+    ):
+        raise PromotedFootprintError(
+            f"Rollback commit {commit[:12]} does not match reverted promotion {reverted[:12]}"
+        )
+    actual_tree = _pipeline_content_tree(checkout, commit, deadline=deadline)
+    restored_tree = _pipeline_content_tree(checkout, reverted_parent, deadline=deadline)
+    if actual_tree != restored_tree:
+        raise PromotedFootprintError(
+            f"Rollback commit {commit[:12]} content differs from pre-promotion parent {reverted_parent[:12]}; "
+            "unpromoted changes after rollback are refused"
+        )
+    return True
+
+
 def _validate_pipeline_history(
     checkout: Path, commit: str, state: dict[str, Any], run_git: Callable[..., str],
     *, deadline: float | None = None,
@@ -409,6 +453,9 @@ def _validate_pipeline_history(
         )
     parent = parents[0]
     promotion = state["last_promotion"]
+    on_main = run_git(checkout, "merge-base", commit, main_tip).strip() == commit
+    if on_main and _validate_rollback_commit(checkout, commit, state, run_git, deadline=deadline):
+        return state
     recorded_content_tree = promotion.get("content_tree")
     actual_content_tree: str | None = None
     if recorded_content_tree is not None:
@@ -422,7 +469,6 @@ def _validate_pipeline_history(
                 f"Commit {commit[:12]} content tree differs from its recorded promotion content_tree; "
                 "amended promoted commits are refused"
             )
-    on_main = run_git(checkout, "merge-base", commit, main_tip).strip() == commit
     if not on_main:
         # Candidate promotion snapshots (promote_release.promote --candidate-branch) are direct
         # single-parent children of an established Main commit.
