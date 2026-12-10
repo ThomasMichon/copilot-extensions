@@ -1,0 +1,9 @@
+{
+  "comment": "Add provider-side subscriber_cwd/v1 callback context and stateByVersion[2] subscription-ID map persistence on active isolated authority",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}
