@@ -2,9 +2,11 @@
 
 Back to the [canonical effort](README.md).
 
-Status: approved, revision 3.12. The open questions in section 18 are
-decided. Revision history and the design-review findings are in
-Appendix A.
+Status: partially superseded (2026-12-09). Slices F1a, F1b, F2a, F2b, F3a-1,
+F3a-2, and F4a landed on `dev`. Remaining positive-proof settlement and
+fencing slices are superseded by the simplified dedup-key and
+registration-file rediscovery architecture in
+[bridge-dispatch-v2-simplification.md](bridge-dispatch-v2-simplification.md).
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
 SSH afterwards) and the driver-core Session Host they run.
 

@@ -2,13 +2,12 @@
 
 Back to the [canonical effort](README.md).
 
-Status: accepted. R0 (the interleaving harness and characterization suite),
-R1 (the index writer, 3.6), R2 (the single write point for `status`, `client`
-and `_prompt_task`) and R3a (the owner package, not yet wired in) are
-implemented; section 4 lists the rest. Scope: `plugins/agent-bridge`. A
-prerequisite for the remaining Session Host slices, S6a-2 (hosted relaunch) and
-S6b (removal of the process-owned path); builds on S6a-1 (#15750), which has
-landed. Section 9 records how the design changed in review and implementation.
+Status: partially superseded (2026-12-09). Slices R0, R1, R2, and R3a landed
+on `dev`. Wrapping the legacy 15-mixin `SessionManager` through R3b–R10 is
+superseded by replacing the tangled internal session core behind the existing
+interface mould per
+[bridge-dispatch-v2-simplification.md](bridge-dispatch-v2-simplification.md).
+Scope: `plugins/agent-bridge`.
 
 ## 1. Why
 
