@@ -168,5 +168,12 @@ def test_missing_or_detached_head_skips_packed_refs_read(
     )
 
     assert display_observation_memo._layout(broken_wt) is None
+    assert display_observation_memo._classify_stamp(detached_wt, False, "origin/main") is None
     assert git_classification_memo.key(broken_wt, "main", "origin/main", False) is None
     assert git_classification_memo.key(detached_wt, "main", "origin/main", False) is None
+
+    # Detached snapshot memoization remains intact (it does read packed-refs).
+    monkeypatch.undo()
+    (common / "config").write_text("[core]\n", encoding="utf-8")
+    snapshot_stamp = display_observation_memo._snapshot_stamp(detached_wt)
+    assert snapshot_stamp is not None and snapshot_stamp.short is None

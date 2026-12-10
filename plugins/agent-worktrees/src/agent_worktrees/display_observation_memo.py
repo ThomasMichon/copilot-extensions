@@ -524,7 +524,10 @@ def _file_identity(target: Path) -> tuple[int, ...] | None:
 
 
 def _layout(
-    path: Path, packed_reads: _PackedReads | None = None,
+    path: Path,
+    packed_reads: _PackedReads | None = None,
+    *,
+    require_branch: bool = False,
 ) -> tuple[Path, Path, dict[str, str], str] | None:
     """Git dirs, packed refs and raw ``HEAD`` when the layout is modelable."""
     dirs = _refs._git_dirs(path)
@@ -534,6 +537,8 @@ def _layout(
     try:
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip(_refs._WS)
     except (OSError, UnicodeDecodeError):
+        return None
+    if require_branch and not isinstance(_short(head), str):
         return None
     if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
         return None
@@ -587,7 +592,10 @@ def _classify_stamp(
     path: Path, active: bool, upstream: str, packed_reads: _PackedReads | None = None,
 ) -> _Stamp | None:
     inherited = _refs._inherited_config()
-    layout = _layout(path, packed_reads) if inherited is not None else None
+    layout = (
+        _layout(path, packed_reads, require_branch=not active)
+        if inherited is not None else None
+    )
     if layout is None:
         return None
     git_dir, common, packed, head = layout
