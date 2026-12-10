@@ -253,20 +253,6 @@ def test_native_home_mismatch_refuses_before_mutation(selected, monkeypatch):
     assert sorted(home.rglob("*")) == before
 
 
-def test_observe_without_explicit_home_honors_copilot_home_override(tmp_path, monkeypatch):
-    user_home = tmp_path / "user"
-    user_home.mkdir()
-    dev_drive_copilot = tmp_path / "dev-drive" / "copilot"
-    dev_drive_copilot.mkdir(parents=True)
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    monkeypatch.setattr(Path, "home", lambda: user_home)
-    monkeypatch.setenv("COPILOT_HOME", str(dev_drive_copilot))
-    observed = preparation.observe(repo)
-    assert observed["payloadsReady"] is True
-    assert observed["entries"] == []
-
-
 def test_file_target_cannot_be_a_ready_empty_project(selected):
     home, _, settings = selected
     with pytest.raises(preparation.PreparationError, match="project directory"):

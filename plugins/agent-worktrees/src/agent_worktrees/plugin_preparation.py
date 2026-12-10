@@ -204,7 +204,7 @@ def observe(
         name, marketplace = split_source(source)
         definition = declared.settings.marketplaces.get(marketplace)
         descriptor = definition.get("source") if isinstance(definition, dict) else None
-        if not isinstance(descriptor, dict):
+        if not isinstance(definition, dict) or not isinstance(descriptor, dict):
             raise PreparationError("Every enabled plugin requires a declared marketplace source.")
         normalized = (_native_source if include_tool_profile else ctx.normalize_source)(
             descriptor, declared.marketplace_bases[marketplace],
