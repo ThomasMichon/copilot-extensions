@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
 from .base import ProviderError, run_cli
@@ -21,7 +21,7 @@ class GitHubInventoryOwner(Protocol):
 def github_open_pulls(
     owner: GitHubInventoryOwner, repo: str, *, api_base: str = "",
     token: str | None = None, expected_login: str | None = None,
-) -> tuple[dict, ...]:
+) -> tuple[dict[str, Any], ...]:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or any(
         part in (".", "..") for part in repo.split("/")
     ):
@@ -38,10 +38,11 @@ def github_open_pulls(
         identity = run_cli(["gh", "api", "--hostname", host, endpoint + "/user", "--jq", ".login"], env=env)
         if identity.returncode or identity.stdout.strip().casefold() != expected_login.casefold():
             raise ProviderError("Repository-scoped GitHub identity could not be verified")
-    records: dict[int, dict] = {}
+    records: dict[int, dict[str, Any]] = {}
     projection = (
         "[.[] | {number,url:.html_url,state,title,created_at,"
-        "author:.user.login,head_sha:.head.sha,base_repo:.base.repo.full_name}]"
+        "author:.user.login,head_sha:.head.sha,head_ref:.head.ref,"
+        "body:.body,base_repo:.base.repo.full_name}]"
     )
     response = run_cli([
         "gh", "api", "--hostname", host,
@@ -94,7 +95,21 @@ def github_open_pulls(
                 or address.path.rstrip("/").lower() != f"/{repo}/pull/{number}".lower()
             ):
                 raise ProviderError("Open-PR inventory has an invalid PR address or timestamp")
-            record = {key: value for key, value in row.items() if key not in ("state", "base_repo")}
+            record = {
+                key: value for key, value in row.items()
+                if key not in ("state", "base_repo", "body")
+            }
+            if "head_ref" in record and record["head_ref"] is not None and not isinstance(record["head_ref"], str):
+                raise ProviderError(f"Open-PR inventory page {page} contains invalid head_ref")
+            raw_body = row.get("body")
+            if raw_body is not None and not isinstance(raw_body, str):
+                raise ProviderError(f"Open-PR inventory page {page} contains invalid PR body")
+            if isinstance(raw_body, str) and raw_body:
+                from ..pr_sweep_signals import parse_source_attribution
+
+                parsed_attr = parse_source_attribution(raw_body)
+                if parsed_attr is not None:
+                    record["source_attribution"] = parsed_attr
             record["metadata_unknown"] = [key for key in optional if row[key] is None]
             if number in records:
                 raise ProviderError("Open-PR pagination repeated a PR; inventory is incomplete")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
@@ -55,6 +56,37 @@ def emit_human(result: dict[str, Any]) -> None:
             _print_human(f"  Candidate only: {candidate['cell']} "
                   f"{candidate['project']}/{candidate['worktree_id']}; not a held-claim proof.")
             emit_binding(candidate.get("ownership"), prefix="    ")
+        for signal in pr.get("signals") or []:
+            ev = signal.get("evidence", "signal")
+            if ev == "decrypted-identity":
+                origin = signal.get("origin") or {}
+                origin_str = (
+                    f" (origin={origin.get('machine','')}/{origin.get('project','')}/{origin.get('worktree_id','')})"
+                    if origin else ""
+                )
+                _print_human(
+                    f"  Decrypted owner: {signal.get('machine','?')}/{signal.get('project','?')}/"
+                    f"{signal.get('worktree_id','?')}{origin_str}"
+                )
+            elif ev == "workflow-automation":
+                run_s = f" run={signal['run']}" if signal.get("run") else ""
+                _print_human(f"  Workflow automation: {signal.get('workflow','?')}{run_s}")
+            elif ev == "local-git-worktree":
+                by = "+".join(signal.get("matched_by") or ())
+                _print_human(f"  Local git worktree: {signal.get('cell','?')} {signal.get('path','?')} [{by}]")
+            elif ev == "local-git-ref":
+                _print_human(f"  Local git ref: {signal.get('cell','?')} {signal.get('ref','?')}")
+            else:
+                _print_human(
+                    f"  Signal [{ev}]: {signal.get('cell', signal.get('machine', '?'))} "
+                    f"{signal.get('project','?')}/{signal.get('worktree_id','?')}"
+                )
+        for amb in pr.get("ambiguous_matches") or []:
+            _print_human(
+                f"  Ambiguous bare-codename candidate: {amb.get('cell','?')} "
+                f"{amb.get('project','?')}/{amb.get('worktree_id','?')} [{amb.get('status','?')}] "
+                "(unverified collision risk)."
+            )
     retained = [claim for claim in result["associations"] if claim["provider_state"] != "open"]
     for claim in retained:
         label = "Retained claim" if claim["evidence"] == "unsettled-transitive-claim" else "Candidate only"
@@ -96,6 +128,10 @@ def _run_pr_sweep(argv: list[str]) -> int:
                         help="JSON object mapping remote cells to their absolute catalog commands")
     parser.add_argument("--author", help="Filter summary/presentation, not the all-author provider census")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-remote-cell owned-process deadline, seconds")
+    parser.add_argument(
+        "--match-patch-id", action="store_true",
+        help="Also compute squash-invariant git patch-ids for non-anchor local worktrees",
+    )
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--list-cells", action="store_true",
                         help="Describe configured selections and stop; no forge or cell observation")
@@ -108,7 +144,11 @@ def _run_pr_sweep(argv: list[str]) -> int:
     try:
         config = cfg.load_config()
         if args.collect_only:
-            print(json.dumps(pr_sweep.collect_local(args.repo, config), ensure_ascii=True))
+            obs = (
+                pr_sweep.collect_local(args.repo, config, match_patch_id=True)
+                if args.match_patch_id else pr_sweep.collect_local(args.repo, config)
+            )
+            print(json.dumps(obs, ensure_ascii=True))
             return 0
         cells = transport.targets(config, args.fleet)
         selected = transport.select_targets(cells, args.include, args.exclude)
@@ -141,27 +181,53 @@ def _run_pr_sweep(argv: list[str]) -> int:
             "status": "failed", "complete": False, "checked_utc": pr_sweep.utc_now(),
             "error": str(error), "prs": None,
         }
-    observations = []
-    for cell in selected:
-        result = {"cell": cell["cell"], "checked_utc": pr_sweep.utc_now()}
+    observations: list[dict[str, Any] | None] = [None] * len(selected)
+    remote_indices: list[int] = []
+    for index, cell in enumerate(selected):
+        result: dict[str, Any] = {"cell": cell["cell"], "checked_utc": pr_sweep.utc_now()}
         if not cell["selected"]:
             result.update(status="excluded", error="Not selected; no cell command executed")
+            observations[index] = result
         elif not cell["available"]:
             result.update(status="unavailable", error="Configured cell has no available SSH route")
+            observations[index] = result
         elif cell["local"]:
             try:
-                result.update(status="ok", observation=pr_sweep.collect_local(args.repo, config))
+                local_obs = (
+                    pr_sweep.collect_local(args.repo, config, match_patch_id=True)
+                    if args.match_patch_id else pr_sweep.collect_local(args.repo, config)
+                )
+                result.update(status="ok", observation=local_obs)
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, yaml.YAMLError) as error:
                 result.update(status="failed", error=str(error))
+            observations[index] = result
         elif cell["cell"] not in commands:
             result.update(status="unsupported", error="No attributable cell catalog command supplied")
+            observations[index] = result
         else:
-            result = transport.observe_remote(
-                cell, commands[cell["cell"]]["command"], project=commands[cell["cell"]]["project"],
+            remote_indices.append(index)
+
+    if len(remote_indices) == 1:
+        idx = remote_indices[0]
+        cell = selected[idx]
+        observations[idx] = transport.observe_remote(
+            cell, commands[cell["cell"]]["command"], project=commands[cell["cell"]]["project"],
+            repo=args.repo, timeout=args.timeout,
+        )
+    elif len(remote_indices) > 1:
+        def _probe(idx: int) -> tuple[int, dict[str, Any]]:
+            c = selected[idx]
+            return idx, transport.observe_remote(
+                c, commands[c["cell"]]["command"], project=commands[c["cell"]]["project"],
                 repo=args.repo, timeout=args.timeout,
             )
-        observations.append(result)
-    result = pr_sweep.join_inventory(args.repo, provider, observations, args.author)
+
+        with ThreadPoolExecutor(max_workers=min(8, len(remote_indices))) as pool:
+            for idx, obs in pool.map(_probe, remote_indices):
+                observations[idx] = obs
+
+    resolved_observations = [obs for obs in observations if obs is not None]
+    result = pr_sweep.join_inventory(args.repo, provider, resolved_observations, args.author)
     if args.json:
         print(json.dumps(result, ensure_ascii=True))
     else:

@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import allocation_link_discovery, claims_find_cli, claims_rank, claims_transitive_cli
-from . import config as cfg, machine_identity, pr_config, providers, repo_accounts, tracking
+from . import config as cfg, machine_identity, pr_config, pr_sweep_signals, providers, repo_accounts, tracking
 from . import legacy_wsl_record_locality
 from .pr_ownership import OwnershipSnapshot
 from .providers.base import ProviderError
@@ -53,7 +53,7 @@ def pr_identity(url: str | None) -> tuple[str, str, int] | None:
     return None
 
 
-def collect_local(repo: str, config: cfg.Config) -> dict[str, Any]:
+def collect_local(repo: str, config: cfg.Config, *, match_patch_id: bool = False) -> dict[str, Any]:
     read_started = utc_now()
     projects = allocation_link_discovery.registered_projects()
     claims: list[dict[str, Any]] = []
@@ -202,12 +202,18 @@ def collect_local(repo: str, config: cfg.Config) -> dict[str, Any]:
                 "path": [record.worktree_id], "evidence": "tracked-candidate",
                 "recorded_state": pr.state,
             })
-    return {
+    git_signals = pr_sweep_signals.collect_local_git_signals(
+        repo, config, match_patch_id=match_patch_id,
+    )
+    payload: dict[str, Any] = {
         "schema": SCHEMA, "version": VERSION, "repo": repo,
         "cell": f"{config.machine}/{config.platform}",
         "source_read_started_utc": read_started,
         "checked_utc": utc_now(), "roots": roots, "claims": claims, "errors": errors,
     }
+    if git_signals is not None:
+        payload["git_signals"] = git_signals
+    return payload
 
 
 def provider_inventory(repo: str, config: cfg.Config) -> dict[str, Any]:
@@ -277,22 +283,28 @@ def join_inventory(
             associations.append({**claim, "cell": cell["cell"], "provider_state": state})
     prs = None
     if known:
-        prs = [
-            {
+        prs = []
+        for row in inventory or []:
+            row_claimants = [
+                claim for claim in associations
+                if claim["provider_state"] == "open" and claim["number"] == row["number"]
+                and claim["evidence"] == "unsettled-transitive-claim"
+            ]
+            row_candidates = [
+                claim for claim in associations
+                if claim["provider_state"] == "open" and claim["number"] == row["number"]
+                and claim["evidence"] == "tracked-candidate"
+            ]
+            signals, ambiguous, decrypted_owner = pr_sweep_signals.correlate_pr_signals(row, cells)
+            prs.append({
                 **row,
-                "claimants": [
-                    claim for claim in associations
-                    if claim["provider_state"] == "open" and claim["number"] == row["number"]
-                    and claim["evidence"] == "unsettled-transitive-claim"
-                ],
-                "candidates": [
-                    claim for claim in associations
-                    if claim["provider_state"] == "open" and claim["number"] == row["number"]
-                    and claim["evidence"] == "tracked-candidate"
-                ],
-            }
-            for row in inventory or []
-        ]
+                "claimants": row_claimants,
+                "candidates": row_candidates,
+                "signals": signals,
+                "ambiguous_matches": ambiguous,
+                "decrypted_owner": decrypted_owner,
+                "attributed": bool(row_claimants or row_candidates or signals),
+            })
     selected = [
         row for row in prs or []
         if author is None or (row.get("author") or "").casefold() == author.casefold()
@@ -317,6 +329,10 @@ def join_inventory(
                 key: oldest[key] for key in ("number", "url", "created_at", "author", "head_sha")
             } if oldest else None,
             "unclaimed_open_count": sum(not row["claimants"] for row in selected)
+            if known and author_complete else None,
+            "attributed_open_count": sum(bool(row.get("attributed")) for row in selected)
+            if known and author_complete else None,
+            "unattributed_open_count": sum(not row.get("attributed") for row in selected)
             if known and author_complete else None,
         },
     }

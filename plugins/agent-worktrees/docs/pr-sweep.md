@@ -106,9 +106,25 @@ Version-1 JSON uses schema `copilot-extensions.repository-pr-sweep`.
 - `prs[].claimants` contains observed unsettled transitive PR claims, with
   original project/root, full IDs and paths. `prs[].candidates` contains only
   tracked metadata; it is not promoted into held-claim or live-owner proof.
+- `prs[].signals` contains additive multi-signal attribution matches discovered
+  with zero extra provider API calls: Tier-0 local decryption of `enc=` markers
+  (`decrypted-identity`, identifying offline/external machines), workflow
+  automation markers (`workflow-automation`), local-only Git worktrees and
+  local refs (`local-git-worktree` / `local-git-ref`, excluding `refs/remotes/*`
+  and optionally including `--match-patch-id` squash-invariant patch-ids),
+  exact suffixed codename/root matches (`codename-exact`, `codename-branch-hex`,
+  `root-codename-exact`), and commit-session matches (`session-binding`).
+- `prs[].ambiguous_matches` isolates bare two-word codename matches lacking
+  hex, git, claim, or session corroboration so cross-machine/archived
+  collisions never count as definitive attribution (`prs[].attributed`).
+- `prs[].decrypted_owner` surfaces the decrypted `enc=` identity payload when
+  a local shared identity key is available.
+- Remote cell observations execute concurrently (bounded thread pool) while
+  preserving deterministic cell ordering in the output.
 - `associations` retains matching non-open claims and candidates separately.
   Not being in an open census does not distinguish merged from closed.
-- `summary` reports count, oldest and unclaimed-by-observed-graph count.
+- `summary` reports count, oldest, unclaimed-by-observed-graph count, and
+  multi-signal `attributed_open_count` / `unattributed_open_count`.
   `--author` filters metrics/presentation, not the retained all-author census.
   Nullable author/head/title metadata stays explicit. If an author is unknown,
   the author-filtered total and oldest PR are unknown rather than falsely

@@ -164,6 +164,10 @@ def validate_observation(payload: object, *, repo: str) -> dict[str, Any]:
     for row in [*payload["roots"], *payload["claims"]]:
         if isinstance(row, dict) and "ownership" in row:
             validate_ownership(row["ownership"])
+    if "git_signals" in payload:
+        from .pr_sweep_signals import validate_git_signals
+
+        validate_git_signals(payload["git_signals"])
     return payload
 
 

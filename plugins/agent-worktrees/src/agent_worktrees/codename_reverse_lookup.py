@@ -43,6 +43,7 @@ import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from agent_procutil import no_window_kwargs
@@ -330,15 +331,23 @@ def resolve_codename_cross_machine(
         _known_machine_keys(exclude=self_machine, strict=True)
         if compound else _known_machine_keys(exclude=self_machine)
     )
-    for machine_key in keys:
+    if not keys:
+        return matches
+
+    def _probe_one(machine_key: str) -> list[RemoteCodenameMatch]:
         if compound:
-            matches.extend(_probe_compound_machine(
+            return _probe_compound_machine(
                 machine_key, project, codename, *compound, timeout=timeout,
-            ))
-            continue
+            )
         worktree_id = _probe_machine(machine_key, project, codename, timeout=timeout)
-        if worktree_id:
-            matches.append(RemoteCodenameMatch(machine=machine_key, worktree_id=worktree_id))
+        return [RemoteCodenameMatch(machine=machine_key, worktree_id=worktree_id)] if worktree_id else []
+
+    if len(keys) == 1:
+        matches.extend(_probe_one(keys[0]))
+        return matches
+    with ThreadPoolExecutor(max_workers=min(8, len(keys))) as pool:
+        for per_machine in pool.map(_probe_one, keys):
+            matches.extend(per_machine)
     return matches
 
 
