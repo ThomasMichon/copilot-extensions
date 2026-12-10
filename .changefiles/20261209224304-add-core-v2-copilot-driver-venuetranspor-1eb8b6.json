@@ -1,0 +1,9 @@
+{
+  "comment": "Add core_v2 Copilot Driver VenueTransport adapters (remote and local) with detached SessionHost end-to-end tests",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}
