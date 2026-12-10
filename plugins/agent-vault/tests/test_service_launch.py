@@ -141,6 +141,7 @@ def test_ensure_waits_for_transition_without_spawning_a_duplicate(
 def test_app_footprint_skips_legacy_systemd_unit_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
 ) -> None:
+    import subprocess
     from types import SimpleNamespace
 
     app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-vault"
@@ -158,7 +159,7 @@ def test_app_footprint_skips_legacy_systemd_unit_fallback(
         systemctl_calls.append(list(argv))
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     assert cli.start_service() is True
     assert systemctl_calls == []
     assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
@@ -167,6 +168,7 @@ def test_app_footprint_skips_legacy_systemd_unit_fallback(
 def test_app_footprint_honors_explicit_systemd_unit_and_legacy_keeps_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import subprocess
     from types import SimpleNamespace
 
     systemctl_calls: list[list[str]] = []
@@ -175,7 +177,7 @@ def test_app_footprint_honors_explicit_systemd_unit_and_legacy_keeps_default(
         systemctl_calls.append(list(argv))
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True})
 
     # Explicit AGENT_VAULT_SYSTEMD_UNIT still works on the application footprint.
