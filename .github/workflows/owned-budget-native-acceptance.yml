@@ -2,16 +2,16 @@ name: Owned budget native acceptance
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["pr/**"]
+  pull_request:
+    branches: [dev]
     paths:
       - ".github/workflows/owned-budget-native-acceptance.yml"
       - "libs/agent-procutil/tests/test_owned_budget_native.py"
       - "plugins/agent-machines/src/agent_machines/installation_repair_process.py"
 
 concurrency:
-  group: owned-budget-native-acceptance-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: owned-budget-native-acceptance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,18 +24,20 @@ jobs:
     steps: &owned-budget-native-steps
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
       - name: Prepare seasoned native test tooling
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest "pytest-timeout>=2.3,<3" psutil
       - name: Qualify exact source and enclosing native custody
         env:
-          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           python - <<'PY'
           import os
