@@ -344,9 +344,8 @@ def create_events_backup(
         raise BackupError("session backup directory is not a plain directory")
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    final_zip = session_backup_dir / f"events-{stamp}.zip"
-    if final_zip.exists():
-        final_zip = session_backup_dir / f"events-{stamp}-{secrets.token_hex(4)}.zip"
+    nonce = secrets.token_hex(6)
+    final_zip = session_backup_dir / f"events-{stamp}-{nonce}.zip"
     tmp_zip = session_backup_dir / f".{final_zip.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
 
     created_utc = utc_now_iso()
@@ -421,9 +420,18 @@ def create_events_backup(
         if readback_bytes != copied_bytes or readback_sha.hexdigest() != src_sha.hexdigest():
             raise BackupError("backup ZIP SHA-256 readback mismatch")
 
-        if final_zip.exists():
-            final_zip = session_backup_dir / f"events-{stamp}-{secrets.token_hex(4)}.zip"
-        durable_replace(tmp_zip, final_zip)
+        # Publish without overwriting any existing backup archive: os.link fails
+        # atomically with FileExistsError if another creator claimed the same name.
+        for _ in range(16):
+            try:
+                os.link(tmp_zip, final_zip)
+                break
+            except FileExistsError:
+                final_zip = session_backup_dir / f"events-{stamp}-{secrets.token_hex(6)}.zip"
+        else:
+            raise BackupError("could not allocate a unique backup archive filename")
+        fsync_directory(session_backup_dir)
+        tmp_zip.unlink(missing_ok=True)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp_zip.unlink(missing_ok=True)
