@@ -1,0 +1,9 @@
+{
+  "comment": "Qualify native Linux watch sealing",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
