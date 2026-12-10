@@ -439,3 +439,178 @@ def test_remote_match_patch_id_forwarding_and_unsupported_peer_handling(
         "/bin/aw", project="host", repo=REPO, timeout=10, match_patch_id=True,
     )
     assert res["status"] == "unsupported"
+
+
+def test_bare_anchor_and_non_default_base_patch_id_and_empty_merge_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bare = tmp_path / "widgets.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+    # Seed main + a release branch ahead of main using a temporary worktree
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "-C", str(bare), "worktree", "add", "-b", "main", str(seed)], check=True, capture_output=True)
+    for args in (
+        ("config", "user.email", "t@example.invalid"),
+        ("config", "user.name", "Tester"),
+    ):
+        subprocess.run(["git", "-C", str(seed), *args], check=True, capture_output=True)
+    (seed / "a.txt").write_text("main-base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "a.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "main base"], check=True, capture_output=True)
+
+    subprocess.run(["git", "-C", str(seed), "checkout", "-b", "release"], check=True, capture_output=True)
+    (seed / "rel.txt").write_text("release-only\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "rel.txt"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(seed), "commit", "-m", "rel base\n\nCopilot-Session: 99999999-1111-4111-8111-111111111111"],
+        check=True, capture_output=True,
+    )
+    rel_base_sha = subprocess.run(
+        ["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+    # Linked worktree off `release`
+    wt = tmp_path / "wt-rel"
+    subprocess.run(
+        ["git", "-C", str(bare), "worktree", "add", "-b", "worktree/rel-wt", str(wt), "release"],
+        check=True, capture_output=True,
+    )
+    (wt / "feat.txt").write_text("feature on release\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt), "add", "feat.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat"], check=True, capture_output=True)
+
+    # Identical patch on a different commit off `release`
+    subprocess.run(["git", "-C", str(seed), "checkout", "-b", "pr/rel-copy", rel_base_sha], check=True, capture_output=True)
+    (seed / "feat.txt").write_text("feature on release\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "feat.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "feat copy"], check=True, capture_output=True)
+    pr_sha = subprocess.run(
+        ["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    subprocess.run(["git", "-C", str(seed), "checkout", "main"], check=True, capture_output=True)
+
+    fake_entry = SimpleNamespace(name="widgets", remote=f"https://github.com/{REPO}.git", default_branch="main")
+    monkeypatch.setattr(repos, "list_repos", lambda: [fake_entry])
+    monkeypatch.setattr(repos, "registered_entry_root", lambda entry: bare)
+
+    conf = cfg.Config(srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="widgets")
+    git_sig = pr_sweep_signals.collect_local_git_signals(
+        REPO, conf, match_patch_id=True, base_refs=("release",),
+    )
+    assert git_sig is not None
+    pr_sweep_signals.validate_git_signals(git_sig)
+
+    enriched = pr_sweep_signals.enrich_pr_rows_from_local_git(
+        REPO,
+        [
+            {"number": 80, "head_sha": pr_sha, "base_ref": "release", "base_sha": rel_base_sha},
+            # head == base_sha must NEVER scan shared ancestry for Copilot-Session!
+            {"number": 81, "head_sha": rel_base_sha, "base_ref": "release", "base_sha": rel_base_sha},
+        ],
+        match_patch_id=True,
+        has_root_sessions=True,
+    )
+    assert enriched[0].get("patch_id")
+    assert "commit_sessions" not in enriched[1]
+
+    sigs, _, _ = pr_sweep_signals.correlate_pr_signals(
+        {**enriched[0], "url": f"https://github.com/{REPO}/pull/80", "author": "alice", "created_at": "2026-12-01T00:00:00Z"},
+        [{"cell": "host-a/linux", "status": "ok", "observation": {"roots": [], "git_signals": git_sig}}],
+    )
+    assert any(s["evidence"] == "local-git-worktree" and "patch-id" in s["matched_by"] for s in sigs)
+
+
+def test_enrichment_skipped_when_local_cell_excluded_or_no_root_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = False
+
+    def fail_anchor(_slug: str) -> tuple[Path, str] | None:
+        nonlocal called
+        called = True
+        return None
+
+    monkeypatch.setattr(pr_sweep_signals, "_find_local_anchor_for_slug", fail_anchor)
+    # Zero git calls when has_root_sessions=False and match_patch_id=False
+    rows = [{"number": 1, "head_sha": "a" * 40}]
+    assert pr_sweep_signals.enrich_pr_rows_from_local_git(
+        REPO, rows, match_patch_id=False, has_root_sessions=False,
+    ) == rows
+    assert called is False
+
+    # Excluded local cell in pr-sweep CLI never runs local enrichment
+    conf = cfg.Config(
+        srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="host",
+        repos={"host": cfg.RepoConfig(anchor=str(tmp_path), worktree_root=str(tmp_path))},
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda: conf)
+    monkeypatch.setattr(pr_sweep, "provider_inventory", lambda repo, c: {
+        "status": "ok", "complete": True, "authority": "github.com",
+        "checked_utc": "2026-12-01T00:00:00Z", "prs": [{
+            "number": 1, "url": f"https://github.com/{REPO}/pull/1", "author": "alice",
+            "head_sha": "a" * 40, "created_at": "2026-12-01T00:00:00Z", "title": "T",
+        }],
+    })
+    monkeypatch.setattr(transport, "targets", lambda c, fleet: [
+        {"cell": "host-a/linux", "local": True, "available": True, "shell": "", "alias": ""},
+    ])
+    pr_sweep_cli.run_pr_sweep([REPO, "--exclude", "host-a/linux", "--match-patch-id", "--json"])
+    assert called is False
+
+
+def test_codename_reverse_lookup_parallel_workers_never_reload_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import claimant, codename_reverse_lookup as crl, machine_identity
+
+    load_calls = 0
+    fake_conf = SimpleNamespace(machine="host-a")
+
+    def counting_load() -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        return fake_conf
+
+    monkeypatch.setattr(cfg, "load_config", counting_load)
+    monkeypatch.setattr(crl, "_known_machine_keys", lambda exclude=None, strict=False: ["host-b", "host-c"])
+    monkeypatch.setattr(machine_identity, "is_local_machine", lambda key, conf: False)
+    monkeypatch.setattr(claimant, "resolve_machine_ssh", lambda key: (f"{key}-ssh", "bash"))
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_run(argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        barrier.wait()
+        host = argv[-2]
+        wid = "wt-b-1234" if host == "host-b-ssh" else ""
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"found": bool(wid), "worktree_id": wid}), "",
+        )
+
+    monkeypatch.setattr(crl.subprocess, "run", fake_run)
+    matches = crl.resolve_codename_cross_machine("brisk-anvil", project="demo")
+    assert len(matches) == 1 and matches[0].machine == "host-b"
+    assert load_calls == 1
+
+
+def test_historical_root_sessions_are_validated_and_match_after_handoff() -> None:
+    old_sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    obs = {
+        "schema": pr_sweep.SCHEMA, "version": 1, "repo": REPO,
+        "cell": "host-a/linux", "checked_utc": "2026-12-01T00:00:00Z",
+        "roots": [{
+            "project": "widgets", "worktree_id": "brisk-anvil-1234", "codename": "brisk-anvil",
+            "status": "active", "sessions": [old_sid, "ffffffff-1111-4222-8333-444444444444"],
+        }],
+        "claims": [], "errors": [],
+    }
+    transport.validate_observation(obs, repo=REPO)
+    sigs, _, _ = pr_sweep_signals.correlate_pr_signals(
+        {
+            "number": 90, "url": f"https://github.com/{REPO}/pull/90", "author": "alice",
+            "head_sha": "e" * 40, "commit_sessions": [old_sid],
+            "created_at": "2026-12-01T00:00:00Z",
+        },
+        [{"cell": "host-a/linux", "status": "ok", "observation": obs}],
+    )
+    assert any(s["evidence"] == "session-binding" and old_sid in s["sessions"] for s in sigs)

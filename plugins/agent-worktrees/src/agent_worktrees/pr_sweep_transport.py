@@ -110,12 +110,24 @@ def validate_command_map(
 
 
 def remote_command(
-    shell: str, command: str, project: str, repo: str, *, match_patch_id: bool = False,
+    shell: str,
+    command: str,
+    project: str,
+    repo: str,
+    *,
+    match_patch_id: bool = False,
+    base_refs: tuple[str, ...] = (),
 ) -> str:
+    extra_base_args: list[str] = []
+    if match_patch_id:
+        for ref in base_refs:
+            if ref and not ref.startswith("-") and not any(c in ref for c in "\0\r\n"):
+                extra_base_args.extend(["--base-ref", ref])
     arguments = [
         "-p", project, "claims", "find", "pr", "--repo", repo,
         "--state", "all", "--sweep-observation",
         *(("--match-patch-id",) if match_patch_id else ()),
+        *extra_base_args,
         "--json",
     ]
     if shell.lower() in ("pwsh", "powershell", "pwsh.exe", "powershell.exe"):
@@ -168,6 +180,12 @@ def validate_observation(payload: object, *, repo: str) -> dict[str, Any]:
     for row in [*payload["roots"], *payload["claims"]]:
         if isinstance(row, dict) and "ownership" in row:
             validate_ownership(row["ownership"])
+        if isinstance(row, dict) and "sessions" in row:
+            if (
+                not isinstance(row["sessions"], list)
+                or any(not isinstance(item, str) for item in row["sessions"])
+            ):
+                raise ValueError("The selected cell returned invalid session list data")
     if "git_signals" in payload:
         from .pr_sweep_signals import validate_git_signals
 
@@ -177,13 +195,14 @@ def validate_observation(payload: object, *, repo: str) -> dict[str, Any]:
 
 def observe_remote(
     cell: dict[str, Any], command: str, *, project: str, repo: str, timeout: float,
-    match_patch_id: bool = False,
+    match_patch_id: bool = False, base_refs: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("The cell observation timeout must be finite and positive")
     try:
         remote = remote_command(
-            cell["shell"], command, project, repo, match_patch_id=match_patch_id,
+            cell["shell"], command, project, repo,
+            match_patch_id=match_patch_id, base_refs=base_refs,
         )
     except ValueError as error:
         return {
@@ -201,7 +220,9 @@ def observe_remote(
         return {"cell": cell["cell"], "status": "failed", "checked_utc": utc_now(), "error": str(error)}
     if result.returncode:
         unsupported = result.returncode == 2 and (
-            "--sweep-observation" in result.stderr or "--match-patch-id" in result.stderr
+            "--sweep-observation" in result.stderr
+            or "--match-patch-id" in result.stderr
+            or "--base-ref" in result.stderr
         )
         return {
             "cell": cell["cell"],

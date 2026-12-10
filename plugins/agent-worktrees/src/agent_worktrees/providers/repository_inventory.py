@@ -42,7 +42,7 @@ def github_open_pulls(
     projection = (
         "[.[] | {number,url:.html_url,state,title,created_at,"
         "author:.user.login,head_sha:.head.sha,head_ref:.head.ref,"
-        "base_sha:.base.sha,body:.body,base_repo:.base.repo.full_name}]"
+        "base_ref:.base.ref,base_sha:.base.sha,body:.body,base_repo:.base.repo.full_name}]"
     )
     response = run_cli([
         "gh", "api", "--hostname", host,
@@ -101,6 +101,8 @@ def github_open_pulls(
             }
             if "head_ref" in record and record["head_ref"] is not None and not isinstance(record["head_ref"], str):
                 raise ProviderError(f"Open-PR inventory page {page} contains invalid head_ref")
+            if "base_ref" in record and record["base_ref"] is not None and not isinstance(record["base_ref"], str):
+                raise ProviderError(f"Open-PR inventory page {page} contains invalid base_ref")
             if "base_sha" in record and record["base_sha"] is not None and not isinstance(record["base_sha"], str):
                 raise ProviderError(f"Open-PR inventory page {page} contains invalid base_sha")
             raw_body = row.get("body")

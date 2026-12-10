@@ -53,7 +53,13 @@ def pr_identity(url: str | None) -> tuple[str, str, int] | None:
     return None
 
 
-def collect_local(repo: str, config: cfg.Config, *, match_patch_id: bool = False) -> dict[str, Any]:
+def collect_local(
+    repo: str,
+    config: cfg.Config,
+    *,
+    match_patch_id: bool = False,
+    base_refs: tuple[str, ...] = (),
+) -> dict[str, Any]:
     read_started = utc_now()
     projects = allocation_link_discovery.registered_projects()
     claims: list[dict[str, Any]] = []
@@ -151,6 +157,7 @@ def collect_local(repo: str, config: cfg.Config, *, match_patch_id: bool = False
             "project": project, "worktree_id": record.worktree_id,
             "machine": record.execution_machine, "environment": record.platform,
             "codename": record.codename, "status": record.status,
+            "sessions": [entry.session_id for entry in (record.sessions or ()) if entry.session_id],
             "ownership": ownership.observe(record),
         }
         # Rewalking cached descendants must not renew their source freshness.
@@ -202,9 +209,16 @@ def collect_local(repo: str, config: cfg.Config, *, match_patch_id: bool = False
                 "path": [record.worktree_id], "evidence": "tracked-candidate",
                 "recorded_state": pr.state,
             })
-    git_signals = pr_sweep_signals.collect_local_git_signals(
-        repo, config, match_patch_id=match_patch_id,
-    )
+    import subprocess
+    from . import git_ops
+
+    try:
+        git_signals = pr_sweep_signals.collect_local_git_signals(
+            repo, config, match_patch_id=match_patch_id, base_refs=base_refs,
+        )
+    except (OSError, subprocess.SubprocessError, git_ops.GitError, ValueError) as error:
+        git_signals = None
+        errors.append({"repo": repo, "error": f"local git signal collection failed: {error}"})
     payload: dict[str, Any] = {
         "schema": SCHEMA, "version": VERSION, "repo": repo,
         "cell": f"{config.machine}/{config.platform}",

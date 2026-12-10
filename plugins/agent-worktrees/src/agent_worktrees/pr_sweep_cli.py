@@ -132,6 +132,7 @@ def _run_pr_sweep(argv: list[str]) -> int:
         "--match-patch-id", action="store_true",
         help="Also compute squash-invariant git patch-ids for non-anchor local worktrees",
     )
+    parser.add_argument("--base-ref", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--list-cells", action="store_true",
                         help="Describe configured selections and stop; no forge or cell observation")
@@ -144,10 +145,13 @@ def _run_pr_sweep(argv: list[str]) -> int:
     try:
         config = cfg.load_config()
         if args.collect_only:
-            obs = (
-                pr_sweep.collect_local(args.repo, config, match_patch_id=True)
-                if args.match_patch_id else pr_sweep.collect_local(args.repo, config)
-            )
+            base_refs_tuple = tuple(dict.fromkeys(r for r in args.base_ref if r))
+            if args.match_patch_id or base_refs_tuple:
+                obs = pr_sweep.collect_local(
+                    args.repo, config, match_patch_id=args.match_patch_id, base_refs=base_refs_tuple,
+                )
+            else:
+                obs = pr_sweep.collect_local(args.repo, config)
             print(json.dumps(obs, ensure_ascii=True))
             return 0
         cells = transport.targets(config, args.fleet)
@@ -181,6 +185,13 @@ def _run_pr_sweep(argv: list[str]) -> int:
             "status": "failed", "complete": False, "checked_utc": pr_sweep.utc_now(),
             "error": str(error), "prs": None,
         }
+    observed_base_refs: tuple[str, ...] = ()
+    if args.match_patch_id and provider.get("complete") is True and isinstance(provider.get("prs"), list):
+        observed_base_refs = tuple(dict.fromkeys(
+            str(row["base_ref"]) for row in provider["prs"]
+            if isinstance(row, dict) and isinstance(row.get("base_ref"), str) and row["base_ref"]
+        ))
+    local_cell_included = False
     observations: list[dict[str, Any] | None] = [None] * len(selected)
     remote_indices: list[int] = []
     for index, cell in enumerate(selected):
@@ -192,11 +203,14 @@ def _run_pr_sweep(argv: list[str]) -> int:
             result.update(status="unavailable", error="Configured cell has no available SSH route")
             observations[index] = result
         elif cell["local"]:
+            local_cell_included = True
             try:
-                local_obs = (
-                    pr_sweep.collect_local(args.repo, config, match_patch_id=True)
-                    if args.match_patch_id else pr_sweep.collect_local(args.repo, config)
-                )
+                if args.match_patch_id:
+                    local_obs = pr_sweep.collect_local(
+                        args.repo, config, match_patch_id=True, base_refs=observed_base_refs,
+                    )
+                else:
+                    local_obs = pr_sweep.collect_local(args.repo, config)
                 result.update(status="ok", observation=local_obs)
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, yaml.YAMLError) as error:
                 result.update(status="failed", error=str(error))
@@ -217,6 +231,8 @@ def _run_pr_sweep(argv: list[str]) -> int:
         }
         if args.match_patch_id:
             remote_kwargs["match_patch_id"] = True
+            if observed_base_refs:
+                remote_kwargs["base_refs"] = observed_base_refs
         observations[idx] = transport.observe_remote(
             cell, commands[cell["cell"]]["command"], **remote_kwargs,
         )
@@ -230,6 +246,8 @@ def _run_pr_sweep(argv: list[str]) -> int:
             }
             if args.match_patch_id:
                 rk["match_patch_id"] = True
+                if observed_base_refs:
+                    rk["base_refs"] = observed_base_refs
             return idx, transport.observe_remote(c, commands[c["cell"]]["command"], **rk)
 
         with ThreadPoolExecutor(max_workers=min(8, len(remote_indices))) as pool:
@@ -237,15 +255,33 @@ def _run_pr_sweep(argv: list[str]) -> int:
                 observations[idx] = obs
 
     resolved_observations = [obs for obs in observations if obs is not None]
-    if provider.get("complete") is True and isinstance(provider.get("prs"), list):
-        from . import pr_sweep_signals
+    if (
+        local_cell_included
+        and provider.get("complete") is True
+        and isinstance(provider.get("prs"), list)
+    ):
+        import subprocess
+        from . import git_ops, pr_sweep_signals
 
-        provider = {
-            **provider,
-            "prs": pr_sweep_signals.enrich_pr_rows_from_local_git(
-                args.repo, provider["prs"], match_patch_id=args.match_patch_id,
-            ),
-        }
+        has_root_sessions = any(
+            isinstance(root, dict) and (
+                bool(root.get("sessions"))
+                or bool((root.get("ownership") or {}).get("bound_session_id"))
+                or bool((root.get("ownership") or {}).get("origin_session_id"))
+            )
+            for obs in resolved_observations
+            for root in ((obs.get("observation") or {}).get("roots") or ())
+        )
+        try:
+            enriched_prs = pr_sweep_signals.enrich_pr_rows_from_local_git(
+                args.repo,
+                provider["prs"],
+                match_patch_id=args.match_patch_id,
+                has_root_sessions=has_root_sessions,
+            )
+            provider = {**provider, "prs": enriched_prs}
+        except (OSError, subprocess.SubprocessError, git_ops.GitError, ValueError):
+            pass
     result = pr_sweep.join_inventory(args.repo, provider, resolved_observations, args.author)
     if args.json:
         print(json.dumps(result, ensure_ascii=True))

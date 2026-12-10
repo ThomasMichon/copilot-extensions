@@ -61,6 +61,8 @@ def cmd_sweep_observation(args: argparse.Namespace, target: list[str]) -> int:
     sweep_args = [args.claim_repo, "--collect-only", "--json"]
     if getattr(args, "match_patch_id", False):
         sweep_args.append("--match-patch-id")
+    for ref in getattr(args, "base_ref", None) or ():
+        sweep_args.extend(["--base-ref", ref])
     return pr_sweep_cli.run_pr_sweep(sweep_args)
 
 

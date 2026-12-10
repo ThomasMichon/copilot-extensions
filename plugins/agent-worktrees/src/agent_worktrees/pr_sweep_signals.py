@@ -90,68 +90,142 @@ def decode_pr_attribution(
         return {"status": "unavailable", "error": str(exc)}
 
 
+def _is_git_repo_dir(path: Path) -> bool:
+    """True for ordinary checkouts, converted clones, and direct bare anchors."""
+    if (path / ".git").exists():
+        return True
+    return (path / "HEAD").is_file() and (path / "objects").is_dir()
+
+
+def _batch_existing_commits(anchor_str: str, shas: set[str]) -> set[str]:
+    """Check existence of all candidate commit SHAs in ONE git cat-file call."""
+    if not shas:
+        return set()
+    from agent_procutil import no_window_kwargs
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        input="\n".join(sorted(shas)) + "\n",
+        cwd=anchor_str,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        **no_window_kwargs(),
+    )
+    if proc.returncode != 0:
+        return set()
+    present: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "commit":
+            present.add(parts[0])
+    return present
+
+
+def _resolve_base_ref(anchor_str: str, branch_name: str) -> str:
+    """Resolve ``origin/<branch_name>`` or local ``<branch_name>`` (or ``""``)."""
+    for candidate in (f"origin/{branch_name}", branch_name):
+        chk = git_ops.git("rev-parse", "--verify", candidate, cwd=anchor_str, check=False, timeout=5)
+        if chk.returncode == 0:
+            return candidate
+    return ""
+
+
 def enrich_pr_rows_from_local_git(
-    repo_slug: str, rows: list[dict[str, Any]], *, match_patch_id: bool = False,
+    repo_slug: str,
+    rows: list[dict[str, Any]],
+    *,
+    match_patch_id: bool = False,
+    has_root_sessions: bool = True,
 ) -> list[dict[str, Any]]:
     """Populate PR-side ``commit_sessions`` and optional ``patch_id`` from local git objects.
 
-    Uses only already-present local objects in the registered anchor checkout
-    (zero extra network or provider calls). Returns enriched shallow copies of
-    *rows* so provider inventory records are never mutated in place.
+    Uses batched object existence checks and skips work that cannot contribute
+    evidence (zero subprocesses when no root carries sessions and
+    ``match_patch_id`` is False). Never scans shared ancestry when a merge-base
+    cannot be resolved or equals the PR head.
     """
+    if not rows or (not has_root_sessions and not match_patch_id):
+        return list(rows)
     resolved = _find_local_anchor_for_slug(repo_slug)
-    if resolved is None or not rows:
+    if resolved is None:
         return list(rows)
     anchor, default_branch = resolved
     anchor_str = str(anchor)
 
-    default_base = f"origin/{default_branch}"
-    if git_ops.git("rev-parse", "--verify", default_base, cwd=anchor_str, check=False, timeout=5).returncode != 0:
-        default_base = default_branch
+    candidate_shas: set[str] = set()
+    for row in rows:
+        head_sha = str(row.get("head_sha") or "")
+        if not head_sha:
+            continue
+        need_sessions = has_root_sessions and "commit_sessions" not in row
+        need_patch = match_patch_id and not row.get("patch_id")
+        if not need_sessions and not need_patch:
+            continue
+        candidate_shas.add(head_sha)
+        base_sha = str(row.get("base_sha") or "")
+        if base_sha:
+            candidate_shas.add(base_sha)
+
+    if not candidate_shas:
+        return list(rows)
+
+    existing_commits = _batch_existing_commits(anchor_str, candidate_shas)
+    if not existing_commits:
+        return list(rows)
+
+    resolved_base_refs: dict[str, str] = {}
+
+    def _base_ref_for(name: str) -> str:
+        if name not in resolved_base_refs:
+            resolved_base_refs[name] = _resolve_base_ref(anchor_str, name)
+        return resolved_base_refs[name]
 
     enriched: list[dict[str, Any]] = []
     for row in rows:
         head_sha = str(row.get("head_sha") or "")
-        if not head_sha:
+        if not head_sha or head_sha not in existing_commits:
             enriched.append(row)
             continue
-        need_sessions = "commit_sessions" not in row
+        need_sessions = has_root_sessions and "commit_sessions" not in row
         need_patch = match_patch_id and not row.get("patch_id")
         if not need_sessions and not need_patch:
             enriched.append(row)
             continue
-        exists = git_ops.git(
-            "cat-file", "-e", f"{head_sha}^{{commit}}", cwd=anchor_str, check=False, timeout=5,
-        )
-        if exists.returncode != 0:
+
+        base_commit = ""
+        base_sha = str(row.get("base_sha") or "")
+        if base_sha and base_sha in existing_commits:
+            mb = git_ops.git("merge-base", base_sha, head_sha, cwd=anchor_str, check=False, timeout=10)
+            if mb.returncode == 0 and mb.stdout.strip():
+                base_commit = mb.stdout.strip()
+        if not base_commit:
+            target_base_name = str(row.get("base_ref") or default_branch)
+            ref_target = _base_ref_for(target_base_name) or _base_ref_for(default_branch)
+            if ref_target:
+                mb = git_ops.git("merge-base", ref_target, head_sha, cwd=anchor_str, check=False, timeout=10)
+                if mb.returncode == 0 and mb.stdout.strip():
+                    base_commit = mb.stdout.strip()
+
+        # Never scan shared ancestry when merge-base is unavailable or equals head.
+        if not base_commit or base_commit == head_sha:
             enriched.append(row)
             continue
 
-        base_sha = str(row.get("base_sha") or "")
-        base_commit = ""
-        if base_sha:
-            chk = git_ops.git(
-                "cat-file", "-e", f"{base_sha}^{{commit}}", cwd=anchor_str, check=False, timeout=5,
-            )
-            if chk.returncode == 0:
-                mb = git_ops.git("merge-base", base_sha, head_sha, cwd=anchor_str, check=False, timeout=10)
-                base_commit = mb.stdout.strip() if mb.returncode == 0 else base_sha
-        if not base_commit:
-            mb = git_ops.git("merge-base", default_base, head_sha, cwd=anchor_str, check=False, timeout=10)
-            base_commit = mb.stdout.strip() if mb.returncode == 0 else ""
-
         updates: dict[str, Any] = {}
         if need_sessions:
-            rev_range = f"{base_commit}..{head_sha}" if base_commit and base_commit != head_sha else head_sha
             log_proc = git_ops.git(
-                "log", "-n", "50", "--format=%B", rev_range,
+                "log", "-n", "50", "--format=%B", f"{base_commit}..{head_sha}",
                 cwd=anchor_str, check=False, timeout=10,
             )
             if log_proc.returncode == 0 and log_proc.stdout:
                 found_sessions = sorted(set(_COPILOT_SESSION_RE.findall(log_proc.stdout)))
                 if found_sessions:
                     updates["commit_sessions"] = found_sessions
-        if need_patch and base_commit and base_commit != head_sha:
+        if need_patch:
             pid = pr_patch_ids._patch_id(base_commit, head_sha, cwd=anchor_str)
             if pid:
                 updates["patch_id"] = pid
@@ -175,13 +249,17 @@ def _find_local_anchor_for_slug(repo_slug: str) -> tuple[Path, str] | None:
                 anchor = repos.registered_entry_root(entry)
             except Exception:
                 continue
-            if (anchor / ".git").exists():
+            if _is_git_repo_dir(anchor):
                 return anchor, entry.default_branch or "main"
     return None
 
 
 def collect_local_git_signals(
-    repo_slug: str, config: cfg.Config, *, match_patch_id: bool = False,
+    repo_slug: str,
+    config: cfg.Config,
+    *,
+    match_patch_id: bool = False,
+    base_refs: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Collect local-only Git worktree and ref ownership signals for *repo_slug*.
 
@@ -214,11 +292,13 @@ def collect_local_git_signals(
         if current:
             raw_wts.append(current)
 
-        base_ref = f"origin/{default_branch}"
+        target_bases: list[tuple[str, str]] = []
         if match_patch_id:
-            chk = git_ops.git("rev-parse", "--verify", base_ref, cwd=anchor_str, check=False, timeout=5)
-            if chk.returncode != 0:
-                base_ref = default_branch
+            requested = tuple(dict.fromkeys([default_branch, *(r for r in base_refs if r)]))
+            for bname in requested:
+                ref_target = _resolve_base_ref(anchor_str, bname)
+                if ref_target:
+                    target_bases.append((bname, ref_target))
 
         anchor_resolved = anchor.resolve()
         for item in raw_wts:
@@ -226,18 +306,26 @@ def collect_local_git_signals(
             head = item.get("HEAD", "")
             branch = item.get("branch", "").removeprefix("refs/heads/")
             entry: dict[str, Any] = {"path": wt_path, "head": head, "branch": branch}
-            if match_patch_id and wt_path and head:
+            if match_patch_id and wt_path and head and target_bases:
                 try:
                     is_anchor = Path(wt_path).resolve() == anchor_resolved
                 except OSError:
                     is_anchor = wt_path == anchor_str
                 if not is_anchor:
-                    mb = git_ops.git("merge-base", base_ref, head, cwd=anchor_str, check=False, timeout=10)
-                    base_sha = mb.stdout.strip() if mb.returncode == 0 else ""
-                    if base_sha and base_sha != head:
-                        pid = pr_patch_ids._patch_id(base_sha, head, cwd=anchor_str)
-                        if pid:
-                            entry["patch_id"] = pid
+                    patch_by_base: dict[str, str] = {}
+                    for bname, ref_target in target_bases:
+                        mb = git_ops.git("merge-base", ref_target, head, cwd=anchor_str, check=False, timeout=10)
+                        base_sha = mb.stdout.strip() if mb.returncode == 0 else ""
+                        if base_sha and base_sha != head:
+                            pid = pr_patch_ids._patch_id(base_sha, head, cwd=anchor_str)
+                            if pid:
+                                patch_by_base[bname] = pid
+                    if default_branch in patch_by_base:
+                        entry["patch_id"] = patch_by_base[default_branch]
+                    elif patch_by_base:
+                        entry["patch_id"] = next(iter(patch_by_base.values()))
+                    if patch_by_base:
+                        entry["patch_ids"] = patch_by_base
             worktrees.append(entry)
 
     ref_proc = git_ops.git(
@@ -275,6 +363,16 @@ def validate_git_signals(value: object) -> None:
             not isinstance(wt, dict)
             or any(not isinstance(wt.get(k), str) for k in ("path", "head", "branch"))
             or ("patch_id" in wt and not isinstance(wt["patch_id"], str))
+            or (
+                "patch_ids" in wt
+                and (
+                    not isinstance(wt["patch_ids"], dict)
+                    or any(
+                        not isinstance(k, str) or not isinstance(v, str)
+                        for k, v in wt["patch_ids"].items()
+                    )
+                )
+            )
         ):
             raise ValueError("The selected cell returned invalid git worktree signal data")
     for ref in value["local_refs"]:
@@ -372,7 +470,14 @@ def correlate_pr_signals(
                 reasons: list[str] = []
                 if head_sha and wt.get("head") == head_sha:
                     reasons.append("head-sha")
-                if pr_patch_id and wt.get("patch_id") == pr_patch_id:
+                wt_patch_ids: set[str] = set()
+                if isinstance(wt.get("patch_id"), str) and wt["patch_id"]:
+                    wt_patch_ids.add(wt["patch_id"])
+                if isinstance(wt.get("patch_ids"), dict):
+                    wt_patch_ids.update(
+                        v for v in wt["patch_ids"].values() if isinstance(v, str) and v
+                    )
+                if pr_patch_id and pr_patch_id in wt_patch_ids:
                     reasons.append("patch-id")
                 if reasons:
                     if head_ref and wt.get("branch") == head_ref:
