@@ -49,7 +49,7 @@ The ``agent-worktrees`` prefix is stripped for SSH compatibility
 from __future__ import annotations
 
 import sys as sys
-from . import pr_author_commands, terminal_launch as _terminal_launch
+from . import charter_metadata, pr_author_commands, terminal_launch as _terminal_launch
 
 if __name__ == "__main__":
     _terminal_launch.exit_for_query()
@@ -1338,11 +1338,7 @@ def _worktree_to_dict(
     if rec.active_effort is not None:
         effort_state = effort_focus.inspect_effort(Path(rec.worktree_path), rec.active_effort)
         d["active_effort"] = effort_state.to_dict()
-    from . import charter_metadata
-
-    charter = charter_metadata.load_charter_for_record(rec)
-    if charter is not None:
-        d["charter"] = charter.to_dict()
+    charter_metadata.attach_charter(d, rec)
     d["follow_up"] = rec.follow_up or bool(effort_state and effort_state.active)
     if rec.paused:
         d["paused"] = True

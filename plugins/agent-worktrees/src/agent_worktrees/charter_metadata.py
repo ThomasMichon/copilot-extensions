@@ -126,6 +126,13 @@ def load_charter_for_record(record: tracking.WorktreeRecord) -> WorktreeCharter 
     return None
 
 
+def attach_charter(target: dict[str, Any], record: tracking.WorktreeRecord) -> None:
+    """Attach the record's charter dictionary to *target* when present."""
+    charter = load_charter_for_record(record)
+    if charter is not None:
+        target["charter"] = charter.to_dict()
+
+
 def update_charter(
     tracking_dir: Path,
     worktree_id: str,
