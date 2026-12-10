@@ -1,0 +1,9 @@
+{
+  "comment": "Add core_v2 SessionActor and SessionEngine with four-state lifecycle and FIFO keyed submission",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}
