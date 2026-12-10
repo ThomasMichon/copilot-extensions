@@ -297,7 +297,14 @@ def _startup_ping() -> dict[str, Any] | None:
 
 def _start_service_systemd() -> bool:
     """Start the vault service via systemd user unit if available."""
-    unit = os.environ.get(config.SYSTEMD_UNIT_ENV) or "agent-vault.service"  # marketplace-isolation: allow legacy-compatibility
+    unit = os.environ.get(config.SYSTEMD_UNIT_ENV)
+    if not unit:
+        # On the application footprint, never fall back to the legacy
+        # agent-vault.service unit — that would start the legacy daemon.
+        own_root = config.home_dir()
+        if own_root.name == "agent-vault" and own_root.parent.name == "apps":
+            return False
+        unit = "agent-vault.service"  # marketplace-isolation: allow legacy-compatibility
     try:
         result = subprocess.run(
             ["systemctl", "--user", "is-enabled", unit],
