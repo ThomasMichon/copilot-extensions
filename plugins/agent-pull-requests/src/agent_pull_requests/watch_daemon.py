@@ -146,6 +146,10 @@ class WatchDaemon:
         self._persist_lock = threading.RLock()
         self._persistence_guard: Callable[[], None] | None = None
         self._guarded_storage = False
+        self._state_reader: Callable[[], list[dict[str, Any]]] | None = None
+        self._state_writer: Callable[
+            [list[dict[str, Any]], Callable[[], None] | None], None
+        ] | None = None
         self._pollers: dict[WatchKey, threading.Thread] = {}
         self._native_pollers: set[threading.Thread] = set()
         self._pollers_lock = threading.Lock()
@@ -185,9 +189,37 @@ class WatchDaemon:
             self._ensure_poller(key)
 
     def _read_state(self) -> list[dict[str, Any]]:
-        if self._guarded_storage:
-            return read_watch_state(self._state_root, require_plain=True)
-        return read_watch_state(self._state_root)
+        try:
+            if self._state_reader is not None:
+                entries = self._state_reader()
+                validate_versioned_entries(entries)
+                return entries
+            if self._guarded_storage:
+                return read_watch_state(self._state_root, require_plain=True)
+            return read_watch_state(self._state_root)
+        except Exception:
+            if self._guarded_storage:
+                self._refuse_guarded_work()
+            raise
+
+    def set_state_storage(
+        self, *,
+        read_state: Callable[[], list[dict[str, Any]]] | None,
+        write_state: Callable[
+            [list[dict[str, Any]], Callable[[], None] | None], None
+        ] | None,
+        timeout: float,
+    ) -> None:
+        """Bind an explicitly adopted storage authority under the persistence lock."""
+        if not self._persist_lock.acquire(timeout=positive_seconds(timeout)):
+            raise TimeoutError("PR watch persistence boundary is busy")
+        try:
+            self._state_reader = read_state
+            self._state_writer = write_state
+            if read_state is not None or write_state is not None:
+                self._guarded_storage = True
+        finally:
+            self._persist_lock.release()
 
     def set_persistence_guard(
         self, guard: Callable[[], None] | None, *, timeout: float,
@@ -254,7 +286,15 @@ class WatchDaemon:
                 self._check_guard(self._effect_guard)
                 self._check_guard(guard)
                 snapshot = self._registry.snapshot_state() if entries is None else entries
-                if before_replace is not None or self._guarded_storage:
+                if self._state_writer is not None:
+                    def check_isolated() -> None:
+                        self._check_guard(self._effect_guard)
+                        self._check_guard(guard)
+                        if before_replace is not None:
+                            before_replace()
+
+                    self._state_writer(snapshot, check_isolated)
+                elif before_replace is not None or self._guarded_storage:
                     def check() -> None:
                         self._check_guard(self._effect_guard)
                         self._check_guard(guard)
