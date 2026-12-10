@@ -10,6 +10,7 @@ and reusing a key with a different command or payload fails explicitly.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import sqlite3
@@ -425,7 +426,9 @@ class AsyncOperationCoordinator:
 
     async def _run_store(self, func: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         """Run one SQLite store call on a worker thread and track its future for shutdown drain."""
-        fut: asyncio.Future[_T] = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+        loop = asyncio.get_running_loop()
+        call = functools.partial(func, *args, **kwargs)
+        fut: asyncio.Future[_T] = loop.run_in_executor(None, call)
         self._store_futures.add(fut)
         fut.add_done_callback(self._store_futures.discard)
         return await asyncio.shield(fut)
@@ -522,7 +525,7 @@ class AsyncOperationCoordinator:
             await asyncio.gather(*pending, return_exceptions=True)
         while self._store_futures:
             futures = list(self._store_futures)
-            await asyncio.gather(*futures, return_exceptions=True)
+            await asyncio.gather(*(asyncio.shield(f) for f in futures), return_exceptions=True)
         self._registrations.clear()
         self._in_flight.clear()
         self._register_locks.clear()

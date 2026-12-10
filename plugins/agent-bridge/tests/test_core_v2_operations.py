@@ -456,6 +456,62 @@ def test_async_coordinator_shutdown_drains_blocked_store_workers_before_close(tm
     asyncio.run(_run())
 
 
+def test_async_coordinator_cancelled_then_retried_shutdown_still_drains_worker(tmp_path: Path) -> None:
+    import threading
+
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        entered_complete = threading.Event()
+        release_complete = threading.Event()
+
+        store = OperationStore(db_path)
+        original_complete = store.complete
+
+        def slow_complete(**kwargs: Any) -> Any:
+            entered_complete.set()
+            release_complete.wait(timeout=5.0)
+            return original_complete(**kwargs)
+
+        store.complete = slow_complete  # type: ignore[method-assign]
+        coord = AsyncOperationCoordinator(store)
+
+        async def work() -> dict[str, Any]:
+            return {"retried_drain": True}
+
+        caller = asyncio.create_task(
+            coord.run(scope="s", dedup_key="cancel-shutdown", kind="submit", payload={"p": 1}, fn=work)
+        )
+        await asyncio.to_thread(entered_complete.wait, 5.0)
+
+        # First shutdown attempt is cancelled while the SQLite worker is still blocked.
+        first_shutdown = asyncio.create_task(coord.shutdown())
+        await asyncio.sleep(0.02)
+        first_shutdown.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_shutdown
+
+        # A retried shutdown must still wait for the blocked SQLite worker before returning.
+        second_shutdown = asyncio.create_task(coord.shutdown())
+        await asyncio.sleep(0.02)
+        assert not second_shutdown.done()
+
+        release_complete.set()
+        await asyncio.wait_for(second_shutdown, timeout=5.0)
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        store.complete = original_complete  # type: ignore[method-assign]
+        store.close()
+
+        with OperationStore(db_path) as check_store:
+            rec = check_store.get(scope="s", dedup_key="cancel-shutdown")
+            assert rec is not None
+            assert rec.status is OperationStatus.SUCCEEDED
+            assert rec.result == {"retried_drain": True}
+
+    asyncio.run(_run())
+
+
 def test_async_coordinator_rejects_new_run_once_shutdown_begins(tmp_path: Path) -> None:
     async def _run() -> None:
         db_path = tmp_path / "ops.db"
