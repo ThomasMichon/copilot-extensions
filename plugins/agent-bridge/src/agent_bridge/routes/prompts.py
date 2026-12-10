@@ -33,8 +33,8 @@ async def accept_managed_message(
     session_id: str, req: ManagedMessage, request: Request, background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     """Accept durable ordinary input without admitting a turn or changing lifecycle."""
+    from ..managed_exact_end import end_fence_active
     from ..managed_messages import accept
-    from ..turn_admission import teardown_active
 
     manager: SessionManager = request.app.state.session_manager
     session = manager._sessions.get(session_id)
@@ -43,7 +43,7 @@ async def accept_managed_message(
             manager.db,
             session_id,
             req,
-            reject_new=(lambda: teardown_active(session)) if session is not None else None,
+            reject_new=(lambda: end_fence_active(session)) if session is not None else None,
         )
     except KeyError as exc:
         raise HTTPException(404, detail={"code": "session_not_found"}) from exc

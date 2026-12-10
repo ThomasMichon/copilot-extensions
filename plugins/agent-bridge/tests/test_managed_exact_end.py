@@ -413,6 +413,29 @@ def test_durable_message_admission_is_fenced_during_exact_end_probe_and_teardown
     asyncio.run(exercise())
 
 
+def test_durable_message_admission_still_queues_during_ordinary_stop_or_interrupt(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    from agent_bridge.routes import prompts as prompts_routes
+    from agent_bridge.turn_admission import teardown_fence
+
+    manager, session, _client, _marker = _make_local_session(tmp_path, tmp_db)
+    app = _api(manager)
+    app.include_router(prompts_routes.router, prefix="/api/v1/sessions")
+
+    with teardown_fence(session, defer_send=True), TestClient(app) as api:
+        accepted = api.post(
+            f"/api/v1/sessions/{session.session_id}/messages",
+            json={
+                "prompt": "queued during ordinary stop or interrupt",
+                "idempotency_key": "ordinary-teardown-queue",
+            },
+        )
+    assert accepted.status_code == 202
+    assert accepted.json()["queued"] is True
+    assert len(tmp_db.list_pending_prompts(session.session_id)) == 1
+
+
 def test_exact_end_reports_unconfirmed_when_postcondition_fails(
     tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

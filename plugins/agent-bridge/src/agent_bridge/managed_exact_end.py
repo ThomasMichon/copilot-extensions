@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import TYPE_CHECKING, cast
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
@@ -18,7 +19,22 @@ if TYPE_CHECKING:
 
 CAPABILITY = "managed_exact_end"
 _END_TIMEOUT_SECONDS = 10.0
+_EXACT_END_FENCE_ATTR = "_exact_end_fenced"
 router = APIRouter(tags=["sessions"])
+
+
+def end_fence_active(session: Any) -> bool:
+    """Whether an exact managed end is fencing new durable message admission."""
+    return int(getattr(session, _EXACT_END_FENCE_ATTR, 0)) > 0
+
+
+@contextlib.contextmanager
+def _exact_end_fence(session: Any) -> Iterator[None]:
+    setattr(session, _EXACT_END_FENCE_ATTR, int(getattr(session, _EXACT_END_FENCE_ATTR, 0)) + 1)
+    try:
+        yield
+    finally:
+        setattr(session, _EXACT_END_FENCE_ATTR, int(getattr(session, _EXACT_END_FENCE_ATTR, 1)) - 1)
 
 
 class ExactEndBody(BaseModel):
@@ -85,6 +101,7 @@ async def end_exact(
             async with deadline_scope(deadline):
                 await locks.enter_async_context(session._turn_start_lock)
                 fence = locks.enter_context(teardown_fence(session, defer_send=True))
+                locks.enter_context(_exact_end_fence(session))
                 await locks.enter_async_context(end_lock_scope(session))
         except (TimeoutError, asyncio.TimeoutError) as exc:
             raise ValueError("native_end_lifecycle_busy") from exc
