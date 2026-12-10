@@ -1,0 +1,9 @@
+{
+  "comment": "Add multi-signal PR ownership correlation (Tier-0 enc= decryption, local-only git worktree/ref/patch-id signals, suffixed codename disambiguation, and parallel remote cell fan-out) to pr-sweep and codename reverse lookup.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}
