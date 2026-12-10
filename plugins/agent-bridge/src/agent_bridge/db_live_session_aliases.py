@@ -157,6 +157,7 @@ def register_live_session_atomic(
     role: str | None, now: float, driven_by: str | None, venue: str | None,
     process_started_at: float | None,
     clear_targeting_metadata: bool = False,
+    local_machine: str | None = None,
 ) -> str:
     """Upsert a registration, claim a pending CLI-mode reservation and fold in a
     same-process predecessor in **one** write transaction, so a concurrent
@@ -167,13 +168,15 @@ def register_live_session_atomic(
     if clear_targeting_metadata:
         machine = worktree_id = repo = None
     from .placement_admission import (
-        dir_ownership_key, lexical_path_key, local_machine_key, norm_path,
+        dir_ownership_key, is_local_machine_name, lexical_path_key, local_machine_key, norm_path,
     )
 
-    local_host = local_machine_key()
-    is_local_req = venue is None and (
-        not machine or machine.strip().split(".", 1)[0].casefold() == local_host
+    local_host = (
+        local_machine
+        if isinstance(local_machine, str) and local_machine.strip()
+        else local_machine_key(fallback_machine=getattr(db, "_local_machine", None))
     )
+    is_local_req = venue is None and is_local_machine_name(machine, local_host)
     requested_dir_key = (
         dir_ownership_key(norm_path(cwd)) if is_local_req and cwd else None
     )
@@ -215,8 +218,9 @@ def register_live_session_atomic(
             )
             eff_venue = venue if venue is not None else (existing["venue"] if existing is not None else None)
             eff_machine = machine if machine is not None else (existing["machine"] if existing is not None else None)
-            is_local_eff = eff_venue is None and (
-                not eff_machine or str(eff_machine).strip().split(".", 1)[0].casefold() == local_host
+            is_local_eff = eff_venue is None and is_local_machine_name(
+                str(eff_machine) if eff_machine is not None else None,
+                local_host,
             )
             eff_dir_key = (
                 requested_dir_key

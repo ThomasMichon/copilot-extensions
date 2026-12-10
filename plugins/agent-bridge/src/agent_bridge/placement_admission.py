@@ -61,19 +61,122 @@ def dir_ownership_key(canonical_dir: str | None) -> str | None:
     return f"{_DIR_OWNERSHIP_PREFIX}{canonical_dir}"
 
 
-def local_machine_key() -> str:
-    """Short lowercased host identifier matching local ``live_sessions.machine`` entries."""
+def local_machine_key(
+    resolver: Any = None, *, fallback_machine: str | None = None,
+) -> str:
+    """Selected logical execution-space key, with explicit legacy hostname fallback."""
+    selected = getattr(getattr(resolver, "_local_machine", None), "key", None)
+    if isinstance(selected, str) and selected.strip():
+        return selected.strip().casefold()
+    if isinstance(fallback_machine, str) and fallback_machine.strip():
+        return fallback_machine.strip().casefold()
     return socket.gethostname().split(".", 1)[0].casefold()
+
+
+def _local_machine_aliases(local_machine: str | None) -> frozenset[str]:
+    """Accepted machine names for this execution space: logical key + legacy hostname."""
+    keys: set[str] = set()
+    if isinstance(local_machine, str) and local_machine.strip():
+        clean = local_machine.strip().casefold()
+        keys.add(clean)
+        keys.add(clean.split(".", 1)[0])
+    host = socket.gethostname().strip()
+    if host:
+        keys.add(host.casefold())
+        keys.add(host.split(".", 1)[0].casefold())
+    return frozenset(keys)
+
+
+def is_local_machine_name(machine: str | None, local_machine: str | None) -> bool:
+    """Return True when ``machine`` matches this local execution space or legacy hostname."""
+    if not isinstance(machine, str) or not machine.strip():
+        return True
+    cand = machine.strip().casefold()
+    short = cand.split(".", 1)[0]
+    aliases = _local_machine_aliases(local_machine)
+    return cand in aliases or short in aliases
 
 
 def _is_local_live_row(row: Mapping[str, Any], local_machine: str | None) -> bool:
     """Return True only when a ``live_sessions`` row belongs to this local execution space."""
     if row.get("venue"):
         return False
-    machine = row.get("machine")
-    if isinstance(machine, str) and machine.strip() and local_machine:
-        return machine.strip().split(".", 1)[0].casefold() == local_machine.split(".", 1)[0].casefold()
-    return True
+    return is_local_machine_name(row.get("machine"), local_machine)
+
+
+def _manager_local_machine(mgr: Any) -> str:
+    resolver = getattr(mgr, "_resolver", None)
+    db = getattr(mgr, "db", None) or getattr(mgr, "_db", None)
+    db_machine = getattr(db, "_local_machine", None)
+    return local_machine_key(resolver, fallback_machine=db_machine)
+
+
+def resolve_repo_worktree_capability(repo_name: str | None) -> bool | None:
+    """Resolve authoritative worktree capability from ``repos.yaml`` / ``projects.yaml``."""
+    if not isinstance(repo_name, str) or not repo_name.strip():
+        return None
+    try:
+        import yaml
+    except ImportError:
+        return None
+    from .agent_registry_common import (
+        _PROJECTS_YAML_DEFAULT,
+        _REPOS_YAML_DEFAULT,
+        parse_worktree_capability,
+    )
+
+    want = _normalize_repo_basename(repo_name)
+    repos_path = Path(
+        os.environ.get("AGENT_WORKTREES_REPOS_YAML", _REPOS_YAML_DEFAULT)
+    ).expanduser()
+    if repos_path.exists():
+        try:
+            repos_doc = yaml.safe_load(repos_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            repos_doc = {}
+        repos = repos_doc.get("repos") if isinstance(repos_doc, dict) else None
+        if isinstance(repos, dict):
+            entry = repos.get(repo_name)
+            if not isinstance(entry, dict):
+                for key, value in repos.items():
+                    if isinstance(value, dict) and _normalize_repo_basename(str(key)) == want:
+                        entry = value
+                        break
+            if isinstance(entry, dict):
+                repo_class = str(entry.get("class") or "").strip().lower()
+                if repo_class in {"worktree", "knowledge"}:
+                    return True
+                if repo_class in {"singleton", "reference"}:
+                    return False
+
+    projects_path = Path(
+        os.environ.get("AGENT_WORKTREES_PROJECTS_YAML", _PROJECTS_YAML_DEFAULT)
+    ).expanduser()
+    if projects_path.exists():
+        try:
+            proj_doc = yaml.safe_load(projects_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            proj_doc = {}
+        projects = proj_doc.get("projects") if isinstance(proj_doc, dict) else None
+        if isinstance(projects, dict):
+            entry = projects.get(repo_name)
+            if not isinstance(entry, dict):
+                for key, value in projects.items():
+                    if isinstance(value, dict) and _normalize_repo_basename(str(key)) == want:
+                        entry = value
+                        break
+            if isinstance(entry, dict):
+                if "supports_worktrees" in entry:
+                    try:
+                        parsed = parse_worktree_capability(entry.get("supports_worktrees"))
+                    except ValueError:
+                        parsed = None
+                    if parsed is not None:
+                        return parsed
+                if entry.get("base_repo"):
+                    return False
+                return True
+    return None
 
 
 def _dir_keys(raw: str | None) -> frozenset[str]:
@@ -101,7 +204,7 @@ def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
     db = getattr(mgr, "db", None)
     list_live = getattr(db, "list_fresh_live_sessions", None)
     if callable(list_live):
-        local_host = local_machine_key()
+        local_host = _manager_local_machine(mgr)
         for live in list_live(worktree_id, now=time.time()):
             if not _is_local_live_row(live, local_host):
                 continue
@@ -299,21 +402,28 @@ def assert_placement_free_in_tx(
     if eff_explicit_keys and not eff_anchor_keys:
         for row in conn.execute(
             "SELECT id, status, target_dir, "
+            "CASE WHEN json_valid(config_json) = 1 "
+            "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
             "json_extract(target_json, '$.worktree_id') AS wid, "
             "json_extract(target_json, '$.explicit_cwd') AS ecwd "
             "FROM sessions WHERE status != 'ended' AND successor_id IS NULL "
-            "AND target_type = 'local' AND target_dir IS NOT NULL",
+            "AND target_type = 'local' "
+            "AND (target_dir IS NOT NULL OR (json_valid(config_json) = 1 "
+            "AND json_extract(config_json, '$.placement_dir') IS NOT NULL))",
         ).fetchall():
-            row_dir = lexical_path_key(row["target_dir"])
+            row_dirs = {
+                d for d in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"]))
+                if d is not None
+            }
             if (
                 row["id"] not in exclude
-                and (row["wid"] is not None or bool(row["ecwd"]))
-                and row_dir is not None
-                and row_dir in eff_explicit_keys
+                and (row["wid"] is not None or bool(row["ecwd"]) or row["pdir"] is not None)
+                and bool(row_dirs & eff_explicit_keys)
             ):
+                matched_dir = next(iter(row_dirs & eff_explicit_keys))
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir or row_dir} already has an assigned bridge "
+                    f"Directory {explicit_dir or matched_dir} already has an assigned bridge "
                     f"({row['id']}); resume it or explicitly end it before creating another",
                     worktree_id=row["wid"] or worktree_id,
                     existing_session_id=row["id"],
@@ -423,7 +533,23 @@ def check_placement_before_start(
                 or existing.target.type != "local"
             ):
                 continue
-            if worktree_id and existing.target.worktree_id == worktree_id:
+            matches_wt = bool(worktree_id and existing.target.worktree_id == worktree_id)
+            existing_dir = lexical_path_key(existing.target.cwd)
+            matches_dir = bool(
+                explicit_keys
+                and (existing.target.worktree_id is not None or existing.target.explicit_cwd)
+                and existing_dir is not None
+                and existing_dir in explicit_keys
+            )
+            if not matches_wt and not matches_dir:
+                continue
+            # Consult persisted succession in case lineage was linked outside
+            # this Session object (e.g. direct DB link or snapshot hydration).
+            db_row = manager.db.get_session(existing.session_id)
+            if db_row is not None and db_row.get("successor_id"):
+                existing.successor_id = db_row["successor_id"]
+                continue
+            if matches_wt:
                 raise PlacementAdmissionError(
                     "placement_assigned",
                     f"Workspace {worktree_id} already has an assigned bridge "
@@ -432,13 +558,7 @@ def check_placement_before_start(
                     existing_session_id=existing.session_id,
                     existing_status=existing.status.value,
                 )
-            existing_dir = lexical_path_key(existing.target.cwd)
-            if (
-                explicit_keys
-                and (existing.target.worktree_id is not None or existing.target.explicit_cwd)
-                and existing_dir is not None
-                and existing_dir in explicit_keys
-            ):
+            if matches_dir:
                 raise PlacementAdmissionError(
                     "placement_assigned",
                     f"Directory {explicit_dir or existing_dir} already has an assigned bridge "
@@ -447,7 +567,7 @@ def check_placement_before_start(
                     existing_session_id=existing.session_id,
                     existing_status=existing.status.value,
                 )
-    local_host = local_machine_key()
+    local_host = _manager_local_machine(manager)
     with manager.db._write_lock:
         conn = manager.db._get_conn()
         assert_placement_free_in_tx(
@@ -541,7 +661,10 @@ def enforce_anchor_policy(
             "Direct anchor break-glass requires a registered local repository anchor",
             anchor_path=target.cwd,
         )
-    supports_worktrees = getattr(matched_cfg, "supports_worktrees", None) is True
+    declared_support = getattr(matched_cfg, "supports_worktrees", None)
+    if declared_support is None and matched_cfg is not None:
+        declared_support = resolve_repo_worktree_capability(matched_repo)
+    supports_worktrees = declared_support is True
     explicit_anchor_key = repo_name_from_anchor_key(target.worktree_id or "") is not None
     is_worktree_capable_anchor = bool(
         supports_worktrees and (anchor_direct or explicit_anchor_key or not target.uses_worktree_owner)

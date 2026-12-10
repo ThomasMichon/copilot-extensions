@@ -488,6 +488,7 @@ class _SessionHandoffMixin:
         # 3. Persist the two-way succession link.
         now = time.time()
         self._db.link_succession(session_id, successor.session_id, now)
+        session.successor_id = successor.session_id
 
         # 3b. Phase 4b (worktree-self-knowledge): write the succession into the
         #     agent-worktrees GROUND LAYER -- the authoritative, single-owner

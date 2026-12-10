@@ -72,6 +72,7 @@ class _SessionsMixin:
         placement_anchor_dir: str | None = None,
         allow_additional_anchor: bool = False,
         exclude_session_ids: tuple[str, ...] = (),
+        local_machine: str | None = None,
     ) -> None:
         self = cast("Database", self)
         statement = (
@@ -94,6 +95,8 @@ class _SessionsMixin:
             or placement_explicit_dir is not None
             or placement_anchor_dir is not None
         ):
+            import json as _json
+
             from .placement_admission import (
                 assert_placement_free_in_tx,
                 dir_ownership_key,
@@ -101,14 +104,36 @@ class _SessionsMixin:
                 _dir_keys,
             )
 
+            try:
+                cfg_obj = _json.loads(config_json) if config_json else {}
+                if not isinstance(cfg_obj, dict):
+                    cfg_obj = {}
+            except ValueError:
+                cfg_obj = {}
+            if not allow_additional_anchor:
+                cfg_obj["placement_assigned"] = True
+            if placement_explicit_dir:
+                cfg_obj["placement_dir"] = placement_explicit_dir
+            config_json = _json.dumps(cfg_obj)
+            parameters = (session_id, name, agent_name, caller_id, caller_session_id,
+                 target_dir, target_type,
+                 status, config_json, target_json,
+                 int(background_recovery_enabled and runtime_admission is None),
+                 now, now, acp_session_id, admission_document(runtime_admission))
+
             explicit_keys = _dir_keys(placement_explicit_dir) if placement_explicit_dir else frozenset()
             anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
+            owner_dir = placement_anchor_dir or placement_explicit_dir
             canonical_dir_owner = (
-                dir_ownership_key(placement_explicit_dir)
-                if placement_explicit_dir and not placement_anchor_dir and not allow_additional_anchor
+                dir_ownership_key(owner_dir)
+                if owner_dir and not allow_additional_anchor
                 else None
             )
-            local_host = local_machine_key()
+            local_host = (
+                local_machine
+                if isinstance(local_machine, str) and local_machine.strip()
+                else local_machine_key(fallback_machine=getattr(self, "_local_machine", None))
+            )
             with self._runtime_transaction(
                 write=True,
                 full_sync=runtime_admission is not None or _on_create is not None,
@@ -421,6 +446,10 @@ class _SessionsMixin:
         self.execute_write(
             "UPDATE sessions SET predecessor_id=?, updated_at=? WHERE id=?",
             (predecessor_id, now, successor_id),
+        )
+        self.execute_write(
+            "DELETE FROM worktree_ownership WHERE session_id=?",
+            (predecessor_id,),
         )
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:

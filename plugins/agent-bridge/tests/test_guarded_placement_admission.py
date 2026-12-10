@@ -55,6 +55,7 @@ def _patch_fake_local_spawn(
     monkeypatch: pytest.MonkeyPatch,
     *,
     acp_ids: list[str] | None = None,
+    prepare_cwd_resolver: Any | None = None,
 ) -> list[str]:
     """Patch local ACP spawn so SessionManager.start_session runs in-process without copilot."""
     issued = list(acp_ids or ["native-1", "native-2", "native-3"])
@@ -110,10 +111,18 @@ def _patch_fake_local_spawn(
     monkeypatch.setattr("agent_bridge.session_manager.AcpClient", fake_acp_client)
     monkeypatch.setattr(SessionManager, "_connect_via_session_host", fake_host_connect)
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
-    monkeypatch.setattr(
-        "agent_bridge.local_launch_preparation.prepare",
-        AsyncMock(return_value=SimpleNamespace(resolve=lambda *_a, **_k: None)),
-    )
+    async def _fake_prepare(target: SpawnTarget, session_id: str) -> Any:
+        resolved = (
+            prepare_cwd_resolver(target, session_id)
+            if callable(prepare_cwd_resolver)
+            else None
+        )
+        return SimpleNamespace(
+            cwd=resolved,
+            resolve=lambda *_a, **_k: ([], resolved, {}) if resolved is not None else None,
+        )
+
+    monkeypatch.setattr("agent_bridge.local_launch_preparation.prepare", _fake_prepare)
     return created_natives
 
 
@@ -1080,6 +1089,311 @@ def test_transactional_placement_check_performs_no_realpath_syscalls_under_write
             explicit_dir_keys=frozenset({key}),
             local_machine=local_machine_key(),
         )
+
+
+def test_logical_execution_space_machine_key_distinct_from_hostname(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logical execution-space key (distinct from physical hostname) is treated as local, with legacy fallback."""
+    monkeypatch.setattr("agent_bridge.placement_admission.socket.gethostname", lambda: "physical-host")
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-wsl-ok", "native-dir-starting"])
+    wt_logical = tmp_path / "wt-logical"
+    wt_legacy = tmp_path / "wt-legacy"
+    wt_other_space = tmp_path / "wt-other-space"
+    wt_dir_guard = tmp_path / "wt-dir-guard"
+    for d in (wt_logical, wt_legacy, wt_other_space, wt_dir_guard):
+        d.mkdir()
+
+    resolver = SimpleNamespace(_local_machine=SimpleNamespace(key="logical-space-win"), agents={})
+    manager = SessionManager(tmp_db)
+    manager.set_resolver(resolver)
+
+    # 1. Local CLI registered with logical key (different from physical hostname) blocks managed create.
+    assert tmp_db.register_live_session(
+        session_id="cli-logical",
+        machine="logical-space-win",
+        worktree_id="wt-logical",
+        repo="example",
+        branch="main",
+        cwd=str(wt_logical),
+        pid=7001,
+        role="worker",
+        now=time.time(),
+    ) == "live"
+    async def _try_logical() -> None:
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(wt_logical), project="example", worktree_id="wt-logical", explicit_cwd=True),
+                agent_name="example",
+            )
+        assert blocked.value.code == "placement_assigned"
+    asyncio.run(_try_logical())
+
+    # 2. Legacy CLI registered with physical hostname still blocks local managed create.
+    assert tmp_db.register_live_session(
+        session_id="cli-legacy-host",
+        machine="physical-host",
+        worktree_id="wt-legacy",
+        repo="example",
+        branch="main",
+        cwd=str(wt_legacy),
+        pid=7002,
+        role="worker",
+        now=time.time(),
+    ) == "live"
+    async def _try_legacy() -> None:
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(wt_legacy), project="example", worktree_id="wt-legacy", explicit_cwd=True),
+                agent_name="example",
+            )
+        assert blocked.value.code == "placement_assigned"
+    asyncio.run(_try_legacy())
+
+    # 3. Different execution space on same physical host (e.g. logical-space-wsl) does NOT block local create.
+    assert tmp_db.register_live_session(
+        session_id="cli-other-space",
+        machine="logical-space-wsl",
+        worktree_id="wt-other-space",
+        repo="example",
+        branch="main",
+        cwd=str(wt_other_space),
+        pid=7003,
+        role="worker",
+        now=time.time(),
+    ) == "live"
+    async def _try_other_space() -> None:
+        sess = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(wt_other_space), project="example", worktree_id="wt-other-space", explicit_cwd=True),
+            agent_name="example",
+        )
+        assert sess.acp_session_id == "native-wsl-ok"
+    asyncio.run(_try_other_space())
+
+    # 4. Directory-only STARTING managed session blocks CLI registration carrying logical machine key.
+    dir_target = SpawnTarget(type="local", cwd=str(wt_dir_guard), explicit_cwd=True)
+    tmp_db.create_session(
+        "managed-dir-logical", "mdl", None, str(wt_dir_guard), "local", "starting", time.time(),
+        target_json=dir_target.to_json(),
+        placement_explicit_dir=norm_path(str(wt_dir_guard)),
+        local_machine="logical-space-win",
+    )
+    cli_blocked = tmp_db.register_live_session(
+        session_id="cli-dir-logical",
+        machine="logical-space-win",
+        worktree_id=None,
+        repo="example",
+        branch="main",
+        cwd=str(wt_dir_guard),
+        pid=7004,
+        role="worker",
+        now=time.time(),
+    )
+    assert cli_blocked == "reserved"
+
+
+def test_assigned_stopped_session_survives_gc_and_daemon_restart_until_explicit_end(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopped assigned sessions are preserved across 7-day GC + daemon restart until explicit end."""
+    from agent_bridge.models import RetentionConfig
+
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-gc-wt", "native-gc-dir", "native-after-end"])
+    wt_dir = tmp_path / "wt-gc"
+    dir_only = tmp_path / "dir-gc"
+    wt_dir.mkdir()
+    dir_only.mkdir()
+    manager = SessionManager(tmp_db, retention=RetentionConfig(vacuum=False))
+
+    async def setup_and_stop() -> tuple[str, str]:
+        s_wt = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(wt_dir), project="example", worktree_id="wt-gc", explicit_cwd=True),
+            agent_name="example",
+        )
+        s_dir = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(dir_only), explicit_cwd=True),
+            agent_name=None,
+        )
+        await manager.stop_session(s_wt.session_id)
+        await manager.stop_session(s_dir.session_id)
+        return s_wt.session_id, s_dir.session_id
+
+    wt_sid, dir_sid = asyncio.run(setup_and_stop())
+    old_ts = time.time() - 10 * 86400
+    tmp_db.execute_write("UPDATE sessions SET updated_at=? WHERE id IN (?, ?)", (old_ts, wt_sid, dir_sid))
+
+    # GC must not prune non-ended assigned sessions.
+    gc_result = manager.gc(now=time.time())
+    assert wt_sid not in gc_result["pruned"]
+    assert dir_sid not in gc_result["pruned"]
+
+    # Restart daemon and verify both placements still block new creation.
+    restarted = SessionManager(tmp_db, retention=RetentionConfig(vacuum=False))
+    async def verify_after_restart() -> None:
+        with pytest.raises(PlacementAdmissionError) as e1:
+            await restarted.start_session(
+                SpawnTarget(type="local", cwd=str(wt_dir), project="example", worktree_id="wt-gc", explicit_cwd=True),
+                agent_name="example",
+            )
+        assert e1.value.code == "placement_assigned"
+        with pytest.raises(PlacementAdmissionError) as e2:
+            await restarted.start_session(
+                SpawnTarget(type="local", cwd=str(dir_only), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert e2.value.code == "placement_assigned"
+
+        # Explicit end releases ownership -> new creation now succeeds.
+        await restarted.end_session(wt_sid)
+        created = await restarted.start_session(
+            SpawnTarget(type="local", cwd=str(wt_dir), project="example", worktree_id="wt-gc", explicit_cwd=True),
+            agent_name="example",
+        )
+        assert created.acp_session_id == "native-after-end"
+
+    asyncio.run(verify_after_restart())
+
+
+def test_handoff_succession_allows_second_handoff_and_create_after_ending_successor(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-memory + persisted successor_id allows A->B->C handoff and fresh create after ending C."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-a", "native-b", "native-c", "native-d"])
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_session_hosting", AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)))
+    wt_dir = tmp_path / "wt-handoff-chain"
+    wt_dir.mkdir()
+    manager = SessionManager(tmp_db)
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id="wt-handoff-chain", explicit_cwd=True,
+    )
+
+    async def exercise() -> None:
+        sess_a = await manager.start_session(target, agent_name="example")
+        sess_b = await manager.handoff_session(sess_a.session_id, seed_text="brief-1")
+        assert sess_a.successor_id == sess_b.session_id
+
+        # Second handoff B -> C must not be blocked by superseded A still in _sessions.
+        sess_c = await manager.handoff_session(sess_b.session_id, seed_text="brief-2")
+        assert sess_b.successor_id == sess_c.session_id
+
+        # Explicitly ending C must allow a brand-new session D in the same worktree.
+        await manager.end_session(sess_c.session_id)
+        sess_d = await manager.start_session(target, agent_name="example")
+        assert sess_d.acp_session_id == "native-d"
+
+    asyncio.run(exercise())
+
+
+def test_autodiscovered_projects_yaml_repo_enforces_anchor_break_glass(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Auto-discovered projects.yaml repositories resolve supports_worktrees and enforce anchor guard."""
+    from agent_bridge.agent_registry import discover_local_agents
+
+    wt_anchor = tmp_path / "wt-project"
+    singleton_anchor = tmp_path / "singleton-project"
+    wt_anchor.mkdir()
+    singleton_anchor.mkdir()
+
+    projects_yaml = tmp_path / "projects.yaml"
+    projects_yaml.write_text(
+        "projects:\n"
+        "  wt-project:\n"
+        f'    anchor: "{wt_anchor.as_posix()}"\n'
+        "  singleton-project:\n"
+        f'    anchor: "{singleton_anchor.as_posix()}"\n'
+        "    base_repo: true\n",
+        encoding="utf-8",
+    )
+    repos_yaml = tmp_path / "repos.yaml"
+    repos_yaml.write_text(
+        "repos:\n"
+        "  wt-project:\n"
+        "    class: worktree\n"
+        "  singleton-project:\n"
+        "    class: singleton\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(projects_yaml))
+    monkeypatch.setenv("AGENT_WORKTREES_REPOS_YAML", str(repos_yaml))
+
+    discovered = discover_local_agents()
+    assert discovered["wt-project"].supports_worktrees is True
+    assert discovered["singleton-project"].supports_worktrees is False
+
+    resolver = SimpleNamespace(agents=discovered)
+    manager = SessionManager(tmp_db)
+    direct_target = SpawnTarget(type="local", cwd=str(wt_anchor), project="wt-project", explicit_cwd=True)
+    with pytest.raises(PlacementAdmissionError) as refused:
+        enforce_anchor_policy(
+            StartSessionRequest(agent="wt-project", target_dir=str(wt_anchor)),
+            direct_target, resolver, manager, agent_name="wt-project",
+        )
+    assert refused.value.code == "anchor_direct_requires_break_glass"
+
+
+def test_worktree_id_create_checks_and_reserves_resolved_directory_both_orders(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--target-dir first then --worktree-id (and reverse) both enforce resolved-directory admission."""
+    anchor_dir = tmp_path / "anchor-rev"
+    wt_dir = tmp_path / "wt-rev-checkout"
+    anchor_dir.mkdir()
+    wt_dir.mkdir()
+
+    def _resolve_cwd(target: SpawnTarget, _sid: str) -> str | None:
+        if target.worktree_id == "wt-rev":
+            return str(wt_dir)
+        return target.cwd
+
+    _patch_fake_local_spawn(
+        monkeypatch,
+        acp_ids=["native-dir-incumbent", "native-wt-owner"],
+        prepare_cwd_resolver=_resolve_cwd,
+    )
+    manager = SessionManager(tmp_db)
+
+    async def exercise() -> None:
+        # 1. Create directory-only session at wt_dir, then stop it.
+        incumbent = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+            agent_name=None,
+        )
+        await manager.stop_session(incumbent.session_id)
+
+        # 2. Reverse selector order: --worktree-id wt-rev (explicit_cwd=False, initial cwd=anchor_dir)
+        #    resolves to wt_dir during prepare() -> transactional admission MUST refuse!
+        wt_target = SpawnTarget(
+            type="local", cwd=str(anchor_dir), project="example",
+            worktree_id="wt-rev", explicit_cwd=False,
+        )
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.start_session(wt_target, agent_name="example")
+        assert blocked.value.code == "placement_assigned"
+
+        # 3. End incumbent -> --worktree-id wt-rev now succeeds AND reserves dir:<wt_dir>.
+        await manager.end_session(incumbent.session_id)
+        owner = await manager.start_session(wt_target, agent_name="example")
+        assert owner.acp_session_id == "native-wt-owner"
+
+        # 4. Subsequent --target-dir wt_dir create is blocked both while active AND after stop!
+        with pytest.raises(PlacementAdmissionError) as dir_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert dir_blocked.value.code == "placement_assigned"
+
+        await manager.stop_session(owner.session_id)
+        with pytest.raises(PlacementAdmissionError) as stopped_dir_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert stopped_dir_blocked.value.code == "placement_assigned"
+
+    asyncio.run(exercise())
+
 
 
 

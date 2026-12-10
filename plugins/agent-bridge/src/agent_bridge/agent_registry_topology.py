@@ -148,6 +148,21 @@ def discover_local_agents() -> dict[str, AgentConfig]:
                 log.warning("Repository agent %s is unavailable: %s", project_name, exc)
                 skipped.append(project_name)
                 continue
+        from .placement_admission import resolve_repo_worktree_capability
+
+        explicit_wt_cap = (
+            parse_worktree_capability(project_data.get("supports_worktrees"))
+            if "supports_worktrees" in project_data
+            else None
+        )
+        if explicit_wt_cap is not None:
+            wt_cap: bool | None = explicit_wt_cap
+        elif project_data.get("base_repo"):
+            wt_cap = False
+        else:
+            wt_cap = resolve_repo_worktree_capability(project_name)
+            if wt_cap is None:
+                wt_cap = True
         discovered[project_name] = AgentConfig(
             name=project_name,
             project=project_name,
@@ -158,6 +173,7 @@ def discover_local_agents() -> dict[str, AgentConfig]:
                 "(auto-discovered from projects.yaml)"
             ),
             auto_discovered=True,
+            supports_worktrees=wt_cap,
             requires_admin=bool(
                 project_data.get("requires_admin") or project_data.get("elevated")
             ),
@@ -436,6 +452,7 @@ def local_inventory_sources(
             name += ":inventory"
         sources[name] = AgentConfig(
             name=name, project=project, cwd=str(checkout), worktree_discovery=True,
+            supports_worktrees=True,
         )
     return sources
 

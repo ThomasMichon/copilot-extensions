@@ -210,9 +210,11 @@ class _SessionStartMixin:
         if session_id in self._sessions:
             raise ValueError("creation session already exists; reconcile its original start")
         prepared_local_launch = None
+        prepared_local_cwd: str | None = None
         if target.type == "local":
             from .local_launch_preparation import prepare
-            from .placement_admission import check_placement_before_start, norm_path
+            from .placement_admission import check_placement_before_start, local_machine_key, norm_path
+            from .singleton_anchor import repo_name_from_anchor_key
             from .venue_plugins import with_controller_origin
 
             check_placement_before_start(
@@ -235,7 +237,11 @@ class _SessionStartMixin:
                 raise DaemonDrainingError("session")
             if creation_before_launch is not None:
                 await creation_before_launch()
-            prepared_local_launch.resolve(target, session_id)
+            resolved_local = prepared_local_launch.resolve(target, session_id)
+            if isinstance(resolved_local, tuple) and len(resolved_local) >= 2:
+                prepared_local_cwd = resolved_local[1]
+            else:
+                prepared_local_cwd = getattr(prepared_local_launch, "cwd", None)
             if self._draining:
                 raise DaemonDrainingError("session")
         name = _generate_name()
@@ -327,6 +333,16 @@ class _SessionStartMixin:
             })
             if session.mcp_servers or model is not None or effort is not None or dispatch_origin is not None else None
         )
+        resolved_placement_dir: str | None = None
+        if target.type == "local" and not placement_anchor_dir:
+            if target.explicit_cwd:
+                resolved_placement_dir = norm_path(prepared_local_cwd or target.cwd)
+            elif (
+                target.worktree_id
+                and repo_name_from_anchor_key(target.worktree_id) is None
+                and prepared_local_cwd
+            ):
+                resolved_placement_dir = norm_path(prepared_local_cwd)
         self._db.create_session(
             session_id=session_id,
             name=name,
@@ -342,14 +358,15 @@ class _SessionStartMixin:
             runtime_admission=acquisition_launch.admission if acquisition_launch is not None else None,
             background_recovery_enabled=session.background_recovery_enabled,
             placement_worktree_id=target.worktree_id if target.type == "local" else None,
-            placement_explicit_dir=(
-                norm_path(target.cwd)
-                if target.type == "local" and target.explicit_cwd and not placement_anchor_dir
-                else None
-            ),
+            placement_explicit_dir=resolved_placement_dir,
             placement_anchor_dir=placement_anchor_dir if target.type == "local" else None,
             allow_additional_anchor=allow_additional_anchor,
             exclude_session_ids=(replace_session_id,) if replace_session_id else (),
+            local_machine=(
+                local_machine_key(self._resolver, fallback_machine=getattr(self._db, "_local_machine", None))
+                if target.type == "local"
+                else None
+            ),
         )
 
         publish(session, status=SessionStatus.STARTING)

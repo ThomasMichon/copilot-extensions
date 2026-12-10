@@ -48,6 +48,12 @@ class _MaintenanceMixin:
             "AND runtime_custody_json IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id=sessions.id "
             "AND turns.runtime_custody_json IS NOT NULL) "
+            "AND NOT (sessions.status != 'ended' AND sessions.successor_id IS NULL "
+            "AND ("
+            "COALESCE(json_valid(sessions.config_json) = 1 "
+            "AND json_extract(sessions.config_json, '$.placement_assigned') = 1, 0) "
+            "OR EXISTS (SELECT 1 FROM worktree_ownership wo "
+            "WHERE wo.session_id = sessions.id))) "
             f"AND NOT ({db._retained_recovery_held_predicate()}) "
             "AND updated_at < ? ORDER BY updated_at",
             (*statuses, cutoff_ts),
