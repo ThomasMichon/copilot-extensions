@@ -1,0 +1,9 @@
+{
+  "comment": "Add identity-vault --require-encrypted persistence, decode subcommand, and multi-key keyring support",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}

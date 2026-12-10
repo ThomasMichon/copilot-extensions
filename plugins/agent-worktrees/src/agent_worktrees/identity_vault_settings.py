@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
 
@@ -48,11 +49,17 @@ def validate_entry(value: object) -> str:
     return value
 
 
-def validate_settings(value: object) -> dict:
-    if not isinstance(value, dict) or set(value) != {"version", "argv", "entry", "env"}:
+_REQUIRED_KEYS = frozenset({"version", "argv", "entry", "env"})
+_ALLOWED_KEYS = _REQUIRED_KEYS | frozenset({"require_encrypted"})
+
+
+def validate_settings(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict) or not (_REQUIRED_KEYS <= set(value) <= _ALLOWED_KEYS):
         raise ValueError("invalid identity vault configuration")
     if type(value["version"]) is not int or value["version"] != 1:
         raise ValueError("unsupported identity vault configuration version")
+    if "require_encrypted" in value and type(value["require_encrypted"]) is not bool:
+        raise ValueError("require_encrypted must be a boolean")
     validate_argv(value["argv"])
     validate_entry(value["entry"])
     env = value["env"]
@@ -85,7 +92,7 @@ def validate_settings(value: object) -> dict:
     return value
 
 
-def load_settings() -> dict | None:
+def load_settings() -> dict[str, Any] | None:
     path = settings_path()
     try:
         with path.open("rb") as stream:
@@ -112,7 +119,21 @@ def configured() -> bool:
         return True
 
 
-def source_environment(settings: dict) -> dict[str, str]:
+def require_encrypted_configured() -> bool:
+    """True when strict encrypted PR attribution enforcement is active for identity-vault.
+
+    Fails closed (returns ``True``) if ``identity-vault.json`` exists but is
+    unreadable or malformed so a corrupted policy file can never silently
+    disable strict encryption enforcement.
+    """
+    try:
+        settings = load_settings()
+    except (OSError, ValueError):
+        return True
+    return bool(settings and settings.get("require_encrypted"))
+
+
+def source_environment(settings: dict[str, Any]) -> dict[str, str]:
     env = os.environ.copy()
     for key in ENV_KEYS | {"COPILOT_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"}:
         env.pop(key, None)
@@ -135,7 +156,7 @@ def discovery_environment(context: str | None = None) -> dict[str, str]:
     return env
 
 
-def save_settings(settings: dict) -> None:
+def save_settings(settings: dict[str, Any]) -> None:
     validate_settings(settings)
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import subprocess
 import sys
+from typing import Any
 
 from . import identity_marker, identity_vault
 from . import identity_vault_settings as settings
@@ -41,8 +41,8 @@ class VaultActionRequired(ValueError):
         super().__init__(_VAULT_ACTIONS[self.code])
 
 
-def add_parsers(sub) -> None:
-    parser = sub.add_parser("identity-vault", help="Set up or verify the shared vault-backed PR identity key")
+def add_parsers(sub: Any) -> None:
+    parser = sub.add_parser("identity-vault", help="Set up, verify, or decode the shared vault-backed PR identity key")
     verbs = parser.add_subparsers(dest="identity_vault_command", required=True)
     for verb in ("status", "setup", "verify"):
         child = verbs.add_parser(verb)
@@ -55,12 +55,21 @@ def add_parsers(sub) -> None:
             child.add_argument("--prompt", action="store_true", help="Explicitly allow a local vault unlock prompt")
             child.add_argument("--initialize-owner", action="store_true", help="First owner only: create an absent shared key")
             child.add_argument("--confirm-first-owner", action="store_true", help="Confirm this is the authoritative first copy, not an additional machine")
+            child.add_argument(
+                "--require-encrypted",
+                action=argparse.BooleanOptionalAction,
+                default=None,
+                help="Refuse codename-mode PR publication unless enc= can be produced (preserves existing setting when omitted)",
+            )
+    dec = verbs.add_parser("decode", help="Decrypt an enc= token or source-attribution marker locally")
+    dec.add_argument("token", help="Raw enc= token or full <!-- agent-worktrees:source ... --> marker")
+    dec.add_argument("--json", action="store_true")
 
 
 def _vault_json(
-    argv: list[str], args: list[str], *, env: dict | None = None,
+    argv: list[str], args: list[str], *, env: dict[str, str] | None = None,
     prompt: bool = False, timeout: float = 45, input_data: bytes | None = None,
-) -> dict:
+) -> dict[str, Any]:
     status, raw = identity_vault._read_command_output(
         [*argv, *args], env=env, limit=32768, timeout=180 if prompt else timeout,
         input_data=input_data,
@@ -73,7 +82,7 @@ def _vault_json(
     return result
 
 
-def _candidate(args) -> dict | None:
+def _candidate(args: argparse.Namespace) -> dict[str, Any] | None:
     if args.vault_argv is None:
         selected = settings.load_settings()
         if args.entry is not None or args.vault_context is not None:
@@ -90,7 +99,7 @@ def _candidate(args) -> dict | None:
     })
 
 
-def _overrides(selected: dict | None) -> list[str]:
+def _overrides(selected: dict[str, Any] | None) -> list[str]:
     conflicts = []
     if os.environ.get(identity_marker.KEY_ENV_VAR):
         conflicts.append(identity_marker.KEY_ENV_VAR)
@@ -109,19 +118,17 @@ def _overrides(selected: dict | None) -> list[str]:
     return conflicts
 
 
-def _cache_ready(selected: dict) -> bool:
-    try:
-        raw = identity_vault._read_key_output(
-            [*selected["argv"], "get", selected["entry"], "password", "--cache-only"],
-            env=settings.source_environment(selected),
-            timeout=identity_vault._PAYLOAD_READ_TIMEOUT,
-        )
-        return len(base64.b64decode(raw.strip(), validate=True)) == identity_marker.KEY_BYTES
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+def _same_source(left: dict[str, Any] | None, right: dict[str, Any] | None) -> bool:
+    if not isinstance(left, dict) or not isinstance(right, dict):
         return False
+    return all(left.get(k) == right.get(k) for k in ("version", "argv", "entry", "env"))
 
 
-def _fresh_probe(selected: dict | None = None) -> dict:
+def _cache_ready(selected: dict[str, Any]) -> bool:
+    return bool(identity_vault.load_cached_vault_keys(selected))
+
+
+def _fresh_probe(selected: dict[str, Any] | None = None) -> dict[str, Any]:
     result = _vault_json(
         [sys.executable, "-m", "agent_worktrees.identity_vault_cli"],
         ["--probe"], input_data=json.dumps(selected).encode() if selected is not None else None,
@@ -138,7 +145,8 @@ def _probe() -> int:
         if len(raw) > 32768:
             raise ValueError("oversized probe source")
         source = settings.validate_settings(json.loads(raw)) if raw else None
-        key = identity_vault.load_cached_vault_key(source) if source is not None else identity_marker.load_identity_key()
+        keys = identity_vault.load_cached_vault_keys(source) if source is not None else identity_marker.load_identity_keys()
+        key = keys[0] if keys else None
         payload = identity_marker.build_identity_payload(worktree_id="identity-readiness", machine="fixture")
         token = identity_marker.encrypt_identity_payload(payload, key=key) if key is not None else None
         ready = token is not None and identity_marker.decrypt_identity_payload(token, key=key) == payload
@@ -151,6 +159,13 @@ def _probe() -> int:
 def cmd_identity_vault(args: argparse.Namespace) -> int:
     try:
         verb = args.identity_vault_command
+        if verb == "decode":
+            from .identity_github_cli import _extract_token
+
+            token = _extract_token(args.token)
+            payload = identity_marker.decrypt_identity_payload(token)
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
         selected = settings.load_settings() if verb == "verify" else _candidate(args)
         conflicts = _overrides(selected)
         if verb == "status":
@@ -161,7 +176,8 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
                 "invocation": bool(selected),
                 "database": bool(selected and selected["env"].get("AGENT_VAULT_PINNED_CONTEXT")),
                 "cache": cached, "overrides": conflicts,
-                "ready": cached and persisted == selected,
+                "require_encrypted": bool(persisted and persisted.get("require_encrypted")),
+                "ready": cached and _same_source(persisted, selected),
             }
         elif verb == "verify":
             if selected is None:
@@ -176,25 +192,41 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
                 raise ValueError("conflicting identity overrides: " + ", ".join(conflicts))
             if args.initialize_owner != args.confirm_first_owner:
                 raise ValueError("first-owner initialization requires both --initialize-owner and --confirm-first-owner")
-            command = ["identity-key", "setup", "--entry", selected["entry"], "--require-running", "--json"]
+            req_opt = getattr(args, "require_encrypted", None)
+            if req_opt is None:
+                try:
+                    prior = settings.load_settings()
+                except (OSError, ValueError):
+                    prior = None
+                effective_require = bool(prior and prior.get("require_encrypted"))
+            else:
+                effective_require = bool(req_opt)
+            to_save = {k: v for k, v in selected.items() if k != "require_encrypted"}
+            if effective_require:
+                to_save["require_encrypted"] = True
+            command = ["identity-key", "setup", "--entry", to_save["entry"], "--require-running", "--json"]
             if args.prompt:
                 command.append("--prompt")
             if args.initialize_owner:
                 command.extend(["--initialize-owner", "--confirm-first-owner"])
             provisioned = _vault_json(
-                selected["argv"], command, env=settings.source_environment(selected),
+                to_save["argv"], command, env=settings.source_environment(to_save),
                 prompt=args.prompt, timeout=125,
             )
             if provisioned.get("status") not in ("reused", "created") or provisioned.get("cached") is not True:
                 raise ValueError("vault did not confirm protected-cache population; run the vault identity-key setup directly")
-            _fresh_probe(selected)
-            settings.save_settings(selected)
-            result = {"version": 1, "configured": True, "ready": True, "key": provisioned["status"]}
+            _fresh_probe(to_save)
+            settings.save_settings(to_save)
+            result = {
+                "version": 1, "configured": True, "ready": True,
+                "key": provisioned["status"],
+                "require_encrypted": effective_require,
+            }
         print(json.dumps(result) if args.json else
               "Shared PR identity ready." if result["ready"] else
               "Shared PR identity not ready; inspect identity-vault status --json and run setup.")
         return 0 if result["ready"] else 2
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, RuntimeError, identity_marker.IdentityMarkerError, subprocess.TimeoutExpired) as exc:
         # Backend stdout/stderr and arbitrary exception payloads are never
         # reflected: an adapter may have emitted credential-bearing output.
         known = (
@@ -202,14 +234,22 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
             "setup requires --vault-argv", "run identity-vault setup",
             "--entry/--vault-context requires --vault-argv",
         )
-        message = str(exc) if isinstance(exc, VaultActionRequired) or str(exc).startswith(known) else (
+        is_safe = (
+            isinstance(exc, (VaultActionRequired, identity_marker.IdentityMarkerError))
+            or str(exc).startswith(known)
+        )
+        message = str(exc) if is_safe else (
             "Vault identity setup/read failed. Check the selected vault's identity-key "
             "context/setup commands; unlock explicitly or opt into --prompt. "
             "Existing source configuration was not replaced."
         )
         failure = {
             "version": 1, "ready": False,
-            "error": exc.code if isinstance(exc, VaultActionRequired) else "configuration_or_adapter_error",
+            "error": (
+                exc.code if isinstance(exc, VaultActionRequired)
+                else "decode_failed" if isinstance(exc, identity_marker.IdentityMarkerError)
+                else "configuration_or_adapter_error"
+            ),
             "message": message,
         }
         print(json.dumps(failure) if args.json else message,

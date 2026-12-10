@@ -130,9 +130,12 @@ def identity_key_path() -> Path | None:
 
 def is_encrypted_identity_required() -> bool:
     """True when strict encrypted PR attribution enforcement is configured."""
-    from . import identity_github
+    from . import identity_github, identity_vault_settings
 
-    return identity_github.require_encrypted_configured()
+    return (
+        identity_github.require_encrypted_configured()
+        or identity_vault_settings.require_encrypted_configured()
+    )
 
 
 def preflight_codename_encryption(
@@ -297,7 +300,7 @@ def load_identity_keys() -> tuple[bytes, ...]:
     4. Legacy OneDrive shared file discovery.
     """
     from . import identity_github
-    from .identity_vault import ARGV_ENV, load_cached_vault_key
+    from .identity_vault import ARGV_ENV, load_cached_vault_keys
     from .identity_vault_settings import configured as vault_configured
 
     explicit = os.environ.get(KEY_ENV_VAR)
@@ -306,8 +309,7 @@ def load_identity_keys() -> tuple[bytes, ...]:
             cached = identity_github.load_cached_github_keyring()
             return identity_github.ordered_keys(*cached) if cached is not None else ()
         if ARGV_ENV in os.environ or vault_configured():
-            key = load_cached_vault_key()
-            return (key,) if key is not None else ()
+            return load_cached_vault_keys()
     path = identity_key_path()
     if path is None:
         return ()
