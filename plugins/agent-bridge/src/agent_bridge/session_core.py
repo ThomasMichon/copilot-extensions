@@ -743,14 +743,12 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 try:
                     self._db.delete_session(sid)
                 except Exception:
-                    log.warning(
-                        "Failed to clean up ENDED session %s on startup",
-                        sid, exc_info=True,
-                    )
+                    log.warning("Failed to clean up ENDED session %s on startup", sid, exc_info=True)
                 continue
 
             target = stored_target(row)
-
+            if isinstance(target.venue, dict) and target.venue.get("_core_v2_owned") is True:
+                continue
             session = existing or Session(
                 session_id=sid,
                 name=row["name"],

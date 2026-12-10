@@ -1,0 +1,9 @@
+{
+  "comment": "Add core_v2 AcpSessionDriver and CoreV2SessionFacade behind SessionManager seam with flip/rollback preservation",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}

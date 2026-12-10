@@ -144,8 +144,14 @@ def capture_sessions(
 ) -> dict[str, object]:
     """Observe metadata on the owner loop; handles/tasks/readers stay with owners."""
     from .acp_client import AcpClient
+    from .core_v2.facade import CoreV2SessionFacade
     from .session_manager import Session, SessionManager
 
+    manager_obj: object = manager
+    if type(manager_obj) is CoreV2SessionFacade:
+        if manager_obj.has_v2_sessions():
+            raise PrivateIPCError(Refusal.AUTHORITY)
+        manager = manager_obj.legacy_manager
     if type(manager) is not SessionManager:
         raise PrivateIPCError(Refusal.AUTHORITY)
     try:
