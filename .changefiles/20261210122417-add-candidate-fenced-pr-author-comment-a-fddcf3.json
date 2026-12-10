@@ -1,0 +1,9 @@
+{
+  "comment": "Add candidate-fenced pr-author-comment and pr-author-review with receipt readback and consumed ledger for GitHub and Gitea.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
