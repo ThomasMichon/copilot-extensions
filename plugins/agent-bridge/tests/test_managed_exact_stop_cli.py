@@ -176,10 +176,10 @@ def test_cli_stop_bridge_enforces_shared_command_deadline_across_phases(
 ) -> None:
     from types import SimpleNamespace
 
-    from agent_bridge import bridge_stop_cli, client_read_budget
+    from agent_bridge import bridge_stop_cli
 
     clock = SimpleNamespace(now=500.0)
-    monkeypatch.setattr(client_read_budget.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr("agent_bridge.client_read_budget.time.monotonic", lambda: clock.now)
 
     # Case 1: slow resolution exhausts the entire budget before stop POST is sent.
     stop_called: list[Any] = []
