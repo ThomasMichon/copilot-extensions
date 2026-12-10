@@ -80,11 +80,14 @@ def run_observation_command(
     timeout: float,
     budget: OwnedExecutionBudget | None = None,
     max_stdout_bytes: int = 1_048_576,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Keep read-owner thread and writer custody until exact native cleanup joins."""
     try:
         return run_command(
             argv, timeout=timeout, budget=budget, max_stdout_bytes=max_stdout_bytes,
+            cwd=cwd, env=env,
         )
     except OwnedCleanupError as error:
         logging.getLogger(__name__).warning("native read cleanup delayed; original custody retained")

@@ -8,10 +8,14 @@ import copy
 import json
 import subprocess
 import sys
+import time
 from typing import Any
+from urllib.parse import urlsplit
+
+from agent_procutil.owned_process import OwnedCleanupError
 
 from .native_author import claimant_run_kwargs
-from .native_command import run_command
+from .native_command import NativeCommandUnavailable, run_observation_command
 from .watch_provider import NATIVE_SNAPSHOT_TIMEOUT, command_path, fetch_snapshot
 
 SCHEMA = "agent-pull-requests.pr-associations"
@@ -198,6 +202,65 @@ def _decode_peer_bundle(
     return parsed
 
 
+def _run_read(
+    argv: list[str], *, timeout: float, **run_kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Run one read-only peer call and settle any retained cleanup before returning."""
+    try:
+        return run_observation_command(argv, timeout=timeout, **run_kwargs)
+    except OwnedCleanupError as error:
+        while True:
+            try:
+                error.retry_cleanup(deadline=time.monotonic() + 2)
+                break
+            except Exception:
+                time.sleep(0.05)
+        raise NativeCommandUnavailable("native read cleanup was delayed") from None
+
+
+def _canonical_endpoint(provider: str, raw: object) -> str:
+    """Normalize provider endpoint identity without folding case-sensitive URL paths."""
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip()
+    if not value or any(ord(ch) < 32 for ch in value):
+        return ""
+    if provider == "github":
+        parsed = urlsplit(value if "://" in value else f"//{value}")
+        if (
+            not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            return ""
+        try:
+            port = parsed.port
+        except ValueError:
+            return ""
+        host = parsed.hostname.lower()
+        endpoint = f"{host}:{port}" if port is not None else host
+        return "github.com" if endpoint in ("api.github.com", "api.github.com:443") else endpoint
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = parsed.hostname.lower()
+    netloc = f"{host}:{port}" if port is not None else host
+    return f"{parsed.scheme.lower()}://{netloc}{parsed.path.rstrip('/')}"
+
+
 def _enrich_live(
     entries: list[dict[str, Any]],
     *,
@@ -218,10 +281,11 @@ def _enrich_live(
                 else "binding-unavailable"
             )
             entry["live"] = {"available": False, "reason": reason}
+            live_complete = False
             enriched.append(entry)
             continue
         provider = binding.get("provider")
-        endpoint = binding.get("endpoint")
+        raw_endpoint = binding.get("endpoint")
         binding_repo = binding.get("repo")
         entry_repo = entry.get("repo")
         if (
@@ -236,9 +300,10 @@ def _enrich_live(
         repo = binding_repo or entry_repo
         number = entry.get("number")
         binding_api_base = binding.get("api_base")
+        expected_endpoint = _canonical_endpoint(provider, raw_endpoint) if isinstance(provider, str) else ""
         if (
             not isinstance(provider, str) or not provider
-            or not isinstance(endpoint, str)
+            or not expected_endpoint
             or not isinstance(repo, str) or not repo
             or type(number) is not int or number <= 0
         ):
@@ -246,18 +311,29 @@ def _enrich_live(
             live_complete = False
             enriched.append(entry)
             continue
-        key = (provider, endpoint, repo, number)
+        if isinstance(binding_api_base, str) and binding_api_base.strip():
+            canonical_binding_base = _canonical_endpoint(provider, binding_api_base)
+            if canonical_binding_base != expected_endpoint:
+                entry["live"] = {
+                    "available": False,
+                    "error": "association binding api_base disagrees with endpoint",
+                }
+                live_complete = False
+                enriched.append(entry)
+                continue
+        key = (provider, expected_endpoint, repo, number)
         if key not in cache:
             try:
                 snapshot = fetch_snapshot(
                     repo, number, worktrees_command, prefix=prefix,
-                    runner=lambda argv: run_command(argv, timeout=NATIVE_SNAPSHOT_TIMEOUT, **run_kwargs),
+                    runner=lambda argv: _run_read(argv, timeout=NATIVE_SNAPSHOT_TIMEOUT, **run_kwargs),
                 )
-                snap_api_base = (
-                    snapshot.native_snapshot.get("api_base")
-                    if isinstance(snapshot.native_snapshot, dict)
-                    else None
-                )
+                snap_dict = snapshot.native_snapshot if isinstance(snapshot.native_snapshot, dict) else {}
+                snap_endpoint_raw = snap_dict.get("endpoint")
+                snap_api_base_raw = snap_dict.get("api_base")
+                snap_endpoint = _canonical_endpoint(provider, snap_endpoint_raw)
+                snap_api_base = _canonical_endpoint(provider, snap_api_base_raw)
+                actual_endpoint = snap_endpoint or snap_api_base
                 if snapshot.provider != provider:
                     cache[key] = {
                         "available": False,
@@ -266,17 +342,28 @@ def _enrich_live(
                             f"recorded association binding {provider!r}"
                         ),
                     }
+                elif not actual_endpoint:
+                    cache[key] = {
+                        "available": False,
+                        "error": "live snapshot lacks endpoint identity",
+                    }
+                elif actual_endpoint != expected_endpoint:
+                    cache[key] = {
+                        "available": False,
+                        "error": (
+                            f"live snapshot endpoint {actual_endpoint!r} differs from "
+                            f"recorded association binding {expected_endpoint!r}"
+                        ),
+                    }
                 elif (
-                    isinstance(binding_api_base, str) and binding_api_base.strip()
-                    and isinstance(snap_api_base, str) and snap_api_base.strip()
-                    and binding_api_base.strip().rstrip("/").casefold()
-                    != snap_api_base.strip().rstrip("/").casefold()
+                    isinstance(snap_api_base_raw, str) and snap_api_base_raw.strip()
+                    and snap_api_base != expected_endpoint
                 ):
                     cache[key] = {
                         "available": False,
                         "error": (
-                            f"live snapshot api_base {snap_api_base!r} differs from "
-                            f"recorded association binding {binding_api_base!r}"
+                            f"live snapshot api_base {snap_api_base_raw!r} differs from "
+                            f"recorded association binding {expected_endpoint!r}"
                         ),
                     }
                 else:
@@ -340,7 +427,7 @@ def _resolve_worktree_id(
 ) -> tuple[str, bool]:
     if args.worktree is not None:
         return _validate_worktree_selector(args.worktree), False
-    response = run_command([*launch, "get", "worktree-id"], timeout=20.0, **run_kwargs)
+    response = _run_read([*launch, "get", "worktree-id"], timeout=20.0, **run_kwargs)
     worktree_id = (response.stdout or "").strip()
     if response.returncode or not worktree_id:
         detail = (response.stderr or "").strip() or "current directory is not a tracked claimant worktree"
@@ -363,7 +450,7 @@ def run(
 
         worktree_id, exact = _resolve_worktree_id(args, launch, run_kwargs)
 
-        discovery_proc = run_command(
+        discovery_proc = _run_read(
             [*launch, "worktree-status-bundle", f"--worktree={worktree_id}", "--json"],
             timeout=30.0,
             **run_kwargs,
@@ -378,7 +465,7 @@ def run(
             discovery_bundle, requested_worktree=worktree_id, exact_worktree=exact,
         )
 
-        assoc_proc = run_command(
+        assoc_proc = _run_read(
             [
                 *launch, "worktree-status-bundle",
                 f"--worktree={canonical_worktree_id}", "--pr-associations", "--json",
