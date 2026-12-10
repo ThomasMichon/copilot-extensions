@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from collections import deque
@@ -237,7 +238,8 @@ def _delegate_remote(machine: str, ref: str | None, passthrough: list[str]) -> i
     aliases are the machine names this "just works"; anywhere else it must be
     an SSH-resolvable host with ``ramp-up-session`` on PATH.
     """
-    remote = ["ramp-up-session", *([ref] if ref is not None else []), *passthrough]
+    raw_remote = ["ramp-up-session", *([ref] if ref is not None else []), *passthrough]
+    remote = [shlex.quote(arg) for arg in raw_remote]
     target_desc = f"worktree '{ref}'" if ref is not None else "session"
     print(f"# Hunting {target_desc} on {machine} via ssh...", file=sys.stderr)
     try:

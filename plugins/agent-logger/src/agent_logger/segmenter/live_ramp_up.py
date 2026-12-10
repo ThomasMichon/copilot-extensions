@@ -21,7 +21,7 @@ from typing import Any
 
 from agent_logger.journal_chain import iter_session_history
 from agent_logger.secret_patterns import redact
-from agent_logger.segmenter.digest import read_checkpoints, read_workspace
+from agent_logger.segmenter.digest import read_workspace
 from agent_logger.segmenter.turn_stream import SKIP_TOOL_NAMES, strip_system_tags
 
 DEFAULT_LIVE_MAX_CHARS = 8000
@@ -77,7 +77,10 @@ def _extract_pr_refs(text: str, seen: set[str], out: list[str]) -> None:
 def _extract_ask_user_payload(arguments: Any) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         return {"message": redact(str(arguments)), "options": [], "defaults": {}}
-    message = redact(str(arguments.get("message", "")))
+    raw_msg = arguments.get("message")
+    if raw_msg is None:
+        raw_msg = arguments.get("question", "")
+    message = redact(str(raw_msg))
     schema = arguments.get("requestedSchema")
     options: list[dict[str, Any]] = []
     defaults: dict[str, Any] = {}
@@ -110,6 +113,17 @@ def _extract_ask_user_payload(arguments: Any) -> dict[str, Any]:
                         "choices": field_opts,
                     }
                 )
+    elif isinstance(arguments.get("choices"), list):
+        options.append(
+            {
+                "field": "choice",
+                "title": "Choice",
+                "type": "string",
+                "choices": [_redact_value(c) for c in arguments["choices"]],
+            }
+        )
+        if "default" in arguments:
+            defaults["choice"] = _redact_value(arguments["default"])
     return {
         "message": message,
         "options": options,
@@ -165,16 +179,24 @@ def _read_checkpoint_delta(session_dir: Path, max_chars: int) -> dict[str, Any] 
                 "truncated": trimmed,
                 "content": content[:max_chars],
             }
-    cps = read_checkpoints(session_dir)
-    if cps:
-        latest = cps[-1]
-        content = redact(latest.get("content", ""))
-        trimmed = len(content) > max_chars
-        return {
-            "source": f"checkpoints/{latest.get('filename', 'latest.md')}",
-            "truncated": trimmed,
-            "content": content[:max_chars],
-        }
+    cp_dir = session_dir / "checkpoints"
+    if cp_dir.is_dir():
+        candidates = sorted(
+            f for f in cp_dir.iterdir() if f.is_file() and f.suffix == ".md" and f.name != "index.md"
+        )
+        if candidates:
+            latest_file = candidates[-1]
+            try:
+                content = redact(latest_file.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                content = ""
+            if content:
+                trimmed = len(content) > max_chars
+                return {
+                    "source": f"checkpoints/{latest_file.name}",
+                    "truncated": trimmed,
+                    "content": content[:max_chars],
+                }
     return None
 
 
@@ -212,13 +234,13 @@ class _PendingPromptTracker:
         timestamp: str,
     ) -> None:
         key: str | None = None
-        if tool_call_id and tool_call_id in self._alias_to_key:
-            key = self._alias_to_key[tool_call_id]
+        if tool_call_id:
+            # Explicit tool IDs must stay isolated from unrelated open prompts.
+            key = self._alias_to_key.get(tool_call_id)
         elif request_id in self._alias_to_key:
             key = self._alias_to_key[request_id]
         else:
-            # Correlate to an existing open ask_user lacking a request_id when
-            # the message matches (or only one unbound ask_user is open).
+            # Heuristic correlation applies only when no explicit tool ID was given.
             unbound = [
                 k for k, v in self._prompts.items() if not v.get("request_id")
             ]
@@ -230,7 +252,7 @@ class _PendingPromptTracker:
                 key = unbound[0]
 
         if key is None:
-            key = request_id
+            key = tool_call_id or request_id
             entry = {
                 **payload,
                 "tool_call_id": tool_call_id or request_id,
@@ -240,6 +262,9 @@ class _PendingPromptTracker:
             self._prompts[key] = entry
         else:
             existing = self._prompts[key]
+            old_rid = existing.get("request_id")
+            if isinstance(old_rid, str) and old_rid and old_rid != request_id:
+                self._alias_to_key.pop(old_rid, None)
             existing["request_id"] = request_id
             if payload.get("message"):
                 existing["message"] = payload["message"]
@@ -259,8 +284,25 @@ class _PendingPromptTracker:
         for alias in [a for a, k in self._alias_to_key.items() if k == key]:
             self._alias_to_key.pop(alias, None)
 
+    def clear_all(self) -> None:
+        self._prompts.clear()
+        self._alias_to_key.clear()
+
     def pending(self) -> list[dict[str, Any]]:
         return list(self._prompts.values())
+
+
+def _is_subagent(evt: dict[str, Any], data: dict[str, Any]) -> bool:
+    return bool(evt.get("agentId") or data.get("agentId") or data.get("parentToolCallId"))
+
+
+def _finalize_turn(turn: dict[str, Any]) -> dict[str, Any]:
+    out = dict(turn)
+    if isinstance(out.get("assistant"), deque):
+        out["assistant"] = list(out["assistant"])
+    if isinstance(out.get("tools"), deque):
+        out["tools"] = list(out["tools"])
+    return out
 
 
 def _append_turn(
@@ -270,7 +312,7 @@ def _append_turn(
 ) -> None:
     if len(window) == window.maxlen:
         evicted_counter[0] += 1
-    window.append(turn)
+    window.append(_finalize_turn(turn))
 
 
 def build_live_digest(
@@ -298,6 +340,8 @@ def build_live_digest(
     last_complete_line = 0
     last_timestamp = ""
     skipped_partial_tail = False
+    malformed_lines = 0
+    intra_turn_omitted = 0
     events_after_cursor = 0
 
     for line_no, raw_line in enumerate(iter_session_history(session_dir), start=1):
@@ -308,9 +352,14 @@ def build_live_digest(
         try:
             evt = json.loads(stripped)
         except json.JSONDecodeError:
-            # A live session may still be flushing the trailing line.
-            skipped_partial_tail = True
-            break
+            if not raw_line.endswith("\n"):
+                # Unterminated trailing line: live session may still be flushing.
+                skipped_partial_tail = True
+                break
+            # Complete malformed line: skip so cursor and later events still advance.
+            malformed_lines += 1
+            last_complete_line = line_no
+            continue
         if not isinstance(evt, dict):
             last_complete_line = line_no
             continue
@@ -353,17 +402,23 @@ def build_live_digest(
             cid = str(data.get("toolCallId", ""))
             if cid:
                 prompts.complete(cid)
-        elif evt_type == "elicitation.requested":
+        elif evt_type in ("elicitation.requested", "user_input.requested"):
             rid = str(data.get("requestId", "") or f"elicit-{line_no}")
             tcid_raw = data.get("toolCallId")
             tcid = str(tcid_raw) if tcid_raw else None
             prompts.record_elicitation(
                 rid, tcid, _extract_ask_user_payload(data), timestamp
             )
-        elif evt_type == "elicitation.completed":
+        elif evt_type in ("elicitation.completed", "user_input.completed"):
             rid = str(data.get("requestId", ""))
+            tcid_raw = data.get("toolCallId")
             if rid:
                 prompts.complete(rid)
+            if isinstance(tcid_raw, str) and tcid_raw:
+                prompts.complete(tcid_raw)
+        elif evt_type in ("abort", "session.idle", "assistant.idle"):
+            if not _is_subagent(evt, data):
+                prompts.clear_all()
 
         # Apply incremental cursor filter for turns/PRs.
         if since_line and line_no <= since_line:
@@ -381,46 +436,50 @@ def build_live_digest(
             current_turn = {
                 "timestamp": timestamp,
                 "user": _clip(text, 600),
-                "assistant": [],
-                "tools": [],
+                "assistant": deque(maxlen=_MAX_ASSISTANT_PER_TURN),
+                "tools": deque(maxlen=_MAX_TOOLS_PER_TURN),
             }
         elif evt_type == "assistant.turn_start":
             if current_turn is None:
                 current_turn = {
                     "timestamp": timestamp,
                     "user": "",
-                    "assistant": [],
-                    "tools": [],
+                    "assistant": deque(maxlen=_MAX_ASSISTANT_PER_TURN),
+                    "tools": deque(maxlen=_MAX_TOOLS_PER_TURN),
                 }
         elif evt_type == "assistant.message":
             if current_turn is None:
                 current_turn = {
                     "timestamp": timestamp,
                     "user": "",
-                    "assistant": [],
-                    "tools": [],
+                    "assistant": deque(maxlen=_MAX_ASSISTANT_PER_TURN),
+                    "tools": deque(maxlen=_MAX_TOOLS_PER_TURN),
                 }
             content = str(data.get("content", "") or "").strip()
             if content:
                 clean = redact(content)
                 _extract_pr_refs(clean, pr_seen, active_prs)
-                if len(current_turn["assistant"]) < _MAX_ASSISTANT_PER_TURN:
-                    current_turn["assistant"].append(_clip(clean, 800))
+                asst_q: deque[str] = current_turn["assistant"]
+                if len(asst_q) == asst_q.maxlen:
+                    intra_turn_omitted += 1
+                asst_q.append(_clip(clean, 800))
             for tr in data.get("toolRequests") or []:
                 if not isinstance(tr, dict):
                     continue
                 tname = str(tr.get("name", ""))
                 if not tname or tname in SKIP_TOOL_NAMES:
                     continue
-                if len(current_turn["tools"]) < _MAX_TOOLS_PER_TURN:
-                    current_turn["tools"].append(
-                        {
-                            "id": str(tr.get("toolCallId", "")),
-                            "tool": tname,
-                            "success": None,
-                            "result": "",
-                        }
-                    )
+                tools_q: deque[dict[str, Any]] = current_turn["tools"]
+                if len(tools_q) == tools_q.maxlen:
+                    intra_turn_omitted += 1
+                tools_q.append(
+                    {
+                        "id": str(tr.get("toolCallId", "")),
+                        "tool": tname,
+                        "success": None,
+                        "result": "",
+                    }
+                )
         elif evt_type == "tool.execution_complete":
             cid = str(data.get("toolCallId", ""))
             success = data.get("success", True)
@@ -436,19 +495,22 @@ def build_live_digest(
                 current_turn = {
                     "timestamp": timestamp,
                     "user": "",
-                    "assistant": [],
-                    "tools": [],
+                    "assistant": deque(maxlen=_MAX_ASSISTANT_PER_TURN),
+                    "tools": deque(maxlen=_MAX_TOOLS_PER_TURN),
                 }
+            tools_q2: deque[dict[str, Any]] = current_turn["tools"]
             matched = False
-            for tc in current_turn["tools"]:
+            for tc in tools_q2:
                 if tc["id"] == cid:
                     tc["success"] = success
                     tc["result"] = _clip(clean_res, 300)
                     matched = True
                     break
-            if not matched and len(current_turn["tools"]) < _MAX_TOOLS_PER_TURN:
-                # Preserve completions whose tool request preceded the cursor.
-                current_turn["tools"].append(
+            if not matched:
+                # Preserve completions whose tool request preceded the cursor or was evicted.
+                if len(tools_q2) == tools_q2.maxlen:
+                    intra_turn_omitted += 1
+                tools_q2.append(
                     {
                         "id": cid,
                         "tool": seen_tools.get(cid, str(data.get("toolName", "unknown"))),
@@ -476,12 +538,18 @@ def build_live_digest(
         "last_timestamp": last_timestamp,
         "events_after_cursor": events_after_cursor,
         "skipped_partial_tail": skipped_partial_tail,
+        "malformed_lines": malformed_lines,
         "pending_input": prompts.pending(),
         "active_prs": active_prs,
         "checkpoint_delta": checkpoint_delta,
         "turns": list(turns_window),
-        "truncated": bool(evicted_during_scan[0] > 0 or (checkpoint_delta and checkpoint_delta.get("truncated"))),
+        "truncated": bool(
+            evicted_during_scan[0] > 0
+            or intra_turn_omitted > 0
+            or (checkpoint_delta and checkpoint_delta.get("truncated"))
+        ),
         "omitted_turns": evicted_during_scan[0],
+        "omitted_turn_items": intra_turn_omitted,
         "max_chars": max_chars,
     }
 
