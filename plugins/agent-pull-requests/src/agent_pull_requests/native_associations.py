@@ -24,6 +24,10 @@ WORKTREES_ASSOCIATIONS_SCHEMA = "agent-worktrees.pr-associations"
 SNAPSHOT_SCHEMA = "agent-worktrees.pr-snapshot"
 MAX_BUNDLE_BYTES = 1_048_576
 _LIVE_CLAIM_STATES = frozenset({"", "active", "at-rest"})
+_SETTLED_PRODUCER_PHASES = frozenset({"closed", "transferred", "retained", "delivered"})
+_CLAIM_STRING_FIELDS = (
+    "note", "created_at", "claimed_at", "settled_at", "claim_nonce", "handoff_bundle",
+)
 
 
 def add_parser(
@@ -124,15 +128,36 @@ def _extract_pr_claims(bundle: dict[str, Any]) -> tuple[bool, list[dict[str, Any
         raw_state = item.get("state", "")
         state = raw_state.strip().lower() if isinstance(raw_state, str) else ""
         ref = item["ref"] if isinstance(item.get("ref"), str) else ""
+        opaque = bool(item.get("metadata_opaque"))
+        has_producer = "producer" in item
+        producer = item.get("producer")
+        if opaque:
+            held = True
+        elif has_producer:
+            held = not (
+                isinstance(producer, dict)
+                and not producer.get("error")
+                and producer.get("phase") in _SETTLED_PRODUCER_PHASES
+            )
+        else:
+            held = state in _LIVE_CLAIM_STATES
         entry: dict[str, Any] = {
             "kind": "pr",
             "ref": ref,
             "state": state or "active",
-            "held": state in _LIVE_CLAIM_STATES,
+            "held": held,
         }
-        for key in ("note", "claimed_at", "settled_at"):
+        for key in _CLAIM_STRING_FIELDS:
             if isinstance(item.get(key), str) and item[key]:
                 entry[key] = item[key]
+        if opaque:
+            entry["metadata_opaque"] = True
+        if has_producer:
+            entry["producer"] = (
+                copy.deepcopy(producer)
+                if isinstance(producer, dict)
+                else {"error": "invalid-producer-metadata"}
+            )
         pr_claims.append(entry)
     return True, pr_claims
 

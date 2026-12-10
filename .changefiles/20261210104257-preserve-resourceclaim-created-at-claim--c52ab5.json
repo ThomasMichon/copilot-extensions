@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve ResourceClaim created_at, claim_nonce, handoff_bundle, and fail-closed producer/opaque held semantics in native associations",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

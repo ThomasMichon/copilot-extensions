@@ -823,3 +823,83 @@ def test_associations_live_marks_incomplete_when_discovery_unavailable_or_trunca
     assert unavail_out["available"] is False
     assert unavail_out["live_requested"] is True
     assert unavail_out["live_complete"] is False
+
+
+def test_associations_preserves_resource_claim_fields_and_fails_closed_for_producer_or_opaque_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+
+    def fake_run(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "worktree-status-bundle":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps(_bundle(
+                    worktree_id="wt-claims",
+                    claims=[
+                        {
+                            "kind": "pr",
+                            "ref": "https://example.org/org/repo/pulls/1",
+                            "state": "active",
+                            "created_at": "2026-12-10T18:00:00+00:00",
+                            "claim_nonce": "nonce-abc123",
+                            "handoff_bundle": "bundle-1",
+                            "note": "Live claim from ResourceClaim.to_dict()",
+                        },
+                        {
+                            "kind": "pr",
+                            "ref": "https://example.org/org/repo/pulls/2",
+                            "state": "released",
+                            "metadata_opaque": True,
+                        },
+                        {
+                            "kind": "pr",
+                            "ref": "https://example.org/org/repo/pulls/3",
+                            "state": "released",
+                            "producer": {"version": 1, "phase": "bound"},
+                        },
+                        {
+                            "kind": "pr",
+                            "ref": "https://example.org/org/repo/pulls/4",
+                            "state": "released",
+                            "producer": {"error": "invalid-producer-metadata"},
+                        },
+                        {
+                            "kind": "pr",
+                            "ref": "https://example.org/org/repo/pulls/5",
+                            "state": "active",
+                            "producer": {"version": 1, "phase": "closed"},
+                        },
+                    ],
+                )),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(native_associations, "run_observation_command", fake_run)
+    assert cli.main([
+        "associations", "--worktree", "wt-claims",
+        "--worktrees-command", str(aw), "--json",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    claims = payload["pr_claims"]
+    assert len(claims) == 5
+
+    assert claims[0]["held"] is True
+    assert claims[0]["created_at"] == "2026-12-10T18:00:00+00:00"
+    assert claims[0]["claim_nonce"] == "nonce-abc123"
+    assert claims[0]["handoff_bundle"] == "bundle-1"
+    assert claims[0]["note"] == "Live claim from ResourceClaim.to_dict()"
+
+    assert claims[1]["held"] is True
+    assert claims[1]["metadata_opaque"] is True
+
+    assert claims[2]["held"] is True
+    assert claims[2]["producer"] == {"version": 1, "phase": "bound"}
+
+    assert claims[3]["held"] is True
+    assert claims[3]["producer"] == {"error": "invalid-producer-metadata"}
+
+    assert claims[4]["held"] is False
+    assert claims[4]["producer"] == {"version": 1, "phase": "closed"}
+
