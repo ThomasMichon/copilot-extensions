@@ -1,0 +1,702 @@
+"""Session-compatible view, durable registry, and pending queue for ``core_v2``.
+
+Provides the ``Session`` read contract required by existing HTTP/CLI routes
+(``_session_info``, ``StartSessionResponse``, SSE ``EventLog``, shutdown
+iteration) alongside the thread-safe SQLite store for ``core_v2`` session
+records, create-key deduplication, turn-key deduplication, and durable FIFO
+pending prompts.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from agent_bridge.events import EventLog
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.transport import SpawnTarget
+
+from .actor import SessionSnapshot, SessionState
+from .operations import OperationConflictError
+
+STATE_TO_STATUS: dict[SessionState, SessionStatus] = {
+    SessionState.IDLE: SessionStatus.IDLE,
+    SessionState.RUNNING: SessionStatus.RUNNING,
+    SessionState.DISCONNECTED: SessionStatus.IDLE,
+    SessionState.STOPPED: SessionStatus.STOPPED,
+}
+
+
+def canonical_payload_hash(payload: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of a JSON-serializable payload."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def serialize_spawn_target(target: SpawnTarget) -> dict[str, Any]:
+    """Serialize a ``SpawnTarget`` into JSON-safe durable metadata."""
+    parsed = json.loads(target.to_json())
+    return dict(parsed) if isinstance(parsed, dict) else {"type": target.type, "cwd": target.cwd}
+
+
+def deserialize_spawn_target(raw: Any, fallback_cwd: str) -> SpawnTarget:
+    """Reconstruct a ``SpawnTarget`` from persisted durable metadata."""
+    if not isinstance(raw, Mapping):
+        return SpawnTarget(type="local", cwd=fallback_cwd or ".")
+    try:
+        target = SpawnTarget.from_json(json.dumps(dict(raw)))
+    except Exception:
+        return SpawnTarget(type="local", cwd=fallback_cwd or ".")
+    if not target.cwd:
+        target.cwd = fallback_cwd or "."
+    return target
+
+
+@dataclass(frozen=True)
+class CoreV2SessionRecord:
+    """Durable metadata row for one ``core_v2``-owned session."""
+
+    session_id: str
+    venue_id: str
+    launch_id: str | None
+    secret_hex: str = field(repr=False)
+    acp_session_id: str | None
+    cwd: str
+    last_acked: int
+    state: SessionState
+    metadata: dict[str, Any]
+    created_at: float
+    updated_at: float
+    turn_count: int = 0
+    background_recovery_enabled: bool = True
+
+
+class CoreV2SessionView:
+    """``Session``-compatible view of a ``core_v2`` session for existing HTTP/CLI routes."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        name: str,
+        target: SpawnTarget,
+        status: SessionStatus,
+        state: SessionState,
+        venue_id: str,
+        launch_id: str | None,
+        acp_session_id: str | None,
+        cwd: str,
+        last_acked: int,
+        queued_prompts: int,
+        last_error: str | None,
+        created_at: float,
+        updated_at: float,
+        turn_count: int = 0,
+        agent_name: str | None = None,
+        caller_id: str | None = None,
+        caller_session_id: str | None = None,
+        pid: int | None = None,
+        event_log: EventLog | None = None,
+        client: Any = None,
+    ) -> None:
+        self.session_id = session_id
+        self.name = name
+        self.target = target
+        self.agent_name = agent_name
+        self.caller_id = caller_id
+        self.caller_session_id = caller_session_id
+        self.status = status
+        self.state = state
+        self.venue_id = venue_id
+        self.launch_id = launch_id
+        self.acp_session_id = acp_session_id
+        self.cwd = cwd
+        self.last_acked = last_acked
+        self.queued_prompts = queued_prompts
+        self.last_error = last_error
+        self.pid = pid
+        self.turn_count = turn_count
+        self.context_size: int | None = None
+        self.context_used: int | None = None
+        self.usage_model: str | None = None
+        self.last_usage_at: float | None = None
+        self.created_at = created_at
+        self.updated_at = updated_at
+        self.last_output_at: float | None = None
+        self.last_heartbeat_at: float | None = None
+        self.subscriber_count = 0
+        self.event_log = event_log if event_log is not None else EventLog()
+        self.client = client
+        self.engine_kind = "core_v2"
+
+    @property
+    def context_pct(self) -> float | None:
+        if self.context_size and self.context_used is not None:
+            return round((self.context_used / self.context_size) * 100.0, 1)
+        return None
+
+    def touch(self) -> None:
+        self.updated_at = time.time()
+
+    def is_at_rest(self) -> bool:
+        return False
+
+    def liveness_state(self) -> str | None:
+        if self.state is SessionState.DISCONNECTED:
+            return "disconnected"
+        return None
+
+    def public_state(self) -> tuple[SessionStatus, bool, str | None]:
+        at_rest = self.is_at_rest()
+        return (
+            SessionStatus.IDLE if at_rest else self.status,
+            at_rest,
+            None if at_rest else self.liveness_state(),
+        )
+
+
+def build_session_view(
+    record: CoreV2SessionRecord,
+    *,
+    snapshot: SessionSnapshot | None = None,
+    event_log: EventLog | None = None,
+    client: Any = None,
+    pid: int | None = None,
+    pending_queue_count: int = 0,
+) -> CoreV2SessionView:
+    """Build a ``CoreV2SessionView`` from durable record + optional live actor snapshot."""
+    meta = record.metadata
+    state = snapshot.state if snapshot is not None else record.state
+    venue_id = snapshot.venue_id if snapshot is not None else record.venue_id
+    launch_id = snapshot.launch_id if snapshot is not None else record.launch_id
+    last_acked = snapshot.last_acked if snapshot is not None else record.last_acked
+    queued = (
+        (snapshot.queued_prompts if snapshot is not None else 0) + max(0, pending_queue_count)
+    )
+    last_error = snapshot.last_error if snapshot is not None else None
+    target = deserialize_spawn_target(meta.get("target"), record.cwd)
+    raw_name = meta.get("name")
+    name = str(raw_name) if isinstance(raw_name, str) and raw_name else record.session_id
+    raw_agent = meta.get("agent_name")
+    agent_name = str(raw_agent) if isinstance(raw_agent, str) and raw_agent else None
+    raw_caller = meta.get("caller_id")
+    caller_id = str(raw_caller) if isinstance(raw_caller, str) and raw_caller else None
+    raw_csid = meta.get("caller_session_id")
+    caller_session_id = str(raw_csid) if isinstance(raw_csid, str) and raw_csid else None
+    return CoreV2SessionView(
+        session_id=record.session_id,
+        name=name,
+        target=target,
+        status=STATE_TO_STATUS[state],
+        state=state,
+        venue_id=venue_id,
+        launch_id=launch_id,
+        acp_session_id=record.acp_session_id,
+        cwd=record.cwd,
+        last_acked=last_acked,
+        queued_prompts=queued,
+        last_error=last_error,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+        turn_count=record.turn_count,
+        agent_name=agent_name,
+        caller_id=caller_id,
+        caller_session_id=caller_session_id,
+        pid=pid,
+        event_log=event_log,
+        client=client,
+    )
+
+
+class SessionRegistryStore:
+    """Thread-safe SQLite store for ``core_v2`` sessions, dedup keys, and pending prompts."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self._db_path = Path(db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform != "win32" and not self._db_path.exists():
+            fd = os.open(self._db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self._db_path),
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._init_schema()
+        if sys.platform != "win32" and self._db_path.exists():
+            os.chmod(self._db_path, 0o600)
+
+    def _init_schema(self) -> None:
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_sessions (
+                session_id TEXT PRIMARY KEY,
+                venue_id TEXT NOT NULL,
+                launch_id TEXT,
+                secret_hex TEXT NOT NULL,
+                acp_session_id TEXT,
+                cwd TEXT NOT NULL,
+                last_acked INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                background_recovery_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(v2_sessions)")}
+        if "turn_count" not in cols:
+            self._conn.execute(
+                "ALTER TABLE v2_sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0"
+            )
+        if "background_recovery_enabled" not in cols:
+            self._conn.execute(
+                "ALTER TABLE v2_sessions ADD COLUMN background_recovery_enabled INTEGER NOT NULL DEFAULT 1"
+            )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_create_keys (
+                dedup_key TEXT PRIMARY KEY,
+                payload_hash TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_turn_keys (
+                session_id TEXT NOT NULL,
+                dedup_key TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                turn_index INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (session_id, dedup_key)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_pending_prompts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                caller_id TEXT,
+                prompt TEXT NOT NULL,
+                dedup_key TEXT,
+                payload_hash TEXT,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_pending_dedup
+            ON v2_pending_prompts (session_id, dedup_key)
+            WHERE dedup_key IS NOT NULL
+            """
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def has_any_sessions(self) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM v2_sessions LIMIT 1").fetchone()
+            return row is not None
+
+    def resolve_create_key(
+        self,
+        dedup_key: str,
+        payload_hash: str,
+        candidate_session_id: str,
+    ) -> str:
+        """Atomically map ``dedup_key`` to one stable ``session_id`` or reject payload conflicts."""
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT payload_hash, session_id FROM v2_create_keys WHERE dedup_key = ?",
+                    (dedup_key,),
+                ).fetchone()
+                if row is not None:
+                    if str(row["payload_hash"]) != payload_hash:
+                        raise OperationConflictError(
+                            scope="facade:create",
+                            dedup_key=dedup_key,
+                            existing_kind="create",
+                            requested_kind="create",
+                        )
+                    self._conn.execute("COMMIT")
+                    return str(row["session_id"])
+                self._conn.execute(
+                    "INSERT INTO v2_create_keys (dedup_key, payload_hash, session_id, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (dedup_key, payload_hash, candidate_session_id, now),
+                )
+                self._conn.execute("COMMIT")
+                return candidate_session_id
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def allocate_turn_index(
+        self,
+        session_id: str,
+        *,
+        dedup_key: str | None = None,
+        payload_hash: str | None = None,
+    ) -> tuple[int, bool]:
+        """Atomically allocate a zero-based ``turn_index`` (or return prior index for ``dedup_key``).
+
+        Returns ``(turn_index, is_new)``. Raises ``OperationPayloadConflictError``
+        if ``dedup_key`` was previously bound to a different prompt payload.
+        """
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if dedup_key is not None:
+                    existing = self._conn.execute(
+                        "SELECT payload_hash, turn_index FROM v2_turn_keys "
+                        "WHERE session_id = ? AND dedup_key = ?",
+                        (session_id, dedup_key),
+                    ).fetchone()
+                    if existing is not None:
+                        if payload_hash is not None and str(existing["payload_hash"]) != payload_hash:
+                            raise OperationConflictError(
+                                scope=f"session:{session_id}",
+                                dedup_key=dedup_key,
+                                existing_kind="submit",
+                                requested_kind="submit",
+                            )
+                        self._conn.execute("COMMIT")
+                        return int(existing["turn_index"]), False
+                row = self._conn.execute(
+                    "SELECT turn_count FROM v2_sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Session {session_id} not found")
+                turn_index = int(row["turn_count"] or 0)
+                self._conn.execute(
+                    "UPDATE v2_sessions SET turn_count = ?, updated_at = ? WHERE session_id = ?",
+                    (turn_index + 1, now, session_id),
+                )
+                if dedup_key is not None:
+                    self._conn.execute(
+                        "INSERT INTO v2_turn_keys "
+                        "(session_id, dedup_key, payload_hash, turn_index, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (session_id, dedup_key, payload_hash or "", turn_index, now),
+                    )
+                self._conn.execute("COMMIT")
+                return turn_index, True
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def enqueue_pending_prompt(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        caller_id: str | None = None,
+        dedup_key: str | None = None,
+    ) -> tuple[int, int]:
+        """Durably enqueue a busy follow-up prompt; returns ``(queue_id, 1-based position)``."""
+        now = time.time()
+        p_hash = canonical_payload_hash({"prompt": prompt})
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if dedup_key is not None:
+                    existing = self._conn.execute(
+                        "SELECT id, payload_hash FROM v2_pending_prompts "
+                        "WHERE session_id = ? AND dedup_key = ?",
+                        (session_id, dedup_key),
+                    ).fetchone()
+                    if existing is not None:
+                        if str(existing["payload_hash"] or "") != p_hash:
+                            raise OperationConflictError(
+                                scope=f"session:{session_id}",
+                                dedup_key=dedup_key,
+                                existing_kind="queue_prompt",
+                                requested_kind="queue_prompt",
+                            )
+                        qid = int(existing["id"])
+                        pos_row = self._conn.execute(
+                            "SELECT COUNT(*) AS pos FROM v2_pending_prompts "
+                            "WHERE session_id = ? AND id <= ?",
+                            (session_id, qid),
+                        ).fetchone()
+                        self._conn.execute("COMMIT")
+                        return qid, int(pos_row["pos"]) if pos_row is not None else 1
+                cur = self._conn.execute(
+                    "INSERT INTO v2_pending_prompts "
+                    "(session_id, caller_id, prompt, dedup_key, payload_hash, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (session_id, caller_id, prompt, dedup_key, p_hash, now),
+                )
+                qid = int(cur.lastrowid or 0)
+                pos_row = self._conn.execute(
+                    "SELECT COUNT(*) AS pos FROM v2_pending_prompts "
+                    "WHERE session_id = ? AND id <= ?",
+                    (session_id, qid),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return qid, int(pos_row["pos"]) if pos_row is not None else 1
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def list_pending_prompts(self, session_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, session_id, caller_id, prompt, created_at FROM v2_pending_prompts "
+                "WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "session_id": str(r["session_id"]),
+                    "caller_id": str(r["caller_id"]) if r["caller_id"] is not None else None,
+                    "prompt": str(r["prompt"]),
+                    "created_at": float(r["created_at"]),
+                }
+                for r in rows
+            ]
+
+    def count_pending_prompts(self, session_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM v2_pending_prompts WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def pop_next_pending_prompt(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT id, session_id, caller_id, prompt, dedup_key, created_at "
+                    "FROM v2_pending_prompts WHERE session_id = ? ORDER BY id ASC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                self._conn.execute(
+                    "DELETE FROM v2_pending_prompts WHERE id = ?",
+                    (int(row["id"]),),
+                )
+                self._conn.execute("COMMIT")
+                return {
+                    "id": int(row["id"]),
+                    "session_id": str(row["session_id"]),
+                    "caller_id": str(row["caller_id"]) if row["caller_id"] is not None else None,
+                    "prompt": str(row["prompt"]),
+                    "dedup_key": str(row["dedup_key"]) if row["dedup_key"] is not None else None,
+                    "created_at": float(row["created_at"]),
+                }
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def remove_pending_prompt(self, session_id: str, queue_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM v2_pending_prompts WHERE session_id = ? AND id = ?",
+                (session_id, int(queue_id)),
+            )
+            return cur.rowcount > 0
+
+    def clear_pending_prompts(self, session_id: str) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM v2_pending_prompts WHERE session_id = ?",
+                (session_id,),
+            )
+            return int(cur.rowcount)
+
+    def _row_to_record(self, row: sqlite3.Row) -> CoreV2SessionRecord:
+        try:
+            raw_meta = json.loads(str(row["metadata_json"] or "{}"))
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+        except ValueError:
+            meta = {}
+        try:
+            state = SessionState(str(row["state"]))
+        except ValueError:
+            state = SessionState.DISCONNECTED
+        return CoreV2SessionRecord(
+            session_id=str(row["session_id"]),
+            venue_id=str(row["venue_id"]),
+            launch_id=str(row["launch_id"]) if row["launch_id"] is not None else None,
+            secret_hex=str(row["secret_hex"]),
+            acp_session_id=(
+                str(row["acp_session_id"]) if row["acp_session_id"] is not None else None
+            ),
+            cwd=str(row["cwd"]),
+            last_acked=int(row["last_acked"] or 0),
+            state=state,
+            metadata=meta,
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            turn_count=int(row["turn_count"] or 0),
+            background_recovery_enabled=bool(row["background_recovery_enabled"]),
+        )
+
+    def upsert(
+        self,
+        *,
+        session_id: str,
+        venue_id: str,
+        secret_hex: str,
+        cwd: str,
+        state: SessionState = SessionState.DISCONNECTED,
+        launch_id: str | None = None,
+        acp_session_id: str | None = None,
+        last_acked: int = 0,
+        metadata: Mapping[str, Any] | None = None,
+        background_recovery_enabled: bool = True,
+    ) -> CoreV2SessionRecord:
+        now = time.time()
+        meta_json = json.dumps(dict(metadata or {}), sort_keys=True, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO v2_sessions (
+                    session_id, venue_id, launch_id, secret_hex, acp_session_id,
+                    cwd, last_acked, state, metadata_json, turn_count,
+                    background_recovery_enabled, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    venue_id=excluded.venue_id,
+                    launch_id=COALESCE(excluded.launch_id, v2_sessions.launch_id),
+                    acp_session_id=COALESCE(excluded.acp_session_id, v2_sessions.acp_session_id),
+                    cwd=excluded.cwd,
+                    last_acked=MAX(v2_sessions.last_acked, excluded.last_acked),
+                    state=excluded.state,
+                    metadata_json=excluded.metadata_json,
+                    background_recovery_enabled=excluded.background_recovery_enabled,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    session_id,
+                    venue_id,
+                    launch_id,
+                    secret_hex,
+                    acp_session_id,
+                    cwd,
+                    int(last_acked),
+                    state.value,
+                    meta_json,
+                    1 if background_recovery_enabled else 0,
+                    now,
+                    now,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM v2_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError(f"v2_sessions upsert failed for {session_id!r}")
+            return self._row_to_record(row)
+
+    def update_acp_session_id(self, session_id: str, acp_session_id: str) -> None:
+        """Persist the ACP conversation ID immediately once ``new_session()`` succeeds."""
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE v2_sessions SET acp_session_id = ?, updated_at = ? WHERE session_id = ?",
+                (acp_session_id, now, session_id),
+            )
+
+    def update_runtime(
+        self,
+        session_id: str,
+        *,
+        state: SessionState,
+        launch_id: str | None,
+        last_acked: int,
+        acp_session_id: str | None = None,
+        background_recovery_enabled: bool | None = None,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            if background_recovery_enabled is None:
+                self._conn.execute(
+                    """
+                    UPDATE v2_sessions
+                    SET state = ?,
+                        launch_id = ?,
+                        last_acked = ?,
+                        acp_session_id = COALESCE(?, acp_session_id),
+                        updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (state.value, launch_id, int(last_acked), acp_session_id, now, session_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE v2_sessions
+                    SET state = ?,
+                        launch_id = ?,
+                        last_acked = ?,
+                        acp_session_id = COALESCE(?, acp_session_id),
+                        background_recovery_enabled = ?,
+                        updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (
+                        state.value,
+                        launch_id,
+                        int(last_acked),
+                        acp_session_id,
+                        1 if background_recovery_enabled else 0,
+                        now,
+                        session_id,
+                    ),
+                )
+
+    def get(self, session_id: str) -> CoreV2SessionRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM v2_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return self._row_to_record(row) if row is not None else None
+
+    def list_all(self) -> list[CoreV2SessionRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM v2_sessions ORDER BY created_at DESC"
+            ).fetchall()
+            return [self._row_to_record(row) for row in rows]

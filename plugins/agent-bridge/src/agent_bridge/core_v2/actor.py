@@ -11,6 +11,7 @@ queue FIFO, and SSH drops or bridge restarts recover through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -101,6 +102,7 @@ class SessionActor:
         secret_hex: str,
         launch_id: str | None = None,
         last_acked: int = 0,
+        initial_state: SessionState = SessionState.STOPPED,
         reconnect_initial_backoff_s: float = 0.5,
         reconnect_max_backoff_s: float = 15.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -119,7 +121,11 @@ class SessionActor:
         self._reconnect_max_backoff_s = reconnect_max_backoff_s
         self._sleep_fn = sleep_fn
 
-        self._state: SessionState = SessionState.STOPPED
+        self._state: SessionState = (
+            SessionState.DISCONNECTED
+            if initial_state in (SessionState.IDLE, SessionState.RUNNING, SessionState.DISCONNECTED)
+            else SessionState.STOPPED
+        )
         self._connected: ConnectedHost | None = None
         self._driver: SessionDriver | None = None
         self._registration: HostRegistration | None = None
@@ -143,6 +149,18 @@ class SessionActor:
     @property
     def _stopping(self) -> bool:
         return self._active_stops > 0
+
+    @property
+    def driver(self) -> SessionDriver | None:
+        return self._driver
+
+    def has_pending_work(self) -> bool:
+        """True when a turn is running, queued in memory, or mid-admission."""
+        return (
+            self._state is SessionState.RUNNING
+            or bool(self._queue)
+            or bool(self._pending_admissions)
+        )
 
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of current session state."""
@@ -176,9 +194,20 @@ class SessionActor:
         self._ensure_drain_running()
 
     async def _close_local_connection(self) -> None:
+        driver = self._driver
         connected = self._connected
-        if self._driver is not None:
-            self._last_acked = max(self._last_acked, self._driver.last_acked)
+        if driver is not None:
+            self._last_acked = max(self._last_acked, driver.last_acked)
+        driver_close = getattr(driver, "close", None) if driver is not None else None
+        if callable(driver_close):
+            # Retain _driver/_connected if close() raises so a subsequent retry
+            # can finish tearing down the ACP client, streams, and tunnel.
+            await driver_close()
+            if self._driver is driver:
+                self._driver = None
+            if self._connected is connected:
+                self._connected = None
+            return
         self._driver = None
         if connected is not None:
             await connected.close()
@@ -339,6 +368,21 @@ class SessionActor:
                 SessionState.RUNNING,
             ):
                 return self.snapshot()
+            # Cancel any background reconnect loop before probing so it cannot
+            # concurrently bind a connection that would then be overwritten.
+            await self._cancel_reconnect_task()
+            if (
+                self._closing
+                or self._stopping
+                or self._confirmed_stopped
+                or self._stop_generation != admitted_gen
+            ):
+                return None
+            if self._connected is not None and self._state in (
+                SessionState.IDLE,
+                SessionState.RUNNING,
+            ):
+                return self.snapshot()
             reconcile = await self._reconciler.reconcile_once(
                 self._target(),
                 self._transport,
@@ -352,6 +396,9 @@ class SessionActor:
                 reconcile.outcome is ReconcileOutcome.RECONNECTED
                 and reconcile.connected is not None
             ):
+                if self._connected is not None:
+                    await reconcile.connected.close()
+                    return self.snapshot()
                 self._bind_connected(reconcile.connected)
                 return self.snapshot()
             return None
@@ -498,6 +545,26 @@ class SessionActor:
             ):
                 self._finish_admission(seq)
                 raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
+            if (
+                self._connected is None
+                and self._state is SessionState.DISCONNECTED
+                and (self._reconnect_task is None or self._reconnect_task.done())
+            ):
+                # Active recovery for a dormant preserved session (for example after
+                # passive reattach skipped a sleeping CodeSpace): wake/reattach now.
+                try:
+                    await self._ensure_impl(admitted_gen=admitted_gen, allow_launch=True)
+                except BaseException:
+                    self._finish_admission(seq)
+                    raise
+                if (
+                    self._closing
+                    or self._stopping
+                    or self.snapshot().state is SessionState.STOPPED
+                    or self._stop_generation != admitted_gen
+                ):
+                    self._finish_admission(seq)
+                    raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             effective_seq = self._claim_key_admission_seq(seq, dedup_key)
@@ -653,6 +720,106 @@ class SessionActor:
 
         return await self._stop_impl()
 
+    async def detach(self, *, cancel_turn: bool = False) -> SessionSnapshot:
+        """Detach locally and transition to ``STOPPED`` without reaping the Host.
+
+        Unlike :meth:`shutdown`, the actor remains reusable so a later
+        ``ensure()`` / ``try_reattach()`` / explicit prompt can reattach to the
+        surviving SessionHost.
+        """
+        if self._closing:
+            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+        self._active_stops += 1
+        self._stop_generation += 1
+        try:
+            async with self._stop_lock:
+                await self._cancel_reconnect_task()
+                if cancel_turn and self._driver is not None and self._state is SessionState.RUNNING:
+                    with contextlib.suppress(Exception):
+                        await self._driver.interrupt()
+                if self._drain_task is not None and not self._drain_task.done():
+                    self._drain_task.cancel()
+                    await asyncio.gather(self._drain_task, return_exceptions=True)
+                self._drain_task = None
+                self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} stopped"))
+                await self._close_local_connection()
+                self._state = SessionState.STOPPED
+                self._confirmed_stopped = False
+                return self.snapshot()
+        finally:
+            self._active_stops -= 1
+
+    async def stop_if_idle(
+        self,
+        *,
+        dedup_key: str | None = None,
+        retry_failed: bool = False,
+        extra_busy_check: Callable[[], bool] | None = None,
+    ) -> SessionSnapshot:
+        """Atomically verify no running, queued, or pending work exists, then stop.
+
+        Checks busy state synchronously before latching ``_active_stops`` so
+        neither a concurrent ``submit()`` nor a keyed stop yield can slip a
+        prompt between the idle check and teardown.
+        """
+        if self._closing:
+            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+        if self.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
+            from agent_bridge.session_manager import SessionBusyError
+
+            raise SessionBusyError(self.session_id, [])
+
+        # Hold the stop admission fence synchronously before any await so no
+        # new submit() can be admitted while acquiring the stop key or lock.
+        self._active_stops += 1
+        try:
+            if dedup_key is not None:
+
+                async def _do_conditional_stop() -> dict[str, Any]:
+                    self._stop_generation += 1
+                    self._state = SessionState.STOPPED
+                    async with self._stop_lock:
+                        snap = await self._stop_locked()
+                    return {"session_id": snap.session_id, "state": snap.state.value}
+
+                res = await self._coordinator.run(
+                    scope=f"session:{self.session_id}",
+                    dedup_key=dedup_key,
+                    kind="stop",
+                    payload={},
+                    fn=_do_conditional_stop,
+                    retry_failed=retry_failed,
+                )
+                if res.record.status is OperationStatus.FAILED:
+                    raise RuntimeError(res.record.error or "stop failed")
+                if not res.executed and res.record.status is OperationStatus.PENDING:
+                    async with self._stop_lock:
+                        fresh = await self._coordinator._run_store(
+                            self._coordinator._store.get,
+                            scope=f"session:{self.session_id}",
+                            dedup_key=dedup_key,
+                        )
+                        if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
+                            return self.snapshot()
+                        self._stop_generation += 1
+                        self._state = SessionState.STOPPED
+                        snap = await self._stop_locked()
+                        await self._coordinator._run_store(
+                            self._coordinator._store.complete,
+                            scope=f"session:{self.session_id}",
+                            dedup_key=dedup_key,
+                            result={"session_id": snap.session_id, "state": snap.state.value},
+                        )
+                        return snap
+                return self.snapshot()
+
+            self._stop_generation += 1
+            self._state = SessionState.STOPPED
+            async with self._stop_lock:
+                return await self._stop_locked()
+        finally:
+            self._active_stops -= 1
+
     async def _stop_impl(self) -> SessionSnapshot:
         self._active_stops += 1
         self._stop_generation += 1
@@ -746,6 +913,7 @@ class SessionEngine:
         self._driver_factory = driver_factory
         self._actors: dict[str, SessionActor] = {}
         self._closing = False
+        self._store_closed = False
 
     def register_session(
         self,
@@ -755,6 +923,7 @@ class SessionEngine:
         secret_hex: str,
         launch_id: str | None = None,
         last_acked: int = 0,
+        initial_state: SessionState = SessionState.STOPPED,
         reconnect_initial_backoff_s: float = 0.5,
         reconnect_max_backoff_s: float = 15.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -774,6 +943,7 @@ class SessionEngine:
             secret_hex=secret_hex,
             launch_id=launch_id,
             last_acked=last_acked,
+            initial_state=initial_state,
             reconnect_initial_backoff_s=reconnect_initial_backoff_s,
             reconnect_max_backoff_s=reconnect_max_backoff_s,
             sleep_fn=sleep_fn,
@@ -795,7 +965,8 @@ class SessionEngine:
         """Shut down all actors (preserving remote Hosts), drain coordinator, and close SQLite.
 
         Always drains reconciler pending tunnels, coordinator tasks/workers, and
-        SQLite before surfacing any actor tunnel-cleanup error.
+        SQLite before surfacing any actor tunnel-cleanup error. Retryable when an
+        actor's driver close fails on the first attempt.
         """
         self._closing = True
         actors = list(self._actors.values())
@@ -807,6 +978,8 @@ class SessionEngine:
         finally:
             await self._coordinator.shutdown()
             await self._reconciler.close_pending_tunnels()
-            self._store.close()
+            if not self._store_closed:
+                self._store.close()
+                self._store_closed = True
         if actor_errors:
             raise actor_errors[0]

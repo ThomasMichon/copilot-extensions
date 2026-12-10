@@ -34,6 +34,7 @@ class AcpDriverConfig:
     acp_session_id: str | None = None
     mcp_servers: tuple[dict[str, Any], ...] | None = None
     on_acp_event: Callable[[str, dict[str, Any]], None] | None = None
+    on_acp_session_id: Callable[[str], None] | None = None
     permission_callback: Any | None = None
     suppress_replay: bool = True
     initial_last_acked: int = 0
@@ -104,8 +105,12 @@ class AcpSessionDriver:
         )
         self._acp_session_id: str | None = config.acp_session_id
         self._child_exit_code: int | None = None
+        self._transport_lost_seen = False
+        self._child_exit_forwarded_to: Any = None
+        self._transport_lost_forwarded_to: Any = None
         self._streams: AcpStreams | None = None
         self._acp_client: Any = None
+        self._connecting_client: Any = None
         self._connect_lock = asyncio.Lock()
         self._closed = False
         self._client_closed = False
@@ -121,17 +126,38 @@ class AcpSessionDriver:
         return self._acp_session_id
 
     @property
+    def acp_client(self) -> Any:
+        return self._acp_client
+
+    @property
     def child_exit_code(self) -> int | None:
         return self._child_exit_code
 
-    def _handle_transport_lost(self) -> None:
-        client = self._acp_client
-        mark_lost = getattr(client, "mark_transport_lost", None) if client is not None else None
+    def _forward_transport_lost(self, client: Any) -> None:
+        if client is None or self._transport_lost_forwarded_to is client:
+            return
+        mark_lost = getattr(client, "mark_transport_lost", None)
         if callable(mark_lost):
+            self._transport_lost_forwarded_to = client
             try:
-                mark_lost("session-host transport dropped")
+                mark_lost()
             except Exception:
                 log.debug("acp client mark_transport_lost raised", exc_info=True)
+
+    def _forward_child_exit(self, client: Any, exit_code: int) -> None:
+        if client is None or self._child_exit_forwarded_to is client:
+            return
+        mark_exited = getattr(client, "mark_host_child_exited", None)
+        if callable(mark_exited):
+            self._child_exit_forwarded_to = client
+            try:
+                mark_exited(int(exit_code))
+            except Exception:
+                log.debug("acp client mark_host_child_exited raised", exc_info=True)
+
+    def _handle_transport_lost(self) -> None:
+        self._transport_lost_seen = True
+        self._forward_transport_lost(self._acp_client or self._connecting_client)
         if self._on_transport_lost is not None:
             try:
                 self._on_transport_lost()
@@ -139,10 +165,12 @@ class AcpSessionDriver:
                 log.debug("on_transport_lost callback raised", exc_info=True)
 
     def _handle_child_exit(self, exit_code: int) -> None:
-        self._child_exit_code = int(exit_code)
+        code = int(exit_code)
+        self._child_exit_code = code
+        self._forward_child_exit(self._acp_client or self._connecting_client, code)
         if self._on_child_exit is not None:
             try:
-                self._on_child_exit(int(exit_code))
+                self._on_child_exit(code)
             except Exception:
                 log.debug("on_child_exit callback raised", exc_info=True)
 
@@ -169,6 +197,7 @@ class AcpSessionDriver:
                     on_event=self._config.on_acp_event,
                     permission_callback=self._config.permission_callback,
                 )
+                self._connecting_client = client
                 hello = getattr(self._connected.attachment, "hello", None)
                 child_pid = getattr(hello, "child_pid", None)
                 await client.start_streams(
@@ -176,6 +205,11 @@ class AcpSessionDriver:
                     streams.writer,
                     child_pid=child_pid if isinstance(child_pid, int) and child_pid > 0 else None,
                 )
+                # Replay any exit/drop that arrived before client was bound.
+                if self._child_exit_code is not None:
+                    self._forward_child_exit(client, self._child_exit_code)
+                if self._transport_lost_seen:
+                    self._forward_transport_lost(client)
 
                 mcp_list = (
                     list(self._config.mcp_servers)
@@ -197,15 +231,23 @@ class AcpSessionDriver:
                     if not isinstance(created_id, str) or not created_id.strip():
                         raise RuntimeError("ACP new_session returned an empty session ID")
                     self._acp_session_id = created_id
+                    if self._config.on_acp_session_id is not None:
+                        self._config.on_acp_session_id(created_id)
 
                 if self._closed:
                     raise RuntimeError("AcpSessionDriver closed during connect")
                 self._streams = streams
                 self._acp_client = client
+                self._connecting_client = None
                 self._client_closed = False
                 self._streams_closed = False
+                if self._child_exit_code is not None:
+                    self._forward_child_exit(client, self._child_exit_code)
+                if self._transport_lost_seen:
+                    self._forward_transport_lost(client)
                 return self._acp_session_id
             except BaseException:
+                self._connecting_client = None
                 if client is not None:
                     with contextlib.suppress(Exception):
                         await client.shutdown()
@@ -246,19 +288,30 @@ class AcpSessionDriver:
         """Detach ACP client, close stream relays, and close the ``ConnectedHost`` idempotently.
 
         Host-mode ``AcpClient.shutdown()`` detaches only; the detached SessionHost
-        and its child keep running across bridge restarts.
+        and its child keep running across bridge restarts. Any failing step stays
+        marked unclosed so a subsequent retry finishes cleanup cleanly.
         """
         self._closed = True
-        try:
-            if self._acp_client is not None and not self._client_closed:
+        first_error: BaseException | None = None
+        if self._acp_client is not None and not self._client_closed:
+            try:
                 await self._acp_client.shutdown()
                 self._client_closed = True
-        finally:
+            except Exception as exc:
+                first_error = exc
+        if self._streams is not None and not self._streams_closed:
             try:
-                if self._streams is not None and not self._streams_closed:
-                    await self._streams.aclose()
-                    self._streams_closed = True
-            finally:
-                if not self._host_closed:
-                    await self._connected.close()
-                    self._host_closed = True
+                await self._streams.aclose()
+                self._streams_closed = True
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if not self._host_closed:
+            try:
+                await self._connected.close()
+                self._host_closed = True
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error

@@ -28,11 +28,9 @@ from .driver_transport import (
 from .facade import (
     CORE_V2_ENV,
     CoreV2SessionFacade,
-    CoreV2SessionRecord,
-    CoreV2SessionView,
-    SessionRegistryStore,
     TransportFactory,
     core_v2_enabled_from_env,
+    create_core_v2_facade,
 )
 from .local_driver_transport import LocalDriverVenueTransport
 from .operations import (
@@ -54,6 +52,12 @@ from .reconciler import (
     SessionHostTarget,
     attach_driver_v2,
 )
+from .session_view import (
+    CoreV2SessionRecord,
+    CoreV2SessionView,
+    SessionRegistryStore,
+)
+from .transport_builder import build_venue_transport
 from .transports import (
     DirectTunnel,
     HostRegistration,
@@ -110,7 +114,9 @@ __all__ = [
     "VenueCapabilities",
     "VenueTransport",
     "attach_driver_v2",
+    "build_venue_transport",
     "core_v2_enabled_from_env",
+    "create_core_v2_facade",
     "payload_hash",
     "registration_from_driver_hint",
     "select_registration",

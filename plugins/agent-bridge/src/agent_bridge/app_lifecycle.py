@@ -186,6 +186,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                         await settled_thread_call(close_consumer_telemetry, manager)
                 finally:
                     try:
+                        manager = getattr(app.state, "session_manager", None)
+                        shutdown_v2 = getattr(manager, "shutdown_core_v2", None)
+                        if callable(shutdown_v2):
+                            try:
+                                await shutdown_v2()
+                            except Exception:
+                                log.warning("core_v2 shutdown failed", exc_info=True)
                         from .session_host.index_writer import shutdown_index_writer
 
                         # Index and ledger jobs still queued after the drain

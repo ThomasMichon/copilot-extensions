@@ -104,4 +104,30 @@ def session_manager_from_config(
         consumer.attach_manager(manager)
         for session in manager.list_sessions():
             consumer.bind(session)
+
+        from pathlib import Path
+        from .core_v2.facade import (
+            core_v2_enabled_from_env,
+            create_core_v2_facade,
+        )
+        from .core_v2.session_view import SessionRegistryStore
+
+        v2_enabled = core_v2_enabled_from_env()
+        v2_db_path = Path(db.db_path).expanduser().parent / "core_v2.db"
+        should_wrap = v2_enabled
+        if not should_wrap and v2_db_path.exists():
+            probe = SessionRegistryStore(v2_db_path)
+            try:
+                should_wrap = probe.has_any_sessions()
+            finally:
+                probe.close()
+        if should_wrap:
+            return cast(
+                "SessionManager",
+                create_core_v2_facade(
+                    legacy_manager=manager,
+                    db_path=v2_db_path,
+                    enabled=v2_enabled,
+                ),
+            )
         return manager
