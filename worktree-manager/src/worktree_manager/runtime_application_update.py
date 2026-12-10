@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING
 import uuid
 
-from . import application_footprints, runtime_identity
+from . import application_footprints, promoted_footprint, runtime_identity
 from .runtime_source import SourceAcquisitionError, acquire
 from .runtime_source_config import RuntimeSource
 from .runtime_source_prepare import prepare_footprint, preparer
@@ -62,8 +62,7 @@ def is_application(root: Path) -> bool:
 
 
 def _selection(repo: str, ref: str) -> RuntimeSource:
-    if ref == "dev":
-        return RuntimeSource("dev", repo=repo, allow_dev=True)
+    ref = promoted_footprint.validate_declared_reference(ref)
     if ref == "main":
         return RuntimeSource("main", repo=repo)
     if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ref):
@@ -95,6 +94,7 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                 selection, root=acquisition_root, environment=environment,
                 deadline=deadline, compact=True,
             ) as resolved:
+                promoted_footprint.validate_promoted_commit(resolved.checkout, resolved.commit)
                 footprint = prepare_footprint(
                     preparer(), resolved, output, deadline=deadline, environment=environment,
                 )

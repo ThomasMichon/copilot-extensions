@@ -23,10 +23,11 @@ def read_declaration(
         repository_root, default_repository=source_config.DEFAULT_REPO,
         parser_root=parser_root,
     ))
-    try:
-        RuntimeSource(channel="main", repo=cast(str, policy["repository"]))
-    except ValueError:
-        raise ValueError("Associated repository suite requires a credential-free remote Git source") from None
+    if policy.get("repository_kind") != "registered":
+        try:
+            RuntimeSource(channel="main", repo=cast(str, policy["repository"]))
+        except ValueError:
+            raise ValueError("Associated repository suite requires a credential-free remote Git source") from None
     return {
         "schema": SCHEMA, "version": 1, "configuration_root": str(root),
         "repository_policy": policy,

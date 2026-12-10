@@ -20,6 +20,7 @@ import pytest
 from agent_procutil import no_window_kwargs
 
 from worktree_manager import application_footprints as footprints
+from worktree_manager import promoted_footprint
 from worktree_manager import runtime_application_update as update
 from worktree_manager import runtime_source_prepare as preparation
 from worktree_manager import runtime_source as acquisition
@@ -94,13 +95,14 @@ def test_application_update_reuses_complete_setup_without_legacy_fallback(
     selected.mkdir(parents=True)
     (selected / "application.json").write_text("{}")
     (root / "current-version").write_text(previous)
-    source_config.set_source(repo=str(tmp_path / "upstream"), ref="dev", root=root)
+    source_config.set_source(repo=str(tmp_path / "upstream"), ref="main", root=root)
     config = (root / "config.toml").read_bytes()
     monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
     monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *args, **kwargs: {"SOURCE": "fixture"})
     monkeypatch.setattr(self_install, "self_install", lambda **kwargs: pytest.fail("legacy constructor"))
     monkeypatch.setattr(self_install, "_fetch_via_tarball", lambda *args: pytest.fail("legacy fetch"))
     monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *args, **kwargs: {"kind": "promoted-commit"})
     calls: list[str] = []
     budget: list[float] = []
     acquisition_roots: list[Path] = []
@@ -108,7 +110,7 @@ def test_application_update_reuses_complete_setup_without_legacy_fallback(
 
     @contextmanager
     def acquire(selection: RuntimeSource, **options: Any) -> Iterator[ResolvedSource]:
-        assert selection == RuntimeSource("dev", str(tmp_path / "upstream"), allow_dev=True)
+        assert selection == RuntimeSource("main", str(tmp_path / "upstream"))
         acquisition_roots.append(options["root"])
         assert not options["root"].is_relative_to(root) and options["root"].is_dir()
         assert options["compact"] is True
@@ -187,7 +189,8 @@ def test_prepared_update_uses_real_plan_outside_installation_and_holds_inputs_th
     )
     monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
     monkeypatch.setattr("worktree_manager.runtime_application_update.tempfile.gettempdir", lambda: str(tmp_path))
-    source = RuntimeSource("dev", str(tmp_path / "upstream"), allow_dev=True)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *args, **kwargs: {"kind": "promoted-commit"})
+    source = RuntimeSource("main", str(tmp_path / "upstream"))
     commit, tree = "a" * 40, "b" * 40
     declaration = _application_declaration(commit, tree)
     version = declaration["construction"]["runtime_version"]
@@ -228,7 +231,7 @@ def test_prepared_update_uses_real_plan_outside_installation_and_holds_inputs_th
     monkeypatch.setattr(update, "acquire", acquire)
     monkeypatch.setattr(update, "prepare_footprint", prepare)
     monkeypatch.setattr(footprints, "install", install)
-    result = update.update(root, repo=source.repo, ref="dev", dry_run=False)
+    result = update.update(root, repo=source.repo, ref="main", dry_run=False)
     assert result.action == ("error" if fail_setup else "updated")
     assert (root / "current-version").read_text() == ("1" if fail_setup else version)
     assert workspace and not workspace[0].exists()
@@ -401,8 +404,8 @@ def test_same_source_update_repairs_in_a_distinct_slot_and_reuses_it(
         (app / "application.json").write_bytes(b'{"commands": [')
     before = {path.relative_to(old): (path.read_bytes(), path.stat().st_mtime_ns)
               for path in old.rglob("*") if path.is_file()}
-    source = RuntimeSource("dev", str(tmp_path / "upstream"), allow_dev=True)
-    source_config.set_source(repo=source.repo, ref="dev", root=root)
+    source = RuntimeSource("main", str(tmp_path / "upstream"))
+    source_config.set_source(repo=source.repo, ref="main", root=root)
 
     @contextmanager
     def acquire(*args: Any, **options: Any) -> Iterator[ResolvedSource]:
@@ -411,6 +414,7 @@ def test_same_source_update_repairs_in_a_distinct_slot_and_reuses_it(
     monkeypatch.setattr(update, "acquire", acquire)
     monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
     monkeypatch.setattr(update, "prepare_footprint", lambda *args, **options: footprint)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *args, **kwargs: {"kind": "promoted-commit"})
     monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *args, **options: {})
     monkeypatch.setattr(self_install, "self_install", lambda **options: pytest.fail("legacy constructor"))
     result = self_install.self_update(root=root)
@@ -459,6 +463,46 @@ def test_application_update_refuses_before_source_or_legacy_install(
     monkeypatch.setattr("worktree_manager.update_auth.environment", auth)
     result = update.update(tmp_path / "manager", repo=str(tmp_path / "source"), ref="main", dry_run=False)
     assert result.action == ("skipped" if case == "missing-git" else "auth_required")
+
+
+@pytest.mark.parametrize("ref", ["dev", "refs/heads/dev", "pr/example", "refs/pull/9/head"])
+def test_application_update_refuses_raw_source_refs_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str,
+) -> None:
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
+    monkeypatch.setattr(update, "acquire", lambda *args, **kwargs: pytest.fail("no acquisition"))
+    monkeypatch.setattr(update, "prepare_footprint", lambda *args, **kwargs: pytest.fail("no preparation"))
+    result = update.update(tmp_path / "manager", repo=str(tmp_path / "source"), ref=ref, dry_run=False)
+    assert result.action == "error"
+    assert result.reason is not None and "Raw source footprint" in result.reason
+
+
+def test_application_update_refuses_unpromoted_commit_before_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = tmp_path / "unpromoted-checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=checkout, check=True)
+    subprocess.run(["git", "config", "user.name", "Fixture"], cwd=checkout, check=True)
+    subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=checkout, check=True)
+    (checkout / ".changefiles").mkdir()
+    (checkout / ".changefiles" / "x.json").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=checkout, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "raw dev commit"], cwd=checkout, check=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=checkout, text=True).strip()
+
+    @contextmanager
+    def acquire(*args: Any, **options: Any) -> Iterator[ResolvedSource]:
+        yield ResolvedSource(RuntimeSource("exact", str(checkout), ref=commit), checkout, commit, tree, commit, commit)
+
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
+    monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *args, **kwargs: {})
+    monkeypatch.setattr(update, "acquire", acquire)
+    monkeypatch.setattr(update, "prepare_footprint", lambda *args, **kwargs: pytest.fail("no preparation"))
+    result = update.update(tmp_path / "manager", repo=str(checkout), ref=commit, dry_run=False)
+    assert result.action == "error"
+    assert result.reason is not None and "raw source footprint" in result.reason
 
 
 @pytest.mark.parametrize("receipt", ["valid", "other", "late"])

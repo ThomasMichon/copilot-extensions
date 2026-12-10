@@ -1,0 +1,361 @@
+"""Fail-closed validation of promoted footprints and refusal of raw source footprints."""
+from __future__ import annotations
+
+from collections.abc import Callable
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+from typing import Any
+
+PIPELINE_STATE_PATH = ".github/release-pipeline-state.json"
+PIPELINE_STATE_SCHEMA = "copilot-extensions.release-pipeline-state"
+LOCAL_MANIFEST_NAME = "promoted-footprint.json"
+LOCAL_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
+LOCAL_MANIFEST_VERSION = 1
+MAX_METADATA_BYTES = 1 << 20
+
+_SHA40 = re.compile(r"[0-9a-f]{40}")
+APP_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+REGISTERED_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+_RAW_SOURCE_REFS = frozenset({
+    "dev",
+    "refs/heads/dev",
+    "origin/dev",
+    "refs/remotes/origin/dev",
+})
+_RAW_SOURCE_PREFIXES = (
+    "refs/pull/",
+    "pr/",
+    "refs/heads/pr/",
+    "origin/pr/",
+    "refs/remotes/origin/pr/",
+)
+
+
+class PromotedFootprintError(ValueError):
+    """Raised when an install-source is a raw source footprint or lacks promotion provenance."""
+
+
+def _ordinary(path: Path) -> None:
+    if ".." in path.parts:
+        raise PromotedFootprintError("Promoted footprint paths must not contain parent components")
+    for candidate in reversed((path, *path.parents)):
+        try:
+            metadata = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & 0x400:
+            raise PromotedFootprintError(f"Promoted footprint must not use linked paths: {candidate}")
+
+
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise PromotedFootprintError(f"Duplicate promoted-footprint metadata field: {key}")
+        result[key] = value
+    return result
+
+
+def _read_ordinary_json(path: Path, *, label: str) -> dict[str, Any]:
+    _ordinary(path)
+    try:
+        metadata = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise PromotedFootprintError(f"{label} must be an ordinary regular file: {path}")
+        if metadata.st_size > MAX_METADATA_BYTES:
+            raise PromotedFootprintError(f"{label} exceeds its 1 MiB metadata budget: {path}")
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (metadata.st_dev, metadata.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise PromotedFootprintError(f"{label} changed during validation: {path}")
+            content = stream.read(MAX_METADATA_BYTES + 1)
+    except FileNotFoundError as error:
+        raise PromotedFootprintError(f"Missing {label}: {path}") from error
+    if len(content) > MAX_METADATA_BYTES:
+        raise PromotedFootprintError(f"{label} exceeds its 1 MiB metadata budget: {path}")
+    try:
+        parsed = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object_pairs)
+    except (UnicodeError, ValueError) as error:
+        raise PromotedFootprintError(f"Invalid {label}: {error}") from error
+    if not isinstance(parsed, dict):
+        raise PromotedFootprintError(f"{label} must be a JSON object")
+    return parsed
+
+
+def is_registered_repo_name(value: str) -> bool:
+    """True when ``value`` is a bare registered repository name (not a URL or path)."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value not in {".", ".."}
+        and "/" not in value
+        and "\\" not in value
+        and ":" not in value
+        and ".." not in value
+        and REGISTERED_NAME_RE.fullmatch(value) is not None
+    )
+
+
+def validate_declared_reference(reference: str) -> str:
+    """Refuse raw source footprint refspecs (dev or pull-request branches) fail-closed."""
+    if (
+        not isinstance(reference, str)
+        or not reference
+        or reference != reference.strip()
+        or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in reference)
+        or reference.startswith(("-", "+"))
+        or ":" in reference
+    ):
+        raise PromotedFootprintError("Invalid promoted-footprint reference")
+    base = re.split(r"[~^@]", reference, maxsplit=1)[0]
+    lowered = base.lower()
+    if lowered in _RAW_SOURCE_REFS or lowered.startswith(_RAW_SOURCE_PREFIXES):
+        raise PromotedFootprintError(
+            f"Raw source footprint refspec {reference!r} is not a valid install-source; "
+            "pin a promoted-footprint refspec or a registered local promoted-footprint folder"
+        )
+    return reference
+
+
+def _validate_pipeline_state(state: dict[str, Any]) -> dict[str, Any]:
+    if (
+        state.get("schema") != PIPELINE_STATE_SCHEMA
+        or type(state.get("version")) is not int
+        or state["version"] != 1
+    ):
+        raise PromotedFootprintError("Unsupported release-pipeline promotion state")
+    last = state.get("last_promotion")
+    if (
+        not isinstance(last, dict)
+        or not isinstance(last.get("dev_head"), str)
+        or _SHA40.fullmatch(last["dev_head"]) is None
+        or not isinstance(last.get("release_id"), str)
+        or not last["release_id"]
+    ):
+        raise PromotedFootprintError("Promotion state lacks valid last_promotion provenance")
+    return state
+
+
+def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Validate the schema of a ``promoted-footprint.json`` manifest."""
+    if (
+        manifest.get("schema") != LOCAL_MANIFEST_SCHEMA
+        or type(manifest.get("version")) is not int
+        or manifest["version"] != LOCAL_MANIFEST_VERSION
+    ):
+        raise PromotedFootprintError("Unsupported promoted-footprint manifest schema or version")
+    kind = manifest.get("kind")
+    if kind not in {"local-promotion", "promotion-snapshot"}:
+        raise PromotedFootprintError("Unsupported promoted-footprint manifest kind")
+    for field in ("source_commit", "source_tree"):
+        value = manifest.get(field)
+        if not isinstance(value, str) or _SHA40.fullmatch(value) is None:
+            raise PromotedFootprintError(f"Promoted-footprint manifest requires a 40-char {field}")
+    apps = manifest.get("apps")
+    if (
+        not isinstance(apps, list)
+        or not 0 < len(apps) <= 64
+        or any(not isinstance(app, str) or APP_NAME_RE.fullmatch(app) is None for app in apps)
+        or len(set(apps)) != len(apps)
+    ):
+        raise PromotedFootprintError("Promoted-footprint manifest requires a bounded unique apps list")
+    wheels_dir = manifest.get("wheels_dir")
+    if wheels_dir is not None:
+        if (
+            not isinstance(wheels_dir, str)
+            or not wheels_dir
+            or wheels_dir != wheels_dir.strip()
+            or wheels_dir.startswith(("/", "\\"))
+            or "\\" in wheels_dir
+            or ".." in Path(wheels_dir).parts
+        ):
+            raise PromotedFootprintError("Promoted-footprint manifest has an invalid wheels_dir")
+    return manifest
+
+
+def _default_git(checkout: Path, *arguments: str) -> str:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    try:
+        result = subprocess.run(
+            [
+                "git", "--no-replace-objects",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.longpaths=true",
+                "-c", f"core.hooksPath={os.devnull}",
+                "-c", "gc.auto=0",
+                "-C", str(checkout), *arguments,
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=30, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PromotedFootprintError(f"Could not inspect Git commit provenance: {error}") from error
+    if result.returncode:
+        detail = result.stderr.strip() or str(result.returncode)
+        raise PromotedFootprintError(f"Could not inspect Git commit provenance: {detail}")
+    return result.stdout
+
+
+def _parse_ls_tree(raw: str) -> dict[str, tuple[str, str, str]]:
+    entries: dict[str, tuple[str, str, str]] = {}
+    for chunk in raw.split("\0"):
+        if not chunk:
+            continue
+        metadata, _, path = chunk.partition("\t")
+        parts = metadata.split()
+        if len(parts) == 3 and path:
+            entries[path] = (parts[0], parts[1], parts[2])
+    return entries
+
+
+def validate_promoted_commit(
+    checkout: Path, commit: str, *, git: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    """Fail closed unless ``commit`` in ``checkout`` is a promoted footprint."""
+    if not isinstance(commit, str) or _SHA40.fullmatch(commit) is None:
+        raise PromotedFootprintError("Promoted-footprint verification requires a 40-char commit SHA")
+    run_git = _default_git if git is None else git
+    listed = run_git(
+        checkout, "ls-tree", "-z", commit, "--",
+        ".changefiles", PIPELINE_STATE_PATH, LOCAL_MANIFEST_NAME,
+    )
+    entries = _parse_ls_tree(listed)
+    if ".changefiles" in entries:
+        raise PromotedFootprintError(
+            f"Commit {commit[:12]} is a raw source footprint (.changefiles present); "
+            "only promoted footprints are valid install-sources"
+        )
+    for marker, validator, kind in (
+        (PIPELINE_STATE_PATH, _validate_pipeline_state, "promoted-commit"),
+        (LOCAL_MANIFEST_NAME, validate_local_manifest, "promoted-snapshot-commit"),
+    ):
+        entry = entries.get(marker)
+        if entry is None:
+            continue
+        mode, obj_kind, blob = entry
+        if mode != "100644" or obj_kind != "blob":
+            raise PromotedFootprintError(f"Promoted-footprint marker {marker} must be a regular blob")
+        size_text = run_git(checkout, "cat-file", "-s", blob).strip()
+        try:
+            size = int(size_text)
+        except ValueError as error:
+            raise PromotedFootprintError(f"Unreadable blob size for {marker}") from error
+        if size > MAX_METADATA_BYTES:
+            raise PromotedFootprintError(f"Promoted-footprint marker {marker} exceeds 1 MiB")
+        blob_text = run_git(checkout, "cat-file", "blob", blob)
+        try:
+            parsed = json.loads(blob_text, object_pairs_hook=_unique_object_pairs)
+        except ValueError as error:
+            raise PromotedFootprintError(f"Invalid JSON in {marker}: {error}") from error
+        if not isinstance(parsed, dict):
+            raise PromotedFootprintError(f"Promoted-footprint marker {marker} must be a JSON object")
+        validated = validator(parsed)
+        key = "pipeline_state" if marker == PIPELINE_STATE_PATH else "manifest"
+        return {"kind": kind, "commit": commit, "marker": marker, key: validated}
+    raise PromotedFootprintError(
+        f"Commit {commit[:12]} is not a promoted footprint "
+        f"(missing {PIPELINE_STATE_PATH} or {LOCAL_MANIFEST_NAME}); "
+        "raw source footprints are not valid install-sources"
+    )
+
+
+def validate_promoted_directory(directory: Path) -> dict[str, Any]:
+    """Fail closed unless local ``directory`` holds a valid promoted footprint."""
+    target = Path(directory)
+    if not target.is_absolute():
+        raise PromotedFootprintError("Local promoted-footprint folder must be an absolute path")
+    _ordinary(target)
+    try:
+        info = target.lstat()
+    except FileNotFoundError as error:
+        raise PromotedFootprintError(f"Promoted-footprint folder does not exist: {target}") from error
+    if not stat.S_ISDIR(info.st_mode):
+        raise PromotedFootprintError(f"Promoted-footprint path is not a directory: {target}")
+    changefiles = target / ".changefiles"
+    if changefiles.exists() or changefiles.is_symlink():
+        raise PromotedFootprintError(
+            f"Directory {target} is a raw source footprint (.changefiles present); "
+            "only promoted footprints are valid install-sources"
+        )
+    local_manifest_path = target / LOCAL_MANIFEST_NAME
+    if local_manifest_path.exists() or local_manifest_path.is_symlink():
+        manifest = validate_local_manifest(
+            _read_ordinary_json(local_manifest_path, label=LOCAL_MANIFEST_NAME)
+        )
+        wheels_rel = manifest.get("wheels_dir")
+        if wheels_rel is not None:
+            wheels_path = target / wheels_rel
+            _ordinary(wheels_path)
+            if not wheels_path.is_dir():
+                raise PromotedFootprintError(
+                    f"Promoted-footprint wheels directory is missing or not a directory: {wheels_path}"
+                )
+        for app in manifest["apps"]:
+            candidates = (target / "apps" / app, target / "footprint" / "apps" / app)
+            found = None
+            for candidate in candidates:
+                if candidate.exists() or candidate.is_symlink():
+                    _ordinary(candidate)
+                    if candidate.is_dir():
+                        found = candidate
+                        break
+            if found is None:
+                raise PromotedFootprintError(
+                    f"Promoted-footprint folder is missing declared application directory for {app}"
+                )
+        return {
+            "kind": manifest["kind"],
+            "root": str(target),
+            "marker": LOCAL_MANIFEST_NAME,
+            "manifest": manifest,
+        }
+    pipeline_path = target / PIPELINE_STATE_PATH
+    if pipeline_path.exists() or pipeline_path.is_symlink():
+        state = _validate_pipeline_state(
+            _read_ordinary_json(pipeline_path, label=PIPELINE_STATE_PATH)
+        )
+        return {
+            "kind": "promoted-checkout",
+            "root": str(target),
+            "marker": PIPELINE_STATE_PATH,
+            "pipeline_state": state,
+        }
+    raise PromotedFootprintError(
+        f"Directory {target} is not a valid promoted footprint "
+        f"(missing {LOCAL_MANIFEST_NAME} or {PIPELINE_STATE_PATH}); "
+        "raw source footprints are not valid install-sources"
+    )
+
+
+def resolve_registered_promoted_folder(name: str, registry_root: Path) -> tuple[Path, dict[str, Any]]:
+    """Resolve a registered repository name to a validated local promoted-footprint folder."""
+    if not is_registered_repo_name(name):
+        raise PromotedFootprintError(f"Invalid registered promoted-footprint repository name: {name!r}")
+    from . import harness_state
+
+    inputs = harness_state.ProfileInputRoots(registry_root, {})
+    repos = harness_state.repos_registry(strict=True, input_roots=inputs)["repos"]
+    entry = repos.get(name)
+    if not isinstance(entry, dict):
+        raise PromotedFootprintError(
+            f"Registered promoted-footprint repository {name!r} is not present in repos.yaml"
+        )
+    platform_key = harness_state._platform_key()
+    raw_path = entry.get(platform_key)
+    if not isinstance(raw_path, str) or not raw_path:
+        raise PromotedFootprintError(
+            f"Registered promoted-footprint repository {name!r} has no {platform_key} path"
+        )
+    folder = Path(raw_path)
+    metadata = validate_promoted_directory(folder)
+    return folder, metadata

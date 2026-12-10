@@ -18,8 +18,8 @@ from machine_transport import (local_execution_platform, machine_name, merge_mac
 
 from . import bootstrap_harness as boot
 from . import (
-    application_footprints, bootstrap_pairing, harness_state, registered_suite, runtime_identity,
-    runtime_source_repository,
+    application_footprints, bootstrap_pairing, harness_state, promoted_footprint, registered_suite,
+    runtime_identity, runtime_source_repository,
 )
 from .config_write_lock import config_write_lock, retained_sidecar_lock
 from .onboarding_failure import phase
@@ -185,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     origin = boot._github(boot._git(checkout, "remote", "get-url", "origin"))[1]
     if boot._git(checkout, "rev-parse", "--verify", commit + "^{commit}") != commit:
         raise ValueError("Incoming source commit unavailable")
+    if not args.frozen_seeds:
+        promoted_footprint.validate_promoted_commit(checkout, commit)
     default, anchors = registered_suite.registrations(root)
     selected_pairs: dict[str, tuple[str, Path]] = {}
     for name, url, path in args.project_companion:

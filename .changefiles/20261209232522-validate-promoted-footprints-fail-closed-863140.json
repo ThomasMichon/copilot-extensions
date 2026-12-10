@@ -1,0 +1,9 @@
+{
+  "comment": "Validate promoted footprints fail-closed and refuse raw source footprints across suite declarations, bootstrap, and Manager updates",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    }
+  ]
+}

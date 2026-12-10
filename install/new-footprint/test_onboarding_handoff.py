@@ -74,3 +74,39 @@ def test_selected_repository_needs_no_visibility_api(tmp_path: Path, remote: str
             patch("worktree_manager.runtime_source_repository.read", side_effect=LookupError("source selection")), \
             pytest.raises(LookupError, match="source selection"):
         onboard.main()
+
+
+def test_onboard_refuses_raw_source_commit_before_release_preparation(tmp_path: Path) -> None:
+    from worktree_manager import promoted_footprint
+    from worktree_manager.bootstrap_harness import _git
+
+    source = tmp_path / "source-repo"
+    source.mkdir()
+    _git(source, "init", "-q", "-b", "main")
+    _git(source, "config", "user.name", "Fixture")
+    _git(source, "config", "user.email", "fixture@example.invalid")
+    (source / ".changefiles").mkdir()
+    (source / ".changefiles" / "raw.json").write_text("{}", encoding="utf-8")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "unpromoted dev tree")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    root = tmp_path / "root"
+    root.mkdir()
+    argv = ["onboard", "--root", str(root), "--workspace", str(workspace), "--srcroot", str(tmp_path)]
+
+    def fake_clone(_cwd: Path, *args: str) -> str:
+        if args and args[0] == "clone":
+            return _git(workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", str(source), args[-1])
+        return _git(_cwd, *args)
+
+    with patch("sys.argv", argv), \
+            patch("worktree_manager.runtime_source_repository.read", return_value={
+                "repository": "https://github.com/example/suite.git",
+                "repository_kind": "remote",
+                "reference": "main",
+            }), \
+            patch("worktree_manager.bootstrap_harness._git", side_effect=fake_clone), \
+            pytest.raises(promoted_footprint.PromotedFootprintError, match="raw source footprint"):
+        onboard.main()
