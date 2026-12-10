@@ -456,6 +456,51 @@ class WatchWriter:
                 self._reject_preparation()
                 raise
 
+    def adopt_active_under_control(
+        self, *, timeout: float, installation: WatchInstallation,
+        verify_authority: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Adopt a committed active root inside a child verified against its controller."""
+        from .watch_transition_active import adopt_active
+        from .watch_transition_recovery import _controller_environment
+
+        with self._operation(timeout) as deadline:
+            def validate() -> None:
+                self._validate("adopt", deadline)
+                installation.require_current(environment=_controller_environment())
+                if installation.state_root != self.root:
+                    raise PermissionError("watch active adoption installation state root differs")
+                if not self.daemon.quiescent:
+                    if not self._strict_custody or self.daemon.effects_enabled:
+                        raise PermissionError("watch active adoption requires completed quiescence")
+                if self.daemon.effects_enabled:
+                    raise PermissionError("watch active adoption requires completed quiescence")
+                if self.daemon.has_legacy_pending() and self._active_authority is None:
+                    raise RuntimeError("watch active adoption cannot discard queued legacy callbacks")
+
+            def check_deadline() -> None:
+                self._remaining(deadline)
+
+            validate()
+            if not self.daemon.quiescent:
+                self._reject_preparation()
+                self.daemon.settle_workers(
+                    timeout=self._remaining(deadline), preserve_queued=True,
+                )
+            self._read_ready = False
+            self._strict_custody = True
+            try:
+                authority, _ = adopt_active(
+                    self.root, self._lease, installation=installation, guard=None,
+                    verify_authority=verify_authority,
+                    validate=validate, check_deadline=check_deadline,
+                )
+                self._bind_active_authority(authority, deadline)
+                return authority.journal
+            except BaseException:
+                self._reject_preparation()
+                raise
+
     def _recover_state_transition(
         self, *, timeout: float, installation: WatchInstallation | None,
         guard: CutoverLock | None, sealed: bool, sealing: bool = False, importing: bool = False,
@@ -580,7 +625,10 @@ class WatchWriter:
                 self._active_authority.invalidate()
             self._read_ready = False
 
-    def resume(self, *, timeout: float) -> None:
+    def resume(
+        self, *, timeout: float, installation: WatchInstallation | None = None,
+        verify_authority: Callable[[], None] | None = None,
+    ) -> None:
         """Resume retained work, or reacquire/reload after authorized rollback.
 
         The caller's ``resume`` authorization must prove exact successor exit
@@ -592,7 +640,9 @@ class WatchWriter:
                 raise RuntimeError("watch writer is not a drained predecessor")
             if not self.writer_held:
                 if self._active_authority is not None:
-                    if self._active_authority.governed:
+                    if self._active_authority.governed and (
+                        installation is None or verify_authority is None
+                    ):
                         raise PermissionError(
                             "governed active watch writer requires adopt_active_state_transition",
                         )
@@ -603,7 +653,12 @@ class WatchWriter:
 
                     try:
                         authority, _ = adopt_active(
-                            self.root, self._lease, installation=None, guard=None,
+                            self.root, self._lease,
+                            installation=installation if self._active_authority.governed else None,
+                            guard=None,
+                            verify_authority=(
+                                verify_authority if self._active_authority.governed else None
+                            ),
                             validate=lambda: self._validate("resume", deadline),
                             check_deadline=check_resume_deadline,
                         )

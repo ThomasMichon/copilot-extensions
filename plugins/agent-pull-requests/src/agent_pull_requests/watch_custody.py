@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from .watch_installation import WatchInstallation
 from .watch_private import write_private
 from .watch_runtime import WatchInstance, WatchRuntime
+
+_REPARSE_POINT = 0x400
 
 
 def require_absent(installation: WatchInstallation) -> None:
@@ -20,15 +23,30 @@ def require_absent(installation: WatchInstallation) -> None:
         info = installation.state_root.stat(follow_symlinks=False)
         if (
             not stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
         ):
             raise PermissionError("watch absence probe requires an ordinary state directory")
+        from .watch_storage import read_transition_phase
+
+        phase = read_transition_phase(installation.state_root)
+        if phase == "active":
+            from .watch_transition_active import active_lease_probe, preflight_watch_state
+
+            preflight_watch_state(installation.state_root, installation=installation)
+            probe = active_lease_probe(installation.state_root)
+            if probe is not None:
+                lease, identity = probe
+                lease.acquire(expected_file_identity=identity)
+                lease.release()
+            return
+        if phase != "absent":
+            raise PermissionError(f"watch absence probe refuses transition phase ({phase})")
         lease = SingleInstance(installation.state_root, service="agent-pull-requests-watch")
         lease.acquire()
         lease.release()
 
 
-def endpoint_value(endpoint: tuple[str, int, str]) -> dict:
+def endpoint_value(endpoint: tuple[str, int, str]) -> dict[str, Any]:
     host, port, token = endpoint
     if (
         host != "127.0.0.1" or type(port) is not int or not 0 < port <= 65535
@@ -47,14 +65,14 @@ def endpoint_tuple(value: object) -> tuple[str, int, str]:
     return endpoint
 
 
-def launch_path(installation: WatchInstallation, document: dict) -> Path:
+def launch_path(installation: WatchInstallation, document: dict[str, Any]) -> Path:
     # The transaction ID has already been validated by the journal reader.
     return installation.run_root / f'watch-owner-launch-{document["transactionId"]}.json'
 
 
 def publish_launch(
     installation: WatchInstallation, instance: WatchInstance, *,
-    endpoint: tuple[str, int, str], read_health,
+    endpoint: tuple[str, int, str], read_health: Callable[[], dict[str, Any]],
     environment: Mapping[str, str] | None = None,
 ) -> None:
     """The actual effect-free child writes once under its live controller's guard."""
@@ -94,7 +112,7 @@ def publish_launch(
 
 
 def read_launch(
-    installation: WatchInstallation, document: dict, *,
+    installation: WatchInstallation, document: dict[str, Any], *,
     environment: Mapping[str, str] | None = None,
 ) -> tuple[WatchInstance, tuple[str, int, str]]:
     """Read only the known transaction's receipt; health and control remain separate."""
@@ -117,9 +135,16 @@ def read_launch(
     recorded = value["instance"]
     if not isinstance(recorded, dict):
         raise ValueError("watch launch instance must be an object")
-    instance = WatchInstance(
-        target, recorded.get("pid"), recorded.get("startTime"), recorded.get("instanceId"),
-    )
+    pid = recorded.get("pid")
+    start_time = recorded.get("startTime")
+    instance_id = recorded.get("instanceId")
+    if (
+        type(pid) is not int
+        or not isinstance(start_time, str)
+        or not isinstance(instance_id, str)
+    ):
+        raise ValueError("watch launch instance fields are invalid")
+    instance = WatchInstance(target, pid, start_time, instance_id)
     if (
         instance.evidence() != recorded or instance.instance_id != document["launchInstanceId"]
         or (document["predecessor"] is not None
