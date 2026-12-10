@@ -568,6 +568,89 @@ def test_promote_with_candidate_branch_never_touches_main_directly(tmp_path: Pat
     state = json.loads(_git(["show", f"{report['commit']}:{pr.PIPELINE_STATE_PATH}"], repo))
     assert state["last_promotion"]["tag"] == report["source_tag"]
     assert report["source_tag"] == f"promote-dev-{report['dev_head']}"
+
+    # The promoted-footprint validator must admit genuine candidate promotion snapshots
+    # produced by promote_release, reject unpromoted child edits and candidate amendments,
+    # and continue admitting the unchanged candidate SHA after a normal squash landing on main.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worktree-manager" / "src"))
+    from worktree_manager import promoted_footprint as pf
+
+    admitted = pf.validate_promoted_commit(repo, report["commit"])
+    assert admitted["kind"] == "promoted-commit"
+    assert admitted["commit"] == report["commit"]
+
+    # Unpromoted child commit on top of the candidate snapshot must fail closed.
+    _git(["checkout", "-q", "-b", "unpromoted-child", report["commit"]], repo)
+    (repo / "README.md").write_text("unpromoted child edit\n", encoding="utf-8")
+    child = _commit(repo, "unpromoted child on candidate snapshot")
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_promoted_commit(repo, child)
+
+    # Source-editing amendment of the unlanded candidate preserves parent/dev_head/state
+    # but changes content_tree and must fail closed.
+    _git(["checkout", "-q", "-b", "amended-candidate", report["commit"]], repo)
+    (repo / "README.md").write_text("amended candidate source edit\n", encoding="utf-8")
+    _git(["add", "-A"], repo)
+    _git(["commit", "-q", "--amend", "--no-edit"], repo)
+    amended_candidate = _git(["rev-parse", "HEAD"], repo)
+    with pytest.raises(pf.PromotedFootprintError, match="content_tree"):
+        pf.validate_promoted_commit(repo, amended_candidate)
+
+    # After a normal squash landing onto main (new commit SHA with the same tree),
+    # the original unchanged candidate SHA remains admitted while the amended candidate stays refused.
+    _git(["checkout", "-q", "main"], repo)
+    landed_tree = _git(["rev-parse", f"{report['commit']}^{{tree}}"], repo)
+    squash_landed = _git(
+        ["commit-tree", landed_tree, "-p", main_before, "-m", "squash-land promotion"],
+        repo,
+    )
+    _git(["update-ref", "refs/heads/main", squash_landed], repo)
+    _git(["update-ref", "refs/remotes/origin/main", squash_landed], repo)
+    after_landing = pf.validate_promoted_commit(repo, report["commit"])
+    assert after_landing["commit"] == report["commit"]
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_promoted_commit(repo, amended_candidate)
+
+    # An official rollback produced by rollback_release.revert restores pre-promotion
+    # content while retaining last_promotion + adding last_rollback; it must be admitted,
+    # whereas an unpromoted edit on top of the rollback must fail closed.
+    import rollback_release as rr
+
+    _git(["tag", "-a", report["source_tag"], "-m", "promote", squash_landed], repo)
+    rb = rr.revert(repo=repo, main_ref="main", reason="regression test", push=False)
+    _git(["update-ref", "refs/heads/main", rb["revert_commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", rb["revert_commit"]], repo)
+    admitted_rb = pf.validate_promoted_commit(repo, rb["revert_commit"])
+    assert admitted_rb["kind"] == "promoted-commit"
+    assert admitted_rb["commit"] == rb["revert_commit"]
+
+    # Force re-promoting the same dev_head after a rollback retains historical last_rollback
+    # while advancing main_before past the reverted promotion; admission must succeed both
+    # as an unlanded candidate and after landing on main.
+    repromoted = pr.promote(
+        repo=repo, dev_ref="origin/dev", main_ref="main", push=False, force=True,
+    )
+    assert repromoted["promoted"] is True
+    assert repromoted["dev_head"] == report["dev_head"]
+    admitted_unlanded = pf.validate_promoted_commit(repo, repromoted["commit"])
+    assert admitted_unlanded["kind"] == "promoted-commit"
+    assert admitted_unlanded["commit"] == repromoted["commit"]
+    _git(["update-ref", "refs/heads/main", repromoted["commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", repromoted["commit"]], repo)
+    admitted_repromoted = pf.validate_promoted_commit(repo, repromoted["commit"])
+    assert admitted_repromoted["kind"] == "promoted-commit"
+    assert admitted_repromoted["commit"] == repromoted["commit"]
+
+    # Restore main to the rollback commit and verify an unpromoted edit after rollback fails closed.
+    _git(["update-ref", "refs/heads/main", rb["revert_commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", rb["revert_commit"]], repo)
+    _git(["checkout", "-q", "main"], repo)
+    _git(["reset", "--hard", "-q", rb["revert_commit"]], repo)
+    (repo / "README.md").write_text("unpromoted edit after rollback\n", encoding="utf-8")
+    tampered_after_rb = _commit(repo, "unpromoted edit after rollback")
+    _git(["update-ref", "refs/remotes/origin/main", tampered_after_rb], repo)
+    with pytest.raises(pf.PromotedFootprintError, match="unpromoted changes after rollback"):
+        pf.validate_promoted_commit(repo, tampered_after_rb)
     assert report["commit"][:8] not in report["tag_stem"]
 
 

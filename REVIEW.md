@@ -181,13 +181,28 @@ specifically when reviewing a pull request, not a replacement for them.
   are the behavior under test.
 - **GitHub Actions workflow efficiency (`.github/workflows/*.yml`).** Apply
   `docs/patterns/github-actions-workflows.md` whenever a PR adds or edits a
-  workflow. Flag missing `concurrency:` cancellation on PR or `pr/**` push
-  workflows, multi-plugin job fan-out without changed-files path scoping,
-  redundant per-plugin VMs or >4 macOS jobs where warm consolidated OS shards
-  with cached `uv`/Python setup apply, unnecessary serial `needs:` hops within
-  the same trust/environment boundary, and over-broad `workflow_run` or hourly
-  schedule triggers. Do not recommend weakening a security or privilege
-  boundary to save a hop.
+  workflow. Treat throughput and queue-starvation regressions under GitHub's
+  20-job / 5-macOS concurrency ceiling as **Medium/High (blocking)** findings:
+  - **No broad catch-all PR triggers for non-required suites:** flag any new or
+    widened `pull_request` workflow that omits `paths:` or matches whole-tree
+    catch-all globs (`plugins/**`, `libs/**`, `services/**`,
+    `worktree-manager/**`, `fleet-manager/**`, `**`) outside the core required
+    `ci.yml` / `pr-signal.yml` workflows. Specialized and integration suites
+    must scope `pull_request.paths` tightly to their own harness/surface files
+    and rely on daily `schedule` + `workflow_dispatch` for full-roster runs
+    (`CONTRIBUTING.md` "Test Portfolio Discipline").
+  - **Concurrency, caching, and PR timeouts:** flag missing `concurrency:`
+    cancellation on PR or `pr/**` push workflows, path-filtered `pr/**` push
+    triggers (use `pull_request` so rebases do not fire on merged `dev`
+    commits), `astral-sh/setup-uv` steps on PR workflows missing explicit
+    `enable-cache: true` (or an explicit justified `enable-cache: false` for
+    cold-cache tests), and PR jobs with literal `timeout-minutes > 60`.
+  - **VM consolidation & hops:** flag multi-plugin job fan-out without
+    changed-files gating, separate VMs for fast self-test/selection steps that
+    belong on an existing same-OS job, >4 macOS jobs, unnecessary serial
+    `needs:` hops within the same trust/environment boundary, and over-broad
+    `workflow_run` or frequent (<6h) schedules. Do not recommend weakening a
+    security or privilege boundary to save a hop.
 - **Performance impact.** For launch, hook, callback, repeated-scan or
   process-producing changes, apply CONTRIBUTING.md's Performance impact
   contract and `docs/patterns/performance-measurement.md`. Check actual blocking

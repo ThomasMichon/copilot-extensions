@@ -162,3 +162,18 @@ def test_credential_bearing_source_is_not_emitted_by_the_cli(
     output = capsys.readouterr()
     assert marker not in output.out + output.err
     assert "credential-free remote Git source" in json.loads(output.out)["error"]
+
+
+def test_registered_promoted_repository_name_is_admitted_and_raw_dev_refused(tmp_path: Path) -> None:
+    repository = tmp_path / "adopter"
+    path = policy_file(repository, "repository: suite-promoted\ncurrent_version: main\n")
+    root = tmp_path / "manager"
+    association.associate(root, repository, apply=True)
+    observed = policy(declaration.read_declaration(root))
+    assert observed["repository"] == "suite-promoted"
+    assert observed["repository_kind"] == "registered"
+    assert observed["reference"] == "main"
+
+    path.write_text("current_version: dev\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Raw source footprint"):
+        declaration.read_declaration(root)

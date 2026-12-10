@@ -3925,14 +3925,20 @@ publication, after JSON serialization and index/observation preparation.
 Commit takes policy state before activation, matching control transitions;
 activation remains held through post-commit bookkeeping after policy state is
 released. Preparation holds neither lock nor the projection writer lock, and
-commit rejects a changed prior publication or publisher. Under the lock it rechecks lifecycle
-priority, governance, elected ownership, resident generation and the observation
-epoch. Hook mutations, native tracking writes, change notifications and
-reactivation invalidate in-flight observations; an active native write also
-prevents publication. Explicitly read-only hook, batch and shell traffic leaves
-the epoch unchanged; unknown-scope mutations and lifecycle events still invalidate.
-A rejected observation retains the prior complete roster
-without renewing its freshness. Optional advisory hook files retain their
+commit rejects a changed publisher or lifecycle boundary. Under the lock it
+rechecks lifecycle priority, governance, elected ownership, resident generation,
+and the activation epoch: closed admission, reactivation, or superseded
+ownership rejects publication and retains the prior complete roster without
+renewing its freshness. Concurrent data changes during a sweep (hook mutations,
+native tracking writes, change notifications, dependency updates, or active
+native writers) do not abort an otherwise valid completed publication: the sweep
+still publishes and renews freshness, queues a throttled follow-up sweep for the
+project so updates coalesce without stun-locking, and defers explicit
+point-refresh receipt completion until a clean sweep observes no intervening
+change. Explicitly read-only hook, batch and shell traffic leaves the epoch
+unchanged; unknown-scope mutations still mark the epoch changed for follow-up
+and point-refresh deferral, and lifecycle events still fence publication.
+Optional advisory hook files retain their
 separate publisher ownership and never authorize a policy decision.
 An explicit point refresh incorporates its own reconciled record into the
 observation. Its same-thread, same-record notification is delivered directly to
@@ -3942,8 +3948,9 @@ The exemption is provisional until the returned record
 is rechecked under its record lock after save subscribers finish. Verification
 includes every dataclass field, including opaque persisted metadata
 excluded from ordinary record equality; only transient reporting context is ignored.
-Failed reconciliation or a later subscriber write invalidates the observation. Other
-records, other threads and changes after verification still invalidate it.
+Failed reconciliation or a later subscriber write marks the observation changed
+(deferring receipt completion and scheduling a throttled follow-up). Other
+records, other threads and changes after verification behave the same way.
 Point-refresh receipt reads and encoding also run outside the runtime and
 request locks. A short final request-identity check refuses to attach a prepared
 receipt after that request was cleared, replaced or rejected.

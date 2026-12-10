@@ -129,7 +129,7 @@ class RealFootprints:
         return refusals
 
     def produce(self, home: Path, output: Path, deadline: float) -> Path:
-        from . import source_config, update_auth
+        from . import promoted_footprint, source_config, update_auth
         from .runtime_application_update import _acquisition_root, _selection
         from .runtime_source import acquire
         from .runtime_source_prepare import prepare_footprint, preparer
@@ -144,6 +144,9 @@ class RealFootprints:
         with _acquisition_root(output.parent, disposable=True) as root, acquire(
             selection, root=root, environment=environment, deadline=deadline, compact=True,
         ) as resolved:
+            promoted_footprint.validate_promoted_commit(
+                resolved.checkout, resolved.commit, deadline=deadline,
+            )
             return prepare_footprint(
                 preparer(), resolved, output, deadline=deadline, environment=environment,
                 applications=footprint_applications(home),

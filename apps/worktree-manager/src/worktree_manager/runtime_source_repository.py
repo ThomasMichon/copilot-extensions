@@ -2,11 +2,27 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
 import stat
 import sys
+from typing import Any
+
+
+def _promoted_footprint() -> Any:
+    if __package__:
+        from . import promoted_footprint
+
+        return promoted_footprint
+    path = Path(__file__).resolve().with_name("promoted_footprint.py")
+    spec = importlib.util.spec_from_file_location("_promoted_footprint_standalone", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Promoted-footprint validator is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _ordinary(path: Path) -> None:
@@ -21,7 +37,7 @@ def _ordinary(path: Path) -> None:
             raise ValueError(f"Repository suite policy must not use linked paths: {candidate}")
 
 
-def _string(value, name: str) -> str:
+def _string(value: Any, name: str) -> str:
     if (
         not isinstance(value, str) or not value or value != value.strip()
         or any(ord(char) < 32 or ord(char) == 127 for char in value)
@@ -30,13 +46,14 @@ def _string(value, name: str) -> str:
     return value
 
 
-def _yaml(text: str, parser_root: Path | None) -> dict:
+def _yaml(text: str, parser_root: Path | None) -> dict[str, Any]:
     try:
         import yaml
     except ImportError as error:
         raise ValueError("Repository suite YAML parser is unavailable in the trusted toolkit") from error
-    if parser_root is not None and not Path(yaml.__file__).resolve().is_relative_to(
-        parser_root.resolve(),
+    if parser_root is not None and (
+        yaml.__file__ is None
+        or not Path(yaml.__file__).resolve().is_relative_to(parser_root.resolve())
     ):
         raise ValueError("Repository suite YAML parser is not from the prepared toolkit inputs")
 
@@ -44,21 +61,22 @@ def _yaml(text: str, parser_root: Path | None) -> dict:
         pass
 
     class UniqueLoader(yaml.SafeLoader):
-        def construct_mapping(self, node, deep=False):
+        def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
             if any(key.tag == "tag:yaml.org,2002:merge" for key, _value in node.value):
                 raise PolicyError("Repository suite YAML merge keys are unsupported")
-            result = {}
+            result: dict[Any, Any] = {}
+            construct_obj: Any = self.construct_object
             for key_node, value_node in node.value:
-                key = self.construct_object(key_node, deep=deep)
+                key = construct_obj(key_node, deep=deep)
                 if key in result:
                     raise PolicyError(
                         f"Duplicate repository suite configuration key at line {key_node.start_mark.line + 1}"
                     )
-                result[key] = self.construct_object(value_node, deep=deep)
+                result[key] = construct_obj(value_node, deep=deep)
             return result
 
     try:
-        loader = UniqueLoader(text)
+        loader: Any = UniqueLoader(text)
         try:
             node = loader.get_single_node()
             if node is None:
@@ -84,10 +102,11 @@ def _yaml(text: str, parser_root: Path | None) -> dict:
 def read(
     repository_root: Path | None, *, default_repository: str,
     parser_root: Path | None = None,
-) -> dict:
+) -> dict[str, Any]:
     result = {
         "repository_root": None, "declaration": None,
-        "repository": default_repository, "requested_reference": None,
+        "repository": default_repository, "repository_kind": "remote",
+        "requested_reference": None,
         "reference": "main", "fallback_reason": "repository-unavailable",
     }
     if repository_root is None:
@@ -134,17 +153,28 @@ def read(
         raise ValueError("Repository suite last_known_good must be a list of nonempty references")
     if "current_version" not in data and "repository" not in data:
         return result
+    validator = _promoted_footprint()
     if "repository" in data:
         repository = _string(data["repository"], "repository")
         if repository.replace("\\", "/").startswith("//") or repository.lower().startswith("file:"):
             raise ValueError("Repository suite declarations do not admit network filesystem or file: sources")
         if Path(repository).is_absolute():
             raise ValueError(
-                "Repository suite declarations require a remote Git source; local object sources are caller-owned"
+                "Repository suite declarations require a remote Git source or registered repository name; "
+                "local object sources are caller-owned"
             )
-        result["repository"] = repository
+        if validator.is_registered_repo_name(repository):
+            result["repository"] = repository
+            result["repository_kind"] = "registered"
+        else:
+            if repository.startswith((".", "/", "\\")) or ".." in Path(repository).parts:
+                raise ValueError(
+                    "Repository suite declarations require a remote Git source or registered repository name"
+                )
+            result["repository"] = repository
+            result["repository_kind"] = "remote"
     if "current_version" in data:
-        reference = _string(data["current_version"], "current_version")
+        reference = validator.validate_declared_reference(_string(data["current_version"], "current_version"))
         result.update(requested_reference=reference, reference=reference)
     result["fallback_reason"] = None
     return result

@@ -50,9 +50,35 @@ _YAML_KEYS = (
 _CLI_FLAG_TO_FIELD = {
     "--model": "model",
     "--reasoning-effort": "reasoning_effort",
+    "--effort": "reasoning_effort",
     "--fusion-tier": "fusion_tier",
     "--context": "context_tier",
 }
+
+# Exact CLI grammar rules verified against copilot-agent-runtime
+# (src/native/cli/args/src/grammar.rs + api_cli_configuration.rs):
+# - `--fusion-tier` synthesizes `cliAutoTier`, which is rejected unless the
+#   effective model selects Auto (`auto` or `fusion`), and conflicts with
+#   `--auto-tier` and remote/headless/server/ACP launch flags.
+# - Value-constrained options reject unknown values at CLI argument parse time.
+VALID_REASONING_EFFORTS = frozenset({
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+})
+VALID_FUSION_TIERS = frozenset({"standard", "high", "max"})
+VALID_CONTEXT_TIERS = frozenset({"default", "long_context"})
+FUSION_TIER_CONFLICT_FLAGS = frozenset({
+    "--auto-tier",
+    "--server",
+    "--headless",
+    "--acp",
+    "--ahp-host",
+    "--environment-host",
+    "--connect",
+    "--cloud",
+    "--ahp",
+    "--environment",
+    "--environment-id",
+})
 
 
 def _clean(value: object) -> str | None:
@@ -63,7 +89,9 @@ def _clean(value: object) -> str | None:
 
 
 def is_auto_model(model: str | None) -> bool:
-    return model is not None and model.strip().lower() == "auto"
+    """True when *model* selects Copilot's Auto/Fusion routing (`auto` or `fusion`)."""
+    cleaned = _clean(model)
+    return cleaned is not None and cleaned.lower() in ("auto", "fusion")
 
 
 def _is_fusion_model(model: str | None) -> bool:
@@ -74,7 +102,7 @@ def _iter_native_flags(args: Sequence[str]) -> list[tuple[str, str | None]]:
     """Parse native Copilot options operand-aware, skipping values of other options."""
     from agent_remote_driver.native_arguments import VALUE_OPTIONS
 
-    value_flags = VALUE_OPTIONS | {"-C"}
+    value_flags = VALUE_OPTIONS | {"-C", "--effort"}
     optional_value_flags = {"--resume", "-r"}
     parsed: list[tuple[str, str | None]] = []
     idx = 0
@@ -111,6 +139,24 @@ def _iter_native_flags(args: Sequence[str]) -> list[tuple[str, str | None]]:
 def flag_present(passthrough: Sequence[str], flag: str) -> bool:
     """True when *flag* appears as an actual option (not as another option's value)."""
     return any(name == flag for name, _ in _iter_native_flags(passthrough))
+
+
+def effort_flag_present(passthrough: Sequence[str]) -> bool:
+    """True when ``--reasoning-effort`` or its ``--effort`` alias is already present."""
+    return any(
+        name in ("--reasoning-effort", "--effort")
+        for name, _ in _iter_native_flags(passthrough)
+    )
+
+
+def fusion_tier_allowed(effective_model: str | None, passthrough: Sequence[str]) -> bool:
+    """True when injecting ``--fusion-tier`` produces a valid Copilot CLI startup config."""
+    if not _is_fusion_model(effective_model):
+        return False
+    present = {name for name, _ in _iter_native_flags(passthrough)}
+    if "--fusion-tier" in present:
+        return False
+    return not (present & FUSION_TIER_CONFLICT_FLAGS)
 
 
 def _flag_value(passthrough: Sequence[str], flag: str) -> tuple[bool, str | None]:
@@ -180,20 +226,21 @@ class SessionModelSelection:
         )
         if self.model and not model_present:
             flags.extend(["--model", self.model])
-        effort_present, _ = _flag_value(passthrough, "--reasoning-effort")
-        if self.reasoning_effort and not effort_present and not model_overridden_to_different:
+        if (
+            self.reasoning_effort in VALID_REASONING_EFFORTS
+            and not effort_flag_present(passthrough)
+            and not model_overridden_to_different
+        ):
             flags.extend(["--reasoning-effort", self.reasoning_effort])
-        fusion_present, _ = _flag_value(passthrough, "--fusion-tier")
         effective_model = caller_model if model_present else self.model
         if (
-            self.fusion_tier
-            and not fusion_present
+            self.fusion_tier in VALID_FUSION_TIERS
             and not model_overridden_to_different
-            and _is_fusion_model(effective_model)
+            and fusion_tier_allowed(effective_model, passthrough)
         ):
             flags.extend(["--fusion-tier", self.fusion_tier])
         context_present, _ = _flag_value(passthrough, "--context")
-        if self.context_tier and not context_present:
+        if self.context_tier in VALID_CONTEXT_TIERS and not context_present:
             flags.extend(["--context", self.context_tier])
         return flags
 

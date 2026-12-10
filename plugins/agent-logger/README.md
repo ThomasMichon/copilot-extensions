@@ -150,6 +150,24 @@ may decline to rotate a session whose history it cannot checkpoint; those are
 reported as `declined` and left unchanged. Use `--session` and `--limit` to
 narrow a run and `--json` for a machine-readable summary.
 
+### Offline bounded chunking with verified ZIP backups
+
+`session-sync chunk-events` splits oversized `events.jsonl` logs of idle
+sessions offline without launching Copilot CLI. It streams the original lines
+verbatim into bounded `events.<n>.jsonl` segments (default `--max-chunk-mb 100`)
+and writes a compact standalone head `events.jsonl` starting at the latest
+`session.context_cleared` or `session.compaction_complete` boundary (preserving
+required session state, anchored inline skill bodies, and binary assets while
+keeping 100% of original lines in the chained segments).
+
+By default, before mutating any session, `chunk-events --apply` writes and
+SHA-256-verifies a lossless ZIP backup of the untouched `events.jsonl` under
+`<agent-logger-home>/events-backups/<session-id>/` (override with
+`--backup-dir`, or opt out with `--no-backup`). Keeping backups outside
+`session-state/` and `archived-sessions/` prevents `session-sync` or `compact`
+from overwriting them. Roll back a session to its untouched pre-chunk state
+with `session-sync chunk-events --restore <backup.zip> --session <id> --apply`.
+
 ## Design principles
 
 - **Personality- and layout-neutral.** Voices, output path templates,

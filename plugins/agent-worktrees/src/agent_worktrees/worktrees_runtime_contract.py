@@ -1,0 +1,149 @@
+"""Contract constants, request validation, and pure helpers for current-roster runtime."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+from . import config as cfg
+from . import worktrees_observation_contract as observations
+from .worktrees_projection import _identity
+from .worktrees_projection_index import ProjectionError, ProjectionUnavailable, Selection
+
+_Document = dict[str, Any]
+
+
+class PublicationEpochChanged(ProjectionUnavailable):
+    """Same-generation publication conflicted with an intervening state change."""
+
+
+CONTRACT_VERSION = 1
+READ_ACTION = "worktrees-read"
+CAPABILITY = "worktrees-current-v1"
+CHARTER_CAPABILITY = "worktrees-charter-v1"
+_FRESHNESS_FLOOR_SECONDS = 45.0
+_FIELDS = frozenset({
+    "contract_version", "project", "worktree_id", "codename",
+    "status_filter", "platform_filter", "include_missing",
+    "include_charter", "bootstrap", "passive", "refresh_id",
+})
+
+
+def request_selection(payload: _Document) -> tuple[str, _Document]:
+    if not isinstance(payload, dict) or set(payload) - _FIELDS:
+        raise ProjectionError("invalid current-roster request fields")
+    if type(payload.get("contract_version")) is not int:
+        raise ProjectionError("missing current-roster contract version")
+    if payload["contract_version"] not in (CONTRACT_VERSION, observations.VERSION):
+        raise ProjectionError("unsupported current-roster contract version")
+    project = _identity(payload.get("project"), name="project")
+    if cfg._PROJECT_NAME_RE.fullmatch(project) is None:
+        raise ProjectionError("invalid project")
+    selection: _Document = {}
+    for name in ("worktree_id", "codename", "status_filter", "platform_filter"):
+        value = payload.get(name)
+        selection[name] = value
+    include_missing = payload.get("include_missing", True)
+    if type(include_missing) is not bool:
+        raise ProjectionError("invalid include_missing")
+    selection["include_missing"] = include_missing
+    for flag in ("bootstrap", "passive", "include_charter"):
+        if flag in payload and type(payload[flag]) is not bool:
+            raise ProjectionError(f"invalid {flag}")
+    Selection(**selection)
+    if selection["worktree_id"] is not None and selection["codename"] is not None:
+        raise ProjectionError("current-roster selectors are mutually exclusive")
+    if "refresh_id" in payload:
+        refresh_id = payload["refresh_id"]
+        if (
+            not isinstance(refresh_id, str) or len(refresh_id) != 32
+            or any(c not in "0123456789abcdef" for c in refresh_id)
+            or selection["worktree_id"] is None
+            or payload.get("passive") is True or payload.get("bootstrap") is True
+        ):
+            raise ProjectionError(
+                "point refresh requires an exact selection and a valid request ID",
+            )
+    return project, selection
+
+
+def freshness_bound_for(interval: float) -> float:
+    """How long a project's last publication may prove a passive read current."""
+    return max(_FRESHNESS_FLOOR_SECONDS, 3.0 * float(interval))
+
+
+def owner_generation(db_path: Path) -> str | None:
+    """Read one ownership slot, only after the monitor has won election."""
+    if not db_path.exists():
+        return None
+    try:
+        with closing(
+            sqlite3.connect(
+                db_path.resolve().as_uri() + "?mode=ro",
+                uri=True,
+                timeout=0.1,
+            )
+        ) as conn:
+            row = conn.execute(
+                "SELECT generation FROM worktrees_projection_owner WHERE singleton=1",
+            ).fetchone()
+    except sqlite3.Error as exc:
+        raise ProjectionUnavailable(f"current-roster owner unavailable: {exc}") from exc
+    if row is None:
+        return None
+    generation = row[0]
+    if (
+        not isinstance(generation, str)
+        or len(generation) != 32
+        or any(c not in "0123456789abcdef" for c in generation)
+    ):
+        raise ProjectionError("invalid current-roster owner generation")
+    return generation
+
+
+def native_write_project(
+    payload: _Document,
+    project_resolver: Callable[[str], str | None] | None,
+) -> str | None:
+    """Infer the target project for a scoped native tracking write."""
+    verb = payload.get("verb") if isinstance(payload, dict) else None
+    if not isinstance(verb, str) or not verb:
+        return None
+    if not verb.startswith(
+        ("status_disposition_", "follow_up_", "effort_", "session_", "launch_"),
+    ):
+        return None
+    args = payload.get("args")
+    if not isinstance(args, dict):
+        return None
+    for key in ("project", "repo"):
+        candidate = args.get(key)
+        if isinstance(candidate, str) and candidate and cfg._PROJECT_NAME_RE.fullmatch(candidate):
+            return candidate
+    if project_resolver is not None:
+        for key in ("yaml_path", "worktree_path", "path"):
+            raw = args.get(key)
+            if isinstance(raw, str) and raw:
+                try:
+                    resolved = project_resolver(raw)
+                    if isinstance(resolved, str) and resolved:
+                        return resolved
+                except Exception:
+                    pass
+    yaml_path = args.get("yaml_path")
+    if isinstance(yaml_path, str) and yaml_path:
+        # Tracking files live at <projects_root>/<project>/worktrees/<id>.yaml.
+        parts = Path(yaml_path).parts
+        if len(parts) >= 3 and parts[-2] == "worktrees":
+            candidate = parts[-3]
+            if cfg._PROJECT_NAME_RE.fullmatch(candidate):
+                try:
+                    expected_dir = (cfg.project_dir(candidate) / "worktrees").resolve()
+                    if Path(yaml_path).parent.resolve() == expected_dir:
+                        return candidate
+                except Exception:
+                    pass
+    return None
