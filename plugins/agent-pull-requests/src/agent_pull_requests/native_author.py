@@ -182,7 +182,12 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     if args.command == "author-capabilities":
         return 0, {
             **capability(args, prefix),
-            "frontend": {"worker-policy-config": True, "claimant-dir": True},
+            "frontend": {
+                "worker-policy-config": True,
+                "claimant-dir": True,
+                "merge-consent": True,
+                "merge-dry-run": True,
+            },
         }
     if args.command == "ready" and args.number < 1:
         raise ValueError("--number must be positive")
