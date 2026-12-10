@@ -405,11 +405,17 @@ def test_e9_targets_refuse_pre_fix_engine_and_exclude_ssh_carriers_on_new_footpr
         runtime_source_update._targets(base_inventory, [])
 
     # Footprint-aware engine is accepted and SSH carriers stay excluded.
-    aware_inventory = {
-        **base_inventory,
+    aware_inventory: dict[str, Any] = {
+        "contract": 1,
+        "entries": base_inventory["entries"],
         "runtime_sources": {
-            **base_inventory["runtime_sources"],
+            "schema": "copilot-extensions.prepared-runtime-sources",
+            "version": 2,
+            "prepared_install_source": 1,
             "application_footprint_targeting": 1,
+            "target_contract": {
+                "schema": "copilot-extensions.runtime-source-target", "version": 1,
+            },
         },
     }
     assert runtime_source_update._targets(aware_inventory, []) == [

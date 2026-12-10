@@ -164,10 +164,15 @@ def prepare_suite(
         raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
     command = list(command)
     try:
-        inventory = ec.run_json(
-            project, ["update", "--inventory", "--json"], engine_command=command,
-            **({"environment": environment} if environment is not None else {}),
-        )
+        if environment is None:
+            inventory = ec.run_json(
+                project, ["update", "--inventory", "--json"], engine_command=command,
+            )
+        else:
+            inventory = ec.run_json(
+                project, ["update", "--inventory", "--json"],
+                engine_command=command, environment=environment,
+            )
     except ec.EngineError as error:
         raise ec.EngineError(
             "Cannot establish prepared runtime source support from the selected engine. "
