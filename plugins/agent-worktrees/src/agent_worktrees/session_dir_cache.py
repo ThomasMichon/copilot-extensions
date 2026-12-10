@@ -187,14 +187,14 @@ def scan_session_dir(entry: Path) -> SessionDirListing | None:
     )
 
 
-def _parse_workspace_yaml(ws_path: Path) -> WorkspaceMetadata:
+def _parse_workspace_yaml(ws_path: Path) -> tuple[WorkspaceMetadata, bool]:
     try:
         with open(ws_path, encoding="utf-8") as handle:
             ws_data = yaml.load(handle, Loader=_YamlSafeLoader)
     except Exception:
-        ws_data = None
+        return WorkspaceMetadata(has_mapping=False, cwd="", updated_at="", display_text=""), False
     if not ws_data or not isinstance(ws_data, dict):
-        return WorkspaceMetadata(has_mapping=False, cwd="", updated_at="", display_text="")
+        return WorkspaceMetadata(has_mapping=False, cwd="", updated_at="", display_text=""), False
     raw_cwd = ws_data.get("cwd", "")
     cwd = raw_cwd if isinstance(raw_cwd, str) else ""
     updated_at = str(ws_data.get("updated_at", ""))
@@ -208,15 +208,18 @@ def _parse_workspace_yaml(ws_path: Path) -> WorkspaceMetadata:
             display_text = name.strip()
     if len(display_text) > 60:
         display_text = display_text[:57] + "..."
-    return WorkspaceMetadata(
-        has_mapping=True, cwd=cwd, updated_at=updated_at, display_text=display_text,
+    return (
+        WorkspaceMetadata(
+            has_mapping=True, cwd=cwd, updated_at=updated_at, display_text=display_text,
+        ),
+        True,
     )
 
 
 def read_workspace_metadata(
     ws_path: Path, stat_result: os.stat_result | None = None,
 ) -> WorkspaceMetadata | None:
-    """Read ``workspace.yaml`` fields, reusing settled unchanged files."""
+    """Read ``workspace.yaml`` fields, reusing settled unchanged mappings."""
     cache_key = os.path.normcase(str(ws_path))
     st = stat_result if stat_result is not None else _stat_or_none(ws_path)
     if st is None:
@@ -232,10 +235,10 @@ def read_workspace_metadata(
             if hit is not None and hit[0] == identity:
                 _workspace_cache.move_to_end(cache_key)
                 return hit[1]
-    meta = _parse_workspace_yaml(ws_path)
+    meta, cacheable = _parse_workspace_yaml(ws_path)
     after = _stat_or_none(ws_path)
     after_id = _file_id(after)
-    if after_id == identity and _is_settled(after, time.time_ns()):
+    if cacheable and after_id == identity and _is_settled(after, time.time_ns()):
         with _lock:
             _workspace_cache[cache_key] = (identity, meta)
             _workspace_cache.move_to_end(cache_key)
@@ -255,14 +258,14 @@ def read_session_cwd(entry: Path) -> str:
 
 def read_messages_cached(
     entry: Path,
-    loader: Callable[[Path], tuple[int, str | None]],
+    loader: Callable[[Path], tuple[int, str | None, bool]],
     *,
     events_stat: os.stat_result | None = None,
     substatus_stat: os.stat_result | None = None,
     sidecar_stat: os.stat_result | None = None,
     stats_known: bool = False,
 ) -> tuple[int, str | None]:
-    """Run ``loader(entry)``, reusing settled unchanged message/sidecar files."""
+    """Run ``loader(entry)``, reusing settled unchanged reads that succeeded."""
     cache_key = os.path.normcase(str(entry))
     ev_st = events_stat if stats_known else _stat_or_none(entry / "events.jsonl")
     sub_st = substatus_stat if stats_known else _stat_or_none(entry / "substatus.json")
@@ -275,14 +278,16 @@ def read_messages_cached(
             if hit is not None and hit[0] == stamp:
                 _messages_cache.move_to_end(cache_key)
                 return hit[1]
-    result = loader(entry)
+    turns, last, ok = loader(entry)
+    result = (turns, last)
     after_ev = _stat_or_none(entry / "events.jsonl")
     after_sub = _stat_or_none(entry / "substatus.json")
     after_sc = _stat_or_none(entry / ".aw-turns.json")
     after_stamp = (_file_id(after_ev), _file_id(after_sub), _file_id(after_sc))
     end_ns = time.time_ns()
     if (
-        after_stamp == stamp
+        ok
+        and after_stamp == stamp
         and _is_settled(after_ev, end_ns)
         and _is_settled(after_sub, end_ns)
         and _is_settled(after_sc, end_ns)

@@ -172,10 +172,10 @@ def test_messages_cache_reuses_settled_and_invalidates_on_change(
     _settle(events)
     calls = 0
 
-    def loader(entry: Path) -> tuple[int, str | None]:
+    def loader(entry: Path) -> tuple[int, str | None, bool]:
         nonlocal calls
         calls += 1
-        return sessions_messages.read(entry)
+        return sessions_messages.read_checked(entry)
 
     # First read writes .aw-turns.json (unsettled); settle it to qualify cache.
     assert session_dir_cache.read_messages_cached(tmp_path, loader) == (1, "2026-12-09T01:00:00Z")
@@ -194,6 +194,78 @@ def test_messages_cache_reuses_settled_and_invalidates_on_change(
         )
     assert session_dir_cache.read_messages_cached(tmp_path, loader) == (2, "2026-12-09T02:00:00Z")
     assert calls == 3
+
+
+def test_workspace_transient_open_failure_is_not_cached_and_recovers_without_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "workspace.yaml"
+    ws.write_text(
+        "cwd: /repo/recover\nupdated_at: '2026-12-09T01:00:00Z'\nsummary: Recovered\n",
+        encoding="utf-8",
+    )
+    _settle(ws)
+
+    real_open = builtins.open
+    fail_once = {"remaining": 1}
+
+    def flaky_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(os.fsdecode(file)) == ws and fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise PermissionError("transient lock")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", flaky_open)
+    failed = session_dir_cache.read_workspace_metadata(ws)
+    assert failed is not None and failed.has_mapping is False and failed.cwd == ""
+
+    # File is untouched; next read must recover and then cache.
+    recovered = session_dir_cache.read_workspace_metadata(ws)
+    assert recovered is not None
+    assert recovered.has_mapping is True
+    assert recovered.cwd == "/repo/recover"
+    assert recovered.display_text == "Recovered"
+
+
+def test_messages_transient_read_failure_is_not_cached_and_recovers_without_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pulse = tmp_path / "substatus.json"
+    pulse.write_text(
+        json.dumps({"messageActivityVersion": 1, "lastMessageAt": "2026-12-09T03:00:00Z"}),
+        encoding="utf-8",
+    )
+    _settle(pulse)
+
+    real_read_text = Path.read_text
+    fail_once = {"remaining": 1}
+
+    def flaky_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == pulse and fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise PermissionError("transient lock")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    assert session_dir_cache.read_messages_cached(tmp_path, sessions_messages.read_checked) == (0, None)
+    # File is untouched; next read must recover the timestamp.
+    assert session_dir_cache.read_messages_cached(
+        tmp_path, sessions_messages.read_checked,
+    ) == (0, "2026-12-09T03:00:00Z")
+
+
+def test_scan_sessions_fast_embedded_nul_session_id_marks_unavailable_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path)
+    wt_path = str(tmp_path / "wt")
+    bad_rec = type(
+        "Rec",
+        (),
+        {"worktree_path": wt_path, "sessions": [tracking.SessionEntry("bad\x00id", "2026-12-09T00:00:00Z")]},
+    )()
+    ctx = sessions.scan_sessions_fast([bad_rec])
+    assert wt_path in ctx.unavailable_paths
 
 
 def test_scan_sessions_fast_warm_zero_workspace_opens_and_strict_invalid_id(

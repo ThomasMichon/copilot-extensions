@@ -518,8 +518,11 @@ def _enrich_session_dir(
     from .push_timeout import ObservationUnavailable
     from .session_projection import _valid_session_id
 
-    entry = session_dir / session_id
     norm_path = _normalize_path(worktree_path)
+    if not _valid_session_id(session_id):
+        ctx.unavailable_paths.add(norm_path)
+        return
+    entry = session_dir / session_id
     try:
         listing = session_dir_cache.scan_session_dir(entry)
     except OSError:
@@ -551,7 +554,7 @@ def _enrich_session_dir(
     if listing.has_events or listing.has_substatus:
         turns, message_at = session_dir_cache.read_messages_cached(
             entry,
-            sessions_messages.read,
+            sessions_messages.read_checked,
             events_stat=listing.events_stat,
             substatus_stat=listing.substatus_stat,
             sidecar_stat=listing.sidecar_stat,
@@ -576,8 +579,6 @@ def _enrich_session_dir(
     ctx.session_count[norm_path] = ctx.session_count.get(norm_path, 0) + 1
 
     if not listing.lock_files and _session_entry_lock_state is _default_session_entry_lock_state:
-        if not _valid_session_id(session_id):
-            ctx.unavailable_paths.add(norm_path)
         return
 
     cwd = (
