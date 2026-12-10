@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from repository_policy import AgentHostingError
 
+from .placement_admission import PlacementAdmissionError
 from .transport import SpawnTarget
 
 
 async def resolve_local_launch(
-    target: SpawnTarget, *, session_id: str = "",
+    target: SpawnTarget,
+    *,
+    session_id: str = "",
+    before_plugin_preparation: Any = None,
 ) -> tuple[list[str], str | None, dict[str, str]]:
     """Use the transport owner's current resolver across both preparation paths."""
     from .transport import resolve_local_launch as resolve
 
+    if before_plugin_preparation is not None:
+        return await resolve(
+            target,
+            session_id=session_id,
+            before_plugin_preparation=before_plugin_preparation,
+        )
     return await resolve(target, session_id=session_id)
 
 
@@ -41,10 +52,19 @@ class PreparedLocalLaunch:
         return list(self.args), self.cwd, dict(self.environment)
 
 
-async def prepare(target: SpawnTarget, session_id: str) -> PreparedLocalLaunch:
+async def prepare(
+    target: SpawnTarget,
+    session_id: str,
+    *,
+    before_plugin_preparation: Any = None,
+) -> PreparedLocalLaunch:
     try:
-        args, cwd, environment = await resolve_local_launch(target, session_id=session_id)
-    except AgentHostingError:
+        args, cwd, environment = await resolve_local_launch(
+            target,
+            session_id=session_id,
+            before_plugin_preparation=before_plugin_preparation,
+        )
+    except (AgentHostingError, PlacementAdmissionError):
         raise
     except Exception as exc:
         raise LocalLaunchPreparationError(f"Local launch preparation failed: {exc}") from exc

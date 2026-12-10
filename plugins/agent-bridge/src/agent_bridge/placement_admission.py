@@ -14,6 +14,7 @@ from .agent_registry import _normalize_repo_basename
 from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
 from .placement_resume import (
     prepare_live_session_canonical_cwds as prepare_live_session_canonical_cwds,
+    prepare_managed_session_canonical_dirs as prepare_managed_session_canonical_dirs,
     restore_placement_ownership_for_resume as restore_placement_ownership_for_resume,
     resume_placement_guard as resume_placement_guard,
 )
@@ -57,6 +58,26 @@ def norm_path(raw: str | None) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     return os.path.normcase(os.path.realpath(raw.strip()))
+
+
+def checkout_root(raw: str | None) -> str | None:
+    """Return the innermost containing git repo/worktree root (respecting nested repos), outside DB locks."""
+    resolved = norm_path(raw)
+    if not resolved:
+        return None
+    p = Path(resolved)
+    start = p if p.is_dir() else (p.parent if p.parent.is_dir() else None)
+    if start is None:
+        return None
+    for candidate in (start, *start.parents):
+        if (candidate / ".git").exists():
+            return os.path.normcase(os.path.realpath(str(candidate)))
+    return None
+
+
+def canonical_placement_dir(raw: str | None) -> str | None:
+    """Canonical placement directory: innermost git checkout root if inside git, else realpath."""
+    return checkout_root(raw) or norm_path(raw)
 
 
 def dir_ownership_key(canonical_dir: str | None) -> str | None:
@@ -211,13 +232,13 @@ def start_placement_kwargs(
     resolved_dir: str | None = None
     if not placement_anchor_dir:
         if target.explicit_cwd or (not target.uses_worktree_owner and not target.worktree_id):
-            resolved_dir = norm_path(prepared_local_cwd or target.cwd)
+            resolved_dir = canonical_placement_dir(prepared_local_cwd or target.cwd)
         elif (
             target.worktree_id
             and repo_name_from_anchor_key(target.worktree_id) is None
             and prepared_local_cwd
         ):
-            resolved_dir = norm_path(prepared_local_cwd)
+            resolved_dir = canonical_placement_dir(prepared_local_cwd)
     return {
         "placement_worktree_id": target.worktree_id,
         "placement_explicit_dir": resolved_dir,
@@ -229,7 +250,7 @@ def start_placement_kwargs(
 
 
 def _dir_keys(raw: str | None) -> frozenset[str]:
-    """Return lexical + realpath keys computed outside DB locks for DB-only matching."""
+    """Return lexical + realpath + checkout-root keys computed outside DB locks for DB-only matching."""
     keys: set[str] = set()
     lex = lexical_path_key(raw)
     if lex:
@@ -237,6 +258,9 @@ def _dir_keys(raw: str | None) -> frozenset[str]:
     resolved = norm_path(raw)
     if resolved:
         keys.add(resolved)
+    root = checkout_root(raw)
+    if root:
+        keys.add(root)
     return frozenset(keys)
 
 
@@ -297,18 +321,19 @@ def _find_anchor_agent(
     if not configs:
         return None, None
     agents = getattr(resolver, "agents", None)
-    target_norm = norm_path(target.cwd)
+    target_paths = {p for p in (norm_path(target.cwd), checkout_root(target.cwd)) if p}
     if agent_name and isinstance(agents, dict) and agent_name in agents:
         cfg = agents[agent_name]
         if getattr(cfg, "type", "local") == "local":
             cfg_norm = norm_path(getattr(cfg, "cwd", None))
-            if cfg_norm and target_norm and cfg_norm == target_norm:
+            if cfg_norm and cfg_norm in target_paths:
                 return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None) or agent_name
-    if target_norm:
+    if target_paths:
         for cfg in configs:
             if getattr(cfg, "type", "local") != "local":
                 continue
-            if norm_path(getattr(cfg, "cwd", None)) == target_norm:
+            cfg_norm = norm_path(getattr(cfg, "cwd", None))
+            if cfg_norm and cfg_norm in target_paths:
                 return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None)
     anchor_repo = repo_name_from_anchor_key(target.worktree_id or "")
     if anchor_repo:
@@ -336,9 +361,11 @@ def _anchor_session_ids(
     now: float,
     local_machine: str | None,
     live_canonical_overrides: Mapping[str, str] | None = None,
+    session_canonical_overrides: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Return ``([(session_id, status), ...], [live_session_id, ...])`` using DB-only comparisons."""
     overrides = live_canonical_overrides or {}
+    sess_overrides = session_canonical_overrides or {}
     managed: list[tuple[str, str]] = []
     for row in conn.execute(
         "SELECT id, status, target_dir, "
@@ -353,7 +380,7 @@ def _anchor_session_ids(
         row_dirs = {
             d for d in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"]))
             if d is not None
-        }
+        } | set(sess_overrides.get(sid, frozenset()))
         if (anchor_key and row["wid"] == anchor_key) or bool(row_dirs & anchor_keys):
             managed.append((sid, row["status"]))
     live: list[str] = []
@@ -386,8 +413,10 @@ def _anchor_historical_session_ids(
     anchor_keys: frozenset[str],
     anchor_key: str | None,
     exclude: set[str],
+    session_canonical_overrides: Mapping[str, frozenset[str]] | None = None,
 ) -> list[str]:
     """Return all local anchor session IDs (including superseded/historical) for custody checks."""
+    sess_overrides = session_canonical_overrides or {}
     matched: list[str] = []
     for row in conn.execute(
         "SELECT id, target_dir, "
@@ -402,7 +431,7 @@ def _anchor_historical_session_ids(
         row_dirs = {
             d for d in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"]))
             if d is not None
-        }
+        } | set(sess_overrides.get(sid, frozenset()))
         if (anchor_key and row["wid"] == anchor_key) or bool(row_dirs & anchor_keys):
             matched.append(sid)
     return matched
@@ -423,12 +452,14 @@ def assert_placement_free_in_tx(
     retained_recovery_predicate: str | None = None,
     local_machine: str | None = None,
     live_canonical_overrides: Mapping[str, str] | None = None,
+    session_canonical_overrides: Mapping[str, frozenset[str]] | None = None,
 ) -> None:
     """Atomically verify placement availability and custody using DB-only comparisons."""
     ts = time.time() if now is None else now
     exclude = {sid for sid in exclude_session_ids if sid}
     local_host = local_machine if local_machine is not None else local_machine_key()
     overrides = live_canonical_overrides or {}
+    sess_overrides = session_canonical_overrides or {}
     eff_anchor_keys = anchor_dir_keys or (
         frozenset({anchor_dir}) if anchor_dir else frozenset()
     )
@@ -442,6 +473,7 @@ def assert_placement_free_in_tx(
             anchor_keys=eff_anchor_keys,
             anchor_key=worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None,
             exclude=exclude,
+            session_canonical_overrides=sess_overrides,
         )
         for sid in historical_anchor:
             pred = retained_recovery_predicate or "0"
@@ -527,7 +559,7 @@ def assert_placement_free_in_tx(
             row_dirs = {
                 d for d in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"]))
                 if d is not None
-            }
+            } | set(sess_overrides.get(row["id"], frozenset()))
             if (
                 row["id"] not in exclude
                 and (row["wid"] is not None or bool(row["ecwd"]) or row["pdir"] is not None)
@@ -594,6 +626,7 @@ def assert_placement_free_in_tx(
             now=ts,
             local_machine=local_host,
             live_canonical_overrides=overrides,
+            session_canonical_overrides=sess_overrides,
         )
         if managed_anchor:
             sid, status = managed_anchor[0]
@@ -626,6 +659,7 @@ def check_placement_before_start(
     placement_anchor_dir: str | None = None,
     allow_additional_anchor: bool = False,
     agent_name: str | None = None,
+    resolved_dir: str | None = None,
 ) -> None:
     """Fail fast before local plugin preparation or spawn side effects."""
     if target.type != "local":
@@ -649,22 +683,25 @@ def check_placement_before_start(
                     )
     worktree_id = target.worktree_id
     # Only treat target.cwd as an authoritative execution directory in preflight
-    # when explicit_cwd is True or when no worktree owner will replace target.cwd;
-    # worktree-id targets without explicit_cwd still hold the provisional anchor
-    # path until prepare() resolves the actual worktree path.
+    # when explicit_cwd is True, resolved_dir was resolved by prepare, or no
+    # worktree owner will replace target.cwd.
     direct_cwd = bool(
-        target.explicit_cwd or (not target.uses_worktree_owner and not worktree_id)
+        resolved_dir
+        or target.explicit_cwd
+        or (not target.uses_worktree_owner and not worktree_id)
     )
+    candidate_dir = resolved_dir or target.cwd
     explicit_keys = (
-        _dir_keys(target.cwd)
+        _dir_keys(candidate_dir)
         if direct_cwd and not placement_anchor_dir
         else frozenset()
     )
-    explicit_dir = norm_path(target.cwd) if explicit_keys else None
+    explicit_dir = canonical_placement_dir(candidate_dir) if explicit_keys else None
     anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
     if not worktree_id and not explicit_keys and not anchor_keys:
         return
     exclude = {sid for sid in exclude_session_ids if sid}
+    sess_overrides = prepare_managed_session_canonical_dirs(manager.db)
     if not allow_additional_anchor:
         for existing in manager._sessions.values():
             if (
@@ -675,7 +712,12 @@ def check_placement_before_start(
             ):
                 continue
             matches_wt = bool(worktree_id and existing.target.worktree_id == worktree_id)
-            existing_dir = lexical_path_key(existing.target.cwd)
+            existing_dirs = (
+                set(sess_overrides.get(existing.session_id, frozenset()))
+                | set(_dir_keys(existing.target.cwd))
+                if explicit_keys
+                else set()
+            )
             matches_dir = bool(
                 explicit_keys
                 and (
@@ -683,8 +725,7 @@ def check_placement_before_start(
                     or existing.target.explicit_cwd
                     or not existing.target.uses_worktree_owner
                 )
-                and existing_dir is not None
-                and existing_dir in explicit_keys
+                and bool(existing_dirs & explicit_keys)
             )
             if not matches_wt and not matches_dir:
                 continue
@@ -706,7 +747,7 @@ def check_placement_before_start(
             if matches_dir:
                 raise PlacementAdmissionError(
                     "placement_assigned",
-                    f"Directory {explicit_dir or existing_dir} already has an assigned bridge "
+                    f"Directory {explicit_dir or next(iter(existing_dirs & explicit_keys))} already has an assigned bridge "
                     f"({existing.session_id}); resume it or explicitly end it before creating another",
                     worktree_id=existing.target.worktree_id or worktree_id,
                     existing_session_id=existing.session_id,
@@ -729,6 +770,7 @@ def check_placement_before_start(
             retained_recovery_predicate=manager.db._retained_recovery_held_predicate(conn),
             local_machine=local_host,
             live_canonical_overrides=live_overrides,
+            session_canonical_overrides=sess_overrides,
         )
 
 

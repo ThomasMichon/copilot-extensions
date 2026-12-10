@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 def prepare_live_session_canonical_cwds(db: Any) -> dict[str, str]:
     """Resolve canonical paths OUTSIDE DB locks for migrated local live_sessions lacking canonical_cwd."""
-    from .placement_admission import norm_path
+    from .placement_admission import canonical_placement_dir
 
     if db is None:
         return {}
@@ -35,10 +35,95 @@ def prepare_live_session_canonical_cwds(db: Any) -> dict[str, str]:
     overrides: dict[str, str] = {}
     for row in rows:
         sid = row["session_id"]
-        canon = norm_path(row["cwd"])
+        canon = canonical_placement_dir(row["cwd"])
         if sid and canon:
             overrides[sid] = canon
     return overrides
+
+
+def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]:
+    """Resolve canonical checkout/realpath keys OUTSIDE DB locks for legacy managed sessions."""
+    from .placement_admission import _dir_keys
+
+    if db is None:
+        return {}
+    try:
+        rows = db.execute_read(
+            "SELECT id, target_dir FROM sessions "
+            "WHERE target_type = 'local' AND target_dir IS NOT NULL "
+            "AND (config_json IS NULL OR json_valid(config_json) != 1 "
+            "OR json_extract(config_json, '$.placement_dir') IS NULL)",
+        )
+    except Exception:
+        return {}
+    overrides: dict[str, frozenset[str]] = {}
+    for row in rows:
+        sid = row["id"]
+        keys = _dir_keys(row["target_dir"])
+        if sid and keys:
+            overrides[sid] = keys
+    return overrides
+
+
+def make_pre_plugin_placement_check(
+    manager: SessionManager,
+    *,
+    exclude_session_ids: tuple[str, ...],
+    placement_anchor_dir: str | None,
+    allow_additional_anchor: bool,
+    agent_name: str | None,
+) -> Any:
+    """Return a pre-plugin-preparation callback checking resolved checkout placement."""
+    from .placement_admission import check_placement_before_start
+
+    def _check(target: Any, work_dir: str | None) -> None:
+        if work_dir and not target.explicit_cwd and not placement_anchor_dir:
+            check_placement_before_start(
+                manager,
+                target,
+                exclude_session_ids=exclude_session_ids,
+                placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor,
+                agent_name=agent_name,
+                resolved_dir=work_dir,
+            )
+
+    return _check
+
+
+async def prepare_local_launch_guarded(
+    manager: SessionManager,
+    target: Any,
+    session_id: str,
+    *,
+    exclude_session_ids: tuple[str, ...],
+    placement_anchor_dir: str | None,
+    allow_additional_anchor: bool,
+    agent_name: str | None,
+) -> Any:
+    """Invoke ``local_launch_preparation.prepare`` with pre-plugin placement admission."""
+    import inspect
+
+    from .local_launch_preparation import prepare
+
+    pre_plugin_check = make_pre_plugin_placement_check(
+        manager,
+        exclude_session_ids=exclude_session_ids,
+        placement_anchor_dir=placement_anchor_dir,
+        allow_additional_anchor=allow_additional_anchor,
+        agent_name=agent_name,
+    )
+    try:
+        sig = inspect.signature(prepare)
+        accepts_hook = (
+            "before_plugin_preparation" in sig.parameters
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        accepts_hook = False
+    if accepts_hook:
+        return await prepare(target, session_id, before_plugin_preparation=pre_plugin_check)
+    return await prepare(target, session_id)
 
 
 def restore_placement_ownership_for_resume(
@@ -54,9 +139,9 @@ def restore_placement_ownership_for_resume(
         _is_local_live_row,
         _live_session_rows,
         _manager_local_machine,
+        canonical_placement_dir,
         dir_ownership_key,
         lexical_path_key,
-        norm_path,
     )
 
     ts = time.time() if now is None else now
@@ -90,7 +175,7 @@ def restore_placement_ownership_for_resume(
         elif worktree_id:
             persisted_dir = row.get("target_dir") if row else None
             placement_dir = persisted_dir or target.cwd
-    canonical_dir = norm_path(placement_dir) if placement_dir else None
+    canonical_dir = canonical_placement_dir(placement_dir) if placement_dir else None
     dir_keys = _dir_keys(placement_dir) if placement_dir else frozenset()
     canon_dir_owner = (
         dir_ownership_key(canonical_dir)

@@ -169,7 +169,7 @@ def register_live_session_atomic(
     if clear_targeting_metadata:
         machine = worktree_id = repo = None
     from .placement_admission import (
-        dir_ownership_key, is_local_machine_name, lexical_path_key, local_machine_key, norm_path,
+        canonical_placement_dir, dir_ownership_key, is_local_machine_name, lexical_path_key, local_machine_key,
     )
 
     local_host = (
@@ -178,7 +178,7 @@ def register_live_session_atomic(
         else local_machine_key(fallback_machine=getattr(db, "_local_machine", None))
     )
     is_local_req = venue is None and is_local_machine_name(machine, local_host)
-    canonical_cwd = norm_path(cwd) if is_local_req and cwd else None
+    canonical_cwd = canonical_placement_dir(cwd) if is_local_req and cwd else None
     if canonical_cwd is None and cwd is None and venue is None:
         # Backfill canonical_cwd OUTSIDE _write_lock for migrated local rows on ID-only heartbeats.
         try:
@@ -194,7 +194,7 @@ def register_live_session_atomic(
                     and pr["cwd"]
                     and is_local_machine_name(pr["machine"], local_host)
                 ):
-                    canonical_cwd = norm_path(pr["cwd"])
+                    canonical_cwd = canonical_placement_dir(pr["cwd"])
         except Exception:
             pass
     requested_dir_key = (

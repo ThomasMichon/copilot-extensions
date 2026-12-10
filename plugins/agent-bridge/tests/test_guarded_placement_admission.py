@@ -2181,6 +2181,147 @@ def test_resolver_backed_anchor_handoff_preserves_direct_and_additional_scope(
     asyncio.run(exercise())
 
 
+def test_legacy_symlinked_managed_session_blocks_realpath_create(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopped pre-upgrade managed session with symlinked target_dir (no placement_dir) blocks realpath create."""
+    real_dir = tmp_path / "legacy-real"
+    real_dir.mkdir()
+    alias_dir = tmp_path / "legacy-alias"
+    try:
+        alias_dir.symlink_to(real_dir, target_is_directory=True)
+        legacy_cwd = str(alias_dir)
+    except OSError:
+        alias_dir.mkdir()
+        legacy_cwd = str(alias_dir)
+        real_canon = norm_path(str(real_dir))
+        alias_lex = norm_path(legacy_cwd)
+        orig_norm = norm_path
+        monkeypatch.setattr(
+            "agent_bridge.placement_admission.norm_path",
+            lambda p: real_canon if p and orig_norm(p) == alias_lex else orig_norm(p),
+        )
+
+    legacy_target = SpawnTarget(type="local", cwd=legacy_cwd, explicit_cwd=True)
+    tmp_db.create_session(
+        "legacy-symlink-managed", "lsm", None, legacy_cwd, "local", "stopped", time.time(),
+        target_json=legacy_target.to_json(), config_json=None,
+    )
+    manager = SessionManager(tmp_db)
+
+    async def exercise() -> None:
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(real_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert blocked.value.code == "placement_assigned"
+
+    asyncio.run(exercise())
+
+
+def test_subdirectory_and_nested_repo_checkout_root_admission(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subdirectory targets resolve containing git checkout root in both orders while respecting nested repos."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-root", "native-nested", "native-sub"])
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    sub_src = checkout / "src"
+    sub_src.mkdir()
+    nested = checkout / "vendor" / "nested-repo"
+    (nested / ".git").mkdir(parents=True)
+    nested_lib = nested / "lib"
+    nested_lib.mkdir()
+
+    manager = SessionManager(tmp_db)
+
+    async def exercise() -> None:
+        # 1. Root -> subdirectory refused.
+        root_sess = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(checkout), explicit_cwd=True),
+            agent_name=None,
+        )
+        with pytest.raises(PlacementAdmissionError) as sub_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(sub_src), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert sub_blocked.value.code == "placement_assigned"
+
+        # 2. Nested repository with its own .git is independent and allowed!
+        nested_sess = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(nested_lib), explicit_cwd=True),
+            agent_name=None,
+        )
+        assert nested_sess.acp_session_id == "native-nested"
+
+        # 3. Reverse order (subdirectory -> root) also refused.
+        await manager.end_session(root_sess.session_id)
+        sub_sess = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(sub_src), explicit_cwd=True),
+            agent_name=None,
+        )
+        assert sub_sess.acp_session_id == "native-sub"
+        with pytest.raises(PlacementAdmissionError) as root_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(checkout), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert root_blocked.value.code == "placement_assigned"
+
+    asyncio.run(exercise())
+
+
+def test_worktree_id_create_refuses_occupied_resolved_checkout_before_plugin_preparation(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worktree-ID create with provisional anchor CWD refuses occupied checkout BEFORE prepare_local_plugins."""
+    anchor_dir = tmp_path / "anchor-preplug"
+    wt_dir = tmp_path / "wt-preplug"
+    anchor_dir.mkdir()
+    wt_dir.mkdir()
+
+    # Seed stopped directory-only incumbent at wt_dir.
+    incumbent_target = SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True)
+    tmp_db.create_session(
+        "dir-incumbent-preplug", "dip", None, str(wt_dir), "local", "stopped", time.time(),
+        target_json=incumbent_target.to_json(),
+        placement_explicit_dir=norm_path(str(wt_dir)),
+    )
+    manager = SessionManager(tmp_db)
+
+    plugin_prep = AsyncMock(side_effect=AssertionError("prepare_local_plugins must not run on refused placement"))
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_path_hosting", lambda *_a, **_k: None)
+    monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", plugin_prep)
+    monkeypatch.setattr(
+        "agent_bridge.transport._resolve_worktree",
+        AsyncMock(return_value={
+            "launch": {
+                "work_dir": str(wt_dir),
+                "cmd": ["copilot"],
+                "env": {},
+                "worktree_id": "wt-preplug",
+            },
+        }),
+    )
+
+    wt_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example", worktree_id="wt-preplug",
+        explicit_cwd=False, local_plugin_preparation=True,
+    )
+
+    async def exercise() -> None:
+        with pytest.raises(PlacementAdmissionError) as refused:
+            await manager.start_session(wt_target, agent_name="example")
+        assert refused.value.code == "placement_assigned"
+
+    asyncio.run(exercise())
+    plugin_prep.assert_not_awaited()
+
+
+
 
 
 

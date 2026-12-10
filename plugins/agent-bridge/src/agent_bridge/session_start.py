@@ -212,13 +212,13 @@ class _SessionStartMixin:
         prepared_local_launch = None
         prepared_local_cwd: str | None = None
         if target.type == "local":
-            from .local_launch_preparation import prepare
             from .placement_admission import check_placement_before_start, start_placement_kwargs
+            from .placement_resume import prepare_local_launch_guarded
             from .venue_plugins import with_controller_origin
 
+            exclude_ids = (replace_session_id,) if replace_session_id else ()
             check_placement_before_start(
-                self, target,
-                exclude_session_ids=(replace_session_id,) if replace_session_id else (),
+                self, target, exclude_session_ids=exclude_ids,
                 placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
                 agent_name=agent_name,
             )
@@ -229,7 +229,11 @@ class _SessionStartMixin:
                     target, controller_origin,
                     caller_session_id=normalize_caller_session_id(caller_session_id),
                 )
-            prepared_local_launch = await prepare(target, session_id)
+            prepared_local_launch = await prepare_local_launch_guarded(
+                self, target, session_id, exclude_session_ids=exclude_ids,
+                placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor, agent_name=agent_name,
+            )
             if self._draining:
                 raise DaemonDrainingError("session")
             if creation_before_launch is not None:
