@@ -623,7 +623,13 @@ def test_promote_local_strips_posix_setuptools_residue_in_source_but_keeps_apps_
     assert repaired["action"] == "promoted"
 
 
-def test_retired_timestamp_refuses_symlink_marker_without_touching_target(tmp_path: Path) -> None:
+def test_retired_timestamp_refuses_symlink_and_repairs_empty_ordinary_marker(tmp_path: Path) -> None:
+    empty_marker = tmp_path / ".gen-empty.retired"
+    empty_marker.write_text("", encoding="utf-8")
+    first_now = 1700000000.0
+    assert producer_fs._retired_timestamp(empty_marker, now=first_now) == first_now
+    assert producer_fs._retired_timestamp(empty_marker, now=first_now + 5000.0) == first_now
+
     outside_target = tmp_path / "outside-sentinel.txt"
     outside_target.write_text("do-not-truncate\n", encoding="utf-8")
     marker = tmp_path / ".gen-1.retired"

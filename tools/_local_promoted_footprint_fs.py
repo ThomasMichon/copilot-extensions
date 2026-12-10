@@ -427,38 +427,32 @@ def _retired_timestamp(marker: Path, *, now: float) -> float:
         return now
     if os.path.lexists(marker):
         try:
-            info = marker.lstat()
-            if not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(marker.lstat().st_mode):
                 return now
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(marker, flags)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return now
-                with os.fdopen(fd, "r", encoding="utf-8") as stream:
-                    fd = -1
-                    value = float(stream.read(64).strip())
-                if math.isfinite(value):
-                    return value
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-        except (OSError, ValueError):
+        except OSError:
             return now
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(marker, flags, 0o600)
+    except OSError:
+        return now
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return now
+        raw = os.read(fd, 64)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return now
-            with os.fdopen(fd, "wb") as stream:
-                fd = -1
-                stream.write(f"{now:.6f}\n".encode("utf-8"))
-        finally:
-            if fd >= 0:
-                os.close(fd)
+            value = float(raw.decode("utf-8").strip())
+            if math.isfinite(value):
+                return value
+        except (UnicodeError, ValueError):
+            pass
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{now:.6f}\n".encode("utf-8"))
     except OSError:
         pass
+    finally:
+        os.close(fd)
     return now
 
 
