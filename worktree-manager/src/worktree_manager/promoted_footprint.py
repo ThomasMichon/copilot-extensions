@@ -15,6 +15,7 @@ from typing import Any
 
 PIPELINE_STATE_PATH = ".github/release-pipeline-state.json"
 PIPELINE_STATE_SCHEMA = "copilot-extensions.release-pipeline-state"
+COVERAGE_BASELINES_DIR = ".github/coverage-baselines"
 LOCAL_MANIFEST_NAME = "promoted-footprint.json"
 LOCAL_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
 LOCAL_MANIFEST_VERSION = 1
@@ -260,6 +261,25 @@ def _snapshot_content_tree(
         return _default_git(checkout, "write-tree", deadline=deadline, index=index).strip()
 
 
+def _pipeline_content_tree(
+    checkout: Path, commit: str, *, deadline: float | None = None,
+) -> str:
+    """Compute ``commit``'s Git tree excluding publisher bookkeeping via a disposable index."""
+    _remaining(deadline)
+    with tempfile.TemporaryDirectory(prefix="ce-pf-content-") as temporary:
+        index = Path(temporary) / "index"
+        _default_git(checkout, "read-tree", commit, deadline=deadline, index=index)
+        _default_git(
+            checkout, "rm", "--cached", "-f", "-q", "--ignore-unmatch", PIPELINE_STATE_PATH,
+            deadline=deadline, index=index,
+        )
+        _default_git(
+            checkout, "rm", "--cached", "-f", "-q", "-r", "--ignore-unmatch", COVERAGE_BASELINES_DIR,
+            deadline=deadline, index=index,
+        )
+        return _default_git(checkout, "write-tree", deadline=deadline, index=index).strip()
+
+
 def _parse_ls_tree(raw: str) -> dict[str, tuple[str, str, str]]:
     entries: dict[str, tuple[str, str, str]] = {}
     for chunk in raw.split("\0"):
@@ -330,11 +350,11 @@ def _main_tip(checkout: Path, run_git: Callable[..., str]) -> str:
     )
 
 
-def _main_promoted_dev_heads(
+def _main_promoted_by_dev_head(
     checkout: Path, main_tip: str, stop_at: str, run_git: Callable[..., str],
-) -> set[str]:
-    """Collect ``last_promotion.dev_head`` values on ``main`` from ``main_tip`` through ``stop_at``."""
-    dev_heads: set[str] = set()
+) -> dict[str, list[str]]:
+    """Map ``last_promotion.dev_head`` -> Main commit(s) from ``main_tip`` through ``stop_at``."""
+    by_dev: dict[str, list[str]] = {}
     current = main_tip
     for _ in range(65):
         entries = _parse_ls_tree(run_git(checkout, "ls-tree", "-z", current, "--", PIPELINE_STATE_PATH))
@@ -349,9 +369,9 @@ def _main_promoted_dev_heads(
             except PromotedFootprintError:
                 pass
             else:
-                dev_heads.add(parsed["last_promotion"]["dev_head"])
+                by_dev.setdefault(parsed["last_promotion"]["dev_head"], []).append(current)
         if current == stop_at:
-            return dev_heads
+            return by_dev
         parents = run_git(checkout, "show", "-s", "--format=%P", current).split()
         if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
             break
@@ -379,8 +399,9 @@ def _verify_candidate_apps_binding(
 
 def _validate_pipeline_history(
     checkout: Path, commit: str, state: dict[str, Any], run_git: Callable[..., str],
+    *, deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Verify ``commit`` is on promoted ``main`` or is a verified candidate promotion snapshot."""
+    """Verify ``commit`` is on promoted ``main`` or matches verified promotion content."""
     main_tip = _main_tip(checkout, run_git)
     parents = run_git(checkout, "show", "-s", "--format=%P", commit).split()
     if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
@@ -389,10 +410,23 @@ def _validate_pipeline_history(
         )
     parent = parents[0]
     promotion = state["last_promotion"]
+    recorded_content_tree = promotion.get("content_tree")
+    actual_content_tree: str | None = None
+    if recorded_content_tree is not None:
+        if not isinstance(recorded_content_tree, str) or _SHA40.fullmatch(recorded_content_tree) is None:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} pipeline state has an invalid content_tree"
+            )
+        actual_content_tree = _pipeline_content_tree(checkout, commit, deadline=deadline)
+        if actual_content_tree != recorded_content_tree:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} content tree differs from its recorded promotion content_tree; "
+                "amended promoted commits are refused"
+            )
     on_main = run_git(checkout, "merge-base", commit, main_tip).strip() == commit
     if not on_main:
         # Candidate promotion snapshots (promote_release.promote --candidate-branch) are direct
-        # single-parent children of an established Main commit promoting a distinct dev_head.
+        # single-parent children of an established Main commit.
         if promotion["main_before"] != parent:
             raise PromotedFootprintError(
                 f"Commit {commit[:12]} is not an ancestor of promoted main ({main_tip[:12]}) "
@@ -402,13 +436,33 @@ def _validate_pipeline_history(
             raise PromotedFootprintError(
                 f"Commit {commit[:12]} main_before {parent[:12]} is not on promoted main ({main_tip[:12]})"
             )
-        promoted_heads = _main_promoted_dev_heads(checkout, main_tip, parent, run_git)
-        if promotion["dev_head"] in promoted_heads or promotion["dev_head"] == commit:
+        promoted_by_dev = _main_promoted_by_dev_head(checkout, main_tip, parent, run_git)
+        dev_head = promotion["dev_head"]
+        if dev_head == commit:
             raise PromotedFootprintError(
-                f"Commit {commit[:12]} is not on promoted main ({main_tip[:12]}) and duplicates an "
-                "already-promoted dev_head; amended promoted commits are refused"
+                f"Commit {commit[:12]} cannot self-reference as its own promoted dev_head"
             )
-        _verify_candidate_apps_binding(checkout, commit, promotion["dev_head"], run_git)
+        if actual_content_tree is None:
+            actual_content_tree = _pipeline_content_tree(checkout, commit, deadline=deadline)
+        if dev_head in promoted_by_dev:
+            # Recognize unchanged squash-landed promotion snapshots by exact content-tree parity
+            # against the landed Main commit, while refusing any source-edited amendment.
+            if any(
+                _pipeline_content_tree(checkout, main_commit, deadline=deadline) == actual_content_tree
+                for main_commit in promoted_by_dev[dev_head]
+            ):
+                _verify_candidate_apps_binding(checkout, commit, dev_head, run_git)
+                return state
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} is not on promoted main ({main_tip[:12]}) and differs from the "
+                "already-promoted Main content for dev_head; amended promoted commits are refused"
+            )
+        # An unlanded candidate snapshot must bind its exact content_tree so amendments fail closed.
+        if recorded_content_tree is None:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} is an unlanded candidate without verifiable content_tree provenance"
+            )
+        _verify_candidate_apps_binding(checkout, commit, dev_head, run_git)
         return state
     current = commit
     current_state = state
@@ -473,7 +527,7 @@ def validate_promoted_commit(
         state = _validate_pipeline_state(
             _read_commit_json(checkout, run_git, pipeline_entry, PIPELINE_STATE_PATH)
         )
-        _validate_pipeline_history(checkout, commit, state, run_git)
+        _validate_pipeline_history(checkout, commit, state, run_git, deadline=deadline)
         return {
             "kind": "promoted-commit", "commit": commit,
             "marker": PIPELINE_STATE_PATH, "pipeline_state": state,

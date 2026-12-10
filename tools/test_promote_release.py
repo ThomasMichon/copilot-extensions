@@ -570,7 +570,8 @@ def test_promote_with_candidate_branch_never_touches_main_directly(tmp_path: Pat
     assert report["source_tag"] == f"promote-dev-{report['dev_head']}"
 
     # The promoted-footprint validator must admit genuine candidate promotion snapshots
-    # produced by promote_release while refusing unpromoted child edits on top of them.
+    # produced by promote_release, reject unpromoted child edits and candidate amendments,
+    # and continue admitting the unchanged candidate SHA after a normal squash landing on main.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worktree-manager" / "src"))
     from worktree_manager import promoted_footprint as pf
 
@@ -578,11 +579,37 @@ def test_promote_with_candidate_branch_never_touches_main_directly(tmp_path: Pat
     assert admitted["kind"] == "promoted-commit"
     assert admitted["commit"] == report["commit"]
 
+    # Unpromoted child commit on top of the candidate snapshot must fail closed.
     _git(["checkout", "-q", "-b", "unpromoted-child", report["commit"]], repo)
     (repo / "README.md").write_text("unpromoted child edit\n", encoding="utf-8")
     child = _commit(repo, "unpromoted child on candidate snapshot")
     with pytest.raises(pf.PromotedFootprintError):
         pf.validate_promoted_commit(repo, child)
+
+    # Source-editing amendment of the unlanded candidate preserves parent/dev_head/state
+    # but changes content_tree and must fail closed.
+    _git(["checkout", "-q", "-b", "amended-candidate", report["commit"]], repo)
+    (repo / "README.md").write_text("amended candidate source edit\n", encoding="utf-8")
+    _git(["add", "-A"], repo)
+    _git(["commit", "-q", "--amend", "--no-edit"], repo)
+    amended_candidate = _git(["rev-parse", "HEAD"], repo)
+    with pytest.raises(pf.PromotedFootprintError, match="content_tree"):
+        pf.validate_promoted_commit(repo, amended_candidate)
+
+    # After a normal squash landing onto main (new commit SHA with the same tree),
+    # the original unchanged candidate SHA remains admitted while the amended candidate stays refused.
+    _git(["checkout", "-q", "main"], repo)
+    landed_tree = _git(["rev-parse", f"{report['commit']}^{{tree}}"], repo)
+    squash_landed = _git(
+        ["commit-tree", landed_tree, "-p", main_before, "-m", "squash-land promotion"],
+        repo,
+    )
+    _git(["update-ref", "refs/heads/main", squash_landed], repo)
+    _git(["update-ref", "refs/remotes/origin/main", squash_landed], repo)
+    after_landing = pf.validate_promoted_commit(repo, report["commit"])
+    assert after_landing["commit"] == report["commit"]
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_promoted_commit(repo, amended_candidate)
     assert report["commit"][:8] not in report["tag_stem"]
 
 
