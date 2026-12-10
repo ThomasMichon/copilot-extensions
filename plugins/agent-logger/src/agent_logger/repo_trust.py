@@ -143,13 +143,16 @@ def _default_repos_yaml_root() -> Path:
     dependency plugins take on each other (agent-bridge's own repos.yaml
     resolution has this identical, pre-existing scope; see
     ``agent_bridge.agent_registry_common._REPOS_YAML_DEFAULT``).
+
+    An application slot always reads the suite registry: its sibling Worktrees
+    owner and ``tenancy._aw_home`` ignore inherited ``$AGENT_HOME`` pins.
     """
-    override = os.environ.get("AGENT_HOME", "").strip()
-    if override:
-        return Path(override) / ".agent-worktrees"  # marketplace-isolation: allow registry
     registry = application_registry()
     if registry is not None:
         return registry
+    override = os.environ.get("AGENT_HOME", "").strip()
+    if override:
+        return Path(override) / ".agent-worktrees"  # marketplace-isolation: allow registry
     if platform.system() == "Windows":
         home = Path(os.environ.get("USERPROFILE") or Path.home())
     else:

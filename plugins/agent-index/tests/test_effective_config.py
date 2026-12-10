@@ -779,9 +779,10 @@ def test_readonly_index_resolver_refuses_before_import(tmp_path: Path, monkeypat
         )
 
 
+@pytest.mark.parametrize("overridden", [False, True])
 @pytest.mark.parametrize("delivered", [None, "legacy-registry", "foreign"])
 def test_application_footprint_reads_sibling_worktrees_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivered: str | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivered: str | None, overridden: bool,
 ) -> None:
     from agent_index import config as cfg
     from agent_index import configuration_layers
@@ -815,6 +816,10 @@ def test_application_footprint_reads_sibling_worktrees_owner(
         "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT",
     ):
         monkeypatch.delenv(key, raising=False)
+    if overridden:
+        # Inherited legacy pins never redirect an application slot's registry.
+        monkeypatch.setenv("AGENT_WORKTREES_HOME", str(home / ".agent-worktrees"))
+        monkeypatch.setenv("AGENT_HOME", str(home))
     registry = home / ".copilot-extensions" / "registry"
     assert cfg._agent_worktrees_home() == registry
     repository = tmp_path / "repository"
@@ -837,6 +842,7 @@ def test_application_footprint_reads_sibling_worktrees_owner(
         assert isinstance(environment, dict)
         assert argv[0] == str(pythons["app"])
         assert "AGENT_HOME" not in environment
+        assert "AGENT_WORKTREES_HOME" not in environment
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, json.dumps(report).encode(), b"")
 

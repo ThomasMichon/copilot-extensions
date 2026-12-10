@@ -52,20 +52,26 @@ def _application_slot(
     return home, pythons
 
 
+@pytest.mark.no_autotrust
 def test_application_footprint_reads_the_suite_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    home, _ = _application_slot(tmp_path, monkeypatch, repo_trust)
+    home, pythons = _application_slot(tmp_path, monkeypatch, configuration_layers, repo_trust)
     registry = home / ".copilot-extensions" / "registry"
 
     assert repo_trust._default_repos_yaml_root() == registry
     assert tenancy._aw_home() == registry
 
-    # An explicit operator override still wins over the footprint default.
+    # An inherited legacy pin must not split trust from the owner and tenancy:
+    # the application owner ignores it, so every registry reader does too.
     monkeypatch.setenv("AGENT_HOME", str(tmp_path / "override"))
-    assert repo_trust._default_repos_yaml_root() == (
-        tmp_path / "override" / ".agent-worktrees"  # marketplace-isolation: allow registry
+    assert repo_trust._default_repos_yaml_root() == registry
+    assert tenancy._aw_home() == registry
+    prefix, environment, _ = configuration_layers.worktrees_owner_command(
+        home / ".copilot-extensions" / "apps" / "agent-logger",
     )
+    assert prefix and prefix[0] == str(pythons["app"])
+    assert environment is not None and "AGENT_HOME" not in environment
 
 
 # The suite default stubs the owner prefix; this test exercises the real selection.

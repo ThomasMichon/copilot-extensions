@@ -53,7 +53,10 @@ def registry_root(application: Path) -> Path:
 def retained_runtime_sdk(prefix: str | os.PathLike[str] | None = None) -> Path | None:
     """The executing slot's retained runtime resolver, never a borrowed copy."""
     environment = Path(sys.prefix if prefix is None else prefix)
-    slot = environment.parent if environment.name == ".venv" else environment
+    # Only a nested version-slot ``.venv`` keeps the SDK beside it; a legacy
+    # POSIX ``<root>/.venv -> versions/<v>`` link keeps it inside the target.
+    nested = environment.name == ".venv" and environment.parent.parent.name == "versions"
+    slot = environment.parent if nested else environment
     path = slot / ".runtime-bootstrap" / "versioned_runtime.py"
     return path if path.is_file() and not path.is_symlink() else None
 

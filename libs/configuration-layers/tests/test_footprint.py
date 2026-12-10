@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SOURCE))
 from configuration_context.footprint import (  # noqa: E402
@@ -49,6 +51,29 @@ def test_retained_runtime_sdk_requires_the_slot_resolver(tmp_path: Path) -> None
     resolver.parent.mkdir()
     resolver.write_text("")
     assert retained_runtime_sdk(environment) == resolver
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_retained_runtime_sdk_reads_a_legacy_root_venv_in_place(tmp_path: Path, linked: bool) -> None:
+    root = tmp_path / ".agent-index"
+    target = root / "versions/1.0.0"
+    resolver = target / ".runtime-bootstrap/versioned_runtime.py"
+    resolver.parent.mkdir(parents=True)
+    resolver.write_text("")
+    decoy = root / ".runtime-bootstrap/versioned_runtime.py"
+    decoy.parent.mkdir()
+    decoy.write_text("")
+    environment = root / ".venv"
+    expected = environment / ".runtime-bootstrap/versioned_runtime.py"
+    if linked:
+        try:
+            environment.symlink_to(Path("versions/1.0.0"), target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are unavailable")
+    else:
+        expected.parent.mkdir(parents=True)
+        expected.write_text("")
+    assert retained_runtime_sdk(environment) == expected
 
 
 def test_relocated_registry_is_the_same_native_cell(tmp_path: Path) -> None:

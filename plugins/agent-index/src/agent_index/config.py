@@ -596,17 +596,18 @@ def read_corpus_sources() -> list[dict[str, Any]]:
 def _agent_worktrees_home() -> Path:
     """The sibling agent-worktrees registry dir.
 
-    ``~/.agent-worktrees`` on the legacy footprint; ``<suite>/registry`` when
-    this invocation runs from an application slot.
+    ``<suite>/registry`` when this invocation runs from an application slot,
+    where the sibling Worktrees owner ignores inherited registry overrides;
+    otherwise ``$AGENT_WORKTREES_HOME`` or ``~/.agent-worktrees``.
     """
-    env = os.environ.get("AGENT_WORKTREES_HOME")
-    if env:
-        return Path(env).expanduser()
     from configuration_context.footprint import application_root, registry_root
 
     application = application_root("agent-index", origin=__file__)
     if application is not None:
         return registry_root(application)
+    env = os.environ.get("AGENT_WORKTREES_HOME")
+    if env:
+        return Path(env).expanduser()
     _awt = ".agent-worktrees"  # marketplace-isolation: allow registry
     return Path.home() / _awt
 
