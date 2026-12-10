@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from zdd.routing_persistence import windows_replace
+from zdd.routing_persistence import PublicationCommitUncertain, windows_replace
 
 from .watch_storage import StateCommitUncertain
 
@@ -201,7 +201,7 @@ def write_private(
     temporary = Path(name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 _windows_private(temporary, protect=True)
             require_private(temporary)
             json.dump(document, handle, allow_nan=False)
@@ -210,12 +210,17 @@ def write_private(
         if before_publish is not None:
             before_publish()
         if replace:
-            if os.name == "nt":
-                windows_replace(temporary, path)
+            if sys.platform == "win32":
+                try:
+                    windows_replace(temporary, path)
+                except PublicationCommitUncertain as error:
+                    raise StateCommitUncertain(
+                        "watch capability publication durability is uncertain",
+                    ) from error
             else:
                 os.replace(temporary, path)
         else:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 windows_move_no_replace(temporary, path)
             else:
                 os.link(temporary, path)

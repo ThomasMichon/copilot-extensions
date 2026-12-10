@@ -470,6 +470,68 @@ def test_write_private_post_publication_require_private_failure_is_uncertain_com
     assert json.loads(path.read_text()) == {"revision": 2}
 
 
+def test_windows_replace_post_flush_uncertain_commit_translates_for_register_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zdd.routing_persistence import PublicationCommitUncertain
+
+    from agent_pull_requests.watch_storage import StateCommitUncertain
+
+    # Direct write_private translation on simulated Windows ReplaceFileW + post-flush failure.
+    direct = tmp_path / "direct.json"
+    write_private(direct, {"revision": 1})
+
+    def simulated_replace_flush_failure(source: Path, target: Path) -> None:
+        os.replace(source, target)
+        raise PublicationCommitUncertain("routing replacement visible but durability unconfirmed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "platform", "win32")
+        patched.setattr(watch_private, "_windows_private", lambda *_a, **_k: None)
+        patched.setattr(watch_private, "windows_replace", simulated_replace_flush_failure)
+        with pytest.raises(StateCommitUncertain, match="durability is uncertain"):
+            write_private(direct, {"revision": 2})
+    assert json.loads(direct.read_text()) == {"revision": 2}
+
+    # End-to-end active WatchWriter register and unregister report ambiguous outcomes.
+    paths = watch_state_paths(tmp_path)
+    _commit_active_root(tmp_path, monkeypatch, legacy_doc=[])
+    real_write = watch_transition_active.write_private
+
+    def uncertain_publish(path: Path, doc: Document, **kwargs: Any) -> None:
+        real_write(path, doc, **kwargs)
+        if path == paths.isolated_subscriptions:
+            raise PublicationCommitUncertain("post-replace flush failed")
+
+    first = _writer(tmp_path)
+    try:
+        first.adopt_active_state_transition(timeout=3)
+        first.activate(timeout=3)
+        with monkeypatch.context() as patched:
+            patched.setattr(watch_transition_active, "write_private", uncertain_publish)
+            reply = first.compute("register", _registration("flush-ambiguous"))
+        assert reply["ambiguous_registration"] is True
+        assert not first.read_ready and not first.daemon.effects_enabled
+        subs = json.loads(paths.isolated_subscriptions.read_bytes())["stateByVersion"]["1"]
+        assert subs["subscriptions"][0]["subscriber_id"] == "flush-ambiguous"
+    finally:
+        first.close(timeout=3)
+
+    second = _writer(tmp_path)
+    try:
+        second.adopt_active_state_transition(timeout=3)
+        second.activate(timeout=3)
+        with monkeypatch.context() as patched:
+            patched.setattr(watch_transition_active, "write_private", uncertain_publish)
+            cancel = second.compute("unregister", _registration("flush-ambiguous"))
+        assert cancel["ambiguous_cancellation"] is True
+        assert not second.read_ready and not second.daemon.effects_enabled
+        subs = json.loads(paths.isolated_subscriptions.read_bytes())["stateByVersion"]["1"]
+        assert subs["subscriptions"] == []
+    finally:
+        second.close(timeout=3)
+
+
 def test_active_post_publication_require_private_failure_reports_ambiguous_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

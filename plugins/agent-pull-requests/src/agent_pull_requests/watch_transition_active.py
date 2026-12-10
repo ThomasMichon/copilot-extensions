@@ -20,6 +20,7 @@ from typing import Any, cast
 
 from single_instance_lease import SingleInstance
 from zdd.cutover_lock import CutoverLock
+from zdd.routing_persistence import PublicationCommitUncertain
 
 from .watch_installation import WatchInstallation
 from .watch_private import (
@@ -372,6 +373,9 @@ def write_active_subscriptions(
         except StateCommitUncertain:
             authority.invalidate()
             raise
+        except PublicationCommitUncertain as exc:
+            authority.invalidate()
+            raise StateCommitUncertain(str(exc)) from exc
         except (OSError, ValueError) as exc:
             authority.invalidate()
             raise StateWriteRefused(str(exc)) from None
