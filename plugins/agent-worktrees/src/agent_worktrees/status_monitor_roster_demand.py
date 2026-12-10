@@ -122,7 +122,10 @@ class RosterPublishCadence:
                 self._published_at.pop(stale, None)
             for stale in [p for p in self._attempted_at if p not in keep]:
                 self._attempted_at.pop(stale, None)
-            self._observed_projects &= keep
+            # Repopulated during this sweep by active publish_active() checks so
+            # projects that lose all mux sessions and external demand stop
+            # constraining wait_seconds().
+            self._observed_projects.clear()
             if woke_early and not (changed or pending_refreshes):
                 selected = external | changed | pending_refreshes
             else:

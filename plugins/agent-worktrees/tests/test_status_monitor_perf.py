@@ -581,6 +581,26 @@ def test_roster_publish_cadence_paces_failing_project_without_dragging_healthy_p
     assert cadence.wait(threading.Event(), external, interval=30.0, wait_fn=lambda _e, _s: False) is False
     assert cadence.select_projects(external, set(), set(), interval=30.0) == {"broken"}
 
+    # A previously observed project that loses all mux sessions and external demand
+    # must not pin wait_seconds() to 0.1s once its old timestamp becomes overdue.
+    clock[0] = 200.0
+    assert cadence.select_projects({"healthy"}, set(), set(), interval=30.0) == {"healthy"}
+    with cfg.project_scope("healthy"):
+        assert cadence.publish_active(lambda: 1) == 1
+    with cfg.project_scope("tmux-only"):
+        assert cadence.publish_active(lambda: 1) == 1
+    # Next sweep: tmux-only has lost its last session and is neither in external
+    # nor visited by publish_active(). Advance past its old 200+30 due time.
+    clock[0] = 240.0
+    assert cadence.select_projects({"healthy"}, set(), set(), interval=30.0) == {"healthy"}
+    with cfg.project_scope("healthy"):
+        assert cadence.publish_active(lambda: 1) == 1
+    assert cadence.wait_seconds({"healthy"}, interval=30.0) == pytest.approx(30.0)
+    # Next sweep prunes tmux-only's stale timestamps completely.
+    cadence.select_projects({"healthy"}, set(), set(), interval=30.0)
+    assert "tmux-only" not in cadence._published_at
+    assert "tmux-only" not in cadence._attempted_at
+
 
 def test_monitor_sweep_with_two_live_tmux_projects_skips_fresh_sibling_publisher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
