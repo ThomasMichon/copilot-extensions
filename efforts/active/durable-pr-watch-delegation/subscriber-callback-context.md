@@ -21,7 +21,8 @@ ordinary legacy `watch-subscriptions.json` writers); the strict subscribe CLI
 selector `--notify-context caller|legacy` is implemented (#16027, defaulting to
 `legacy` until provider support is published separately from flipping the CLI
 default to `caller`); ordinary standalone and governed startup integration for
-committed active isolated roots is implemented; native Windows/POSIX-boot
+committed active isolated roots is implemented (#16030), and the L7 source
+bundle has been promoted to `main` (#16064); native Windows/POSIX-boot
 qualification and caller-default cutover remain open.
 **Scope:** P5947-3/4, V5947-3/4 and G5947-3/4. This does not complete those
 items, expiry acceptance, M1, or the parent effort.
