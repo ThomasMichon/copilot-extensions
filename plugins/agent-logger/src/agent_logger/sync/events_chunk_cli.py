@@ -168,6 +168,17 @@ def run_chunk_command(cfg: Config, args: argparse.Namespace) -> int:
     if args.restore is not None:
         return _run_restore(cfg, args)
 
+    if cfg.sync_protection.essential_only:
+        msg = (
+            "session-sync chunk-events: refused while sync.session_files=essential "
+            "(essential publication excludes linked events.<n>.jsonl predecessor segments)"
+        )
+        if args.json:
+            print(json.dumps({"error": msg, "chunked": 0}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
     session_state = cfg.sync_source / sessions.SESSION_STATE_SUBDIR
     threshold = int(args.threshold_mb * 1024 * 1024)
     max_chunk = int(args.max_chunk_mb * 1024 * 1024)

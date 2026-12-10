@@ -69,6 +69,9 @@ def _sample_history(sid: str, *, filler_count: int = 12) -> tuple[list[bytes], s
         _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
         _ev("session.model_change", {"newModel": "gpt-test", "source": "sdk"}),
         _ev("session.mode_changed", {"newMode": "agent"}),
+        _ev("session.response_limits_changed", {"responseLimits": {"maxOutputTokens": 4096}}),
+        _ev("session.todos_changed", {"todos": [{"id": "t1", "status": "open"}]}),
+        _ev("session.memory_changed", {"summary": "remembered state"}),
         _ev("system.message", {"role": "system", "content": "sys-v1"}),
         _ev("instruction.update", {"name": "sandbox-guidance", "content": "rules-v1"}),
         _ev("skill.invoked", {"name": "demo-skill", "content": skill_body}),
@@ -189,9 +192,15 @@ def test_chunk_session_splits_verifies_backup_and_preserves_history(tmp_path: Pa
     asset_def_idx = next(i for i, ev in enumerate(head_lines) if ev["type"] == "session.binary_asset")
     clear_idx = next(i for i, ev in enumerate(head_lines) if ev["type"] == "session.context_cleared")
     assert asset_def_idx < clear_idx
-    # Latest system.message and instruction.update retained (not stale v1)
+    # Latest system.message and pre-boundary state snapshots retained
     sys_msgs = [ev["data"]["content"] for ev in head_lines[1:] if ev["type"] == "system.message"]
     assert sys_msgs == ["sys-v2"]
+    for required_state in (
+        "session.response_limits_changed",
+        "session.todos_changed",
+        "session.memory_changed",
+    ):
+        assert required_state in head_types
 
     # 4. Verify 100% conservation via agent_logger.journal_chain and read_transcript_progress
     reconstructed = "".join(journal_chain.iter_session_history(sdir)).encode("utf-8")
@@ -885,3 +894,62 @@ def test_failed_head_rename_cleans_moved_segments_and_manifest_mismatch_rejected
     assert bad_restore.status == "failed"
     assert "does not match manifest head_previous_file" in bad_restore.reason
     assert sorted(p.name for p in sdir.glob("events.*.jsonl")) == segs_before
+
+
+def test_cli_refuses_essential_sync_and_default_sync_preserves_chunked_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent_logger.sync.targets.filesystem import LocalTarget
+
+    copilot_dir = tmp_path / "copilot"
+    state = copilot_dir / "session-state"
+    home = tmp_path / "logger-home"
+    home.mkdir()
+    sync_dest = tmp_path / "sync-dest"
+    sid = "sess-sync-roundtrip"
+    raw_lines, _ = _sample_history(sid, filler_count=10)
+    original_bytes = b"".join(raw_lines)
+    sdir = _make_session(state, sid, raw_lines)
+
+    # 1. sync.session_files=essential must refuse chunk-events without mutating session
+    essential_cfg = Config(
+        data={"sync": {"source": str(copilot_dir), "session_files": "essential"}},
+        home=home,
+    )
+    monkeypatch.setattr(engine, "load_config", lambda **_kw: essential_cfg)
+    rc = engine.main(
+        ["chunk-events", "--apply", "--threshold-mb", "0.001", "--max-chunk-mb", "0.002", "--json"]
+    )
+    assert rc == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert "essential" in err_payload["error"]
+    assert (sdir / "events.jsonl").read_bytes() == original_bytes
+
+    # 2. Normal sync (session_files=all): chunk -> push -> iter_session_history preserves 100%
+    normal_cfg = Config(
+        data={"sync": {"source": str(copilot_dir), "target": "local", "local_path": str(sync_dest)}},
+        home=home,
+    )
+    monkeypatch.setattr(engine, "load_config", lambda **_kw: normal_cfg)
+    rc_ok = engine.main(
+        [
+            "chunk-events",
+            "--apply",
+            "--threshold-mb",
+            "0.001",
+            "--max-chunk-mb",
+            "0.002",
+            "--min-idle-seconds",
+            "60",
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    _ = capsys.readouterr()
+
+    target = LocalTarget({"path": str(sync_dest)})
+    push_res = target.push(copilot_dir, "test-machine")
+    assert push_res.ok
+    synced_session = sync_dest / "test-machine" / "session-state" / sid
+    reconstructed = "".join(journal_chain.iter_session_history(synced_session)).encode("utf-8")
+    assert reconstructed == original_bytes
