@@ -182,7 +182,11 @@ def _run_agent_worktrees_raw(
     if cwd is not None:
         kwargs["cwd"] = str(cwd)
         kwargs["env"] = _claimant_subprocess_env()
-    return subprocess.run([*_agent_worktrees_prefix(), *argv], **kwargs)
+    try:
+        prefix = _agent_worktrees_prefix()
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return subprocess.run([*prefix, *argv], **kwargs)
 
 
 def _resolve_claimant_worktree_id(*, claimant_dir: Path | None = None) -> str | None:

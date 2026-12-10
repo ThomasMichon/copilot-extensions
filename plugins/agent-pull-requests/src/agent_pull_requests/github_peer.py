@@ -87,11 +87,12 @@ def has_require_account_descriptor(slot: Path) -> bool:
 
 
 def _venv_slot_for_command(command: Path) -> tuple[Path, Path] | None:
-    """Return ``(slot, python)`` if *command* lives inside a venv bin/Scripts directory."""
-    if command.parent.name not in ("bin", "Scripts"):
-        return None
-    slot = command.parent.parent
+    """Return ``(slot, python)`` if *command* (following symlinks) lives in a venv."""
     try:
+        resolved = command.resolve(strict=True)
+        if resolved.parent.name not in ("bin", "Scripts"):
+            return None
+        slot = resolved.parent.parent
         if slot.is_symlink() or not (slot / "pyvenv.cfg").is_file():
             return None
         scripts_dir = slot / ("Scripts" if os.name == "nt" else "bin")

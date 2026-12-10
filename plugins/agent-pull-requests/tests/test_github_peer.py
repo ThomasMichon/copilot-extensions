@@ -499,3 +499,59 @@ def test_governed_claim_resolution_uses_same_cell_prefix_not_path(
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert cli._resolve_claimant_worktree_id() == "wt-governed"
     assert seen == [["same-cell-peer", "get", "worktree-id"]]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_standalone_symlink_entrypoint_resolves_its_own_venv_over_legacy_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command, slot_python = _make_venv_slot(tmp_path / "path-venv")
+    link_dir = tmp_path / "local-bin"
+    link_dir.mkdir()
+    entrypoint = link_dir / "agent-worktrees"
+    entrypoint.symlink_to(command)
+
+    # Plant an unrelated legacy ~/.agent-worktrees slot to prove the symlinked
+    # PATH venv wins rather than falling back to the legacy root.
+    home = tmp_path / "home"
+    aw_root = home / ".agent-worktrees"
+    _make_venv_slot(aw_root / "versions" / "9.9.9")
+    (aw_root / "current-version").write_text("9.9.9\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_HOME", str(home))
+
+    prefix = github_peer.resolve_strict_github_prefix(
+        invocation=None, command_resolver=lambda: str(entrypoint),
+    )
+    assert prefix == [str(slot_python), "-I", "-B", "-X", "utf8", "-m", "agent_worktrees"]
+
+
+def test_claim_journal_degrades_governed_prefix_value_error_to_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "_resolve_claimant_worktree_id", lambda: "caller-wt-1")
+    monkeypatch.setattr(
+        cli,
+        "_agent_worktrees_prefix",
+        lambda: (_ for _ in ()).throw(ValueError("watch running slot lacks snapshot identity")),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_github_create",
+        lambda repo, head, base, title, body, draft: {
+            "repo": repo, "number": 61, "title": title,
+            "url": f"https://github.com/{repo}/pull/61",
+            "head": head, "base": base, "isDraft": draft,
+        },
+    )
+
+    rc = cli.main([
+        "create", "--repo", "octo/example", "--head", "feature/b",
+        "--title", "Add B", "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["number"] == 61
+    assert payload["url"] == "https://github.com/octo/example/pull/61"
+    assert payload["claimed_by"] is None
+    assert "snapshot identity" in payload["claim_warning"]
+
