@@ -335,14 +335,22 @@ def test_same_scope_upstream_cache_observes_loose_override_and_competing_ref(
     _pack_upstream(common, _BASE)
     assert _classify(worktree, tier=memo.HOT).state is WorktreeState.WIP
 
-    # 1. Packed-only upstream gains a loose override inside the same display_scope.
+    # 1. Consecutive packed-refs replacements within one scope invalidate every time.
     with memo.display_scope({_ID: memo.HOT}):
         assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
+        for idx, oid in enumerate((_MOVED, _BLOB, _BASE), start=1):
+            packed_tmp = common / f"packed-refs.new.{idx}"
+            packed_tmp.write_text(f"{oid} refs/remotes/origin/main\n", encoding="utf-8")
+            packed_tmp.replace(common / "packed-refs")
+            assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
+            assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
+
+        # 2. Packed-only upstream gains a loose override inside the same display_scope.
         _ref(common, "refs/remotes/origin/main", _MOVED)
         assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
         assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
 
-        # 2. Competing ref makes origin/main ambiguous inside the same display_scope.
+        # 3. Competing ref makes origin/main ambiguous inside the same display_scope.
         _ref(common, "refs/heads/origin/main", _BLOB)
         assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
 

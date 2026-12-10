@@ -295,7 +295,10 @@ def test_charter_path_skips_resolve_for_absent_sidecar_but_blocks_symlink_escape
 
     # Existing symlink escaping tracking_dir must still be rejected.
     escape_link = tracking_dir / "wt-escape.charter"
-    escape_link.symlink_to(outside)
+    try:
+        escape_link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
     with pytest.raises(ValueError, match="escaped"):
         charter_metadata.charter_path(tracking_dir, "wt-escape")
 

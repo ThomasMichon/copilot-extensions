@@ -120,8 +120,8 @@ class _PackedReads:
         self._lock = threading.Lock()
         self._reads: dict[str, tuple[tuple[int, ...], dict[str, str], bool]] = {}
         self._upstream: dict[
-            tuple[str, int, str],
-            tuple[tuple[str, str] | None, tuple[tuple[int, ...] | None, ...]],
+            tuple[str, str],
+            tuple[dict[str, str], tuple[str, str] | None, tuple[tuple[int, ...] | None, ...]],
         ] = {}
         self._common_settings: dict[str, tuple[Any, ...]] = {}
         self._closed = False
@@ -165,18 +165,18 @@ class _PackedReads:
             return None
         if not name.startswith("refs/") and (git_dir / name).exists():
             return None
-        cache_key = (os.path.normcase(os.path.normpath(common)), id(packed), name)
+        cache_key = (os.path.normcase(os.path.normpath(common)), name)
         before = tuple(_file_identity(common / rule.format(name)) for rule in _refs._RULES)
         with self._lock:
             cached = None if self._closed else self._upstream.get(cache_key)
-        if cached is not None and cached[1] == before:
-            return cached[0]
+        if cached is not None and cached[0] is packed and cached[2] == before:
+            return cached[1]
         resolved = _refs._resolve(name, git_dir, common, packed)
         after = tuple(_file_identity(common / rule.format(name)) for rule in _refs._RULES)
         if after == before:
             with self._lock:
                 if not self._closed:
-                    self._upstream[cache_key] = (resolved, before)
+                    self._upstream[cache_key] = (packed, resolved, before)
         return resolved
 
     def shared_settings(self, git_dir: Path, common: Path) -> tuple[Any, ...] | None:
