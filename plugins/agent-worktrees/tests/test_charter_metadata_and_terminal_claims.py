@@ -314,3 +314,54 @@ def test_persist_observation_preserves_claim_when_open_pr_content_contained(
     final_rec = tracking.load_record(rec.yaml_path)
     assert final_rec.prs[0].provider_confirmed_terminal is True
     assert final_rec.resources[0].state == obligations.RELEASED
+
+
+def test_cross_provider_colliding_pr_numbers_do_not_release_other_host_claim(
+    tmp_path: Path,
+) -> None:
+    rec = _make_record(tmp_path, "wt-cross-host")
+    rec.prs = [
+        tracking.PRRecord(
+            number=101,
+            url="https://gitea.example/org/repo/pulls/101",
+            branch="pr/gitea-closed",
+            repo="org/repo",
+            provider="gitea",
+            state="closed",
+        ),
+        tracking.PRRecord(
+            number=101,
+            url="https://github.com/org/repo/pull/101",
+            branch="pr/github-open",
+            repo="org/repo",
+            provider="github",
+            state="open",
+        ),
+    ]
+    rec.resources = [
+        tracking_claims.ResourceClaim(
+            kind="pr",
+            ref="https://gitea.example/org/repo/pulls/101",
+            created_at="2026-01-01T00:00:00",
+            state="active",
+        ),
+        tracking_claims.ResourceClaim(
+            kind="pr",
+            ref="org/repo#101",
+            created_at="2026-01-01T00:00:00",
+            state="active",
+        ),
+        tracking_claims.ResourceClaim(
+            kind="pr",
+            ref="#101",
+            created_at="2026-01-01T00:00:00",
+            state="active",
+        ),
+    ]
+
+    released = terminal_claim_reconcile.release_cached_terminal_pr_claims(rec)
+    assert released == ["https://gitea.example/org/repo/pulls/101"]
+    states = {c.ref: c.state for c in rec.resources}
+    assert states["https://gitea.example/org/repo/pulls/101"] == obligations.RELEASED
+    assert states["org/repo#101"] == obligations.ACTIVE
+    assert states["#101"] == obligations.ACTIVE

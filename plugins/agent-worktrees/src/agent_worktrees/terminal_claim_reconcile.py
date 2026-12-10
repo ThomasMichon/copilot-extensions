@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 from . import obligations, tracking, tracking_claims
 
-
-_CONFIRMED_TERMINAL_PR_STATES = frozenset({"merged", "closed"})
+_GITHUB_PULL_URL_RE = re.compile(
+    r"^https?://github\.com/([^/]+/[^/]+)/pull/(\d+)$", re.IGNORECASE
+)
 
 
 def _terminal_pr_identities(record: tracking.WorktreeRecord) -> set[str]:
@@ -14,6 +17,9 @@ def _terminal_pr_identities(record: tracking.WorktreeRecord) -> set[str]:
     ``closed`` is only ever set from a provider observation; ``merged`` requires
     explicit ``provider_confirmed_terminal=True`` so legacy or content-contained
     records (whose PR may still be open on the provider) keep their live claim.
+    Provider-free ``owner/repo#number`` shorthand is derived only from an exact
+    ``github.com`` pull URL so a closed PR on another host (e.g. Gitea) can
+    never release an unrelated open GitHub PR claim sharing the same number.
     """
     identities: set[str] = set()
     for pr in record.prs:
@@ -24,13 +30,14 @@ def _terminal_pr_identities(record: tracking.WorktreeRecord) -> set[str]:
             pass
         else:
             continue
-        if pr.url:
-            identities.add(pr.url.strip().rstrip("/").lower())
-        if pr.repo and pr.number:
-            identities.add(f"{pr.repo.strip()}#{pr.number}".lower())
-            identities.add(f"pr:{pr.repo.strip()}#{pr.number}".lower())
-        elif pr.number:
-            identities.add(f"#{pr.number}")
+        url_norm = pr.url.strip().rstrip("/").lower() if pr.url else ""
+        if url_norm:
+            identities.add(url_norm)
+            gh_match = _GITHUB_PULL_URL_RE.match(url_norm)
+            if gh_match is not None:
+                slug = f"{gh_match.group(1)}#{gh_match.group(2)}".lower()
+                identities.add(slug)
+                identities.add(f"pr:{slug}")
     return identities
 
 

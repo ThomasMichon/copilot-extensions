@@ -49,7 +49,7 @@ The ``agent-worktrees`` prefix is stripped for SSH compatibility
 from __future__ import annotations
 
 import sys as sys
-from . import charter_metadata, pr_author_commands, terminal_launch as _terminal_launch
+from . import pr_author_commands, terminal_launch as _terminal_launch
 
 if __name__ == "__main__":
     _terminal_launch.exit_for_query()
@@ -120,7 +120,7 @@ from . import (
     reclaim,
     sessions,
     sessions_pane_retire,  # noqa: F401 -- compatibility re-export (handoff_cutover.py tests patch m.sessions_pane_retire)
-    terminal_identity, tracking, tracking_lifecycle,
+    charter_metadata, terminal_identity, tracking, tracking_lifecycle,
 )
 procs = _procs_module
 
