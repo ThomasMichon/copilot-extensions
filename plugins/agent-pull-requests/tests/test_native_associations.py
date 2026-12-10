@@ -867,8 +867,20 @@ def test_associations_preserves_resource_claim_fields_and_fails_closed_for_produ
                         {
                             "kind": "pr",
                             "ref": "https://example.org/org/repo/pulls/5",
-                            "state": "active",
+                            "state": "released",
                             "producer": {"version": 1, "phase": "closed"},
+                        },
+                        {
+                            "kind": "pr",
+                            "ref": "https://example.org/org/repo/pulls/6",
+                            "state": "released",
+                            "producer": {"version": 1, "phase": []},
+                        },
+                        {
+                            "kind": "pr",
+                            "ref": "https://example.org/org/repo/pulls/7",
+                            "state": "released",
+                            "producer": {"version": 1, "phase": {}},
                         },
                     ],
                 )),
@@ -883,7 +895,7 @@ def test_associations_preserves_resource_claim_fields_and_fails_closed_for_produ
     ]) == 0
     payload = json.loads(capsys.readouterr().out)
     claims = payload["pr_claims"]
-    assert len(claims) == 5
+    assert len(claims) == 7
 
     assert claims[0]["held"] is True
     assert claims[0]["created_at"] == "2026-12-10T18:00:00+00:00"
@@ -900,6 +912,13 @@ def test_associations_preserves_resource_claim_fields_and_fails_closed_for_produ
     assert claims[3]["held"] is True
     assert claims[3]["producer"] == {"error": "invalid-producer-metadata"}
 
-    assert claims[4]["held"] is False
+    # Terminal producer receipt without verified subject binding / authoritative settlement stays held.
+    assert claims[4]["held"] is True
     assert claims[4]["producer"] == {"version": 1, "phase": "closed"}
+
+    # Non-string / unhashable phase values must not raise TypeError and remain held.
+    assert claims[5]["held"] is True
+    assert claims[5]["producer"] == {"version": 1, "phase": []}
+    assert claims[6]["held"] is True
+    assert claims[6]["producer"] == {"version": 1, "phase": {}}
 

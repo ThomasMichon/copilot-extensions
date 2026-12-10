@@ -24,7 +24,6 @@ WORKTREES_ASSOCIATIONS_SCHEMA = "agent-worktrees.pr-associations"
 SNAPSHOT_SCHEMA = "agent-worktrees.pr-snapshot"
 MAX_BUNDLE_BYTES = 1_048_576
 _LIVE_CLAIM_STATES = frozenset({"", "active", "at-rest"})
-_SETTLED_PRODUCER_PHASES = frozenset({"closed", "transferred", "retained", "delivered"})
 _CLAIM_STRING_FIELDS = (
     "note", "created_at", "claimed_at", "settled_at", "claim_nonce", "handoff_bundle",
 )
@@ -131,16 +130,10 @@ def _extract_pr_claims(bundle: dict[str, Any]) -> tuple[bool, list[dict[str, Any
         opaque = bool(item.get("metadata_opaque"))
         has_producer = "producer" in item
         producer = item.get("producer")
-        if opaque:
-            held = True
-        elif has_producer:
-            held = not (
-                isinstance(producer, dict)
-                and not producer.get("error")
-                and producer.get("phase") in _SETTLED_PRODUCER_PHASES
-            )
-        else:
-            held = state in _LIVE_CLAIM_STATES
+        # Worktrees' facts.claims projects raw wire_metadata without authoritative
+        # producer settlement or subject-binding (claim_ref(producer) == claim.ref);
+        # fail closed rather than trusting generic state or unverified producer phase.
+        held = True if (opaque or has_producer) else (state in _LIVE_CLAIM_STATES)
         entry: dict[str, Any] = {
             "kind": "pr",
             "ref": ref,
