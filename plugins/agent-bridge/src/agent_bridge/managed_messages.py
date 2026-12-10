@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import json
 import sqlite3
@@ -34,7 +35,13 @@ def _receipt(row: sqlite3.Row, *, duplicate: bool) -> dict[str, Any]:
     }
 
 
-def accept(db: Database, session_id: str, message: ManagedMessage) -> dict[str, Any]:
+def accept(
+    db: Database,
+    session_id: str,
+    message: ManagedMessage,
+    *,
+    reject_new: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Commit the input and its original-key receipt before inspecting a carrier."""
     digest = hashlib.sha256(json.dumps(
         message.model_dump(exclude={"idempotency_key"}),
@@ -49,6 +56,8 @@ def accept(db: Database, session_id: str, message: ManagedMessage) -> dict[str, 
             if saved["request_digest"] != digest:
                 raise ValueError("managed_message_key_conflict")
             return _receipt(saved, duplicate=True)
+        if reject_new is not None and reject_new():
+            raise ValueError("session_teardown_active")
         target = conn.execute(
             "SELECT acp_session_id FROM sessions WHERE id=? AND status!='ended'", (session_id,),
         ).fetchone()

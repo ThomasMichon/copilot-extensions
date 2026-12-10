@@ -234,6 +234,11 @@ def _restore_entry(target: Path, entry: dict[str, Any]) -> str:
         current: str | None = copying.sha256(target)
     except FileNotFoundError:
         return "absent"
+    if entry.get("removeOnRestore"):
+        if current != entry["forwarded"]:
+            return "changed-since-forwarded"
+        target.unlink(missing_ok=True)
+        return "removed"
     if current == entry["original"]:
         return "original"
     if current != entry["forwarded"]:
@@ -243,6 +248,8 @@ def _restore_entry(target: Path, entry: dict[str, Any]) -> str:
     if hashlib.sha256(original).hexdigest() != entry["original"]:
         return "backup-changed"
     _replace(target, original)
+    if os.name != "nt" and isinstance(entry.get("mode"), int):
+        target.chmod(entry["mode"] & 0o777)
     return "restored"
 
 

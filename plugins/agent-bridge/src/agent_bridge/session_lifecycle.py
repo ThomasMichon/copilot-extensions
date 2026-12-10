@@ -701,7 +701,14 @@ class _SessionLifecycleMixin:
             else:
                 await self._end_session_owned(session_id, force=force)
 
-    async def _end_session_owned(self, session_id: str, *, force: bool = False) -> None:
+    async def _end_session_owned(
+        self,
+        session_id: str,
+        *,
+        force: bool = False,
+        preserve_workspace: bool = False,
+        exact: bool = False,
+    ) -> None:
         """End a session -- shut down client and clean up all state.
 
         Removes the session for a **local**-boundary session unconditionally
@@ -753,9 +760,18 @@ class _SessionLifecycleMixin:
         async with fence, end_lock_scope(session):
             if self._sessions.get(session_id) is not session:
                 raise KeyError(f"Session {session_id} not found")
-            await self._end_session_launch_locked(session, fence)
+            await self._end_session_launch_locked(
+                session, fence, preserve_workspace=preserve_workspace, exact=exact,
+            )
 
-    async def _end_session_launch_locked(self, session: Session, fence: teardown_fence) -> None:
+    async def _end_session_launch_locked(
+        self,
+        session: Session,
+        fence: teardown_fence,
+        *,
+        preserve_workspace: bool = False,
+        exact: bool = False,
+    ) -> None:
         """:meth:`_end_session_owned`'s teardown, under the session launch lock.
 
         ``fence`` is committed (dropping unsent prompts) only once no refusal
@@ -809,7 +825,7 @@ class _SessionLifecycleMixin:
         # another bridge indexes meanwhile is never adopted (or reaped) here.
         rec = self._host_index.get(session_id) if self._host_index is not None else None
         fence.commit()
-        await self._quiesce_session(session)
+        await self._quiesce_session(session, preserve_workspace=preserve_workspace)
         # Ending a session always retires its credential-relay supervisors,
         # even when no Session Host record remains (e.g. a failed session):
         # left running, they reconnect via ``gh codespace ssh`` and re-wake a
@@ -928,6 +944,13 @@ class _SessionLifecycleMixin:
                 cancellation = exc
 
         def commit_ended() -> None:
+            if exact:
+                self._db.delete_session(session_id, release_ownership=True)
+                publish(session, status=SessionStatus.ENDED)
+                with contextlib.suppress(Exception):
+                    self._release_codespace_lock(session_id)
+                self._sessions.pop(session_id, None)
+                return
             publish(session, status=SessionStatus.ENDED)
             # Same-machine mirror of the container lock release above (claim-
             # consistency sweep, agent-bridge-cli-mode-sessions Phase 4

@@ -54,6 +54,25 @@ class SessionStopClientMixin(_Base):
 
         return stop(self, session_id, native_session_id, request_timeout=request_timeout)
 
+    def end_managed_exact(
+        self,
+        session_id: str,
+        native_session_id: str,
+        *,
+        if_idle: bool = False,
+        request_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """End only the selected local managed native conversation, without fallback."""
+        from .client_managed_exact_end import end
+
+        return end(
+            self,
+            session_id,
+            native_session_id,
+            if_idle=if_idle,
+            request_timeout=request_timeout,
+        )
+
     def list_pending_queue(self, session_id: str) -> list[dict[str, Any]]:
         """GET /api/v1/sessions/{id}/queue -- the durable pending prompts, FIFO."""
         return list((self._request("GET", f"/api/v1/sessions/{session_id}/queue") or {}).get("pending") or [])

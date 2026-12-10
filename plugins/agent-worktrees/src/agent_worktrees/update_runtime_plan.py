@@ -354,6 +354,16 @@ def plan_registered(
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
+    if (
+        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and name in {"agent-ssh", "agent-ssh-service"}
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
+        return dataclasses.replace(
+            step,
+            status="SKIPPED (protected carrier stays on legacy footprint)",
+            eligible=False,
+        )
     try:
         dver = _deployed_version(step)
     except (OSError, ValueError) as error:
@@ -364,6 +374,14 @@ def plan_registered(
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
+    if (
+        check_footprint
+        and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
+        return dataclasses.replace(
+            step, status="application footprint requires prepared application packet (run worktree-manager update)",
+        )
     context = environment.get("COPILOT_EXTENSIONS_CONTEXT")
     if context is not None:
         if force:
@@ -461,6 +479,16 @@ def plan_module(
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
+    if (
+        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and name in {"agent-ssh", "agent-ssh-service"}
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
+        return dataclasses.replace(
+            step,
+            status="SKIPPED (protected carrier stays on legacy footprint)",
+            eligible=False,
+        )
     try:
         dver = _deployed_version(step)
     except (OSError, ValueError) as error:
@@ -470,6 +498,14 @@ def plan_module(
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
+    if (
+        check_footprint
+        and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
+        return dataclasses.replace(
+            step, status="application footprint requires prepared application packet (run worktree-manager update)",
+        )
     # Modules historically use install/update even in a selected cell. Never
     # replace that contract with the registered-runtime init/cell-provision path.
     prefix = _shell_prefix(
@@ -620,6 +656,14 @@ def plan_engine(
         raise ValueError("Unsupported native engine installation action")
     if source is not None and source.application is not None:
         return _application_step(step, force=force or action == "repair")
+    if (
+        check_footprint
+        and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
+        return dataclasses.replace(
+            step, status="application footprint requires prepared application packet (run worktree-manager update)",
+        )
     prefix = _shell_prefix(
         plugin_dir, platform_name,
         prepared=source is not None and source.install_source is not None,

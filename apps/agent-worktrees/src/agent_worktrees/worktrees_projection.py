@@ -839,6 +839,14 @@ class WorktreesProjection:
             publication = None if self._closed else self._projects.get(project)
         return None if publication is None or publication.index is None else publication.revision
 
+    def published_ids(self, project: str) -> frozenset[str]:
+        project = _identity(project, name="project")
+        with self._publication_lock:
+            publication = None if self._closed else self._projects.get(project)
+        if publication is None or publication.index is None:
+            raise ProjectionUnavailable("resident current roster is not published")
+        return frozenset(publication.rows)
+
     def read_ids(
         self, project: str, ids: Iterable[str], *, contract_version: int = 2,
         include_charter: bool = False,

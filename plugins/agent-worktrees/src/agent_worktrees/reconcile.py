@@ -45,8 +45,8 @@ re-invoke for a second pass (payload, then runtime).
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import platform
 import re
@@ -74,14 +74,12 @@ from .installer_capabilities import posix_zero_downtime_flag_supported
 from .installation_probe import (
     run_context_resolution, run_installation_probe, strict_json_object as _strict_json_object,
 )
-from .reconcile_deployment import execution_diagnostic, publication_diagnostic
-from .update_gate import runtime_allowed as runtime_allowed
-
+from .reconcile_application_footprint import is_application_footprint_managed
 from .reconcile_deployment import (
-    HOOK_SHIM_FILES,
-    hook_shims_drifted as _deployed_hook_shims_drifted,
-    run_plan_step as _run_plan_step,
+    HOOK_SHIM_FILES, execution_diagnostic, publication_diagnostic,
+    hook_shims_drifted as _deployed_hook_shims_drifted, run_plan_step as _run_plan_step,
 )
+from .update_gate import runtime_allowed as runtime_allowed
 
 MARKETPLACE = "copilot-extensions"
 _CORE_SOURCE_FIELDS = (
@@ -443,6 +441,18 @@ def installation_cell_eligibility(
 # --------------------------------------------------------------------------
 # Deployed runtime version (local, no network)
 # --------------------------------------------------------------------------
+
+def install_footprint(home: Path | None = None) -> str:
+    from .reconcile_application_footprint import install_footprint as _impl
+
+    return _impl(home or _home())
+
+
+def application_runtime_dir(name: str, home: Path | None = None) -> Path:
+    from .reconcile_application_footprint import application_runtime_dir as _impl
+
+    return _impl(name, home or _home())
+
 
 def runtime_dir(name: str, home: Path | None = None) -> Path:
     """Conventional runtime root for a plugin (``~/.<plugin-name>``)."""
@@ -1001,6 +1011,12 @@ def resolve_runtime_installation(
         if plugin_name.startswith("agent-")
         else None
     )
+    if explicit is None and is_application_footprint_managed(plugin_name, _home() if home is None else home):
+        return RuntimeInstallationResolution(
+            runtime_root=application_runtime_dir(plugin_name, home), context=None,
+            actual_mode="application", desired_mode="application", status="ready",
+            reason="install-footprint-new",
+        )
     eligibility = installation_cell_eligibility(plugin_name, plugin_dir)
     if eligibility is False:
         if explicit is not None and explicit[1].startswith("agent-"):
@@ -1852,6 +1868,12 @@ def build_plan(
                 )
                 if diagnostic is not None:
                     diagnostics.append(diagnostic)
+                    continue
+                from .reconcile_application_footprint import application_footprint_runtime_diagnostic
+
+                app_diag = application_footprint_runtime_diagnostic(name, runtime_env)
+                if app_diag is not None:
+                    diagnostics.append(app_diag)
                     continue
                 try:
                     built = runtime_installer_argv(

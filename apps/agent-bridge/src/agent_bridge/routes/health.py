@@ -45,6 +45,7 @@ from ..native_send_settlement import CAPABILITY as NATIVE_SEND_SETTLEMENT_CAPABI
 from ..managed_messages import CAPABILITY as MANAGED_MESSAGES_CAPABILITY
 from ..client_worktree_exact_resume import CAPABILITY as WORKTREE_EXACT_RESUME_CAPABILITY
 from ..managed_exact_stop import CAPABILITY as MANAGED_EXACT_STOP_CAPABILITY
+from ..managed_exact_end import CAPABILITY as MANAGED_EXACT_END_CAPABILITY
 from ..live_message_inspection import (
     LIVE_MESSAGE_INSPECTION_CAPABILITY, LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
 )
@@ -126,6 +127,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             WORKTREE_EXACT_RESUME_CAPABILITY: 1,
             managed_stop_state.READ_CAPABILITY: 1,
             **({MANAGED_EXACT_STOP_CAPABILITY: 1} if managed_stop_state.WRITE_VERSION == 1 else {}),
+            MANAGED_EXACT_END_CAPABILITY: 1,
             LIVE_QUESTION_ANSWERS_CAPABILITY: 1,
             LIVE_DELIVERY_OBSERVATION_CAPABILITY: 1,
             MUX_QUESTION_ANSWERS_CAPABILITY: 1,
