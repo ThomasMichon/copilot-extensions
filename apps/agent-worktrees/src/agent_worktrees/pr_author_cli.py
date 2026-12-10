@@ -90,23 +90,23 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
     if not resolution.resolved or resolution.repo_config is None:
         raise ValueError("Author target needs a registered repository PR binding")
     pr = resolution.repo_config.pr
-    supported = pr.enabled and pr.provider == "azure-devops"
+    all_providers = pr.enabled and pr.provider in ("azure-devops", "github", "gitea")
     thread_supported = pr.enabled and pr.provider in ("azure-devops", "github")
     return {
         "schema": SCHEMA, "version": 1, "repo": repository, "provider": pr.provider,
         "operations": {
-            "qualified-create": supported,
-            "metadata-update": pr.enabled and pr.provider in ("azure-devops", "github", "gitea"),
-            "source-push": supported, "remote-evidence": False,
-            "worker-policy-config": pr.enabled and pr.provider in ("azure-devops", "github"),
+            "qualified-create": all_providers,
+            "metadata-update": all_providers,
+            "source-push": all_providers, "remote-evidence": False,
+            "worker-policy-config": thread_supported,
             "worker-policy-export": True,
             "draft-ready": thread_supported,
             "reviewer-request": pr.enabled and pr.provider == "github",
             "thread-resolve": thread_supported,
             "thread-reopen": thread_supported,
-            "local-source-complete": pr.enabled and pr.provider in ("github", "gitea", "azure-devops"),
+            "local-source-complete": all_providers,
         },
-        "source_adapter": "reachable-workspace" if supported else None,
+        "source_adapter": "reachable-workspace" if all_providers else None,
         "completion_authority": "target-repository-policy",
     }
 
