@@ -12,6 +12,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .agent_registry import _normalize_repo_basename
 from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
+from .placement_resume import (
+    prepare_live_session_canonical_cwds,
+    restore_placement_ownership_for_resume as restore_placement_ownership_for_resume,
+    resume_placement_guard as resume_placement_guard,
+)
 from .singleton_anchor import anchor_session_key, repo_name_from_anchor_key
 
 if TYPE_CHECKING:
@@ -205,7 +210,7 @@ def start_placement_kwargs(
         return {}
     resolved_dir: str | None = None
     if not placement_anchor_dir:
-        if target.explicit_cwd:
+        if target.explicit_cwd or (not target.uses_worktree_owner and not target.worktree_id):
             resolved_dir = norm_path(prepared_local_cwd or target.cwd)
         elif (
             target.worktree_id
@@ -330,8 +335,10 @@ def _anchor_session_ids(
     exclude: set[str],
     now: float,
     local_machine: str | None,
+    live_canonical_overrides: Mapping[str, str] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Return ``([(session_id, status), ...], [live_session_id, ...])`` using DB-only comparisons."""
+    overrides = live_canonical_overrides or {}
     managed: list[tuple[str, str]] = []
     for row in conn.execute(
         "SELECT id, status, target_dir, "
@@ -360,7 +367,12 @@ def _anchor_session_ids(
         ):
             continue
         row_dirs = {
-            d for d in (lexical_path_key(row["cwd"]), lexical_path_key(row["canonical_cwd"]))
+            d
+            for d in (
+                lexical_path_key(row["cwd"]),
+                lexical_path_key(row["canonical_cwd"]),
+                lexical_path_key(overrides.get(sid)),
+            )
             if d is not None
         }
         if (anchor_key and row["worktree_id"] == anchor_key) or bool(row_dirs & anchor_keys):
@@ -396,113 +408,6 @@ def _anchor_historical_session_ids(
     return matched
 
 
-def restore_placement_ownership_for_resume(
-    manager: SessionManager,
-    session: Any,
-    *,
-    now: float | None = None,
-) -> None:
-    """Atomically verify no competing CLI occupies a local placement and restore its reservation."""
-    ts = time.time() if now is None else now
-    target = session.target
-    if getattr(target, "type", None) != "local":
-        manager.db.update_session_status(session.session_id, "starting", ts)
-        return
-    import json as _json
-
-    row = manager.db.get_session(session.session_id)
-    placement_dir: str | None = None
-    allow_additional = False
-    if row and row.get("config_json"):
-        try:
-            cfg_obj = _json.loads(row["config_json"])
-            if isinstance(cfg_obj, dict):
-                raw_dir = cfg_obj.get("placement_dir")
-                if isinstance(raw_dir, str) and raw_dir.strip():
-                    placement_dir = raw_dir
-                allow_additional = bool(cfg_obj.get("allow_additional_anchor"))
-        except ValueError:
-            pass
-    if placement_dir is None and getattr(target, "explicit_cwd", False):
-        placement_dir = target.cwd
-    worktree_id = getattr(target, "worktree_id", None)
-    canonical_dir = norm_path(placement_dir) if placement_dir else None
-    dir_keys = _dir_keys(placement_dir) if placement_dir else frozenset()
-    canon_dir_owner = (
-        dir_ownership_key(canonical_dir)
-        if canonical_dir and not allow_additional
-        else None
-    )
-    local_host = _manager_local_machine(manager)
-    exclude = {
-        sid for sid in (session.session_id, getattr(session, "acp_session_id", None))
-        if sid
-    }
-    with manager.db._runtime_transaction(write=True, membership=True) as conn:
-        if not allow_additional and (worktree_id or dir_keys):
-            for lrow in _live_session_rows(conn):
-                lrow_dict = dict(lrow)
-                if (
-                    lrow["session_id"] in exclude
-                    or not _is_local_live_row(lrow_dict, local_host)
-                    or not live_session_is_fresh(lrow_dict, ts, LIVE_SESSION_STALE_SECONDS)
-                ):
-                    continue
-                if worktree_id and lrow["worktree_id"] == worktree_id:
-                    raise PlacementAdmissionError(
-                        "placement_assigned",
-                        f"Workspace {worktree_id} has a live session ({lrow['session_id']}); "
-                        "cannot resume while it is active",
-                        worktree_id=worktree_id,
-                        existing_session_id=lrow["session_id"],
-                    )
-                lrow_dirs = {
-                    d for d in (lexical_path_key(lrow["cwd"]), lexical_path_key(lrow["canonical_cwd"]))
-                    if d is not None
-                }
-                if dir_keys and bool(lrow_dirs & dir_keys):
-                    raise PlacementAdmissionError(
-                        "placement_assigned",
-                        f"Directory {canonical_dir or placement_dir} has a live session "
-                        f"({lrow['session_id']}); cannot resume while it is active",
-                        worktree_id=lrow["worktree_id"] or worktree_id,
-                        existing_session_id=lrow["session_id"],
-                    )
-            for key in (worktree_id, canon_dir_owner):
-                if not key:
-                    continue
-                holder = conn.execute(
-                    "SELECT wo.session_id FROM worktree_ownership wo "
-                    "JOIN sessions s ON s.id = wo.session_id "
-                    "WHERE wo.worktree_id = ? AND s.status IN ('created', 'starting', 'running', 'idle')",
-                    (key,),
-                ).fetchone()
-                if holder is not None and holder["session_id"] not in exclude:
-                    raise PlacementAdmissionError(
-                        "placement_assigned",
-                        f"Placement {key} is currently active under session {holder['session_id']}",
-                        worktree_id=worktree_id,
-                        existing_session_id=holder["session_id"],
-                    )
-        conn.execute(
-            "UPDATE sessions SET status='starting', pid=NULL, updated_at=? WHERE id=?",
-            (ts, session.session_id),
-        )
-        if not allow_additional:
-            if worktree_id:
-                conn.execute(
-                    "INSERT OR REPLACE INTO worktree_ownership "
-                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                    (worktree_id, session.session_id, ts, ts),
-                )
-            if canon_dir_owner:
-                conn.execute(
-                    "INSERT OR REPLACE INTO worktree_ownership "
-                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
-                    (canon_dir_owner, session.session_id, ts, ts),
-                )
-
-
 def assert_placement_free_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -517,11 +422,13 @@ def assert_placement_free_in_tx(
     now: float | None = None,
     retained_recovery_predicate: str | None = None,
     local_machine: str | None = None,
+    live_canonical_overrides: Mapping[str, str] | None = None,
 ) -> None:
     """Atomically verify placement availability and custody using DB-only comparisons."""
     ts = time.time() if now is None else now
     exclude = {sid for sid in exclude_session_ids if sid}
     local_host = local_machine if local_machine is not None else local_machine_key()
+    overrides = live_canonical_overrides or {}
     eff_anchor_keys = anchor_dir_keys or (
         frozenset({anchor_dir}) if anchor_dir else frozenset()
     )
@@ -654,7 +561,12 @@ def assert_placement_free_in_tx(
         for row in _live_session_rows(conn, where="cwd IS NOT NULL"):
             row_dict = dict(row)
             row_dirs = {
-                d for d in (lexical_path_key(row["cwd"]), lexical_path_key(row["canonical_cwd"]))
+                d
+                for d in (
+                    lexical_path_key(row["cwd"]),
+                    lexical_path_key(row["canonical_cwd"]),
+                    lexical_path_key(overrides.get(row["session_id"])),
+                )
                 if d is not None
             }
             if (
@@ -681,6 +593,7 @@ def assert_placement_free_in_tx(
             exclude=exclude,
             now=ts,
             local_machine=local_host,
+            live_canonical_overrides=overrides,
         )
         if managed_anchor:
             sid, status = managed_anchor[0]
@@ -712,17 +625,39 @@ def check_placement_before_start(
     exclude_session_ids: tuple[str, ...] = (),
     placement_anchor_dir: str | None = None,
     allow_additional_anchor: bool = False,
+    agent_name: str | None = None,
 ) -> None:
     """Fail fast before local plugin preparation or spawn side effects."""
     if target.type != "local":
         return
+    if not placement_anchor_dir and not allow_additional_anchor and not target.uses_worktree_owner:
+        resolver = getattr(manager, "_resolver", None)
+        if resolver is not None:
+            matched_cfg, matched_repo = _find_anchor_agent(resolver, agent_name, target)
+            if matched_cfg is not None:
+                declared_support = getattr(matched_cfg, "supports_worktrees", None)
+                if declared_support is None:
+                    declared_support = resolve_repo_worktree_capability(matched_repo)
+                if declared_support is True:
+                    anchor_key = anchor_session_key(matched_repo) if matched_repo else target.worktree_id
+                    raise PlacementAdmissionError(
+                        "anchor_direct_requires_break_glass",
+                        "Anchor-root creation defaults to managed worktree allocation; omit --target-dir/"
+                        "--anchor to allocate a worktree, or pass explicit --anchor with --break-glass direct-anchor",
+                        anchor_path=target.cwd,
+                        worktree_id=anchor_key,
+                    )
     worktree_id = target.worktree_id
     # Only treat target.cwd as an authoritative execution directory in preflight
-    # when explicit_cwd is True; worktree-id targets without explicit_cwd still
-    # hold the anchor path until prepare() resolves the actual worktree path.
+    # when explicit_cwd is True or when no worktree owner will replace target.cwd;
+    # worktree-id targets without explicit_cwd still hold the provisional anchor
+    # path until prepare() resolves the actual worktree path.
+    direct_cwd = bool(
+        target.explicit_cwd or (not target.uses_worktree_owner and not worktree_id)
+    )
     explicit_keys = (
         _dir_keys(target.cwd)
-        if target.explicit_cwd and not placement_anchor_dir
+        if direct_cwd and not placement_anchor_dir
         else frozenset()
     )
     explicit_dir = norm_path(target.cwd) if explicit_keys else None
@@ -743,7 +678,11 @@ def check_placement_before_start(
             existing_dir = lexical_path_key(existing.target.cwd)
             matches_dir = bool(
                 explicit_keys
-                and (existing.target.worktree_id is not None or existing.target.explicit_cwd)
+                and (
+                    existing.target.worktree_id is not None
+                    or existing.target.explicit_cwd
+                    or not existing.target.uses_worktree_owner
+                )
                 and existing_dir is not None
                 and existing_dir in explicit_keys
             )
@@ -774,6 +713,7 @@ def check_placement_before_start(
                     existing_status=existing.status.value,
                 )
     local_host = _manager_local_machine(manager)
+    live_overrides = prepare_live_session_canonical_cwds(manager.db)
     with manager.db._write_lock:
         conn = manager.db._get_conn()
         assert_placement_free_in_tx(
@@ -788,6 +728,7 @@ def check_placement_before_start(
             exclude_session_ids=exclude_session_ids,
             retained_recovery_predicate=manager.db._retained_recovery_held_predicate(conn),
             local_machine=local_host,
+            live_canonical_overrides=live_overrides,
         )
 
 

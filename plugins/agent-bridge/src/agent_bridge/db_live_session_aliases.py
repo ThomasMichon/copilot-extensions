@@ -179,6 +179,24 @@ def register_live_session_atomic(
     )
     is_local_req = venue is None and is_local_machine_name(machine, local_host)
     canonical_cwd = norm_path(cwd) if is_local_req and cwd else None
+    if canonical_cwd is None and cwd is None and venue is None:
+        # Backfill canonical_cwd OUTSIDE _write_lock for migrated local rows on ID-only heartbeats.
+        try:
+            prior_rows = db.execute_read(
+                "SELECT cwd, canonical_cwd, machine, venue FROM live_sessions WHERE session_id=?",
+                (db.resolve_live_session_id(session_id),),
+            )
+            if prior_rows:
+                pr = prior_rows[0]
+                if (
+                    pr["venue"] is None
+                    and pr["canonical_cwd"] is None
+                    and pr["cwd"]
+                    and is_local_machine_name(pr["machine"], local_host)
+                ):
+                    canonical_cwd = norm_path(pr["cwd"])
+        except Exception:
+            pass
     requested_dir_key = (
         dir_ownership_key(canonical_cwd) if canonical_cwd else None
     )

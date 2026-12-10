@@ -1,0 +1,210 @@
+"""Resume placement ownership restoration and pre-lock live-session canonicalization."""
+
+from __future__ import annotations
+
+import json as _json
+import time
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Literal
+
+from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
+
+
+def prepare_live_session_canonical_cwds(db: Any) -> dict[str, str]:
+    """Resolve canonical paths OUTSIDE DB locks for migrated local live_sessions lacking canonical_cwd."""
+    from .placement_admission import norm_path
+
+    if db is None:
+        return {}
+    try:
+        cols = {
+            r[1] if not isinstance(r, Mapping) else r["name"]
+            for r in db.execute_read("PRAGMA table_info(live_sessions)")
+        }
+        where = (
+            "venue IS NULL AND cwd IS NOT NULL AND canonical_cwd IS NULL"
+            if "canonical_cwd" in cols
+            else "venue IS NULL AND cwd IS NOT NULL"
+        )
+        rows = db.execute_read(f"SELECT session_id, cwd FROM live_sessions WHERE {where}")
+    except Exception:
+        return {}
+    overrides: dict[str, str] = {}
+    for row in rows:
+        sid = row["session_id"]
+        canon = norm_path(row["cwd"])
+        if sid and canon:
+            overrides[sid] = canon
+    return overrides
+
+
+def restore_placement_ownership_for_resume(
+    manager: SessionManager,
+    session: Any,
+    *,
+    now: float | None = None,
+) -> None:
+    """Atomically verify no competing CLI occupies a local placement and restore its reservation."""
+    from .placement_admission import (
+        PlacementAdmissionError,
+        _dir_keys,
+        _is_local_live_row,
+        _live_session_rows,
+        _manager_local_machine,
+        dir_ownership_key,
+        lexical_path_key,
+        norm_path,
+    )
+
+    ts = time.time() if now is None else now
+    target = session.target
+    if getattr(target, "type", None) != "local":
+        manager.db.update_session_status(session.session_id, "starting", ts)
+        return
+
+    row = manager.db.get_session(session.session_id)
+    placement_dir: str | None = None
+    allow_additional = False
+    if row and row.get("config_json"):
+        try:
+            cfg_obj = _json.loads(row["config_json"])
+            if isinstance(cfg_obj, dict):
+                raw_dir = cfg_obj.get("placement_dir")
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    placement_dir = raw_dir
+                allow_additional = bool(cfg_obj.get("allow_additional_anchor"))
+        except ValueError:
+            pass
+    if placement_dir is None and (
+        getattr(target, "explicit_cwd", False)
+        or (not getattr(target, "uses_worktree_owner", False) and not getattr(target, "worktree_id", None))
+    ):
+        placement_dir = target.cwd
+    worktree_id = getattr(target, "worktree_id", None)
+    canonical_dir = norm_path(placement_dir) if placement_dir else None
+    dir_keys = _dir_keys(placement_dir) if placement_dir else frozenset()
+    canon_dir_owner = (
+        dir_ownership_key(canonical_dir)
+        if canonical_dir and not allow_additional
+        else None
+    )
+    local_host = _manager_local_machine(manager)
+    live_overrides = prepare_live_session_canonical_cwds(manager.db)
+    exclude = {
+        sid for sid in (session.session_id, getattr(session, "acp_session_id", None))
+        if sid
+    }
+    with manager.db._runtime_transaction(write=True, membership=True) as conn:
+        if not allow_additional and (worktree_id or dir_keys):
+            for lrow in _live_session_rows(conn):
+                lrow_dict = dict(lrow)
+                if (
+                    lrow["session_id"] in exclude
+                    or not _is_local_live_row(lrow_dict, local_host)
+                    or not live_session_is_fresh(lrow_dict, ts, LIVE_SESSION_STALE_SECONDS)
+                ):
+                    continue
+                if worktree_id and lrow["worktree_id"] == worktree_id:
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Workspace {worktree_id} has a live session ({lrow['session_id']}); "
+                        "cannot resume while it is active",
+                        worktree_id=worktree_id,
+                        existing_session_id=lrow["session_id"],
+                    )
+                lrow_dirs = {
+                    d
+                    for d in (
+                        lexical_path_key(lrow["cwd"]),
+                        lexical_path_key(lrow["canonical_cwd"]),
+                        lexical_path_key(live_overrides.get(lrow["session_id"])),
+                    )
+                    if d is not None
+                }
+                if dir_keys and bool(lrow_dirs & dir_keys):
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Directory {canonical_dir or placement_dir} has a live session "
+                        f"({lrow['session_id']}); cannot resume while it is active",
+                        worktree_id=lrow["worktree_id"] or worktree_id,
+                        existing_session_id=lrow["session_id"],
+                    )
+            for key in (worktree_id, canon_dir_owner):
+                if not key:
+                    continue
+                holder = conn.execute(
+                    "SELECT wo.session_id FROM worktree_ownership wo "
+                    "JOIN sessions s ON s.id = wo.session_id "
+                    "WHERE wo.worktree_id = ? AND s.status IN ('created', 'starting', 'running', 'idle')",
+                    (key,),
+                ).fetchone()
+                if holder is not None and holder["session_id"] not in exclude:
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Placement {key} is currently active under session {holder['session_id']}",
+                        worktree_id=worktree_id,
+                        existing_session_id=holder["session_id"],
+                    )
+        conn.execute(
+            "UPDATE sessions SET status='starting', pid=NULL, updated_at=? WHERE id=?",
+            (ts, session.session_id),
+        )
+        if not allow_additional:
+            if worktree_id:
+                conn.execute(
+                    "INSERT OR REPLACE INTO worktree_ownership "
+                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (worktree_id, session.session_id, ts, ts),
+                )
+            if canon_dir_owner:
+                conn.execute(
+                    "INSERT OR REPLACE INTO worktree_ownership "
+                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (canon_dir_owner, session.session_id, ts, ts),
+                )
+
+
+class _ResumePlacementGuard:
+    """Restore local placement ownership before reattach/respawn; release on failure."""
+
+    def __init__(self, manager: SessionManager, session: Any) -> None:
+        self._manager = manager
+        self._session = session
+        self._prior_status = getattr(session, "status", None)
+
+    def __enter__(self) -> _ResumePlacementGuard:
+        restore_placement_ownership_for_resume(self._manager, self._session)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
+        if exc_type is not None:
+            from .session_state import publish
+            from .session_status import SessionStatus
+
+            if self._session.status not in (SessionStatus.IDLE, SessionStatus.RUNNING):
+                try:
+                    self._manager.db.release_worktree_ownership(session_id=self._session.session_id)
+                except Exception:
+                    pass
+                restore_st = (
+                    self._prior_status
+                    if isinstance(self._prior_status, SessionStatus)
+                    and self._prior_status in (SessionStatus.STOPPED, SessionStatus.FAILED)
+                    else SessionStatus.STOPPED
+                )
+                try:
+                    publish(self._session, status=restore_st)
+                    self._manager.db.update_session_status(
+                        self._session.session_id, restore_st.value, time.time(),
+                    )
+                except Exception:
+                    pass
+        return False
+
+
+def resume_placement_guard(manager: SessionManager, session: Any) -> _ResumePlacementGuard:
+    """Context manager restoring local placement ownership across both reattach and respawn."""
+    return _ResumePlacementGuard(manager, session)

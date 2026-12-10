@@ -1802,6 +1802,180 @@ def test_superseded_anchor_predecessor_with_retained_custody_blocks_additional_a
     asyncio.run(exercise())
 
 
+def test_migrated_null_canonical_cwd_live_registration_blocks_realpath_create_and_backfills(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-upgrade live_sessions rows with canonical_cwd=NULL still block real-path create and backfill."""
+    real_dir = tmp_path / "migrated-real"
+    real_dir.mkdir()
+    alias_dir = tmp_path / "migrated-alias"
+    try:
+        alias_dir.symlink_to(real_dir, target_is_directory=True)
+        cli_cwd = str(alias_dir)
+    except OSError:
+        alias_dir.mkdir()
+        cli_cwd = str(alias_dir)
+        real_canon = norm_path(str(real_dir))
+        alias_lex = norm_path(cli_cwd)
+        orig_norm = norm_path
+        monkeypatch.setattr(
+            "agent_bridge.placement_admission.norm_path",
+            lambda p: real_canon if p and orig_norm(p) == alias_lex else orig_norm(p),
+        )
+
+    now = time.time()
+    # Simulate a migrated pre-upgrade row where canonical_cwd is NULL.
+    tmp_db.execute_write(
+        "INSERT INTO live_sessions "
+        "(session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, status, registered_at, updated_at) "
+        "VALUES (?, ?, ?, NULL, NULL, 'example', 'main', 9393, 'worker', 'live', ?, ?)",
+        ("cli-migrated", local_machine_key(), cli_cwd, now, now),
+    )
+
+    manager = SessionManager(tmp_db)
+    async def exercise() -> None:
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(real_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert blocked.value.code == "placement_assigned"
+
+    asyncio.run(exercise())
+
+    # An ID-only heartbeat backfills canonical_cwd outside _write_lock.
+    assert tmp_db.register_live_session(
+        session_id="cli-migrated",
+        machine=None,
+        cwd=None,
+        worktree_id=None,
+        repo=None,
+        branch=None,
+        pid=9393,
+        role=None,
+        now=time.time(),
+    ) == "live"
+    row = tmp_db.get_live_session("cli-migrated")
+    assert row is not None and row["canonical_cwd"] == norm_path(str(real_dir))
+
+
+def test_unnamed_acp_new_session_enforces_placement_and_anchor_guard(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unnamed ACP session/new enforces both directory assignment and worktree-capable anchor guard."""
+    from acp import RequestError
+    from agent_bridge.acp_agent import BridgeAgent
+
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-acp-1", "native-acp-2"])
+    assigned_dir = tmp_path / "acp-assigned"
+    anchor_dir = tmp_path / "acp-anchor"
+    assigned_dir.mkdir()
+    anchor_dir.mkdir()
+
+    cfg = SimpleNamespace(
+        name="example", project="example", type="local", cwd=str(anchor_dir),
+        supports_worktrees=True,
+    )
+    resolver = SimpleNamespace(agents={"example": cfg})
+    manager = SessionManager(tmp_db)
+    manager.set_resolver(resolver)
+    bridge_agent = BridgeAgent(manager, resolver=resolver)
+
+    async def exercise() -> None:
+        # 1. First unnamed ACP new_session in assigned_dir succeeds.
+        first = await bridge_agent.new_session(cwd=str(assigned_dir))
+        assert first.session_id
+
+        # 2. Second unnamed ACP new_session in the same assigned_dir is refused!
+        with pytest.raises(RequestError) as dup_err:
+            await bridge_agent.new_session(cwd=str(assigned_dir))
+        assert dup_err.value.data["code"] == "placement_assigned"
+
+        # 3. Unnamed ACP new_session targeting a worktree-capable anchor root requires break-glass!
+        with pytest.raises(RequestError) as anc_err:
+            await bridge_agent.new_session(cwd=str(anchor_dir))
+        assert anc_err.value.data["code"] == "anchor_direct_requires_break_glass"
+
+    asyncio.run(exercise())
+
+
+def test_surviving_host_reattach_restores_directory_ownership_and_cleans_up_on_failure(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Surviving Session Host reattach restores directory ownership; failed reattach cleans up lock."""
+    from agent_bridge.session_state import publish
+
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-reattach-a", "native-reattach-b"])
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)),
+    )
+    dir_ok = tmp_path / "dir-reattach-ok"
+    dir_fail = tmp_path / "dir-reattach-fail"
+    dir_ok.mkdir()
+    dir_fail.mkdir()
+    manager = SessionManager(tmp_db)
+
+    async def exercise() -> None:
+        # 1. Surviving-Host reattach returns early via reattached=True -> ownership MUST be restored.
+        sess_ok = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(dir_ok), explicit_cwd=True),
+            agent_name=None,
+        )
+        await manager.stop_session(sess_ok.session_id)
+
+        async def _fake_reattach_ok(self: SessionManager, s: Any, **_kw: Any) -> bool:
+            publish(s, status=SessionStatus.IDLE)
+            self._db.update_session_status(s.session_id, SessionStatus.IDLE.value, time.time())
+            return True
+
+        monkeypatch.setattr(SessionManager, "_try_reattach_live_host", _fake_reattach_ok)
+        resumed = await manager.resume_session(sess_ok.session_id, drain=False)
+        assert resumed.status == SessionStatus.IDLE
+        cli_blocked = tmp_db.register_live_session(
+            session_id="cli-after-reattach",
+            machine=local_machine_key(),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(dir_ok),
+            pid=9494,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_blocked == "reserved"
+
+        # 2. Failed reattach cleans up ownership & restores STOPPED -> CLI registration not stranded.
+        sess_fail = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(dir_fail), explicit_cwd=True),
+            agent_name=None,
+        )
+        await manager.stop_session(sess_fail.session_id)
+
+        async def _fake_reattach_boom(self: SessionManager, _s: Any, **_kw: Any) -> bool:
+            raise RuntimeError("injected reattach failure")
+
+        monkeypatch.setattr(SessionManager, "_try_reattach_live_host", _fake_reattach_boom)
+        with pytest.raises(RuntimeError, match="injected reattach failure"):
+            await manager.resume_session(sess_fail.session_id, drain=False)
+        assert sess_fail.status == SessionStatus.STOPPED
+        cli_allowed = tmp_db.register_live_session(
+            session_id="cli-after-failed-reattach",
+            machine=local_machine_key(),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(dir_fail),
+            pid=9595,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_allowed == "live"
+
+    asyncio.run(exercise())
+
+
+
 
 
 

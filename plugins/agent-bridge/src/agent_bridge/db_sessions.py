@@ -102,12 +102,14 @@ class _SessionsMixin:
                 dir_ownership_key,
                 local_machine_key,
                 norm_path,
+                prepare_live_session_canonical_cwds,
                 _dir_keys,
             )
 
             explicit_keys = _dir_keys(placement_explicit_dir) if placement_explicit_dir else frozenset()
             anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
             canonical_owner_dir = norm_path(placement_anchor_dir or placement_explicit_dir)
+            live_overrides = prepare_live_session_canonical_cwds(self)
             try:
                 cfg_obj = _json.loads(config_json) if config_json else {}
                 if not isinstance(cfg_obj, dict):
@@ -154,6 +156,7 @@ class _SessionsMixin:
                     now=now,
                     retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
                     local_machine=local_host,
+                    live_canonical_overrides=live_overrides,
                 )
                 conn.execute(statement, parameters)
                 # Handoff replacement preserves the active predecessor's ownership

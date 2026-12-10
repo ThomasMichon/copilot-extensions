@@ -220,6 +220,7 @@ class _SessionStartMixin:
                 self, target,
                 exclude_session_ids=(replace_session_id,) if replace_session_id else (),
                 placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
+                agent_name=agent_name,
             )
             if creation_before_launch is not None and (not creation_session_id or not target.explicit_cwd):
                 raise ValueError("creation preflight requires a keyed exact local target")
