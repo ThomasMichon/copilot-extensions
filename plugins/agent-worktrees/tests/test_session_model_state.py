@@ -221,10 +221,11 @@ def test_persisted_selection_seeds_cold_start_and_resume_fallback(
         reasoning_effort="high",
         context_tier="long_context",
     )
-    # Cold start prefers seeded selection over ambient defaults.
+    # Cold start prefers seeded selection over ambient defaults and omits fusionTier for non-auto.
     cold = prefs.resolve_launch_pref_flags([], resuming=False, persisted_selection=seeded)
     assert "--model" in cold and cold[cold.index("--model") + 1] == "gpt-6.2-astra"
     assert "--reasoning-effort" in cold and cold[cold.index("--reasoning-effort") + 1] == "high"
+    assert "--fusion-tier" not in cold
     assert "--context" in cold and cold[cold.index("--context") + 1] == "long_context"
     # Resume without events.jsonl falls back to persisted selection.
     resumed = prefs.resolve_launch_pref_flags(
@@ -235,6 +236,24 @@ def test_persisted_selection_seeds_cold_start_and_resume_fallback(
         "--reasoning-effort", "high",
         "--context", "long_context",
     ]
+
+
+def test_resume_tier_only_fallback_preserved_only_for_explicit_auto(
+    _isolated_copilot_home: Path,
+) -> None:
+    tier_only = sms.SessionModelSelection(fusion_tier="max")
+    # Without an effective auto model, tier-only fallback emits no --fusion-tier.
+    assert prefs.resolve_launch_pref_flags(
+        [], resuming=True, resume_session=_SESSION_ID, persisted_selection=tier_only,
+    ) == []
+    # With explicit --model auto, merge_fallback retains fusion_tier and to_cli_flags emits it.
+    assert prefs.resolve_launch_pref_flags(
+        ["--model", "auto"], resuming=True, resume_session=_SESSION_ID, persisted_selection=tier_only,
+    ) == ["--fusion-tier", "max"]
+    # With explicit named model, tier-only fallback is still omitted.
+    assert prefs.resolve_launch_pref_flags(
+        ["--model", "gemini-4-neon"], resuming=True, resume_session=_SESSION_ID, persisted_selection=tier_only,
+    ) == []
 
 
 def test_tracking_record_round_trips_and_deregister_captures_model(

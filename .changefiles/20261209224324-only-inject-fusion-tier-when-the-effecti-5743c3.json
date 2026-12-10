@@ -1,0 +1,9 @@
+{
+  "comment": "Only inject --fusion-tier when the effective launch model is auto",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

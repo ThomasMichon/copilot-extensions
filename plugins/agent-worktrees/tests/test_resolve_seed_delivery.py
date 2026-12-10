@@ -193,7 +193,7 @@ def test_json_resume_selects_model_policy_before_building_the_native_command(
         if "-NativeArgumentsJson" in command else command
     assert ("--model" in native) is no_resume
     assert ("--reasoning-effort" in native) is no_resume
-    assert ("--fusion-tier" in native) is no_resume
+    assert "--fusion-tier" not in native
     assert ("--resume=history-s1" in native) is not no_resume
     assert native[native.index("--context") + 1] == "long_context"
 
