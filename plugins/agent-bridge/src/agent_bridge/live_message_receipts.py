@@ -13,7 +13,10 @@ if TYPE_CHECKING:
     from .result_snapshot import _TextBudget
 
 _MESSAGE_ID = re.compile(r'<agent-message\b[^>]*\bmsg-id="(\d+)"')
-_AGENT_MESSAGE_TAG = re.compile(r"<agent-message\b([^>]*)>")
+_LEADING_AGENT_MESSAGE_TAG = re.compile(
+    r"^(?:\s*<current_datetime>[^<]*</current_datetime>)*\s*<agent-message\b([^>]*)>",
+    re.DOTALL,
+)
 _ATTR_RE = re.compile(r'\b([a-zA-Z0-9_-]+)="([^"]*)"')
 
 
@@ -42,11 +45,11 @@ def consumed_retained_handoff(
     event: dict[str, Any],
 ) -> tuple[int, str, str, str] | None:
     """Extract ``(message_id, retained_session, retained_consumer, retained_handoff)``
-    from an exact root ``agent-bridge`` user.message envelope, or None."""
+    only from the leading root ``agent-bridge`` envelope (never quoted prose)."""
     text = _root_bridge_envelope(event)
     if text is None:
         return None
-    tag = _AGENT_MESSAGE_TAG.search(text)
+    tag = _LEADING_AGENT_MESSAGE_TAG.match(text)
     if tag is None:
         return None
     attrs = dict(_ATTR_RE.findall(tag.group(1)))

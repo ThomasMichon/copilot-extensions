@@ -589,7 +589,7 @@ async def ingest_live_events(
     from ..live_turn_state import apply_live_turn_state, apply_replayed_turn_state
 
     if replay:  # an older history, replayed: never overwrites live state or latest_progress
-        apply_replayed_turn_state(db, session_id, registration, raw, accepted=accepted)
+        apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     from ..status_producers import represented

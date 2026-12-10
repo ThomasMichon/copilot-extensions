@@ -186,13 +186,29 @@ def test_matched_retained_handoff_clears_sdk_accepted_on_consumption(tmp_db: Dat
     record_consumption(tmp_db, "sess-h", [wrong_evt])
     assert len(tmp_db.inspect_live_inbox("sess-h", 10)) == 1
 
-    # Exact custody match clears sdk_accepted cleanly out of pending_messages.
+    # Quoted retained envelope inside prose must NOT count as delivery.
+    quoted_evt = {
+        "type": "user.message",
+        "id": "ev-quoted",
+        "data": {
+            "source": "agent-bridge",
+            "content": (
+                f'Quoting historical log: <agent-message retained-session="sess-h" '
+                f'retained-consumer="inc-1" retained-handoff="{handoff_id}" msg-id="{mid}">steer body</agent-message>'
+            ),
+        },
+    }
+    record_consumption(tmp_db, "sess-h", [quoted_evt])
+    assert len(tmp_db.inspect_live_inbox("sess-h", 10)) == 1
+
+    # Exact custody match on the leading envelope (allowing runtime datetime prefix) clears sdk_accepted.
     right_evt = {
         "type": "user.message",
         "id": "ev-right",
         "data": {
             "source": "agent-bridge",
             "content": (
+                f'<current_datetime>2026-01-02T00:00:00Z</current_datetime>\n'
                 f'<agent-message retained-session="sess-h" retained-consumer="inc-1" '
                 f'retained-handoff="{handoff_id}" msg-id="{mid}">steer body</agent-message>'
             ),
@@ -202,6 +218,52 @@ def test_matched_retained_handoff_clears_sdk_accepted_on_consumption(tmp_db: Dat
     receipt = tmp_db.live_message_receipt("sess-h", mid)
     assert receipt is not None and receipt["stage"] == "consumed"
     assert tmp_db.inspect_live_inbox("sess-h", 10) == []
+
+
+def test_replay_backfills_v51_completion_keeps_active_tool_running_and_separates_activity(
+    tmp_db: Database,
+) -> None:
+    client, store, bf = _client(tmp_db)
+    t0 = time.time() - 5.0
+    # 1) Migrated v51 session: turn_state already 'idle' but last_turn_completed_at is None.
+    tmp_db.register_live_session(
+        "sess-v51", machine="m", cwd="/w", worktree_id="wt-v51",
+        repo="r", branch="b", pid=404, role=None, now=t0,
+    )
+    tmp_db.update_live_turn_state("sess-v51", turn_state="idle", last_activity_at=t0)
+    reg = tmp_db.get_live_session("sess-v51")
+    assert reg is not None and reg["last_turn_completed_at"] is None
+    assert bf.maybe_start(tmp_db, store, reg, now=time.time())
+    r = client.post(
+        "/api/v1/live-sessions/sess-v51/events?replay=true",
+        json={"events": [{"type": "assistant.turn_end", "id": "te1", "timestamp": 1700000100.0, "data": {}}]},
+    )
+    assert r.status_code == 200
+    assert client.get("/api/v1/live-sessions/sess-v51").json()["last_turn_completed_at"] == 1700000100.0
+
+    # 2) Replay with open root tool + newer activity after completion stays 'running' with latest activity clock.
+    tmp_db.register_live_session(
+        "sess-tool", machine="m", cwd="/w", worktree_id="wt-tool",
+        repo="r", branch="b", pid=405, role=None, now=t0,
+    )
+    reg2 = tmp_db.get_live_session("sess-tool")
+    assert reg2 is not None
+    assert bf.maybe_start(tmp_db, store, reg2, now=time.time())
+    r2 = client.post(
+        "/api/v1/live-sessions/sess-tool/events?replay=true",
+        json={
+            "events": [
+                {"type": "tool.execution_start", "id": "ts1", "timestamp": 1700000200.0, "data": {"toolCallId": "tc1", "toolName": "bash"}},
+                {"type": "assistant.turn_end", "id": "te2", "timestamp": 1700000201.0, "data": {}},
+                {"type": "assistant.reasoning", "id": "ar1", "timestamp": 1700000250.0, "data": {"content": "working"}},
+            ]
+        },
+    )
+    assert r2.status_code == 200
+    info2 = client.get("/api/v1/live-sessions/sess-tool").json()
+    assert info2["turn_state"] == "running"
+    assert info2["last_turn_completed_at"] == 1700000201.0
+    assert info2["last_activity_at"] == 1700000250.0
 
 
 def test_schema_v52_includes_live_sessions_last_turn_completed_at(tmp_path: Path) -> None:

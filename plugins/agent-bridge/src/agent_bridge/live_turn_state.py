@@ -96,8 +96,26 @@ def last_turn_end_timestamp(raw_events: list[dict[str, Any]]) -> float | None:
     return found
 
 
+def last_root_activity_timestamp(raw_events: list[dict[str, Any]]) -> float | None:
+    """Return the latest finite timestamp across root activity or turn-end events."""
+    import math
+
+    found: float | None = None
+    for event in raw_events:
+        if is_subagent_event(event):
+            continue
+        etype = event.get("type")
+        if etype != _TURN_END_TYPE and etype not in _TURN_ACTIVITY_TYPES:
+            continue
+        ts = event.get("timestamp")
+        if isinstance(ts, (int, float)) and math.isfinite(ts):
+            found = float(ts)
+    return found
+
+
 def apply_replayed_turn_state(
     db: Any,
+    store: Any,
     session_id: str,
     registration: dict[str, Any],
     raw: list[dict[str, Any]],
@@ -105,18 +123,34 @@ def apply_replayed_turn_state(
     accepted: bool | None,
 ) -> None:
     """Initialize unset ``turn_state`` / ``last_turn_completed_at`` from an accepted replay."""
-    if not accepted or registration.get("turn_state") is not None:
-        return
-    replayed_state, _ = derive_turn_state(raw, prior_state=None)
-    if replayed_state is None:
+    if not accepted:
         return
     completed_at = last_turn_end_timestamp(raw)
-    db.init_live_turn_state_if_unset(
-        session_id,
-        turn_state=replayed_state,
-        last_activity_at=completed_at,
-        last_turn_completed_at=completed_at,
-    )
+    if registration.get("turn_state") is None:
+        replayed_state, _ = derive_turn_state(raw, prior_state=None)
+        log = store.get(session_id) if store is not None else None
+        if (
+            replayed_state == "idle"
+            and log is not None
+            and log.active_tool_call(include_nested=False) is not None
+        ):
+            replayed_state = "running"
+        if replayed_state is not None:
+            activity_at = last_root_activity_timestamp(raw)
+            db.init_live_turn_state_if_unset(
+                session_id,
+                turn_state=replayed_state,
+                last_activity_at=activity_at,
+                last_turn_completed_at=completed_at,
+            )
+            return
+    # Migrated v51 sessions already have non-null turn_state but null completion time:
+    # backfill last_turn_completed_at independently without overwriting live turn_state.
+    if completed_at is not None and registration.get("last_turn_completed_at") is None:
+        db.init_last_turn_completed_at_if_unset(
+            session_id,
+            last_turn_completed_at=completed_at,
+        )
 
 
 def apply_live_turn_state(
