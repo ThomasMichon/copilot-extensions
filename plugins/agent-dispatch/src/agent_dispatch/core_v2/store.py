@@ -333,11 +333,13 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         repo: str | None = None,
         target: str | None = None,
         lease_seconds: float = 900.0,
+        pending_only: bool = False,
         now: float | None = None,
     ) -> TaskRecordV2 | None:
         """Atomically claim the oldest eligible queued task (honoring ``not_before``)."""
         ts = time.time() if now is None else float(now)
         lease_until = ts + max(1.0, float(lease_seconds))
+        pending_clause = "AND pending_dedup_key IS NOT NULL " if pending_only else ""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -347,6 +349,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     "AND (not_before IS NULL OR not_before <= ?) "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
+                    f"{pending_clause}"
                     "ORDER BY created_at ASC, id ASC LIMIT 1",
                     (ts, repo, repo, target, target),
                 ).fetchone()
@@ -693,6 +696,23 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                             "WHERE id = ? AND detached_at IS NULL",
                             (ts, "yielded", int(active_att["id"])),
                         )
+                    else:
+                        # Pre-binding yield: preserve cleanup obligations for any pending
+                        # workspace or potentially-created remote session before clearing them.
+                        if task.pending_worktree_id:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                                "(worktree_id, task_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (task.pending_worktree_id, task_id, task.repo, task.target, ts),
+                            )
+                        if task.pending_dedup_key:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO v2_session_cleanups "
+                                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
+                                "VALUES (?, ?, NULL, ?, ?, ?)",
+                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                            )
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "

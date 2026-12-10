@@ -130,8 +130,19 @@ class SupervisorV2:
         active = 0
         for st in (TaskStatusV2.CLAIMED, TaskStatusV2.STARTED):
             for task in self._store.list_tasks(repo=self._repo, status=st, limit=1000):
-                if task.owner == self._supervisor_id:
+                if task.owner == self._supervisor_id and (
+                    self._target is None or task.target is None or task.target == self._target
+                ):
                     active += 1
+        # Also count unresolved queued launches (e.g. ensure_session timed out after remote create)
+        # in this supervisor's scope so repeated timeouts cannot exceed max_concurrent.
+        for task in self._store.list_tasks(
+            repo=self._repo, status=TaskStatusV2.QUEUED, limit=1000
+        ):
+            if task.pending_dedup_key is not None and (
+                self._target is None or task.target is None or task.target == self._target
+            ):
+                active += 1
         return active
 
     def run_cycle(self, *, now: float | None = None) -> CycleReport:
@@ -275,19 +286,40 @@ class SupervisorV2:
             )
         )
 
-        # 4. Dispatch eligible queued tasks up to max_concurrent.
+        # 4a. Retry due unresolved launches first (they already hold a concurrency slot).
+        # 4b. Then dispatch fresh queued tasks up to max_concurrent.
         active_count = self._active_held_count()
-        while active_count < self._max_concurrent:
-            claimed = self._store.claim_next(
-                self._supervisor_id,
-                repo=self._repo,
-                target=self._target,
-                lease_seconds=self._lease_seconds,
-                now=ts,
-            )
-            if claimed is None:
-                break
+        retrying_pending = True
+        while True:
+            if retrying_pending:
+                claimed = self._store.claim_next(
+                    self._supervisor_id,
+                    repo=self._repo,
+                    target=self._target,
+                    lease_seconds=self._lease_seconds,
+                    pending_only=True,
+                    now=ts,
+                )
+                if claimed is None:
+                    retrying_pending = False
+                    continue
+                consumes_new_slot = False
+            else:
+                if active_count >= self._max_concurrent:
+                    break
+                claimed = self._store.claim_next(
+                    self._supervisor_id,
+                    repo=self._repo,
+                    target=self._target,
+                    lease_seconds=self._lease_seconds,
+                    now=ts,
+                )
+                if claimed is None:
+                    break
+                consumes_new_slot = True
             dedup_key = claimed.pending_dedup_key or session_dedup_key_for(claimed)
+            freshly_allocated_wt: str | None = None
+            launch_attempted = False
             try:
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
@@ -296,6 +328,7 @@ class SupervisorV2:
                         task_id=claimed.id,
                         dedup_key=dedup_key,
                     )
+                    freshly_allocated_wt = worktree_id
                     # Persist workspace allocation BEFORE invoking agent-bridge so an
                     # uncertain failure or subsequent abandon still cleans it up.
                     self._store.record_pending_workspace(
@@ -305,6 +338,8 @@ class SupervisorV2:
                         worktree_id=worktree_id,
                         now=ts,
                     )
+                    freshly_allocated_wt = None
+                launch_attempted = True
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,
@@ -321,25 +356,35 @@ class SupervisorV2:
                     now=ts,
                 )
                 report.dispatched.append(claimed.id)
-                active_count += 1
+                if consumes_new_slot:
+                    active_count += 1
             except LeaseOwnershipError as exc:
                 log.warning("Delayed launch rejected after takeover for %s: %s", claimed.id, exc)
                 report.errors.append(f"stale_launch:{claimed.id}:{exc}")
+                if freshly_allocated_wt is not None:
+                    self._store.enqueue_unadopted_workspace_cleanup(
+                        freshly_allocated_wt,
+                        task_id=claimed.id,
+                        repo=claimed.repo,
+                        target=claimed.target or self._target,
+                        now=ts,
+                    )
                 continue
             except Exception as exc:
                 log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
                 report.errors.append(f"dispatch:{claimed.id}:{exc}")
                 backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
-                with_preserve = True
                 with contextlib.suppress(LeaseOwnershipError):
                     self._store.yield_task(
                         claimed.id,
                         self._supervisor_id,
                         note=f"dispatch_error:{type(exc).__name__}",
                         retry_after=backoff,
-                        preserve_pending=with_preserve,
+                        preserve_pending=launch_attempted,
                         now=ts,
                     )
+                if launch_attempted and consumes_new_slot:
+                    active_count += 1
                 continue
 
         return report

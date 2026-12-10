@@ -173,6 +173,7 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
             owner TEXT,
             lease_expires_at REAL,
             attempts INTEGER,
+            target_machine TEXT,
             not_before REAL NOT NULL DEFAULT 0,
             created_at REAL,
             updated_at REAL
@@ -192,14 +193,15 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
         """
     )
     conn.executemany(
-        "INSERT INTO tasks (id, repo, dedup_key, status, prompt, owner, lease_expires_at, attempts, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tasks (id, repo, dedup_key, status, prompt, owner, lease_expires_at, attempts, target_machine, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            ("hist-1", "org/repo", "recurring:k", "completed", "run 1", "w1", None, 1, 10.0, 20.0),
-            ("hist-2", "org/repo", "recurring:k", "abandoned", "run 2", "w1", None, 1, 30.0, 40.0),
-            ("hist-3", "org/repo", "recurring:k", "dead_letter", "run 3", "w1", None, 2, 50.0, 60.0),
-            ("hist-4", "org/repo", "recurring:k", "submitted", "run 4", "w1", None, 1, 70.0, 80.0),
-            ("hist-held", "org/repo", "held:k", "started", "held run", "w-old", 85.0, 3, 75.0, 80.0),
+            ("hist-1", "org/repo", "recurring:k", "completed", "run 1", "w1", None, 1, None, 10.0, 20.0),
+            ("hist-2", "org/repo", "recurring:k", "abandoned", "run 2", "w1", None, 1, None, 30.0, 40.0),
+            ("hist-3", "org/repo", "recurring:k", "dead_letter", "run 3", "w1", None, 2, None, 50.0, 60.0),
+            ("hist-4", "org/repo", "recurring:k", "submitted", "run 4", "w1", None, 1, None, 70.0, 80.0),
+            ("hist-held", "org/repo", "held:k", "started", "held run", "w-old", 85.0, 3, None, 75.0, 80.0),
+            ("hist-pinned", "org/repo", "pin:b", "queued", "pinned to B", None, None, 0, "host-b", 76.0, 80.0),
         ],
     )
     conn.execute(
@@ -213,7 +215,18 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
     store = TaskStoreV2(db_path)
     try:
         rows = store.list_tasks(repo="org/repo")
-        assert [r.id for r in rows] == ["hist-1", "hist-2", "hist-3", "hist-4", "hist-held"]
+        assert [r.id for r in rows] == [
+            "hist-1",
+            "hist-2",
+            "hist-3",
+            "hist-4",
+            "hist-held",
+            "hist-pinned",
+        ]
+        # Legacy target_machine placement pin was preserved so host-a cannot steal host-b's task!
+        pinned_row = store.get_task("hist-pinned")
+        assert pinned_row is not None and pinned_row.target == "host-b"
+        assert store.claim_next("sup-a", repo="org/repo", target="host-a", now=88.0) is None
         held = store.get_task("hist-held")
         assert held is not None and held.lease_until == 85.0 and held.attempt == 3
         # Backfilled legacy lease expires cleanly!
@@ -236,7 +249,7 @@ def test_retained_history_migration_preserves_reused_dedup_keys_and_legacy_attac
             now=92.0,
         )
         assert fresh.created is True
-        assert len(store.list_tasks(repo="org/repo")) == 6
+        assert len(store.list_tasks(repo="org/repo")) == 7
 
         # While run 5 is active, another run with the same key deduplicates onto run 5.
         dup = store.create_task(
@@ -798,5 +811,124 @@ def test_supervisor_v2_target_pinning_yield_cleanup_verified_pending_submit_and_
         t_pin_ok = store.get_task(t_pin.id)
         assert t_pin_ok is not None and t_pin_ok.lease_until == 240.0
         assert store.active_attachment(t_pin.id) == att_live
+    finally:
+        store.close()
+
+
+def test_round4_concurrent_migration_prebinding_yield_max_concurrent_and_abandon_during_alloc(
+    tmp_path: Path,
+) -> None:
+    import concurrent.futures
+
+    # 1. Simultaneous opens against a legacy upgrade fixture never race on ALTER TABLE.
+    mig_db = tmp_path / "concurrent-legacy.db"
+    raw_conn = sqlite3.connect(str(mig_db))
+    raw_conn.execute(
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, repo TEXT, status TEXT, prompt TEXT, target_machine TEXT)"
+    )
+    raw_conn.execute(
+        "INSERT INTO tasks (id, repo, status, prompt, target_machine) "
+        "VALUES ('t-leg', 'org/repo', 'queued', 'work', 'host-z')"
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    def _open_and_read() -> str | None:
+        s = TaskStoreV2(mig_db)
+        try:
+            t = s.get_task("t-leg")
+            return t.target if t is not None else None
+        finally:
+            s.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: _open_and_read(), range(4)))
+    assert results == ["host-z", "host-z", "host-z", "host-z"]
+
+    store = TaskStoreV2(tmp_path / "dispatch-r4.db")
+    try:
+        # 2. Pre-binding yield_task(..., preserve_pending=False) preserves cleanup obligations
+        # for pending_dedup_key and pending_worktree_id before clearing them!
+        bridge = _FakeKeyedBridge()
+        ws = _FakeWorkspaceAuthority()
+        t_pre = store.create_task(repo="org/repo", prompt="pre-binding yield", now=10.0).task
+        c_pre = store.claim_next("sup-1", repo="org/repo", now=10.0)
+        assert c_pre is not None and c_pre.pending_dedup_key is not None
+        pre_dk = c_pre.pending_dedup_key
+        store.record_pending_workspace(
+            t_pre.id, "sup-1", expected_attempt=c_pre.attempt, worktree_id="wt-pre-1", now=11.0
+        )
+        ref_pre = bridge.ensure_session(
+            dedup_key=pre_dk, target=None, worktree_id="wt-pre-1", prompt="pre-binding yield", task_id=t_pre.id
+        )
+        store.yield_task(t_pre.id, "sup-1", preserve_pending=False, now=12.0)
+        assert any(dk == pre_dk for dk, _tid, _sid in store.list_session_cleanups())
+        assert any(wt == "wt-pre-1" for wt, _tid in store.list_workspace_cleanups())
+        sup = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            workspaces=ws,
+            supervisor_id="sup-1",
+            repo="org/repo",
+            max_concurrent=1,
+            lease_seconds=30.0,
+        )
+        sup.run_cycle(now=15.0)
+        assert bridge.states[ref_pre.session_id] == "stopped"
+        assert ("wt-pre-1", t_pre.id) in ws.release_calls
+        # Clean up t_pre so queue is empty for next subtests.
+        store.complete_task(t_pre.id, worker="sup-1", now=16.0)
+        sup.run_cycle(now=17.0)
+
+        # 3. With max_concurrent=1, timeout-after-create in ensure_session holds the concurrency slot
+        # (next task does NOT launch!), whereas retry after backoff still succeeds within its slot!
+        t_to = store.create_task(repo="org/repo", prompt="timeout-1", now=100.0).task
+        t_next = store.create_task(repo="org/repo", prompt="next-2", now=101.0).task
+        orig_ensure = bridge.ensure_session
+        timed_out_once = False
+
+        def fail_once_after_create(**kw: object) -> BridgeSessionRef:
+            nonlocal timed_out_once
+            ref = orig_ensure(**kw)  # type: ignore[arg-type]
+            if kw.get("task_id") == t_to.id and not timed_out_once:
+                timed_out_once = True
+                raise TimeoutError("lost response after remote create")
+            return ref
+
+        bridge.ensure_session = fail_once_after_create  # type: ignore[method-assign]
+        r_to = sup.run_cycle(now=100.0)
+        # Neither t_to nor t_next dispatched because t_to's unresolved launch holds the 1 slot!
+        assert r_to.dispatched == []
+        # Even on a subsequent cycle before backoff expires, t_next STILL does not exceed max_concurrent=1!
+        assert sup.run_cycle(now=105.0).dispatched == []
+        # Once backoff expires, t_to retries within its own slot and converges!
+        r_retry = sup.run_cycle(now=130.0)
+        assert r_retry.dispatched == [t_to.id]
+        bridge.ensure_session = orig_ensure  # type: ignore[method-assign]
+        store.complete_task(t_to.id, worker="sup-1", now=135.0)
+        sup.run_cycle(now=136.0)
+        # Clean up t_next as well.
+        store.complete_task(t_next.id, worker="sup-1", now=137.0)
+        sup.run_cycle(now=138.0)
+
+        # 4. Abandoning a task DURING ensure_workspace() retains the rejected allocation for cleanup!
+        t_ab = store.create_task(repo="org/repo", prompt="abandon-during-alloc", now=200.0).task
+        orig_alloc = ws.ensure_workspace
+
+        def alloc_while_abandoned(*, repo: str, task_id: str, dedup_key: str) -> str:
+            wt = orig_alloc(repo=repo, task_id=task_id, dedup_key=dedup_key)
+            if task_id == t_ab.id:
+                store.abandon_task(t_ab.id, note="cancelled-mid-alloc", now=200.5)
+            return wt
+
+        ws.ensure_workspace = alloc_while_abandoned  # type: ignore[method-assign]
+        sup.run_cycle(now=200.0)
+        ws.ensure_workspace = orig_alloc  # type: ignore[method-assign]
+        cleanups = store.list_workspace_cleanups(repo="org/repo")
+        assert len(cleanups) == 1 and cleanups[0][1] == t_ab.id
+        orphan_wt = cleanups[0][0]
+        sup.run_cycle(now=205.0)
+        assert (orphan_wt, t_ab.id) in ws.release_calls
+        assert store.list_workspace_cleanups(repo="org/repo") == []
     finally:
         store.close()

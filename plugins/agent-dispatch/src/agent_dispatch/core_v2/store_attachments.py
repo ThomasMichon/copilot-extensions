@@ -293,6 +293,45 @@ class _StoreAttachmentsMixin:
                 (worktree_id, task_id, repo, target, ts),
             )
 
+    def enqueue_unadopted_workspace_cleanup(
+        self,
+        worktree_id: str,
+        *,
+        task_id: str,
+        repo: str | None = None,
+        target: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically enqueue a rejected workspace allocation ONLY if unadopted by any active row."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                in_att = store._conn.execute(
+                    "SELECT 1 FROM task_attachments "
+                    "WHERE worktree_id = ? AND detached_at IS NULL LIMIT 1",
+                    (worktree_id,),
+                ).fetchone()
+                in_pending = store._conn.execute(
+                    "SELECT 1 FROM tasks WHERE pending_worktree_id = ? LIMIT 1",
+                    (worktree_id,),
+                ).fetchone()
+                if in_att is not None or in_pending is not None:
+                    store._conn.execute("COMMIT")
+                    return False
+                store._conn.execute(
+                    "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                    "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (worktree_id, task_id, repo, target, ts),
+                )
+                store._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def list_workspace_cleanups(
         self,
         *,
