@@ -1,0 +1,9 @@
+{
+  "comment": "Add offline session-sync chunk-events with verified pre-chunk ZIP backups and restore",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}
