@@ -18,9 +18,11 @@ DEFAULT_USE_TGREP = "false"
 
 
 def _effective_copilot_home(env: dict[str, str]) -> Path:
-    override = env.get("COPILOT_HOME", "").strip()
-    if override and os.path.isabs(override):
-        return Path(override)
+    if "COPILOT_HOME" in env:
+        override = env["COPILOT_HOME"].strip()
+        if override and os.path.isabs(override):
+            return Path(override)
+        return Path.home() / ".copilot"
     return cfg.copilot_home()
 
 

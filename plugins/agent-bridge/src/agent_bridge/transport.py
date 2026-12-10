@@ -575,8 +575,6 @@ async def resolve_local_launch(
         copilot = _find_copilot(env, cwd=target.cwd, explicit_path=target.copilot_path)
         cmd = [copilot]
         work_dir = target.cwd
-        # Project launches receive these defaults from agent-worktrees' launch env.
-        _apply_local_launch_env_defaults(env, work_dir)
 
     require_path_hosting(work_dir)
     native_args = target.copilot_args
@@ -605,6 +603,13 @@ async def resolve_local_launch(
             native_args = _prepared_plugin_args(target, replacement)
             if target.elevated:
                 target.cwd = work_dir
+    if not target.uses_worktree_owner:
+        # Project launches receive these defaults from agent-worktrees' launch env.
+        _apply_local_launch_env_defaults(env, work_dir, plugin_args=native_args)
+    elif target.prepared_plugins is not None:
+        _apply_local_launch_env_defaults(
+            env, work_dir, plugin_args=native_args, include_rotation=False,
+        )
     # Assemble once after plugin preparation; envelope arguments are not an argv suffix.
     args = _append_local_launch_arguments(
         cmd, ["--acp", "--stdio", *native_args],

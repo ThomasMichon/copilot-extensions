@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import json
 import os
 from pathlib import Path
 
@@ -26,7 +28,7 @@ def _path_trusted(copilot_home: Path, target: Path) -> bool:
     if not config_path.is_file():
         return False
     try:
-        _, data = read_json_object(config_path)
+        _, data = read_json_object(config_path, jsonc_header=True)
     except (OSError, PluginStateError):
         return False
     folders = data.get("trustedFolders")
@@ -50,14 +52,53 @@ def _path_trusted(copilot_home: Path, target: Path) -> bool:
     return False
 
 
-def _agent_index_enabled(work_dir: str | None, env: dict[str, str]) -> bool:
+def _plugin_args_include_agent_index(plugin_args: Sequence[str] | None) -> bool:
+    """Return True when explicit ``--plugin-dir`` launch args load ``agent-index``."""
+    if not plugin_args:
+        return False
+    dirs: list[str] = []
+    idx = 0
+    while idx < len(plugin_args):
+        arg = plugin_args[idx]
+        if arg.startswith("--plugin-dir="):
+            dirs.append(arg.split("=", 1)[1])
+        elif arg == "--plugin-dir" and idx + 1 < len(plugin_args):
+            dirs.append(plugin_args[idx + 1])
+            idx += 1
+        idx += 1
+    for raw in dirs:
+        if not raw:
+            continue
+        root = Path(raw).expanduser()
+        manifest = root / "plugin.json"
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("name") == "agent-index":
+                return True
+        elif root.name == "agent-index":
+            return True
+    return False
+
+
+def _agent_index_enabled(
+    work_dir: str | None,
+    env: dict[str, str],
+    *,
+    plugin_args: Sequence[str] | None = None,
+) -> bool:
     """Return True when ``agent-index`` is active for this local launch.
 
     Non-project ACP launches cannot prompt for folder trust, so repository
     settings are only consulted when ``work_dir`` is already covered by the
     selected Copilot home's ``trustedFolders``; untrusted checkouts fall back
-    to global activation only.
+    to global activation only. Explicit ``--plugin-dir`` arguments prepared for
+    the child process are also honored.
     """
+    if _plugin_args_include_agent_index(plugin_args):
+        return True
     from plugin_activation import resolve_active_plugins
 
     copilot_home = _copilot_home_from_env(env)
@@ -82,8 +123,17 @@ def _agent_index_enabled(work_dir: str | None, env: dict[str, str]) -> bool:
     return bool(report.active)
 
 
-def apply_local_launch_env_defaults(env: dict[str, str], work_dir: str | None) -> None:
+def apply_local_launch_env_defaults(
+    env: dict[str, str],
+    work_dir: str | None,
+    *,
+    plugin_args: Sequence[str] | None = None,
+    include_rotation: bool = True,
+) -> None:
     """Apply event-log rotation and agent-index-gated tgrep defaults in place."""
-    env.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)
-    if USE_TGREP_ENV not in env and _agent_index_enabled(work_dir, env):
+    if include_rotation:
+        env.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)
+    if USE_TGREP_ENV not in env and _agent_index_enabled(
+        work_dir, env, plugin_args=plugin_args,
+    ):
         env[USE_TGREP_ENV] = DEFAULT_USE_TGREP

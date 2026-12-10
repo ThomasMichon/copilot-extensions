@@ -1184,6 +1184,14 @@ def test_build_env_resolves_agent_index_from_effective_copilot_home(
     )
     assert "USE_TGREP" not in m._build_env(inactive_profile)
 
+    # An explicitly empty COPILOT_HOME override resets to ~/.copilot rather than inheriting parent.
+    default_user_home = tmp_path / "default-user"
+    _install_agent_index(default_user_home / ".copilot", global_enabled=False)
+    monkeypatch.setattr(Path, "home", lambda: default_user_home)
+    assert "USE_TGREP" not in m._build_env(None, {"COPILOT_HOME": ""})
+    empty_profile = cfg.CopilotProfile(name="e", label="e", env={"COPILOT_HOME": ""})
+    assert "USE_TGREP" not in m._build_env(empty_profile)
+
     # Inactive parent home overridden by active repo/profile COPILOT_HOME disables tgrep,
     # while explicit USE_TGREP overrides still win.
     monkeypatch.setenv("COPILOT_HOME", str(inactive_home))

@@ -1524,7 +1524,9 @@ class TestLocalResolveBridgeFallback:
         repo = tmp_path / "repo"
         (repo / ".git").mkdir(parents=True)
         (copilot_home / "config.json").write_text(
-            json.dumps({"trustedFolders": [str(repo.resolve())]}), encoding="utf-8",
+            "// managed header comment\n"
+            + json.dumps({"trustedFolders": [str(repo.resolve())]}),
+            encoding="utf-8",
         )
         subdir = repo / "nested"
         subdir.mkdir()
@@ -1593,6 +1595,66 @@ class TestLocalResolveBridgeFallback:
         )
         _args, _cwd, env = await resolve_local_launch(target)
         assert env["USE_TGREP"] == "false"
+
+    @pytest.mark.asyncio
+    async def test_local_launch_evaluates_tgrep_after_plugin_preparation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        copilot_home = tmp_path / "copilot"
+        copilot_home.mkdir()
+        (copilot_home / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": False}}),
+            encoding="utf-8",
+        )
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (copilot_home / "config.json").write_text(
+            "// managed header\n" + json.dumps({"trustedFolders": [str(repo.resolve())]}),
+            encoding="utf-8",
+        )
+        prepared_plugin = tmp_path / "prepared-agent-index"
+        prepared_plugin.mkdir()
+        (prepared_plugin / "plugin.json").write_text(
+            json.dumps({"name": "agent-index", "version": "0.1.0"}), encoding="utf-8",
+        )
+        monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+        monkeypatch.delenv("USE_TGREP", raising=False)
+        executable = tmp_path / "copilot.exe"
+        executable.touch()
+        target = SpawnTarget(
+            type="local",
+            cwd=str(repo),
+            explicit_cwd=True,
+            copilot_path=str(executable),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": [], "automatic": []},
+        )
+
+        async def _fake_prepare(
+            _target: SpawnTarget, _cwd: str, _env: dict[str, str],
+            *, prepared_context: dict[str, Any] | None = None,
+        ) -> list[str]:
+            if prepared_context is not None:
+                prepared_context["applicable"] = True
+            return [f"--plugin-dir={prepared_plugin}"]
+
+        with patch("agent_bridge.venue_plugins.prepare_local_plugins", new=_fake_prepare):
+            _args, _cwd, env = await resolve_local_launch(target)
+        assert env["USE_TGREP"] == "false"
+
+        # Explicit USE_TGREP override is still preserved when preparation loads agent-index.
+        target_override = SpawnTarget(
+            type="local",
+            cwd=str(repo),
+            explicit_cwd=True,
+            copilot_path=str(executable),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": [], "automatic": []},
+            env={"USE_TGREP": "true"},
+        )
+        with patch("agent_bridge.venue_plugins.prepare_local_plugins", new=_fake_prepare):
+            _args, _cwd, env = await resolve_local_launch(target_override)
+        assert env["USE_TGREP"] == "true"
 
     @pytest.mark.asyncio
     async def test_local_launch_leaves_tgrep_unset_when_agent_index_inactive(
