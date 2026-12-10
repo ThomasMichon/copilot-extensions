@@ -3,24 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
 class AccountSelection:
     login: str | None
     configured: bool
-
-
-def account_selection(target: str | None) -> AccountSelection:
-    """Resolve identity and fallback policy from one canonical registry snapshot."""
-    from . import repos
-
-    registry = repos.read_registry(strict=True)
-    login = repos.account_for_github_slug(target, registry=registry)
-    configured = repos.account_for_github_slug(
-        target, registry=registry, configured_only=True,
-    )
-    return AccountSelection(login, bool(configured))
 
 
 class GitAuthArgs(list[str]):
@@ -42,6 +31,83 @@ class AccountCredentialError(RuntimeError):
         )
 
 
+class AmbiguousAccountError(AccountCredentialError, ValueError):
+    """Conflicting repository or owner-map entries prevent unambiguous selection."""
+
+    def __init__(self, target: str, detail: str) -> None:
+        RuntimeError.__init__(
+            self,
+            f"GitHub account selection for '{target}' is ambiguous ({detail}); "
+            "refusing ambient authentication. Reconcile repos.yaml so one "
+            "account applies unambiguously, then retry.",
+        )
+
+
+def _check_unambiguous_selection(target: str | None, registry: object) -> None:
+    """Refuse conflicting slug registrations or duplicate case-folded owner maps."""
+    from . import repos
+
+    if not target or not isinstance(registry, repos.ReposRegistry):
+        return
+
+    def _check_owner_map(owner: str | None) -> str | None:
+        if not owner:
+            return None
+        entries = [
+            login
+            for key, login in registry.account_map.items()
+            if key.casefold() == owner.casefold() and login
+        ]
+        if len(entries) > 1:
+            raise AmbiguousAccountError(
+                target, f"multiple account_map entries for owner '{owner}'",
+            )
+        return entries[0] if entries else (registry.default_account or None)
+
+    if "/" in target:
+        owner = target.split("/", 1)[0]
+        matches = [
+            entry
+            for entry in registry.repos.values()
+            if (repos.github_slug(entry.remote) or "").casefold() == target.casefold()
+        ]
+        if not matches:
+            _check_owner_map(owner)
+            return
+        owner_login = _check_owner_map(owner) if any(not entry.account for entry in matches) else None
+        if len(matches) > 1:
+            resolved = {
+                (entry.account or owner_login or "").casefold() or None
+                for entry in matches
+            }
+            if len(resolved) > 1:
+                raise AmbiguousAccountError(
+                    target,
+                    "multiple registered repositories share this slug with conflicting accounts",
+                )
+        return
+
+    entry = registry.repos.get(target)
+    if entry is not None:
+        if not entry.account:
+            _check_owner_map(repos.github_owner(entry.remote))
+        return
+    _check_owner_map(target)
+
+
+def account_selection(target: str | None) -> AccountSelection:
+    """Resolve identity and fallback policy from one canonical registry snapshot."""
+    from . import repos
+
+    registry = repos.read_registry(strict=True)
+    _check_unambiguous_selection(target, registry)
+    login = repos.account_for_github_slug(target, registry=registry)
+    configured = repos.account_for_github_slug(
+        target, registry=registry, configured_only=True,
+    )
+    return AccountSelection(login, bool(configured))
+
+
 def gh_token_for_target(selection: AccountSelection) -> str | None:
     """Resolve a credential without substituting an explicitly selected identity."""
     from . import git_ops
@@ -60,13 +126,13 @@ class CredentialObservationError(RuntimeError):
     def __init__(
         self, stage: str, code: str, *, exit_code: int | None = None,
         http_status: int | None = None,
-    ):
+    ) -> None:
         super().__init__(f"Repository authentication observation failed ({stage}: {code}).")
         self.stage, self.code, self.exit_code = stage, code, exit_code
         self.http_status = http_status
 
 
-def inspect_github_account(host: str, login: str, repository: str) -> dict:
+def inspect_github_account(host: str, login: str, repository: str) -> dict[str, Any]:
     """Observe the selected gh store and API, never acquisition or ambient auth."""
     from agent_procutil.owned_budget import OwnedExecutionBudget
 
@@ -76,7 +142,7 @@ def inspect_github_account(host: str, login: str, repository: str) -> dict:
     selected = SelectedGitHubAccount(
         host, login, repository, budget=budget, checkpoint=lambda: None,
     )
-    observations = {
+    observations: dict[str, Any] = {
         "credential": {"status": "not-observed"},
         "identity": {"status": "not-observed"},
         "repository_access": {"status": "not-observed"},
@@ -106,7 +172,7 @@ def inspect_github_account(host: str, login: str, repository: str) -> dict:
         if exc.code == "account-mismatch":
             observations["identity"] = {"status": "mismatch"}
             return {**observations, "status": "unavailable"}
-        failure = {"stage": exc.stage, "code": exc.code}
+        failure: dict[str, Any] = {"stage": exc.stage, "code": exc.code}
         if exc.exit_code is not None:
             failure["exit_code"] = exc.exit_code
         if exc.http_status is not None:

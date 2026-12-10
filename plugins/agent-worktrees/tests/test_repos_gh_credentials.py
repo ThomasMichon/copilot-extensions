@@ -101,3 +101,66 @@ def test_strict_repos_gh_rejects_non_slug_targets_before_credential_reads(
     output = capsys.readouterr()
     assert "owner/repository target" in output.out + output.err
     assert selections == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["conflicting-repo-accounts", "explicit-vs-unpinned-repo", "duplicate-owner-map-case"],
+)
+def test_strict_repos_gh_refuses_ambiguous_account_configuration_before_credential_reads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    registry = repos.ReposRegistry()
+    if case == "conflicting-repo-accounts":
+        registry.repos["clone-a"] = repos.RepoEntry(
+            name="clone-a", remote="https://github.com/Example/Repository.git", account="acct-a",
+        )
+        registry.repos["clone-b"] = repos.RepoEntry(
+            name="clone-b", remote="https://github.com/example/repository", account="acct-b",
+        )
+    elif case == "explicit-vs-unpinned-repo":
+        registry.repos["clone-a"] = repos.RepoEntry(
+            name="clone-a", remote="https://github.com/Example/Repository.git", account="acct-a",
+        )
+        registry.repos["clone-b"] = repos.RepoEntry(
+            name="clone-b", remote="https://github.com/example/repository.git", account="",
+        )
+    else:
+        registry.account_map["Example"] = "acct-a"
+        registry.account_map["example"] = "acct-b"
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "fixture-gh")
+    monkeypatch.setattr(repos, "read_registry", lambda **_kwargs: registry)
+    monkeypatch.setattr(repos, "find_repo", lambda name: registry.repos.get(name))
+    monkeypatch.setattr(
+        observation, "run_caller_owned",
+        lambda *_args, **_options: pytest.fail("ambiguous account must not read credentials"),
+    )
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *_args, **_options: pytest.fail("ambiguous account must not execute gh"),
+    )
+
+    rc = main.cmd_repos_dispatch([
+        "gh", "--require-account", "example/repository", "--", "api", "repos/example/repository",
+    ])
+    assert rc == 1
+    combined = capsys.readouterr()
+    assert "ambiguous" in (combined.out + combined.err).lower()
+
+
+def test_strict_repos_gh_allows_duplicate_slug_registrations_with_consistent_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = repos.ReposRegistry()
+    registry.repos["clone-a"] = repos.RepoEntry(
+        name="clone-a", remote="https://github.com/Example/Repository.git", account="acct-a",
+    )
+    registry.repos["clone-b"] = repos.RepoEntry(
+        name="clone-b", remote="https://github.com/example/repository", account="ACCT-A",
+    )
+    monkeypatch.setattr(repos, "read_registry", lambda **_kwargs: registry)
+
+    selection = repos_gh_credentials.account_selection("example/repository")
+    assert selection == AccountSelection("acct-a", True)
+
