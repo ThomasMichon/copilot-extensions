@@ -177,22 +177,24 @@ def acquire_session_ownership(session_dir: Path) -> Iterator[None]:
         if created_lock:
             with contextlib.suppress(OSError):
                 lock_path.unlink(missing_ok=True)
-        if sys.platform == "win32" and win_handle is not None:
-            import ctypes
+        if sys.platform == "win32":
+            if win_handle is not None:
+                import ctypes
 
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CloseHandle(win_handle)
-            with contextlib.suppress(OSError):
-                hold_path.unlink(missing_ok=True)
-        elif posix_fd is not None:
-            import fcntl
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CloseHandle(win_handle)
+                with contextlib.suppress(OSError):
+                    hold_path.unlink(missing_ok=True)
+        else:
+            if posix_fd is not None:
+                import fcntl
 
-            with contextlib.suppress(OSError):
-                fcntl.flock(posix_fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(posix_fd)
-            with contextlib.suppress(OSError):
-                hold_path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    fcntl.flock(posix_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(posix_fd)
+                with contextlib.suppress(OSError):
+                    hold_path.unlink(missing_ok=True)
 
 
 def _snapshot_head_stat(events_path: Path) -> tuple[bool, int, int, int, int] | None:
