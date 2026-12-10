@@ -472,7 +472,7 @@ def _publish_active_project(
                 runtime, project,
             )
             has_refreshes = bool(runtime.refreshes.pending(project))
-            if not untargeted and (has_targets or has_refreshes or allow_incremental is True):
+            if not untargeted and (has_targets or has_refreshes):
                 inc_count = _publish_active_project_incremental(
                     runtime, project, records, snapshot=snapshot,
                     tracking_dir=tracking_dir, targeted_paths=targeted_paths,
@@ -576,14 +576,20 @@ def _publish_active_project_incremental(
 
     # Scoped bridge/bare-orphan checks (never sweep all of <session-state> on incremental wakes).
     if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
-        bridge_live_wts, bridge_live_locks, bridge_changed = (
-            worktrees_incremental_liveness.targeted_bridge_live_worktrees(
-                snapshot, dirty_records, removed_ids=plan.removed_ids,
-            )
+        (
+            bridge_live_wts,
+            bridge_live_locks,
+            bridge_changed,
+            session_state_dir_mtime_ns,
+            known_bridge_dirs,
+        ) = worktrees_incremental_liveness.targeted_bridge_live_worktrees(
+            snapshot, dirty_records, removed_ids=plan.removed_ids,
         )
     else:
         bridge_live_wts = reclaim.live_bridge_worktrees()
         bridge_live_locks = {}
+        session_state_dir_mtime_ns = snapshot.session_state_dir_mtime_ns
+        known_bridge_dirs = snapshot.known_bridge_dirs
         bridge_changed = (bridge_live_wts ^ set(snapshot.bridge_live_wts)) & records_by_id.keys()
 
     if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
@@ -753,6 +759,8 @@ def _publish_active_project_incremental(
                 bare_orphan_sessions=bare_orphan_sessions,
                 bridge_live_wts=bridge_live_wts,
                 bridge_live_locks=bridge_live_locks,
+                session_state_dir_mtime_ns=session_state_dir_mtime_ns,
+                known_bridge_dirs=known_bridge_dirs,
                 dirty_active_claims=dirty_active_claims,
                 dirty_claim_deps=dirty_claim_deps,
                 dirty_active_ids=dirty_active_ids,
@@ -902,11 +910,16 @@ def _publish_active_project_records(
         if hasattr(runtime, "incremental"):
             new_rev = runtime.store.current_revision(project)
             if new_rev is not None:
-                bridge_live_locks = (
-                    worktrees_incremental_liveness.collect_bridge_live_locks(bridge_live_wts)
-                    if bridge_live_wts and reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS
-                    else {}
-                )
+                if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
+                    (
+                        bridge_live_locks,
+                        session_state_dir_mtime_ns,
+                        known_bridge_dirs,
+                    ) = worktrees_incremental_liveness.collect_bridge_live_locks(bridge_live_wts)
+                else:
+                    bridge_live_locks = {}
+                    session_state_dir_mtime_ns = None
+                    known_bridge_dirs = frozenset()
                 selection_rows = {row["id"]: _selection_from_row(row) for row in rows}
                 runtime.incremental.put(
                     project,
@@ -927,6 +940,8 @@ def _publish_active_project_records(
                         bare_orphan_sessions=bare_orphan_sessions,
                         bridge_live_wts=bridge_live_wts,
                         bridge_live_locks=bridge_live_locks,
+                        session_state_dir_mtime_ns=session_state_dir_mtime_ns,
+                        known_bridge_dirs=known_bridge_dirs,
                         active_claims_by_id=active_claims_by_id,
                         claim_deps_by_id=claim_deps_by_id,
                         active_worktree_ids=active_worktree_ids,

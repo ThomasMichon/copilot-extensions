@@ -10,34 +10,64 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from . import tracking
     from .worktrees_incremental import ProjectPublishSnapshot
 
 
-def collect_bridge_live_locks(bridge_live_wts: Iterable[str]) -> dict[str, frozenset[Path]]:
-    """Record every live ``bridge.lock`` path per worktree ID."""
+def collect_bridge_live_locks(
+    bridge_live_wts: Iterable[str],
+) -> tuple[dict[str, frozenset[Path]], int | None, frozenset[str]]:
+    """Record every live ``bridge.lock`` path per worktree ID plus ``<session-state>`` dir snapshot."""
     from . import locks, sessions
 
     live = set(bridge_live_wts)
-    if not live:
-        return {}
     found: dict[str, set[Path]] = {}
+    mtime_ns: int | None = None
+    known_dirs: set[str] = set()
     try:
         state_dir = sessions._session_state_dir()
         if not state_dir.exists():
-            return {}
-        for lock_path in state_dir.glob("*/bridge.lock"):
-            data = locks.read_lock(lock_path)
-            if data and locks.lock_is_live(data):
-                wt = data.get("worktree_id")
-                if wt and str(wt) in live:
-                    found.setdefault(str(wt), set()).add(lock_path)
+            return {}, None, frozenset()
+        mtime_ns = state_dir.stat().st_mtime_ns
+        with os.scandir(state_dir) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                known_dirs.add(entry.name)
+                if not live:
+                    continue
+                lock_path = Path(entry.path) / "bridge.lock"
+                data = locks.read_lock(lock_path)
+                if data and locks.lock_is_live(data):
+                    wt = data.get("worktree_id")
+                    if wt and str(wt) in live:
+                        found.setdefault(str(wt), set()).add(lock_path)
     except OSError:
-        return {wid: frozenset(paths) for wid, paths in found.items()}
-    return {wid: frozenset(paths) for wid, paths in found.items()}
+        return {wid: frozenset(paths) for wid, paths in found.items()}, mtime_ns, frozenset(known_dirs)
+    return {wid: frozenset(paths) for wid, paths in found.items()}, mtime_ns, frozenset(known_dirs)
+
+
+def _record_known_session_ids(record: tracking.WorktreeRecord) -> set[str]:
+    from . import tracking as tracking_mod
+
+    sids: set[str] = set()
+    for attr in ("head_session", "resolved_head_session"):
+        val = getattr(record, attr, None)
+        if isinstance(val, str) and val:
+            sids.add(val)
+    for entry in getattr(record, "sessions", None) or ():
+        sid = getattr(entry, "session_id", None)
+        if isinstance(sid, str) and sid:
+            sids.add(sid)
+    leg = tracking_mod.derive_execution_leg(record)
+    if leg is not None:
+        leg_sid = leg.blob.get("session_id")
+        if isinstance(leg_sid, str) and leg_sid:
+            sids.add(leg_sid)
+    return {sid for sid in sids if "/" not in sid and "\\" not in sid and ".." not in sid}
 
 
 def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[str]]]:
@@ -63,11 +93,15 @@ def targeted_bridge_live_worktrees(
     dirty_records: Iterable[tracking.WorktreeRecord],
     *,
     removed_ids: frozenset[str],
-) -> tuple[set[str], dict[str, frozenset[Path]], set[str]]:
-    """Update ``bridge_live_wts`` touching ONLY known live locks and dirty records' sessions.
+) -> tuple[set[str], dict[str, frozenset[Path]], set[str], int | None, frozenset[str]]:
+    """Update ``bridge_live_wts`` touching ONLY known live locks, dirty sessions, and new dirs.
 
     Retains all live lock paths per worktree so one exiting session never clears
-    ``session_bridge_live`` while another live lock for the same worktree remains.
+    ``session_bridge_live`` while another live lock for that worktree remains.
+    When ``<session-state>``'s directory mtime changes (a new session directory
+    was created), checks ``bridge.lock`` in ONLY the newly added directory names
+    so unregistered bridge sessions are discovered without sweeping unrelated
+    session history.
     """
     from . import locks, sessions
 
@@ -95,15 +129,40 @@ def targeted_bridge_live_worktrees(
                 newly_changed.add(wid)
 
     state_dir = sessions._session_state_dir()
+    mtime_ns = snapshot.session_state_dir_mtime_ns
+    known_dirs = snapshot.known_bridge_dirs
+    try:
+        if state_dir.exists():
+            current_mtime = state_dir.stat().st_mtime_ns
+            if current_mtime != mtime_ns:
+                current_dirs: set[str] = set()
+                with os.scandir(state_dir) as entries:
+                    for entry in entries:
+                        if entry.is_dir():
+                            current_dirs.add(entry.name)
+                new_dirs = current_dirs - set(known_dirs)
+                for dirname in new_dirs:
+                    lock_path = state_dir / dirname / "bridge.lock"
+                    data = locks.read_lock(lock_path)
+                    if data and locks.lock_is_live(data):
+                        wt = str(data.get("worktree_id") or "")
+                        if wt and wt not in removed_ids:
+                            was_live = wt in live_wts
+                            live_wts.add(wt)
+                            live_locks.setdefault(wt, set()).add(lock_path)
+                            if not was_live:
+                                newly_changed.add(wt)
+                mtime_ns = current_mtime
+                known_dirs = frozenset(current_dirs)
+    except OSError:
+        pass
+
     for rec in dirty_records:
         wid = rec.worktree_id
         was_live = wid in live_wts
         discovered = set(live_locks.get(wid, ()))
         if state_dir.exists():
-            for entry in getattr(rec, "sessions", None) or ():
-                sid = getattr(entry, "session_id", None)
-                if not sid or "/" in sid or "\\" in sid or ".." in sid:
-                    continue
+            for sid in _record_known_session_ids(rec):
                 lock_path = state_dir / sid / "bridge.lock"
                 data = locks.read_lock(lock_path)
                 if data and locks.lock_is_live(data) and str(data.get("worktree_id") or "") == wid:
@@ -117,7 +176,13 @@ def targeted_bridge_live_worktrees(
         if (wid in live_wts) != was_live:
             newly_changed.add(wid)
 
-    return live_wts, {wid: frozenset(paths) for wid, paths in live_locks.items()}, newly_changed
+    return (
+        live_wts,
+        {wid: frozenset(paths) for wid, paths in live_locks.items()},
+        newly_changed,
+        mtime_ns,
+        known_dirs,
+    )
 
 
 def targeted_bare_orphan_worktrees(
@@ -130,7 +195,9 @@ def targeted_bare_orphan_worktrees(
     """Update ``bare_orphan_wts`` touching ONLY dirty and previously-orphan records' sessions.
 
     Revalidates both registered sessions and previously discovered unregistered
-    bare-orphan session IDs retained in ``snapshot.bare_orphan_sessions``.
+    bare-orphan session IDs retained in ``snapshot.bare_orphan_sessions``, using
+    a single batched ``resolve_bound_copilots`` call so pane-TTY discovery runs
+    at most once per publication.
     """
     from . import process_table_cache, reclaim, reclaim_binding, session_dir_cache, sessions
 
@@ -149,7 +216,7 @@ def targeted_bare_orphan_worktrees(
         bare_sessions.clear()
         return bare_wts, bare_sessions, newly_changed
 
-    check_ids = (
+    check_ids = sorted(
         {rec.worktree_id for rec in dirty_records}
         | (bare_wts & records_by_id.keys())
         | (bare_sessions.keys() & records_by_id.keys())
@@ -157,28 +224,24 @@ def targeted_bare_orphan_worktrees(
     if not check_ids:
         return bare_wts, bare_sessions, newly_changed
 
-    me = os.getpid()
-    table: dict[int, dict[str, Any]] | None = None
-
-    for wid in sorted(check_ids):
+    # Gather lock-bearing session IDs across all checked worktrees before resolving once.
+    sid_to_wids: dict[str, set[str]] = {}
+    prev_discovered_by_wt: dict[str, frozenset[str]] = {}
+    all_candidate_sids: set[str] = set()
+    for wid in check_ids:
         rec = records_by_id.get(wid)
         if rec is None:
             continue
-        was_bare = wid in bare_wts
         prev_discovered = bare_sessions.get(wid, frozenset())
-        reg_sessions = getattr(rec, "sessions", None) or ()
+        prev_discovered_by_wt[wid] = prev_discovered
         sid_set: set[str] = set(prev_discovered)
-        for entry in reg_sessions:
+        for entry in getattr(rec, "sessions", None) or ():
             sid = getattr(entry, "session_id", None)
             if isinstance(sid, str) and sid:
                 sid_set.add(sid)
-        sids = [
-            sid for sid in sorted(sid_set)
-            if "/" not in sid and "\\" not in sid and ".." not in sid
-        ]
-        # Skip process-table construction when none of this record's sessions hold a lock.
-        candidate_sids: list[str] = []
-        for sid in sids:
+        for sid in sorted(sid_set):
+            if "/" in sid or "\\" in sid or ".." in sid:
+                continue
             sdir = state_dir / sid
             if not sdir.is_dir():
                 continue
@@ -188,32 +251,45 @@ def targeted_bare_orphan_worktrees(
                 else reclaim._lock_pids(sdir)
             )
             if pids:
-                candidate_sids.append(sid)
+                all_candidate_sids.add(sid)
+                sid_to_wids.setdefault(sid, set()).add(wid)
 
-        confirmed_sids: set[str] = set()
-        if candidate_sids:
-            if table is None:
-                table = process_table_cache.cached(reclaim.build_process_table)
-            for finding in reclaim_binding.resolve_bound_copilots(
-                session_ids=candidate_sids,
-                worktree_id=wid,
-                table=table,
-            ):
-                if finding.get("homing") != "bare":
+    confirmed_by_wt: dict[str, set[str]] = {wid: set() for wid in check_ids}
+    if all_candidate_sids:
+        me = os.getpid()
+        table = process_table_cache.cached(reclaim.build_process_table)
+        for finding in reclaim_binding.resolve_bound_copilots(
+            session_ids=sorted(all_candidate_sids),
+            table=table,
+        ):
+            if finding.get("homing") != "bare":
+                continue
+            finding_sid = str(finding.get("session_id") or "")
+            if not finding_sid:
+                continue
+            subtree = {finding["pid"]} | reclaim.descendants_of(finding["pid"], table)
+            if me in subtree:
+                continue
+            finding_cwd = finding.get("cwd")
+            finding_wt = finding.get("worktree_id")
+            for wid in sid_to_wids.get(finding_sid, ()):
+                rec = records_by_id.get(wid)
+                if rec is None:
                     continue
-                finding_cwd = finding.get("cwd")
-                finding_sid = str(finding.get("session_id") or "")
+                if finding_wt and finding_wt != wid and finding_sid not in prev_discovered_by_wt[wid]:
+                    continue
                 if (
                     rec.worktree_path
                     and finding_cwd
                     and not reclaim._cwd_under(finding_cwd, rec.worktree_path)
-                    and finding_sid not in prev_discovered
+                    and finding_sid not in prev_discovered_by_wt[wid]
                 ):
                     continue
-                subtree = {finding["pid"]} | reclaim.descendants_of(finding["pid"], table)
-                if me not in subtree and finding_sid:
-                    confirmed_sids.add(finding_sid)
+                confirmed_by_wt[wid].add(finding_sid)
 
+    for wid in check_ids:
+        was_bare = wid in bare_wts
+        confirmed_sids = confirmed_by_wt.get(wid, set())
         if confirmed_sids:
             bare_wts.add(wid)
             bare_sessions[wid] = frozenset(confirmed_sids)

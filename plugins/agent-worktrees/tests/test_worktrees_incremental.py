@@ -634,3 +634,157 @@ def test_deleting_finalized_caller_clears_delegate_finalizable_to_match_full(
     assert inc_del == full_del
     rt.shutdown()
     rt_full.shutdown()
+
+
+def test_owner_resume_and_liveness_timestamp_refresh_invalidates_owner_ref_dependents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    owner = _make_record(wt_root, track_dir, "owner-wt", status="active")
+    owner.started_at = "2020-01-01T00:00:00+00:00"
+    tracking.save_record(owner, track_dir / "owner-wt.yaml")
+
+    owned = _make_record(wt_root, track_dir, "owned-wt", status="active")
+    owned.owner_ref = f"{owner.execution_machine}/demo/owner-wt"
+    tracking.save_record(owned, track_dir / "owned-wt.yaml")
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"pad-{i:02d}")
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 8
+
+    # Resume owner (updates last_resumed_at without changing status) -> owned-wt must refresh.
+    calls["classified"].clear()
+    owner.last_resumed_at = "2026-12-10T09:00:00+00:00"
+    tracking.save_record(owner, track_dir / "owner-wt.yaml")
+    rt.note_changed(owner.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == owner.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert sorted(calls["classified"]) == ["owned-wt", "owner-wt"]
+
+    # Timestamp-only bound_live_at refresh -> owned-wt must refresh too.
+    calls["classified"].clear()
+    owner.bound_live = True
+    owner.bound_live_at = "2026-12-10T09:05:00+00:00"
+    tracking.save_record(owner, track_dir / "owner-wt.yaml")
+    rt.note_changed(owner.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == owner.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert sorted(calls["classified"]) == ["owned-wt", "owner-wt"]
+
+    rt_full = WorktreesRuntime(tmp_path / "full-owner.db")
+    rt_full.activate()
+    assert producer.publish_active_project(rt_full, allow_incremental=False) == 8
+    inc_owned = rt.store.read("demo", worktree_id="owned-wt", contract_version=2)["worktrees"][0]
+    full_owned = rt_full.store.read("demo", worktree_id="owned-wt", contract_version=2)["worktrees"][0]
+    inc_owned.pop("semantic_revision", None)
+    full_owned.pop("semantic_revision", None)
+    assert inc_owned == full_owned
+    rt.shutdown()
+    rt_full.shutdown()
+
+
+def test_newly_created_unregistered_bridge_lock_detected_on_targeted_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import locks
+
+    wt_root, track_dir, rt, _calls = _setup_project(tmp_path, monkeypatch)
+    wt_bridge = _make_record(wt_root, track_dir, "wt-bridge", sessions_list=[])
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"pad-{i:02d}")
+
+    monkeypatch.setattr(locks, "lock_is_live", lambda data: bool(data and data.get("pid") == 77777))
+    assert producer.publish_active_project(rt, allow_incremental=False) == 7
+    assert not rt.store.read("demo", worktree_id="wt-bridge")["worktrees"][0].get("session_bridge_live")
+
+    # Create a new unregistered session dir carrying bridge.lock after initial snapshot.
+    state_dir = sessions._session_state_dir()
+    lock_path = state_dir / "unreg-bridge-new" / "bridge.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(json.dumps({"pid": 77777, "worktree_id": "wt-bridge"}), encoding="utf-8")
+    # Ensure directory mtime visibly advances even on coarse filesystem clocks.
+    st = state_dir.stat()
+    os.utime(state_dir, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    rt.note_changed(wt_bridge.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == wt_bridge.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 7
+    assert rt.store.read("demo", worktree_id="wt-bridge")["worktrees"][0].get("session_bridge_live") is True
+    rt.shutdown()
+
+
+def test_multiple_retained_bare_orphans_share_single_resolve_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import reclaim, reclaim_binding
+
+    wt_root, track_dir, rt, _calls = _setup_project(tmp_path, monkeypatch)
+    wt1 = _make_record(wt_root, track_dir, "wt-bare-1", sessions_list=[])
+    wt2 = _make_record(wt_root, track_dir, "wt-bare-2", sessions_list=[])
+    other = _make_record(wt_root, track_dir, "wt-other")
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"pad-{i:02d}")
+
+    state_dir = sessions._session_state_dir()
+    for sid, pid in (("unreg-1", 88801), ("unreg-2", 88802)):
+        sdir = state_dir / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / f"inuse.{pid}.lock").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(
+        reclaim, "build_process_table",
+        lambda: {88801: {"pid": 88801, "ppid": 1}, 88802: {"pid": 88802, "ppid": 1}},
+    )
+    monkeypatch.setattr(reclaim, "descendants_of", lambda pid, table: set())
+
+    resolve_calls: list[Any] = []
+
+    def fake_resolve(*, session_ids: Any = None, **kw: Any) -> list[dict[str, Any]]:
+        resolve_calls.append(tuple(session_ids) if session_ids is not None else None)
+        all_findings = [
+            {
+                "session_id": "unreg-1", "pid": 88801, "start_time": 1.0,
+                "cwd": wt1.worktree_path, "worktree_id": "wt-bare-1", "homing": "bare",
+            },
+            {
+                "session_id": "unreg-2", "pid": 88802, "start_time": 1.0,
+                "cwd": wt2.worktree_path, "worktree_id": "wt-bare-2", "homing": "bare",
+            },
+        ]
+        if session_ids is None:
+            return all_findings
+        wanted = set(session_ids)
+        return [f for f in all_findings if f["session_id"] in wanted]
+
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", fake_resolve)
+    monkeypatch.setattr(reclaim_binding, "resolve_bound_copilots", fake_resolve)
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 9
+    resolve_calls.clear()
+
+    # Unrelated targeted wake must batch BOTH retained orphans into ONE resolve_bound_copilots call.
+    rt.note_changed(other.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == other.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 9
+    assert len(resolve_calls) == 1
+    assert set(resolve_calls[0]) == {"unreg-1", "unreg-2"}
+    assert rt.store.read("demo", worktree_id="wt-bare-1")["worktrees"][0].get("session_bare_orphan") is True
+    assert rt.store.read("demo", worktree_id="wt-bare-2")["worktrees"][0].get("session_bare_orphan") is True
+    rt.shutdown()
+
+
+def test_wake_without_targets_or_refreshes_falls_back_to_full_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    for i in range(8):
+        _make_record(wt_root, track_dir, f"wt-{i:02d}")
+    assert producer.publish_active_project(rt, allow_incremental=False) == 8
+
+    # Even when allow_incremental=True (backstop not due), an epoch invalidation / wake
+    # with no bounded changed paths and no pending point refreshes must run a full publish.
+    calls["classified"].clear()
+    rt.invalidate_publication("demo")
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert len(calls["classified"]) == 8
+    rt.shutdown()

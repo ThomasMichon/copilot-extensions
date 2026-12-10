@@ -182,6 +182,8 @@ class ProjectPublishSnapshot:
     bare_orphan_sessions: dict[str, frozenset[str]]
     bridge_live_wts: frozenset[str]
     bridge_live_locks: dict[str, frozenset[Path]]
+    session_state_dir_mtime_ns: int | None
+    known_bridge_dirs: frozenset[str]
     active_claims_by_id: dict[str, frozenset[tuple[str, str]]]
     claim_deps_by_id: dict[str, frozenset[str]]
     in_project_claim_targets: dict[str, frozenset[str]]
@@ -340,6 +342,8 @@ def build_snapshot(
     bare_orphan_sessions: dict[str, frozenset[str]],
     bridge_live_wts: set[str],
     bridge_live_locks: dict[str, frozenset[Path]],
+    session_state_dir_mtime_ns: int | None,
+    known_bridge_dirs: frozenset[str],
     active_claims_by_id: dict[str, frozenset[tuple[str, str]]],
     claim_deps_by_id: dict[str, frozenset[str]],
     active_worktree_ids: set[str],
@@ -374,6 +378,8 @@ def build_snapshot(
         bare_orphan_sessions=dict(bare_orphan_sessions),
         bridge_live_wts=frozenset(bridge_live_wts),
         bridge_live_locks=dict(bridge_live_locks),
+        session_state_dir_mtime_ns=session_state_dir_mtime_ns,
+        known_bridge_dirs=frozenset(known_bridge_dirs),
         active_claims_by_id=dict(active_claims_by_id),
         claim_deps_by_id=dict(claim_deps_by_id),
         in_project_claim_targets=in_project_targets,
@@ -404,6 +410,8 @@ def update_snapshot(
     bare_orphan_sessions: dict[str, frozenset[str]],
     bridge_live_wts: set[str],
     bridge_live_locks: dict[str, frozenset[Path]],
+    session_state_dir_mtime_ns: int | None,
+    known_bridge_dirs: frozenset[str],
     dirty_active_claims: dict[str, frozenset[tuple[str, str]]],
     dirty_claim_deps: dict[str, frozenset[str]],
     dirty_active_ids: set[str],
@@ -469,6 +477,8 @@ def update_snapshot(
         bare_orphan_sessions=dict(bare_orphan_sessions),
         bridge_live_wts=frozenset(bridge_live_wts),
         bridge_live_locks=dict(bridge_live_locks),
+        session_state_dir_mtime_ns=session_state_dir_mtime_ns,
+        known_bridge_dirs=frozenset(known_bridge_dirs),
         active_claims_by_id=active_claims,
         claim_deps_by_id=claim_deps,
         in_project_claim_targets=in_project_targets,
@@ -542,8 +552,13 @@ def _owner_liveness_changed(
         or prev.completed_at != cur.completed_at
         or prev.worktree_path != cur.worktree_path
         or prev.branch != cur.branch
+        or prev.started_at != cur.started_at
+        or prev.last_resumed_at != cur.last_resumed_at
+        or prev.sessions != cur.sessions
         or prev.mux_live != cur.mux_live
+        or prev.mux_live_at != cur.mux_live_at
         or prev.bound_live != cur.bound_live
+        or prev.bound_live_at != cur.bound_live_at
     )
 
 
