@@ -449,3 +449,39 @@ def test_validate_promoted_commit_admits_squash_landed_snapshot_beyond_64_main_c
     tampered_sha = _git(repo, "commit-tree", tampered_tree, "-p", main_before, "-m", "amended candidate")
     with pytest.raises(pf.PromotedFootprintError, match="amended promoted commits are refused"):
         pf.validate_promoted_commit(repo, tampered_sha)
+
+
+def test_validate_promoted_directory_generation_backed_layout(tmp_path: Path) -> None:
+    root = tmp_path / "local-promoted"
+    gen = root / "generations" / "gen-001"
+    (gen / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen / "wheels").mkdir(parents=True)
+    manifest = _local_manifest(wheels_dir="generations/gen-001/wheels")
+    manifest["generation_dir"] = "generations/gen-001"
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+    observed = pf.validate_promoted_directory(root)
+    assert observed["kind"] == "local-promotion"
+    assert observed["root"] == str(root)
+    assert observed["generation_root"] == str(gen)
+
+    # Wheels outside the selected generation fail closed.
+    (root / "wheels").mkdir()
+    outside_wheels = dict(manifest, wheels_dir="wheels")
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(outside_wheels), encoding="utf-8")
+    with pytest.raises(pf.PromotedFootprintError, match="wheels directory"):
+        pf.validate_promoted_directory(root)
+
+    # .changefiles inside the selected generation fails closed.
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    (gen / ".changefiles").mkdir()
+    with pytest.raises(pf.PromotedFootprintError, match="raw source footprint"):
+        pf.validate_promoted_directory(root)
+    (gen / ".changefiles").rmdir()
+
+    # Traversal in generation_dir fails closed.
+    bad_gen = dict(manifest, generation_dir="../escape")
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(bad_gen), encoding="utf-8")
+    with pytest.raises(pf.PromotedFootprintError, match="invalid generation_dir"):
+        pf.validate_promoted_directory(root)
+
