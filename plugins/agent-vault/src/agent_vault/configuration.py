@@ -12,6 +12,7 @@ from types import ModuleType
 from typing import Any, cast
 
 from configuration_context import context_from_owner, delivered_context, read_owner_context, ready_owner_prefix
+from configuration_context.footprint import same_owner
 from configuration_layers import Composition, ConfigurationError, Layer, compose, read_source
 
 from . import _peer_launch as _peer_launch
@@ -243,10 +244,7 @@ def owner_report(root: Path, *, native_default: bool = False) -> dict[str, objec
         if own is not None:
             return report
         fresh = _legacy_report(root)
-        if fresh is None or any(
-            context_from_owner(fresh)[key] != context_from_owner(report)[key]
-            for key in ("repository_id", "installation_cell")
-        ):
+        if fresh is None or not same_owner(context_from_owner(fresh), context_from_owner(report)):
             raise ConfigurationError("delivered configuration has no matching qualified owner")
         return fresh
     if own is None:

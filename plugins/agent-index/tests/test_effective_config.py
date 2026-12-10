@@ -779,6 +779,88 @@ def test_readonly_index_resolver_refuses_before_import(tmp_path: Path, monkeypat
         )
 
 
+@pytest.mark.parametrize("overridden", [False, True])
+@pytest.mark.parametrize("delivered", [None, "legacy-registry", "foreign"])
+def test_application_footprint_reads_sibling_worktrees_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivered: str | None, overridden: bool,
+) -> None:
+    from agent_index import config as cfg
+    from agent_index import configuration_layers
+
+    home = tmp_path / "home"
+    apps = home / ".copilot-extensions" / "apps"
+    slot = apps / "agent-index" / "versions" / "1.0.0"
+    for module in (cfg, configuration_layers):
+        installed = slot / ".venv" / "lib" / "agent_index" / Path(str(module.__file__)).name
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        installed.touch()
+        monkeypatch.setattr(module, "__file__", str(installed))
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir()
+    for source in (PLUGIN / "scripts").glob("versioned_runtime*.py"):
+        shutil.copy2(source, bootstrap / source.name)
+    runtime = _knowledge_overlay._load_peer_launch()._load_primitive(
+        bootstrap / "versioned_runtime.py", "_test_index_application_runtime",
+    )
+    pythons: dict[str, Path] = {}
+    for name, peer in (("app", apps / "agent-worktrees"), ("legacy", home / ".agent-worktrees")):
+        pythons[name] = peer / "versions" / "1.0.0" / "Scripts" / "python.exe"
+        pythons[name].parent.mkdir(parents=True)
+        pythons[name].touch()
+        runtime.mark_complete(peer, "1.0.0")
+        (peer / "current-version").write_text("1.0.0", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
+    for key in (
+        "AGENT_WORKTREES_HOME", "AGENT_HOME", cfg.INSTALLATION_CONTEXT_ENV,
+        "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    if overridden:
+        # Inherited legacy pins never redirect an application slot's registry.
+        monkeypatch.setenv("AGENT_WORKTREES_HOME", str(home / ".agent-worktrees"))
+        monkeypatch.setenv("AGENT_HOME", str(home))
+    registry = home / ".copilot-extensions" / "registry"
+    assert cfg._agent_worktrees_home() == registry
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    report = {"schema": "agent-worktrees.configuration", "version": 1, "context": {
+        "repository_id": "selected-repository", "execution_machine": "worker",
+        "installation_cell": str(registry), "binding": "unbound", "base_root": str(repository),
+    }}
+    if delivered is not None:
+        # A session that started on the legacy footprint carries the legacy registry cell.
+        inherited = json.loads(json.dumps(report))
+        inherited["context"]["installation_cell"] = str(
+            home / ".agent-worktrees" if delivered == "legacy-registry" else tmp_path / "foreign-cell"
+        )
+        monkeypatch.setenv("AGENT_CONFIGURATION_CONTEXT", json.dumps(inherited))
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        environment = kwargs["env"]
+        assert isinstance(environment, dict)
+        assert argv[0] == str(pythons["app"])
+        assert "AGENT_HOME" not in environment
+        assert "AGENT_WORKTREES_HOME" not in environment
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(report).encode(), b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def owner() -> object:
+        return configuration_layers.owner_report(
+            repository, state_policy=lambda root: ("ready", False),
+        )
+
+    if delivered == "foreign":
+        with pytest.raises(ValueError, match="differs from the current owner"):
+            owner()
+    else:
+        assert owner() == report
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("typed", [False, True])
 def test_readonly_same_cell_state_root_preserves_compatibility_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, typed: bool,

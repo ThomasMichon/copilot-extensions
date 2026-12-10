@@ -72,16 +72,27 @@ def current_platform() -> str:
     return _identity.detect_platform()
 
 
+def _registry_dir(home_dir: Path | None) -> Path:
+    """The Worktrees registry: the suite registry from an application slot."""
+    if home_dir is None:
+        from configuration_context.footprint import application_root, registry_root
+
+        application = application_root("agent-machines", origin=__file__)
+        if application is not None:
+            return registry_root(application)
+    return (home_dir or home()) / _AWT
+
+
 def registry_path(home_dir: Path | None = None) -> Path:
-    return (home_dir or home()) / _AWT / "repos.yaml"
+    return _registry_dir(home_dir) / "repos.yaml"
 
 
 def projects_path(home_dir: Path | None = None) -> Path:
-    return (home_dir or home()) / _AWT / "projects.yaml"
+    return _registry_dir(home_dir) / "projects.yaml"
 
 
 def global_config_path(home_dir: Path | None = None) -> Path:
-    return (home_dir or home()) / _AWT / PROJECT_CONFIG_FILE
+    return _registry_dir(home_dir) / PROJECT_CONFIG_FILE
 
 
 @dataclass

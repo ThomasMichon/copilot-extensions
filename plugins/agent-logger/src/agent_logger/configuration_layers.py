@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
 from configuration_context import context_from_owner, delivered_context, read_owner_context
+from configuration_context.footprint import (
+    application_root, retained_runtime_sdk, same_owner, worktrees_runtime_root,
+)
 from configuration_layers import Layer, LayerOwner, compose
 
 from . import _peer_launch as _peer_launch
@@ -19,9 +21,12 @@ def _legacy_owner_prefix() -> list[str]:
 
     from .repo_trust import _default_repos_yaml_root
 
-    bootstrap = Path(sys.prefix) / ".runtime-bootstrap" / "versioned_runtime.py"
-    if bootstrap.is_file() and not bootstrap.is_symlink():
+    application = application_root("agent-logger", origin=__file__)
+    bootstrap = retained_runtime_sdk()
+    if bootstrap is not None:
         path = bootstrap
+    elif application is not None:
+        return []
     else:
         payload = Path(__file__).resolve().parents[2]
         manifest = payload / "plugin.json"
@@ -36,9 +41,11 @@ def _legacy_owner_prefix() -> list[str]:
 
     qualify_resolver(path, "agent-logger", "agent_logger")
     sdk = _peer_launch._load_primitive(path, "_logger_configuration_versioned_runtime")
-    return ready_owner_prefix(
-        _default_repos_yaml_root().absolute(), "agent_worktrees", resolver=sdk.resolve_python,
+    runtime = (
+        worktrees_runtime_root(application) if application is not None
+        else _default_repos_yaml_root().absolute()
     )
+    return ready_owner_prefix(runtime, "agent_worktrees", resolver=sdk.resolve_python)
 
 
 def worktrees_owner_command(home: Path) -> tuple[list[str], dict[str, str] | None, dict[str, Any] | None]:
@@ -62,7 +69,8 @@ def worktrees_owner_command(home: Path) -> tuple[list[str], dict[str, str] | Non
         from .repo_trust import _default_repos_yaml_root
 
         environment = _peer_launch.legacy_peer_environment(dict(os.environ))
-        environment["AGENT_HOME"] = str(_default_repos_yaml_root().parent)
+        if application_root("agent-logger", origin=__file__) is None:
+            environment["AGENT_HOME"] = str(_default_repos_yaml_root().parent)
     return prefix, environment, own
 
 
@@ -78,10 +86,7 @@ def _owner_report(root: Path, home: Path) -> dict[str, Any] | None:
         context = context_from_owner(fresh)
         if own is not None and context["installation_cell"] != str(own["cellRoot"]):
             raise ValueError("configuration owner belongs to another installation cell")
-        if report is not None and (
-            context["repository_id"] != context_from_owner(report)["repository_id"]
-            or context["installation_cell"] != context_from_owner(report)["installation_cell"]
-        ):
+        if report is not None and not same_owner(context, context_from_owner(report)):
             raise ValueError("configuration projection differs from the current owner")
     return fresh
 
