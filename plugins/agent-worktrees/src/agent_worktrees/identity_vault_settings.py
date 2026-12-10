@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
 
@@ -23,6 +24,10 @@ ENV_KEYS = frozenset({
 
 def settings_path() -> Path:
     return cfg.install_dir() / "identity-vault.json"
+
+
+def policy_path() -> Path:
+    return cfg.install_dir() / "identity-vault-policy.json"
 
 
 def validate_argv(value: object) -> list[str]:
@@ -48,7 +53,7 @@ def validate_entry(value: object) -> str:
     return value
 
 
-def validate_settings(value: object) -> dict:
+def validate_settings(value: object) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {"version", "argv", "entry", "env"}:
         raise ValueError("invalid identity vault configuration")
     if type(value["version"]) is not int or value["version"] != 1:
@@ -85,7 +90,7 @@ def validate_settings(value: object) -> dict:
     return value
 
 
-def load_settings() -> dict | None:
+def load_settings() -> dict[str, Any] | None:
     path = settings_path()
     try:
         with path.open("rb") as stream:
@@ -112,7 +117,74 @@ def configured() -> bool:
         return True
 
 
-def source_environment(settings: dict) -> dict[str, str]:
+def validate_policy(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {"version", "require_encrypted"}:
+        raise ValueError("invalid identity vault policy")
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise ValueError("unsupported identity vault policy version")
+    if type(value["require_encrypted"]) is not bool:
+        raise ValueError("require_encrypted must be a boolean")
+    return value
+
+
+def load_policy() -> dict[str, Any] | None:
+    path = policy_path()
+    try:
+        with path.open("rb") as stream:
+            encoded = stream.read(4097)
+    except FileNotFoundError:
+        return None
+    if len(encoded) > 4096:
+        raise ValueError("identity vault policy is oversized")
+    try:
+        return validate_policy(json.loads(encoded))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("identity vault policy is unreadable") from exc
+
+
+def save_policy(*, require_encrypted: bool) -> None:
+    if type(require_encrypted) is not bool:
+        raise ValueError("require_encrypted must be a boolean")
+    path = policy_path()
+    if not require_encrypted:
+        path.unlink(missing_ok=True)
+        return
+    doc = validate_policy({"version": 1, "require_encrypted": True})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".identity-vault-policy-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(doc, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def require_encrypted_configured() -> bool:
+    """True when strict encrypted PR attribution enforcement is active for identity-vault.
+
+    Fails closed (returns ``True``) if ``identity-vault-policy.json`` or
+    ``identity-vault.json`` exists but is unreadable or malformed so a corrupted
+    policy or source file can never silently disable strict encryption enforcement.
+    """
+    try:
+        policy = load_policy()
+    except (OSError, ValueError):
+        return True
+    if policy and policy.get("require_encrypted"):
+        return True
+    try:
+        load_settings()
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def source_environment(settings: dict[str, Any]) -> dict[str, str]:
     env = os.environ.copy()
     for key in ENV_KEYS | {"COPILOT_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"}:
         env.pop(key, None)
@@ -135,7 +207,7 @@ def discovery_environment(context: str | None = None) -> dict[str, str]:
     return env
 
 
-def save_settings(settings: dict) -> None:
+def save_settings(settings: dict[str, Any]) -> None:
     validate_settings(settings)
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
