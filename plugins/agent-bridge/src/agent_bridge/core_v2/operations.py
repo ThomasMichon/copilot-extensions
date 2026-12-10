@@ -1,0 +1,480 @@
+"""Caller-keyed idempotent operation store and in-process duplicate convergence.
+
+Supports the simplified agent-bridge internal core: mutating operations
+(create/ensure, prompt submit, resume, stop) carry a caller-supplied
+``dedup_key`` scoped to a target or session. Matching retries return the
+existing outcome, concurrent identical requests converge on one execution,
+and reusing a key with a different command or payload fails explicitly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+
+class OperationStatus(str, Enum):
+    """Lifecycle state of a keyed operation record."""
+
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+class OperationConflictError(ValueError):
+    """Raised when an existing dedup key is reused with a different kind or payload."""
+
+    def __init__(self, *, scope: str, dedup_key: str, existing_kind: str, requested_kind: str) -> None:
+        self.scope = scope
+        self.dedup_key = dedup_key
+        self.existing_kind = existing_kind
+        self.requested_kind = requested_kind
+        super().__init__(
+            f"Operation dedup_key {dedup_key!r} in scope {scope!r} already exists "
+            f"with incompatible kind/payload (existing={existing_kind!r}, requested={requested_kind!r})."
+        )
+
+
+@dataclass(frozen=True)
+class OperationRecord:
+    """Durable record for one caller-keyed operation."""
+
+    scope: str
+    dedup_key: str
+    kind: str
+    payload_hash: str
+    status: OperationStatus
+    result: dict[str, Any] | None
+    error: str | None
+    created_at: float
+    updated_at: float
+
+
+@dataclass(frozen=True)
+class AcquireResult:
+    """Outcome of attempting to acquire execution rights for a dedup key."""
+
+    acquired: bool
+    record: OperationRecord
+
+
+@dataclass(frozen=True)
+class ExecuteResult:
+    """Outcome of executing or converging on an async keyed operation."""
+
+    executed: bool
+    record: OperationRecord
+
+
+def payload_hash(payload: Any) -> str:
+    """Return a deterministic SHA-256 hex digest for a JSON-serializable payload."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _require_non_empty(name: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _row_to_record(row: sqlite3.Row) -> OperationRecord:
+    raw_result = row["result_json"]
+    parsed_result: dict[str, Any] | None = None
+    if raw_result is not None:
+        loaded = json.loads(raw_result)
+        if isinstance(loaded, dict):
+            parsed_result = loaded
+    return OperationRecord(
+        scope=str(row["scope"]),
+        dedup_key=str(row["dedup_key"]),
+        kind=str(row["kind"]),
+        payload_hash=str(row["payload_hash"]),
+        status=OperationStatus(str(row["status"])),
+        result=parsed_result,
+        error=str(row["error"]) if row["error"] is not None else None,
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+    )
+
+
+class OperationStore:
+    """Thread-safe SQLite store for `(scope, dedup_key)` idempotency records."""
+
+    _SCHEMA_SQL = """
+    CREATE TABLE IF NOT EXISTS v2_operations (
+        scope TEXT NOT NULL,
+        dedup_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result_json TEXT,
+        error TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (scope, dedup_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_v2_operations_updated_at
+        ON v2_operations (updated_at);
+    """
+
+    def __init__(self, db_path: Path | str, *, busy_timeout_ms: int = 5000) -> None:
+        self._db_path = Path(db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self._db_path),
+            timeout=busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.executescript(self._SCHEMA_SQL)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> OperationStore:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def acquire(
+        self,
+        *,
+        scope: str,
+        dedup_key: str,
+        kind: str,
+        payload: Any = None,
+        retry_failed: bool = False,
+        now: float | None = None,
+    ) -> AcquireResult:
+        """Atomically claim a new `(scope, dedup_key)` or return the existing record.
+
+        Raises ``OperationConflictError`` if the key exists with a different
+        ``kind`` or ``payload``. When ``retry_failed`` is true and the stored
+        record is ``FAILED``, it transitions back to ``PENDING`` and is acquired.
+        """
+        _require_non_empty("scope", scope)
+        _require_non_empty("dedup_key", dedup_key)
+        _require_non_empty("kind", kind)
+        digest = payload_hash(payload)
+        ts = time.time() if now is None else float(now)
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO v2_operations
+                        (scope, dedup_key, kind, payload_hash, status, result_json, error, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                    """,
+                    (scope, dedup_key, kind, digest, OperationStatus.PENDING.value, ts, ts),
+                )
+                if cur.rowcount == 1:
+                    self._conn.execute("COMMIT")
+                    return AcquireResult(
+                        acquired=True,
+                        record=OperationRecord(
+                            scope=scope,
+                            dedup_key=dedup_key,
+                            kind=kind,
+                            payload_hash=digest,
+                            status=OperationStatus.PENDING,
+                            result=None,
+                            error=None,
+                            created_at=ts,
+                            updated_at=ts,
+                        ),
+                    )
+
+                row = self._conn.execute(
+                    "SELECT * FROM v2_operations WHERE scope = ? AND dedup_key = ?",
+                    (scope, dedup_key),
+                ).fetchone()
+                if row is None:  # pragma: no cover - guarded by BEGIN IMMEDIATE
+                    raise RuntimeError("Operation row vanished inside transaction")
+                existing = _row_to_record(row)
+                if existing.kind != kind or existing.payload_hash != digest:
+                    self._conn.execute("ROLLBACK")
+                    raise OperationConflictError(
+                        scope=scope,
+                        dedup_key=dedup_key,
+                        existing_kind=existing.kind,
+                        requested_kind=kind,
+                    )
+
+                if retry_failed and existing.status is OperationStatus.FAILED:
+                    self._conn.execute(
+                        """
+                        UPDATE v2_operations
+                        SET status = ?, result_json = NULL, error = NULL, updated_at = ?
+                        WHERE scope = ? AND dedup_key = ?
+                        """,
+                        (OperationStatus.PENDING.value, ts, scope, dedup_key),
+                    )
+                    self._conn.execute("COMMIT")
+                    return AcquireResult(
+                        acquired=True,
+                        record=OperationRecord(
+                            scope=existing.scope,
+                            dedup_key=existing.dedup_key,
+                            kind=existing.kind,
+                            payload_hash=existing.payload_hash,
+                            status=OperationStatus.PENDING,
+                            result=None,
+                            error=None,
+                            created_at=existing.created_at,
+                            updated_at=ts,
+                        ),
+                    )
+
+                self._conn.execute("COMMIT")
+                return AcquireResult(acquired=False, record=existing)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def complete(
+        self,
+        *,
+        scope: str,
+        dedup_key: str,
+        result: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> OperationRecord:
+        """Mark an existing operation record as succeeded."""
+        ts = time.time() if now is None else float(now)
+        encoded = json.dumps(result, sort_keys=True, separators=(",", ":")) if result is not None else None
+        return self._transition(
+            scope=scope,
+            dedup_key=dedup_key,
+            status=OperationStatus.SUCCEEDED,
+            result_json=encoded,
+            error=None,
+            ts=ts,
+        )
+
+    def fail(
+        self,
+        *,
+        scope: str,
+        dedup_key: str,
+        error: str,
+        now: float | None = None,
+    ) -> OperationRecord:
+        """Mark an existing operation record as failed."""
+        _require_non_empty("error", error)
+        ts = time.time() if now is None else float(now)
+        return self._transition(
+            scope=scope,
+            dedup_key=dedup_key,
+            status=OperationStatus.FAILED,
+            result_json=None,
+            error=error,
+            ts=ts,
+        )
+
+    def _transition(
+        self,
+        *,
+        scope: str,
+        dedup_key: str,
+        status: OperationStatus,
+        result_json: str | None,
+        error: str | None,
+        ts: float,
+    ) -> OperationRecord:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    UPDATE v2_operations
+                    SET status = ?, result_json = ?, error = ?, updated_at = ?
+                    WHERE scope = ? AND dedup_key = ?
+                    """,
+                    (status.value, result_json, error, ts, scope, dedup_key),
+                )
+                if cur.rowcount == 0:
+                    self._conn.execute("ROLLBACK")
+                    raise KeyError(f"Unknown operation ({scope!r}, {dedup_key!r})")
+                row = self._conn.execute(
+                    "SELECT * FROM v2_operations WHERE scope = ? AND dedup_key = ?",
+                    (scope, dedup_key),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                assert row is not None
+                return _row_to_record(row)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def get(self, *, scope: str, dedup_key: str) -> OperationRecord | None:
+        """Return the operation record for `(scope, dedup_key)`, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM v2_operations WHERE scope = ? AND dedup_key = ?",
+                (scope, dedup_key),
+            ).fetchone()
+            return _row_to_record(row) if row is not None else None
+
+    def list_scope(self, scope: str, *, status: OperationStatus | None = None) -> list[OperationRecord]:
+        """List all recorded operations for a scope, optionally filtered by status."""
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM v2_operations WHERE scope = ? ORDER BY created_at ASC, dedup_key ASC",
+                    (scope,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM v2_operations
+                    WHERE scope = ? AND status = ?
+                    ORDER BY created_at ASC, dedup_key ASC
+                    """,
+                    (scope, status.value),
+                ).fetchall()
+            return [_row_to_record(r) for r in rows]
+
+    def prune(self, *, older_than_seconds: float, now: float | None = None) -> int:
+        """Delete terminal (`succeeded`/`failed`) records older than ``older_than_seconds``.
+
+        Pending records are never pruned so interrupted operations remain visible
+        for rediscovery.
+        """
+        if older_than_seconds < 0:
+            raise ValueError("older_than_seconds must be non-negative")
+        cutoff = (time.time() if now is None else float(now)) - older_than_seconds
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM v2_operations
+                    WHERE status IN (?, ?) AND updated_at < ?
+                    """,
+                    (OperationStatus.SUCCEEDED.value, OperationStatus.FAILED.value, cutoff),
+                )
+                self._conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+
+class AsyncOperationCoordinator:
+    """In-process async coordinator that converges concurrent duplicate requests.
+
+    When multiple coroutines call :meth:`run` concurrently with the same
+    ``(scope, dedup_key)`` and matching payload, only one executes ``fn`` while
+    concurrent duplicates await the same task and receive its persisted result.
+    If a prior process left the key ``PENDING``, ``run`` returns that pending
+    record without re-running ``fn`` so the caller can reconcile via live
+    rediscovery.
+    """
+
+    def __init__(self, store: OperationStore) -> None:
+        self._store = store
+        self._in_flight: dict[tuple[str, str], asyncio.Task[OperationRecord]] = {}
+        self._register_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def _get_register_lock(self, key: tuple[str, str]) -> asyncio.Lock:
+        lock = self._register_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._register_locks[key] = lock
+        return lock
+
+    async def run(
+        self,
+        *,
+        scope: str,
+        dedup_key: str,
+        kind: str,
+        payload: Any,
+        fn: Callable[[], Awaitable[dict[str, Any] | None]],
+        retry_failed: bool = False,
+    ) -> ExecuteResult:
+        """Acquire or converge on ``(scope, dedup_key)`` and run ``fn`` if won."""
+        key = (scope, dedup_key)
+        task_to_await: asyncio.Task[OperationRecord] | None = None
+        executed = False
+
+        async with self._get_register_lock(key):
+            acq = await asyncio.to_thread(
+                self._store.acquire,
+                scope=scope,
+                dedup_key=dedup_key,
+                kind=kind,
+                payload=payload,
+                retry_failed=retry_failed,
+            )
+            if not acq.acquired:
+                existing_task = self._in_flight.get(key)
+                if existing_task is not None and acq.record.status is OperationStatus.PENDING:
+                    task_to_await = existing_task
+                else:
+                    return ExecuteResult(executed=False, record=acq.record)
+            else:
+                executed = True
+
+                async def _execute() -> OperationRecord:
+                    try:
+                        result = await fn()
+                    except Exception as exc:
+                        return await asyncio.to_thread(
+                            self._store.fail,
+                            scope=scope,
+                            dedup_key=dedup_key,
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                    return await asyncio.to_thread(
+                        self._store.complete,
+                        scope=scope,
+                        dedup_key=dedup_key,
+                        result=result,
+                    )
+
+                def _cleanup(_done: asyncio.Task[OperationRecord], k: tuple[str, str] = key) -> None:
+                    self._in_flight.pop(k, None)
+                    lock = self._register_locks.get(k)
+                    if lock is not None and not lock.locked():
+                        self._register_locks.pop(k, None)
+
+                task: asyncio.Task[OperationRecord] = asyncio.create_task(_execute())
+                self._in_flight[key] = task
+                task.add_done_callback(_cleanup)
+                task_to_await = task
+
+        record = await asyncio.shield(task_to_await)
+        return ExecuteResult(executed=executed, record=record)
+
+    async def shutdown(self) -> None:
+        """Cancel and await any still-running internal tasks during daemon shutdown."""
+        tasks = list(self._in_flight.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._in_flight.clear()
+        self._register_locks.clear()

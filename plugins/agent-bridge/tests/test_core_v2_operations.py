@@ -1,0 +1,255 @@
+"""Focused tests for agent_bridge.core_v2.operations."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_bridge.core_v2 import (
+    AsyncOperationCoordinator,
+    OperationConflictError,
+    OperationStatus,
+    OperationStore,
+    payload_hash,
+)
+
+
+def test_acquire_complete_and_idempotent_replay(tmp_path: Path) -> None:
+    db_path = tmp_path / "ops.db"
+    with OperationStore(db_path) as store:
+        first = store.acquire(
+            scope="sess-1",
+            dedup_key="msg-1",
+            kind="submit_prompt",
+            payload={"text": "hello", "seq": 1},
+            now=100.0,
+        )
+        assert first.acquired is True
+        assert first.record.status is OperationStatus.PENDING
+        assert first.record.payload_hash == payload_hash({"seq": 1, "text": "hello"})
+
+        completed = store.complete(
+            scope="sess-1",
+            dedup_key="msg-1",
+            result={"turn_id": "t-42"},
+            now=101.0,
+        )
+        assert completed.status is OperationStatus.SUCCEEDED
+        assert completed.result == {"turn_id": "t-42"}
+
+        replay = store.acquire(
+            scope="sess-1",
+            dedup_key="msg-1",
+            kind="submit_prompt",
+            payload={"seq": 1, "text": "hello"},
+            now=102.0,
+        )
+        assert replay.acquired is False
+        assert replay.record.status is OperationStatus.SUCCEEDED
+        assert replay.record.result == {"turn_id": "t-42"}
+
+
+def test_payload_or_kind_conflict_raises(tmp_path: Path) -> None:
+    db_path = tmp_path / "ops.db"
+    with OperationStore(db_path) as store:
+        store.acquire(scope="sess-1", dedup_key="k1", kind="submit_prompt", payload={"text": "a"})
+
+        with pytest.raises(OperationConflictError) as exc_payload:
+            store.acquire(scope="sess-1", dedup_key="k1", kind="submit_prompt", payload={"text": "b"})
+        assert exc_payload.value.dedup_key == "k1"
+
+        with pytest.raises(OperationConflictError) as exc_kind:
+            store.acquire(scope="sess-1", dedup_key="k1", kind="stop_session", payload={"text": "a"})
+        assert exc_kind.value.existing_kind == "submit_prompt"
+        assert exc_kind.value.requested_kind == "stop_session"
+
+
+def test_failed_operation_replay_and_explicit_retry(tmp_path: Path) -> None:
+    db_path = tmp_path / "ops.db"
+    with OperationStore(db_path) as store:
+        store.acquire(scope="target:wt-1", dedup_key="launch-1", kind="ensure_session", payload={"repo": "r"}, now=10.0)
+        failed = store.fail(scope="target:wt-1", dedup_key="launch-1", error="ssh timeout", now=11.0)
+        assert failed.status is OperationStatus.FAILED
+        assert failed.error == "ssh timeout"
+
+        # Default acquire returns cached failure without re-executing.
+        replay = store.acquire(
+            scope="target:wt-1", dedup_key="launch-1", kind="ensure_session", payload={"repo": "r"}, now=12.0
+        )
+        assert replay.acquired is False
+        assert replay.record.status is OperationStatus.FAILED
+
+        # Explicit retry_failed transitions back to PENDING and grants acquisition.
+        retried = store.acquire(
+            scope="target:wt-1",
+            dedup_key="launch-1",
+            kind="ensure_session",
+            payload={"repo": "r"},
+            retry_failed=True,
+            now=13.0,
+        )
+        assert retried.acquired is True
+        assert retried.record.status is OperationStatus.PENDING
+        assert retried.record.error is None
+
+
+def test_prune_removes_old_terminal_records_and_keeps_pending(tmp_path: Path) -> None:
+    db_path = tmp_path / "ops.db"
+    with OperationStore(db_path) as store:
+        store.acquire(scope="s", dedup_key="pending-old", kind="k", payload=1, now=10.0)
+        store.acquire(scope="s", dedup_key="done-old", kind="k", payload=2, now=10.0)
+        store.complete(scope="s", dedup_key="done-old", result={"ok": True}, now=15.0)
+        store.acquire(scope="s", dedup_key="done-fresh", kind="k", payload=3, now=95.0)
+        store.complete(scope="s", dedup_key="done-fresh", result={"ok": True}, now=96.0)
+
+        removed = store.prune(older_than_seconds=50.0, now=100.0)
+        assert removed == 1
+        assert store.get(scope="s", dedup_key="done-old") is None
+        assert store.get(scope="s", dedup_key="pending-old") is not None
+        assert store.get(scope="s", dedup_key="done-fresh") is not None
+
+
+def test_cross_instance_single_winner_acquisition(tmp_path: Path) -> None:
+    db_path = tmp_path / "ops.db"
+    with OperationStore(db_path) as store_a, OperationStore(db_path) as store_b:
+        first = store_a.acquire(scope="s", dedup_key="shared", kind="create", payload={"x": 1})
+        second = store_b.acquire(scope="s", dedup_key="shared", kind="create", payload={"x": 1})
+        assert first.acquired is True
+        assert second.acquired is False
+        assert second.record.status is OperationStatus.PENDING
+
+
+def test_async_coordinator_converges_concurrent_duplicates(tmp_path: Path) -> None:
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        calls = 0
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def work() -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return {"session_id": "s-99"}
+
+        with OperationStore(db_path) as store:
+            coord = AsyncOperationCoordinator(store)
+            t1 = asyncio.create_task(
+                coord.run(scope="target:a", dedup_key="k1", kind="ensure", payload={"t": "a"}, fn=work)
+            )
+            await started.wait()
+            t2 = asyncio.create_task(
+                coord.run(scope="target:a", dedup_key="k1", kind="ensure", payload={"t": "a"}, fn=work)
+            )
+            await asyncio.sleep(0.02)
+            release.set()
+
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert calls == 1
+            assert r1.executed is True
+            assert r2.executed is False
+            assert r1.record.status is OperationStatus.SUCCEEDED
+            assert r2.record.status is OperationStatus.SUCCEEDED
+            assert r1.record.result == {"session_id": "s-99"}
+            assert r2.record.result == {"session_id": "s-99"}
+            await coord.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_async_coordinator_records_exception_as_failed_for_all_waiters(tmp_path: Path) -> None:
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def broken() -> dict[str, Any]:
+            started.set()
+            await release.wait()
+            raise RuntimeError("host unreachable")
+
+        with OperationStore(db_path) as store:
+            coord = AsyncOperationCoordinator(store)
+            t1 = asyncio.create_task(
+                coord.run(scope="s", dedup_key="k-fail", kind="submit", payload={"p": 1}, fn=broken)
+            )
+            await started.wait()
+            t2 = asyncio.create_task(
+                coord.run(scope="s", dedup_key="k-fail", kind="submit", payload={"p": 1}, fn=broken)
+            )
+            await asyncio.sleep(0.02)
+            release.set()
+
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert r1.record.status is OperationStatus.FAILED
+            assert r2.record.status is OperationStatus.FAILED
+            assert r1.record.error == "RuntimeError: host unreachable"
+            assert r2.record.error == "RuntimeError: host unreachable"
+            await coord.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_async_coordinator_returns_stale_pending_from_prior_process_without_reexecuting(tmp_path: Path) -> None:
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        with OperationStore(db_path) as prior_store:
+            prior_store.acquire(scope="s", dedup_key="k-crash", kind="submit", payload={"p": 1})
+
+        calls = 0
+
+        async def work() -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            return {"ok": True}
+
+        with OperationStore(db_path) as store:
+            coord = AsyncOperationCoordinator(store)
+            res = await coord.run(scope="s", dedup_key="k-crash", kind="submit", payload={"p": 1}, fn=work)
+            assert calls == 0
+            assert res.executed is False
+            assert res.record.status is OperationStatus.PENDING
+            await coord.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_async_coordinator_simultaneous_burst_and_waiter_cancellation(tmp_path: Path) -> None:
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        calls = 0
+        release = asyncio.Event()
+
+        async def work() -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            await release.wait()
+            return {"converged": True}
+
+        with OperationStore(db_path) as store:
+            coord = AsyncOperationCoordinator(store)
+            waiters = [
+                asyncio.create_task(
+                    coord.run(scope="s", dedup_key="burst", kind="ensure", payload={"x": 1}, fn=work)
+                )
+                for _ in range(8)
+            ]
+            await asyncio.sleep(0.03)
+            # Cancelling one waiter does not abort the shared operation for the other waiters.
+            waiters[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiters[0]
+
+            release.set()
+            results = await asyncio.gather(*waiters[1:])
+            assert calls == 1
+            assert all(r.record.status is OperationStatus.SUCCEEDED for r in results)
+            assert all(r.record.result == {"converged": True} for r in results)
+            assert sum(1 for r in results if r.executed) <= 1
+            await coord.shutdown()
+
+    asyncio.run(_run())
