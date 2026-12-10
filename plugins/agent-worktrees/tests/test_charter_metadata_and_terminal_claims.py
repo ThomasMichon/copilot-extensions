@@ -8,13 +8,17 @@ from typing import Any
 import pytest
 
 from agent_worktrees import (
+    __main__ as core,
     charter_metadata,
     obligations,
+    pr_observation_persistence,
     terminal_claim_reconcile,
     tracking,
     tracking_claims,
     worktrees_current_rows,
+    worktrees_projection,
 )
+from agent_worktrees.providers.base import PullResult
 
 
 def _make_record(tracking_dir: Path, worktree_id: str) -> tracking.WorktreeRecord:
@@ -37,10 +41,11 @@ def _make_record(tracking_dir: Path, worktree_id: str) -> tracking.WorktreeRecor
     return tracking.load_record(yaml_path)
 
 
-def test_charter_sidecar_crud_validation_and_selection_row(tmp_path: Path) -> None:
+def test_charter_sidecar_crud_projection_and_non_yaml_namespace(tmp_path: Path) -> None:
     rec = _make_record(tmp_path, "wt-charter-1")
     assert charter_metadata.load_charter_for_record(rec) is None
     assert "charter" not in worktrees_current_rows.selection_row(rec)
+    assert "charter" not in core._worktree_to_dict(rec)
 
     created = charter_metadata.update_charter(
         tmp_path,
@@ -54,6 +59,12 @@ def test_charter_sidecar_crud_validation_and_selection_row(tmp_path: Path) -> No
     assert created.charter_kind == "completion"
     assert created.root_goal == "Ship structured charter metadata"
 
+    # Charter sidecar uses .charter suffix and never enters *.yaml tracking scans.
+    sidecar = charter_metadata.charter_path(tmp_path, "wt-charter-1")
+    assert sidecar.name == "wt-charter-1.charter"
+    assert [p.name for p in tmp_path.glob("*.yaml")] == ["wt-charter-1.yaml"]
+    assert [r.worktree_id for r in tracking.list_records(tmp_path)] == ["wt-charter-1"]
+
     # Partial update preserves omitted fields.
     updated = charter_metadata.update_charter(
         tmp_path,
@@ -66,10 +77,28 @@ def test_charter_sidecar_crud_validation_and_selection_row(tmp_path: Path) -> No
     assert updated.effort_ref == "efforts/active/demo/README.md"
     assert updated.delivery_bar == "merged"
 
-    # Cached fleet snapshot selection_row includes charter in O(1).
-    row: dict[str, Any] = worktrees_current_rows.selection_row(rec)
-    assert row["charter"]["charter_kind"] == "completion"
-    assert row["charter"]["delivery_bar"] == "merged"
+    # Both resident projection (materialize + WorktreesProjection) and non-resident
+    # shared serialization (_worktree_to_dict) include charter.
+    non_resident: dict[str, Any] = core._worktree_to_dict(rec)
+    assert non_resident["charter"]["charter_kind"] == "completion"
+    assert non_resident["charter"]["delivery_bar"] == "merged"
+
+    rows = worktrees_current_rows.materialize(
+        [rec],
+        serialize=core._worktree_to_dict,
+        observed_at=1.0,
+        state_map={},
+        mux_map={},
+        session_ctx=None,
+        bare_orphan_wts=set(),
+        bridge_live_wts=set(),
+    )
+    store = worktrees_projection.WorktreesProjection(tmp_path / "current.sqlite3")
+    store.publish("example-repo", rows, observed_at=1.0)
+    published = store.read("example-repo")
+    assert len(published["worktrees"]) == 1
+    assert published["worktrees"][0]["charter"]["charter_kind"] == "completion"
+    assert published["worktrees"][0]["charter"]["delivery_bar"] == "merged"
 
     # Reject invalid charter_kind and path traversal.
     with pytest.raises(ValueError, match="invalid charter_kind"):
@@ -87,10 +116,27 @@ def test_charter_sidecar_crud_validation_and_selection_row(tmp_path: Path) -> No
         delivery_bar="",
     )
     assert cleared is None
-    assert not charter_metadata.charter_path(tmp_path, "wt-charter-1").exists()
+    assert not sidecar.exists()
 
 
-def test_release_cached_terminal_pr_claims_preserves_open_and_non_pr(tmp_path: Path) -> None:
+def test_update_charter_requires_sidecar_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_record(tmp_path, "wt-lock-1")
+    seen_require_sidecar: list[bool] = []
+    real_lock = tracking._RecordLock
+
+    def _spy_lock(*args: Any, **kwargs: Any) -> Any:
+        seen_require_sidecar.append(bool(kwargs.get("require_sidecar", False)))
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(tracking, "_RecordLock", _spy_lock)
+    updated = charter_metadata.update_charter(tmp_path, "wt-lock-1", root_goal="Guarded write")
+    assert updated is not None
+    assert seen_require_sidecar == [True]
+
+
+def test_release_cached_terminal_pr_claims_uses_allowlist_and_respects_content_contained(
+    tmp_path: Path,
+) -> None:
     rec = _make_record(tmp_path, "wt-claims-1")
     rec.prs = [
         tracking.PRRecord(
@@ -114,6 +160,21 @@ def test_release_cached_terminal_pr_claims_preserves_open_and_non_pr(tmp_path: P
             repo="org/repo",
             state="open",
         ),
+        tracking.PRRecord(
+            number=104,
+            url="https://github.com/org/repo/pull/104",
+            branch="pr/unknown-state",
+            repo="org/repo",
+            state="unexpected_state",
+        ),
+        tracking.PRRecord(
+            number=105,
+            url="https://github.com/org/repo/pull/105",
+            branch="pr/contained-open",
+            repo="org/repo",
+            state="merged",
+            provider_open_contained=True,
+        ),
     ]
     rec.resources = [
         tracking_claims.ResourceClaim(
@@ -129,6 +190,12 @@ def test_release_cached_terminal_pr_claims_preserves_open_and_non_pr(tmp_path: P
             kind="pr", ref="org/repo#103", created_at="2026-01-01T00:00:00", state="active"
         ),
         tracking_claims.ResourceClaim(
+            kind="pr", ref="org/repo#104", created_at="2026-01-01T00:00:00", state="active"
+        ),
+        tracking_claims.ResourceClaim(
+            kind="pr", ref="org/repo#105", created_at="2026-01-01T00:00:00", state="active"
+        ),
+        tracking_claims.ResourceClaim(
             kind="worktree",
             ref="host-a/example-repo/child-1",
             created_at="2026-01-01T00:00:00",
@@ -142,4 +209,74 @@ def test_release_cached_terminal_pr_claims_preserves_open_and_non_pr(tmp_path: P
     assert states["org/repo#101"] == obligations.RELEASED
     assert states["https://github.com/org/repo/pull/102"] == obligations.RELEASED
     assert states["org/repo#103"] == obligations.ACTIVE
+    assert states["org/repo#104"] == obligations.ACTIVE
+    assert states["org/repo#105"] == obligations.ACTIVE
     assert states["host-a/example-repo/child-1"] == obligations.ACTIVE
+
+
+def test_persist_observation_preserves_claim_when_open_pr_content_contained(
+    tmp_path: Path,
+) -> None:
+    rec = _make_record(tmp_path, "wt-obs-1")
+    pr = tracking.PRRecord(
+        number=201,
+        url="https://github.com/org/repo/pull/201",
+        branch="pr/contained",
+        repo="org/repo",
+        provider="github",
+        state="open",
+        head_sha="abc123",
+    )
+    rec.prs = [pr]
+    rec.resources = [
+        tracking_claims.ResourceClaim(
+            kind="pr",
+            ref="https://github.com/org/repo/pull/201",
+            created_at="2026-01-01T00:00:00",
+            state="active",
+        )
+    ]
+    tracking.save_record(rec, rec.yaml_path)
+    loaded = tracking.load_record(rec.yaml_path)
+    active = loaded.prs[0]
+
+    pull = PullResult(
+        number=201,
+        url="https://github.com/org/repo/pull/201",
+        state="open",
+        merged=False,
+        head_ref="pr/contained",
+        base_ref="main",
+        head_sha="abc123",
+    )
+    # Provider says open (provider_terminal=False) while containment resolved merged:
+    # claim must stay active both immediately and across subsequent cached sweeps.
+    pr_observation_persistence.persist_observation(
+        loaded, active, state="open", resolved="merged", provider_terminal=False, pull=pull
+    )
+    reloaded = tracking.load_record(rec.yaml_path)
+    assert reloaded.prs[0].state == "merged"
+    assert reloaded.prs[0].provider_open_contained is True
+    assert reloaded.resources[0].state == obligations.ACTIVE
+    assert terminal_claim_reconcile.release_cached_terminal_pr_claims(reloaded) == []
+
+    # Once the provider confirms termination, provider_open_contained clears and claim releases.
+    pr_observation_persistence.persist_observation(
+        reloaded,
+        reloaded.prs[0],
+        state="merged",
+        resolved="merged",
+        provider_terminal=True,
+        pull=PullResult(
+            number=201,
+            url="https://github.com/org/repo/pull/201",
+            state="merged",
+            merged=True,
+            head_ref="pr/contained",
+            base_ref="main",
+            head_sha="abc123",
+        ),
+    )
+    final_rec = tracking.load_record(rec.yaml_path)
+    assert final_rec.prs[0].provider_open_contained is False
+    assert final_rec.resources[0].state == obligations.RELEASED

@@ -5,11 +5,17 @@ from __future__ import annotations
 from . import obligations, tracking, tracking_claims
 
 
+_CONFIRMED_TERMINAL_PR_STATES = frozenset({"merged", "closed"})
+
+
 def _terminal_pr_identities(record: tracking.WorktreeRecord) -> set[str]:
-    """Collect normalized claim refs for every PR already recorded merged/closed."""
+    """Collect normalized claim refs for every PR with provider-confirmed termination."""
     identities: set[str] = set()
     for pr in record.prs:
-        if not tracking._pr_is_terminal(pr):
+        state = (pr.state or "").strip().lower()
+        if state not in _CONFIRMED_TERMINAL_PR_STATES:
+            continue
+        if getattr(pr, "provider_open_contained", False):
             continue
         if pr.url:
             identities.add(pr.url.strip().rstrip("/").lower())

@@ -385,6 +385,10 @@ class PRRecord:
     head_owner: str = ""     # the PR head's owner (<owner>:<branch>), kept over config changes
     opened_at: str = ""      # ISO timestamp the PR record was opened
     closed_at: str = ""      # ISO timestamp the PR reached a terminal state
+    # True only when local content containment resolved an open provider PR to
+    # "merged" before the provider itself confirmed termination; never treated
+    # as provider-confirmed claim release.
+    provider_open_contained: bool = False
     # codename-attribution-by-default (rounds 26-39): this PR's attribution decision,
     # FROZEN once at creation time and never re-derived from live config afterward -- see
     # design.md § Per-PR attribution freeze for the full rationale. `attribution_mode` is
@@ -1381,6 +1385,7 @@ def _parse_pr_mapping(raw: dict[str, Any], default_repo: str) -> PRRecord:
         repo=str(raw.get("repo", "")) or default_repo,
         remote=str(raw.get("remote", "") or ""), head_repo=str(raw.get("head_repo") or ""), head_identity=str(raw.get("head_identity") or ""), head_owner=str(raw.get("head_owner") or ""),
         opened_at=str(raw.get("opened_at", "")), closed_at=str(raw.get("closed_at", "")),
+        provider_open_contained=bool(raw.get("provider_open_contained", False)),
         **_parse_frozen_attribution_pair(raw),
         pr_id=pr_id_raw if isinstance(pr_id_raw, str) else "",
         pr_revision=pr_revision,
@@ -1421,6 +1426,8 @@ def _pr_to_yaml_dict(pr: PRRecord) -> dict[str, object]:
     for key in ("repo", "remote", "head_repo", "head_identity", "head_owner", "opened_at", "closed_at", "rewrite_owner", "rewrite_identity"):  # lean: only when set
         if getattr(pr, key):
             d[key] = getattr(pr, key)
+    if pr.provider_open_contained:
+        d["provider_open_contained"] = True
     # codename-attribution-by-default: emit `attribution_explicit` whenever
     # `attribution_mode` is non-empty, NOT only when `attribution_explicit`
     # is itself truthy (round-34 finding) -- a `False` explicitness is a

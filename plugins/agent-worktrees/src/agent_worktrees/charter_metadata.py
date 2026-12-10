@@ -1,9 +1,10 @@
 """Structured, owner-authored per-worktree charter metadata sidecar.
 
 Stores optional supervisor-friendly charter fields alongside each worktree
-record at ``<tracking_dir>/<worktree_id>.charter.yaml`` so legacy tracking
-YAMLs remain byte-identical until annotated and cached fleet snapshots can
-surface every worktree's charter in O(1).
+record at ``<tracking_dir>/<worktree_id>.charter`` (intentionally outside the
+``*.yaml`` tracking-record namespace) so legacy tracking YAMLs remain
+byte-identical until annotated, tracking scanners ignore sidecars, and cached
+fleet snapshots can surface every worktree's charter in O(1).
 """
 
 from __future__ import annotations
@@ -77,7 +78,7 @@ def charter_path(tracking_dir: Path, worktree_id: str) -> Path:
     if not _SAFE_WORKTREE_ID.fullmatch(wid) or wid in (".", ".."):
         raise ValueError(f"invalid worktree_id for charter sidecar: {worktree_id!r}")
     root = tracking_dir.resolve()
-    candidate = (root / f"{wid}.charter.yaml").resolve()
+    candidate = (root / f"{wid}.charter").resolve()
     if candidate.parent != root:
         raise ValueError(f"charter path escaped tracking dir: {worktree_id!r}")
     return candidate
@@ -144,7 +145,7 @@ def update_charter(
     validated_effort = _clean_text(effort_ref, field_name="effort_ref") if effort_ref is not None else None
     validated_bar = _clean_text(delivery_bar, field_name="delivery_bar") if delivery_bar is not None else None
 
-    with tracking._RecordLock(record_yaml):
+    with tracking._RecordLock(record_yaml, require_sidecar=True):
         existing = load_charter(tracking_dir, worktree_id) or WorktreeCharter()
         merged = WorktreeCharter(
             charter_kind=validated_kind if validated_kind is not None else existing.charter_kind,

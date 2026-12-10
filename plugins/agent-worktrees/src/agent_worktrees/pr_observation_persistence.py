@@ -31,22 +31,25 @@ def persist_observation(
                                   if claim.kind == "pr" and claim.ref == claim_ref), None)
             if pending_claim is not None:
                 tracking.add_resource_claim(fresh, pending_claim, save=False)
-        before = (current.state, current.closed_at, current.head_sha)
+        before = (current.state, current.closed_at, current.head_sha, current.provider_open_contained)
         claimed_ref = released_ref = None
         if provider_terminal:
             current.state = "merged" if active.state == "merged" else resolved
             current.closed_at = current.closed_at or tracking._now_iso()
+            current.provider_open_contained = False
             released_ref = pr_ops._release_pr_claim(fresh, current)
         elif state == "open":
             current.state = "open"
             current.closed_at = ""
+            current.provider_open_contained = False
             current.head_sha = current.head_sha or pull.head_sha
             claimed_ref = pr_ops._ensure_pr_claim(fresh, current)
             if resolved == "merged":
                 current.state = resolved
                 current.closed_at = tracking._now_iso()
+                current.provider_open_contained = True
         extra_released = terminal_claim_reconcile.release_cached_terminal_pr_claims(fresh)
-        if claimed_ref or released_ref or extra_released or before != (current.state, current.closed_at, current.head_sha):
+        if claimed_ref or released_ref or extra_released or before != (current.state, current.closed_at, current.head_sha, current.provider_open_contained):
             tracking.save_record(fresh)
         pr_publication_state.copy_pr(active, current)
         record.resources = fresh.resources

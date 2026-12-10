@@ -43,7 +43,7 @@ id branch path repo machine platform machine_identity_version environment execut
 status started_at title resume_count
 last_resumed_at codename creation_nonce session_count last_session_id head_yielded execution_leg
 execution_leg_live completed_at kind owner interface origin checkout_managed checkout_present
-picker_hidden bound_agent dispatch_attempt active_effort follow_up paused
+picker_hidden bound_agent dispatch_attempt active_effort charter follow_up paused
 summary status_note_at activity activity_at caller_worktree controller_revision
 controllers controller_findings reciprocal_relation owner_ref pair_id pair_role
 pair_kind current_profile_assignment state ahead behind dirty current_branch
@@ -71,7 +71,7 @@ resume_count session_count controller_revision ahead behind dirty mux_clients
 turn_count pr_count claims_link_count machine_identity_version
 """.split())
 _OBJECT_FIELDS = frozenset("""
-execution_leg dispatch_attempt active_effort reciprocal_relation
+execution_leg dispatch_attempt active_effort charter reciprocal_relation
 current_profile_assignment closure pr fact_provenance mux_last_known claims_assets claims_projection
 caller_state message_activity
 """.split())
