@@ -180,6 +180,27 @@ def test_fusion_tier_is_injected_when_cli_overrides_model_to_auto(
     ]
 
 
+@pytest.mark.parametrize("settings_data,passthrough,expected", [
+    (
+        {"model": "auto", "fusionTier": "high", "contextTier": "long_context"},
+        [],
+        ["--model", "auto", "--fusion-tier", "max", "--context", "long_context"],
+    ),
+    ({"model": "auto"}, [], ["--model", "auto", "--fusion-tier", "max"]),
+    ({"model": "gemini-4-neon", "fusionTier": "high"}, [], ["--model", "gemini-4-neon"]),
+    ({"model": "gemini-4-neon", "fusionTier": "high"}, ["--model", "auto"], ["--fusion-tier", "max"]),
+])
+def test_tier_only_seed_preserves_precedence_when_settings_model_is_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    settings_data: dict[str, object], passthrough: list[str], expected: list[str],
+) -> None:
+    from agent_worktrees.session_model_state import SessionModelSelection
+
+    seed = SessionModelSelection(fusion_tier="max")
+    _write_settings(tmp_path, monkeypatch, settings_data)
+    assert prefs.resolve_launch_pref_flags(passthrough, persisted_selection=seed) == expected
+
+
 @pytest.mark.parametrize("tier", [None, False, 5, [], "", "   "])
 def test_invalid_fusion_tier_does_not_add_a_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: object,

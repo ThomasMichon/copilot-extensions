@@ -152,7 +152,17 @@ def resolve_launch_pref_flags(
         return flags
 
     if persisted_selection is not None and not persisted_selection.is_empty():
-        flags.extend(persisted_selection.to_cli_flags(passthrough))
+        effective_seed = persisted_selection
+        if (
+            effective_seed.model is None
+            and not _flag_already_present(passthrough, "--model")
+        ):
+            raw_model = settings.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                effective_seed = effective_seed.merge_fallback(
+                    session_model_state.SessionModelSelection(model=raw_model.strip()),
+                )
+        flags.extend(effective_seed.to_cli_flags(passthrough))
     combined = [*passthrough, *flags]
     for key, flag in _LAUNCH_PREF_FLAGS.items():
         value = settings.get(key)
