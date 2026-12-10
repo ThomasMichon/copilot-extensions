@@ -126,15 +126,8 @@ class _PackedReads:
         self._common_settings: dict[str, tuple[Any, ...]] = {}
         self._common_guards: dict[str, bool] = {}
         self._common_ignores: dict[str, tuple[tuple[int, int] | None, tuple[int, int] | None]] = {}
-        self._dir_exists: dict[str, bool] = {}
-        self._checkout_cache: dict[
-            str,
-            tuple[
-                tuple[Path, Path, dict[str, str], str],
-                tuple[Any, ...] | None,
-                dict[str, tuple[str, str] | None],
-            ],
-        ] = {}
+        # Absent loose-ref dir -> (nearest existing ancestor path, ancestor dir identity).
+        self._absent_dirs: dict[str, tuple[Path, tuple[int, ...]]] = {}
         self._closed = False
 
     def get(self, common: Path) -> dict[str, str] | None:
@@ -257,22 +250,47 @@ class _PackedReads:
                 self._common_ignores[key] = stamps
         return stamps
 
-    def _dir_present(self, directory: Path) -> bool:
+    @staticmethod
+    def _dir_identity(directory: Path) -> tuple[int, ...] | None:
+        try:
+            st = os.stat(directory)
+        except OSError:
+            return None
+        return st.st_ino, st.st_dev, st.st_nlink, st.st_mtime_ns, st.st_ctime_ns
+
+    def _dir_present(self, directory: Path, *, boundary: Path) -> bool:
         key = os.path.normcase(os.path.normpath(directory))
         with self._lock:
-            cached = None if self._closed else self._dir_exists.get(key)
+            cached = None if self._closed else self._absent_dirs.get(key)
         if cached is not None:
-            return cached
-        present = directory.is_dir()
-        with self._lock:
-            if not self._closed:
-                self._dir_exists[key] = present
-        return present
+            anc, anc_id = cached
+            if self._dir_identity(anc) == anc_id:
+                return False
+            with self._lock:
+                self._absent_dirs.pop(key, None)
+        if directory.is_dir():
+            return True
+        # Walk up to the nearest existing ancestor (bounded at ``boundary``) so
+        # any new subdirectory or ref created in that namespace invalidates the negative entry.
+        cur = directory.parent
+        boundary_norm = os.path.normcase(os.path.normpath(boundary))
+        while True:
+            anc_id_now = self._dir_identity(cur)
+            if anc_id_now is not None:
+                with self._lock:
+                    if not self._closed:
+                        self._absent_dirs[key] = (cur, anc_id_now)
+                break
+            cur_norm = os.path.normcase(os.path.normpath(cur))
+            if cur_norm == boundary_norm or cur.parent == cur:
+                break
+            cur = cur.parent
+        return False
 
     def resolve_ref(
         self, name: str, git_dir: Path, common: Path, packed: dict[str, str],
     ) -> tuple[str, str] | None:
-        """``_refs._resolve`` skipping loose-file opens whose parent dir is absent in this sweep."""
+        """``_refs._resolve`` skipping loose-file opens whose absent parent ancestor is unchanged."""
         if not name or name.startswith("-") or _refs._is_object_id(name) or any(
             token in name for token in _refs._UNSAFE
         ):
@@ -286,7 +304,7 @@ class _PackedReads:
                 continue
             loose = common / refname
             value: str | None = None
-            if self._dir_present(loose.parent):
+            if self._dir_present(loose.parent, boundary=common):
                 try:
                     value = None if loose.is_dir() else loose.read_text(encoding="utf-8").strip(_refs._WS)
                 except (FileNotFoundError, NotADirectoryError):
@@ -302,34 +320,6 @@ class _PackedReads:
             found.append((refname, value))
         return found[0] if len(found) == 1 else None
 
-    def cached_checkout(
-        self, path: Path,
-    ) -> tuple[
-        tuple[Path, Path, dict[str, str], str],
-        tuple[Any, ...] | None,
-        dict[str, tuple[str, str] | None],
-    ] | None:
-        key = os.path.normcase(os.path.normpath(path))
-        with self._lock:
-            return None if self._closed else self._checkout_cache.get(key)
-
-    def store_checkout(
-        self,
-        path: Path,
-        layout: tuple[Path, Path, dict[str, str], str],
-        content: tuple[Any, ...] | None,
-        resolved_refs: dict[str, tuple[str, str] | None],
-    ) -> None:
-        key = os.path.normcase(os.path.normpath(path))
-        with self._lock:
-            if not self._closed:
-                self._checkout_cache[key] = (layout, content, resolved_refs)
-
-    def invalidate_checkout(self, path: Path) -> None:
-        key = os.path.normcase(os.path.normpath(path))
-        with self._lock:
-            self._checkout_cache.pop(key, None)
-
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -338,8 +328,7 @@ class _PackedReads:
             self._common_settings.clear()
             self._common_guards.clear()
             self._common_ignores.clear()
-            self._dir_exists.clear()
-            self._checkout_cache.clear()
+            self._absent_dirs.clear()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -557,7 +546,6 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
             )
             if isinstance(hit, WorktreeStateInfo):
                 return dataclasses.replace(hit)
-        packed_reads.invalidate_checkout(path)
         _discard(memo_key)
         before = _classify_stamp(path, active, upstream, branch=branch)
         with _refs.reuse_verdict() as verdict:
@@ -613,7 +601,6 @@ def snapshot(path: str, worktree_id: str, compute: Callable[[str], dict[str, str
             raise ValueError(*hit.args)
         if isinstance(hit, dict):
             return dict(hit)
-    scope.packed.invalidate_checkout(checkout)
     _discard(memo_key)
     before = _snapshot_stamp(checkout)
     try:
@@ -830,8 +817,6 @@ def _classify_stamp(
     content = _content(path, git_dir, common, packed_reads)
     if resolved_branch is None or resolved_branch[0] != _HEADS + target_branch or content is None:
         return None
-    if packed_reads is not None:
-        packed_reads.store_checkout(path, layout, content, {target_branch: resolved_branch})
     # An ambiguous or missing upstream resolves to nothing, so its moves would
     # be invisible to the stamp.
     resolved_upstream = (
@@ -850,31 +835,7 @@ def _classify_stamp(
 
 def _snapshot_stamp(path: Path, packed_reads: _PackedReads | None = None) -> _Stamp | None:
     inherited = _refs._inherited_config()
-    if inherited is None:
-        return None
-    cached = packed_reads.cached_checkout(path) if packed_reads is not None else None
-    if cached is not None:
-        c_layout, content, resolved_refs = cached
-        git_dir, common, packed, head = c_layout
-        short = _short(head)
-        if short is _UNMODELLED:
-            return None
-        branch = None
-        if isinstance(short, str):
-            full_name = _HEADS + short
-            if full_name in resolved_refs:
-                branch = resolved_refs[full_name]
-            else:
-                branch = packed_reads.resolve_ref(full_name, git_dir, common, packed) if packed_reads is not None else _refs._resolve(full_name, git_dir, common, packed)
-                resolved_refs[full_name] = branch
-            if branch is None:
-                return None
-        if content is None:
-            content = _content(path, git_dir, common, packed_reads)
-        if content is None:
-            return None
-        return _Stamp((head, inherited, branch, content), None, short)
-    layout = _layout(path, packed_reads)
+    layout = _layout(path, packed_reads) if inherited is not None else None
     if layout is None:
         return None
     git_dir, common, packed, head = layout

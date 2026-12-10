@@ -1366,24 +1366,145 @@ def test_display_scope_reuses_checkout_stamp_and_skips_absent_ref_dirs(
     try:
         c_stamp = dom._classify_stamp(wt, False, "origin/main", packed_reads, branch="worktree/wt-1")
         assert c_stamp is not None
-        # _classify_stamp populated the checkout cache and recorded absent ref parent dirs.
-        assert packed_reads.cached_checkout(wt) is not None
-        # _snapshot_stamp in the same scope matches an uncached _snapshot_stamp exactly.
         s_cached = dom._snapshot_stamp(wt, packed_reads)
         s_direct = dom._snapshot_stamp(wt, None)
         assert s_cached == s_direct
-        # Absent loose-ref directories (e.g. refs/tags/worktree) were negatively cached.
+        # Absent loose-ref directories (e.g. refs/tags/worktree) are tracked with ancestor identity.
         tags_wt_key = os.path.normcase(os.path.normpath(repo / ".git" / "refs" / "tags" / "worktree"))
-        assert packed_reads._dir_exists.get(tags_wt_key) is False
-        # Exact parity with git_classification_memo._resolve on both short and full ref names.
+        assert tags_wt_key in packed_reads._absent_dirs
         git_dir, common = gcm._git_dirs(wt)  # type: ignore[misc]
         packed = packed_reads.shared(common)[0]  # type: ignore[index]
         assert packed_reads.resolve_ref("worktree/wt-1", git_dir, common, packed) == gcm._resolve(
             "worktree/wt-1", git_dir, common, packed,
         )
-        assert packed_reads.resolve_ref("refs/heads/worktree/wt-1", git_dir, common, packed) == gcm._resolve(
-            "refs/heads/worktree/wt-1", git_dir, common, packed,
-        )
+        # Creating a conflicting tag in the SAME scope must invalidate the negative entry
+        # and report ambiguity identically to git_classification_memo._resolve().
+        head_oid = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+        tag_ref = repo / ".git" / "refs" / "tags" / "worktree" / "wt-1"
+        tag_ref.parent.mkdir(parents=True, exist_ok=True)
+        tag_ref.write_text(head_oid + "\n", encoding="utf-8")
+        assert packed_reads.resolve_ref("worktree/wt-1", git_dir, common, packed) is None
+        assert gcm._resolve("worktree/wt-1", git_dir, common, packed) is None
     finally:
         packed_reads.close()
-    assert packed_reads.cached_checkout(wt) is None
+    assert not packed_reads._absent_dirs
+
+
+def test_snapshot_detects_index_and_head_change_after_classification_hit_in_same_scope(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    from agent_worktrees import display_observation_memo as dom
+
+    dom.clear()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True, capture_output=True)
+    wt = tmp_path / "wt-fin"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "worktree/wt-fin", str(wt), "main"],
+        cwd=repo, check=True, capture_output=True,
+    )
+
+    tiers = {"wt-fin": dom.DORMANT}
+    snap_calls = 0
+
+    def compute_snapshot(_path: str) -> dict[str, str]:
+        nonlocal snap_calls
+        snap_calls += 1
+        return {"call": str(snap_calls)}
+
+    # Prime both classify and snapshot memos in scope 1.
+    with dom.display_scope(tiers):
+        dom.classifier("wt-fin", fetch=False)(
+            str(wt), "worktree/wt-fin", fetch=False, remote="origin",
+            default_branch="main", active_paths=set(),
+        )
+        assert dom.snapshot(str(wt), "wt-fin", compute_snapshot) == {"call": "1"}
+
+    # In scope 2: classification hits memo, then index changes before snapshot lookup ->
+    # snapshot MUST recompute instead of reusing a stale checkout stamp from classify.
+    with dom.display_scope(tiers):
+        dom.classifier("wt-fin", fetch=False)(
+            str(wt), "worktree/wt-fin", fetch=False, remote="origin",
+            default_branch="main", active_paths=set(),
+        )
+        (wt / "staged.txt").write_text("dirty\n", encoding="utf-8")
+        subprocess.run(["git", "add", "staged.txt"], cwd=wt, check=True, capture_output=True)
+        assert dom.snapshot(str(wt), "wt-fin", compute_snapshot) == {"call": "2"}
+    dom.clear()
+
+
+def test_sweep_liveness_scope_resolves_neutral_cwd_bare_orphan_per_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import reclaim, reclaim_binding, worktrees_incremental_liveness as liveness
+
+    proj_a_dir = tmp_path / "projects" / "proj-a" / "worktrees"
+    proj_b_dir = tmp_path / "projects" / "proj-b" / "worktrees"
+    proj_a_dir.mkdir(parents=True)
+    proj_b_dir.mkdir(parents=True)
+    wt_root = tmp_path / "checkouts"
+    neutral_cwd = tmp_path / "neutral-home"
+    neutral_cwd.mkdir()
+
+    sid = "11111111-1111-1111-1111-111111111111"
+    _make_record(wt_root, proj_a_dir, "wt-a", project="proj-a")
+    _make_record(
+        wt_root, proj_b_dir, "wt-b", project="proj-b",
+        sessions_list=[tracking.SessionEntry(session_id=sid, started_at="2026-12-10T00:00:00+00:00")],
+    )
+
+    state_dir = tmp_path / "session-state"
+    sdir = state_dir / sid
+    sdir.mkdir(parents=True)
+    (sdir / "inuse.77777.lock").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "projects" / (name or cfg.active_project() or "proj-a") / "worktrees")
+    monkeypatch.setattr(
+        reclaim, "build_process_table",
+        lambda: {77777: {"pid": 77777, "ppid": 1, "name": "copilot", "cmdline": "copilot", "cwd": str(neutral_cwd)}},
+    )
+    monkeypatch.setattr(reclaim, "descendants_of", lambda pid, table: set())
+
+    def stub_resolve(*, session_ids: Any = None, table: Any = None, **kw: Any) -> list[dict[str, Any]]:
+        assert session_ids is not None and sid in set(session_ids)
+        _cwd_entries, session_map = reclaim_binding._build_record_lookup()
+        return [{
+            "session_id": sid, "pid": 77777, "homing": "bare",
+            "worktree_id": session_map.get(sid), "cwd": str(neutral_cwd),
+        }]
+
+    monkeypatch.setattr(reclaim_binding, "resolve_bound_copilots", stub_resolve)
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", stub_resolve)
+
+    orig_scandir = os.scandir
+    state_scandirs = 0
+
+    def counting_scandir(path: Any = ".") -> Any:
+        nonlocal state_scandirs
+        if os.path.normpath(str(path)) == os.path.normpath(str(state_dir)):
+            state_scandirs += 1
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    with liveness.sweep_liveness_scope():
+        with cfg.project_scope("proj-a"):
+            wts_a, sids_a = liveness.collect_bare_orphan_observations()
+        with cfg.project_scope("proj-b"):
+            wts_b, sids_b = liveness.collect_bare_orphan_observations()
+
+    assert state_scandirs == 1
+    assert wts_a == set() and sids_a == {}
+    assert wts_b == {"wt-b"} and sids_b == {"wt-b": frozenset({sid})}

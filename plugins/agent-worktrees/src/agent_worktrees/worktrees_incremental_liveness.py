@@ -22,7 +22,9 @@ if TYPE_CHECKING:
 
 @dataclass
 class _SweepLivenessCache:
-    bare_orphans: tuple[set[str], dict[str, frozenset[str]]] | None = None
+    bare_orphans_by_project: dict[str, tuple[set[str], dict[str, frozenset[str]]]]
+    locked_session_ids: tuple[str, ...] | None = None
+    locked_scan_valid: bool = False
     bridge_live: tuple[set[str], dict[str, frozenset[Path]], int | None, frozenset[str]] | None = None
 
 
@@ -33,12 +35,12 @@ _SWEEP_LIVENESS: contextvars.ContextVar[_SweepLivenessCache | None] = contextvar
 
 @contextlib.contextmanager
 def sweep_liveness_scope() -> Iterator[None]:
-    """Share machine-global bridge-lock and bare-orphan scans across projects in one sweep."""
+    """Share project-independent session-state scans across projects in one sweep."""
     existing = _SWEEP_LIVENESS.get()
     if existing is not None:
         yield
         return
-    token = _SWEEP_LIVENESS.set(_SweepLivenessCache())
+    token = _SWEEP_LIVENESS.set(_SweepLivenessCache(bare_orphans_by_project={}))
     try:
         yield
     finally:
@@ -125,18 +127,86 @@ def _record_known_session_ids(record: tracking.WorktreeRecord) -> set[str]:
     return {sid for sid in sids if "/" not in sid and "\\" not in sid and ".." not in sid}
 
 
+def _scan_locked_session_ids(cache: _SweepLivenessCache) -> tuple[str, ...] | None:
+    """Scan ``<session-state>`` once per sweep for valid lock-bearing session IDs.
+
+    Returns ``None`` if any lock-bearing directory name is not a valid session ID
+    or if scanning fails, signalling the caller to fall back to ``reclaim.find_bare_orphans()``.
+    """
+    if cache.locked_scan_valid:
+        return cache.locked_session_ids
+
+    from . import reclaim, session_dir_cache, sessions
+    from .session_projection import _valid_session_id
+
+    state_dir = sessions._session_state_dir()
+    if not state_dir.exists():
+        cache.locked_session_ids = ()
+        cache.locked_scan_valid = True
+        return ()
+    locked: list[str] = []
+    try:
+        with os.scandir(state_dir) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                sdir = Path(entry.path)
+                pids = (
+                    session_dir_cache.read_lock_pids_cached(sdir, reclaim._lock_pids_checked)
+                    if reclaim._lock_pids is reclaim._read_lock_pids
+                    else reclaim._lock_pids(sdir)
+                )
+                if not pids:
+                    continue
+                if not _valid_session_id(entry.name):
+                    return None
+                locked.append(entry.name)
+    except OSError:
+        return None
+    result = tuple(sorted(locked, key=os.path.normcase))
+    cache.locked_session_ids = result
+    cache.locked_scan_valid = True
+    return result
+
+
 def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[str]]]:
-    """Run full bare-orphan discovery once per sweep and retain worktree and session IDs."""
+    """Run bare-orphan discovery per active project, sharing raw lock scans per sweep."""
+    from . import config as cfg, process_table_cache, reclaim, reclaim_binding
+
+    project_key = cfg.active_project() or ""
     cache = _SWEEP_LIVENESS.get()
-    if cache is not None and cache.bare_orphans is not None:
-        wts_cached, by_wt_cached = cache.bare_orphans
+    if cache is not None and project_key in cache.bare_orphans_by_project:
+        wts_cached, by_wt_cached = cache.bare_orphans_by_project[project_key]
         return set(wts_cached), dict(by_wt_cached)
 
-    from . import reclaim
+    findings: list[dict[str, object]] | None = None
+    if (
+        cache is not None
+        and reclaim.find_bare_orphans is _DEFAULT_FIND_BARE_ORPHANS
+        and reclaim.resolve_bound_copilots is reclaim_binding.resolve_bound_copilots
+    ):
+        locked_sids = _scan_locked_session_ids(cache)
+        if locked_sids is not None:
+            if not locked_sids:
+                findings = []
+            else:
+                table = process_table_cache.cached(reclaim.build_process_table)
+                me = os.getpid()
+                findings = []
+                for item in reclaim_binding.resolve_bound_copilots(
+                    session_ids=locked_sids, table=table,
+                ):
+                    if item.get("homing") != "bare":
+                        continue
+                    subtree = {item["pid"]} | reclaim.descendants_of(item["pid"], table)
+                    if me in subtree:
+                        continue
+                    findings.append(item)
 
+    raw_items = findings if findings is not None else reclaim.find_bare_orphans()
     wts: set[str] = set()
     by_wt: dict[str, set[str]] = {}
-    for item in reclaim.find_bare_orphans():
+    for item in raw_items:
         wid = item.get("worktree_id")
         if not wid:
             continue
@@ -147,8 +217,13 @@ def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[st
             by_wt.setdefault(wid_str, set()).add(sid)
     frozen_by_wt = {wid: frozenset(sids) for wid, sids in by_wt.items()}
     if cache is not None:
-        cache.bare_orphans = (set(wts), dict(frozen_by_wt))
+        cache.bare_orphans_by_project[project_key] = (set(wts), dict(frozen_by_wt))
     return wts, frozen_by_wt
+
+
+from . import reclaim as _reclaim_mod
+
+_DEFAULT_FIND_BARE_ORPHANS = _reclaim_mod.find_bare_orphans
 
 
 def targeted_bridge_live_worktrees(
