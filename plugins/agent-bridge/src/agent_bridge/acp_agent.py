@@ -524,6 +524,7 @@ class BridgeAgent(Agent):
                 target,
                 agent_name=agent_name,
                 permission_callback=permission_cb,
+                placement_guarded=target.type == "local",
                 **context_options,
             )
         except PlacementAdmissionError as exc:

@@ -448,6 +448,8 @@ class _SessionHandoffMixin:
             if successor.status == SessionStatus.STOPPED and successor.acp_session_id:
                 successor = await self.resume_session(successor.session_id, drain=False)
         else:
+            from .placement_resume import handoff_anchor_kwargs
+
             if retained is not None:
                 handoff_state(self._db, session_id, stage="spawning")
             successor = await self.start_session(
@@ -460,6 +462,7 @@ class _SessionHandoffMixin:
                 effort=session.effort_override,
                 replace_session_id=session_id,
                 creation_session_id=retained["successor_id"] if retained is not None else None,
+                **handoff_anchor_kwargs(self._db, session),
             )
         if successor.status != SessionStatus.IDLE:
             # Spawn failed -- retain the predecessor and surface the failure so

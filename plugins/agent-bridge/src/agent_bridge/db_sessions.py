@@ -117,6 +117,8 @@ class _SessionsMixin:
             except ValueError:
                 cfg_obj = {}
             cfg_obj["placement_assigned"] = True
+            if placement_anchor_dir:
+                cfg_obj["placement_anchor_dir"] = norm_path(placement_anchor_dir)
             if allow_additional_anchor:
                 cfg_obj["allow_additional_anchor"] = True
             if canonical_owner_dir:

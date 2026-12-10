@@ -1978,6 +1978,210 @@ def test_surviving_host_reattach_restores_directory_ownership_and_cleans_up_on_f
     asyncio.run(exercise())
 
 
+def test_core_v2_facade_routes_local_http_and_acp_starts_to_enforcing_manager(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With CoreV2SessionFacade enabled on Linux, both local ACP and target-dir-less HTTP starts use legacy admission."""
+    from typing import cast
+    from acp import RequestError
+    from agent_bridge.acp_agent import BridgeAgent
+    from agent_bridge.core_v2.engine import SessionEngine
+    from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+    from agent_bridge.core_v2.transport_builder import supports_core_v2_target as _orig_supports
+
+    monkeypatch.setattr(
+        "agent_bridge.core_v2.facade.supports_core_v2_target",
+        lambda target, *, extra_kwargs=None: _orig_supports(
+            target, extra_kwargs=extra_kwargs, platform="linux",
+        ),
+    )
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-v2-acp", "native-v2-http"])
+    assigned_dir = tmp_path / "v2-assigned"
+    anchor_dir = tmp_path / "v2-anchor"
+    assigned_dir.mkdir()
+    anchor_dir.mkdir()
+
+    cfg = SimpleNamespace(
+        name="example", project="example", type="local", cwd=str(anchor_dir),
+        supports_worktrees=True,
+    )
+    resolver = SimpleNamespace(agents={"example": cfg})
+    legacy = SessionManager(tmp_db)
+    legacy.set_resolver(resolver)
+
+    def _forbid_v2(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("Core V2 start must not bypass local placement admission")
+
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=SessionEngine(tmp_path / "v2.db", driver_factory=cast(Any, _forbid_v2)),
+        registry=SessionRegistryStore(tmp_db.db_path),
+        transport_factory=cast(Any, _forbid_v2),
+        enabled=True,
+    )
+    bridge_agent = BridgeAgent(cast(Any, facade), resolver=cast(Any, resolver))
+
+    async def exercise_acp() -> None:
+        first = await bridge_agent.new_session(cwd=str(assigned_dir))
+        assert first.session_id
+        with pytest.raises(RequestError) as dup_err:
+            await bridge_agent.new_session(cwd=str(assigned_dir))
+        assert isinstance(dup_err.value.data, dict)
+        assert dup_err.value.data["code"] == "placement_assigned"
+
+        with pytest.raises(RequestError) as anc_err:
+            await bridge_agent.new_session(cwd=str(anchor_dir))
+        assert isinstance(anc_err.value.data, dict)
+        assert anc_err.value.data["code"] == "anchor_direct_requires_break_glass"
+
+    asyncio.run(exercise_acp())
+
+    # Target-dir-less HTTP POST (local default cwd) also routes through the enforcing legacy manager.
+    monkeypatch.chdir(tmp_path)
+    app = FastAPI()
+    app.state.session_manager = facade
+    app.state.resolver = resolver
+    app.state.ready = True
+    app.include_router(sessions_route.router)
+    with TestClient(app) as api:
+        resp = api.post("/api/v1/sessions", json={})
+        assert resp.status_code == 201
+        assert facade.has_v2_sessions() is False
+
+
+def test_pre_upgrade_worktree_resume_reserves_persisted_cwd_both_orders(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resuming a pre-upgrade worktree session (no placement_dir) reserves its persisted CWD in both orders."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-pre-res-a", "native-pre-res-b"])
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)),
+    )
+    wt_a = tmp_path / "pre-wt-a"
+    wt_b = tmp_path / "pre-wt-b"
+    wt_a.mkdir()
+    wt_b.mkdir()
+    now = time.time()
+
+    for sid, wid, wdir, nid in (
+        ("pre-wt-sess-a", "wt-pre-a", wt_a, "native-pre-a"),
+        ("pre-wt-sess-b", "wt-pre-b", wt_b, "native-pre-b"),
+    ):
+        target = SpawnTarget(
+            type="local", cwd=str(wdir), project="example", worktree_id=wid, explicit_cwd=False,
+        )
+        tmp_db.create_session(
+            sid, sid, "example", str(wdir), "local", "stopped", now,
+            target_json=target.to_json(), config_json=None,
+        )
+        tmp_db.update_session_acp_id(sid, nid)
+
+    manager = SessionManager(tmp_db)
+
+    async def exercise() -> None:
+        # Order A: resume pre-upgrade worktree -> directory-only CLI registration (worktree_id=None) is 'reserved'.
+        resumed = await manager.resume_session("pre-wt-sess-a", drain=False)
+        assert resumed.status == SessionStatus.IDLE
+        cli_a = tmp_db.register_live_session(
+            session_id="cli-dir-only-a",
+            machine=local_machine_key(),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(wt_a),
+            pid=9601,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_a == "reserved"
+
+        # Order B: directory-only CLI commits first -> resuming pre-upgrade worktree refuses with placement_assigned.
+        cli_b = tmp_db.register_live_session(
+            session_id="cli-dir-only-b",
+            machine=local_machine_key(),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(wt_b),
+            pid=9602,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_b == "live"
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.resume_session("pre-wt-sess-b", drain=False)
+        assert blocked.value.code == "placement_assigned"
+
+    asyncio.run(exercise())
+
+
+def test_resolver_backed_anchor_handoff_preserves_direct_and_additional_scope(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Handoff of direct-anchor and additional-anchor sessions succeeds with resolver attached, keeping custody checks."""
+    _patch_fake_local_spawn(
+        monkeypatch,
+        acp_ids=["native-anc-1", "native-anc-2", "native-anc-add-1", "native-anc-add-2", "native-anc-add-3"],
+    )
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)),
+    )
+    anchor_dir = tmp_path / "handoff-anchor-repo"
+    anchor_dir.mkdir()
+    cfg = SimpleNamespace(
+        name="example", project="example", type="local", cwd=str(anchor_dir),
+        supports_worktrees=True,
+    )
+    resolver = SimpleNamespace(agents={"example": cfg})
+    manager = SessionManager(tmp_db)
+    manager.set_resolver(resolver)
+
+    async def exercise() -> None:
+        # 1. Direct-anchor session hands off cleanly with resolver attached.
+        direct_1 = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(anchor_dir), project="example", explicit_cwd=True),
+            agent_name="example",
+            placement_anchor_dir=norm_path(str(anchor_dir)),
+            allow_additional_anchor=False,
+        )
+        direct_2 = await manager.handoff_session(direct_1.session_id, seed_text="direct-brief")
+        assert direct_2.session_id != direct_1.session_id
+        assert direct_1.successor_id == direct_2.session_id
+
+        # 2. Additional-anchor session hands off cleanly beside direct_2.
+        add_1 = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(anchor_dir), project="example", explicit_cwd=True),
+            agent_name="example",
+            placement_anchor_dir=norm_path(str(anchor_dir)),
+            allow_additional_anchor=True,
+        )
+        add_2 = await manager.handoff_session(add_1.session_id, seed_text="add-brief")
+        assert add_2.session_id != add_1.session_id
+        assert add_1.successor_id == add_2.session_id
+
+        # 3. Retained custody on unrelated session direct_2 still blocks handoff of add_2!
+        owner = RuntimeInstallation(
+            "installation-ho", "source-ho", str(tmp_db.db_path.parent), str(tmp_db.db_path.absolute()),
+        )
+        epoch = tmp_db.initialize_runtime_epoch(owner)
+        admission = tmp_db.enroll_runtime_producer(
+            owner, epoch.epoch, RuntimeProducer("frontend-ho", 404, "native-birth-ho"),
+        )
+        tmp_db.execute_write(
+            "INSERT INTO turns(session_id,turn_index,prompt,runtime_custody_json) VALUES (?,?,?,?)",
+            (direct_2.session_id, 99, "held-unrelated", admission.document()),
+        )
+        with pytest.raises(PlacementAdmissionError) as custody_blocked:
+            await manager.handoff_session(add_2.session_id, seed_text="blocked-brief")
+        assert custody_blocked.value.code == "anchor_custody_held"
+
+    asyncio.run(exercise())
+
+
+
 
 
 

@@ -80,12 +80,16 @@ def restore_placement_ownership_for_resume(
                 allow_additional = bool(cfg_obj.get("allow_additional_anchor"))
         except ValueError:
             pass
-    if placement_dir is None and (
-        getattr(target, "explicit_cwd", False)
-        or (not getattr(target, "uses_worktree_owner", False) and not getattr(target, "worktree_id", None))
-    ):
-        placement_dir = target.cwd
     worktree_id = getattr(target, "worktree_id", None)
+    if placement_dir is None:
+        if (
+            getattr(target, "explicit_cwd", False)
+            or (not getattr(target, "uses_worktree_owner", False) and not worktree_id)
+        ):
+            placement_dir = target.cwd
+        elif worktree_id:
+            persisted_dir = row.get("target_dir") if row else None
+            placement_dir = persisted_dir or target.cwd
     canonical_dir = norm_path(placement_dir) if placement_dir else None
     dir_keys = _dir_keys(placement_dir) if placement_dir else frozenset()
     canon_dir_owner = (
@@ -219,3 +223,35 @@ class _ResumePlacementGuard:
 def resume_placement_guard(manager: SessionManager, session: Any) -> _ResumePlacementGuard:
     """Context manager restoring local placement ownership across both reattach and respawn."""
     return _ResumePlacementGuard(manager, session)
+
+
+def handoff_anchor_kwargs(db: Any, session: Any) -> dict[str, Any]:
+    """Preserve a break-glass anchor predecessor's admission scope across handoff."""
+    from .placement_admission import norm_path
+    from .singleton_anchor import repo_name_from_anchor_key
+
+    target = getattr(session, "target", None)
+    if getattr(target, "type", None) != "local":
+        return {}
+    row = db.get_session(session.session_id) if db is not None else None
+    anchor_dir: str | None = None
+    allow_additional = False
+    if row and row.get("config_json"):
+        try:
+            cfg_obj = _json.loads(row["config_json"])
+            if isinstance(cfg_obj, dict):
+                raw_anc = cfg_obj.get("placement_anchor_dir")
+                if isinstance(raw_anc, str) and raw_anc.strip():
+                    anchor_dir = norm_path(raw_anc)
+                allow_additional = bool(cfg_obj.get("allow_additional_anchor"))
+        except ValueError:
+            pass
+    if anchor_dir is None and repo_name_from_anchor_key(getattr(target, "worktree_id", None) or "") is not None:
+        anchor_dir = norm_path(getattr(target, "cwd", None))
+    if anchor_dir is None:
+        return {}
+    return {
+        "placement_anchor_dir": anchor_dir,
+        "allow_additional_anchor": allow_additional,
+    }
+

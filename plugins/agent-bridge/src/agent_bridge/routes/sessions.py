@@ -734,7 +734,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
             caller_owner_ref=req.caller_owner_ref, model=req.model, effort=req.effort,
             parity_fault=req.parity_fault, placement_anchor_dir=placement_anchor_dir,
             allow_additional_anchor=allow_additional_anchor,
-            placement_guarded=target.type == "local" and bool(target.worktree_id or target.explicit_cwd or placement_anchor_dir),
+            placement_guarded=target.type == "local",
         )
     except PlacementAdmissionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
