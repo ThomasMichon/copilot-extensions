@@ -23,6 +23,7 @@ from agent_bridge.core_v2.driver_transport import (
 )
 from agent_bridge.core_v2.local_driver_transport import (
     LocalDriverVenueTransport,
+    _ProcTicksState,
     _read_local_boot_id,
     _read_proc_start_ticks,
     _stop_local_pid_verified,
@@ -364,7 +365,7 @@ async def test_remote_bundle_scripts_execute_against_real_filesystem(tmp_path: P
                 else asyncio.subprocess.DEVNULL
             )
             proc = await asyncio.create_subprocess_exec(
-                "bash", "-c", command,
+                "sh", "-c", command,
                 stdin=stdin_pipe,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -525,9 +526,39 @@ async def test_remote_launch_passes_secret_on_stdin_only_and_preserves_secret_on
 
     launch_calls = [(c, s) for c, s in remote.commands if "--launch-v2" in c]
     assert len(launch_calls) == 1
+    assert not launch_calls[0][0].startswith("bash -lc ")
     assert _SECRET_HEX not in launch_calls[0][0]
     assert "CUSTOM_FLAG=" in launch_calls[0][0]
     assert launch_calls[0][1] == (_SECRET_HEX + "\n").encode("ascii")
+
+    # Configured POSIX login shell (sh/zsh) wraps with that shell; non-POSIX shell refuses.
+    sh_remote = _FakeRemoteTransport(
+        boundary="ssh",
+        verify_verdicts=["MATCH"],
+        run_replies=[
+            (0, _prepare_json(), ""),
+            (0, _ready_line(port=55557, host_pid=7779, host_start_ticks=12347), ""),
+        ],
+    )
+    sh_venue = DriverRemoteVenueTransport(
+        sh_remote,
+        venue_id="ssh:sh-box",
+        child_argv=["copilot", "--acp", "--stdio"],
+        login_shell="sh",
+        bundle_builder=lambda: (fake_bundle, "0000" * 16),
+    )
+    await sh_venue.launch(session_id="sess-1", launch_id=_LAUNCH_ID, secret_hex=_SECRET_HEX)
+    sh_launch_cmds = [c for c, _ in sh_remote.commands if "--launch-v2" in c]
+    assert len(sh_launch_cmds) == 1
+    assert sh_launch_cmds[0].startswith("sh -lc ")
+
+    with pytest.raises(ValueError, match="unsupported POSIX login shell"):
+        DriverRemoteVenueTransport(
+            sh_remote,
+            venue_id="ssh:win-box",
+            child_argv=["copilot", "--acp", "--stdio"],
+            login_shell="pwsh",
+        )
 
     # Lost ready reply preserves the launch secret so stop_host() authenticates cleanly.
     lost_launch_id = "c" * 32
@@ -689,7 +720,25 @@ async def test_local_pid_verified_stop_guards_against_recycled_or_unverified_pid
     assert await _stop_local_pid_verified(
         base_reg,
         boot_id_reader=lambda: _OLD_BOOT_ID,
-        ticks_reader=lambda _pid: 5000,
+        ticks_probe=lambda _pid: (_ProcTicksState.PRESENT, 5000),
+        kill_fn=fake_kill,
+    ) is True
+    assert signals_sent == []
+
+    # Unreadable process identity -> refuse to signal and do NOT report stop success.
+    assert await _stop_local_pid_verified(
+        base_reg,
+        boot_id_reader=lambda: _BOOT_ID,
+        ticks_probe=lambda _pid: (_ProcTicksState.UNREADABLE, None),
+        kill_fn=fake_kill,
+    ) is False
+    assert signals_sent == []
+
+    # Confirmed absent process -> report stop success without signaling.
+    assert await _stop_local_pid_verified(
+        base_reg,
+        boot_id_reader=lambda: _BOOT_ID,
+        ticks_probe=lambda _pid: (_ProcTicksState.ABSENT, None),
         kill_fn=fake_kill,
     ) is True
     assert signals_sent == []
@@ -698,7 +747,7 @@ async def test_local_pid_verified_stop_guards_against_recycled_or_unverified_pid
     assert await _stop_local_pid_verified(
         base_reg,
         boot_id_reader=lambda: None,
-        ticks_reader=lambda _pid: 5000,
+        ticks_probe=lambda _pid: (_ProcTicksState.PRESENT, 5000),
         kill_fn=fake_kill,
     ) is False
     assert signals_sent == []
@@ -715,7 +764,7 @@ async def test_local_pid_verified_stop_guards_against_recycled_or_unverified_pid
     assert await _stop_local_pid_verified(
         missing_boot_reg,
         boot_id_reader=lambda: _BOOT_ID,
-        ticks_reader=lambda _pid: 5000,
+        ticks_probe=lambda _pid: (_ProcTicksState.PRESENT, 5000),
         kill_fn=fake_kill,
     ) is False
     assert signals_sent == []
@@ -724,7 +773,7 @@ async def test_local_pid_verified_stop_guards_against_recycled_or_unverified_pid
     assert await _stop_local_pid_verified(
         base_reg,
         boot_id_reader=lambda: _BOOT_ID,
-        ticks_reader=lambda _pid: 7777,
+        ticks_probe=lambda _pid: (_ProcTicksState.PRESENT, 7777),
         kill_fn=fake_kill,
     ) is True
     assert signals_sent == []
@@ -741,22 +790,46 @@ async def test_local_pid_verified_stop_guards_against_recycled_or_unverified_pid
     assert await _stop_local_pid_verified(
         unverified_reg,
         boot_id_reader=lambda: _BOOT_ID,
-        ticks_reader=lambda _pid: 5000,
+        ticks_probe=lambda _pid: (_ProcTicksState.PRESENT, 5000),
         kill_fn=fake_kill,
     ) is False
     assert signals_sent == []
 
-    # Exact identity match -> sends SIGTERM and succeeds once ticks disappear.
-    ticks_state = [5000, None]
+    # Unreadable status while polling after SIGTERM must NOT report stop success.
+    unreadable_after_sig: list[tuple[_ProcTicksState, int | None]] = [
+        (_ProcTicksState.PRESENT, 5000),
+        (_ProcTicksState.UNREADABLE, None),
+    ]
 
-    def progressive_ticks(_pid: int) -> int | None:
-        return ticks_state.pop(0) if ticks_state else None
+    def probe_unreadable_after_sig(_pid: int) -> tuple[_ProcTicksState, int | None]:
+        if unreadable_after_sig:
+            return unreadable_after_sig.pop(0)
+        return _ProcTicksState.UNREADABLE, None
+
+    assert await _stop_local_pid_verified(
+        base_reg,
+        wait_s=0.05,
+        boot_id_reader=lambda: _BOOT_ID,
+        ticks_probe=probe_unreadable_after_sig,
+        kill_fn=fake_kill,
+    ) is False
+    assert signals_sent == [(9999, int(signal.SIGTERM))]
+    signals_sent.clear()
+
+    # Exact identity match -> sends SIGTERM and succeeds once process is confirmed ABSENT.
+    ticks_state: list[tuple[_ProcTicksState, int | None]] = [
+        (_ProcTicksState.PRESENT, 5000),
+        (_ProcTicksState.ABSENT, None),
+    ]
+
+    def progressive_ticks(_pid: int) -> tuple[_ProcTicksState, int | None]:
+        return ticks_state.pop(0) if ticks_state else (_ProcTicksState.ABSENT, None)
 
     assert await _stop_local_pid_verified(
         base_reg,
         wait_s=1.0,
         boot_id_reader=lambda: _BOOT_ID,
-        ticks_reader=progressive_ticks,
+        ticks_probe=progressive_ticks,
         kill_fn=fake_kill,
     ) is True
     assert signals_sent == [(9999, int(signal.SIGTERM))]

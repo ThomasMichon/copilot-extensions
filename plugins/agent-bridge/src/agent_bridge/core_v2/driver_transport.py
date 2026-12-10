@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from remote_login_shell import wrap_login_shell
+from remote_login_shell import is_posix_login_shell, wrap_login_shell
 
 from agent_bridge.session_host import far_side_client, far_side_v2
 
@@ -251,6 +251,7 @@ class DriverRemoteVenueTransport:
         cwd: str | None = None,
         policy_context: str | None = None,
         remote_dir: str | None = None,
+        login_shell: str | None = None,
         capabilities: VenueCapabilities | None = None,
         bundle_builder: BundleBuilder | None = None,
         forward_factory: ForwardFactory | None = None,
@@ -269,6 +270,18 @@ class DriverRemoteVenueTransport:
         self._cwd = cwd
         self._policy_context = policy_context
         self._remote_dir = remote_dir.rstrip("/") if remote_dir else None
+        raw_shell = (
+            login_shell
+            if login_shell is not None
+            else getattr(transport, "ssh_shell", None)
+        )
+        if raw_shell is not None:
+            normalized = raw_shell.strip().lower() if isinstance(raw_shell, str) else ""
+            if not is_posix_login_shell(normalized):
+                raise ValueError(f"unsupported POSIX login shell: {raw_shell!r}")
+            self._login_shell: str | None = normalized
+        else:
+            self._login_shell = None
         if capabilities is not None:
             self._capabilities = capabilities
         else:
@@ -586,11 +599,16 @@ class DriverRemoteVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
 
-        wrapped_cmd = wrap_login_shell(_prefix_posix_env(raw_launch_cmd, env))
+        env_cmd = _prefix_posix_env(raw_launch_cmd, env)
+        launch_cmd = (
+            wrap_login_shell(env_cmd, shell=self._login_shell)
+            if self._login_shell is not None
+            else env_cmd
+        )
         # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
         self._secrets[(session_id, launch_id)] = secret_hex
         rc, out, _err = await self._run_remote(
-            wrapped_cmd,
+            launch_cmd,
             timeout=self._launch_timeout_s,
             input_bytes=stdin,
         )

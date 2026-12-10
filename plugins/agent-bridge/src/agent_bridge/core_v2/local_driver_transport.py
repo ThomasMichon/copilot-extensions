@@ -15,6 +15,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from enum import Enum
 from pathlib import Path
 
 from agent_procutil import no_window_flags
@@ -55,23 +56,45 @@ def _read_local_boot_id() -> str | None:
     return text or None
 
 
-def _read_proc_start_ticks(pid: int) -> int | None:
-    """Return Linux ``/proc/<pid>/stat`` field 22 (start ticks), or ``None`` if absent."""
+class _ProcTicksState(str, Enum):
+    PRESENT = "present"
+    ABSENT = "absent"
+    UNREADABLE = "unreadable"
+
+
+def _probe_proc_start_ticks(pid: int) -> tuple[_ProcTicksState, int | None]:
+    """Return ``(state, start_ticks)`` from Linux ``/proc/<pid>/stat``.
+
+    Distinguishes confirmed process absence (``ABSENT`` when procfs is mounted
+    and ``/proc/<pid>/stat`` does not exist) from permission/I/O errors or
+    malformed data (``UNREADABLE``), so unreadable identity is never mistaken
+    for a confirmed Host exit.
+    """
     if sys.platform != "linux" or pid <= 0:
-        return None
+        return _ProcTicksState.UNREADABLE, None
     try:
         raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        if Path("/proc/self").exists():
+            return _ProcTicksState.ABSENT, None
+        return _ProcTicksState.UNREADABLE, None
     except OSError:
-        return None
+        return _ProcTicksState.UNREADABLE, None
     if b")" not in raw:
-        return None
+        return _ProcTicksState.UNREADABLE, None
     fields = raw.rpartition(b")")[2].split()
     if len(fields) < 20:
-        return None
+        return _ProcTicksState.UNREADABLE, None
     try:
-        return int(fields[19].decode("ascii"))
+        return _ProcTicksState.PRESENT, int(fields[19].decode("ascii"))
     except (UnicodeDecodeError, ValueError):
-        return None
+        return _ProcTicksState.UNREADABLE, None
+
+
+def _read_proc_start_ticks(pid: int) -> int | None:
+    """Return Linux ``/proc/<pid>/stat`` field 22 (start ticks), or ``None``."""
+    state, ticks = _probe_proc_start_ticks(pid)
+    return ticks if state is _ProcTicksState.PRESENT else None
 
 
 async def _stop_local_pid_verified(
@@ -79,18 +102,20 @@ async def _stop_local_pid_verified(
     *,
     wait_s: float = 5.0,
     boot_id_reader: Callable[[], str | None] = _read_local_boot_id,
-    ticks_reader: Callable[[int], int | None] = _read_proc_start_ticks,
+    ticks_probe: Callable[[int], tuple[_ProcTicksState, int | None]] = _probe_proc_start_ticks,
     kill_fn: Callable[[int, int], None] = os.kill,
 ) -> bool:
     """Verify known matching boot_id and start_ticks before issuing ``SIGTERM`` locally."""
-    if ticks_reader is _read_proc_start_ticks and sys.platform != "linux":
+    if ticks_probe is _probe_proc_start_ticks and sys.platform != "linux":
         return False
     current_boot = boot_id_reader()
     if current_boot is not None and reg.boot_id is not None and current_boot != reg.boot_id:
         return True
-    actual_ticks = ticks_reader(reg.host_pid)
-    if actual_ticks is None:
+    state, actual_ticks = ticks_probe(reg.host_pid)
+    if state is _ProcTicksState.ABSENT:
         return True
+    if state is _ProcTicksState.UNREADABLE or actual_ticks is None:
+        return False
     # Start ticks are boot-relative: refuse to signal unless both boot IDs are known and match.
     if current_boot is None or reg.boot_id is None or reg.host_start_ticks is None:
         return False
@@ -105,8 +130,10 @@ async def _stop_local_pid_verified(
 
     deadline = time.monotonic() + max(0.0, wait_s)
     while True:
-        current = ticks_reader(reg.host_pid)
-        if current is None or current != reg.host_start_ticks:
+        poll_state, current = ticks_probe(reg.host_pid)
+        if poll_state is _ProcTicksState.ABSENT:
+            return True
+        if poll_state is _ProcTicksState.PRESENT and current != reg.host_start_ticks:
             return True
         if time.monotonic() >= deadline:
             return False
