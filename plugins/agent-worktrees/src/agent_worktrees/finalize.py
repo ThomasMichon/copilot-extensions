@@ -780,18 +780,12 @@ def _push_changes_pr(
         return False
     push_to = push_target.remote
 
-    # Revalidate recorded head names too: set-pr or legacy records can predate
-    # create-pr's attribution guard and must not republish a leaking branch.
-    from .providers.attribution import BranchLeakError, validate_effective_head
-    try:
-        # Physical metadata and execution owners are independently private.
-        validate_effective_head(
-            feature, worktree_id=worktree_id,
-            machine=(config.machine, record.machine, record.execution_machine),
-            source_attribution=repo.pr.source_attribution,
-        )
-    except BranchLeakError as exc:
-        output.err(str(exc))
+    from . import identity_marker
+    preflight_err = identity_marker.preflight_push_attribution(
+        worktree_id, feature, config, record, pushed_pr,
+    )
+    if preflight_err:
+        output.err(preflight_err)
         return False
 
     if not git_ops.is_clean(cwd=worktree_path):

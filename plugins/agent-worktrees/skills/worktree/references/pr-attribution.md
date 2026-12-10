@@ -109,6 +109,34 @@ session on a machine you didn't expect.
 
 ## Decrypting the `enc=` field
 
+### One owner key through a private GitHub repository (cross-machine / external-machine)
+
+When machines do not share a common vault database or cloud-drive folder (for
+example, workstations spanning separate networks), store ONLY the opaque
+32-byte symmetric keyring in an explicitly selected **private** GitHub
+repository:
+
+```bash
+agent-worktrees identity-github setup --repo <owner>/<private-repo> --initialize --confirm-first-owner
+# On additional machines (reuses the existing keyring without overwriting):
+agent-worktrees identity-github setup --repo <owner>/<private-repo> --require-encrypted
+# Refresh local protected cache / rotate while keeping old keys decryptable / decode a marker:
+agent-worktrees identity-github refresh
+agent-worktrees identity-github rotate
+agent-worktrees identity-github decode '<!-- agent-worktrees:source codename=... enc=... -->'
+```
+
+- **Private-repo enforcement:** `identity-github` verifies `private: true` on
+  the repository before reading or writing and refuses non-private repositories.
+- **Zero network on the hot path:** keys are cached locally (`0600` on POSIX,
+  Windows DPAPI on Windows) under `~/.agent-worktrees/identity-github-cache.json`.
+- **Fail-closed enforcement:** `--require-encrypted` (or
+  `AGENT_WORKTREES_REQUIRE_ENCRYPTED_IDENTITY=1`) refuses codename-mode PR
+  publication if `enc=` cannot be produced, rather than silently omitting it.
+- **Precedence:** `AGENT_WORKTREES_IDENTITY_KEY` > configured `identity-github`
+  (fails closed without falling back) > configured `identity-vault` > legacy
+  OneDrive key file.
+
 ### One owner key through the vault cache
 
 For new adopters with a configured agent-vault database, use
