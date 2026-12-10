@@ -533,3 +533,147 @@ def test_preflight_pr_encryption_uses_frozen_policy_and_blocks_push_changes_befo
     bad_record = SimpleNamespace(worktree_id="", machine="", execution_machine="", sessions=[])
     with pytest.raises(identity_marker.IdentityMarkerError):
         root_chain._identity_field_for_marker(bad_record, SimpleNamespace(repo_name="demo", machine="h"))  # type: ignore[arg-type]
+
+
+def test_preflight_create_rejects_numbered_missing_codename_and_respects_older_and_active_prs(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
+    key_file = tmp_path / "k.key"
+    key_file.write_text(base64.b64encode(b"\x33" * 32).decode("ascii"), encoding="utf-8")
+    monkeypatch.setenv(identity_marker.KEY_ENV_VAR, str(key_file))
+
+    no_codename_record = tracking.WorktreeRecord(
+        worktree_id="wt-nocn-1",
+        branch="worktree/wt-nocn-1",
+        worktree_path=str(tmp_path),
+        repo="demo",
+        machine="host-a",
+        platform="linux",
+        started_at="2026-12-01T00:00:00",
+        last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0,
+        title="Missing codename test",
+        status="active",
+        completed_at=None,
+        codename=None,
+    )
+    numbered_pr = tracking.PRRecord(
+        repo="octo/demo", number=42, url="https://github.com/octo/demo/pull/42",
+        branch="pr/existing", state="open", provider="github",
+        attribution_mode="codename", attribution_explicit=True,
+    )
+    unopened_pr = tracking.PRRecord(
+        repo="octo/demo", number=None, url="", branch="pr/unopened", state="creating",
+        provider="github", attribution_mode="codename", attribution_explicit=True,
+    )
+    no_codename_record.prs = [numbered_pr, unopened_pr]
+
+    # Already-numbered PR without a codename MUST fail preflight even with a usable key
+    err = identity_marker.preflight_create_encryption(
+        no_codename_record, new=False, branch="pr/existing",
+        live_attribution="codename", source_attribution_configured=True,
+        target_pr=numbered_pr,
+    )
+    assert err is not None and "no valid publishable codename" in err.lower()
+
+    # Fresh/unopened PRs still allow missing codename so initial-open backfill can run
+    assert identity_marker.preflight_create_encryption(
+        no_codename_record, new=False, branch="pr/unopened",
+        live_attribution="codename", source_attribution_configured=True,
+        target_pr=unopened_pr,
+    ) is None
+    assert identity_marker.preflight_create_encryption(
+        no_codename_record, new=True, branch=None,
+        live_attribution="codename", source_attribution_configured=True,
+        target_pr=None,
+    ) is None
+
+    # Explicitly selected older PR and `active`-state PRs use their frozen policy
+    monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
+    monkeypatch.setattr(identity_marker, "load_identity_keys", lambda: ())
+    older_anon = tracking.PRRecord(
+        repo="octo/demo", number=10, url="https://github.com/octo/demo/pull/10",
+        branch="pr/older-anon", state="active", provider="github",
+        attribution_mode="false", attribution_explicit=True,
+    )
+    newer_codename = tracking.PRRecord(
+        repo="octo/demo", number=11, url="https://github.com/octo/demo/pull/11",
+        branch="pr/newer-cn", state="active", provider="github",
+        attribution_mode="codename", attribution_explicit=True,
+    )
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-multi-1", branch="worktree/wt-multi-1", worktree_path=str(tmp_path),
+        repo="demo", machine="host-a", platform="linux",
+        started_at="2026-12-01T00:00:00", last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0, title="Multi PR", status="active", completed_at=None,
+        codename="brisk-anvil", codename_source="built-in",
+        prs=[older_anon, newer_codename],
+    )
+    # Selecting the older anonymous active PR honors its frozen false mode (no key needed)
+    assert identity_marker.preflight_create_encryption(
+        rec, new=False, branch="pr/older-anon",
+        live_attribution="codename", source_attribution_configured=True,
+    ) is None
+    # Active-state codename PR honors its frozen codename mode even when live config is false
+    err_active = identity_marker.preflight_create_encryption(
+        rec, new=False, branch="pr/newer-cn",
+        live_attribution=False, source_attribution_configured=False,
+    )
+    assert err_active is not None and "Encrypted PR attribution is required" in err_active
+
+
+def test_create_pr_preflights_after_reconciling_remotely_merged_anonymous_pr(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When a locally open anonymous PR merged remotely, reconciliation transitions
+    create-pr onto a fresh codename-mode PR, so strict mode must block BEFORE push."""
+    from agent_worktrees import config as cfg, git_ops, pr_ops
+
+    monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
+    monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
+    monkeypatch.setattr(identity_marker, "load_identity_keys", lambda: ())
+
+    wt_dir = tmp_path / "wt-reconcile-1"
+    wt_dir.mkdir()
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+
+    anon_pr = tracking.PRRecord(
+        repo="octo/demo", number=5, url="https://github.com/octo/demo/pull/5",
+        branch="pr/old-anon", state="open", provider="github",
+        attribution_mode="false", attribution_explicit=True,
+    )
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-reconcile-1", branch="worktree/wt-reconcile-1", worktree_path=str(wt_dir),
+        repo="demo", machine="host-a", platform="linux",
+        started_at="2026-12-01T00:00:00", last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0, title="Replacement PR", status="active", completed_at=None,
+        codename="brisk-anvil", codename_source="built-in",
+        prs=[anon_pr],
+    )
+    tracking.save_record(rec, tdir / "wt-reconcile-1.yaml")
+
+    pr_cfg = cfg.PRConfig(
+        enabled=True, provider="github",
+        source_attribution="codename", source_attribution_configured=True,
+    )
+    repo_cfg = cfg.RepoConfig(anchor=str(tmp_path), worktree_root=str(tmp_path), default_branch="main", pr=pr_cfg)
+    conf = cfg.Config(
+        srcroot=str(tmp_path), machine="host-a", platform="linux",
+        repo_name="demo", repos={"demo": repo_cfg},
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda: conf)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tdir)
+    monkeypatch.setattr(git_ops, "is_clean", lambda **_k: (_ for _ in ()).throw(AssertionError("must not reach squash/push")))
+    monkeypatch.setattr(git_ops, "has_remote", lambda *_a, **_k: False)
+
+    def reconcile_marks_merged(record: tracking.WorktreeRecord | None, _c: Any) -> dict[str, Any]:
+        assert record is not None
+        record.prs[0].state = "merged"
+        return {}
+
+    monkeypatch.setattr(pr_ops, "_reconcile_active_pr", reconcile_marks_merged)
+    res = pr_ops.create_pr("wt-reconcile-1", conf, title="Replacement PR")
+    assert res["success"] is False
+    assert "Encrypted PR attribution is required" in str(res.get("error", ""))

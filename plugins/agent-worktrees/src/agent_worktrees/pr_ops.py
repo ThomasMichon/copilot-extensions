@@ -457,8 +457,7 @@ def create_pr(
         except Exception:
             record = None
 
-    # Preflight codename allocation policy and strict encrypted attribution
-    # before any squash/push/state mutation.
+    # Preflight codename allocation policy before any squash/push/state mutation.
     _want_attribution = prcfg.source_attribution if attribution is None else attribution
     if record is not None and not record.codename and _want_attribution == "codename":
         from . import codename_tracking
@@ -467,13 +466,6 @@ def create_pr(
             codename_source=codename_tracking.classify_codename_source(repo.codename),
             source_attribution_configured=prcfg.source_attribution_configured,
         )
-    from . import identity_marker as _id_marker
-    _enc_err = _id_marker.preflight_create_encryption(
-        record, new=new, branch=branch, live_attribution=_want_attribution,
-        source_attribution_configured=prcfg.source_attribution_configured,
-    )
-    if _enc_err:
-        return {**base, "error": _enc_err}
 
     # Gate the write on the *normalized* value -- a whitespace-only `title`
     # is truthy and must not overwrite an existing, genuinely curated
@@ -647,6 +639,30 @@ def create_pr(
     except ValueError as exc:
         return {**base, "error": str(exc)}
 
+    from . import identity_marker as _id_marker
+    _reconciled_target = (
+        None
+        if new
+        else (
+            pr_publish._pr_for(record, feature_branch)
+            or (
+                active
+                if active_is_live and active is not None and active.branch == feature_branch
+                else None
+            )
+        )
+    )
+    _enc_err = _id_marker.preflight_create_encryption(
+        record,
+        new=new,
+        branch=feature_branch,
+        live_attribution=effective_attribution,
+        source_attribution_configured=prcfg.source_attribution_configured,
+        target_pr=_reconciled_target,
+    )
+    if _enc_err:
+        return {**base, "error": _enc_err}
+
     if dry_run:
         result = {
             **base, "success": True, "dry_run": True,
@@ -734,6 +750,17 @@ def create_pr(
         resume_source = pr_creation_state.publication_source(record, candidate, publish_remote, feature_branch, worktree_path, prcfg)
     except ValueError as exc:
         return {**base, "error": str(exc)}
+    _effective_after_roles = prcfg.source_attribution if attribution is None else attribution
+    _enc_err = _id_marker.preflight_create_encryption(
+        record,
+        new=new,
+        branch=feature_branch,
+        live_attribution=_effective_after_roles,
+        source_attribution_configured=prcfg.source_attribution_configured,
+        target_pr=(None if new else candidate),
+    )
+    if _enc_err:
+        return {**base, "error": _enc_err}
     if head_branch == feature_branch or resume_source:
         return _push_existing_feature(
             worktree_path, feature_branch, publish_remote, repo, prcfg, record,

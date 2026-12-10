@@ -212,6 +212,9 @@ def preflight_pr_encryption(
     )
 
 
+_UNSET_TARGET = object()
+
+
 def preflight_create_encryption(
     record: tracking.WorktreeRecord | None,
     *,
@@ -219,21 +222,40 @@ def preflight_create_encryption(
     branch: str | None,
     live_attribution: object,
     source_attribution_configured: bool,
+    target_pr: tracking.PRRecord | None | object = _UNSET_TARGET,
 ) -> str | None:
     """Resolve any live reused PR target and preflight its effective encryption policy."""
-    cand = None if new or record is None else (record.active_pr() or record.pr)
-    existing = (
-        cand
-        if cand is not None
-        and cand.state in ("", "open", "creating")
-        and (not branch or cand.branch == branch)
-        else None
-    )
+    from . import tracking as _tracking
+
+    existing: tracking.PRRecord | None = None
+    if target_pr is not _UNSET_TARGET:
+        if isinstance(target_pr, _tracking.PRRecord) and not _tracking._pr_is_terminal(target_pr):
+            existing = target_pr
+    elif not new and record is not None:
+        if branch:
+            existing = next(
+                (p for p in record.prs if p.branch == branch and not _tracking._pr_is_terminal(p)),
+                None,
+            )
+            if (
+                existing is None
+                and record.pr is not None
+                and record.pr.branch == branch
+                and not _tracking._pr_is_terminal(record.pr)
+            ):
+                existing = record.pr
+        else:
+            cand = record.active_pr() or record.pr
+            if cand is not None and not _tracking._pr_is_terminal(cand):
+                existing = cand
+    # Only fresh/unopened PRs run initial-open codename backfill; already-numbered
+    # PRs update via refresh_source_attribution() and require a codename upfront.
+    allow_missing_codename = existing is None or existing.number is None
     return preflight_pr_encryption(
         record, existing,
         live_attribution=live_attribution,
         source_attribution_configured=source_attribution_configured,
-        allow_missing_codename=True,
+        allow_missing_codename=allow_missing_codename,
     )
 
 
