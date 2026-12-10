@@ -795,27 +795,18 @@ def test_post_swap_interrupt_preserves_segments_and_reused_predecessor_rejected(
     assert reused_res.status == "failed"
     assert "predecessor" in reused_res.reason
 
-    # 2. KeyboardInterrupt AFTER os.replace(head_tmp, events_path) must NOT delete
-    #    the newly published segments referenced by the new head.
+    # 2. KeyboardInterrupt IMMEDIATELY inside os.replace(head_tmp, events_path)
+    #    after rename completes must NOT delete the newly published segments.
     sid2 = "sess-interrupt-after-swap"
     sdir2 = _make_session(state, sid2, raw_lines)
-    orig_sha256 = hashlib.sha256
-    replace_seen = False
     orig_replace = os.replace
 
-    def _track_replace(src: Any, dst: Any) -> None:
-        nonlocal replace_seen
+    def _interrupt_on_head_replace(src: Any, dst: Any) -> None:
         orig_replace(src, dst)
         if Path(dst) == sdir2 / "events.jsonl":
-            replace_seen = True
-
-    def _interrupt_after_swap(*args: Any, **kwargs: Any) -> Any:
-        if replace_seen:
             raise KeyboardInterrupt()
-        return orig_sha256(*args, **kwargs)
 
-    monkeypatch.setattr(os, "replace", _track_replace)
-    monkeypatch.setattr(hashlib, "sha256", _interrupt_after_swap)
+    monkeypatch.setattr(os, "replace", _interrupt_on_head_replace)
     with pytest.raises(KeyboardInterrupt):
         chunk_session(
             sdir2,
@@ -825,10 +816,14 @@ def test_post_swap_interrupt_preserves_segments_and_reused_predecessor_rejected(
             backup_root=None,
             verify=True,
         )
-    monkeypatch.setattr(hashlib, "sha256", orig_sha256)
     monkeypatch.setattr(os, "replace", orig_replace)
 
     # New head and all referenced archived segments must remain intact and readable!
-    assert list(sdir2.glob("events.*.jsonl")) != []
+    segs = list(sdir2.glob("events.*.jsonl"))
+    assert segs != []
+    if os.name != "nt":
+        assert stat.S_IMODE((sdir2 / "events.jsonl").stat().st_mode) == 0o600
+        for seg in segs:
+            assert stat.S_IMODE(seg.stat().st_mode) == 0o600
     assert "".join(journal_chain.iter_session_history(sdir2)).encode("utf-8") == original_bytes
     assert list(sdir2.glob("inuse.*")) == []

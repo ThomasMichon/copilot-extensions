@@ -36,6 +36,7 @@ from agent_logger.sync.events_chunk_backup import (
     acquire_session_ownership,
     create_events_backup,
     is_plain_directory,
+    open_private_binary,
     resolve_backup_root,
     restore_events_backup,
     validate_session_backup_dir,
@@ -598,7 +599,7 @@ def chunk_session(
         seg_final = resolved_dir / seg_name
         seg_tmp = resolved_dir / f".{seg_name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         tmp_files.append(seg_tmp)
-        seg_fh = open(seg_tmp, "wb")
+        seg_fh = open_private_binary(seg_tmp)
         seg_bytes = 0
         seg_orig_lines = 0
         seg_total_lines = 0
@@ -670,7 +671,7 @@ def chunk_session(
                     result.reason = f"backup failed: {exc}"
                     return result
 
-            head_body_fh = open(head_body_tmp, "wb")
+            head_body_fh = open_private_binary(head_body_tmp)
             with open(events_path, "rb") as src:
                 for idx, raw in enumerate(src):
                     if idx >= prefix_lines:
@@ -732,7 +733,7 @@ def chunk_session(
             head_tmp = resolved_dir / f".events.jsonl.{os.getpid()}.{secrets.token_hex(4)}.tmp"
             tmp_files.append(head_tmp)
             head_bytes = 0
-            with open(head_tmp, "wb") as hfh, open(head_body_tmp, "rb") as bfh:
+            with open_private_binary(head_tmp) as hfh, open(head_body_tmp, "rb") as bfh:
                 hfh.write(head_link_bytes)
                 head_bytes += len(head_link_bytes)
                 if prepend_start:
@@ -765,8 +766,11 @@ def chunk_session(
                 os.replace(seg_tmp_path, seg_final_path)
                 moved_segments.append(seg_final_path)
 
-            os.replace(head_tmp, events_path)
+            # Conservatively mark publication attempted BEFORE os.replace so even
+            # an interrupt arriving immediately after the rename completes never
+            # deletes archived segments referenced by the new head.
             head_published = True
+            os.replace(head_tmp, events_path)
 
             result.segments = [info for _, _, info in committed_segments]
             result.final_bytes = head_bytes
@@ -873,6 +877,7 @@ def chunk_inactive_sessions(
 
     entries.sort(key=lambda item: (-item[0], item[1].name))
 
+    effective_excluded = (*excluded_backup_roots, session_state_dir.expanduser().resolve())
     # Apply --limit to eligible non-skipped attempts (not before skipping active sessions).
     attempted = 0
     for _, session_dir in entries:
@@ -888,7 +893,7 @@ def chunk_inactive_sessions(
             fallback_tail_bytes=fallback_tail_bytes,
             drop_noise_in_head=drop_noise_in_head,
             backup_root=backup_root,
-            excluded_backup_roots=excluded_backup_roots,
+            excluded_backup_roots=effective_excluded,
             dry_run=dry_run,
             verify=verify,
         )

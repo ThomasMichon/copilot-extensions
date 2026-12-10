@@ -271,6 +271,13 @@ def _verify_predecessor_chain(
     return None
 
 
+def open_private_binary(path: Path) -> Any:
+    """Create ``path`` exclusively with owner-only permissions (0600 on POSIX)."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    raw_fd = os.open(path, flags, 0o600)
+    return os.fdopen(raw_fd, "wb")
+
+
 def validate_session_backup_dir(
     backup_root: Path,
     session_dir: Path,
@@ -348,8 +355,7 @@ def create_events_backup(
 
     try:
         # Pre-create with owner-only permissions (0600 on POSIX) before writing content.
-        raw_fd = os.open(tmp_zip, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(raw_fd, "wb") as zip_stream:
+        with open_private_binary(tmp_zip) as zip_stream:
             with zipfile.ZipFile(
                 zip_stream,
                 mode="w",
@@ -526,7 +532,7 @@ def restore_events_backup(
 
                 sha = hashlib.sha256()
                 written = 0
-                with zf.open(_BACKUP_EVENTS_MEMBER, "r") as src, open(tmp_events, "wb") as dst:
+                with zf.open(_BACKUP_EVENTS_MEMBER, "r") as src, open_private_binary(tmp_events) as dst:
                     while True:
                         chunk = src.read(_COPY_CHUNK_BYTES)
                         if not chunk:
