@@ -3933,9 +3933,21 @@ renewing its freshness. Concurrent data changes during a sweep (hook mutations,
 native tracking writes, change notifications, dependency updates, or active
 native writers) do not abort an otherwise valid completed publication: the sweep
 still publishes and renews freshness, queues a throttled follow-up sweep for the
-project so updates coalesce without stun-locking, and defers explicit
-point-refresh receipt completion until a clean sweep observes no intervening
-change. Explicitly read-only hook, batch and shell traffic leaves the epoch
+project so updates coalesce without stun-locking (preserving targeted incremental
+paths when only targeted change notifications arrived mid-sweep, and holding
+pending incremental targets while a project is intentionally deferred behind its
+change throttle), and defers explicit point-refresh receipt completion until a
+clean sweep observes no intervening change. Non-roster early wakes (such as
+status-bar segment invalidations, observation wakes, or allocation ticks) never
+fan out full roster publications to fresh projects; hook mutations matched
+against published worktree snapshots enqueue targeted 1-of-N refreshes (including
+symlink aliases and `fallback_cwd` for unknown-scope shell commands) without
+dragging unrelated projects, cold/error observation demand queues a coalesced
+targeted wake for the affected project or worktree, `handoffWake` routes through
+targeted snapshot lookup (falling back to an untargeted resweep when unknown),
+and `RosterPublishCadence` tracks whether each completed publication actually ran
+incrementally so full-publish fallbacks reset the periodic backstop cleanly.
+Explicitly read-only hook, batch and shell traffic leaves the epoch
 unchanged; unknown-scope mutations still mark the epoch changed for follow-up
 and point-refresh deferral, and lifecycle events still fence publication.
 Optional advisory hook files retain their

@@ -952,5 +952,6 @@ def _publish_active_project_records(
                         content_path_by_id=content_path_by_id,
                         record_heads=record_heads,
                     ),
+                    full=True,
                 )
     return len(rows)

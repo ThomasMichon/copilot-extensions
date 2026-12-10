@@ -40,6 +40,10 @@ class RosterPublishCadence:
     is neither marked current nor retried at 0.1 s intervals, and cannot drag
     healthy fresh projects into continuous sweeps.
 
+    Non-roster early wakes (status-bar segment invalidations, observation wakes,
+    allocation ticks) never fan out full publications to fresh projects; only
+    changed, pending-refresh, newly demanded, or backstop-overdue projects run.
+
     Change-triggered sweeps are throttled per project by ``min_change_interval``
     (capped to ``interval``) so concurrent updates noted during a sweep coalesce
     into one follow-up sweep instead of spinning back-to-back.
@@ -61,7 +65,6 @@ class RosterPublishCadence:
         self._deferred_changed: set[str] = set()
         self._refresh_attempted: set[str] = set()
         self._refresh_attempted_ids: dict[str, set[str]] = {}
-        self._woke_early = False
         self._sweep_selected: set[str] | None = None
         self._sweep_interval: float = 0.0
 
@@ -74,9 +77,13 @@ class RosterPublishCadence:
             self._deferred_changed.clear()
             self._refresh_attempted.clear()
             self._refresh_attempted_ids.clear()
-            self._woke_early = False
             self._sweep_selected = None
             self._sweep_interval = 0.0
+
+    def deferred_projects(self) -> frozenset[str]:
+        """Projects currently held behind ``min_change_interval`` coalescing."""
+        with self._lock:
+            return frozenset(self._deferred_changed)
 
     def _change_throttle(self, interval: float) -> float:
         if interval <= 0 or self._min_change_interval <= 0:
@@ -133,7 +140,12 @@ class RosterPublishCadence:
             last = self._last_full_touch_locked(project)
             return last is None or (ts - last) >= interval
 
-    def publish_active(self, publish_fn: Callable[[], int]) -> int:
+    def publish_active(
+        self,
+        publish_fn: Callable[[], int],
+        *,
+        was_incremental: Callable[[str], bool] | None = None,
+    ) -> int:
         from . import config as cfg
 
         project = cfg.project_name()
@@ -147,7 +159,12 @@ class RosterPublishCadence:
             return count
         finally:
             if succeeded:
-                self.record_published(project, full=not allow_inc)
+                ran_incremental = (
+                    allow_inc
+                    if was_incremental is None
+                    else (allow_inc and bool(was_incremental(project)))
+                )
+                self.record_published(project, full=not ran_incremental)
             else:
                 self.record_attempted(project)
 
@@ -173,7 +190,6 @@ class RosterPublishCadence:
             pending_by_id = None
             pending_projects = set(pending_refreshes)
         with self._lock:
-            woke_early = self._woke_early
             all_changed = set(changed) | self._deferred_changed
             keep = external | all_changed | pending_projects | self._observed_projects
             for stale in [p for p in self._published_at if p not in keep]:
@@ -222,14 +238,11 @@ class RosterPublishCadence:
                     still_deferred.add(proj)
             self._deferred_changed = still_deferred - fresh_refreshes
 
-            if woke_early and not (all_changed or pending_projects):
-                selected = set(external)
-            else:
-                due = {
-                    proj for proj in external
-                    if (last := self._last_full_touch_locked(proj)) is None or (ts - last) >= interval
-                }
-                selected = ready_throttled | fresh_refreshes | due
+            due = {
+                proj for proj in external
+                if (last := self._last_full_touch_locked(proj)) is None or (ts - last) >= interval
+            }
+            selected = ready_throttled | fresh_refreshes | due
             self._sweep_selected = set(selected)
             self._sweep_interval = interval
             return selected
@@ -272,7 +285,4 @@ class RosterPublishCadence:
             from .status_monitor_wake import _wake_interruptible_wait
 
             wait_fn = _wake_interruptible_wait
-        woke = bool(wait_fn(wake_event, self.wait_seconds(external, interval=interval)))
-        with self._lock:
-            self._woke_early = woke
-        return woke
+        return bool(wait_fn(wake_event, self.wait_seconds(external, interval=interval)))
