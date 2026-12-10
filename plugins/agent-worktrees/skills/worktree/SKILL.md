@@ -274,6 +274,31 @@ A `finalize` that reports content already on the default branch **is** the
 successful result even when the branch/folder were left in place because the
 session is still live -- that is normal, not a failure to loop on.
 
+### No-handoff close-out
+
+When an assigned objective is finished and only close-out remains, **finish
+the close-out in the current session** — never trigger a context handoff or
+spawn a successor solely to finalize an already-completed worktree. Walk the
+close-out sequence directly to a passing `finalize`:
+
+1. **Settle outbound claims bottom-up:** finalize or settle child worktrees,
+   containers, CodeSpaces, bridge sessions, and terminal PR claims first
+   (`claims show` -> settle/finalize children -> `claims sweep --apply` when
+   dry-run confirms only settled/terminal entries).
+2. **Land or dispose of WIP:** verify every intended commit/PR is merged to
+   its target branch (`pr-complete` / `push-changes`) or explicitly disposed of
+   under operator authorization (never silently discard unmerged work).
+3. **Reconcile the canonical effort / tracker:** mark completed Plan and
+   Validation Plan items resolved or explicitly transferred in the owning
+   effort/issue tracker.
+4. **Release & finalize:** run `<agent-worktrees catalog argv[0]> finalize`
+   until it passes (or reports one concrete operator-only gate).
+
+Only hand off during close-out when a genuine multi-step recovery or
+operator-blocked prerequisite remains that exceeds the remaining context
+window (and if native context rollover is available, prefer a same-owner
+context rollover over spawning a new worktree owner).
+
 ### Finalize is gated on outbound resource obligations
 
 The paired knowledge worktree is one such obligation: pairing journals a
