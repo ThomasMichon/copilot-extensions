@@ -132,7 +132,14 @@ no snapshot, all acquisition/attempt/point counters must be zero, and quota
 and provider backoff must be absent. Contradictory evidence refuses; an ordinary
 failure with zero counters remains unresolved. This settles only the current
 proven-unsent query reservation, never an existing provider hold or an owner's
-accounting charge.
+accounting charge. Because no provider read was attempted, a proven prelaunch
+deferral (`owner-prelaunch-refused`, launch-floor cutoff, or withheld
+admission) stops dispatching further batch-query groups for that scope for the
+rest of the current cycle (shared across watched and repository passes, while
+leaving eligible scalar bindings on the same account/API scope intact),
+preserves previously cached facts and error status for those deferred
+members, and records per-scope deferred resume targets while allowing unrelated
+scopes to advance past the 32-member and four-reconcile selection windows.
 
 The executing reader exposes
 `snapshot_batch_native.PREFIX_REFUSAL_PROTOCOL =

@@ -264,7 +264,7 @@ def test_stop_retains_actual_join_and_unresolved_admission(
         entered.set()
         assert release.wait(5)
         kwargs["checkpoint"]()
-    monkeypatch.setattr(snapshot_batch_native, "acquire", acquire)
+    monkeypatch.setattr(snapshot_batch_native, "acquire_outcome", acquire)
     def check() -> None:
         if stop.is_set():
             raise ReplayCallerExpired("withdrawn")
@@ -427,10 +427,13 @@ def test_withdrawn_registration_cannot_be_revived_or_replaced_by_completed_batch
         store.execute(selected_scope, "register", {
             "request_id": "replacement", "issued_at": store.clock(), "number": 1, "until": ("merged",),
         }, expires_at=expires)
-        return snapshot_batch_native.decode(
-            json.dumps(envelope(native[0], numbers, closed=True)), selected, numbers,
+        return (
+            *snapshot_batch_native.decode(
+                json.dumps(envelope(native[0], numbers, closed=True)), selected, numbers,
+            ),
+            False,
         )
-    monkeypatch.setattr(snapshot_batch_native, "acquire", acquire)
+    monkeypatch.setattr(snapshot_batch_native, "acquire_outcome", acquire)
     owner.cycle(expires_at=expires)
     assert store.execute(selected_scope, "pending", {}, expires_at=expires)["events"] == []
 
@@ -653,3 +656,399 @@ def test_selected_prefix_can_report_proven_no_start_without_inventing_provider_b
     if damage == "none":
         owner.cycle(expires_at=expires)
         assert reads == [True, True]
+
+
+def test_prelaunch_refusal_preserves_cached_facts_stops_scope_tail_and_resumes_fair_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, owner, projection, _calls, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = list(range(1, 26))
+    identity = binding(tmp_path).repository_identity
+    assert identity
+    expires = int(time.time()) + 60
+    # Cycle 1 succeeds on all 25 members so every member has clean cached facts.
+    assert owner.cycle(expires_at=expires)["observed"] == 25
+    assert all(row["error"] == "" for row in projection.query(identity.key, expires_at=expires)["pulls"])
+
+    # Cycle 2: first batch (1..10) succeeds, second batch (11..20) gets owner-prelaunch-refused.
+    # Third batch (21..25) must not even be invoked in Cycle 2; 11..25 keep error == ""
+    # and Cycle 3 resumes cleanly at 11 without skipping 11..25.
+    batches_seen: list[tuple[int, ...]] = []
+    refuse_second = [True]
+
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs["on_admitted"]()
+        nums = tuple(int(n) for n in argv[4:argv.index("--config")])
+        batches_seen.append(nums)
+        if refuse_second[0] and len(batches_seen) == 2:
+            value = envelope(native[0], nums)
+            for row in value["results"]:
+                row.update(outcome="unavailable", reason="owner-allowance-denied", snapshot=None)
+            value.update(
+                stop_reason="owner-prelaunch-refused", quota=None, backoff=None,
+                credential_acquisitions=0, query_attempts=0, validated_primary_points=0,
+            )
+        else:
+            value = envelope(native[0], nums)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setattr(snapshot_batch_native, "_invoke", invoke)
+    assert owner.cycle(expires_at=expires)["observed"] == 10
+    # Batch 3 (21..25) was skipped cleanly after batch 2's prelaunch refusal.
+    assert batches_seen == [tuple(range(1, 11)), tuple(range(11, 21))]
+    pulls = {
+        row["number"]: row
+        for after in (0, 16)
+        for row in projection.query(identity.key, after=after, limit=16, expires_at=expires)["pulls"]
+    }
+    assert all(pulls[n]["error"] == "" and pulls[n]["facts"] is not None for n in range(1, 26))
+    # Cycle 3 must resume right at PR #11 (the first deferred member), never skipping 11..25.
+    refuse_second[0] = False
+    batches_seen.clear()
+    assert owner.cycle(expires_at=expires)["observed"] == 25
+    assert batches_seen[0] == tuple(range(11, 21))
+    assert batches_seen[1] == (21, 22, 23, 24, 25, 1, 2, 3, 4, 5)
+    assert batches_seen[2] == (6, 7, 8, 9, 10)
+
+
+def test_first_batch_prelaunch_refusal_does_not_skip_first_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = list(range(1, 16))
+    expires = int(time.time()) + 60
+    refuse = [True]
+    seen: list[tuple[int, ...]] = []
+
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs["on_admitted"]()
+        nums = tuple(int(n) for n in argv[4:argv.index("--config")])
+        seen.append(nums)
+        value = envelope(native[0], nums)
+        if refuse[0]:
+            for row in value["results"]:
+                row.update(outcome="unavailable", reason="owner-allowance-denied", snapshot=None)
+            value.update(
+                stop_reason="owner-prelaunch-refused", quota=None, backoff=None,
+                credential_acquisitions=0, query_attempts=0, validated_primary_points=0,
+            )
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setattr(snapshot_batch_native, "_invoke", invoke)
+    assert owner.cycle(expires_at=expires)["observed"] == 0
+    assert seen == [tuple(range(1, 11))]
+    refuse[0] = False
+    seen.clear()
+    assert owner.cycle(expires_at=expires)["observed"] == 15
+    assert seen == [tuple(range(1, 11)), (11, 12, 13, 14, 15)]
+
+
+def test_watched_prelaunch_refusal_shares_cycle_deferral_and_keeps_scalar_same_scope_eligible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, _owner, _projection, _calls, _control = setup(tmp_path, monkeypatch, native)
+    batch_a = binding(tmp_path)
+    assert batch_a.repository_identity
+    id_b = RepositoryIdentity("test", "github", "https://api.github.com", "reader", "owner/other-batch")
+    batch_b = NativeObservationBinding(
+        id_b.key, id_b.repo, sys.executable, (sys.executable,),
+        (sys.executable,), id_b, str(tmp_path / "b.json"), PROTOCOL,
+    )
+    id_scalar = RepositoryIdentity("test", "github", "https://api.github.com", "reader", "owner/scalar-repo")
+    scalar_gh = NativeObservationBinding(
+        id_scalar.key, id_scalar.repo, sys.executable, (sys.executable,),
+        (sys.executable,), id_scalar, str(tmp_path / "s.json"), None,
+    )
+    owner = ReplayObserver(store, bindings=(batch_a, batch_b, scalar_gh), native_read_concurrency=1)
+    expires = int(time.time()) + 60
+    # Register a watch on batch_a PR #1 so it runs in the watched pass first.
+    watch_scope = ConsumerScope("consumer", batch_a.account, batch_a.repo)
+    store.execute(watch_scope, "register", {
+        "request_id": "w1", "issued_at": store.clock(), "number": 1, "until": ("merged",),
+    }, expires_at=expires)
+    # Also persist a GraphQL-primary hold in one sub-test? First verify prelaunch refusal on watched PR #1
+    # suppresses batch_a's repository pass AND batch_b (same GitHub scope), while scalar_gh still runs.
+    monkeypatch.setattr(watch_observer, "fetch_inventory", lambda b, **_kw: {
+        "outcome": "complete", "numbers": [1, 2], "pages": 1, "error": "",
+    })
+    batch_invokes: list[tuple[str, tuple[int, ...]]] = []
+
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs["on_admitted"]()
+        repo = argv[3]
+        nums = tuple(int(n) for n in argv[4:argv.index("--config")])
+        batch_invokes.append((repo, nums))
+        value = envelope(native[0], nums) | {"repo": repo}
+        for row in value["results"]:
+            row.update(outcome="unavailable", reason="owner-allowance-denied", snapshot=None)
+        value.update(
+            stop_reason="owner-prelaunch-refused", quota=None, backoff=None,
+            credential_acquisitions=0, query_attempts=0, validated_primary_points=0,
+        )
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    scalar_reads: list[tuple[str, int]] = []
+
+    def scalar(repo: str, number: int, *_args: Any, **_kwargs: Any) -> Any:
+        from agent_pull_requests.watch_provider import decode_snapshot
+        scalar_reads.append((repo, number))
+        return decode_snapshot(
+            native[0](number) | {"repo": repo, "api_base": "https://github.com"}, repo, number,
+        )
+
+    monkeypatch.setattr(snapshot_batch_native, "_invoke", invoke)
+    monkeypatch.setattr(watch_observer, "fetch_snapshot", scalar)
+    assert owner.cycle(expires_at=expires)["observed"] == 2
+    # Watched PR #1 refused once; neither batch_a repo pass nor batch_b retried in this cycle.
+    assert batch_invokes == [("owner/repository", (1,))]
+    # Scalar binding sharing the exact same GitHub account/API scope was NOT skipped.
+    assert scalar_reads == [("owner/scalar-repo", 1), ("owner/scalar-repo", 2)]
+
+    # Verify a GraphQL-primary hold withholding batch_a still permits scalar_gh in the same cycle.
+    batch_invokes.clear()
+    scalar_reads.clear()
+    admission = BatchAdmission(store)
+    scope_key = scope(batch_a.repository_identity)
+    op = admission.begin(scope_key, expires_at=expires, checkpoint=None, native_deadline=time.monotonic() + 30)
+    assert op is not None
+    admission.finish(
+        scope_key, op, {"resource": "graphql-primary", "not_before": time.time() + 3600, "reason": "primary"},
+        expires_at=expires, checkpoint=None,
+    )
+    assert owner.cycle(expires_at=expires)["observed"] == 2
+    assert batch_invokes == []
+    assert scalar_reads == [("owner/scalar-repo", 1), ("owner/scalar-repo", 2)]
+
+
+def test_repeated_deferred_scope_does_not_starve_other_scopes_beyond_member_or_reconcile_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    store, _owner, _projection, _calls, _control = setup(tmp_path, monkeypatch, native)
+    github = binding(tmp_path)
+    gitea_id = next(
+        candidate
+        for idx in range(100)
+        if (candidate := RepositoryIdentity("test", "gitea", "https://forge.example", f"other-{idx}", "owner/gitea-repo")).key
+        > github.account
+    )
+    gitea = NativeObservationBinding(
+        gitea_id.key, gitea_id.repo, sys.executable, (sys.executable,),
+        (sys.executable,), gitea_id, str(tmp_path / "gitea.json"), None,
+    )
+    # Ensure github sorts BEFORE gitea so github fills the initial 32-member and 4-reconcile windows.
+    assert github.account < gitea.account
+    owner = ReplayObserver(store, bindings=(github, gitea), native_read_concurrency=1)
+    expires = int(time.time()) + 60
+
+    inv_numbers: dict[str, list[int]] = {
+        github.repo: list(range(1, 41)),  # 40 > 32 member window
+        gitea.repo: [101, 102, 103, 104, 105],
+    }
+    monkeypatch.setattr(watch_observer, "fetch_inventory", lambda b, **_kw: {
+        "outcome": "complete", "numbers": list(inv_numbers[b.repo]), "pages": 1, "error": "",
+    })
+    refuse_github = [True]
+    github_seen: list[tuple[int, ...]] = []
+    gitea_seen: list[int] = []
+
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs["on_admitted"]()
+        nums = tuple(int(n) for n in argv[4:argv.index("--config")])
+        github_seen.append(nums)
+        value = envelope(native[0], nums)
+        if refuse_github[0]:
+            for row in value["results"]:
+                row.update(outcome="unavailable", reason="owner-allowance-denied", snapshot=None)
+            value.update(
+                stop_reason="owner-prelaunch-refused", quota=None, backoff=None,
+                credential_acquisitions=0, query_attempts=0, validated_primary_points=0,
+            )
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    def scalar(repo: str, number: int, *_args: Any, **_kwargs: Any) -> Any:
+        from agent_pull_requests.watch_provider import decode_snapshot
+        gitea_seen.append(number)
+        closed = number not in inv_numbers[repo]
+        payload = native[0](number, closed=closed) | {
+            "provider": "gitea", "api_base": gitea_id.endpoint, "repo": repo,
+        }
+        return decode_snapshot(payload, repo, number)
+
+    monkeypatch.setattr(snapshot_batch_native, "_invoke", invoke)
+    monkeypatch.setattr(watch_observer, "fetch_snapshot", scalar)
+
+    # Cycle 1: github fills 32-member window and defers at PR #1.
+    assert owner.cycle(expires_at=expires)["observed"] == 0
+    assert github_seen == [tuple(range(1, 11))]
+    assert gitea_seen == []
+    # Cycle 2: even while github stays deferred, cursor advances to gitea so gitea is NOT starved!
+    github_seen.clear()
+    assert owner.cycle(expires_at=expires)["observed"] == 5
+    assert gitea_seen == [101, 102, 103, 104, 105]
+    assert github_seen == [tuple(range(1, 11))]
+
+    # Now verify reconcile window (>4): depart 6 github PRs and 3 gitea PRs while github stays deferred.
+    inv_numbers[github.repo] = list(range(7, 41))
+    inv_numbers[gitea.repo] = [104, 105]
+    gitea_seen.clear()
+    # Within two cycles, all 3 departed gitea PRs (101, 102, 103) must reconcile despite github deferring.
+    owner.cycle(expires_at=expires)
+    owner.cycle(expires_at=expires)
+    assert {101, 102, 103}.issubset(set(gitea_seen))
+
+    # When github recovers, it resumes at its saved deferred members without starving.
+    refuse_github[0] = False
+    github_seen.clear()
+    assert owner.cycle(expires_at=expires)["observed"] > 0
+    assert any(7 in batch for batch in github_seen)
+
+
+def test_caller_expiry_after_first_batch_deferral_preserves_retry_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    from agent_pull_requests.watch_replay_store import ReplayCallerExpired
+
+    store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = list(range(1, 16))
+    expires = int(time.time()) + 60
+    refuse = [True]
+    expire_after_deferral = [False]
+    seen: list[tuple[int, ...]] = []
+
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs["on_admitted"]()
+        nums = tuple(int(n) for n in argv[4:argv.index("--config")])
+        seen.append(nums)
+        value = envelope(native[0], nums)
+        if refuse[0]:
+            for row in value["results"]:
+                row.update(outcome="unavailable", reason="owner-allowance-denied", snapshot=None)
+            value.update(
+                stop_reason="owner-prelaunch-refused", quota=None, backoff=None,
+                credential_acquisitions=0, query_attempts=0, validated_primary_points=0,
+            )
+            expire_after_deferral[0] = True
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    original_sweep = store.sweep_timeouts
+
+    def sweep_after_deferral(*args: Any, **kwargs: Any) -> Any:
+        if expire_after_deferral[0]:
+            raise ReplayCallerExpired("expired after deferral")
+        return original_sweep(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_batch_native, "_invoke", invoke)
+    monkeypatch.setattr(store, "sweep_timeouts", sweep_after_deferral)
+    with pytest.raises(ReplayCallerExpired):
+        owner.cycle(expires_at=expires)
+    assert seen == [tuple(range(1, 11))]
+
+    # Retained observer must resume at PR #1, not advance to PR #2.
+    refuse[0] = False
+    expire_after_deferral[0] = False
+    seen.clear()
+    assert owner.cycle(expires_at=expires)["observed"] == 15
+    assert seen == [tuple(range(1, 11)), (11, 12, 13, 14, 15)]
+
+
+def test_caller_expiry_during_withheld_admission_preserves_first_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    from agent_pull_requests.watch_replay_store import ReplayCallerExpired
+
+    store, owner, _projection, calls, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = list(range(1, 16))
+    expires = int(time.time()) + 60
+    identity = binding(tmp_path).repository_identity
+    assert identity
+    # Place a primary hold so admission.begin() returns None (_AdmissionWithheld),
+    # then raise ReplayCallerExpired inside _read_outcome's post-withhold check().
+    admission = BatchAdmission(store)
+    scope_key = scope(identity)
+    op = admission.begin(scope_key, expires_at=expires, checkpoint=None, native_deadline=time.monotonic() + 30)
+    assert op is not None
+    admission.finish(
+        scope_key, op, {"resource": "graphql-primary", "not_before": time.time() + 3600, "reason": "primary"},
+        expires_at=expires, checkpoint=None,
+    )
+    expire_now = [False]
+    orig_begin = BatchAdmission.begin
+
+    def begin_then_expire(self: BatchAdmission, *args: Any, **kwargs: Any) -> Any:
+        out = orig_begin(self, *args, **kwargs)
+        if out is None:
+            expire_now[0] = True
+        return out
+
+    monkeypatch.setattr(BatchAdmission, "begin", begin_then_expire)
+    with pytest.raises(ReplayCallerExpired):
+        owner.cycle(
+            expires_at=expires,
+            checkpoint=lambda: (_ for _ in ()).throw(ReplayCallerExpired("expired")) if expire_now[0] else None,
+        )
+    # Clear primary hold for the next cycle (advance clock past not_before).
+    expire_now[0] = False
+    calls.clear()
+    future_now = int(time.time()) + 7200
+    monkeypatch.setattr(store, "clock", lambda: future_now)
+    assert owner.cycle(expires_at=future_now + 60)["observed"] == 15
+    assert calls == [tuple(range(1, 11)), (11, 12, 13, 14, 15)]
+
+
+def test_interrupted_resumed_retry_cycle_preserves_first_unfinished_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    from agent_pull_requests.watch_replay_store import ReplayCallerExpired
+
+    store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = list(range(1, 65))
+    expires = int(time.time()) + 60
+    mode = ["defer_second"]
+    seen: list[tuple[int, ...]] = []
+    interrupt_after_first_batch = [False]
+
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs["on_admitted"]()
+        nums = tuple(int(n) for n in argv[4:argv.index("--config")])
+        seen.append(nums)
+        value = envelope(native[0], nums)
+        if mode[0] == "defer_second" and len(seen) == 2:
+            for row in value["results"]:
+                row.update(outcome="unavailable", reason="owner-allowance-denied", snapshot=None)
+            value.update(
+                stop_reason="owner-prelaunch-refused", quota=None, backoff=None,
+                credential_acquisitions=0, query_attempts=0, validated_primary_points=0,
+            )
+        elif mode[0] == "interrupt_after_first" and len(seen) == 1:
+            interrupt_after_first_batch[0] = True
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    original_sweep = store.sweep_timeouts
+
+    def sweep(*args: Any, **kwargs: Any) -> Any:
+        if interrupt_after_first_batch[0]:
+            raise ReplayCallerExpired("interrupted after first resumed batch")
+        return original_sweep(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_batch_native, "_invoke", invoke)
+    monkeypatch.setattr(store, "sweep_timeouts", sweep)
+
+    # Cycle 1: #1..10 succeed, #11..20 defer -> saves resume at #11.
+    assert owner.cycle(expires_at=expires)["observed"] == 10
+    assert seen == [tuple(range(1, 11)), tuple(range(11, 21))]
+
+    # Cycle 2 (resumed from #11 with 32-member window #11..42):
+    # #11..20 complete, then ReplayCallerExpired interrupts before #21..42 run.
+    mode[0] = "interrupt_after_first"
+    seen.clear()
+    with pytest.raises(ReplayCallerExpired):
+        owner.cycle(expires_at=expires)
+    assert seen == [tuple(range(11, 21))]
+
+    # Cycle 3 must resume at #21 (first unfinished), NOT skip to #43!
+    mode[0] = "normal"
+    interrupt_after_first_batch[0] = False
+    seen.clear()
+    assert owner.cycle(expires_at=expires)["observed"] == 32
+    assert seen[0] == tuple(range(21, 31))
+    assert seen[1] == tuple(range(31, 41))
