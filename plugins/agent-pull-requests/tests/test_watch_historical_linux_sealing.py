@@ -58,7 +58,9 @@ if mode == "delayed":
         if Path(path) == root / "agent-pull-requests-watch.lock":
             info = os.fstat(descriptor)
             opened["identity"] = [info.st_dev, info.st_ino]
-            (root / "historical-opened").write_text("opened", encoding="ascii")
+            marker_tmp = root / "historical-opened.tmp"
+            marker_tmp.write_text("opened", encoding="ascii")
+            os.replace(marker_tmp, root / "historical-opened")
             assert sys.stdin.readline() == "acquire\n"
         return descriptor
     native.os.open = delayed
@@ -66,7 +68,9 @@ if mode == "delayed":
     owner.acquire()
     try:
         (root / "watch-subscriptions.json").write_bytes(b" [ ] \n")
-        (root / "historical-acquired").write_text("held", encoding="ascii")
+        acq_tmp = root / "historical-acquired.tmp"
+        acq_tmp.write_text("held", encoding="ascii")
+        os.replace(acq_tmp, root / "historical-acquired")
         assert sys.stdin.readline() == "release\n"
         print(json.dumps(dict(mode=mode, held=owner.held, identity=opened["identity"],
                               loaded=closure(), version=cli.__version__)), flush=True)
@@ -113,7 +117,9 @@ def forbidden(*args):
 owner = WatchWriter(root=root, authorize=lambda _: None, fetch=forbidden, notify=forbidden)
 owner.adopt(timeout=3)
 prepared = owner.prepare_state_transition(timeout=3)
-(root / "controller-prepared").write_text(json.dumps(prepared["lease"]), encoding="ascii")
+marker_tmp = root / "controller-prepared.tmp"
+marker_tmp.write_text(json.dumps(prepared["lease"]), encoding="ascii")
+os.replace(marker_tmp, root / "controller-prepared")
 assert sys.stdin.readline() == "proceed\n"
 
 real_backend = watch_sealing._exchange_backend
