@@ -16,12 +16,13 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
-from single_instance_lease import SingleInstance
+from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.cutover_lock import CutoverLock
 from zdd.routing_persistence import PublicationCommitUncertain
 
+from .watch_daemon import Fetch, NativeFetch, read_watch_state, rendezvous_fields, write_lock_data
 from .watch_installation import WatchInstallation
 from .watch_notification import LEGACY_CALLBACK_CWD
 from .watch_private import (
@@ -53,16 +54,18 @@ from .watch_storage import (
     _round_trip_float,
     _subscription_entries,
     _unique_object,
+    read_transition_phase,
+    state_dir,
     watch_state_paths,
 )
-from .watch_transition import _FIELDS, _confirm_pin, _validate_record
+from .watch_transition import _FIELDS, _confirm_pin, _validate_binding, _validate_record
 from .watch_transition_import import (
     _cleanup_abandoned_staging,
     _is_staging_tmp,
     _validate_import_metadata,
     _validate_windows_barrier,
 )
-from .watch_transition_recovery import _validate_scope
+from .watch_transition_recovery import _controller_environment, _validate_scope
 
 Document = dict[str, Any]
 
@@ -209,11 +212,44 @@ def _parse_isolated_envelope(
     return cast(Document, data), versioned
 
 
+def _validate_active_scope(
+    root: Path,
+    binding: object,
+    installation: WatchInstallation | None,
+    guard: CutoverLock | None,
+    verify_authority: Callable[[], None] | None,
+    *,
+    allow_preflight_scope: bool,
+) -> None:
+    if installation is None or guard is not None:
+        _validate_scope(root, binding, installation, guard)
+        return
+    if not isinstance(binding, dict):
+        raise PermissionError("watch active transition binding is invalid")
+    _validate_binding(root, binding)
+    if binding["kind"] != "installation":
+        raise PermissionError("watch active transition requires its governed installation")
+    if verify_authority is not None:
+        installation.require_transition_origin_authorized(
+            binding["installation"],
+            verify_authority=verify_authority,
+            environment=_controller_environment(),
+        )
+        return
+    if not allow_preflight_scope:
+        raise PermissionError("watch active transition requires its installation transaction")
+    installation.validate_transition_origin_preflight(
+        binding["installation"], environment=_controller_environment(),
+    )
+
+
 def _validate_active_root(
     root: Path, *,
     installation: WatchInstallation | None = None,
     guard: CutoverLock | None = None,
+    verify_authority: Callable[[], None] | None = None,
     check_scope: bool = True,
+    allow_preflight_scope: bool = False,
     expected_journal: bytes | None = None,
     allow_staging_tmp: bool = False,
 ) -> tuple[Document, bytes, bytes]:
@@ -260,8 +296,14 @@ def _validate_active_root(
     if origin_phase == "sealed-legacy" and "seal" not in origin:
         raise PermissionError("watch active sealed origin is missing its seal evidence")
     if check_scope:
-        _validate_scope(root, document["controller"], installation, guard)
-        _validate_scope(root, origin.get("binding"), installation, guard)
+        _validate_active_scope(
+            root, document["controller"], installation, guard, verify_authority,
+            allow_preflight_scope=allow_preflight_scope,
+        )
+        _validate_active_scope(
+            root, origin.get("binding"), installation, guard, verify_authority,
+            allow_preflight_scope=allow_preflight_scope,
+        )
     _validate_record(
         {key: value for key, value in origin.items() if key != "seal"},
         origin["binding"],
@@ -313,13 +355,15 @@ def adopt_active(
     root: Path, lease: SingleInstance, *,
     installation: WatchInstallation | None, guard: CutoverLock | None,
     validate: Callable[[], None], check_deadline: Callable[[], None],
+    verify_authority: Callable[[], None] | None = None,
 ) -> tuple[ActiveAuthority, list[dict[str, Any]]]:
     """Validate an active root, acquire writer.lock, reconcile staging, and read state."""
     from .watch_windows_sealing import _acquire_barrier_lease, _identity
 
     validate()
     prior, original_bytes, pre_isolated_raw = _validate_active_root(
-        root, installation=installation, guard=guard, check_scope=True, allow_staging_tmp=True,
+        root, installation=installation, guard=guard, verify_authority=verify_authority,
+        check_scope=True, allow_staging_tmp=True,
     )
     _parse_isolated_envelope(
         pre_isolated_raw, min_engine_generation=prior["import"]["engineGeneration"],
@@ -335,8 +379,8 @@ def adopt_active(
     confirm_private(paths.journal)
     _cleanup_abandoned_staging(paths)
     post_doc, post_bytes, isolated_raw = _validate_active_root(
-        root, installation=installation, guard=guard, check_scope=True,
-        expected_journal=original_bytes, allow_staging_tmp=False,
+        root, installation=installation, guard=guard, verify_authority=verify_authority,
+        check_scope=True, expected_journal=original_bytes, allow_staging_tmp=False,
     )
     _, entries = _parse_isolated_envelope(
         isolated_raw, min_engine_generation=post_doc["import"]["engineGeneration"],
@@ -489,3 +533,90 @@ def write_active_subscriptions(
         except (OSError, ValueError) as exc:
             authority.invalidate()
             raise StateWriteRefused(str(exc)) from None
+
+
+def preflight_watch_state(
+    root: Path | None = None, *,
+    installation: WatchInstallation | None = None,
+    guard: CutoverLock | None = None,
+) -> Literal["legacy", "active"]:
+    """Validate ordinary startup state without falling back from an active root."""
+    target = state_dir() if root is None else root
+    phase = read_transition_phase(target)
+    if phase == "absent":
+        read_watch_state(target)
+        return "legacy"
+    if phase != "active":
+        raise ValueError(f"watch state transition requires guarded recovery ({phase})")
+    try:
+        canonical = target.resolve(strict=True)
+        document, _, isolated_raw = _validate_active_root(
+            canonical,
+            installation=installation,
+            guard=guard,
+            check_scope=True,
+            allow_preflight_scope=installation is not None and guard is None,
+            allow_staging_tmp=True,
+        )
+        _parse_isolated_envelope(
+            isolated_raw, min_engine_generation=document["import"]["engineGeneration"],
+        )
+    except (OSError, ValueError, NotImplementedError) as exc:
+        raise ValueError(
+            f"watch state transition requires guarded recovery (active): {exc}",
+        ) from exc
+    return "active"
+
+
+def active_lease_probe(root: Path) -> tuple[SingleInstance, tuple[int, int]] | None:
+    """Inspect the active isolated writer.lock without creating or replacing files."""
+    paths = watch_state_paths(root.resolve(strict=True))
+    _plain_identity(paths.historical_lock, directory=True)
+    if not os.path.lexists(paths.writer_lock):
+        return None
+    identity = _plain_identity(paths.writer_lock, directory=False)
+    return SingleInstance(paths.historical_lock, service="writer"), identity
+
+
+def serve_active_isolated(
+    root: Path, *,
+    fetch: Fetch,
+    native_fetch: NativeFetch | None,
+    poll_interval: float,
+    drain_timeout: float,
+) -> int:
+    """Run the standalone foreground owner against a committed active isolated root."""
+    from work_coalescing_singleton import CoalescingServer
+
+    from .watch_retirement import WatchRetirement
+    from .watch_writer import WatchWriter
+
+    canonical = root.resolve(strict=True)
+    writer = WatchWriter(
+        root=canonical, authorize=lambda _: None,
+        fetch=fetch, native_fetch=native_fetch, poll_interval=poll_interval,
+    )
+    try:
+        try:
+            writer.adopt_active_state_transition(timeout=30.0)
+        except AlreadyRunningError as exc:
+            print(f"agent-pull-requests: watch daemon already running (pid {exc.holder_pid})")
+            return 0
+        with WatchRetirement(timeout=drain_timeout) as retirement:
+            retirement.close_owner = lambda: writer.close(timeout=drain_timeout)
+            writer.activate(timeout=30.0)
+            server = CoalescingServer(writer.compute, on_idle=None)
+            retirement.server = server
+            server.start()
+            write_lock_data(rendezvous_fields(server))
+            print(
+                f"agent-pull-requests: watch daemon listening ({server.rendezvous()['endpoint']})",
+            )
+            try:
+                writer.daemon.wait_for_shutdown()
+            except KeyboardInterrupt:
+                pass
+        return 0
+    finally:
+        if not writer._closed:
+            writer.close(timeout=drain_timeout)

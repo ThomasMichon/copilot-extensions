@@ -1,0 +1,444 @@
+"""Ordinary standalone and governed startup integration for committed active isolated roots."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, NoReturn, cast
+
+import pytest
+from single_instance_lease import SingleInstance
+from work_coalescing_singleton.client import request as tcp_request
+
+from agent_pull_requests import (
+    __main__ as cli,
+)
+from agent_pull_requests import (
+    _installation_context as guest_env,
+)
+from agent_pull_requests import (
+    watch_entry,
+    watch_private,
+    watch_transition_active,
+    watch_transition_import,
+    watch_windows_sealing,
+)
+from agent_pull_requests.watch_contract import MERGED, PRSnapshot
+from agent_pull_requests.watch_daemon import endpoint_from_rendezvous, read_lock_data
+from agent_pull_requests.watch_installation import WatchInstallation
+from agent_pull_requests.watch_notification import (
+    LEGACY_CALLBACK_CWD,
+    SUBSCRIBER_CWD,
+)
+from agent_pull_requests.watch_private import write_private
+from agent_pull_requests.watch_storage import (
+    WATCH_MAP_ENGINE_GENERATION,
+    watch_state_paths,
+)
+from agent_pull_requests.watch_transition_active import (
+    active_lease_probe,
+    preflight_watch_state,
+    serve_active_isolated,
+)
+from agent_pull_requests.watch_writer import WatchWriter
+
+pytestmark = pytest.mark.contract("agent_pull_requests.watch.active_startup")
+Document = dict[str, Any]
+
+
+def _patch_windows_primitives(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(watch_transition_import, "_require_windows_import", lambda: None)
+    monkeypatch.setattr(watch_transition_active, "_require_windows_active", lambda: None)
+    monkeypatch.setattr(watch_transition_import, "_windows_private", lambda *_a, **_k: None)
+    monkeypatch.setattr(watch_transition_active, "_windows_private", lambda *_a, **_k: None)
+    monkeypatch.setattr(watch_windows_sealing, "_windows_private", lambda *_a, **_k: None)
+    monkeypatch.setattr(watch_private, "_windows_private", lambda *_a, **_k: None)
+
+
+def _commit_active_legacy_root(root: Path, monkeypatch: pytest.MonkeyPatch) -> Document:
+    paths = watch_state_paths(root)
+    paths.legacy_subscriptions.write_bytes(b"[]\n")
+    paths.historical_lock.mkdir(mode=0o700)
+    paths.retained_lock.write_bytes(b"original-lease")
+    os.link(paths.retained_lock, paths.preparation_pin)
+    orig_stat = paths.retained_lock.lstat()
+    bar_stat = paths.historical_lock.lstat()
+    binding: Document = {"kind": "legacy", "stateRoot": str(root)}
+    v1_sealed: Document = {
+        "schema": "agent-pull-requests.watch-state-transition",
+        "version": 1,
+        "phase": "sealed-legacy",
+        "binding": binding,
+        "lease": {"device": orig_stat.st_dev, "inode": orig_stat.st_ino},
+        "seal": {
+            "backend": "windows-move-no-replace",
+            "barrier": {"device": bar_stat.st_dev, "inode": bar_stat.st_ino},
+            "boot": None,
+        },
+    }
+    write_private(
+        paths.journal,
+        {**v1_sealed, "version": 2, "origin": v1_sealed, "controller": binding},
+        create_parent=False,
+    )
+    _patch_windows_primitives(monkeypatch)
+    importer = WatchWriter(
+        root=root, authorize=lambda _: None, fetch=lambda *_: PRSnapshot(pr_state="open"),
+    )
+    try:
+        return importer.import_sealed_state_transition(timeout=3)
+    finally:
+        importer.close(timeout=3)
+
+
+def _commit_active_governed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> WatchInstallation:
+    from test_watch_installation import _installation
+    from test_watch_runtime import _advance_installation
+
+    monkeypatch.setattr(guest_env, "_is_wsl_guest", lambda: False)
+    original = _installation(tmp_path)
+    original.state_root.mkdir(parents=True)
+    paths = watch_state_paths(original.state_root)
+    paths.legacy_subscriptions.write_bytes(b"[]\n")
+    paths.historical_lock.mkdir(mode=0o700)
+    paths.retained_lock.write_bytes(b"original-lease")
+    os.link(paths.retained_lock, paths.preparation_pin)
+    orig_stat = paths.retained_lock.lstat()
+    bar_stat = paths.historical_lock.lstat()
+    orig_binding: Document = {
+        "kind": "installation",
+        "stateRoot": str(original.state_root),
+        "installation": original.evidence(),
+    }
+    v1_sealed: Document = {
+        "schema": "agent-pull-requests.watch-state-transition",
+        "version": 1,
+        "phase": "sealed-legacy",
+        "binding": orig_binding,
+        "lease": {"device": orig_stat.st_dev, "inode": orig_stat.st_ino},
+        "seal": {
+            "backend": "windows-move-no-replace",
+            "barrier": {"device": bar_stat.st_dev, "inode": bar_stat.st_ino},
+            "boot": None,
+        },
+    }
+    write_private(paths.journal, v1_sealed, create_parent=False)
+    _patch_windows_primitives(monkeypatch)
+
+    advance = cast(Callable[[WatchInstallation, Path], WatchInstallation], _advance_installation)
+    gen2 = advance(original, tmp_path)
+    importer = WatchWriter(
+        root=gen2.state_root, authorize=lambda _: None,
+        fetch=lambda *_: PRSnapshot(pr_state="open"),
+    )
+    try:
+        with gen2.transaction(timeout=3, environment={}) as guard:
+            committed = importer.import_sealed_state_transition(
+                timeout=10, installation=gen2, guard=guard,
+            )
+        assert committed["phase"] == "active"
+    finally:
+        importer.close(timeout=3)
+    return gen2
+
+
+def _wait_until(predicate: Callable[[], object], *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for active startup condition")
+
+
+def test_preflight_watch_state_distinguishes_legacy_active_and_refused_phases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty = tmp_path / "legacy"
+    empty.mkdir()
+    assert preflight_watch_state(empty) == "legacy"
+
+    for phase in ("prepared", "sealed-legacy", "import-ready"):
+        bad_dir = tmp_path / f"phase-{phase}"
+        bad_dir.mkdir()
+        (bad_dir / "watch-state-transition.json").write_text(
+            json.dumps({
+                "schema": "agent-pull-requests.watch-state-transition",
+                "version": 1, "phase": phase,
+            }),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=f"guarded recovery \\({phase}\\)"):
+            preflight_watch_state(bad_dir)
+
+    # Unqualified v1 active marker still refuses with zero writes.
+    unqualified = tmp_path / "v1-active"
+    unqualified.mkdir()
+    marker = unqualified / "watch-state-transition.json"
+    marker.write_text(
+        json.dumps({
+            "schema": "agent-pull-requests.watch-state-transition",
+            "version": 1, "phase": "active",
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="watch state transition requires guarded recovery"):
+        preflight_watch_state(unqualified)
+    assert list(unqualified.iterdir()) == [marker]
+
+    # Committed v2 active root passes preflight when platform is qualified.
+    active_dir = tmp_path / "v2-active"
+    active_dir.mkdir()
+    _commit_active_legacy_root(active_dir, monkeypatch)
+    assert preflight_watch_state(active_dir) == "active"
+
+
+def test_standalone_serve_active_isolated_serves_subscriber_cwd_and_respects_writer_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_root = tmp_path / "state"
+    caller_dir = tmp_path / "caller-cwd"
+    state_root.mkdir()
+    caller_dir.mkdir()
+    _commit_active_legacy_root(state_root, monkeypatch)
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
+
+    errors: list[BaseException] = []
+    exit_codes: list[int] = []
+
+    def run_server() -> None:
+        try:
+            exit_codes.append(serve_active_isolated(
+                state_root,
+                fetch=lambda *_: PRSnapshot(pr_state="open"),
+                native_fetch=None,
+                poll_interval=0.05,
+                drain_timeout=3.0,
+            ))
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_server, daemon=True)
+    thread.start()
+    endpoint: tuple[str, int, str] | None = None
+    try:
+        _wait_until(lambda: endpoint_from_rendezvous(read_lock_data()) is not None)
+        endpoint = endpoint_from_rendezvous(read_lock_data())
+        assert endpoint is not None
+        host, port, token = endpoint
+
+        health = tcp_request(
+            host, port, token, kind="health", key="h1", payload={}, request_deadline_s=5.0,
+        )
+        assert SUBSCRIBER_CWD in health["capabilities"]
+
+        # Contending serve_active_isolated sees writer.lock held and exits 0 cleanly.
+        assert serve_active_isolated(
+            state_root,
+            fetch=lambda *_: PRSnapshot(pr_state="open"),
+            native_fetch=None,
+            poll_interval=0.05,
+            drain_timeout=3.0,
+        ) == 0
+        assert "already running" in capsys.readouterr().out
+
+        # Register caller-context subscription via live TCP control plane.
+        reg = tcp_request(host, port, token, kind="register", key="r1", payload={
+            "repo": "owner/repo",
+            "number": 7,
+            "subscriber_id": "cli-sub",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(caller_dir)},
+        }, request_deadline_s=5.0)
+        assert reg == {
+            "registered": True,
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "callback_context_protocol": SUBSCRIBER_CWD,
+            "callback_cwd": str(caller_dir),
+        }
+
+        # Older gen-1 restart is refused; gen-2 restart shuts down cleanly.
+        refused = tcp_request(
+            host, port, token, kind="shutdown", key="s1",
+            payload={"restart_engine_generation": 1}, request_deadline_s=5.0,
+        )
+        assert "error" in refused
+        stopped = tcp_request(
+            host, port, token, kind="shutdown", key="s2",
+            payload={"restart_engine_generation": WATCH_MAP_ENGINE_GENERATION},
+            request_deadline_s=5.0,
+        )
+        assert stopped == {"shutting_down": True}
+        endpoint = None
+    finally:
+        if thread.is_alive() and endpoint is not None:
+            tcp_request(
+                *endpoint, kind="shutdown", key="s-cleanup", payload={}, request_deadline_s=5.0,
+            )
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+    assert exit_codes == [0]
+    isolated = json.loads(watch_state_paths(state_root).isolated_subscriptions.read_bytes())
+    assert isolated["activeStateVersion"] == 2
+    assert isolated["engineGeneration"] == WATCH_MAP_ENGINE_GENERATION
+
+
+def test_standalone_restart_on_active_root_probes_writer_lock_and_sends_gen2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    _commit_active_legacy_root(state_root, monkeypatch)
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
+
+    # Cold restart (unheld writer.lock from import, and absent writer.lock) skips shutdown.
+    booted: list[bool] = []
+    monkeypatch.setattr(cli, "_watch_boot", lambda: booted.append(True))
+    monkeypatch.setattr(
+        cli, "_watch_request",
+        lambda kind, payload, **_kw: (
+            {"pid": os.getpid(), "capabilities": [SUBSCRIBER_CWD]}
+            if kind == "health"
+            else pytest.fail(f"cold active restart must not send {kind}")
+        ),
+    )
+    assert active_lease_probe(state_root) is not None
+    assert cli._cmd_serve_restart(argparse.Namespace(json=True)) == 0
+    assert booted == [True]
+    assert json.loads(capsys.readouterr().out) == {"restarted": True, "was_running": False}
+
+    watch_state_paths(state_root).writer_lock.unlink()
+    booted.clear()
+    assert active_lease_probe(state_root) is None
+    assert cli._cmd_serve_restart(argparse.Namespace(json=True)) == 0
+    assert booted == [True]
+    assert json.loads(capsys.readouterr().out) == {"restarted": True, "was_running": False}
+
+    # Warm restart: writer.lock is held, shutdown gets WATCH_MAP_ENGINE_GENERATION and releases it.
+    paths = watch_state_paths(state_root)
+    holder = SingleInstance(paths.historical_lock, service="writer")
+    holder.acquire()
+    seen_shutdowns: list[Document] = []
+    booted.clear()
+
+    def request(kind: str, payload: Document, **_kw: Any) -> Document:
+        if kind == "shutdown":
+            seen_shutdowns.append(payload)
+            holder.release()
+            return {"shutting_down": True}
+        assert kind == "health"
+        return {"pid": os.getpid(), "capabilities": [SUBSCRIBER_CWD]}
+
+    monkeypatch.setattr(cli, "_watch_request", request)
+    try:
+        assert cli._cmd_serve_restart(argparse.Namespace(json=True)) == 0
+    finally:
+        holder.release()
+    assert seen_shutdowns == [
+        {"repo": "", "number": 0, "restart_engine_generation": WATCH_MAP_ENGINE_GENERATION},
+    ]
+    assert booted == [True]
+    assert json.loads(capsys.readouterr().out) == {"restarted": True, "was_running": True}
+
+
+def test_governed_active_root_preflight_adopt_under_control_and_rollback_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gen2 = _commit_active_governed_root(tmp_path, monkeypatch)
+    caller_dir = tmp_path / "gov-caller"
+    caller_dir.mkdir()
+
+    # Read-only preflight before transaction lock and full preflight under guard both pass.
+    assert preflight_watch_state(gen2.state_root, installation=gen2) == "active"
+    with gen2.transaction(timeout=3, environment={}) as guard:
+        assert preflight_watch_state(gen2.state_root, installation=gen2, guard=guard) == "active"
+
+    # Unqualified governed active root (mismatched installation scope) refuses before transaction.
+    bad_installation = SimpleNamespace(
+        state_root=gen2.state_root,
+        validate_transition_origin_preflight=lambda *_a, **_kw: (_ for _ in ()).throw(
+            PermissionError("foreign installation"),
+        ),
+        transaction=lambda *_a, **_kw: pytest.fail("must refuse before acquiring transaction"),
+    )
+    bad_invocation: Any = SimpleNamespace(
+        require_current=lambda: None, fresh_installation=lambda: bad_installation,
+    )
+    with pytest.raises(ValueError, match="watch state transition requires guarded recovery"):
+        watch_entry.ensure(bad_invocation)
+
+    # Child writer adopts under verified controller authority, activates, drains, and resumes.
+    auth_calls: list[str] = []
+
+    def authorize_op(op: str) -> None:
+        auth_calls.append(op)
+
+    writer = WatchWriter(
+        root=gen2.state_root,
+        authorize=authorize_op,
+        fetch=lambda *_: PRSnapshot(pr_state="open"),
+        poll_interval=0.05,
+    )
+    try:
+        def deny_verify() -> NoReturn:
+            raise PermissionError("controller lock not held")
+
+        with pytest.raises(PermissionError, match="controller lock not held"):
+            writer.adopt_active_under_control(
+                timeout=3, installation=gen2, verify_authority=deny_verify,
+            )
+        assert not writer.writer_held
+
+        verified: list[str] = []
+
+        def record_adopt() -> None:
+            verified.append("adopt")
+
+        journal = writer.adopt_active_under_control(
+            timeout=3, installation=gen2, verify_authority=record_adopt,
+        )
+        assert journal["phase"] == "active"
+        assert verified
+        assert writer.writer_held and writer.read_ready and not writer.daemon.effects_enabled
+        assert SUBSCRIBER_CWD in writer.compute("health", {})["capabilities"]
+
+        writer.activate(timeout=3)
+        reg = writer.compute("register", {
+            "repo": "owner/repo",
+            "number": 12,
+            "subscriber_id": "gov-cwd",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(caller_dir)},
+        })
+        assert reg["registered"] is True
+        assert reg["callback_cwd"] == str(caller_dir)
+
+        # Governed drain + resume with verified rollback authority re-adopts active authority.
+        writer.drain_and_release(timeout=3)
+        assert not writer.writer_held
+        resume_verified: list[str] = []
+
+        def record_resume() -> None:
+            resume_verified.append("resume")
+
+        writer.resume(
+            timeout=3, installation=gen2, verify_authority=record_resume,
+        )
+        assert resume_verified
+        assert writer.writer_held and writer.read_ready and writer.daemon.effects_enabled
+        assert SUBSCRIBER_CWD in writer.compute("health", {})["capabilities"]
+    finally:
+        writer.close(timeout=3)
