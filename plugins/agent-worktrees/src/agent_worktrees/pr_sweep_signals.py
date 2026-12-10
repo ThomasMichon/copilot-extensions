@@ -377,9 +377,9 @@ def collect_local_git_signals(
     if wt_proc.returncode != 0:
         raise RuntimeError(f"git worktree list failed with exit {wt_proc.returncode}")
     worktrees: list[dict[str, Any]] = []
+    raw_wts: list[dict[str, str]] = []
     if wt_proc.stdout:
         current: dict[str, str] = {}
-        raw_wts: list[dict[str, str]] = []
         for line in wt_proc.stdout.splitlines():
             if not line.strip():
                 if current:
@@ -430,9 +430,12 @@ def collect_local_git_signals(
                         entry["patch_ids"] = patch_by_base
             worktrees.append(entry)
 
-    # For a direct bare clone, `refs/heads/*` mirrors upstream branches (e.g.
-    # `refs/heads/pr/*` from other machines). Restrict bare-anchor ref evidence
-    # strictly to locally owned `refs/heads/worktree/*` and `refs/agent-worktrees/*`.
+    is_bare_anchor = bool(gd) or any("bare" in item for item in raw_wts)
+
+    # For a bare anchor (either direct bare or `<anchor>/.git`), `refs/heads/*`
+    # mirrors upstream branches (e.g. `refs/heads/pr/*` from other machines).
+    # Restrict bare-anchor ref evidence strictly to locally owned
+    # `refs/heads/worktree/*` and `refs/agent-worktrees/*`.
     ref_namespaces = (
         ("refs/heads/worktree", "refs/agent-worktrees")
         if is_bare_anchor else ("refs/heads", "refs/agent-worktrees")

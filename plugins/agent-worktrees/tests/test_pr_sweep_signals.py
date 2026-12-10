@@ -820,3 +820,48 @@ def test_ssh_remote_authority_normalization_and_cross_host_git_signals_rejection
     matched = pr_sweep.join_inventory(REPO, provider_doc, [*foreign_cells, matching_cell])
     assert matched["prs"][0]["attributed"] is True
     assert {s["cell"] for s in matched["prs"][0]["signals"]} == {"host-gh/linux"}
+
+
+def test_dot_git_bare_anchor_excludes_mirrored_upstream_pr_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+    (seed / "f.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "base"], check=True, capture_output=True)
+
+    subprocess.run(["git", "-C", str(seed), "checkout", "-b", "pr/upstream-other"], check=True, capture_output=True)
+    (seed / "f.txt").write_text("upstream\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "commit", "-am", "upstream"], check=True, capture_output=True)
+    upstream_sha = subprocess.check_output(
+        ["git", "-C", str(seed), "rev-parse", "HEAD"], text=True,
+    ).strip()
+
+    subprocess.run(["git", "-C", str(seed), "checkout", "-b", "worktree/local-one", "main"], check=True, capture_output=True)
+    (seed / "f.txt").write_text("local\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "commit", "-am", "local"], check=True, capture_output=True)
+    local_sha = subprocess.check_output(
+        ["git", "-C", str(seed), "rev-parse", "HEAD"], text=True,
+    ).strip()
+    subprocess.run(["git", "-C", str(seed), "checkout", "main"], check=True, capture_output=True)
+
+    # Supported `<anchor>/.git` bare-anchor layout (see test_bare_anchor_files.py)
+    anchor = tmp_path / "dotgit-bare"
+    anchor.mkdir()
+    subprocess.run(["git", "clone", "--bare", str(seed), str(anchor / ".git")], check=True, capture_output=True)
+
+    fake_entry = SimpleNamespace(name="widgets", remote=f"https://github.com/{REPO}.git", default_branch="main")
+    monkeypatch.setattr(repos, "list_repos", lambda: [fake_entry])
+    monkeypatch.setattr(repos, "registered_entry_root", lambda _e: anchor)
+
+    conf = cfg.Config(srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="widgets")
+    sig = pr_sweep_signals.collect_local_git_signals(REPO, conf, authority="github.com")
+    assert sig is not None
+    refs_by_name = {r["ref"]: r["sha"] for r in sig["local_refs"]}
+    assert "refs/heads/pr/upstream-other" not in refs_by_name
+    assert all(r["sha"] != upstream_sha for r in sig["local_refs"])
+    assert refs_by_name.get("refs/heads/worktree/local-one") == local_sha
