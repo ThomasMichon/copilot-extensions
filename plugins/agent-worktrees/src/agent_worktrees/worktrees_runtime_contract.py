@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -174,6 +175,49 @@ def age_changed_pending(
         if project not in deferred:
             changed_pending[project] += 1
     return expired, set(changed_pending)
+
+
+def resolve_snapshot_worktree_paths(
+    snapshot_worktree_paths: Iterable[str],
+    paths: Iterable[str],
+    *,
+    fallback_cwd: str | None = None,
+) -> tuple[tuple[str, ...], bool]:
+    """Match mutation paths to tracked worktree roots from published snapshots."""
+    norm_roots: list[tuple[str, str]] = []
+    seen_norm: set[str] = set()
+    for raw in snapshot_worktree_paths:
+        if not raw:
+            continue
+        norm = os.path.normcase(os.path.normpath(raw)).rstrip("/\\")
+        if norm and norm not in seen_norm:
+            seen_norm.add(norm)
+            norm_roots.append((norm, raw))
+    if not norm_roots:
+        return (), False
+    norm_roots.sort(key=lambda item: len(item[0]), reverse=True)
+    sep = os.sep
+    matched: list[str] = []
+    matched_seen: set[str] = set()
+    all_matched = True
+    any_path = False
+    for raw in paths:
+        if not raw:
+            continue
+        any_path = True
+        candidate = os.path.join(fallback_cwd, raw) if (fallback_cwd and not os.path.isabs(raw)) else raw
+        norm = os.path.normcase(os.path.normpath(candidate)).rstrip("/\\")
+        hit: str | None = None
+        for root_norm, root_raw in norm_roots:
+            if norm == root_norm or norm.startswith(root_norm + sep):
+                hit = root_raw
+                break
+        if hit is None:
+            all_matched = False
+        elif hit not in matched_seen:
+            matched_seen.add(hit)
+            matched.append(hit)
+    return tuple(matched), (any_path and all_matched)
 
 
 def native_write_project(

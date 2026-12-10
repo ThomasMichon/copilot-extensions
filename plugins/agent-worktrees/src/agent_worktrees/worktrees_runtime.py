@@ -38,6 +38,7 @@ from .worktrees_runtime_contract import (
     native_write_project,
     owner_generation,
     request_selection,
+    resolve_snapshot_worktree_paths,
     untargeted_mid_sweep_changed,
 )
 
@@ -634,10 +635,19 @@ class WorktreesRuntime:
         self, targets: Iterable[str] | None, *, fallback_cwd: str | None = None,
     ) -> None:
         """Invalidate every project touched by a hook mutation, or globally when unknown."""
+        snapshot_roots = self.incremental.snapshot_worktree_paths()
         if targets is None:
             self.invalidate_publication()
+            if fallback_cwd:
+                for wt_path in resolve_snapshot_worktree_paths(snapshot_roots, (fallback_cwd,))[0]:
+                    self.note_changed(wt_path)
             return
         paths = [str(p) for p in targets if p]
+        matched, all_matched = resolve_snapshot_worktree_paths(snapshot_roots, paths, fallback_cwd=fallback_cwd)
+        for wt_path in matched:
+            self.note_changed(wt_path)
+        if all_matched:
+            return
         if fallback_cwd:
             paths.append(str(fallback_cwd))
         if not paths or self._project_resolver is None:

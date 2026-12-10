@@ -966,3 +966,60 @@ def test_handoff_wake_resolves_uniquely_to_incremental_and_falls_back_when_unkno
     assert len(calls["classified"]) == 10
     assert rt.last_publish_was_incremental("demo") is False
     rt.shutdown()
+
+
+def test_tool_mutation_between_sweeps_refreshes_only_affected_worktree_excluding_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    recs = [_make_record(wt_root, track_dir, f"wt-{i:02d}") for i in range(10)]
+    resolver = lambda p: "demo" if str(p).startswith(str(wt_root)) else None
+    rt.set_project_resolver(resolver)
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+    external = {"demo", "sibling"}
+
+    # Both projects publish their initial baseline at t=100.
+    assert cadence.select_projects(external, set(), {}, interval=30.0) == {"demo", "sibling"}
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(rt, allow_incremental=False),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    cadence.record_published("sibling", now=100.0, full=True)
+
+    # 1. Targeted file edit inside wt-02 between sweeps refreshes ONLY wt-02 (1-of-N)
+    #    and excludes fresh sibling project.
+    clock[0] = 106.0
+    edited_file = str(Path(recs[2].worktree_path) / "src" / "app.py")
+    rt.invalidate_targets([edited_file], fallback_cwd=recs[2].worktree_path)
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert changed == {"demo"}
+    assert cadence.select_projects(external, changed, {}, interval=30.0) == {"demo"}
+    calls["classified"].clear()
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(
+            rt, allow_incremental=cadence.incremental_allowed("demo"),
+        ),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    assert calls["classified"] == ["wt-02"]
+    assert rt.last_publish_was_incremental("demo") is True
+
+    # 2. Unknown-scope shell mutation (targets=None) inside wt-07 refreshes ONLY wt-07
+    #    via fallback_cwd without fanning out to sibling or forcing a full demo sweep.
+    clock[0] = 112.0
+    rt.invalidate_targets(None, fallback_cwd=recs[7].worktree_path)
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert changed == {"demo"}
+    assert cadence.select_projects(external, changed, {}, interval=30.0) == {"demo"}
+    calls["classified"].clear()
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(
+            rt, allow_incremental=cadence.incremental_allowed("demo"),
+        ),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    assert calls["classified"] == ["wt-07"]
+    assert rt.last_publish_was_incremental("demo") is True
+    rt.shutdown()

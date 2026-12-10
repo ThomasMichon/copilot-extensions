@@ -3939,7 +3939,10 @@ pending incremental targets while a project is intentionally deferred behind its
 change throttle), and defers explicit point-refresh receipt completion until a
 clean sweep observes no intervening change. Non-roster early wakes (such as
 status-bar segment invalidations, observation wakes, or allocation ticks) never
-fan out full roster publications to fresh projects; `handoffWake` routes through
+fan out full roster publications to fresh projects; hook mutations matched
+against published worktree snapshots enqueue targeted 1-of-N refreshes (including
+`fallback_cwd` for unknown-scope shell commands) without dragging unrelated
+projects, `handoffWake` routes through
 targeted snapshot lookup (falling back to an untargeted resweep when unknown),
 and `RosterPublishCadence` tracks whether each completed publication actually ran
 incrementally so full-publish fallbacks reset the periodic backstop cleanly.

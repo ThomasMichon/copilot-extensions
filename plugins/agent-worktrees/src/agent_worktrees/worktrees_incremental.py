@@ -221,11 +221,12 @@ class IncrementalPublicationState:
 
     def unique_worktree_path(self, worktree_id: str) -> str | None:
         with self._lock:
-            matches = {
-                str(head["workspace"]) for snap in self._snapshots.values()
-                if (head := snap.record_heads.get(worktree_id)) and head.get("workspace")
-            }
+            matches = {str(h["workspace"]) for s in self._snapshots.values() if (h := s.record_heads.get(worktree_id)) and h.get("workspace")}
         return next(iter(matches)) if len(matches) == 1 else None
+
+    def snapshot_worktree_paths(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(str(h["workspace"]) for s in self._snapshots.values() for h in s.record_heads.values() if h.get("workspace"))
 
     def put(self, project: str, snapshot: ProjectPublishSnapshot) -> None:
         with self._lock:
