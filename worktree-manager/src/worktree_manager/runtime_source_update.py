@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
+from . import application_footprints
 from . import engine_client as ec
 from .runtime_source import ResolvedSource, acquire
-from .runtime_source_config import configured_source
+from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import prepare_applications, preparer as _preparer
 from .self_install import default_root
 
@@ -27,14 +30,40 @@ class PreparedSuite:
     engine_command: list[str] | None = None
 
 
+def _on_profile_new_footprint() -> bool:
+    return (
+        not os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+        and application_footprints.install_footprint() == "new"
+    )
+
+
+def effective_selection(selection: RuntimeSource) -> RuntimeSource | None:
+    """Resolve the source selection for suite updates.
+
+    On the legacy footprint (or for an explicitly selected
+    ``COPILOT_EXTENSIONS_CONTEXT`` cell), ``marketplace`` delegates directly
+    to the legacy installers. On the profile ``new`` application footprint,
+    ``marketplace`` prepares application snapshots from ``RuntimeSource``'s
+    independent ``main`` channel (never inheriting Manager's ``[source]`` fork
+    or synthesizing ``allow_dev=True``) so ``agent-worktrees update``
+    reconciles ``apps/<app>`` rather than falling back to legacy ``~/.<app>``
+    roots.
+    """
+    if selection.channel != "marketplace":
+        return selection
+    if not _on_profile_new_footprint():
+        return None
+    return RuntimeSource("main", repo=selection.repo)
+
+
+_effective_selection = effective_selection
+
+
 @contextmanager
 def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
     """Hold one service-source choice through engine repair and suite execution."""
-    selection = configured_source()
-    if (
-        arguments[:1] != ["--repair-engine"] or len(arguments) < 2
-        or selection.channel == "marketplace"
-    ):
+    selection = effective_selection(configured_source())
+    if arguments[:1] != ["--repair-engine"] or len(arguments) < 2 or selection is None:
         yield None
         return
     _source_options(arguments[2:])
@@ -55,7 +84,8 @@ def _source_options(arguments: list[str]) -> argparse.Namespace:
     return options
 
 
-def _targets(inventory: dict, arguments: list[str]) -> list[str]:
+def _targets(inventory: dict[str, Any], arguments: list[str]) -> list[str]:
+    from . import footprint_migration_state
     from .installation_updates import _engine_rows
 
     capability = inventory.get("runtime_sources")
@@ -67,6 +97,12 @@ def _targets(inventory: dict, arguments: list[str]) -> list[str]:
             "Selected engine lacks prepared runtime source support. No update was run; "
             "update that engine through its existing marketplace/setup flow first."
         )
+    on_new_footprint = _on_profile_new_footprint()
+    if on_new_footprint and capability.get("application_footprint_targeting") != 1:
+        raise ValueError(
+            "Selected engine lacks application-footprint targeting support. No update was run; "
+            "upgrade agent-worktrees to a footprint-aware version before updating applications."
+        )
     options = _source_options(arguments)
     names = []
     for row in _engine_rows(inventory):
@@ -74,6 +110,8 @@ def _targets(inventory: dict, arguments: list[str]) -> list[str]:
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
             raise ValueError("Engine inventory contains an invalid runtime identifier")
         if row["kind"] == "none" or not row["updatable"]:
+            continue
+        if on_new_footprint and name in footprint_migration_state.SSH_CARRIERS:
             continue
         if row["kind"] not in {"universal", "machine-gated"}:
             raise ValueError(f"Engine inventory contains an unsupported runtime scope for {name}")
@@ -87,11 +125,13 @@ def _targets(inventory: dict, arguments: list[str]) -> list[str]:
     return sorted(names)
 
 
-def _application_profiles(inventory: dict, names: list[str]) -> dict[str, dict | None]:
+def _application_profiles(
+    inventory: dict[str, Any], names: list[str],
+) -> dict[str, dict[str, Any] | None]:
     profiles = inventory["runtime_sources"].get("application_profiles")
     if not isinstance(profiles, dict):
         raise ValueError("Selected engine lacks owned application profile inventory; update its tooling")
-    result = {}
+    result: dict[str, dict[str, Any] | None] = {}
     for name in names:
         row = profiles.get(name)
         if row is None:
@@ -127,19 +167,25 @@ def prepare_suite(
 ) -> PreparedSuite:
     """Default to marketplace; otherwise qualify and pin before either update stage."""
     selection = configured_source()
-    if runtime_source is not None and runtime_source.selection != selection:
+    effective = _effective_selection(selection)
+    if runtime_source is not None and runtime_source.selection != (effective or selection):
         raise ValueError("Runtime source policy changed after engine repair selection")
-    if selection.channel == "marketplace":
+    if effective is None:
         return PreparedSuite(arguments)
     command = ec.engine_base_command() if environment is None else ec.installed_engine_command(environment)
     if command is None:
         raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
     command = list(command)
     try:
-        inventory = ec.run_json(
-            project, ["update", "--inventory", "--json"], engine_command=command,
-            **({"environment": environment} if environment is not None else {}),
-        )
+        if environment is None:
+            inventory = ec.run_json(
+                project, ["update", "--inventory", "--json"], engine_command=command,
+            )
+        else:
+            inventory = ec.run_json(
+                project, ["update", "--inventory", "--json"],
+                engine_command=command, environment=environment,
+            )
     except ec.EngineError as error:
         raise ec.EngineError(
             "Cannot establish prepared runtime source support from the selected engine. "
@@ -153,7 +199,7 @@ def prepare_suite(
     output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
     deadline = time.monotonic() + 600
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
-        selection, environment=environment, deadline=deadline,
+        effective, environment=environment, deadline=deadline,
     )) as resolved:
         snapshots = prepare_applications(
             tool, resolved, tuple(names), output, deadline=deadline,

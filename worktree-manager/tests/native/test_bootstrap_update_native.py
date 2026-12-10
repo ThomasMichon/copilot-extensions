@@ -306,6 +306,7 @@ def bootstrap_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "worktree_rows_contract", "worktree_observation_contract",
         "worktree_reporting_contract",
         "update_orchestration", "update_events", "project_update_controller", "toolchain_config",
+        "footprint_follow",
     ):
         shutil.copy2(SOURCE / "worktree-manager" / "src" / "worktree_manager" / f"{name}.py", package)
     for name in ("bootstrap.ps1", "bootstrap.sh"):

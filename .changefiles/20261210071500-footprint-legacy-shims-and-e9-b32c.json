@@ -1,0 +1,13 @@
+{
+  "comment": "Install gated, reversible legacy-footprint forwarding shims when selector=new and keep worktree-manager update / runtime_reconcile on the app footprint (E9, #15989).",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
