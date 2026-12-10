@@ -365,11 +365,14 @@ def test_authorization_header_integrity_discovery_and_http_bridge_adapter(
             now_box = [100.0]
             sleeps: list[float] = []
 
+            flip_on_sleep = [False]
+
             def _settle_sleep(sec: float) -> None:
                 sleeps.append(sec)
-                # Simulate active.json flipping to successor Bridge #2 during settle grace!
-                active_url_box[0] = base_url2
-                active_file.write_text(json.dumps({"base_url": base_url2}), encoding="utf-8")
+                if flip_on_sleep[0]:
+                    # Simulate active.json flipping to successor Bridge #2 during settle grace!
+                    active_url_box[0] = base_url2
+                    active_file.write_text(json.dumps({"base_url": base_url2}), encoding="utf-8")
 
             cached_client = HttpKeyedBridgeClient(
                 config_dir=disc_dir,
@@ -378,12 +381,18 @@ def test_authorization_header_integrity_discovery_and_http_bridge_adapter(
                 clock_fn=lambda: now_box[0],
                 sleep_fn=_settle_sleep,
             )
+            # R4 #1: 5 repeated 404s for the same absent session on an unchanged route settle ONCE
+            # (1 sleep, 3 discoveries on first 404, 0 extra sleeps/discoveries on subsequent 404s)!
             for _ in range(5):
                 assert cached_client.get_session_status("missing-sid") is None
-            # Initial discovery + cutover-settle probe for missing-sid, then cached across polls.
-            assert disc_calls >= 1
+            assert len(sleeps) == 1
+            disc_after_settled = disc_calls
+            assert cached_client.get_session_status("missing-sid") is None
+            assert len(sleeps) == 1
+            assert disc_calls == disc_after_settled
 
-            # Reset to retiring Bridge #1, then replace active.json within TTL -> cache invalidates!
+            # Reset to retiring Bridge #1 with cutover enabled -> first 404 settles and follows Bridge #2!
+            flip_on_sleep[0] = True
             active_url_box[0] = base_url
             cached_client._invalidate_connection()
             disc_before_route_flip = disc_calls

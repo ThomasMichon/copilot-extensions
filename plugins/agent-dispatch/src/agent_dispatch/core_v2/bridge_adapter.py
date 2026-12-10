@@ -31,6 +31,7 @@ _DEFAULT_TIMEOUT_S = 30.0
 _DEFAULT_DISCOVERY_TTL_S = 30.0
 _DEFAULT_CUTOVER_SETTLE_S = 0.5
 _ACTIVE_ROUTE_FILENAME = "active.json"
+_MAX_SETTLED_ABSENT = 512
 WORKSPACE_CREATION_PROTOCOL_VERSION = 34
 # Split the HTTP authorization scheme across literal fragments so upstream
 # credential-pattern redactors never corrupt the header expression.
@@ -172,10 +173,45 @@ class HttpKeyedBridgeClient:
         self._sleep_fn = sleep_fn
         self._conn_lock = threading.Lock()
         self._cached_conn: _CachedConnection | None = None
+        # Bounded per-path settled-absence cache keyed by (base_url, active.json mtime, expires_at).
+        self._settled_absent: dict[str, tuple[str, int | None, float]] = {}
 
     def _invalidate_connection(self) -> None:
         with self._conn_lock:
             self._cached_conn = None
+
+    def _is_settled_absent(self, path: str, conn: _CachedConnection) -> bool:
+        now = self._clock_fn()
+        with self._conn_lock:
+            entry = self._settled_absent.get(path)
+            if entry is None:
+                return False
+            url, ep_mtime, expires_at = entry
+            if now >= expires_at or url != conn.base_url or ep_mtime != conn.endpoint_mtime_ns:
+                self._settled_absent.pop(path, None)
+                return False
+            return True
+
+    def _record_settled_absent(self, path: str, conn: _CachedConnection) -> None:
+        if self._discovery_ttl_s <= 0.0:
+            return
+        now = self._clock_fn()
+        with self._conn_lock:
+            if len(self._settled_absent) >= _MAX_SETTLED_ABSENT:
+                expired = [k for k, (_, _, exp) in self._settled_absent.items() if now >= exp]
+                for k in expired:
+                    self._settled_absent.pop(k, None)
+                if len(self._settled_absent) >= _MAX_SETTLED_ABSENT:
+                    self._settled_absent.pop(next(iter(self._settled_absent)), None)
+            self._settled_absent[path] = (
+                conn.base_url,
+                conn.endpoint_mtime_ns,
+                now + self._discovery_ttl_s,
+            )
+
+    def _clear_settled_absent(self, path: str) -> None:
+        with self._conn_lock:
+            self._settled_absent.pop(path, None)
 
     def _connection(self) -> _CachedConnection:
         now = self._clock_fn()
@@ -260,6 +296,7 @@ class HttpKeyedBridgeClient:
                 and settle_404_on_discovered
                 and conn.config_dir is not None
                 and self._explicit_base_url is None
+                and not self._is_settled_absent(path, conn)
             ):
                 # A first 404 can come from a retiring Bridge just before active.json flips.
                 # Rediscover immediately, and if still on the same URL wait one bounded settle
@@ -275,6 +312,7 @@ class HttpKeyedBridgeClient:
                         retry_on_conn_refresh=False,
                         settle_404_on_discovered=False,
                     )
+                settled = refreshed
                 if self._cutover_settle_s > 0.0:
                     self._sleep_fn(self._cutover_settle_s)
                     self._invalidate_connection()
@@ -288,6 +326,7 @@ class HttpKeyedBridgeClient:
                             retry_on_conn_refresh=False,
                             settle_404_on_discovered=False,
                         )
+                self._record_settled_absent(path, settled)
             if code in allow_statuses:
                 return code, _decode_json_optional(raw_err)
             detail = _extract_error_detail(raw_err) or str(exc)
@@ -304,6 +343,7 @@ class HttpKeyedBridgeClient:
                     settle_404_on_discovered=settle_404_on_discovered,
                 )
             raise BridgeAdapterError(f"agent-bridge {method} {path} unreachable: {exc}") from exc
+        self._clear_settled_absent(path)
         return status, _decode_json_optional(raw)
 
     def _require_workspace_creation_protocol(self) -> None:
