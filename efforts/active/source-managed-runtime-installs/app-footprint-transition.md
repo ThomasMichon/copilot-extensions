@@ -68,6 +68,32 @@ than inferring a Vault/SSH dependency from the example.
 
 ### Promotion produces the installable unit
 
+- **Source footprint vs. promoted footprint (intent amendment, 2026-12-09).**
+  A **source footprint** is a raw development tree (`dev`, a PR branch, or a
+  developer worktree) and is **never** a valid install-source. Running
+  promotion turns a source footprint into a **promoted footprint**, which is
+  the **only** valid install-source; bootstrap, Manager update and repository
+  suite declarations must refuse raw source footprints before installation.
+- **Repository pin boundary.** A consuming repository's
+  `.copilot-extensions/config.yaml` may pin only refspecs that resolve to a
+  **promoted footprint** (`main`, a `main` ancestor, or a branch that received
+  a promotion snapshot) — or a **registered repository name** resolving to a
+  local promoted-footprint folder — never a `dev` commit or PR branch.
+- **Machine-local promoted-footprint override.** An uncommitted per-machine
+  setting (and explicit bootstrap input) may redirect the suite install-source
+  to a **local folder** holding a valid promoted footprint (either a checkout
+  of a promoted ref or a directory updated atomically with local promotion
+  snapshots). Without that override, bootstrap and update resolve the remote
+  promoted ref and pull pre-built wheels from GitHub Releases (preserving
+  governed client-source assembly from those verified promoted inputs when
+  release assets are unavailable); with that
+  override, they install from the local folder and consume the locally-produced
+  wheels emitted alongside it. Keeping that local folder refreshed (e.g.
+  periodically promoting a local `dev` checkout and then running update) is the
+  machine owner's separate responsibility, decoupled from bootstrap and update.
+  _This amendment defines the target contract only; wiring the bootstrap/update
+  override, local-wheels resolution and atomic folder producer remains open
+  implementation work below._
 - Main carries wholly-copyable `apps/<app>` directories. Its existing
   Dev-to-Main vendoring/materialization flow copies embedded first-party library
   code into every consuming app's `src`; installation does not chase Dev pointers.
@@ -504,6 +530,15 @@ existing installation identity, package/feed policy and process custody.
 - [ ] Source, release and authorized installed evidence remain separate.
   Completing one exemplar does not mark the portfolio or parent effort Done,
   authorize a fleet rollout or release another owner's obligation.
+- [ ] **Promoted-footprint install-source contract (2026-12-09 amendment):**
+  validate that bootstrap, Manager update and repository suite declarations
+  refuse raw source footprints (`dev`/PR branches/worktrees) fail-closed;
+  verify that a machine-local promoted-footprint folder override (or registered
+  repo name) installs from that local folder using its locally-produced wheels
+  without hitting GitHub Releases, while an unoverridden machine checks out the
+  remote promoted ref and pulls pre-built GitHub Release wheels; verify atomic
+  snapshot swaps into the target local folder and unchanged/advancing-cycle
+  updates when the machine owner refreshes it from a `dev` checkout.
 
 ### Committed test strategy _(operator-adopted)_
 

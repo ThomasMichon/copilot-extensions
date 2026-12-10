@@ -256,13 +256,20 @@ registration/authentication UI for Manager launched without a project is a
 separate design, not a prerequisite for terminal onboarding.
 
 The [Manager-owned app-footprint target](../visions/installer/application-footprints/README.md)
-separates promotion-produced copyable app directories, finite Manager
-orchestration and app-owned staged/full setup. Local Dev/WIP promotion performs
-vendoring and local version assignment; declared shared runtime components are
-separate neutral-command/IPC installations, not imported implementations.
+separates raw **source footprints** (development checkouts, never direct
+install-sources) from **promoted footprints** (the only valid install-sources:
+wholly-copyable app directories produced by promotion), finite Manager
+orchestration and app-owned staged/full setup. Remote promoted refs (`main`,
+`main` ancestors, or promotion-snapshot branches) pull verified pre-built
+wheels from published releases; a machine-local install-source override can
+instead point bootstrap and update at a local folder receiving atomic local
+promotion snapshots and consume those locally-produced wheels. Declared shared
+runtime components remain separate neutral-command/IPC installations, not
+imported implementations.
 **Current adoption remains mixed:** plugin/standalone source locations, native
-installers, generated slot-root `install` entries and Worktrees installation
-dependencies are not converted by this intent revision. The
+installers, generated slot-root `install` entries, machine-local
+promoted-footprint folder overrides and Worktrees installation dependencies are
+not converted by this intent revision. The
 [existing effort amendment](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/source-managed-runtime-installs/app-footprint-transition.md)
 retains one complete new-flow exemplar and broader conversion as open work.
 
