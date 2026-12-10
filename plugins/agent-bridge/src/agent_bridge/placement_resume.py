@@ -47,12 +47,23 @@ def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]
 
     if db is None:
         return {}
+    retained_pred = (
+        db._retained_recovery_held_predicate()
+        if hasattr(db, "_retained_recovery_held_predicate")
+        else "0"
+    )
     try:
         rows = db.execute_read(
             "SELECT id, target_dir FROM sessions "
             "WHERE target_type = 'local' AND target_dir IS NOT NULL "
-            "AND status != 'ended' "
-            "AND (successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle')) "
+            "AND ("
+            "(status != 'ended' "
+            "AND (successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle'))) "
+            "OR runtime_custody_json IS NOT NULL "
+            f"OR ({retained_pred}) "
+            "OR EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id "
+            "AND turns.runtime_custody_json IS NOT NULL)"
+            ") "
             "AND (config_json IS NULL OR json_valid(config_json) != 1 "
             "OR json_extract(config_json, '$.placement_dir') IS NULL)",
         )

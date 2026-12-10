@@ -219,6 +219,7 @@ async def start(
             "creation_venue_unsupported", "keyed creation requires a local worktree-backed target",
             effect="not_started",
         )
+    project = target.project
     if manager.is_draining:
         raise AcquisitionRefused("creation_draining", "bridge is draining", effect="not_started")
     from .hosting_policy import require_target_hosting
@@ -326,7 +327,7 @@ async def start(
                             await require_target_hosting(target, operation="keyed creation")
                             assert target.project is not None
                             current, current_head = await _workspace(
-                                target.project, worktree_id, expected=saved,
+                                project, worktree_id, expected=saved,
                             )
                             if not _sessionless(manager, current, current_head, worktree_id):
                                 raise AcquisitionRefused("live_holder", "workspace changed during launch preparation")

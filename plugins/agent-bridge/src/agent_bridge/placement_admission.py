@@ -559,7 +559,11 @@ def assert_placement_free_in_tx(
             "CASE WHEN json_valid(config_json) = 1 "
             "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
             "json_extract(target_json, '$.worktree_id') AS wid, "
-            "json_extract(target_json, '$.explicit_cwd') AS ecwd "
+            "json_extract(target_json, '$.explicit_cwd') AS ecwd, "
+            "CASE WHEN json_valid(target_json) = 1 "
+            "AND json_extract(target_json, '$.type') = 'local' "
+            "AND COALESCE(json_extract(target_json, '$.project'), '') = '' "
+            "THEN 1 ELSE 0 END AS direct_local "
             f"FROM sessions WHERE status != 'ended' AND {_ACTIVE_OR_UNSUPERSEDED_SQL} "
             "AND target_type = 'local' "
             "AND (target_dir IS NOT NULL OR (json_valid(config_json) = 1 "
@@ -571,7 +575,12 @@ def assert_placement_free_in_tx(
             } | set(sess_overrides.get(row["id"], frozenset()))
             if (
                 row["id"] not in exclude
-                and (row["wid"] is not None or bool(row["ecwd"]) or row["pdir"] is not None)
+                and (
+                    row["wid"] is not None
+                    or bool(row["ecwd"])
+                    or row["pdir"] is not None
+                    or bool(row["direct_local"])
+                )
                 and bool(row_dirs & eff_explicit_keys)
             ):
                 matched_dir = next(iter(row_dirs & eff_explicit_keys))
