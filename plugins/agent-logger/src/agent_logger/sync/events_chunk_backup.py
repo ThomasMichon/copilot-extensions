@@ -21,7 +21,7 @@ from agent_logger import journal_chain
 from agent_logger.sync.events_chunk_schema import parse_existing_prefix, utc_now_iso
 from agent_logger.sync.events_prune import session_is_idle
 from agent_logger.sync.events_rotate import _INUSE_RE, _hold_in_use, _pid_alive
-from agent_logger.sync.provenance import is_link_or_reparse
+from agent_logger.sync.provenance import durable_replace, fsync_directory, is_link_or_reparse
 
 DEFAULT_BACKUP_SUBDIR = "events-backups"
 
@@ -423,7 +423,7 @@ def create_events_backup(
 
         if final_zip.exists():
             final_zip = session_backup_dir / f"events-{stamp}-{secrets.token_hex(4)}.zip"
-        os.replace(tmp_zip, final_zip)
+        durable_replace(tmp_zip, final_zip)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp_zip.unlink(missing_ok=True)
@@ -576,7 +576,7 @@ def restore_events_backup(
                 result.reason = "recently-written"
                 return result
 
-            os.replace(tmp_events, events_path)
+            durable_replace(tmp_events, events_path)
             mtime_ns = manifest.get("original_mtime_ns")
             if isinstance(mtime_ns, int) and mtime_ns > 0:
                 with contextlib.suppress(OSError):
@@ -596,6 +596,8 @@ def restore_events_backup(
                 ):
                     child.unlink()
                     removed.append(child.name)
+            if removed:
+                fsync_directory(resolved_dir)
 
             result.status = "restored"
             result.restored_bytes = written

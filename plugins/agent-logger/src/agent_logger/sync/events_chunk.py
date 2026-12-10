@@ -62,6 +62,7 @@ from agent_logger.sync.events_prune import (
     session_is_idle,
 )
 from agent_logger.sync.events_rotate import session_in_use
+from agent_logger.sync.provenance import durable_replace
 
 __all__ = [
     "DEFAULT_BACKUP_SUBDIR",
@@ -774,17 +775,17 @@ def chunk_session(
                     raise RuntimeError(
                         f"refusing to overwrite existing segment {seg_final_path.name}"
                     )
-                os.replace(seg_tmp_path, seg_final_path)
+                durable_replace(seg_tmp_path, seg_final_path)
                 moved_segments.append(seg_final_path)
 
-            # Conservatively mark publication attempted BEFORE os.replace so even
-            # an interrupt arriving immediately after the rename completes never
-            # deletes archived segments referenced by the new head. If the rename
-            # itself raises OSError and head_tmp still exists, publication did not
-            # occur, so clear head_published to let cleanup remove moved_segments.
+            # Conservatively mark publication attempted BEFORE durable_replace so
+            # even an interrupt arriving immediately after the rename completes
+            # never deletes archived segments referenced by the new head. If the
+            # rename itself raises OSError and head_tmp still exists, publication
+            # did not occur, so clear head_published to let cleanup remove moved_segments.
             head_published = True
             try:
-                os.replace(head_tmp, events_path)
+                durable_replace(head_tmp, events_path)
             except OSError:
                 if head_tmp.exists():
                     head_published = False

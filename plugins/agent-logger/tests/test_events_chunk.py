@@ -804,18 +804,19 @@ def test_post_swap_interrupt_preserves_segments_and_reused_predecessor_rejected(
     assert reused_res.status == "failed"
     assert "predecessor" in reused_res.reason
 
-    # 2. KeyboardInterrupt IMMEDIATELY inside os.replace(head_tmp, events_path)
+    from agent_logger.sync.provenance import durable_replace as orig_replace
+
+    # 2. KeyboardInterrupt IMMEDIATELY inside durable_replace(head_tmp, events_path)
     #    after rename completes must NOT delete the newly published segments.
     sid2 = "sess-interrupt-after-swap"
     sdir2 = _make_session(state, sid2, raw_lines)
-    orig_replace = os.replace
 
-    def _interrupt_on_head_replace(src: Any, dst: Any) -> None:
+    def _interrupt_on_head_replace(src: Path, dst: Path) -> None:
         orig_replace(src, dst)
-        if Path(dst) == sdir2 / "events.jsonl":
+        if dst == sdir2 / "events.jsonl":
             raise KeyboardInterrupt()
 
-    monkeypatch.setattr(os, "replace", _interrupt_on_head_replace)
+    monkeypatch.setattr(events_chunk, "durable_replace", _interrupt_on_head_replace)
     with pytest.raises(KeyboardInterrupt):
         chunk_session(
             sdir2,
@@ -825,7 +826,7 @@ def test_post_swap_interrupt_preserves_segments_and_reused_predecessor_rejected(
             backup_root=None,
             verify=True,
         )
-    monkeypatch.setattr(os, "replace", orig_replace)
+    monkeypatch.setattr(events_chunk, "durable_replace", orig_replace)
 
     # New head and all referenced archived segments must remain intact and readable!
     segs = list(sdir2.glob("events.*.jsonl"))
@@ -848,20 +849,21 @@ def test_failed_head_rename_cleans_moved_segments_and_manifest_mismatch_rejected
     original_bytes = b"".join(raw_lines)
     sdir = _make_session(state, sid, raw_lines)
 
-    # 1. Ordinary OSError on os.replace(head_tmp, events.jsonl) while head_tmp still exists
-    #    must clean up moved_segments so a retry succeeds cleanly.
-    orig_replace = os.replace
+    from agent_logger.sync.provenance import durable_replace as orig_replace
 
-    def _fail_head_replace(src: Any, dst: Any) -> None:
-        if Path(dst) == sdir / "events.jsonl":
+    # 1. Ordinary OSError on durable_replace(head_tmp, events.jsonl) while head_tmp still exists
+    #    must clean up moved_segments so a retry succeeds cleanly.
+
+    def _fail_head_replace(src: Path, dst: Path) -> None:
+        if dst == sdir / "events.jsonl":
             raise PermissionError("simulated sharing violation")
         orig_replace(src, dst)
 
-    monkeypatch.setattr(os, "replace", _fail_head_replace)
+    monkeypatch.setattr(events_chunk, "durable_replace", _fail_head_replace)
     failed = chunk_session(
         sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=None
     )
-    monkeypatch.setattr(os, "replace", orig_replace)
+    monkeypatch.setattr(events_chunk, "durable_replace", orig_replace)
     assert failed.status == "failed"
     assert "sharing violation" in failed.reason
     assert list(sdir.glob("events.*.jsonl")) == []
