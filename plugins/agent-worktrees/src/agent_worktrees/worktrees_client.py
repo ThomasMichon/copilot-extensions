@@ -210,7 +210,7 @@ def _resident(request: dict[str, Any]) -> dict[str, Any]:
     try:
         return validate_result(_control_client().worktrees_read(point_request), request)
     except ProjectionError:
-        if "include_charter" not in point_request:
+        if "include_charter" not in point_request or point_request.get("passive") is True:
             raise
         legacy_request = {key: value for key, value in point_request.items() if key != "include_charter"}
         return validate_result(_control_client().worktrees_read(legacy_request), legacy_request)
