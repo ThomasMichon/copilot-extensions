@@ -74,16 +74,17 @@ def _extract_token(value: str) -> str:
 
 
 def _verify_roundtrip() -> dict[str, Any]:
-    keys = identity_marker.load_identity_keys()
-    if not keys:
+    cached = gh_id.load_cached_github_keyring()
+    if cached is None:
         raise gh_id.IdentityGitHubError(
-            "Shared PR identity cache is unavailable; run `agent-worktrees identity-github refresh`."
+            "Shared GitHub PR identity cache is unavailable; run `agent-worktrees identity-github refresh`."
         )
+    keys = gh_id.ordered_keys(*cached)
     payload = identity_marker.build_identity_payload(worktree_id="identity-readiness", machine="fixture")
     token = identity_marker.encrypt_identity_payload(payload, key=keys[0])
     if not token:
         raise gh_id.IdentityGitHubError("Encrypted identity roundtrip failed.")
-    decoded = identity_marker.decrypt_identity_payload(token)
+    decoded = identity_marker.decrypt_identity_payload(token, key=keys[0])
     if decoded != payload:
         raise gh_id.IdentityGitHubError("Encrypted identity roundtrip mismatch.")
     return {
@@ -132,6 +133,9 @@ def cmd_identity_github(args: argparse.Namespace) -> int:
             return 0 if result["ready"] else 2
 
         if verb == "setup":
+            conflicts = _overrides()
+            if conflicts:
+                raise ValueError("conflicting identity overrides: " + ", ".join(conflicts))
             result = gh_id.setup_github_identity(
                 args.repo,
                 path=args.path,
@@ -151,6 +155,9 @@ def cmd_identity_github(args: argparse.Namespace) -> int:
             return 0
 
         if verb == "refresh":
+            conflicts = _overrides()
+            if conflicts:
+                raise ValueError("conflicting identity overrides: " + ", ".join(conflicts))
             result = gh_id.refresh_github_identity()
             _verify_roundtrip()
             if as_json:
@@ -163,6 +170,9 @@ def cmd_identity_github(args: argparse.Namespace) -> int:
             return 0
 
         if verb == "rotate":
+            conflicts = _overrides()
+            if conflicts:
+                raise ValueError("conflicting identity overrides: " + ", ".join(conflicts))
             result = gh_id.rotate_github_identity()
             _verify_roundtrip()
             if as_json:

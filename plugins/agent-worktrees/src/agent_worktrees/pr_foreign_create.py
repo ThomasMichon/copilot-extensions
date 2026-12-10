@@ -175,6 +175,13 @@ def create_foreign_pr_from_branch(
             )
             full_body = attr.append_marker(body or "", marker)
         else:
+            from . import identity_marker
+
+            if identity_marker.is_encrypted_identity_required():
+                raise identity_marker.IdentityMarkerError(
+                    "Encrypted PR attribution is required, but codename source attribution "
+                    "could not be published for this worktree."
+                )
             full_body = attr.strip_marker(body or "")
     elif effective_attribution is True:
         # `build_marker`'s own `head=` parameter is documented as a commit

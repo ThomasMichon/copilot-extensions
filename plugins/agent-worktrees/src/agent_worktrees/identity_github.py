@@ -155,17 +155,19 @@ def save_settings(settings: dict[str, Any]) -> None:
 
 
 def require_encrypted_configured() -> bool:
-    """True when strict encrypted attribution enforcement is active."""
+    """True when strict encrypted attribution enforcement is active.
+
+    Fails closed (returns ``True``) if ``identity-github.json`` exists but is
+    unreadable or malformed so a corrupted policy file can never silently
+    disable strict encryption enforcement.
+    """
     env_val = os.environ.get(REQUIRE_ENCRYPTED_ENV, "").strip().lower()
     if env_val in _TRUTHY:
         return True
     try:
         settings = load_settings()
     except (OSError, ValueError):
-        # Fail closed when configured file is corrupted? Only if explicitly configured
-        # we don't know require_encrypted, so treat corrupted settings conservatively
-        # via load_cached_github_keyring returning None.
-        return False
+        return True
     return bool(settings and settings.get("require_encrypted"))
 
 
@@ -399,16 +401,20 @@ def ordered_keys(active_kid: str, keys: dict[str, bytes]) -> tuple[bytes, ...]:
 
 
 def _github_env(repo: str, host: str) -> dict[str, str]:
-    """Resolve the repository-scoped GitHub auth environment (never ambient switch)."""
+    """Resolve the repository-scoped GitHub auth environment (fail-closed)."""
     env = os.environ.copy()
     remote_url = f"https://{host}/{repo}"
     expected = repo_accounts.account_for_remote(remote_url)
     if expected:
         res = run_cli(["gh", "auth", "token", "--hostname", host, "--user", expected])
         token = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
-        if token:
-            for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-                env[var] = token
+        if not token:
+            raise IdentityGitHubError(
+                f"GitHub credential unavailable for selected account {expected!r} on {host!r}; "
+                "refusing ambient authentication."
+            )
+        for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            env[var] = token
     return env
 
 

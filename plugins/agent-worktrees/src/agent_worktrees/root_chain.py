@@ -649,9 +649,15 @@ def compose_codename_body(
     is then never requested by the caller, but this degrades safely either
     way by treating it the same as "no root/identity to resolve".
     """
+    from . import identity_marker
     from .providers import attribution as attr
 
     if not marker_published:
+        if identity_marker.is_encrypted_identity_required():
+            raise identity_marker.IdentityMarkerError(
+                "Encrypted PR attribution is required, but codename source attribution "
+                "could not be published for this worktree."
+            )
         return attr.strip_marker(body or "")
     root = root_codename_for_marker(record, config) if record is not None else None
     identity = _identity_field_for_marker(record, config, head=head)

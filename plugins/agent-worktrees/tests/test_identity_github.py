@@ -311,3 +311,68 @@ def test_cli_setup_status_verify_decode_roundtrip(
     decoded = json.loads(capsys.readouterr().out)
     assert decoded["worktree_id"] == "wt-cli-9999"
     assert decoded["machine"] == "dev-box"
+
+
+def test_corrupted_policy_file_fails_closed_for_encryption_enforcement(
+    isolated_install: Path,
+) -> None:
+    gh_id.settings_path().write_text("{corrupt-json", encoding="utf-8")
+    assert gh_id.require_encrypted_configured() is True
+    assert identity_marker.is_encrypted_identity_required() is True
+
+
+def test_selected_account_without_token_refuses_ambient_auth(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from agent_worktrees import repo_accounts
+
+    monkeypatch.setattr(repo_accounts, "account_for_remote", lambda remote: "expected-user")
+    monkeypatch.setattr(
+        gh_id, "run_cli",
+        lambda argv, **_k: subprocess.CompletedProcess(argv, 1, "", "no token"),
+    )
+    monkeypatch.undo()  # undo fixture's _github_env stub cleanly via re-patch
+    monkeypatch.setattr(cfg, "install_dir", lambda: isolated_install)
+    monkeypatch.setattr(repo_accounts, "account_for_remote", lambda remote: "expected-user")
+    monkeypatch.setattr(
+        gh_id, "run_cli",
+        lambda argv, **_k: subprocess.CompletedProcess(argv, 1, "", "no token"),
+    )
+    with pytest.raises(gh_id.IdentityGitHubError, match="refusing ambient authentication"):
+        gh_id._github_env("octo/private-keys", "github.com")
+
+
+def test_compose_codename_body_enforces_strict_encryption_when_marker_skipped(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
+    with pytest.raises(identity_marker.IdentityMarkerError, match="Encrypted PR attribution is required"):
+        root_chain.compose_codename_body("body", None, False, None, SimpleNamespace())
+
+
+def test_cli_setup_refresh_rotate_reject_conflicting_key_override(
+    isolated_install: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    override = tmp_path / "override.key"
+    override.write_text(base64.b64encode(b"\x99" * 32).decode("ascii"), encoding="utf-8")
+    monkeypatch.setenv(identity_marker.KEY_ENV_VAR, str(override))
+
+    import argparse
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    gh_cli.add_parsers(sub)
+
+    for argv in (
+        ["identity-github", "setup", "--repo", "octo/private-keys", "--initialize", "--confirm-first-owner", "--json"],
+        ["identity-github", "refresh", "--json"],
+        ["identity-github", "rotate", "--json"],
+    ):
+        args = parser.parse_args(argv)
+        assert gh_cli.cmd_identity_github(args) == 1
+        err = json.loads(capsys.readouterr().err)
+        assert "conflicting identity overrides" in err["error"]
+    assert fake.calls == []
