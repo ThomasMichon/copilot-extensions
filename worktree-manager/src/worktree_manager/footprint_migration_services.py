@@ -436,6 +436,10 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
         candidate = root / "bin" / name
         if candidate.is_file():
             return candidate, True
+    gate = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    candidate = root / "bin" / gate
+    if candidate.is_file():
+        return candidate, True
     return launcher(home, app), False
 
 
@@ -451,6 +455,8 @@ def side_environment(
     child[f"{prefix}_INSTALL_DIR"] = root
     child[f"{prefix}_ROOT"] = root
     child[f"{prefix}_HOME"] = root
+    child.setdefault(f"{prefix}_COMMAND_MODULE", app.replace("-", "_"))
+    child.setdefault("PYTHONUTF8", "1")
     return child
 
 

@@ -341,3 +341,25 @@ def test_historical_owed_options_do_not_override_live_native_default_owner_vault
     # The restarted vault must NOT have inherited the stale --configuration-root from the old journal.
     assert not any(app == "agent-vault" and opts for app, opts in world.options), world.options
 
+
+def test_e10_side_launcher_resolves_legacy_dispatch_runtime_gate(home: Path) -> None:
+    """Legacy Dispatch installer exposes bin/runtime-gate.{ps1,sh} (no slot-root .ps1)."""
+    legacy_root = home / ".agent-dispatch"
+    gate_name = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    gate = write(legacy_root / "bin" / gate_name, "# installer runtime-gate\n")
+    write(legacy_root / "current-version", "0.5.0\n")
+    # Global door also exists, but side_launcher must prefer legacy bin/runtime-gate.
+    write(home / ".local" / "bin" / _door_name("agent-dispatch"), "global")
+
+    resolved, pin_root = services.side_launcher(home, "agent-dispatch", "legacy")
+    assert resolved == gate
+    assert pin_root is True
+
+    env = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=pin_root,
+    )
+    assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(legacy_root)
+    assert env["AGENT_DISPATCH_COMMAND_MODULE"] == "agent_dispatch"
+    assert env["PYTHONUTF8"] == "1"
+
+
