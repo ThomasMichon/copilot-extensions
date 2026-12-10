@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import subprocess
+import tempfile
+import time
 from typing import Any
 
 PIPELINE_STATE_PATH = ".github/release-pipeline-state.json"
@@ -196,9 +199,25 @@ def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     return manifest
 
 
-def _default_git(checkout: Path, *arguments: str) -> str:
+def _remaining(deadline: float | None, cap: float = 30.0) -> float:
+    if deadline is None:
+        return cap
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
+        raise PromotedFootprintError("Promoted-footprint verification requires a finite deadline")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise PromotedFootprintError("Promoted-footprint verification deadline exceeded")
+    return min(cap, remaining)
+
+
+def _default_git(
+    checkout: Path, *arguments: str, deadline: float | None = None, index: Path | None = None,
+) -> str:
+    timeout = _remaining(deadline)
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     try:
         result = subprocess.run(
             [
@@ -210,15 +229,31 @@ def _default_git(checkout: Path, *arguments: str) -> str:
                 "-C", str(checkout), *arguments,
             ],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=env, timeout=30, check=False,
+            env=env, timeout=timeout, check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise PromotedFootprintError(f"Could not inspect Git commit provenance: {error}") from error
+    _remaining(deadline)
     if result.returncode:
         detail = result.stderr.strip() or str(result.returncode)
         raise PromotedFootprintError(f"Could not inspect Git commit provenance: {detail}")
     return result.stdout
+
+
+def _snapshot_content_tree(
+    checkout: Path, commit: str, *, deadline: float | None = None,
+) -> str:
+    """Compute ``commit``'s Git tree excluding ``promoted-footprint.json`` using a disposable index."""
+    _remaining(deadline)
+    with tempfile.TemporaryDirectory(prefix="ce-pf-tree-") as temporary:
+        index = Path(temporary) / "index"
+        _default_git(checkout, "read-tree", commit, deadline=deadline, index=index)
+        _default_git(
+            checkout, "rm", "--cached", "-f", "-q", "--ignore-unmatch", LOCAL_MANIFEST_NAME,
+            deadline=deadline, index=index,
+        )
+        return _default_git(checkout, "write-tree", deadline=deadline, index=index).strip()
 
 
 def _parse_ls_tree(raw: str) -> dict[str, tuple[str, str, str]]:
@@ -318,11 +353,20 @@ def _validate_pipeline_history(
 
 def validate_promoted_commit(
     checkout: Path, commit: str, *, git: Callable[..., str] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Fail closed unless ``commit`` in ``checkout`` is a promoted footprint."""
+    _remaining(deadline)
     if not isinstance(commit, str) or _SHA40.fullmatch(commit) is None:
         raise PromotedFootprintError("Promoted-footprint verification requires a 40-char commit SHA")
-    run_git = _default_git if git is None else git
+    def run_git(path: Path, *arguments: str) -> str:
+        _remaining(deadline)
+        if git is not None:
+            output = git(path, *arguments)
+            _remaining(deadline)
+            return output
+        return _default_git(path, *arguments, deadline=deadline)
+
     listed = run_git(
         checkout, "ls-tree", "-z", commit, "--",
         ".changefiles", PIPELINE_STATE_PATH, LOCAL_MANIFEST_NAME,
@@ -348,6 +392,17 @@ def validate_promoted_commit(
         manifest = validate_local_manifest(
             _read_commit_json(checkout, run_git, manifest_entry, LOCAL_MANIFEST_NAME)
         )
+        expected_tree = manifest.get("composition_tree")
+        if not isinstance(expected_tree, str) or _SHA40.fullmatch(expected_tree) is None:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} snapshot manifest lacks verifiable composition_tree provenance"
+            )
+        actual_tree = _snapshot_content_tree(checkout, commit, deadline=deadline)
+        if actual_tree != expected_tree:
+            raise PromotedFootprintError(
+                f"Commit {commit[:12]} tree differs from its promoted-footprint composition_tree; "
+                "unpromoted child edits are refused"
+            )
         return {
             "kind": "promoted-snapshot-commit", "commit": commit,
             "marker": LOCAL_MANIFEST_NAME, "manifest": manifest,
@@ -359,8 +414,11 @@ def validate_promoted_commit(
     )
 
 
-def validate_promoted_directory(directory: Path) -> dict[str, Any]:
+def validate_promoted_directory(
+    directory: Path, *, deadline: float | None = None,
+) -> dict[str, Any]:
     """Fail closed unless local ``directory`` holds a valid promoted footprint."""
+    _remaining(deadline)
     target = Path(directory)
     if not target.is_absolute():
         raise PromotedFootprintError("Local promoted-footprint folder must be an absolute path")
@@ -414,9 +472,26 @@ def validate_promoted_directory(directory: Path) -> dict[str, Any]:
         state = _validate_pipeline_state(
             _read_ordinary_json(pipeline_path, label=PIPELINE_STATE_PATH)
         )
+        toplevel = Path(_default_git(target, "rev-parse", "--show-toplevel", deadline=deadline).strip())
+        if not toplevel.is_dir() or not toplevel.samefile(target):
+            raise PromotedFootprintError(
+                f"Promoted checkout {target} must be the root of a Git checkout"
+            )
+        status = _default_git(
+            target, "status", "--porcelain=v1", "--untracked-files=all", "--ignored",
+            deadline=deadline,
+        )
+        if status:
+            raise PromotedFootprintError(
+                f"Promoted checkout {target} has uncommitted, untracked, or ignored working-tree changes; "
+                "dirty checkouts are not valid promoted footprints"
+            )
+        head = _default_git(target, "rev-parse", "--verify", "HEAD^{commit}", deadline=deadline).strip()
+        validate_promoted_commit(target, head, deadline=deadline)
         return {
             "kind": "promoted-checkout",
             "root": str(target),
+            "commit": head,
             "marker": PIPELINE_STATE_PATH,
             "pipeline_state": state,
         }
@@ -427,7 +502,9 @@ def validate_promoted_directory(directory: Path) -> dict[str, Any]:
     )
 
 
-def resolve_registered_promoted_folder(name: str, registry_root: Path) -> tuple[Path, dict[str, Any]]:
+def resolve_registered_promoted_folder(
+    name: str, registry_root: Path, *, deadline: float | None = None,
+) -> tuple[Path, dict[str, Any]]:
     """Resolve a registered repository name to a validated local promoted-footprint folder."""
     if not is_registered_repo_name(name):
         raise PromotedFootprintError(f"Invalid registered promoted-footprint repository name: {name!r}")
@@ -447,5 +524,5 @@ def resolve_registered_promoted_folder(name: str, registry_root: Path) -> tuple[
             f"Registered promoted-footprint repository {name!r} has no {platform_key} path"
         )
     folder = Path(raw_path).expanduser()
-    metadata = validate_promoted_directory(folder)
+    metadata = validate_promoted_directory(folder, deadline=deadline)
     return folder, metadata

@@ -158,16 +158,29 @@ def test_validate_promoted_commit_accepts_pipeline_state_and_snapshot_and_refuse
     with pytest.raises(pf.PromotedFootprintError, match="unpromoted changes"):
         pf.validate_promoted_commit(repo, unpromoted_on_main)
 
-    # 4. Promotion-snapshot commit carrying promoted-footprint.json passes (wheels_dir optional).
+    # 4. Promotion-snapshot commit carrying promoted-footprint.json requires verifiable
+    #    composition_tree matching the commit's tree excluding promoted-footprint.json.
     state_file.unlink()
-    (repo / pf.LOCAL_MANIFEST_NAME).write_text(
-        json.dumps(_local_manifest(wheels_dir=None, kind="promotion-snapshot")),
-        encoding="utf-8",
-    )
+    _git(repo, "add", "-A")
+    composition_tree = _git(repo, "write-tree")
+    snapshot_manifest = _local_manifest(wheels_dir=None, kind="promotion-snapshot")
+    (repo / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(snapshot_manifest), encoding="utf-8")
+    unverified_snapshot = _commit_all(repo, "snapshot without composition_tree")
+    with pytest.raises(pf.PromotedFootprintError, match="composition_tree"):
+        pf.validate_promoted_commit(repo, unverified_snapshot)
+
+    snapshot_manifest["composition_tree"] = composition_tree
+    (repo / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(snapshot_manifest), encoding="utf-8")
     snapshot = _commit_all(repo, "promotion snapshot")
     observed_snap = pf.validate_promoted_commit(repo, snapshot)
     assert observed_snap["kind"] == "promoted-snapshot-commit"
     assert observed_snap["marker"] == pf.LOCAL_MANIFEST_NAME
+
+    # 4b. A source-editing child of a promotion snapshot with unchanged manifest fails closed.
+    (repo / "README.md").write_text("source edit after snapshot\n", encoding="utf-8")
+    edited_child = _commit_all(repo, "unpromoted child edit on snapshot")
+    with pytest.raises(pf.PromotedFootprintError, match="composition_tree"):
+        pf.validate_promoted_commit(repo, edited_child)
 
     # 5. Malformed pipeline state (duplicate JSON keys / wrong schema) fails closed.
     (repo / pf.LOCAL_MANIFEST_NAME).unlink()
@@ -221,17 +234,73 @@ def test_validate_promoted_directory_accepts_local_promotion_and_checkout_and_re
     assert observed["kind"] == "local-promotion"
     assert observed["marker"] == pf.LOCAL_MANIFEST_NAME
 
-    # 4. Promoted checkout folder carrying .github/release-pipeline-state.json passes.
+    # 4. Promoted checkout folder must be a clean Git checkout at a verified promoted commit.
+    non_git = tmp_path / "copied-state-non-git"
+    copied_state = non_git / pf.PIPELINE_STATE_PATH
+    copied_state.parent.mkdir(parents=True)
+    copied_state.write_text(json.dumps(_pipeline_state()), encoding="utf-8")
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_promoted_directory(non_git)
+
     checkout = tmp_path / "promoted-checkout"
+    _init_repo(checkout)
+    before = _commit_all(checkout, "main before")
     state_path = checkout / pf.PIPELINE_STATE_PATH
     state_path.parent.mkdir(parents=True)
-    state_path.write_text(json.dumps(_pipeline_state()), encoding="utf-8")
+    state_path.write_text(json.dumps(_pipeline_state(main_before=before)), encoding="utf-8")
+    promoted_head = _commit_all(checkout, "promoted main")
     observed_checkout = pf.validate_promoted_directory(checkout)
     assert observed_checkout["kind"] == "promoted-checkout"
+    assert observed_checkout["commit"] == promoted_head
+
+    # 4b. Dirty working tree on a promoted checkout fails closed.
+    (checkout / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+    with pytest.raises(pf.PromotedFootprintError, match="dirty checkouts"):
+        pf.validate_promoted_directory(checkout)
+    (checkout / "dirty.txt").unlink()
+
+    # 4c. Unpromoted descendant commit on top of promoted checkout fails closed.
+    (checkout / "extra.txt").write_text("unpromoted commit\n", encoding="utf-8")
+    _commit_all(checkout, "unpromoted descendant")
+    with pytest.raises(pf.PromotedFootprintError, match="unpromoted changes"):
+        pf.validate_promoted_directory(checkout)
 
     # 5. Relative path is refused.
     with pytest.raises(pf.PromotedFootprintError, match="absolute path"):
         pf.validate_promoted_directory(Path("relative-dir"))
+
+
+def test_validate_promoted_commit_enforces_deadline_during_history_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "deadline-repo"
+    _init_repo(repo)
+    before = _commit_all(repo, "main before")
+    state_file = repo / pf.PIPELINE_STATE_PATH
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(json.dumps(_pipeline_state(main_before=before)), encoding="utf-8")
+    _commit_all(repo, "promoted main")
+    for idx in range(3):
+        state_file.write_text(
+            json.dumps(_pipeline_state(main_before=before, paused=bool(idx % 2), pause_reason=f"step-{idx}")),
+            encoding="utf-8",
+        )
+        head = _commit_all(repo, f"control-{idx}")
+
+    clock = [100.0]
+    calls = [0]
+    real_git = pf._default_git
+
+    def counting_git(path: Path, *arguments: str) -> str:
+        calls[0] += 1
+        if calls[0] >= 5:
+            clock[0] = 200.0
+        return real_git(path, *arguments)
+
+    monkeypatch.setattr("worktree_manager.promoted_footprint.time.monotonic", lambda: clock[0])
+    with pytest.raises(pf.PromotedFootprintError, match="deadline exceeded"):
+        pf.validate_promoted_commit(repo, head, git=counting_git, deadline=150.0)
+    assert calls[0] == 5
 
 
 def test_resolve_registered_promoted_folder(

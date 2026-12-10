@@ -83,11 +83,12 @@ def main() -> None:
         selections = selected_companions(root, default, anchors, args.knowledge_repo, Path(drive) if drive else None)
     selection = runtime_source_repository.read(anchor, default_repository=source_config.DEFAULT_REPO)
     reference = promoted_footprint.validate_declared_reference(selection["reference"])
+    deadline = time.monotonic() + 1200
     if selection.get("repository_kind") == "registered":
         if not (root / "registry").exists():
             raise ValueError("Registered promoted-footprint repository requires an initialized registry")
         folder, metadata = promoted_footprint.resolve_registered_promoted_folder(
-            selection["repository"], root / "registry",
+            selection["repository"], root / "registry", deadline=deadline,
         )
         if metadata["kind"] != "promoted-checkout":
             raise ValueError(
@@ -106,7 +107,7 @@ def main() -> None:
         checkout = args.workspace / "source"
         harness._git(args.workspace, "clone", "--no-checkout", "--no-recurse-submodules", "--", url, str(checkout))
     commit = resolve_commit(checkout, reference)
-    promoted_footprint.validate_promoted_commit(checkout, commit)
+    promoted_footprint.validate_promoted_commit(checkout, commit, deadline=deadline)
     print(f"Selected {url} {reference} at {commit}", flush=True)
 
     import bootstrap_manager_release
@@ -118,7 +119,7 @@ def main() -> None:
         raise ValueError("uv is required")
     footprint = bootstrap_manager_release.prepare(
         checkout, commit, url.removeprefix("https://github.com/"),
-        args.workspace / "prepared", Path(uv), time.monotonic() + 1200,
+        args.workspace / "prepared", Path(uv), deadline,
     )
     # Keep the executor outside the copyable input. Its dependency source is
     # the same verified local wheel set the incoming application will use.

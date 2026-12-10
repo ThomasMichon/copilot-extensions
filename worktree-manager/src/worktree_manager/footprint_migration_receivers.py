@@ -143,7 +143,9 @@ class RealFootprints:
         with _acquisition_root(output.parent, disposable=True) as root, acquire(
             selection, root=root, environment=environment, deadline=deadline, compact=True,
         ) as resolved:
-            promoted_footprint.validate_promoted_commit(resolved.checkout, resolved.commit)
+            promoted_footprint.validate_promoted_commit(
+                resolved.checkout, resolved.commit, deadline=deadline,
+            )
             return prepare_footprint(
                 preparer(), resolved, output, deadline=deadline, environment=environment,
                 applications=footprint_applications(home),

@@ -94,7 +94,9 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                 selection, root=acquisition_root, environment=environment,
                 deadline=deadline, compact=True,
             ) as resolved:
-                promoted_footprint.validate_promoted_commit(resolved.checkout, resolved.commit)
+                promoted_footprint.validate_promoted_commit(
+                    resolved.checkout, resolved.commit, deadline=deadline,
+                )
                 footprint = prepare_footprint(
                     preparer(), resolved, output, deadline=deadline, environment=environment,
                 )
