@@ -271,8 +271,7 @@ if TYPE_CHECKING:
         _read_monitor_registry as _read_monitor_registry, _remove_monitor_entry as _remove_monitor_entry,
         _windowless_python as _windowless_python, _spawn_detached as _spawn_detached, _ensure_status_monitor
         as _ensure_status_monitor, _restart_status_monitor as _restart_status_monitor,
-        cmd_status_monitor_restart as cmd_status_monitor_restart, cmd_status_monitor_ensure as
-        cmd_status_monitor_ensure, cmd_reconcile_sessions as
+        cmd_status_monitor_restart as cmd_status_monitor_restart, cmd_reconcile_sessions as
         cmd_reconcile_sessions, _monitor_mux_set as _monitor_mux_set, _monitor_list_sessions as
         _monitor_list_sessions, _monitor_session_state_handoff_path as _monitor_session_state_handoff_path,
         _monitor_read_session_state_handoff as _monitor_read_session_state_handoff,
@@ -5281,7 +5280,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import pr_cli, resolve_cli, session_binding_cli, session_inspection_cli, session_tracking_cli
     from . import handoff_successor_repair_cli
-    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, owner_observation_cli, record_cli, worktree_data_cli
+    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, owner_observation_cli, record_cli, worktree_data_cli, status_monitor_ensure
 
     agenda_cli.add_parsers(sub)
     checkout_hydration_cli.add_parsers(sub)
@@ -5328,6 +5327,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_monitor_cli.add_parsers(sub)
     historical_daemons_cli.add_parsers(sub)
     status_monitor_runtime.add_parsers(sub)
+    status_monitor_ensure.add_parsers(sub)
     status_monitor_reap_stale.add_parsers(sub)
     pane_lifecycle.register_cli(sub)
     handoff_cli.add_parsers(sub)
@@ -5602,7 +5602,7 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'status-monitor': ('status_monitor_cli', 'cmd_status_monitor'),
     'status-monitor-cleanup': ('historical_daemons_cli', 'cmd_status_monitor_cleanup'),
     'status-monitor-restart': ('status_monitor_runtime', 'cmd_status_monitor_restart'),
-    'status-monitor-ensure': ('status_monitor_runtime', 'cmd_status_monitor_ensure'),
+    'status-monitor-ensure': ('status_monitor_ensure', 'cmd_status_monitor_ensure'),
     'status-monitor-reap-stale': ('status_monitor_reap_stale', 'cmd_status_monitor_reap_stale'),
     'status-segment': ('status_bar_cli', 'cmd_status_segment'),
     'status-updater': ('status_updater_cli', 'cmd_status_updater'),
@@ -5755,20 +5755,17 @@ def _load_full_command_surface() -> None:
     global cmd_git_merge_to_feature, cmd_git_sync, cmd_handoff_cutover, cmd_handoff_trace, cmd_handoffs_check, cmd_handoff_cutover_trigger, cmd_head_session, cmd_history_digest, cmd_hygiene
     global cmd_install, cmd_install_status, cmd_installer_readiness, cmd_knowledge_dispatch, cmd_link_succession, cmd_list, cmd_list_sessions, cmd_machine_context, cmd_repair_stale_anchor
     global cmd_mark_complete, cmd_note_handoff, cmd_cancel_handoff, cmd_picker, cmd_post_exit, cmd_pr_complete, cmd_pr_dispatch, cmd_pr_merge_dispatch, cmd_pr_nudge, cmd_pr_ready
-    global cmd_pr_abandon
-    global cmd_pr_diff, cmd_pr_comment, cmd_pr_review
+    global cmd_pr_abandon, cmd_pr_diff, cmd_pr_comment, cmd_pr_review
     global cmd_pr_research_dispatch, cmd_pr_status, cmd_pr_watch_dispatch, cmd_pre_launch, cmd_push_changes, cmd_reap_sessions, cmd_reap_shells
     global cmd_recent_messages, cmd_reclaim, cmd_reconcile_binstubs, cmd_reconcile_marketplaces, cmd_reconcile_plugins, cmd_reconcile_sessions, cmd_register, cmd_register_project_entry
     global cmd_register_session, cmd_related_dispatch, cmd_remove_system, cmd_remux, cmd_repair, cmd_repos_dispatch, cmd_restart, cmd_run
     global cmd_services_dispatch, cmd_session_binding, cmd_session_lifecycle, cmd_session_lineage, cmd_session_lock, cmd_session_recovery, cmd_session_role
-    global cmd_session_tail
-    global cmd_session_transcript, cmd_set_pr, cmd_state_root_dispatch, cmd_status, cmd_status_context, cmd_status_monitor, cmd_status_monitor_restart, cmd_status_monitor_ensure, cmd_status_monitor_reap_stale, cmd_status_segment, cmd_sweep_finished_sessions, cmd_sweep_managed
+    global cmd_session_tail, cmd_session_transcript, cmd_set_pr, cmd_state_root_dispatch, cmd_status, cmd_status_context, cmd_status_monitor, cmd_status_monitor_restart, cmd_status_monitor_reap_stale, cmd_status_segment, cmd_sweep_finished_sessions, cmd_sweep_managed
     global cmd_status_updater, cmd_sync, cmd_uninstall, cmd_uninstall_plugins, cmd_update, cmd_validate, cmd_worktree_dispatch
     global cmd_worktree_lineage, cmd_worktree_status_bundle, context_cli, copilot_cli, copilot_identity_cli, finalize_cli, finalize_one, follow_ups_cli, front_door_cli, git_cli
     global handoff_cli, handoff_diagnostics, handoff_successor_repair_cli, installation_cli, list_cli, maintenance_cli, doctor_render, picker_profiles_cli, plan_pre_launch, pr_cli
     global pr_state_cli, reap_cli, reap_orphan_launcher_shells, reclaim_cli, reclaim_one, related_cli, repos_cli, resolve_cli
-    global identifier_blocklist_cli, repository_setup
-    global resource_producer_cli
+    global identifier_blocklist_cli, repository_setup, resource_producer_cli
     global resolve_launch_cli, resolve_machine_cli, resolve_picker_cli, resolve_system_cli, services_cli, session_binding_cli, session_inspection_cli, session_metadata_cli
     global historical_daemons_cli
     global session_tracking_cli, status_bar_cli, status_cli, status_monitor_cli, status_monitor_reap_stale, status_monitor_runtime, status_updater_cli, sweep_finished_session_worktrees
@@ -5919,7 +5916,6 @@ def _load_full_command_surface() -> None:
         _monitor_reclaim_stale_handoff_cutover_claim, _monitor_claim_handoff_cutover, _valid_monitor_session,
         _register_session_for_monitor, _read_monitor_registry, _remove_monitor_entry, _windowless_python,
         _spawn_detached, _ensure_status_monitor, _restart_status_monitor, cmd_status_monitor_restart,
-        cmd_status_monitor_ensure,
     )
     from .status_monitor_reap_stale import cmd_status_monitor_reap_stale
     from .status_monitor_runtime import (
@@ -6020,7 +6016,7 @@ def _load_full_command_surface() -> None:
     from . import update_launch_cli
 
     from .session_observations_cli import cmd_session_attention, cmd_session_observations
-    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, owner_observation_cli, worktree_data_cli
+    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, owner_observation_cli, worktree_data_cli, status_monitor_ensure
     COMMAND_MAP = {
         **dict.fromkeys(("dehydrate", "rehydrate", "hydration"), checkout_hydration_cli.cmd_hydration),
         "worktree-data-read": worktree_data_cli.cmd_worktree_data,
@@ -6063,7 +6059,7 @@ def _load_full_command_surface() -> None:
         "status-monitor-cleanup": historical_daemons_cli.cmd_status_monitor_cleanup,
         "reconcile-sessions": cmd_reconcile_sessions,
         "status-monitor-restart": cmd_status_monitor_restart,
-        "status-monitor-ensure": cmd_status_monitor_ensure,
+        "status-monitor-ensure": status_monitor_ensure.cmd_status_monitor_ensure,
         "status-monitor-reap-stale": cmd_status_monitor_reap_stale,
         "pane-create": pane_lifecycle.cmd_pane_create,
         "pane-terminate": pane_lifecycle.cmd_pane_terminate,

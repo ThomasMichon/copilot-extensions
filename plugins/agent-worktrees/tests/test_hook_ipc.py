@@ -3399,7 +3399,6 @@ def test_absent_resident_tool_hook_requests_runtime_ensure_once(
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: launches.append((argv, kwargs)))
     monkeypatch.setattr(hook_client, "_fallback_pre", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(hook_client, "_fallback_post", lambda *_args, **_kwargs: {})
-    hook_client._RESIDENT_ABSENT.clear()
     event = {"sessionId": "plain-cli", "cwd": str(tmp_path), "toolName": "edit", "toolArgs": {}}
     assert hook_client.decide("preToolUse", event, home=tmp_path) == {}
     assert hook_client.decide("postToolUse", event, home=tmp_path) == {}
@@ -3430,19 +3429,23 @@ def test_resident_ensure_request_rate_limit_expires(monkeypatch: pytest.MonkeyPa
 def test_live_resident_tool_hook_requests_no_ensure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(
-        hook_client, "_request_resident_ensure",
-        lambda _home: pytest.fail("a live resident needs no ensure"),
+        hook_client._RUNTIME, "request_resident_ensure",
+        lambda _runtime: pytest.fail("a live resident needs no ensure"),
     )
-    server = HookIpcServer(lambda _kind, _payload, _deadline: {"additionalContext": "resident"})
+    def decline(_kind: str, _payload: dict[str, Any], _deadline: float) -> dict[str, Any]:
+        raise HookUnavailable
+
+    server = HookIpcServer(decline)
     server.start()
     try:
         runtime = tmp_path / ".agent-worktrees"
         runtime.mkdir()
         (runtime / "status-monitor.lock").write_text(json.dumps(server.rendezvous()), encoding="utf-8")
-        hook_client._RESIDENT_ABSENT.clear()
         monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: False)
+        # Even a resident that declines the event is present, so no ensure is requested.
+        monkeypatch.setattr(hook_client, "_fallback_pre", lambda *_args, **_kwargs: {"local": True})
         result = hook_client.decide("preToolUse", {"toolName": "edit", "toolArgs": {}}, home=tmp_path)
-        assert result == {"additionalContext": "resident"}
+        assert result == {"local": True}
     finally:
         server.close()
 

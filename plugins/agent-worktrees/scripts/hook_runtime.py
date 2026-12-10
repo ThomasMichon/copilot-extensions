@@ -483,6 +483,42 @@ def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.ti
     return True
 
 
+def _resident_absent(runtime: Path) -> bool:
+    """No rendezvous, or a published loopback endpoint nothing accepts on."""
+    try:
+        endpoint = json.loads(read_bounded_text(runtime / "status-monitor.lock", limit=16384) or "")
+    except (OSError, ValueError):
+        return True
+    if not isinstance(endpoint, dict):
+        return True
+    host, _sep, port = str(endpoint.get("hook_endpoint") or "").rpartition(":")
+    if host != "127.0.0.1" or not port.isdigit():
+        return False
+    import socket
+
+    try:
+        socket.create_connection((host, int(port)), timeout=0.2).close()
+    except OSError:
+        return True
+    return False
+
+
+def ensure_absent_resident(runtime: Path) -> bool:
+    """Request an ensure when the selected resident is absent; never raises."""
+    try:
+        return _resident_absent(runtime) and request_resident_ensure(runtime)
+    except Exception:
+        return False
+
+
+def ensure_absent_resident_entry(argv: list[str]) -> int:
+    """``hook_client.py residentEnsure <runtime-root>`` from the native PowerShell path."""
+    runtime = Path(argv[0]) if len(argv) == 1 else None
+    if runtime is not None and runtime.is_absolute() and runtime.is_dir():
+        ensure_absent_resident(runtime)
+    return 0
+
+
 def _load_runtime_file(path: Path, name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
