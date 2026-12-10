@@ -438,6 +438,18 @@ def _copy_published_apps(
         shutil.copytree(emitted, apps_root / app, symlinks=False)
 
 
+def _selector_confirms_unpublished(target: Path, generation_rel: str) -> bool:
+    """True only when on-disk selector state proves ``generation_rel`` is NOT live."""
+    manifest_path = target / _MANIFEST_NAME
+    if not os.path.lexists(manifest_path):
+        return True
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("generation_dir") != generation_rel
+
+
 def _discard_staging(staged: Path, *, error: BaseException | None) -> None:
     if not os.path.lexists(staged):
         return
@@ -675,17 +687,36 @@ def promote_local(
             if temp_manifest is not None:
                 temp_manifest.unlink(missing_ok=True)
             _discard_staging(staged, error=failure)
-            if not published and generation_path is not None and os.path.lexists(generation_path):
-                shutil.rmtree(generation_path, ignore_errors=True)
-            if not published and created_generations and os.path.lexists(target / _GENERATIONS_DIR):
-                try:
-                    (target / _GENERATIONS_DIR).rmdir()
-                except OSError:
-                    pass
-            if not published and created_owner_marker and os.path.lexists(target / _OWNER_MARKER_NAME):
-                (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
-            if not published and created_target and os.path.lexists(target):
-                shutil.rmtree(target, ignore_errors=True)
+            if not published:
+                definitely_unpublished = _selector_confirms_unpublished(target, generation_rel)
+                if (
+                    definitely_unpublished
+                    and generation_path is not None
+                    and os.path.lexists(generation_path)
+                ):
+                    shutil.rmtree(generation_path, ignore_errors=True)
+                if (
+                    definitely_unpublished
+                    and created_generations
+                    and os.path.lexists(target / _GENERATIONS_DIR)
+                ):
+                    try:
+                        (target / _GENERATIONS_DIR).rmdir()
+                    except OSError:
+                        pass
+                if (
+                    definitely_unpublished
+                    and created_owner_marker
+                    and os.path.lexists(target / _OWNER_MARKER_NAME)
+                ):
+                    (target / _OWNER_MARKER_NAME).unlink(missing_ok=True)
+                if (
+                    definitely_unpublished
+                    and created_target
+                    and not os.path.lexists(target / _MANIFEST_NAME)
+                    and os.path.lexists(target)
+                ):
+                    shutil.rmtree(target, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -394,7 +394,7 @@ def replace_selector(source: Path, destination: Path) -> None:
 
 
 def write_selector_temp(output: Path, manifest: dict[str, Any]) -> Path:
-    temp_path = output / f".{MANIFEST_NAME}.{uuid.uuid4().hex[:12]}.tmp"
+    temp_path = output.parent / f".{output.name}.{MANIFEST_NAME}.{uuid.uuid4().hex[:12]}.tmp"
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(temp_path, flags, 0o600)

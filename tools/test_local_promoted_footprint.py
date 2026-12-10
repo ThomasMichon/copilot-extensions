@@ -502,10 +502,12 @@ def test_promote_local_recovers_after_abruptly_interrupted_first_build(
     repo, _main_commit, dev_commit = _make_repo(tmp_path)
     _install_fake_pipeline(monkeypatch)
 
-    # Interrupted first build left our ownership breadcrumb and generations/, with no manifest yet.
+    # Interrupted first build left our ownership breadcrumb, generations/, and a sibling temp selector.
     interrupted = tmp_path / "interrupted-first"
     (interrupted / "generations" / "abandoned-gen").mkdir(parents=True)
     producer_fs.write_owner_marker(interrupted)
+    stray_tmp = producer_fs.write_selector_temp(interrupted, {"schema": "interrupted"})
+    assert stray_tmp.parent == interrupted.parent
 
     recovered = producer.promote_local(repo, interrupted, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert recovered["action"] == "promoted"
@@ -517,6 +519,35 @@ def test_promote_local_recovers_after_abruptly_interrupted_first_build(
     (unowned / "generations").mkdir(parents=True)
     with pytest.raises(producer.LocalPromotionError, match="unrelated directory"):
         producer.promote_local(repo, unowned, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+
+
+def test_promote_local_retains_published_generation_if_interrupted_after_selector_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev1 = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    real_replace = producer_fs.replace_selector
+
+    def replace_then_interrupt(source: Path, destination: Path) -> None:
+        real_replace(source, destination)
+        raise KeyboardInterrupt("delivered right after selector rename")
+
+    monkeypatch.setattr(producer, "_replace_selector", replace_then_interrupt)
+
+    # Case 1: Newly created output must NOT be deleted after selector rename already took effect.
+    fresh_output = tmp_path / "fresh-interrupted"
+    with pytest.raises(KeyboardInterrupt):
+        producer.promote_local(repo, fresh_output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    validated_fresh = promoted_footprint.validate_promoted_directory(fresh_output)
+    assert validated_fresh["manifest"]["source_commit"] == dev1
+
+    # Case 2: Updating an existing output must NOT delete the newly live generation.
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 99\n")
+    dev2 = _commit(repo, "Second commit interrupted after selector rename")
+    with pytest.raises(KeyboardInterrupt):
+        producer.promote_local(repo, fresh_output, commit=dev2, apps=("demo-app",), uv="/fake/uv")
+    validated_updated = promoted_footprint.validate_promoted_directory(fresh_output)
+    assert validated_updated["manifest"]["source_commit"] == dev2
 
 
 def test_promote_local_retains_staging_on_owned_cleanup_error_and_protects_across_retries(
