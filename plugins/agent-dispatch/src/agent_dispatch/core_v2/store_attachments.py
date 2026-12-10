@@ -45,6 +45,61 @@ class _StoreAttachmentsMixin:
             ).fetchone()
             return int(row["cnt"]) if row is not None else 0
 
+    def yield_claimed_attempt(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        note: str,
+        retry_after: float,
+        preserve_pending: bool,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically requeue ONLY if ``task_id`` is still CLAIMED by ``worker`` on ``expected_attempt``."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        not_before = ts + max(0.0, float(retry_after))
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if (
+                    task is None
+                    or task.status is not TaskStatusV2.CLAIMED
+                    or task.owner != worker
+                    or task.attempt != expected_attempt
+                ):
+                    store._conn.execute("COMMIT")
+                    return False
+                if preserve_pending:
+                    store._conn.execute(
+                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                        "not_before = ?, updated_at = ? WHERE id = ?",
+                        (not_before, ts, task_id),
+                    )
+                else:
+                    store._conn.execute(
+                        "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                        "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "execution_key = NULL, updated_at = ? WHERE id = ?",
+                        (not_before, ts, task_id),
+                    )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=TaskStatusV2.CLAIMED.value,
+                    to_status=TaskStatusV2.QUEUED.value,
+                    worker=worker,
+                    note=note,
+                )
+                store._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def post_inbox(
         self,
         task_id: str,

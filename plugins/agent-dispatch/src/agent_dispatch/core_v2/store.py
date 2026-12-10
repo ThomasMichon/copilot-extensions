@@ -77,9 +77,16 @@ class TaskStoreV2(_StoreAttachmentsMixin):
     def __init__(self, db_path: Path | str) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        if sys.platform != "win32" and not self._db_path.exists():
-            fd = os.open(self._db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
+        if sys.platform != "win32":
+            if not self._db_path.exists():
+                fd = os.open(self._db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                os.close(fd)
+            else:
+                os.chmod(self._db_path, 0o600)
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{self._db_path}{suffix}")
+                if sidecar.exists():
+                    os.chmod(sidecar, 0o600)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             str(self._db_path),
@@ -96,8 +103,14 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 str(r["name"]) for r in self._conn.execute("PRAGMA table_info(task_attachments)")
             }
             self._attachments_has_legacy_session_id = "session_id" in att_cols
-        if sys.platform != "win32" and self._db_path.exists():
-            os.chmod(self._db_path, 0o600)
+        if sys.platform != "win32":
+            for path_item in (
+                self._db_path,
+                Path(f"{self._db_path}-wal"),
+                Path(f"{self._db_path}-shm"),
+            ):
+                if path_item.exists():
+                    os.chmod(path_item, 0o600)
 
     def close(self) -> None:
         with self._lock:

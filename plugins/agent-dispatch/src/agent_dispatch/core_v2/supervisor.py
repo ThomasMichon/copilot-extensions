@@ -377,16 +377,16 @@ class SupervisorV2:
                 report.errors.append(f"dispatch:{claimed.id}:{exc}")
                 backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
                 preserve_key = launch_attempted or workspace_attempted
-                with contextlib.suppress(LeaseOwnershipError):
-                    self._store.yield_task(
-                        claimed.id,
-                        self._supervisor_id,
-                        note=f"dispatch_error:{type(exc).__name__}",
-                        retry_after=backoff,
-                        preserve_pending=preserve_key,
-                        now=ts,
-                    )
-                if preserve_key and consumes_new_slot:
+                yielded = self._store.yield_claimed_attempt(
+                    claimed.id,
+                    self._supervisor_id,
+                    expected_attempt=claimed.attempt,
+                    note=f"dispatch_error:{type(exc).__name__}",
+                    retry_after=backoff,
+                    preserve_pending=preserve_key,
+                    now=ts,
+                )
+                if yielded and preserve_key and consumes_new_slot:
                     active_count += 1
                 continue
 

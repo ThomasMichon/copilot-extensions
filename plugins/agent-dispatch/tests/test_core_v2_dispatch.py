@@ -1072,3 +1072,94 @@ def test_round5_reopen_attachment_backfill_execution_key_fence_sql_slots_and_wor
         assert store.list_workspace_key_cleanups(repo="org/repo", target="host-a") == []
     finally:
         store.close()
+
+
+def test_round6_upgraded_db_sidecar_permissions_and_conditional_failure_yield(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    # 1. Existing 0644 database + sidecars are restricted to 0600 before/after WAL init!
+    db_path = tmp_path / "upgraded-perms.db"
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, repo TEXT, status TEXT, prompt TEXT)")
+    raw.commit()
+    raw.close()
+    if sys.platform != "win32":
+        os.chmod(db_path, 0o644)
+        for suffix in ("-wal", "-shm"):
+            sc = Path(f"{db_path}{suffix}")
+            sc.write_bytes(b"")
+            os.chmod(sc, 0o644)
+
+    store = TaskStoreV2(db_path)
+    try:
+        store.create_task(repo="org/repo", prompt="secret prompt", now=1.0)
+        if sys.platform != "win32":
+            for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+                if p.exists():
+                    assert (p.stat().st_mode & 0o077) == 0
+
+        # 2a. Delayed launch failure after task conclusion does NOT abort the cycle or mutate status!
+        bridge = _FakeKeyedBridge()
+        ws = _FakeWorkspaceAuthority()
+        sup = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            workspaces=ws,
+            supervisor_id="sup-1",
+            repo="org/repo",
+            max_concurrent=4,
+            lease_seconds=30.0,
+        )
+        t_concl = store.create_task(repo="org/repo", prompt="conclude-mid-launch", now=10.0).task
+        t_follow = store.create_task(repo="org/repo", prompt="healthy-follow", now=11.0).task
+        orig_ensure = bridge.ensure_session
+
+        def conclude_then_fail(**kw: object) -> BridgeSessionRef:
+            if kw.get("task_id") == t_concl.id:
+                store.abandon_task(t_concl.id, note="cancelled-during-launch", now=10.5)
+                raise TimeoutError("launch failed after abandon")
+            return orig_ensure(**kw)  # type: ignore[arg-type]
+
+        bridge.ensure_session = conclude_then_fail  # type: ignore[method-assign]
+        r_concl = sup.run_cycle(now=10.0)
+        bridge.ensure_session = orig_ensure  # type: ignore[method-assign]
+        # Cycle did NOT crash; t_concl stayed ABANDONED and t_follow still dispatched!
+        assert store.get_task(t_concl.id).status is TaskStatusV2.ABANDONED  # type: ignore[union-attr]
+        assert t_follow.id in r_concl.dispatched
+
+        # 2b. Delayed failure after same-supervisor replacement attempt 2 leaves attempt 2 untouched!
+        t_repl = store.create_task(repo="org/repo", prompt="replace-mid-launch", now=20.0).task
+        replaced = False
+
+        def replace_then_fail(**kw: object) -> BridgeSessionRef:
+            nonlocal replaced
+            if kw.get("task_id") == t_repl.id and not replaced:
+                replaced = True
+                # Simulate attempt 1 expiring and same supervisor starting attempt 2!
+                store.yield_task(t_repl.id, "sup-1", preserve_pending=False, now=20.5)
+                c2 = store.claim_next("sup-1", repo="org/repo", now=20.6)
+                assert c2 is not None and c2.attempt == 2
+                store.bind_attachment_and_start(
+                    t_repl.id,
+                    "sup-1",
+                    expected_attempt=2,
+                    bridge_session_id="bridge-attempt-2",
+                    worktree_id="wt-attempt-2",
+                    now=20.7,
+                )
+                raise TimeoutError("attempt 1 timed out after attempt 2 started")
+            return orig_ensure(**kw)  # type: ignore[arg-type]
+
+        bridge.ensure_session = replace_then_fail  # type: ignore[method-assign]
+        sup.run_cycle(now=20.0)
+        bridge.ensure_session = orig_ensure  # type: ignore[method-assign]
+        t_repl_now = store.get_task(t_repl.id)
+        assert t_repl_now is not None
+        assert t_repl_now.status is TaskStatusV2.STARTED
+        assert t_repl_now.attempt == 2
+        att = store.active_attachment(t_repl.id)
+        assert att is not None and att.bridge_session_id == "bridge-attempt-2"
+    finally:
+        store.close()
