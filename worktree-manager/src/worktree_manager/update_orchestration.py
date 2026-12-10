@@ -171,6 +171,13 @@ def run_update_steps(
         if getattr(error, "install_hint", False):
             run.say("Run `worktree-manager setup --apply` to install the engine first.")
         return 1
+    if rc == 0:
+        from pathlib import Path
+
+        from . import application_footprints, footprint_migration_shims
+
+        if application_footprints.install_footprint() == "new":
+            footprint_migration_shims.install(Path.home())
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4
     return rc

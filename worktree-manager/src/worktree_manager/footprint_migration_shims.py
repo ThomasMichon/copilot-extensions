@@ -1,0 +1,458 @@
+"""Gated, reversible compatibility shims in legacy-footprint locations.
+
+When ``install-footprint`` is ``new``, sessions and hooks started before the
+switch may still invoke legacy entry points (``~/.local/bin/<cmd>.*``,
+``~/.<app>/versions/<v>/<cmd>.*``, ``~/.<app>/bin/<cmd>*``, or
+``~/.agent-worktrees/bin/resolve-runtime.*``) or carry inherited legacy
+``<APP>_ROOT`` / ``WORKTREE_MANAGER_ENGINE_ARGV`` environment pins.
+
+Installing shims is gated on ``selector == "new"`` (never overwriting a live
+legacy runtime) and supports an explicit opt-out (``--no-legacy-shims`` or
+``COPILOT_FOOTPRINT_LEGACY_SHIMS=0``). Every overwritten file's original bytes
+and mode are backed up under ``footprint-migration/legacy-shims-backups/`` and
+indexed in ``footprint-migration/legacy-shims.json`` so re-application is
+idempotent and ``--rollback`` restores the legacy footprint byte-for-byte.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from . import application_footprints as footprints
+from . import footprint_follow as follow
+from . import footprint_migration_copy as copying
+from . import footprint_migration_state as states
+
+SHIM_MARKER = "copilot-extensions-legacy-shim: 1"
+OPT_OUT_ENV = "COPILOT_FOOTPRINT_LEGACY_SHIMS"
+_FALSY = frozenset({"0", "false", "no", "off"})
+_APP_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_VERSION_REF_RE = re.compile(r"versions[/\\]([0-9A-Za-z][0-9A-Za-z._+-]*)")
+
+
+def ledger_path(home: Path) -> Path:
+    return states.journal_root(home) / "legacy-shims.json"
+
+
+def backup_dir(home: Path) -> Path:
+    return states.journal_root(home) / "legacy-shims-backups"
+
+
+def shims_enabled(enabled: bool | None = None) -> bool:
+    """Resolve whether legacy forwarding shims should be installed."""
+    if enabled is not None:
+        return enabled
+    raw = os.environ.get(OPT_OUT_ENV, "").strip().lower()
+    return raw not in _FALSY
+
+
+def is_shim_bytes(data: bytes) -> bool:
+    return SHIM_MARKER.encode("utf-8") in data[:512]
+
+
+def _root_env_names(app: str) -> tuple[str, ...]:
+    prefix = app.upper().replace("-", "_")
+    return (f"{prefix}_ROOT", f"{prefix}_HOME", f"{prefix}_INSTALL_DIR")
+
+
+def _ps1_launcher_shim(app: str, cmd: str) -> str:
+    envs = ", ".join(f"'{name}'" for name in _root_env_names(app))
+    return (
+        f"# {SHIM_MARKER}\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
+        f"$newRoot = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') '{app}'\n"
+        f"$legacyRoot = Join-Path $profileRoot '.{app}'\n"
+        "$legacyNorm = $legacyRoot.TrimEnd('\\', '/').Replace('/', '\\')\n"
+        f"foreach ($envName in @({envs})) {{\n"
+        "    $pin = [Environment]::GetEnvironmentVariable($envName)\n"
+        "    if ($pin) {\n"
+        "        $pinNorm = $pin.TrimEnd('\\', '/').Replace('/', '\\')\n"
+        "        if ($pinNorm.Equals($legacyNorm, [StringComparison]::OrdinalIgnoreCase) -or\n"
+        "            $pinNorm.StartsWith($legacyNorm + '\\', [StringComparison]::OrdinalIgnoreCase)) {\n"
+        "            [Environment]::SetEnvironmentVariable($envName, $newRoot)\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "$engineArgv = [Environment]::GetEnvironmentVariable('WORKTREE_MANAGER_ENGINE_ARGV')\n"
+        "if ($engineArgv -and ($engineArgv -imatch '(^|[\\\\/\"'' ])\\.agent-worktrees([\\\\/]|$)')) {\n"
+        "    [Environment]::SetEnvironmentVariable('WORKTREE_MANAGER_ENGINE_ARGV', $null)\n"
+        "}\n"
+        "$verFile = Join-Path $newRoot 'current-version'\n"
+        "if (-not (Test-Path -LiteralPath $verFile -PathType Leaf)) {\n"
+        f"    throw \"Selected application '{app}' has no current-version at $verFile\"\n"
+        "}\n"
+        "$ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
+        f"$target = Join-Path (Join-Path (Join-Path $newRoot 'versions') $ver) '{cmd}.ps1'\n"
+        "if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {\n"
+        "    throw \"Selected application launcher not found: $target\"\n"
+        "}\n"
+        "& $target @args\n"
+        "exit $LASTEXITCODE\n"
+    )
+
+
+def _sh_launcher_shim(app: str, cmd: str) -> str:
+    remap_lines = "\n".join(
+        f'case "${{{name}:-}}" in\n'
+        f'    "$legacy_root"|"$legacy_root"/*) export {name}="$new_root" ;;\n'
+        "esac"
+        for name in _root_env_names(app)
+    )
+    return (
+        "#!/bin/sh\n"
+        f"# {SHIM_MARKER}\n"
+        "set -eu\n"
+        'profile="${HOME:-${USERPROFILE:-}}"\n'
+        f'new_root="$profile/.copilot-extensions/apps/{app}"\n'
+        f'legacy_root="$profile/.{app}"\n'
+        f"{remap_lines}\n"
+        'case "${WORKTREE_MANAGER_ENGINE_ARGV:-}" in\n'
+        '    *".agent-worktrees"*) unset WORKTREE_MANAGER_ENGINE_ARGV ;;\n'
+        "esac\n"
+        'ver="$(tr -d \' \\t\\r\\n\' < "$new_root/current-version")"\n'
+        f'exec "$new_root/versions/$ver/{cmd}.sh" "$@"\n'
+    )
+
+
+def _cmd_launcher_shim(app: str, cmd: str) -> str:
+    root_env = _root_env_names(app)[0]
+    return (
+        "@echo off\r\n"
+        f"REM {SHIM_MARKER}\r\n"
+        "setlocal DisableDelayedExpansion\r\n"
+        f'set "CE_NEW_ROOT=%USERPROFILE%\\.copilot-extensions\\apps\\{app}"\r\n'
+        f'set "CE_LEGACY_ROOT=%USERPROFILE%\\.{app}"\r\n'
+        f"if defined {root_env} (\r\n"
+        f'    set "CE_PIN=%{root_env}:/=\\%"\r\n'
+        f'    if /I "%CE_PIN%"=="%CE_LEGACY_ROOT%" set "{root_env}=%CE_NEW_ROOT%"\r\n'
+        ")\r\n"
+        "if defined WORKTREE_MANAGER_ENGINE_ARGV (\r\n"
+        '    echo "%WORKTREE_MANAGER_ENGINE_ARGV%" | findstr /I "\\.agent-worktrees" >nul'
+        ' && set "WORKTREE_MANAGER_ENGINE_ARGV="\r\n'
+        ")\r\n"
+        'set /p CE_VER=<"%CE_NEW_ROOT%\\current-version"\r\n'
+        f'call "%CE_NEW_ROOT%\\versions\\%CE_VER%\\{cmd}.cmd" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n"
+    )
+
+
+def _resolve_runtime_ps1_shim() -> str:
+    return (
+        f"# {SHIM_MARKER}\n"
+        f"# {follow.MARKER}\n"
+        "param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal')\n"
+        "$AgentRtPy = $null\n"
+        "$_rtRoot = $env:AGENT_RT_ROOT\n"
+        "if ($_rtRoot) {\n"
+        "    $profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
+        "    $leaf = (Split-Path -Leaf $_rtRoot).TrimStart('.')\n"
+        "    $candidate = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') $leaf\n"
+        "    $verFile = Join-Path $candidate 'current-version'\n"
+        "    if (Test-Path -LiteralPath $verFile -PathType Leaf) {\n"
+        "        $ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
+        "        $slot = Join-Path (Join-Path $candidate 'versions') $ver\n"
+        "        foreach ($rel in @('.venv\\Scripts\\python.exe', '.venv\\bin\\python')) {\n"
+        "            $py = Join-Path $slot $rel\n"
+        "            if (Test-Path -LiteralPath $py -PathType Leaf) {\n"
+        "                $env:AGENT_RT_ROOT = $candidate\n"
+        "                $AgentRtPy = $py\n"
+        "                break\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def _resolve_runtime_sh_shim() -> str:
+    return (
+        "# shellcheck shell=sh\n"
+        f"# {SHIM_MARKER}\n"
+        f"# {follow.MARKER}\n"
+        'AGENT_RT_PY=""\n'
+        '_rt_root="${AGENT_RT_ROOT:-}"\n'
+        'if [ -n "$_rt_root" ]; then\n'
+        '    _rt_profile="${HOME:-${USERPROFILE:-}}"\n'
+        '    _rt_leaf="${_rt_root##*/}"\n'
+        '    _rt_leaf="${_rt_leaf#.}"\n'
+        '    _rt_app="$_rt_profile/.copilot-extensions/apps/$_rt_leaf"\n'
+        '    if [ -f "$_rt_app/current-version" ]; then\n'
+        '        _rt_ver="$(tr -d \' \\t\\r\\n\' < "$_rt_app/current-version")"\n'
+        '        _rt_slot="$_rt_app/versions/$_rt_ver"\n'
+        '        if [ -x "$_rt_slot/.venv/bin/python" ]; then\n'
+        '            AGENT_RT_ROOT="$_rt_app"\n'
+        '            export AGENT_RT_ROOT\n'
+        '            AGENT_RT_PY="$_rt_slot/.venv/bin/python"\n'
+        '        elif [ -f "$_rt_slot/.venv/Scripts/python.exe" ]; then\n'
+        '            AGENT_RT_ROOT="$_rt_app"\n'
+        '            export AGENT_RT_ROOT\n'
+        '            AGENT_RT_PY="$_rt_slot/.venv/Scripts/python.exe"\n'
+        "        fi\n"
+        "    fi\n"
+        "fi\n"
+    )
+
+
+def _resolve_runtime_cmd_shim() -> str:
+    return (
+        "@echo off\r\n"
+        f"REM {SHIM_MARKER}\r\n"
+        'set "AGENT_RT_PY="\r\n'
+        "if not defined AGENT_RT_ROOT exit /b 0\r\n"
+        'for %%I in ("%AGENT_RT_ROOT%") do set "_CE_LEAF=%%~nxI"\r\n'
+        'if "%_CE_LEAF:~0,1%"=="." set "_CE_LEAF=%_CE_LEAF:~1%"\r\n'
+        'set "_CE_APP=%USERPROFILE%\\.copilot-extensions\\apps\\%_CE_LEAF%"\r\n'
+        'if not exist "%_CE_APP%\\current-version" exit /b 0\r\n'
+        'set /p _CE_VER=<"%_CE_APP%\\current-version"\r\n'
+        'set "_CE_PY=%_CE_APP%\\versions\\%_CE_VER%\\.venv\\Scripts\\python.exe"\r\n'
+        'if exist "%_CE_PY%" (\r\n'
+        '    set "AGENT_RT_ROOT=%_CE_APP%"\r\n'
+        '    set "AGENT_RT_PY=%_CE_PY%"\r\n'
+        ")\r\n"
+    )
+
+
+def _installed_apps(home: Path) -> list[tuple[str, str]]:
+    apps_root = states.suite_root(home) / "apps"
+    if not apps_root.is_dir():
+        return []
+    found: list[tuple[str, str]] = []
+    for entry in sorted(apps_root.iterdir()):
+        if not entry.is_dir() or not _APP_NAME_RE.fullmatch(entry.name):
+            continue
+        current = entry / "current-version"
+        if not current.is_file():
+            continue
+        version = current.read_text(encoding="utf-8", errors="replace").strip()
+        if version:
+            found.append((entry.name, version))
+    return found
+
+
+def _discovered_versions(home: Path, app: str, new_version: str) -> list[str]:
+    versions: set[str] = {new_version}
+    legacy_root = home / f".{app}"
+    legacy_current = legacy_root / "current-version"
+    if legacy_current.is_file():
+        val = legacy_current.read_text(encoding="utf-8", errors="replace").strip()
+        if val:
+            versions.add(val)
+    versions_dir = legacy_root / "versions"
+    if versions_dir.is_dir():
+        for child in versions_dir.iterdir():
+            if child.is_dir():
+                versions.add(child.name)
+    local_bin = home / ".local" / "bin"
+    for suffix in ("", ".ps1", ".cmd", ".sh"):
+        door = local_bin / f"{app}{suffix}"
+        if door.is_file() and not door.is_symlink():
+            text = door.read_text(encoding="utf-8", errors="replace")
+            for match in _VERSION_REF_RE.finditer(text):
+                versions.add(match.group(1))
+    return sorted(versions)
+
+
+_FENCE_MARKERS = ("AW_FENCED", "AwFenced", "%~dp0agent-worktrees.ps1", follow.MARKER)
+
+
+def _is_stale_legacy_door(path: Path, app: str) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if SHIM_MARKER in text:
+        return True
+    if app == "agent-worktrees" and any(marker in text for marker in _FENCE_MARKERS):
+        return False
+    if f".copilot-extensions/apps/{app}" in text or f".copilot-extensions\\apps\\{app}" in text:
+        return False
+    return f".{app}" in text
+
+
+def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
+    """Return ``(path, content_bytes, executable)`` for all shims to install."""
+    targets: list[tuple[Path, bytes, bool]] = []
+    apps = _installed_apps(home)
+    app_names = {name for name, _ in apps}
+    if "agent-worktrees" in app_names:
+        aw_bin = home / ".agent-worktrees" / "bin"
+        for name, content, executable in (
+            ("resolve-runtime.ps1", _resolve_runtime_ps1_shim().encode("utf-8"), False),
+            ("resolve-runtime.sh", _resolve_runtime_sh_shim().encode("utf-8"), True),
+            ("resolve-runtime.cmd", _resolve_runtime_cmd_shim().encode("utf-8"), False),
+        ):
+            dest = aw_bin / name
+            if dest.is_file() and not dest.is_symlink():
+                existing = dest.read_bytes()
+                if follow.MARKER.encode("utf-8") in existing and not is_shim_bytes(existing):
+                    continue
+            targets.append((dest, content, executable))
+    local_bin = home / ".local" / "bin"
+    for app, new_version in apps:
+        ps1 = _ps1_launcher_shim(app, app).encode("utf-8")
+        sh = _sh_launcher_shim(app, app).encode("utf-8")
+        cmd = _cmd_launcher_shim(app, app).encode("utf-8")
+        legacy_root = home / f".{app}"
+        for version in _discovered_versions(home, app, new_version):
+            slot = legacy_root / "versions" / version
+            targets.extend([
+                (slot / f"{app}.ps1", ps1, False),
+                (slot / f"{app}.cmd", cmd, False),
+                (slot / f"{app}.sh", sh, True),
+            ])
+            if (slot / "bin").is_dir() or os.name != "nt":
+                targets.append((slot / "bin" / app, sh, True))
+        if (legacy_root / "bin").is_dir():
+            targets.extend([
+                (legacy_root / "bin" / f"{app}.ps1", ps1, False),
+                (legacy_root / "bin" / f"{app}.cmd", cmd, False),
+                (legacy_root / "bin" / f"{app}.sh", sh, True),
+                (legacy_root / "bin" / app, sh, True),
+            ])
+        for suffix, content, executable in (
+            (".ps1", ps1, False),
+            (".cmd", cmd, False),
+            (".sh", sh, True),
+            ("", sh, True),
+        ):
+            door = local_bin / f"{app}{suffix}"
+            if _is_stale_legacy_door(door, app):
+                targets.append((door, content, executable))
+    return targets
+
+
+def _load_ledger(home: Path) -> dict[str, dict[str, Any]]:
+    path = ledger_path(home)
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = data.get("entries", []) if isinstance(data, dict) else []
+    return {entry["path"]: entry for entry in entries if isinstance(entry, dict) and "path" in entry}
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _save_ledger(home: Path, entries: dict[str, dict[str, Any]]) -> None:
+    path = ledger_path(home)
+    payload = copying.json_bytes({
+        "schema": "copilot-extensions.footprint-legacy-shims",
+        "version": 1,
+        "entries": [entries[key] for key in sorted(entries)],
+    })
+    _atomic_write(path, payload)
+
+
+def _ensure_parent_dirs(path: Path) -> list[str]:
+    created: list[str] = []
+    missing: list[Path] = []
+    cur = path.parent
+    while not cur.exists():
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for directory in reversed(missing):
+        directory.mkdir(exist_ok=True)
+        created.append(str(directory))
+    return created
+
+
+def install(home: Path, *, enabled: bool | None = None) -> dict[str, Any]:
+    """Install legacy-footprint forwarding shims when selector == ``new``."""
+    if not shims_enabled(enabled):
+        return {"status": "skipped", "reason": "disabled", "installed": 0}
+    if footprints.install_footprint(home) != "new":
+        return {"status": "skipped", "reason": "selector-not-new", "installed": 0}
+    entries = _load_ledger(home)
+    backups = backup_dir(home)
+    backups.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for target, content, executable in _collect_targets(home):
+        key = str(target)
+        if target.is_symlink() or target.is_dir():
+            continue
+        if key not in entries:
+            if target.is_file():
+                original = target.read_bytes()
+                if is_shim_bytes(original):
+                    entries[key] = {"path": key, "existed": False, "createdDirs": []}
+                else:
+                    digest = hashlib.sha256(original).hexdigest()
+                    backup_file = backups / f"{digest}.bin"
+                    if not backup_file.exists():
+                        _atomic_write(backup_file, original)
+                    entries[key] = {
+                        "path": key,
+                        "existed": True,
+                        "backup": str(backup_file),
+                        "sha256": digest,
+                        "mode": target.stat().st_mode,
+                        "createdDirs": [],
+                    }
+            else:
+                created_dirs = _ensure_parent_dirs(target)
+                entries[key] = {"path": key, "existed": False, "createdDirs": created_dirs}
+        else:
+            _ensure_parent_dirs(target)
+        _atomic_write(target, content)
+        if executable and os.name != "nt":
+            target.chmod(0o755)
+        written += 1
+    _save_ledger(home, entries)
+    return {"status": "installed", "installed": written, "tracked": len(entries)}
+
+
+def remove(home: Path) -> dict[str, Any]:
+    """Remove installed shims and restore pre-shim legacy files byte-for-byte."""
+    entries = _load_ledger(home)
+    if not entries:
+        return {"status": "noop", "restored": 0, "removed": 0}
+    restored = removed = skipped = 0
+    for entry in reversed(list(entries.values())):
+        target = Path(entry["path"])
+        if target.is_file() and not target.is_symlink() and not is_shim_bytes(target.read_bytes()):
+            skipped += 1
+            continue
+        if entry.get("existed"):
+            backup = Path(entry["backup"])
+            if backup.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(target, backup.read_bytes())
+                if os.name != "nt" and isinstance(entry.get("mode"), int):
+                    target.chmod(entry["mode"] & 0o777)
+                restored += 1
+        else:
+            if target.exists() and not target.is_dir():
+                target.unlink()
+                removed += 1
+            for directory_str in reversed(entry.get("createdDirs", ())):
+                directory = Path(directory_str)
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+    lpath = ledger_path(home)
+    if lpath.is_file():
+        lpath.unlink()
+    bdir = backup_dir(home)
+    if bdir.is_dir():
+        for child in bdir.iterdir():
+            try:
+                child.unlink()
+            except OSError:
+                pass
+        try:
+            bdir.rmdir()
+        except OSError:
+            pass
+    return {"status": "removed", "restored": restored, "removed": removed, "skipped": skipped}

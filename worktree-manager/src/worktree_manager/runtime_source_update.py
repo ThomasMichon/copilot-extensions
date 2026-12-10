@@ -6,14 +6,15 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from collections.abc import Iterator
 from pathlib import Path
 
+from . import application_footprints
 from . import engine_client as ec
 from .runtime_source import ResolvedSource, acquire
-from .runtime_source_config import configured_source
+from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import prepare_applications, preparer as _preparer
 from .self_install import default_root
 
@@ -27,14 +28,31 @@ class PreparedSuite:
     engine_command: list[str] | None = None
 
 
+def _effective_selection(selection: RuntimeSource) -> RuntimeSource | None:
+    """Resolve the source selection for suite updates.
+
+    On the legacy footprint, ``marketplace`` delegates directly to the legacy
+    installers. On the ``new`` application footprint, ``marketplace`` must still
+    prepare application snapshots from the configured repository/ref so
+    ``agent-worktrees update`` reconciles ``apps/<app>`` rather than falling
+    back to legacy ``~/.<app>`` roots and overwriting new-footprint doors.
+    """
+    if selection.channel != "marketplace":
+        return selection
+    if application_footprints.install_footprint() != "new":
+        return None
+    from . import runtime_application_update, source_config
+
+    return runtime_application_update._selection(
+        source_config.resolved_repo(), source_config.resolved_ref(),
+    )
+
+
 @contextmanager
 def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
     """Hold one service-source choice through engine repair and suite execution."""
-    selection = configured_source()
-    if (
-        arguments[:1] != ["--repair-engine"] or len(arguments) < 2
-        or selection.channel == "marketplace"
-    ):
+    selection = _effective_selection(configured_source())
+    if arguments[:1] != ["--repair-engine"] or len(arguments) < 2 or selection is None:
         yield None
         return
     _source_options(arguments[2:])
@@ -127,9 +145,10 @@ def prepare_suite(
 ) -> PreparedSuite:
     """Default to marketplace; otherwise qualify and pin before either update stage."""
     selection = configured_source()
-    if runtime_source is not None and runtime_source.selection != selection:
+    effective = _effective_selection(selection)
+    if runtime_source is not None and runtime_source.selection != (effective or selection):
         raise ValueError("Runtime source policy changed after engine repair selection")
-    if selection.channel == "marketplace":
+    if effective is None:
         return PreparedSuite(arguments)
     command = ec.engine_base_command() if environment is None else ec.installed_engine_command(environment)
     if command is None:
@@ -153,7 +172,7 @@ def prepare_suite(
     output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
     deadline = time.monotonic() + 600
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
-        selection, environment=environment, deadline=deadline,
+        effective, environment=environment, deadline=deadline,
     )) as resolved:
         snapshots = prepare_applications(
             tool, resolved, tuple(names), output, deadline=deadline,

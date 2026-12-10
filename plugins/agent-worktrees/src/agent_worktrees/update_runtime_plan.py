@@ -364,6 +364,10 @@ def plan_registered(
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
+    if reconcile.install_footprint() == "new" and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None:
+        return dataclasses.replace(
+            step, status="SKIPPED (application footprint; run worktree-manager update)",
+        )
     context = environment.get("COPILOT_EXTENSIONS_CONTEXT")
     if context is not None:
         if force:
@@ -470,6 +474,10 @@ def plan_module(
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
+    if reconcile.install_footprint() == "new" and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None:
+        return dataclasses.replace(
+            step, status="SKIPPED (application footprint; run worktree-manager update)",
+        )
     # Modules historically use install/update even in a selected cell. Never
     # replace that contract with the registered-runtime init/cell-provision path.
     prefix = _shell_prefix(
@@ -620,6 +628,10 @@ def plan_engine(
         raise ValueError("Unsupported native engine installation action")
     if source is not None and source.application is not None:
         return _application_step(step, force=force or action == "repair")
+    if reconcile.install_footprint() == "new" and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None:
+        return dataclasses.replace(
+            step, status="SKIPPED (application footprint; run worktree-manager update)",
+        )
     prefix = _shell_prefix(
         plugin_dir, platform_name,
         prepared=source is not None and source.install_source is not None,

@@ -1242,6 +1242,15 @@ Known gaps _(agent-recommended)_:
   (agent-mcp, agent-machines, agent-index, agent-logger), and an app-footprint
   owner accepts a legacy session's delivered configuration context from the
   same installation cell _(agent-recommended; #15957)_. _(In review.)_
+- [ ] Legacy-footprint forwarding shims and E9 (`#15989`): gated, idempotent,
+  reversible shims in legacy entry points (`~/.<app>/versions/<v>/`,
+  `~/.agent-worktrees/bin/resolve-runtime.*`, stale `~/.local/bin` doors)
+  installed on forward switch and refreshed by `worktree-manager update` while
+  `install-footprint == "new"` (opt-out via `--no-legacy-shims` /
+  `COPILOT_FOOTPRINT_LEGACY_SHIMS=0`, byte-identical rollback removal), and
+  `worktree-manager update` / `agent-worktrees` `runtime_reconcile` keep
+  reconciling `apps/<app>` instead of legacy roots when `selector == "new"`.
+  _(In review.)_
 - [ ] Follow-ups: other applications' resolvers and the remaining legacy
   hook entry points follow; inherited peer pins map; a launch-attempt sweep
   reconciles late writes after a pre-migration session exits.

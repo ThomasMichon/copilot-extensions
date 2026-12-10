@@ -1,0 +1,69 @@
+"""E9 regression tests: selector=new reconciles apps/<app>, never legacy roots."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from agent_worktrees import reconcile, update_runtime_plan
+
+
+def _set_selector(home: Path, value: str) -> None:
+    path = home / ".copilot-extensions" / "install-footprint"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value + "\n", encoding="utf-8")
+
+
+def _fake_plugin(tmp_path: Path, name: str, version: str = "0.5.0") -> Path:
+    pdir = tmp_path / "plugins" / name
+    (pdir / "scripts").mkdir(parents=True)
+    (pdir / "plugin.json").write_text(
+        f'{{"name": "{name}", "version": "{version}", "runtimeScope": "universal"}}\n',
+        encoding="utf-8",
+    )
+    (pdir / "scripts" / "install.ps1").write_text("# legacy installer\n", encoding="utf-8")
+    (pdir / "scripts" / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    return pdir
+
+
+def test_resolve_runtime_installation_returns_application_root_on_new_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    _set_selector(tmp_path, "new")
+    pdir = _fake_plugin(tmp_path, "agent-ssh")
+
+    resolution = reconcile.resolve_runtime_installation("agent-ssh", pdir, home=tmp_path)
+
+    assert resolution.actual_mode == "application"
+    assert resolution.desired_mode == "application"
+    assert resolution.status == "ready"
+    assert resolution.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-ssh"
+
+
+def test_plan_module_and_engine_skip_legacy_installer_when_selector_new_without_app_packet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    ssh_dir = _fake_plugin(tmp_path, "agent-ssh")
+    aw_dir = _fake_plugin(tmp_path, "agent-worktrees")
+
+    mod_step = update_runtime_plan.plan_module(
+        "agent-ssh", ssh_dir, "windows", force=True, source=None,
+    )
+    assert mod_step.argv == ()
+    assert mod_step.status == "SKIPPED (application footprint; run worktree-manager update)"
+    assert mod_step.blocked is False
+    assert mod_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-ssh"
+
+    eng_step = update_runtime_plan.plan_engine(
+        aw_dir, "windows", force=True, source=None,
+    )
+    assert eng_step.argv == ()
+    assert eng_step.status == "SKIPPED (application footprint; run worktree-manager update)"
+    assert eng_step.blocked is False
+    assert eng_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"

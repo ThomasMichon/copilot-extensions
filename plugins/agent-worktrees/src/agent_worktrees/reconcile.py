@@ -45,8 +45,8 @@ re-invoke for a second pass (payload, then runtime).
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import platform
 import re
@@ -443,6 +443,18 @@ def installation_cell_eligibility(
 # --------------------------------------------------------------------------
 # Deployed runtime version (local, no network)
 # --------------------------------------------------------------------------
+
+def install_footprint(home: Path | None = None) -> str:
+    from .reconcile_application_footprint import install_footprint as _impl
+
+    return _impl(home or _home())
+
+
+def application_runtime_dir(name: str, home: Path | None = None) -> Path:
+    from .reconcile_application_footprint import application_runtime_dir as _impl
+
+    return _impl(name, home or _home())
+
 
 def runtime_dir(name: str, home: Path | None = None) -> Path:
     """Conventional runtime root for a plugin (``~/.<plugin-name>``)."""
@@ -1001,6 +1013,12 @@ def resolve_runtime_installation(
         if plugin_name.startswith("agent-")
         else None
     )
+    if explicit is None and install_footprint(home) == "new":
+        return RuntimeInstallationResolution(
+            runtime_root=application_runtime_dir(plugin_name, home), context=None,
+            actual_mode="application", desired_mode="application", status="ready",
+            reason="install-footprint-new",
+        )
     eligibility = installation_cell_eligibility(plugin_name, plugin_dir)
     if eligibility is False:
         if explicit is not None and explicit[1].startswith("agent-"):
