@@ -9,7 +9,7 @@
   all three of its roles.
 - **Scope:** branch (application intent; configuration detail lives in its child)
 - **Status:** Active
-- **Last revised:** 2026-11-30
+- **Last revised:** 2026-12-09
 - **Reality docs:** [`docs/install-contract.md`](../../docs/install-contract.md) ·
   [`docs/architecture.md`](../../docs/architecture.md)
 
@@ -160,10 +160,13 @@ and fix how it is wired.
   plugin selections contribute tools, services and applications to the same
   installation system. The [supplementary-installables vision](supplementary-installables/README.md)
   defines that extension boundary without another builder or lifecycle owner.
-- **Promotion-produced app footprints** - the
-  [application installation vision](application-footprints/README.md) defines
-  Manager-owned orchestration of copyable apps, local Dev/WIP preparation,
-  isolated staging and separately installed IPC dependencies.
+- **Source footprint vs. promoted footprint** - the
+  [application installation vision](application-footprints/README.md) separates
+  raw development trees (**source footprints**, never direct install-sources)
+  from promotion outputs (**promoted footprints**, the only valid
+  install-sources), defines Manager-owned orchestration of copyable apps,
+  local promoted-footprint folder overrides, isolated staging and separately
+  installed IPC dependencies.
 - **Presets** — a shareable configuration bundle a `<repo>-harness` plugin
   carries **as part of its own payload** (related-repo declarations, venue/
   CodeSpace product defaults, and more), so adopting the plugin preconfigures
@@ -353,12 +356,15 @@ needed; access failure is not permission to substitute another account or source
 An unfinished repository stage remains explicit without discarding a completed
 Manager installation or claiming full adoption.
 
-The upstream entry establishes Manager first from a trusted staged source and
-complete installation inputs, independently of Copilot, installed plugin
-payloads, an old runtime command or interactive shell initialization. Default
-selection follows live upstream Main; explicit locally promoted installation
-snapshots and admitted source checkouts/commits remain supported. Last-known-good
-Main ancestors retain their own release identity.
+The upstream entry establishes Manager first from a validated **promoted
+footprint** and complete installation inputs, independently of Copilot,
+installed plugin payloads, an old runtime command or interactive shell
+initialization. Default selection checks out live upstream `main` (pulling
+verified pre-built wheels from published releases); a machine-local override
+or explicit caller selection may redirect the install-source to a local
+promoted-footprint folder (consuming its locally-produced wheels instead of
+remote release assets). Raw source footprints are refused. Last-known-good
+`main` ancestors retain their own release identity.
 
 ### finite-installation-controller
 
@@ -698,44 +704,62 @@ runs, and it is never a second updater. See
 [plugin-services *one-authority-per-lifecycle-decision*](../plugin-services/README.md#one-authority-per-lifecycle-decision).
 
 ### independent-runtime-source-selection
-The installation flow can maintain its own source checkout independently of
-Copilot's installed plugin payloads, developer checkouts, and the app's own
-self-update source. A local opt-in selects current main, an explicitly stable
-or exact older release, a pinned development commit, or an explicitly frozen
-WIP-on-Dev snapshot. Main supplies promoted app footprints; development and WIP
-inputs run the same promotion flow locally, including vendoring and local
-version assignment, before installation. A run resolves that choice once and
-realizes the same immutable footprint throughout. Explicit local preparation
-does not relax clean merged-source policy for unattended Dev deployment or
-claim official release approval.
+The installation flow resolves a validated **promoted footprint** independently
+of Copilot's installed plugin payloads, developer checkouts, and the app's own
+self-update source. Promotion transforms a **source footprint** (such as a
+`dev` checkout or frozen WIP commit) into a **promoted footprint**; only a
+promoted footprint is a valid install-source.
 
-Source acquisition and materialization leave the source checkout unchanged.
-The selected runtime continues working when that checkout is unavailable.
-Source failures preserve the current healthy installation and name the
-blocked selection; they never substitute an ambient checkout or newer payload.
-Ordinary marketplace delivery of skills, instructions, hooks and extensions
-continues independently, including their non-deployment behavior.
+Without a machine-local override, bootstrap and update resolve a remote
+promoted ref (`main`, a `main` ancestor, or a branch carrying a promotion
+snapshot) and pull verified pre-built wheels from published releases. A
+machine-local override (uncommitted, per-machine) can instead redirect the
+install-source to a local folder holding a valid promoted footprint — whether
+a local checkout of a promoted ref or a directory periodically updated by the
+machine owner with local promotion snapshots from a `dev` checkout. When
+installing from a locally-promoted folder, bootstrap and update consume the
+wheels produced by local promotion rather than remote release assets.
+
+A run resolves its promoted footprint once and realizes the same immutable
+generation throughout. Local promotion leaves the source checkout unchanged,
+assigns distinguishable local versions without mutating tracked version files,
+and never claims official release approval. The selected runtime continues
+working when the source checkout or promoted folder is later unavailable.
+Source or validation failures preserve the current healthy installation and
+name the blocked selection; they never fall back to a raw source footprint,
+an ambient checkout or a newer payload. Ordinary marketplace delivery of
+skills, instructions, hooks and extensions continues independently, including
+their non-deployment behavior.
 
 ### repository-selected-suite-source
-An explicitly selected consuming repository can declare the suite source it
-intends to use: an immutable commit, symbolic Git selection or source-repository
-override. The trusted upstream bootstrap reads available local declarations
-before acquiring that suite, without executing the adopter's setup or requiring
-an installed application to interpret its intent. Requested and resolved
-identities remain distinguishable, with one immutable selection per operation.
+An explicitly selected consuming repository can declare the suite
+**promoted footprint** it intends to use: a refspec resolving to a promoted
+footprint (`main`, a `main` ancestor, or a branch carrying a promotion
+snapshot) with an optional remote source-repository override, or a registered
+repository name resolving to a local promoted-footprint folder. Committed
+repository declarations may never pin a raw source footprint (such as `dev`, a
+pull-request branch, or an unpromoted commit). The trusted upstream bootstrap
+reads available local declarations before acquiring that suite, without
+executing the adopter's setup or requiring an installed application to
+interpret its intent. Requested and resolved identities remain
+distinguishable, with one immutable selection per operation.
 
-An unavailable repository or absent selection can establish the canonical
-current-Main foundation first, explicitly reporting the unresolved choice.
-Invalid policy and failures of an admitted source remain failures. Later
-authorized update converges to the resolved intended source even when it is
-older, without relying on monotonically increasing package versions.
+A machine-local install-source override takes precedence over the repository's
+remote promoted ref on that machine, allowing a repository to stay pinned to
+`main` (or the default) while opted-in machines install from a local
+promoted-footprint folder. An unavailable repository or absent selection can
+establish the canonical current-`main` foundation first, explicitly reporting
+the unresolved choice. Invalid policy, raw source footprints and failures of
+an admitted source remain failures. Later authorized update converges to the
+resolved intended promoted footprint even when it is older, without relying on
+monotonically increasing package versions.
 
 The existing runtime, Manager self-source and Copilot content owners consume
 the selection only for their explicitly addressed domains. Reading policy,
 adopting a repository or opening a checkout alone neither retargets a shared
 installation nor rewrites independent source settings. Qualified retained-good
-history stays bound to its consuming repository and immutable source, never an
-untested moving alias or implicit rollback authority.
+history stays bound to its consuming repository and immutable promoted
+footprint, never an untested moving alias or implicit rollback authority.
 
 ### consented-background-maintenance
 Manager owns the optional background maintenance of an installation, including
@@ -1049,11 +1073,14 @@ claiming that all old code is retired or the new installation is ready.
 
 ### source-backed-maintenance
 An opted-in installation stays healthy and current through regular,
-observable maintenance at an explicitly selected bounded cadence. The
-selected maintenance owner checks its dedicated source, advances the chosen
-tracking ref when appropriate and invokes the same canonical installation
-flow used interactively. Exact pins remain pinned; unchanged source reuses
-verified immutable generations without rewriting them.
+observable maintenance at an explicitly selected bounded cadence. On a machine
+configured with a local promoted-footprint override, the machine owner's
+periodic promotion step updates its dedicated development checkout, runs local
+promotion to publish a fresh promoted footprint into the target local folder
+atomically, and invokes the normal update path — which consumes that local
+promoted footprint rather than remote `main`. Exact pins remain pinned;
+unchanged promoted inputs reuse verified immutable generations without
+rewriting them.
 
 The flow covers the adopter's installed services and tools, including the
 management tools needed to maintain them, without enabling unselected roles.
@@ -1260,6 +1287,10 @@ ownership and unsettled effects.
   installed runtimes expose and reach one another belongs to the plugin-services
   vision; how agents coordinate belongs to agent-fabric. This app **ensures those
   are set up** — it is not those systems.
+- **Never install directly from a raw source footprint.** Unpromoted
+  development checkouts (`dev`, pull-request branches, worktrees) are inputs to
+  promotion, never valid install-sources. Bootstrap, Manager update and
+  repository suite declarations accept only validated promoted footprints.
 - **It is not a repository configuration editor.** Versioned harness,
   knowledge-repository, and plugin-source settings are read-only in the
   Configurator. Machine-local overrides and explicit dispatched delta requests
@@ -1280,6 +1311,13 @@ ownership and unsettled effects.
   [`docs/architecture.md`](../../docs/architecture.md)
 
 ## Provenance
+
+- **2026-12-09** — Standardized **source footprint** (raw development tree,
+  never a valid install-source) versus **promoted footprint** (the only valid
+  install-source, produced by promotion). Restricted repository suite pins to
+  promoted-footprint refspecs or a registered-repository local folder, and
+  established the machine-local promoted-footprint folder override (consuming
+  local-promotion wheels instead of published GitHub Release wheels).
 
 - **2026-10-12** — Clarified that, on hosts that adopt the integrated
   coordination product, plugin updating and alignment is a client of that
