@@ -731,7 +731,8 @@ def create_pr(
         resume_source = pr_creation_state.publication_source(record, candidate, publish_remote, feature_branch, worktree_path, prcfg)
     except ValueError as exc:
         return {**base, "error": str(exc)}
-    if (_enc_err := _id_marker.preflight_create_encryption(record, new=new, branch=feature_branch, live_attribution=(prcfg.source_attribution if attribution is None else attribution), source_attribution_configured=prcfg.source_attribution_configured, target_pr=(None if new else candidate))):
+    _push_target = candidate if (head_branch == feature_branch or resume_source or not new) else None
+    if (_enc_err := _id_marker.preflight_create_encryption(record, new=new, branch=feature_branch, live_attribution=(prcfg.source_attribution if attribution is None else attribution), source_attribution_configured=prcfg.source_attribution_configured, target_pr=_push_target)):
         return {**base, "error": _enc_err}
     if head_branch == feature_branch or resume_source:
         return _push_existing_feature(

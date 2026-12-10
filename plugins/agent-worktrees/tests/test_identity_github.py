@@ -677,3 +677,64 @@ def test_create_pr_preflights_after_reconciling_remotely_merged_anonymous_pr(
     res = pr_ops.create_pr("wt-reconcile-1", conf, title="Replacement PR")
     assert res["success"] is False
     assert "Encrypted PR attribution is required" in str(res.get("error", ""))
+
+
+def test_create_pr_new_on_checked_out_live_feature_branch_preflights_reused_candidate(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """`create-pr --new --branch <live-feature>` when HEAD is already on `<live-feature>`
+    dispatches to `_push_existing_feature()` which reuses the live PR's frozen policy;
+    strict mode must preflight that reused candidate BEFORE pushing."""
+    from agent_worktrees import config as cfg, git_ops, pr_creation_state, pr_ops, pr_publish
+
+    monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
+    monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
+    monkeypatch.setattr(identity_marker, "load_identity_keys", lambda: ())
+
+    wt_dir = tmp_path / "wt-reuse-new-1"
+    wt_dir.mkdir()
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+
+    live_codename_pr = tracking.PRRecord(
+        repo="octo/demo", number=9, url="https://github.com/octo/demo/pull/9",
+        branch="pr/live-feature", state="open", provider="github",
+        attribution_mode="codename", attribution_explicit=True,
+    )
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-reuse-new-1", branch="worktree/wt-reuse-new-1", worktree_path=str(wt_dir),
+        repo="demo", machine="host-a", platform="linux",
+        started_at="2026-12-01T00:00:00", last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0, title="Reuse on new", status="active", completed_at=None,
+        codename="brisk-anvil", codename_source="built-in",
+        prs=[live_codename_pr],
+    )
+    tracking.save_record(rec, tdir / "wt-reuse-new-1.yaml")
+
+    # Live attribution is disabled, but the reused candidate has frozen codename mode
+    pr_cfg = cfg.PRConfig(
+        enabled=True, provider="github",
+        source_attribution=False, source_attribution_configured=False,
+    )
+    repo_cfg = cfg.RepoConfig(anchor=str(tmp_path), worktree_root=str(tmp_path), default_branch="main", pr=pr_cfg)
+    conf = cfg.Config(
+        srcroot=str(tmp_path), machine="host-a", platform="linux",
+        repo_name="demo", repos={"demo": repo_cfg},
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda: conf)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tdir)
+    monkeypatch.setattr(pr_ops, "_reconcile_active_pr", lambda *_a, **_k: {})
+    monkeypatch.setattr(git_ops, "is_clean", lambda **_k: True)
+    monkeypatch.setattr(git_ops, "has_remote", lambda *_a, **_k: False)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *_a, **_k: "octo/demo")
+    monkeypatch.setattr(git_ops, "_get_current_branch_safe", lambda *_a, **_k: "pr/live-feature")
+    monkeypatch.setattr(pr_publish, "update_remote", lambda *a, **k: ("origin", "", "", ""))
+    monkeypatch.setattr(pr_creation_state, "publication_source", lambda *a, **k: "")
+    monkeypatch.setattr(
+        pr_ops, "_push_existing_feature",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not push before preflight")),
+    )
+
+    res = pr_ops.create_pr("wt-reuse-new-1", conf, title="Reuse on new", new=True, branch="pr/live-feature")
+    assert res["success"] is False
+    assert "Encrypted PR attribution is required" in str(res.get("error", ""))
