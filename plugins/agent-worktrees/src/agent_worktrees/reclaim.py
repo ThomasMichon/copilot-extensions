@@ -234,21 +234,14 @@ def mux_ancestors_of(pid: int, table: dict[int, dict[str, Any]]) -> list[int]:
 # Resolution -- the authoritative pid<->session<->worktree binding
 # ---------------------------------------------------------------------------
 
-def _session_cwd(entry: Path) -> str:
+def _read_session_cwd(entry: Path) -> str:
     """Read a session dir's recorded working directory (``workspace.yaml``)."""
-    ws = entry / "workspace.yaml"
-    if not ws.exists():
-        return ""
-    try:
-        import yaml
-        with open(ws, encoding="utf-8") as f:
-            data = yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
-    except Exception:
-        return ""
-    if not isinstance(data, dict):
-        return ""
-    cwd = data.get("cwd", "")
-    return cwd if isinstance(cwd, str) else ""
+    from . import session_dir_cache
+
+    return session_dir_cache.read_session_cwd(entry)
+
+
+_session_cwd = _read_session_cwd
 
 
 def _lock_pids(entry: Path) -> list[int]:
