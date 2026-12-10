@@ -1,0 +1,9 @@
+{
+  "comment": "Add GiteaProvider.observe_branch and enable qualified-create and source-push capabilities for GitHub, Gitea, and Azure DevOps",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
