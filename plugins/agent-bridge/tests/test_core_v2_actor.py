@@ -1095,3 +1095,106 @@ def test_concurrent_pending_stop_retries_do_not_stop_replacement_host(tmp_path: 
         await engine2.shutdown()
 
     asyncio.run(_run())
+
+
+def test_shutdown_drains_blocked_pending_stop_recovery_before_closing_store(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.operations import OperationStore
+
+    async def _run() -> None:
+        db_path = tmp_path / "engine.db"
+        stop_entered = asyncio.Event()
+        stop_release = asyncio.Event()
+        reg = HostRegistration(
+            session_id="sess-shut-pstop",
+            launch_id="d" * 32,
+            remote_port=56000,
+            host_pid=4444,
+            host_start_ticks=888,
+            boot_id="11111111-1111-1111-1111-111111111111",
+        )
+        transport = _FakeVenueTransport(
+            registrations=[reg],
+            stop_entered=stop_entered,
+            stop_release=stop_release,
+        )
+
+        async def fake_attach(*_: Any) -> _FakeDriver:
+            return _FakeDriver()
+
+        with OperationStore(db_path) as store:
+            store.acquire(scope="session:sess-shut-pstop", dedup_key="stop-blocked", kind="stop", payload={})
+
+        engine = SessionEngine(
+            db_path,
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor = engine.register_session(
+            session_id="sess-shut-pstop",
+            transport=transport,
+            secret_hex=_SECRET_A,
+            launch_id=reg.launch_id,
+        )
+        stop_task = asyncio.create_task(actor.stop(dedup_key="stop-blocked"))
+        await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
+
+        # Shutdown cancels and drains the blocked pending-stop recovery cleanly before closing SQLite.
+        await engine.shutdown()
+        with pytest.raises(asyncio.CancelledError):
+            await stop_task
+        assert actor._pending_stop_tasks == set()
+
+    asyncio.run(_run())
+
+
+def test_stop_waits_for_delayed_launch_that_loses_reply_and_terminates_host(tmp_path: Path) -> None:
+    launch_entered = asyncio.Event()
+    release_launch = asyncio.Event()
+
+    @dataclass
+    class _DelayedLostLaunchTransport(_FakeVenueTransport):
+        async def launch(
+            self,
+            *,
+            session_id: str,
+            launch_id: str,
+            secret_hex: str,
+            env: Mapping[str, str] | None = None,
+        ) -> HostRegistration:
+            launch_entered.set()
+            await release_launch.wait()
+            await super().launch(session_id=session_id, launch_id=launch_id, secret_hex=secret_hex, env=env)
+            raise TransportUnavailableError("reply lost after remote launch")
+
+    async def _run() -> None:
+        transport = _DelayedLostLaunchTransport()
+
+        async def fake_attach(*_: Any) -> _FakeDriver:
+            return _FakeDriver()
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=fake_attach),
+        )
+        actor = engine.register_session(session_id="sess-delayed-launch", transport=transport, secret_hex=_SECRET_A)
+
+        ensure_task = asyncio.create_task(actor.ensure())
+        await asyncio.wait_for(launch_entered.wait(), timeout=5.0)
+
+        # Stop arrives while launch() is still in flight; it must wait for launch() to settle
+        # before listing/stopping registrations so the Host cannot escape termination.
+        stop_task = asyncio.create_task(actor.stop(dedup_key="stop-during-launch"))
+        await asyncio.sleep(0.02)
+        assert not stop_task.done()
+
+        release_launch.set()
+        with pytest.raises(TransportUnavailableError, match="reply lost"):
+            await ensure_task
+        snap = await asyncio.wait_for(stop_task, timeout=5.0)
+        assert snap.state is SessionState.STOPPED
+        assert transport.stops == 1
+        assert transport.registrations == []
+        await engine.shutdown()
+
+    asyncio.run(_run())

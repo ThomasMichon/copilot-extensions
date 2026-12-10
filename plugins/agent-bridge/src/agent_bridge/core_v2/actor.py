@@ -129,6 +129,8 @@ class SessionActor:
         self._pending_admissions: dict[int, str | None] = {}
         self._admit_event = asyncio.Event()
         self._keyed_submits: set[asyncio.Task[Any]] = set()
+        self._pending_stop_tasks: set[asyncio.Task[Any]] = set()
+        self._in_flight_launch: asyncio.Future[None] | None = None
         self._drain_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._ensure_lock = asyncio.Lock()
@@ -379,11 +381,19 @@ class SessionActor:
             self._launch_id = new_launch_id
             self._registration = None
             self._last_acked = 0
-            reg = await self._transport.launch(
-                session_id=self.session_id,
-                launch_id=new_launch_id,
-                secret_hex=self._secret_hex,
-            )
+            launch_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._in_flight_launch = launch_done
+            try:
+                reg = await self._transport.launch(
+                    session_id=self.session_id,
+                    launch_id=new_launch_id,
+                    secret_hex=self._secret_hex,
+                )
+            finally:
+                if self._in_flight_launch is launch_done:
+                    self._in_flight_launch = None
+                if not launch_done.done():
+                    launch_done.set_result(None)
             if self._closing or self._stopping or self._stop_generation != admitted_gen:
                 if not self._closing:
                     try:
@@ -562,31 +572,42 @@ class SessionActor:
             if res.record.status is OperationStatus.FAILED:
                 raise RuntimeError(res.record.error or "stop failed")
             if not res.executed and res.record.status is OperationStatus.PENDING:
-                # Coalesce prior-process PENDING stop recovery under _stop_lock and
-                # re-check durable status before terminating so a stale concurrent retry
-                # cannot stop a replacement Host launched after the first retry completed.
-                self._active_stops += 1
-                try:
-                    async with self._stop_lock:
-                        fresh = await self._coordinator._run_store(
-                            self._coordinator._store.get,
-                            scope=f"session:{self.session_id}",
-                            dedup_key=dedup_key,
-                        )
-                        if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
-                            return self.snapshot()
-                        self._stop_generation += 1
-                        self._state = SessionState.STOPPED
-                        snap = await self._stop_locked()
-                        await self._coordinator._run_store(
-                            self._coordinator._store.complete,
-                            scope=f"session:{self.session_id}",
-                            dedup_key=dedup_key,
-                            result={"session_id": snap.session_id, "state": snap.state.value},
-                        )
-                        return snap
-                finally:
-                    self._active_stops -= 1
+                # Coalesce prior-process PENDING stop recovery under _stop_lock in a tracked
+                # task so shutdown cancels/drains it before closing SQLite, and re-check
+                # durable status before terminating so a stale concurrent retry cannot stop
+                # a replacement Host launched after the first retry completed.
+                async def _recover_pending_stop() -> SessionSnapshot:
+                    self._active_stops += 1
+                    try:
+                        async with self._stop_lock:
+                            if self._closing:
+                                raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+                            fresh = await self._coordinator._run_store(
+                                self._coordinator._store.get,
+                                scope=f"session:{self.session_id}",
+                                dedup_key=dedup_key,
+                            )
+                            if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
+                                return self.snapshot()
+                            self._stop_generation += 1
+                            self._state = SessionState.STOPPED
+                            snap = await self._stop_locked()
+                            if self._closing:
+                                raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+                            await self._coordinator._run_store(
+                                self._coordinator._store.complete,
+                                scope=f"session:{self.session_id}",
+                                dedup_key=dedup_key,
+                                result={"session_id": snap.session_id, "state": snap.state.value},
+                            )
+                            return snap
+                    finally:
+                        self._active_stops -= 1
+
+                recovery_task: asyncio.Task[SessionSnapshot] = asyncio.create_task(_recover_pending_stop())
+                self._pending_stop_tasks.add(recovery_task)
+                recovery_task.add_done_callback(self._pending_stop_tasks.discard)
+                return await recovery_task
             return self.snapshot()
 
         return await self._stop_impl()
@@ -608,6 +629,12 @@ class SessionActor:
             await asyncio.gather(self._drain_task, return_exceptions=True)
         self._drain_task = None
         self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} stopped"))
+
+        if self._in_flight_launch is not None:
+            # Wait for any in-flight transport.launch() RPC to settle before inspecting
+            # registrations so a delayed launch that registers a Host and loses its reply
+            # is still discovered and terminated before stop reports success.
+            await asyncio.shield(self._in_flight_launch)
 
         reg = self._registration
         await self._close_local_connection()
@@ -643,6 +670,12 @@ class SessionActor:
                 t.cancel()
             await asyncio.gather(*keyed, return_exceptions=True)
             self._keyed_submits.clear()
+        if self._pending_stop_tasks:
+            pending_stops = list(self._pending_stop_tasks)
+            for t in pending_stops:
+                t.cancel()
+            await asyncio.gather(*pending_stops, return_exceptions=True)
+            self._pending_stop_tasks.clear()
         if self._drain_task is not None and not self._drain_task.done():
             self._drain_task.cancel()
             await asyncio.gather(self._drain_task, return_exceptions=True)
