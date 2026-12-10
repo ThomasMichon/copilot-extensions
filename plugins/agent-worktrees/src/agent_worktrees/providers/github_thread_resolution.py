@@ -26,6 +26,14 @@ _AUTHORITATIVE_GQL_REJECTIONS = frozenset({
     "FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE", "VALIDATION_ERROR",
 })
 
+_IDENTITY_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){"
+    "viewer{login}"
+    "repository(owner:$owner,name:$name){"
+    "id nameWithOwner "
+    "pullRequest(number:$number){id number}}}"
+)
+
 _CONTEXT_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){"
     "viewer{login}"
@@ -433,6 +441,41 @@ class GitHubResolver:
             **kwargs,
         )
 
+    def _read_identity(self) -> tuple[str, str]:
+        """Resolve only authenticated principal and canonical target identity for ledger lookup."""
+        payload = _graphql_request(
+            self.provider,
+            host=self.host,
+            token=self.token,
+            query=_IDENTITY_QUERY,
+            string_fields={"owner": self.owner, "name": self.repo_name},
+            int_fields={"number": self.number},
+            runner=self.runner,
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise RemediationError("GitHub context data is unavailable")
+        viewer = data.get("viewer")
+        actor = _nonempty_str(
+            viewer.get("login") if isinstance(viewer, dict) else None,
+            "Actual authenticated native principal",
+        )
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            raise RemediationError("Selected GitHub repository is unavailable")
+        repo_id = _nonempty_str(repository.get("id"), "Repository identity")
+        repo_slug = _nonempty_str(repository.get("nameWithOwner"), "Repository name")
+        if repo_slug.casefold() != self.repo.casefold():
+            raise RemediationError("Native repository identity differs from the selected target")
+        pull = repository.get("pullRequest")
+        if not isinstance(pull, dict):
+            raise RemediationError("Selected GitHub pull request is unavailable")
+        if type(pull.get("number")) is not int or pull["number"] != self.number:
+            raise RemediationError("Native PR identity differs from the selected target")
+        _nonempty_str(pull.get("id"), "Pull request identity")
+        target = "github-" + digest([self.host, repo_id, self.number])
+        return actor, target
+
     def _read_context(self) -> tuple[str, str, str, dict[str, Any], dict[str, Any]]:
         payload = _graphql_request(
             self.provider,
@@ -618,90 +661,96 @@ class GitHubResolver:
         return result
 
     def run(self) -> dict[str, Any]:
-        actor, _, _, initial_candidate, _ = self._read_context()
+        actor, target = self._read_identity()
         self.actor = actor
-        self.observed_candidate = initial_candidate
-        target = "github-" + digest([self.host, initial_candidate["repository_id"], self.number])
         key = self.operation + ":" + digest(self.operation_id)
         request_hash = digest([
             target, self.actor, self.operation, self.thread,
             self.expected_candidate, self.expected_thread, self.desired_resolved,
         ])
         with Ledger(target, state_dir=self.state_dir).locked() as ledger:
-            prior = ledger.records.get(key)
-            if prior is not None:
-                return self.consumed(prior, request_hash)
-            current = self.snapshot()
-            self.admission(current)
-            if current[0] != target:
-                raise RemediationError("Canonical native target changed before admission")
-            latest = self.snapshot()
-            self.admission(latest)
-            if current != latest:
-                raise RemediationError("Native discussion changed immediately before dispatch")
-            original_state = latest[2]
-            pending = self.result(
-                status="unknown",
-                reason="operation-consumed",
-                error="Operation consumed; write completion is not yet confirmed",
-            )
-            self.consumed_write = True
-            ledger.consume(
-                key,
-                request_hash,
-                thread_id=self.thread,
-                actor=self.actor,
-                candidate=latest[1],
-                expected_thread=self.expected_thread,
-                result=pending,
-            )
-            mutation = _UNRESOLVE_MUTATION if self.reopening else _RESOLVE_MUTATION
-            mutation_field = "unresolveReviewThread" if self.reopening else "resolveReviewThread"
-            try:
-                payload = _graphql_request(
-                    self.provider,
-                    host=self.host,
-                    token=self.token,
-                    query=mutation,
-                    string_fields={"threadId": self.thread},
-                    runner=self.runner,
-                    mutation_field=mutation_field,
+            prior = deepcopy(ledger.records.get(key))
+        if prior is not None:
+            return self.consumed(prior, request_hash)
+
+        current = self.snapshot()
+        self.admission(current)
+        if current[0] != target:
+            raise RemediationError("Canonical native target changed before admission")
+        latest = self.snapshot()
+        self.admission(latest)
+        if current != latest:
+            raise RemediationError("Native discussion changed immediately before dispatch")
+        original_state = latest[2]
+        pending = self.result(
+            status="unknown",
+            reason="operation-consumed",
+            error="Operation consumed; write completion is not yet confirmed",
+        )
+        with Ledger(target, state_dir=self.state_dir).locked() as ledger:
+            raced = deepcopy(ledger.records.get(key))
+            if raced is None:
+                self.consumed_write = True
+                ledger.consume(
+                    key,
+                    request_hash,
+                    thread_id=self.thread,
+                    actor=self.actor,
+                    candidate=latest[1],
+                    expected_thread=self.expected_thread,
+                    result=pending,
                 )
-                mutated = ((payload.get("data") or {}).get(mutation_field) or {}).get("thread")
-                if (
-                    not isinstance(mutated, dict)
-                    or mutated.get("id") != self.thread
-                    or type(mutated.get("isResolved")) is not bool
-                    or mutated["isResolved"] is not self.desired_resolved
-                    or type(mutated.get("isOutdated")) is not bool
-                    or mutated["isOutdated"] is not original_state["is_outdated"]
-                    or str(mutated.get("path") or "") != original_state["file_path"]
-                    or type(mutated.get("line")) is not type(original_state["line"])
-                    or mutated.get("line") != original_state["line"]
-                    or type(mutated.get("originalLine")) is not type(original_state["original_line"])
-                    or mutated.get("originalLine") != original_state["original_line"]
-                ):
-                    raise RemediationError("Native mutation response does not confirm the selected discussion")
-                _, observed, after_state = self.snapshot()
-                if (
-                    observed != latest[1]
-                    or after_state["is_resolved"] is not self.desired_resolved
-                    or thread_content_signature(after_state) != thread_content_signature(original_state)
-                ):
-                    raise RemediationError("Native candidate or discussion changed after dispatch")
-                result = self.result(
-                    status="confirmed",
-                    reason="reopened" if self.reopening else "resolved",
-                )
-            except GitHubWriteRejected as exc:
-                result = self.result(status="failed", reason="native-rejected", error=str(exc))
-            except (
-                ValueError, TypeError, KeyError, AttributeError,
-                OSError, RuntimeError, subprocess.SubprocessError,
-            ) as exc:
-                result = self.result(status="unknown", reason="write-unconfirmed", error=str(exc))
+        if raced is not None:
+            return self.consumed(raced, request_hash)
+
+        mutation = _UNRESOLVE_MUTATION if self.reopening else _RESOLVE_MUTATION
+        mutation_field = "unresolveReviewThread" if self.reopening else "resolveReviewThread"
+        try:
+            payload = _graphql_request(
+                self.provider,
+                host=self.host,
+                token=self.token,
+                query=mutation,
+                string_fields={"threadId": self.thread},
+                runner=self.runner,
+                mutation_field=mutation_field,
+            )
+            mutated = ((payload.get("data") or {}).get(mutation_field) or {}).get("thread")
+            if (
+                not isinstance(mutated, dict)
+                or mutated.get("id") != self.thread
+                or type(mutated.get("isResolved")) is not bool
+                or mutated["isResolved"] is not self.desired_resolved
+                or type(mutated.get("isOutdated")) is not bool
+                or mutated["isOutdated"] is not original_state["is_outdated"]
+                or str(mutated.get("path") or "") != original_state["file_path"]
+                or type(mutated.get("line")) is not type(original_state["line"])
+                or mutated.get("line") != original_state["line"]
+                or type(mutated.get("originalLine")) is not type(original_state["original_line"])
+                or mutated.get("originalLine") != original_state["original_line"]
+            ):
+                raise RemediationError("Native mutation response does not confirm the selected discussion")
+            _, observed, after_state = self.snapshot()
+            if (
+                observed != latest[1]
+                or after_state["is_resolved"] is not self.desired_resolved
+                or thread_content_signature(after_state) != thread_content_signature(original_state)
+            ):
+                raise RemediationError("Native candidate or discussion changed after dispatch")
+            result = self.result(
+                status="confirmed",
+                reason="reopened" if self.reopening else "resolved",
+            )
+        except GitHubWriteRejected as exc:
+            result = self.result(status="failed", reason="native-rejected", error=str(exc))
+        except (
+            ValueError, TypeError, KeyError, AttributeError,
+            OSError, RuntimeError, subprocess.SubprocessError,
+        ) as exc:
+            result = self.result(status="unknown", reason="write-unconfirmed", error=str(exc))
+        with Ledger(target, state_dir=self.state_dir).locked() as ledger:
             ledger.update(key, state="verified" if result["ok"] else "unknown", result=result)
-            return result
+        return result
 
 
 def resolve(

@@ -437,7 +437,7 @@ def get_report(
                 thread_entry["fingerprint"] = ""
             threads.append(thread_entry)
         if not has_next:
-            if nested_comments_paged and initial_candidate is not None and not scoped_capture:
+            if nested_comments_paged and initial_candidate is not None:
                 ctx_payload, ctx_err = _graphql_page(
                     provider,
                     host=host,

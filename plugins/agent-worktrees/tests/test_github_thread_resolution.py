@@ -264,9 +264,26 @@ class GitHubBackend:
             )
 
         if "viewer{login}" in query:
-            self.context_reads += 1
-            if self.on_context is not None:
-                self.on_context(self)
+            if "viewerPermission" in query:
+                self.context_reads += 1
+                if self.on_context is not None:
+                    self.on_context(self)
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    json.dumps({
+                        "data": {
+                            "viewer": {"login": self.actor} if self.actor else None,
+                            "repository": {
+                                "id": self.repo_id,
+                                "nameWithOwner": self.repo_slug,
+                                "viewerPermission": self.viewer_permission,
+                                "pullRequest": self._pull_payload(),
+                            },
+                        }
+                    }),
+                    "",
+                )
             return subprocess.CompletedProcess(
                 args,
                 0,
@@ -276,8 +293,7 @@ class GitHubBackend:
                         "repository": {
                             "id": self.repo_id,
                             "nameWithOwner": self.repo_slug,
-                            "viewerPermission": self.viewer_permission,
-                            "pullRequest": self._pull_payload(),
+                            "pullRequest": {"id": self.pr_id, "number": self.pr_number},
                         },
                     }
                 }),
@@ -408,6 +424,7 @@ def test_github_graphql_queries_and_mutations_have_balanced_braces() -> None:
     queries = (
         github_threads._PAGED_THREADS_QUERY,
         github_threads._PAGED_COMMENTS_QUERY,
+        github_thread_resolution._IDENTITY_QUERY,
         github_thread_resolution._CONTEXT_QUERY,
         github_thread_resolution._THREAD_NODE_QUERY,
         github_thread_resolution._RESOLVE_MUTATION,
@@ -726,3 +743,109 @@ def test_github_refuses_numeric_display_index_and_ado_refuses_string_node_id(
     )
     assert res["actions"]["resolution"]["status"] == "not-attempted"
     assert res["reason"] == "invalid-input"
+
+
+def test_retry_reconciles_stored_outcome_even_when_source_repo_deleted_after_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    backend = GitHubBackend(resolved=False)
+    _configure_env(monkeypatch, tmp_path, backend)
+    expected = backend.expectations(op_id="retry:deleted-fork")
+    backend.fault = "lost-after"
+
+    original = _resolve_gh(expected)
+    assert original["actions"]["resolution"]["status"] == "unknown"
+    assert len(backend.mutations) == 1
+
+    # Simulate fork/owner metadata disappearing after dispatch; retry must still
+    # recover the stored unknown outcome from the ledger instead of preflight-refused.
+    backend.fault = ""
+    backend.source_repo_id = ""
+    backend.source_repo_slug = ""
+    backend.source_owner = ""
+    recovered = _resolve_gh(expected)
+    assert recovered["actions"]["resolution"]["status"] == "unknown"
+    assert recovered["reconciled"] is True
+    assert recovered["reason"] == original["reason"]
+    assert len(backend.mutations) == 1
+
+
+def test_ledger_lock_is_not_held_during_graphql_io(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    backend = GitHubBackend(resolved=False)
+    _configure_env(monkeypatch, tmp_path, backend)
+    expected = backend.expectations(op_id="lock:short")
+
+    lock_depth = 0
+    observed_depths: list[int] = []
+    original_locked = pr_ado_remediation.Ledger.locked
+
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+
+    @contextmanager
+    def tracked_locked(self: pr_ado_remediation.Ledger) -> Iterator[pr_ado_remediation.Ledger]:
+        nonlocal lock_depth
+        with original_locked(self) as ledger:
+            lock_depth += 1
+            try:
+                yield ledger
+            finally:
+                lock_depth -= 1
+
+    monkeypatch.setattr(pr_ado_remediation.Ledger, "locked", tracked_locked)
+
+    def tracked_runner(
+        args: list[str], *, env: dict[str, str] | None = None, **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        observed_depths.append(lock_depth)
+        return backend.run_cli(args, env=env, **kwargs)
+
+    monkeypatch.setattr(github_thread_resolution, "run_cli", tracked_runner)
+    res = _resolve_gh(expected)
+    assert res["actions"]["resolution"]["status"] == "confirmed"
+    assert observed_depths and all(depth == 0 for depth in observed_depths)
+
+
+def test_scoped_capture_rechecks_candidate_after_nested_comment_pagination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    backend = GitHubBackend(resolved=False)
+    backend.paginated_comments = True
+    backend.threads[THREAD_A]["comments"].append({
+        "id": "PRRC_kwDO003",
+        "databaseId": 1003,
+        "author": {"login": "pr-author"},
+        "body": "Second comment page under scoped capture.",
+        "createdAt": "2026-12-10T01:10:00Z",
+        "updatedAt": "2026-12-10T01:10:00Z",
+        "commit": {"oid": HEAD_SHA},
+        "originalCommit": {"oid": HEAD_SHA},
+    })
+    backend.on_context = lambda srv: setattr(srv, "head_sha", "e" * 40)
+    _configure_env(monkeypatch, tmp_path, backend)
+
+    def capture(args: list[str]) -> str:
+        # Translate github_report_capture args (-f variables[k]=v) to backend.run_cli shape.
+        translated = ["gh", "api", "--hostname", "github.com", "graphql"]
+        i = 0
+        while i < len(args):
+            if args[i] in ("-f", "-F") and i + 1 < len(args):
+                item = args[i + 1]
+                if item.startswith("variables[") and "]=" in item:
+                    key, val = item[len("variables["):].split("]=", 1)
+                    translated += [args[i], f"{key}={val}"]
+                else:
+                    translated += [args[i], item]
+                i += 2
+            else:
+                i += 1
+        return backend.run_cli(translated).stdout
+
+    provider = _github_provider()
+    provider._report_capture = capture
+    report = github_threads.get_report(provider, REPO, 7, token="gh-fixture-token")
+    assert report["complete"] is True
+    assert report["resolution_candidate"]["available"] is False
+    assert report["resolution_candidate"]["changed"] is True
