@@ -1,0 +1,13 @@
+{
+  "comment": "Populate <PREFIX>_PAYLOAD_ROOT for legacy runtime-gate service calls, guard empty PAYLOAD_ROOT in agent-dispatch runtime-gate, and exclude read-only footprint migrate --status/--plan observers from process census (E13, E14)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

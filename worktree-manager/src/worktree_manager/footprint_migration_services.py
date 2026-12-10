@@ -443,6 +443,76 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
     return launcher(home, app), False
 
 
+_PAYLOAD_PS1_PATTERN = r"\$env:{prefix}_PAYLOAD_ROOT\s*=\s*(['\"])([^'\"\r\n]+)\1"
+_PAYLOAD_SH_QUOTED = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=(['\"])([^'\"\r\n]+)\1"
+_PAYLOAD_SH_UNQUOTED = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=([^\s;'\"]+)"
+
+
+def _existing_dir(text: str) -> Path | None:
+    cleaned = text.strip()
+    if not cleaned or cleaned.startswith("$"):
+        return None
+    candidate = Path(cleaned)
+    return candidate if candidate.is_absolute() and candidate.is_dir() else None
+
+
+def _launcher_payload_root(home: Path, app: str, prefix: str) -> Path | None:
+    """Extract ``<PREFIX>_PAYLOAD_ROOT`` from ``app``'s global launcher, if it sets a literal dir."""
+    escaped = re.escape(prefix)
+    patterns = (
+        re.compile(_PAYLOAD_PS1_PATTERN.format(prefix=escaped), re.IGNORECASE),
+        re.compile(_PAYLOAD_SH_QUOTED.format(prefix=escaped)),
+        re.compile(_PAYLOAD_SH_UNQUOTED.format(prefix=escaped)),
+    )
+    for path in launcher_files(home, (app,)):
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for pattern in patterns:
+            match = pattern.search(content)
+            if match is None:
+                continue
+            found = _existing_dir(match.group(match.lastindex or 1))
+            if found is not None:
+                return found
+    return None
+
+
+def _side_payload_root(home: Path, app: str, side: str) -> Path | None:
+    """Resolve ``<PREFIX>_PAYLOAD_ROOT`` for ``app``'s side-local ``runtime-gate`` door."""
+    root = install_root(home, app, side)
+    prefix = app.upper().replace("-", "_")
+    pointer_dir: Path | None = None
+    pointer = root / "payload-dir"
+    if pointer.is_file():
+        try:
+            pointer_dir = _existing_dir(pointer.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pointer_dir = None
+        if pointer_dir is not None and (
+            (pointer_dir / "snapshot-provenance.json").is_file()
+            or (pointer_dir / "plugin.json").is_file()
+        ):
+            return pointer_dir
+    from_launcher = _launcher_payload_root(home, app, prefix)
+    if from_launcher is not None:
+        return from_launcher
+    installed_base = home / ".copilot" / "installed-plugins"
+    preferred = installed_base / "copilot-extensions" / app
+    if (preferred / "plugin.json").is_file():
+        return preferred
+    if installed_base.is_dir():
+        try:
+            for marketplace in sorted(installed_base.iterdir()):
+                candidate = marketplace / app
+                if (candidate / "plugin.json").is_file():
+                    return candidate
+        except OSError:
+            pass
+    return pointer_dir
+
+
 def side_environment(
     environment: Mapping[str, str], home: Path, app: str, side: str, *, pin_root: bool,
 ) -> dict[str, str]:
@@ -456,6 +526,9 @@ def side_environment(
     child[f"{prefix}_ROOT"] = root
     child[f"{prefix}_HOME"] = root
     child[f"{prefix}_COMMAND_MODULE"] = app.replace("-", "_")
+    payload = _side_payload_root(home, app, side)
+    if payload is not None:
+        child[f"{prefix}_PAYLOAD_ROOT"] = str(payload)
     child.setdefault("PYTHONUTF8", "1")
     return child
 

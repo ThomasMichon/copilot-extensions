@@ -345,6 +345,83 @@ def _manager_daemon(launch: _Launch | None) -> bool:
     )
 
 
+_READ_ONLY_MIGRATION_MODES = frozenset({"--status", "--plan"})
+_MUTATING_MIGRATION_MODES = frozenset({"--apply", "--rollback", "--settle-launch"})
+_SHELL_HOSTS = frozenset({"pwsh", "powershell", "bash", "sh", "dash", "zsh"})
+_SHELL_INLINE = frozenset({"-c", "-command", "-encodedcommand", "-ec", "-e", "-commandwithargs", "-cwa"})
+_SHELL_VALUED = frozenset({
+    "-executionpolicy", "-ep", "-ex", "-workingdirectory", "-wd", "-windowstyle", "-w",
+    "-configurationname", "-inputformat", "-outputformat", "-settingsfile", "-custompipename",
+    "-psconsolefile", "-version", "-o", "--rcfile", "--init-file",
+})
+
+
+def _unwrap_shell_script(launch: _Launch) -> tuple[str | None, tuple[str, ...]]:
+    """Return ``(script, trailing_args)`` for a non-inline shell wrapper, else ``(None, ())``."""
+    host = _stem(launch.argv0)
+    if host not in _SHELL_HOSTS:
+        return None, ()
+    args = launch.args
+    index = 0
+    while index < len(args):
+        token = args[index]
+        lowered = token.casefold()
+        if lowered in ("-file", "-f") and host in ("pwsh", "powershell"):
+            if index + 1 < len(args):
+                return args[index + 1], args[index + 2:]
+            return None, ()
+        if lowered == "--" and host not in ("pwsh", "powershell"):
+            if index + 1 < len(args):
+                return args[index + 1], args[index + 2:]
+            return None, ()
+        if lowered in _SHELL_INLINE:
+            return None, ()
+        if lowered in _SHELL_VALUED:
+            index += 2
+            continue
+        if lowered.startswith("-"):
+            index += 1
+            continue
+        return token, args[index + 1:]
+    return None, ()
+
+
+def _script_stem(token: str) -> str:
+    name = _stem(token)
+    for suffix in (".ps1", ".cmd", ".bat", ".sh"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def read_only_migration(process: ProcessInfo, launch: _Launch | None = None) -> bool:
+    """Whether ``process`` is a read-only ``footprint migrate --status`` or ``--plan`` observer."""
+    parsed = _launch(process) if launch is None else launch
+    if parsed is None or parsed.inline:
+        return False
+    rest: tuple[str, ...]
+    if parsed.module == _MIGRATION_MODULE or (
+        parsed.module is None and parsed.script is not None
+        and _stem(parsed.script) == "footprint_migration"
+    ):
+        rest = parsed.args
+    elif parsed.module in _LAUNCHER_MODULES or (
+        parsed.module is None and _script_stem(parsed.script or parsed.argv0) == _LAUNCHER
+    ):
+        if parsed.args[:2] != (_SUBCOMMAND, "migrate"):
+            return False
+        rest = parsed.args[2:]
+    elif parsed.module is None and parsed.script is None:
+        script, trailing = _unwrap_shell_script(parsed)
+        if script is None or _script_stem(script) != _LAUNCHER or trailing[:2] != (_SUBCOMMAND, "migrate"):
+            return False
+        rest = trailing[2:]
+    else:
+        return False
+    flags = set(rest)
+    return bool(flags & _READ_ONLY_MIGRATION_MODES) and not (flags & _MUTATING_MIGRATION_MODES)
+
+
 def launches_migration(process: ProcessInfo) -> bool:
     """Whether the program this process runs is the migrate command itself.
 
@@ -439,6 +516,8 @@ def census(
             reason = "migration"
         elif process.pid in ancestors and launches_migration(process):
             reason = "migration-launcher"
+        elif read_only_migration(process, launch):
+            reason = "migration-observer"
         elif _at(program, carrier):
             reason = "protected-ssh-carrier"
         elif hosted is not None and hosted(process):

@@ -195,7 +195,7 @@ function Invoke-Runtime([string]$Python) {
             '--plugin', 'agent-dispatch', '--module', $module, '--'
         ) + $forwardArgs
     } else {
-        $evidenceScripts = if ($globalSurface) { Join-Path $payloadRoot 'scripts' } else { $PSScriptRoot }
+        $evidenceScripts = if ($globalSurface -and $payloadRoot) { Join-Path $payloadRoot 'scripts' } else { $PSScriptRoot }
         $entryArchive = Join-Path $evidenceScripts 'command-errors.pyz'
         if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
             $nativeArgs = @(
