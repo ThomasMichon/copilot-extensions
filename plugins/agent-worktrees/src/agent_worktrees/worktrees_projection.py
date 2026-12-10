@@ -201,6 +201,7 @@ class _Publication:
     semantic_rows: dict[str, str] | None = None
     wire_platform: str | None = None
     latest_inputs: dict[str, str] | None = None
+    row_identities: dict[str, dict[str, Any]] | None = None
 
     def read(
         self, ids: Iterable[str], *, quality: str, contract_version: int = 1,
@@ -268,6 +269,7 @@ class _PreparedPublication:
     observation_rows: list[tuple[str, str, str]]
     reuse_index: bool
     index_diff: IndexDiff | None = None
+    incremental_ids: frozenset[str] | None = None
 
 
 class WorktreesProjection:
@@ -568,9 +570,10 @@ class WorktreesProjection:
                 encoded[wid] = old_payload
             else:
                 changed[wid] = payload
+        row_identities = {str(ident["id"]): ident for ident in identities}
         publication = _Publication(
             self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
-            facts, versions, semantic_rows, self.wire_platform, latest_inputs,
+            facts, versions, semantic_rows, self.wire_platform, latest_inputs, row_identities,
         )
         observation_rows = [
             (project, wid, json.dumps({
@@ -588,6 +591,130 @@ class WorktreesProjection:
         return _PreparedPublication(
             self._writer_id, project, previous, publication, changed,
             observation_rows, reuse_index, index_diff,
+        )
+
+    def prepare_incremental(
+        self, project: str, *, changed_rows: Iterable[dict[str, Any]],
+        removed_ids: Iterable[str], observed_at: float, expected_revision: int | None = None,
+    ) -> _PreparedPublication:
+        """Prepare a delta publication over an existing live publication without re-encoding clean rows."""
+        project = _identity(project, name="project")
+        if (
+            type(observed_at) not in (int, float)
+            or not 0 <= observed_at < 2**63
+            or not math.isfinite(observed_at) or observed_at < 0
+        ):
+            raise ProjectionError("invalid projection observation timestamp")
+        with self._publication_lock:
+            if self._closed:
+                raise ProjectionUnavailable("projection publisher is closed")
+            previous = self._projects.get(project)
+        if (
+            previous is None
+            or previous.index is None
+            or previous.wire_platform != self.wire_platform
+            or previous.latest_inputs is None
+            or previous.semantic_rows is None
+            or previous.semantic_revisions is None
+            or previous.observations is None
+            or previous.row_identities is None
+            or (expected_revision is not None and previous.revision != expected_revision)
+        ):
+            raise ProjectionUnavailable("incremental projection base is unavailable")
+
+        encoded = dict(previous.rows)
+        latest_inputs = dict(previous.latest_inputs)
+        semantic_rows = dict(previous.semantic_rows)
+        versions = dict(previous.semantic_revisions)
+        facts = dict(previous.observations)
+        row_identities = dict(previous.row_identities)
+
+        index_changed = False
+        for raw_removed in removed_ids:
+            wid = _identity(raw_removed, name="worktree id")
+            if wid in encoded:
+                encoded.pop(wid, None)
+                latest_inputs.pop(wid, None)
+                semantic_rows.pop(wid, None)
+                versions.pop(wid, None)
+                facts.pop(wid, None)
+                row_identities.pop(wid, None)
+                index_changed = True
+
+        revision = previous.revision + 1
+        changed: dict[str, str] = {}
+        touched_ids: set[str] = set()
+        observation_rows: list[tuple[str, str, str]] = []
+        for row in changed_rows:
+            wid, payload = _encode_row(row)
+            if wid in touched_ids:
+                raise ProjectionError("duplicate current worktree identity")
+            touched_ids.add(wid)
+            ident = {field: row.get(field) for field in (
+                "id", "status", "platform", "codename", "checkout_present",
+            )}
+            if row_identities.get(wid) != ident:
+                row_identities[wid] = ident
+                index_changed = True
+            if previous.latest_inputs.get(wid) == payload and wid in encoded:
+                continue
+            latest_inputs[wid] = payload
+            decoded = json.loads(payload)
+            sem_payload = json.dumps(
+                observations.semantic_row(decoded), sort_keys=True, ensure_ascii=False,
+                allow_nan=False, separators=(",", ":"),
+            )
+            old_payload = previous.rows.get(wid)
+            same = (
+                old_payload is not None
+                and previous.semantic_rows.get(wid) == sem_payload
+            )
+            semantic_rows[wid] = sem_payload
+            versions[wid] = previous.semantic_revisions[wid] if same else revision
+            if not (same and payload == old_payload):
+                wire_row = (
+                    {"platform": self.wire_platform, **decoded}
+                    if self.wire_platform is not None else decoded
+                )
+                _encode_row(wire_row)
+                if not same:
+                    observations.validate_wire_row({
+                        **observations.semantic_row(wire_row), "semantic_revision": versions[wid],
+                    })
+            prev_obs = previous.observations.get(wid)
+            new_obs = observations.observation(decoded, revision, prev_obs)
+            facts[wid] = new_obs
+            if same:
+                assert old_payload is not None
+                encoded[wid] = old_payload
+            else:
+                encoded[wid] = payload
+                changed[wid] = payload
+            if new_obs != prev_obs or versions[wid] != previous.semantic_revisions.get(wid):
+                observation_rows.append((project, wid, json.dumps({
+                    "semantic_revision": versions[wid], **new_obs,
+                }, separators=(",", ":"))))
+
+        reuse_index = not index_changed
+        index_diff: IndexDiff | None = None
+        if reuse_index:
+            index = previous.index
+            index_key = previous.index_key
+        else:
+            ordered_idents = [row_identities[wid] for wid in encoded]
+            index_key = tuple(tuple(item.get(field) for field in (
+                "id", "status", "platform", "codename", "checkout_present",
+            )) for item in ordered_idents)
+            index = SelectionIndex(ordered_idents, previous=previous.index)
+            index_diff = index.diff(previous.index)
+
+        publication = _Publication(
+            self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
+            facts, versions, semantic_rows, self.wire_platform, latest_inputs, row_identities,
+        )
+        return _PreparedPublication(
+            self._writer_id, project, previous, publication, changed,
+            observation_rows, reuse_index, index_diff, frozenset(touched_ids),
         )
 
     def publish_prepared(
@@ -704,6 +831,27 @@ class WorktreesProjection:
         return publication.read(
             publication.index.select(selection), quality="current",
             contract_version=contract_version, include_charter=include_charter,
+        )
+
+    def current_revision(self, project: str) -> int | None:
+        project = _identity(project, name="project")
+        with self._publication_lock:
+            publication = None if self._closed else self._projects.get(project)
+        return None if publication is None or publication.index is None else publication.revision
+
+    def read_ids(
+        self, project: str, ids: Iterable[str], *, contract_version: int = 2,
+        include_charter: bool = False,
+    ) -> dict[str, Any]:
+        project = _identity(project, name="project")
+        with self._publication_lock:
+            publication = None if self._closed else self._projects.get(project)
+        if publication is None or publication.index is None:
+            raise ProjectionUnavailable("resident current roster is not published")
+        selected = [wid for wid in ids if wid in publication.rows]
+        return publication.read(
+            selected, quality="current", contract_version=contract_version,
+            include_charter=include_charter,
         )
 
     def published_projects(self) -> set[str]:
