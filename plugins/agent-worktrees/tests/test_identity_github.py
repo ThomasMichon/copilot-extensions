@@ -1,0 +1,300 @@
+"""Tests for the private GitHub repository PR-identity keyring carrier."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_worktrees import (
+    config as cfg,
+    identity_github as gh_id,
+    identity_github_cli as gh_cli,
+    identity_marker,
+    root_chain,
+    tracking,
+)
+
+
+class _FakeGitHubServer:
+    """In-memory fake for ``identity_github._gh_api_json``."""
+
+    def __init__(self, *, private: bool = True, full_name: str = "octo/private-keys"):
+        self.private = private
+        self.full_name = full_name
+        self.files: dict[str, tuple[bytes, str]] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.force_422 = False
+
+    def __call__(
+        self, host: str, endpoint: str, *, env: dict[str, str],
+        method: str = "GET", payload: dict | None = None,
+    ) -> tuple[int, dict | None]:
+        self.calls.append((method, endpoint))
+        if endpoint == f"repos/{self.full_name}" and method == "GET":
+            return 200, {"private": self.private, "full_name": self.full_name}
+        prefix = f"repos/{self.full_name}/contents/"
+        if endpoint.startswith(prefix):
+            path = endpoint[len(prefix):]
+            if method == "GET":
+                if path not in self.files:
+                    return 404, None
+                raw, sha = self.files[path]
+                return 200, {
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(raw).decode("ascii"),
+                    "sha": sha,
+                }
+            if method == "PUT":
+                if self.force_422:
+                    return 422, None
+                assert payload is not None
+                existing = self.files.get(path)
+                req_sha = payload.get("sha")
+                if existing is None and req_sha is not None:
+                    return 422, None
+                if existing is not None and req_sha != existing[1]:
+                    return 422, None
+                raw = base64.b64decode(payload["content"])
+                new_sha = f"sha-{len(self.calls)}"
+                self.files[path] = (raw, new_sha)
+                return 200, {"content": {"sha": new_sha}}
+        return 404, None
+
+
+@pytest.fixture
+def isolated_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    install_root = tmp_path / ".agent-worktrees"
+    install_root.mkdir()
+    monkeypatch.setattr(cfg, "install_dir", lambda: install_root)
+    monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
+    monkeypatch.delenv(gh_id.REQUIRE_ENCRYPTED_ENV, raising=False)
+    monkeypatch.setattr(gh_id, "_github_env", lambda repo, host: {})
+    return install_root
+
+
+def test_validation_rejects_invalid_repo_path_and_host():
+    with pytest.raises(ValueError):
+        gh_id.validate_repo("../escape")
+    with pytest.raises(ValueError):
+        gh_id.validate_repo("just-one-part")
+    with pytest.raises(ValueError):
+        gh_id.validate_key_path("/abs/path.json")
+    with pytest.raises(ValueError):
+        gh_id.validate_key_path("a/../b.json")
+    with pytest.raises(ValueError):
+        gh_id.validate_host("https://github.com")
+
+
+def test_verify_private_repo_refuses_public_repository(isolated_install, monkeypatch):
+    fake = _FakeGitHubServer(private=False, full_name="octo/public-repo")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    with pytest.raises(gh_id.IdentityGitHubError, match="not private"):
+        gh_id.verify_private_repo("octo/public-repo")
+
+
+def test_setup_requires_explicit_first_owner_confirmation_and_creates_once(
+    isolated_install, monkeypatch,
+):
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+
+    # Missing remote file without --initialize refuses
+    with pytest.raises(gh_id.IdentityGitHubError, match="--initialize --confirm-first-owner"):
+        gh_id.setup_github_identity("octo/private-keys")
+
+    # --initialize alone without --confirm-first-owner refuses
+    with pytest.raises(gh_id.IdentityGitHubError, match="both --initialize and --confirm-first-owner"):
+        gh_id.setup_github_identity("octo/private-keys", initialize=True)
+
+    # First owner creates keyring and populates local protected cache
+    created = gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    assert created["key"] == "created"
+    assert created["key_count"] == 1
+    assert gh_id.settings_path().is_file()
+    assert gh_id.cache_path().is_file()
+    if os.name != "nt":
+        assert (gh_id.cache_path().stat().st_mode & 0o777) == 0o600
+
+    # Encrypt and decrypt using ZERO network calls (cache-only!)
+    fake.calls.clear()
+    payload = identity_marker.build_identity_payload(
+        worktree_id="wt-1234", machine="work-box", project="demo", session="sess-1",
+    )
+    token = identity_marker.encrypt_identity_payload(payload)
+    assert token is not None
+    assert identity_marker.decrypt_identity_payload(token) == payload
+    assert fake.calls == []
+
+    # Second machine running setup reuses the existing key rather than creating a new one
+    reused = gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    assert reused["key"] == "reused"
+    assert reused["active_kid"] == created["active_kid"]
+
+
+def test_key_rotation_preserves_old_token_decryption(isolated_install, monkeypatch):
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    first = gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    old_payload = identity_marker.build_identity_payload(worktree_id="wt-old", machine="host-a")
+    old_token = identity_marker.encrypt_identity_payload(old_payload)
+    assert old_token is not None
+
+    rotated = gh_id.rotate_github_identity()
+    assert rotated["rotated"] is True
+    assert rotated["active_kid"] != first["active_kid"]
+    assert rotated["key_count"] == 2
+
+    new_payload = identity_marker.build_identity_payload(worktree_id="wt-new", machine="host-b")
+    new_token = identity_marker.encrypt_identity_payload(new_payload)
+    assert new_token is not None
+
+    # Both old (prior key) and new (active key) tokens decrypt cleanly from cache
+    fake.calls.clear()
+    assert identity_marker.decrypt_identity_payload(old_token) == old_payload
+    assert identity_marker.decrypt_identity_payload(new_token) == new_payload
+    assert fake.calls == []
+
+
+def test_configured_github_source_fails_closed_without_onedrive_fallback(
+    isolated_install, tmp_path, monkeypatch,
+):
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    # Put a separate legacy OneDrive key in place and delete the GitHub cache
+    onedrive = tmp_path / "OneDrive"
+    legacy = onedrive / "Apps" / "agent-worktrees" / "identity.key"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(base64.b64encode(b"\x55" * 32).decode("ascii"), encoding="utf-8")
+    monkeypatch.setenv("OneDrive", str(onedrive))
+    gh_id.cache_path().unlink()
+
+    # Must NOT fall back to the unrelated OneDrive key
+    assert identity_marker.load_identity_keys() == ()
+    assert identity_marker.load_identity_key() is None
+    with pytest.raises(identity_marker.IdentityMarkerError, match="identity-github refresh"):
+        identity_marker.decrypt_identity_payload("QVdJMQ" + "A" * 48)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits test")
+def test_posix_cache_rejects_world_readable_permissions(isolated_install, monkeypatch):
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    os.chmod(gh_id.cache_path(), 0o644)
+    assert gh_id.load_cached_github_keyring() is None
+
+
+def test_require_encrypted_enforcement_blocks_silent_omission(
+    isolated_install, monkeypatch,
+):
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    gh_id.setup_github_identity(
+        "octo/private-keys",
+        initialize=True,
+        confirm_first_owner=True,
+        require_encrypted=True,
+    )
+    # Remove cache so key is unavailable while require_encrypted=True
+    gh_id.cache_path().unlink()
+
+    record = tracking.WorktreeRecord(
+        worktree_id="wt-strict-1234",
+        branch="worktree/wt-strict-1234",
+        worktree_path="/tmp/wt-strict-1234",
+        repo="demo",
+        machine="host-a",
+        platform="linux",
+        started_at="2026-12-01T00:00:00",
+        last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0,
+        title="Strict encryption test",
+        status="active",
+        completed_at=None,
+        codename="brisk-anvil-1234",
+        codename_source="built-in",
+    )
+    fake_cfg = SimpleNamespace(repo_name="demo", machine="host-a")
+    with pytest.raises(identity_marker.IdentityMarkerError, match="Encrypted PR attribution is required"):
+        root_chain.build_codename_marker_with_root("brisk-anvil-1234", record, fake_cfg, head="a" * 40)
+
+    # Once cache is refreshed, strict publish succeeds and embeds enc=
+    gh_id.refresh_github_identity()
+    marker = root_chain.build_codename_marker_with_root("brisk-anvil-1234", record, fake_cfg, head="a" * 40)
+    assert "enc=" in marker
+
+
+def test_concurrent_initialize_422_and_legacy_raw_key_parsing(isolated_install, monkeypatch):
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    fake.force_422 = True
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    with pytest.raises(gh_id.IdentityGitHubError, match="HTTP 422"):
+        gh_id.setup_github_identity(
+            "octo/private-keys", initialize=True, confirm_first_owner=True,
+        )
+
+    raw_key = b"\x42" * 32
+    kid, parsed = gh_id.parse_keyring_bytes(base64.b64encode(raw_key))
+    assert kid == "legacy"
+    assert parsed == {"legacy": raw_key}
+
+
+def test_env_require_encrypted_fails_closed_without_any_key(isolated_install, monkeypatch):
+    monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
+    payload = identity_marker.build_identity_payload(worktree_id="wt-env-1", machine="host-a")
+    with pytest.raises(identity_marker.IdentityMarkerError, match="Encrypted PR attribution is required"):
+        identity_marker.encrypt_identity_payload(payload)
+
+
+def test_cli_setup_status_verify_decode_roundtrip(isolated_install, monkeypatch, capsys):
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+
+    import argparse
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    gh_cli.add_parsers(sub)
+
+    args = parser.parse_args([
+        "identity-github", "setup", "--repo", "octo/private-keys",
+        "--initialize", "--confirm-first-owner", "--json",
+    ])
+    assert gh_cli.cmd_identity_github(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ready"] is True and out["key"] == "created"
+
+    args = parser.parse_args(["identity-github", "status", "--json"])
+    assert gh_cli.cmd_identity_github(args) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["ready"] is True and status["cache_ready"] is True
+
+    args = parser.parse_args(["identity-github", "verify", "--json"])
+    assert gh_cli.cmd_identity_github(args) == 0
+    verify = json.loads(capsys.readouterr().out)
+    assert verify["roundtrip"] is True and verify["cache_only"] is True
+
+    payload = identity_marker.build_identity_payload(worktree_id="wt-cli-9999", machine="dev-box")
+    token = identity_marker.encrypt_identity_payload(payload)
+    marker = f"<!-- agent-worktrees:source codename=brisk-anvil-9999 enc={token} -->"
+    args = parser.parse_args(["identity-github", "decode", marker, "--json"])
+    assert gh_cli.cmd_identity_github(args) == 0
+    decoded = json.loads(capsys.readouterr().out)
+    assert decoded["worktree_id"] == "wt-cli-9999"
+    assert decoded["machine"] == "dev-box"

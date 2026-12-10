@@ -1,0 +1,9 @@
+{
+  "comment": "Add private GitHub repository PR-identity keyring carrier (identity-github), multi-key rotation/decryption, and strict encrypted attribution enforcement.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}

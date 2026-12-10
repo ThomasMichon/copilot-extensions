@@ -46,7 +46,7 @@ import _core_cluster_scan  # noqa: E402 -- must follow the sys.path insert above
 # below (`handler_module != modname`) matches instead of dropping the entry.
 _ADD_PARSERS_MODULES = [
     "agenda_cli", "owner_observation_cli", "worktree_data_cli", "handoff_head_observation",
-    "resolve_cli", "finalize_cli", "attribution_prepare_cli", "identity_vault_cli", "pr_state_cli", "status_cli", "status_bar_cli",
+    "resolve_cli", "finalize_cli", "attribution_prepare_cli", "identity_github_cli", "identity_vault_cli", "pr_state_cli", "status_cli", "status_bar_cli",
     "status_updater_cli", "status_monitor_cli", "historical_daemons_cli", "status_monitor_runtime", "status_monitor_reap_stale",
     "pane_lifecycle", "handoff_cli", "handoff_successor_repair_cli", "handoff_cancel_cli", "list_cli", "claims_cli", "follow_ups_cli",
     "session_metadata_cli", "cleanup_gc_cli", "reap_cli", "reclaim_cli", "resource_producer_cli",
@@ -336,6 +336,7 @@ def test_launch_update_bootstrap_handler_runs_without_full_cluster(monkeypatch, 
     "command, argv",
     [
         ("attribution-prepare", ["attribution-prepare", "--json"]),
+        ("identity-github", ["identity-github", "status", "--json"]),
         ("identity-vault", ["identity-vault", "status", "--json"]),
         ("status", ["status", "--json"]),
         ("claims", ["claims", "--json"]),

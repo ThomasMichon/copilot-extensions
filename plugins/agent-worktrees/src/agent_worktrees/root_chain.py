@@ -594,10 +594,14 @@ def _identity_field_for_marker(
     shape. *record* may be ``None`` (an untracked worktree), in which case
     there is nothing to encrypt.
     """
-    if record is None:
-        return None
     from . import identity_marker
 
+    if record is None:
+        if identity_marker.is_encrypted_identity_required():
+            raise identity_marker.IdentityMarkerError(
+                "Encrypted PR attribution is required, but no managed worktree record is available."
+            )
+        return None
     project = getattr(config, "repo_name", None) or ""
     return identity_marker.identity_marker_field_for_record(
         record, project=project, head=head, this_machine=getattr(config, "machine", "") or "",
