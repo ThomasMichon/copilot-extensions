@@ -1,0 +1,9 @@
+{
+  "comment": "Integrate ordinary standalone and governed startup for committed active isolated watch roots",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}

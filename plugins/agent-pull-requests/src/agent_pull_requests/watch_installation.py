@@ -7,7 +7,7 @@ Lifecycle callers must compose those proofs before using a writer transition.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -192,19 +192,9 @@ class WatchInstallation:
         """Pinned installation identity for an independently durable owner journal."""
         return dict(zip(_PINNED_FIELDS, self._signature, strict=True))
 
-    def require_transition_origin(
-        self, origin: object, *, guard: CutoverLock,
-        environment: Mapping[str, str] | None = None,
+    def _validate_transition_origin_fields(
+        self, origin: object, *, environment: Mapping[str, str] | None = None,
     ) -> None:
-        """Validate historical installation scope under current admission.
-
-        The transition owner must obtain ``origin`` from its validated private
-        journal and separately prove native writer/topology custody. This check
-        neither authenticates a caller's claimed origin nor authorizes adoption.
-        """
-        guard.require_owned()
-        if guard.path != lock_path(self.run_root):
-            raise PermissionError("watch transition origin requires its installation transaction")
         self.require_current(environment=environment)
         current = self.evidence()
         if not isinstance(origin, dict) or set(origin) != set(current):
@@ -221,7 +211,37 @@ class WatchInstallation:
             if not valid:
                 raise PermissionError(f"watch transition origin conflicts at {field}")
         self.require_current(environment=environment)
+
+    def require_transition_origin(
+        self, origin: object, *, guard: CutoverLock,
+        environment: Mapping[str, str] | None = None,
+    ) -> None:
+        """Validate historical installation scope under current admission.
+
+        The transition owner must obtain ``origin`` from its validated private
+        journal and separately prove native writer/topology custody. This check
+        neither authenticates a caller's claimed origin nor authorizes adoption.
+        """
         guard.require_owned()
+        if guard.path != lock_path(self.run_root):
+            raise PermissionError("watch transition origin requires its installation transaction")
+        self._validate_transition_origin_fields(origin, environment=environment)
+        guard.require_owned()
+
+    def require_transition_origin_authorized(
+        self, origin: object, *, verify_authority: Callable[[], None],
+        environment: Mapping[str, str] | None = None,
+    ) -> None:
+        """Validate transition origin inside a child whose controller holds CutoverLock."""
+        verify_authority()
+        self._validate_transition_origin_fields(origin, environment=environment)
+        verify_authority()
+
+    def validate_transition_origin_preflight(
+        self, origin: object, *, environment: Mapping[str, str] | None = None,
+    ) -> None:
+        """Read-only origin preflight before acquiring the installation transaction lock."""
+        self._validate_transition_origin_fields(origin, environment=environment)
 
     @contextmanager
     def transaction(

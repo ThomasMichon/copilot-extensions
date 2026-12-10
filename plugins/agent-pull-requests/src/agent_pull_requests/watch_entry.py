@@ -9,8 +9,7 @@ import argparse
 import os
 import socket
 import sys
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 from uuid import uuid4
 
 from agent_procutil import spawn_daemon
@@ -21,16 +20,12 @@ from zdd.cutover_lock import CutoverLock
 from .watch_control import WatchControlClient, WatchControlOwner, WatchControlServer
 from .watch_custody import endpoint_tuple
 from .watch_driver import WatchDriver
-from .watch_daemon import Fetch, NativeFetch, read_watch_state
+from .watch_daemon import Fetch, NativeFetch
 from .watch_invocation import WatchInvocation
 from .watch_journal import WatchJournal, _regular_bytes, _target_selection, read_known_owner
 from .watch_runtime import WatchInstance
 from .watch_retirement import WatchRetirement
-
-if TYPE_CHECKING:
-    daemon_entrypoint = cast(
-        Callable[..., Callable[[Callable[..., int]], Callable[..., int]]], daemon_entrypoint,
-    )
+from .watch_transition_active import preflight_watch_state
 
 
 def _client(invocation: WatchInvocation, document: dict[str, Any], role: str) -> WatchControlClient:
@@ -203,10 +198,10 @@ def ensure(
     """Ensure an owner is ready; report whether guarded discovery found one."""
     invocation.require_current()
     installation = invocation.fresh_installation()
-    read_watch_state(installation.state_root)
+    preflight_watch_state(installation.state_root, installation=installation)
     with installation.transaction(timeout=timeout, environment={}) as guard:
         invocation.require_current()
-        read_watch_state(installation.state_root)
+        preflight_watch_state(installation.state_root, installation=installation, guard=guard)
         owner = incumbent(invocation, guard, timeout=timeout)
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
             return True
