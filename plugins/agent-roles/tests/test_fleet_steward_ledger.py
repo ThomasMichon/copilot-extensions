@@ -234,6 +234,7 @@ def test_powershell_safe_json_file_and_stdin_args(
     capsys.readouterr()
 
     # @file JSON argument avoids Windows cmd.exe quote stripping.
+    # Under default strict accounting, a paused host counts as coverage debt (streak=0, gaps=1).
     rc = cli.main(
         [
             "--db",
@@ -249,8 +250,28 @@ def test_powershell_safe_json_file_and_stdin_args(
     )
     assert rc == 0
     sweep = json.loads(capsys.readouterr().out)
-    assert sweep["healthy_streak"] == 1
-    assert sweep["coverage_gaps_count"] == 0
+    assert sweep["healthy_streak"] == 0
+    assert sweep["coverage_gaps_count"] == 1
+
+    # Opting into G5a/G5b split allows healthy_streak=1 while keeping paused host in coverage debt.
+    assert cli.main(
+        [
+            "--db", str(db), "charter", "set", "owner-cli",
+            "--mode", "recurring-observation",
+            "--charter-json", '{"accounting_mode":"g5a_g5b"}', "--json",
+        ]
+    ) == 0
+    capsys.readouterr()
+    rc_split = cli.main(
+        [
+            "--db", str(db), "sweep", "record",
+            "--host-coverage", f"@{cov_file}", "--waste-count", "0", "--json",
+        ]
+    )
+    assert rc_split == 0
+    sweep_split = json.loads(capsys.readouterr().out)
+    assert sweep_split["healthy_streak"] == 1
+    assert sweep_split["coverage_gaps_count"] == 1
 
     # Stdin '-' JSON argument works for --active-prs.
     monkeypatch.setattr(sys, "stdin", io.StringIO('[{"repo":"org/r","number":7,"state":"open"}]'))
@@ -282,3 +303,77 @@ def test_powershell_safe_json_file_and_stdin_args(
     assert rc4 == 0
     tr = json.loads(capsys.readouterr().out)
     assert tr["bytes"] <= 700
+
+
+def test_export_import_preserves_active_owner_grant_filter_and_registration_steer_race(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    # 1) Multi-owner export/import preserves owner-a (read-only) over owner-z (steering).
+    src_conn = schema.open_ledger(tmp_path / "src.sqlite3")
+    dst_conn = schema.open_ledger(tmp_path / "dst.sqlite3")
+    try:
+        store.set_charter(src_conn, owner_worktree_id="owner-z", mode="recurring-steering")
+        store.set_charter(src_conn, owner_worktree_id="owner-a", mode="read-only")
+        assert store.get_charter(src_conn)["owner_worktree_id"] == "owner-a"
+        exported = reports.export_ledger(src_conn)
+        assert exported["active_charter_owner"] == "owner-a"
+        reports.import_ledger(dst_conn, exported)
+        assert store.get_charter(dst_conn)["owner_worktree_id"] == "owner-a"
+        assert store.get_charter(dst_conn)["mode"] == "read-only"
+
+        # 2) grant list --target <short-id> finds canonicalized holds.
+        store.upsert_worktree(dst_conn, "host-a-20260101-cafe", host="host-a", disposition="running")
+        store.add_grant_hold(
+            dst_conn, grant_id="h-cafe", target_or_class="cafe", kind="hold",
+            verbatim_text="Hold cafe", origin_ref="op-3",
+        )
+        found = store.list_grants_holds(dst_conn, target_or_class="cafe")
+        assert [g["id"] for g in found] == ["h-cafe"]
+    finally:
+        src_conn.close()
+        dst_conn.close()
+
+    # 3) Concurrent worktree registration + record_steer never produces duplicate open steers.
+    race_db = tmp_path / "race.sqlite3"
+    init_c = schema.open_ledger(race_db)
+    try:
+        store.record_steer(init_c, worktree_id="beef", issue_key="dup-race", msg_id="m0")
+    finally:
+        init_c.close()
+
+    barrier = threading.Barrier(2)
+
+    def _register() -> None:
+        c = schema.open_ledger(race_db)
+        try:
+            barrier.wait(timeout=5.0)
+            store.upsert_worktree(c, "host-r-beef", host="host-r", disposition="running")
+        finally:
+            c.close()
+
+    def _steer() -> None:
+        c = schema.open_ledger(race_db)
+        try:
+            barrier.wait(timeout=5.0)
+            try:
+                store.record_steer(c, worktree_id="host-r-beef", issue_key="dup-race", msg_id="m1")
+            except schema.LedgerError:
+                pass
+        finally:
+            c.close()
+
+    t1 = threading.Thread(target=_register)
+    t2 = threading.Thread(target=_steer)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    check_c = schema.open_ledger(race_db)
+    try:
+        open_steers = store.list_steers(check_c, worktree_id="host-r-beef", status="open")
+        assert len(open_steers) == 1
+    finally:
+        check_c.close()

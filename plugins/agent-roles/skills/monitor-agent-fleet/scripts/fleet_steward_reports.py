@@ -383,9 +383,11 @@ def export_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
         item = dict(row)
         item["charter"] = json.loads(item.pop("charter_json") or "{}")
         charters.append(item)
+    active = get_active_charter_row(conn)
     return {
         "schema_version": SCHEMA_VERSION,
         "exported_at": utc_now(),
+        "active_charter_owner": str(active["owner_worktree_id"]) if active is not None else None,
         "charters": charters,
         "worktrees": list_worktrees(conn, include_finalized=True),
         "grants_holds": list_grants_holds(conn, status="all"),
@@ -414,6 +416,16 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
                 commit=False,
             )
             counts["charters"] += 1
+        active_owner = payload.get("active_charter_owner")
+        if isinstance(active_owner, str) and active_owner:
+            exists = conn.execute(
+                "SELECT 1 FROM charter WHERE owner_worktree_id = ?", (active_owner,)
+            ).fetchone()
+            if exists is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('active_charter_owner', ?)",
+                    (active_owner,),
+                )
         for wt in payload.get("worktrees", []):
             upsert_worktree(
                 conn,
@@ -514,7 +526,11 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
                 gap_count = int(
                     sw.get(
                         "coverage_gaps_count",
-                        sum(1 for info in cov.values() if (info.get("status") if isinstance(info, dict) else str(info)) == "gap"),
+                        sum(
+                            1
+                            for info in cov.values()
+                            if (info.get("status") if isinstance(info, dict) else str(info)) in ("gap", "paused")
+                        ),
                     )
                 )
                 conn.execute(

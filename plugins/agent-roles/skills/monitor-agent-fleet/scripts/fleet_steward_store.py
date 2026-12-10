@@ -61,101 +61,105 @@ def upsert_worktree(
         validate_choice("disposition", disposition, VALID_DISPOSITIONS)
 
     now = updated_at or utc_now()
-    existing = conn.execute(
-        "SELECT * FROM worktrees WHERE worktree_id = ?", (worktree_id,)
-    ).fetchone()
+    manage_tx = commit and not conn.in_transaction
+    if manage_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT * FROM worktrees WHERE worktree_id = ?", (worktree_id,)
+        ).fetchone()
 
-    if existing is None:
-        if not host:
-            raise LedgerError(
-                f"--host is required when inserting a new worktree ({worktree_id!r})",
-                exit_code=2,
+        if existing is None:
+            if not host:
+                raise LedgerError(
+                    f"--host is required when inserting a new worktree ({worktree_id!r})",
+                    exit_code=2,
+                )
+            sid = (short_id or derive_short_id(worktree_id)).lower()
+            conn.execute(
+                """
+                INSERT INTO worktrees (
+                    worktree_id, short_id, host, project, charter_kind,
+                    root_goal, root_source, effort_ref, delivery_bar,
+                    disposition, wait_class, blocker, active_prs_json,
+                    last_delta_at, last_rampup_cursor, brief, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    worktree_id,
+                    sid,
+                    host,
+                    project or "",
+                    charter_kind or "unknown",
+                    root_goal or "",
+                    root_source or "missing",
+                    effort_ref or "",
+                    delivery_bar or "",
+                    disposition or "unknown",
+                    wait_class or "",
+                    blocker or "",
+                    json.dumps(active_prs if active_prs is not None else [], sort_keys=True),
+                    last_delta_at,
+                    last_rampup_cursor,
+                    brief or "",
+                    now,
+                ),
             )
-        sid = (short_id or derive_short_id(worktree_id)).lower()
-        conn.execute(
-            """
-            INSERT INTO worktrees (
-                worktree_id, short_id, host, project, charter_kind,
-                root_goal, root_source, effort_ref, delivery_bar,
-                disposition, wait_class, blocker, active_prs_json,
-                last_delta_at, last_rampup_cursor, brief, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                worktree_id,
-                sid,
-                host,
-                project or "",
-                charter_kind or "unknown",
-                root_goal or "",
-                root_source or "missing",
-                effort_ref or "",
-                delivery_bar or "",
-                disposition or "unknown",
-                wait_class or "",
-                blocker or "",
-                json.dumps(active_prs if active_prs is not None else [], sort_keys=True),
-                last_delta_at,
-                last_rampup_cursor,
-                brief or "",
-                now,
-            ),
-        )
-    else:
-        updates: dict[str, Any] = {"updated_at": now}
-        field_values: list[tuple[str, Any]] = [
-            ("short_id", short_id.lower() if short_id is not None else None),
-            ("host", host),
-            ("project", project),
-            ("charter_kind", charter_kind),
-            ("root_goal", root_goal),
-            ("root_source", root_source),
-            ("effort_ref", effort_ref),
-            ("delivery_bar", delivery_bar),
-            ("disposition", disposition),
-            ("wait_class", wait_class),
-            ("blocker", blocker),
-            (
-                "active_prs_json",
-                json.dumps(active_prs, sort_keys=True) if active_prs is not None else None,
-            ),
-            ("last_delta_at", last_delta_at),
-            ("last_rampup_cursor", last_rampup_cursor),
-            ("brief", brief),
-        ]
-        for col, val in field_values:
-            if val is not None:
-                updates[col] = val
-        set_clause = ", ".join(f"{col} = ?" for col in updates)
-        conn.execute(
-            f"UPDATE worktrees SET {set_clause} WHERE worktree_id = ?",
-            [*updates.values(), worktree_id],
-        )
+            # Atomically reconcile any pre-registration steers/grants stored under
+            # this worktree's short_id in the same transaction before committing.
+            sid_matches = conn.execute(
+                "SELECT COUNT(*) FROM worktrees WHERE lower(short_id) = lower(?)", (sid,)
+            ).fetchone()[0]
+            if sid_matches == 1 and sid.lower() != worktree_id.lower():
+                conn.execute(
+                    "UPDATE steers SET worktree_id = ? WHERE lower(worktree_id) = lower(?)",
+                    (worktree_id, sid),
+                )
+                conn.execute(
+                    "UPDATE grants_holds SET target_or_class = ? WHERE lower(target_or_class) = lower(?)",
+                    (worktree_id, sid),
+                )
+        else:
+            updates: dict[str, Any] = {"updated_at": now}
+            field_values: list[tuple[str, Any]] = [
+                ("short_id", short_id.lower() if short_id is not None else None),
+                ("host", host),
+                ("project", project),
+                ("charter_kind", charter_kind),
+                ("root_goal", root_goal),
+                ("root_source", root_source),
+                ("effort_ref", effort_ref),
+                ("delivery_bar", delivery_bar),
+                ("disposition", disposition),
+                ("wait_class", wait_class),
+                ("blocker", blocker),
+                (
+                    "active_prs_json",
+                    json.dumps(active_prs, sort_keys=True) if active_prs is not None else None,
+                ),
+                ("last_delta_at", last_delta_at),
+                ("last_rampup_cursor", last_rampup_cursor),
+                ("brief", brief),
+            ]
+            for col, val in field_values:
+                if val is not None:
+                    updates[col] = val
+            set_clause = ", ".join(f"{col} = ?" for col in updates)
+            conn.execute(
+                f"UPDATE worktrees SET {set_clause} WHERE worktree_id = ?",
+                [*updates.values(), worktree_id],
+            )
 
-    if commit:
-        conn.commit()
+        if manage_tx or commit:
+            conn.commit()
+    except Exception:
+        if manage_tx and conn.in_transaction:
+            conn.rollback()
+        raise
     row = conn.execute(
         "SELECT * FROM worktrees WHERE worktree_id = ?", (worktree_id,)
     ).fetchone()
     assert row is not None
-    # Reconcile any pre-registration steers or grants stored under this worktree's
-    # short_id once it is registered unambiguously so dedup and hold lookups stay intact.
-    if existing is None:
-        sid_val = str(row["short_id"])
-        sid_matches = conn.execute(
-            "SELECT COUNT(*) FROM worktrees WHERE lower(short_id) = lower(?)", (sid_val,)
-        ).fetchone()[0]
-        if sid_matches == 1 and sid_val.lower() != worktree_id.lower():
-            conn.execute(
-                "UPDATE steers SET worktree_id = ? WHERE lower(worktree_id) = lower(?)",
-                (worktree_id, sid_val),
-            )
-            conn.execute(
-                "UPDATE grants_holds SET target_or_class = ? WHERE lower(target_or_class) = lower(?)",
-                (worktree_id, sid_val),
-            )
-            if commit:
-                conn.commit()
     return row_to_worktree(row)
 
 
@@ -445,8 +449,18 @@ def list_grants_holds(
         clauses.append("status = ?")
         params.append(status)
     if target_or_class:
-        clauses.append("lower(target_or_class) = lower(?)")
-        params.append(target_or_class)
+        resolved_target = target_or_class
+        if target_or_class.strip().lower() != "fleet":
+            try:
+                resolved_target = canonicalize_worktree_ref(conn, target_or_class)
+            except LedgerError:
+                resolved_target = target_or_class
+        if resolved_target.lower() != target_or_class.lower():
+            clauses.append("lower(target_or_class) IN (lower(?), lower(?))")
+            params.extend([target_or_class, resolved_target])
+        else:
+            clauses.append("lower(target_or_class) = lower(?)")
+            params.append(target_or_class)
     if kind:
         validate_choice("kind", kind, VALID_GRANT_KINDS)
         clauses.append("kind = ?")
@@ -576,15 +590,17 @@ def record_steer(
         conn.execute("BEGIN IMMEDIATE")
     try:
         canonical_wid = canonicalize_worktree_ref(conn, worktree_id)
+        short_cand = derive_short_id(canonical_wid)
         if not allow_duplicate:
             existing = conn.execute(
                 """
                 SELECT id, msg_id, sent_at, delivery_stage
                 FROM steers
-                WHERE lower(worktree_id) = lower(?) AND issue_key = ? AND status = 'open'
+                WHERE lower(worktree_id) IN (lower(?), lower(?))
+                  AND issue_key = ? AND status = 'open'
                 ORDER BY id DESC LIMIT 1
                 """,
-                (canonical_wid, issue_key),
+                (canonical_wid, short_cand, issue_key),
             ).fetchone()
             if existing is not None:
                 raise LedgerError(
@@ -719,7 +735,7 @@ def record_sweep(
         raise LedgerError("--waste-count must be >= 0", exit_code=2)
 
     read_hosts = 0
-    gap_hosts = 0
+    debt_hosts = 0
     for host_name, info in host_coverage.items():
         status = info.get("status") if isinstance(info, dict) else str(info)
         validate_choice(
@@ -729,8 +745,8 @@ def record_sweep(
         )
         if status == "read":
             read_hosts += 1
-        elif status == "gap":
-            gap_hosts += 1
+        elif status in ("gap", "paused"):
+            debt_hosts += 1
 
     charter = get_active_charter_row(conn)
     charter_cfg: dict[str, Any] = {}
@@ -742,9 +758,10 @@ def record_sweep(
         except json.JSONDecodeError:
             charter_cfg = {}
 
-    # Default strict all-venue accounting (per assets/CHARTER.md): any coverage gap
-    # resets healthy_streak. Opt-in G5a/G5b split allows cadence relaxation across
-    # reachable hosts while tracking gaps separately.
+    # Default strict all-venue accounting (per assets/CHARTER.md): any unread
+    # host (gap or paused) counts as coverage debt and resets healthy_streak.
+    # Opt-in G5a/G5b split allows cadence relaxation across reachable hosts while
+    # tracking G5b coverage debt separately.
     accounting_mode = str(charter_cfg.get("accounting_mode", "strict")).lower()
     g5a_g5b_enabled = accounting_mode in ("g5a_g5b", "g5a-g5b", "split") or bool(
         charter_cfg.get("g5a_g5b") is True
@@ -754,7 +771,7 @@ def record_sweep(
 
     prev = conn.execute("SELECT healthy_streak FROM sweeps ORDER BY id DESC LIMIT 1").fetchone()
     prev_streak = int(prev["healthy_streak"]) if prev is not None else 0
-    if read_hosts > 0 and waste_count == 0 and (g5a_g5b_enabled or gap_hosts == 0):
+    if read_hosts > 0 and waste_count == 0 and (g5a_g5b_enabled or debt_hosts == 0):
         healthy_streak = prev_streak + 1
     else:
         healthy_streak = 0
@@ -787,7 +804,7 @@ def record_sweep(
             json.dumps(host_coverage, sort_keys=True),
             json.dumps(deltas),
             healthy_streak,
-            gap_hosts,
+            debt_hosts,
             waste_count,
             effective_cadence,
         ),
