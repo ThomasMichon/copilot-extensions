@@ -57,16 +57,18 @@ def _legacy_runtime_probe() -> str:
 
 
 # A pre-rollback session's app-footprint pin selects the retained root. Windows
-# spellings compare case-insensitively with either separator; HOME may be unset.
+# spellings compare case-insensitively with either separator, using only shell
+# built-ins because every launch runs this; HOME may be unset.
 _SH_INHERITED_ROOT = r'''root="${WORKTREE_MANAGER_ROOT:-}"
 if [[ -n "$root" ]]; then
     pin=$root
-    if [[ "${OS:-}" == Windows_NT ]]; then pin=$(printf '%s' "$pin" | tr '\\A-Z' '/a-z'); fi
+    [[ "${OS:-}" != Windows_NT ]] || { pin=${pin//\\//}; shopt -s nocasematch; }
     for profile in "${HOME:-}" "${USERPROFILE:-}"; do
         [[ -n "$profile" ]] || continue
-        if [[ "${OS:-}" == Windows_NT ]]; then profile=$(printf '%s' "$profile" | tr '\\A-Z' '/a-z'); fi
+        [[ "${OS:-}" != Windows_NT ]] || profile=${profile//\\//}
         case "$pin" in "${profile%/}/.copilot-extensions/apps/"*) root= ;; esac
     done
+    shopt -u nocasematch
 fi
 '''
 

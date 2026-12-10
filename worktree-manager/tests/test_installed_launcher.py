@@ -642,14 +642,30 @@ def test_retained_launcher_ignores_an_inherited_app_footprint_root(
         bootstrap.parent.mkdir()
         bootstrap.write_text(f"print({label!r})\n", encoding="utf-8")
     env.update(HOME=str(home), USERPROFILE=str(home))
+    shell = argv[1].endswith(".sh")
     if pin == "app-footprint":
         env["WORKTREE_MANAGER_ROOT"] = str(apps_root)
     elif pin == "app-footprint-spelling":
         if os.name != "nt":
-            pytest.skip("Windows path spelling")
+            # The shell launcher applies Windows spelling rules wherever it runs.
+            env["OS"] = "Windows_NT"
         env["WORKTREE_MANAGER_ROOT"] = str(apps_root).swapcase().replace("\\", "/")
     elif pin == "custom-without-home":
         env.pop("HOME")
+    if shell:
+        # Every launch runs the pin check, so it must not spawn a process.
+        shims = tmp_path / "shims"
+        shims.mkdir()
+        shim = shims / "tr"
+        shim.write_text('#!/bin/sh\necho tr >>"$TR_LOG"\nexec /usr/bin/tr "$@"\n', encoding="utf-8", newline="\n")
+        shim.chmod(0o700)
+        path = [str(shims)]
+        if os.name == "nt":
+            # Git's bin\bash.exe launcher prepends its utilities ahead of a shim.
+            utilities = Path(argv[0]).parent.parent / "usr" / "bin"
+            argv = [str(utilities / "bash.exe"), *argv[1:]]
+            path.append(str(utilities))
+        env.update(PATH=os.pathsep.join([*path, env.get("PATH", "")]), TR_LOG=str(tmp_path / "tr.log"))
     # CE_TERMINAL_LAUNCH forces the CMD launcher's native branch instead of
     # delegating to PowerShell.
     native = [{"CE_TERMINAL_LAUNCH": "1"}] if argv[0] == os.environ.get("COMSPEC") else []
@@ -657,6 +673,7 @@ def test_retained_launcher_ignores_an_inherited_app_footprint_root(
         result = _run(argv, env={**env, **overlay}, cwd=tmp_path)
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == ("custom" if pin.startswith("custom") else "legacy")
+    assert not (tmp_path / "tr.log").exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 native stderr semantics")

@@ -15,7 +15,7 @@ from .automatic_update_ownership import _unique_object
 # Newest first; an older rendering stays recognized until its owner republishes.
 _SELECTION_DIGESTS = {
     "posix": (
-        "4860c752eaacb8b98b7b7d9bae59ebe7394d54ca3207d41dfbb569654a10d96c",
+        "840c1abdd72039944a0c5ed71dde854b5cab05a1596f0d9ca87da291f4a8b527",
         "0056def123305af4e93015d938cb7641f43d4a01bd59aacf8620071969d3b259",
     ),
     "nt": (

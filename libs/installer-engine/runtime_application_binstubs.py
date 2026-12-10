@@ -274,21 +274,50 @@ _SUITE_APPS = ".copilot-extensions/apps/"
 
 # Windows paths compare case-insensitively with either separator; POSIX paths
 # compare exactly, so a case-distinct custom root stays an explicit binding.
+# Every launch runs this, so a Windows pin spelled from a profile, or one that
+# cannot name a footprint default, is decided by shell patterns alone; only a
+# footprint-shaped pin spelled otherwise folds, once, in a single process.
 _SHELL_INHERITED_ROOT = r'''root="${@ENVIRONMENT@:-}"
-if [ -n "$root" ]; then
-    pin=$root
-    if [ "${OS:-}" = Windows_NT ]; then pin=$(printf '%s' "$pin" | tr '\\A-Z' '/a-z'); fi
-    for profile in "${HOME:-}" "${USERPROFILE:-}"; do
+pin=$root home=${HOME:-} user=${USERPROFILE:-}
+if [ -n "$pin" ] && [ "${OS:-}" = Windows_NT ]; then
+    for profile in "$home" "$user"; do
         [ -n "$profile" ] || continue
-        if [ "${OS:-}" = Windows_NT ]; then profile=$(printf '%s' "$profile" | tr '\\A-Z' '/a-z'); fi
-        profile=${profile%/}
-        case "$pin" in
-        "$profile/@DIRECTORY@"|"$profile/@DIRECTORY@/"|"$profile/@APPS@"*) root= ;;
+        case "$profile" in *[\\/]) profile=${profile%?} ;; esac
+        case "$root" in
+        "$profile"[\\/]@ANY_DIRECTORY@|"$profile"[\\/]@ANY_DIRECTORY@[\\/]|"$profile"[\\/]@ANY_APPS@*) pin= ;;
         esac
     done
+    case "$pin" in
+    *[\\/]@ANY_DIRECTORY@|*[\\/]@ANY_DIRECTORY@[\\/]|*[\\/]@ANY_APPS@*)
+        nl='
+'
+        pin=$(printf '%s\n%s\n%s\n.' "$pin" "$home" "$user" | tr '\\A-Z' '/a-z')
+        home=${pin#*"$nl"}
+        user=${home#*"$nl"}
+        pin=${pin%%"$nl"*} home=${home%%"$nl"*} user=${user%%"$nl"*} ;;
+    *) home= user= ;;
+    esac
 fi
+for profile in "$home" "$user"; do
+    [ -n "$pin" ] && [ -n "$profile" ] || continue
+    profile=${profile%/}
+    case "$pin" in
+    "$profile/@DIRECTORY@"|"$profile/@DIRECTORY@/"|"$profile/@APPS@"*) pin= ;;
+    esac
+done
+[ -n "$pin" ] || root=
 [ -n "$root" ] || root=@ROOT@
 '''
+
+
+def _any_case_pattern(path: str) -> str:
+    """A shell pattern matching ``path`` in any letter case with either separator."""
+    return "".join(
+        "[\\\\/]" if character == "/" else
+        f"[{character}{character.upper()}]" if character.isalpha() else character
+        for character in path
+    )
+
 
 _POWERSHELL_INHERITED_ROOT = r'''$root = $env:@ENVIRONMENT@
 if ($root) {
@@ -312,6 +341,8 @@ if (-not $root) { $root = @ROOT@ }
 def _inherited_shell_root(root_environment: str, default_directory: str, root: Path) -> str:
     return (
         _SHELL_INHERITED_ROOT.replace("@ENVIRONMENT@", root_environment)
+        .replace("@ANY_DIRECTORY@", _any_case_pattern(default_directory))
+        .replace("@ANY_APPS@", _any_case_pattern(_SUITE_APPS))
         .replace("@DIRECTORY@", default_directory).replace("@APPS@", _SUITE_APPS)
         .replace("@ROOT@", shlex.quote(str(root)))
     )
