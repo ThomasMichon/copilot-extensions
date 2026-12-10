@@ -19,7 +19,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 
 class OperationStatus(str, Enum):
@@ -421,9 +423,9 @@ class AsyncOperationCoordinator:
         else:
             entry[1] = remaining
 
-    async def _run_store(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    async def _run_store(self, func: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         """Run one SQLite store call on a worker thread and track its future for shutdown drain."""
-        fut: asyncio.Future[Any] = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+        fut: asyncio.Future[_T] = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
         self._store_futures.add(fut)
         fut.add_done_callback(self._store_futures.discard)
         return await asyncio.shield(fut)
