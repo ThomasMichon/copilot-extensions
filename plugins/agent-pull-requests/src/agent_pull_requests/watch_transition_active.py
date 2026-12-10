@@ -21,7 +21,7 @@ from typing import Any, Literal, cast
 
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.cutover_lock import CutoverLock
-from zdd.routing_persistence import PublicationCommitUncertain
+from zdd.routing_persistence import PublicationCommitUncertain, open_reader
 
 from .watch_daemon import Fetch, NativeFetch, read_watch_state, rendezvous_fields, write_lock_data
 from .watch_installation import WatchInstallation
@@ -117,6 +117,60 @@ def _is_concurrent_replacement_error(error: BaseException) -> bool:
     )
 
 
+def _windows_delete_sharing_bytes(path: Path) -> bytes | None:
+    """Read one regular-file snapshot with delete sharing so Windows publication never blocks."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+    ):
+        raise PermissionError("watch journal metadata must be a regular non-link file")
+    try:
+        with open_reader(path) as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise PermissionError(
+                    "watch journal metadata changed before its regular-file read",
+                )
+            content = handle.buffer.read()
+            finished = os.fstat(handle.fileno())
+    except FileNotFoundError:
+        raise PermissionError(
+            "watch journal metadata changed before its regular-file read",
+        ) from None
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        raise PermissionError(
+            "watch journal metadata changed during its bounded read",
+        ) from None
+    identities = [
+        (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+        for item in (info, opened, finished, current)
+    ]
+    metadata_stable = all(
+        (before.st_mode, before.st_ctime_ns) == (after.st_mode, after.st_ctime_ns)
+        for before, after in ((info, current), (opened, finished))
+    )
+    if (
+        any(item != identities[0] for item in identities[1:])
+        or not metadata_stable
+        or not stat.S_ISREG(current.st_mode)
+        or getattr(current, "st_file_attributes", 0) & _REPARSE_POINT
+    ):
+        raise PermissionError("watch journal metadata changed during its bounded read")
+    return content
+
+
+def _read_preflight_isolated_bytes(path: Path) -> bytes | None:
+    if os.name == "nt":
+        return _windows_delete_sharing_bytes(path)
+    return _regular_bytes(path, max_bytes=None)
+
+
 def _inspect_active_isolated_dir(
     paths: WatchStatePaths, *, allow_staging_tmp: bool = False,
     retry_concurrent_replace: bool = False,
@@ -160,7 +214,11 @@ def _inspect_active_isolated_dir(
             raise PermissionError("watch active isolated subscriptions file is missing")
         try:
             require_private(paths.isolated_subscriptions)
-            raw = _regular_bytes(paths.isolated_subscriptions, max_bytes=None)
+            raw = (
+                _read_preflight_isolated_bytes(paths.isolated_subscriptions)
+                if retry_concurrent_replace
+                else _regular_bytes(paths.isolated_subscriptions, max_bytes=None)
+            )
         except PermissionError as exc:
             if (
                 retry_concurrent_replace

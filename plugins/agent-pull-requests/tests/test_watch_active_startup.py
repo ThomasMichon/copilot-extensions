@@ -565,3 +565,172 @@ def test_preflight_retries_concurrent_isolated_publication_while_adoption_stays_
         assert not writer.writer_held
     finally:
         writer.close(timeout=3)
+
+
+def test_windows_delete_sharing_preflight_reader_does_not_block_overlapping_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preflight uses delete-sharing open_reader so overlapping publication succeeds."""
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    _commit_active_legacy_root(state_root, monkeypatch)
+    paths = watch_state_paths(state_root)
+    from zdd.routing_persistence import open_reader as real_open_reader
+
+    publish_succeeded = threading.Event()
+    reader_opened = 0
+
+    def overlapping_open_reader(target: Path) -> Any:
+        nonlocal reader_opened
+        reader_opened += 1
+        handle = real_open_reader(target)
+        if reader_opened == 1:
+            # While the delete-sharing reader handle is open, atomically replace the file.
+            doc = json.loads(paths.isolated_subscriptions.read_bytes())
+            write_private(paths.isolated_subscriptions, doc, create_parent=False)
+            publish_succeeded.set()
+        return handle
+
+    monkeypatch.setattr(watch_transition_active, "open_reader", overlapping_open_reader)
+    monkeypatch.setattr(
+        watch_transition_active,
+        "_read_preflight_isolated_bytes",
+        watch_transition_active._windows_delete_sharing_bytes,
+    )
+    assert preflight_watch_state(state_root) == "active"
+    assert publish_succeeded.is_set()
+    assert reader_opened == 2
+
+
+def test_watch_control_owner_active_root_adopt_rollback_resume_and_unheld_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise WatchControlOwner._control + real authorize_control on an active root."""
+    from uuid import uuid4
+
+    from test_watch_journal import _manifest, _route, _select
+    from test_watch_runtime import _complete
+
+    from agent_pull_requests import watch_invocation
+    from agent_pull_requests.watch_journal import WatchJournal
+    from agent_pull_requests.watch_runtime import WatchInstance
+
+    gen2 = _commit_active_governed_root(tmp_path, monkeypatch)
+    caller_dir = tmp_path / "ctrl-caller"
+    caller_dir.mkdir()
+    runtime = cast(Any, _complete)(gen2, version="2.0.0")
+    manifest = cast(Any, _manifest)(runtime)
+    (gen2.plugin_root / "deploy-manifest.json").write_bytes(manifest)
+    monkeypatch.setattr(watch_invocation, "capture_running", lambda *_a, **_kw: runtime)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(gen2.receipt))
+    monkeypatch.setenv("AGENT_RT_ROOT", str(gen2.plugin_root))
+    monkeypatch.setenv("COPILOT_PLUGIN_ROOT", str(gen2.payload_root))
+    invocation = WatchInvocation(gen2, runtime, str(gen2.receipt))
+
+    owner = WatchControlOwner(
+        invocation, fetch=lambda *_: PRSnapshot(pr_state="open"),
+        poll_interval=0.05, instance_id=str(uuid4()),
+    )
+
+    def send_control(
+        target: WatchControlOwner, journal: WatchJournal, operation: str,
+    ) -> Document:
+        return target.compute("owner-control", {
+            "operation": operation,
+            "instance": target.instance.evidence(),
+            "transactionId": journal.transaction_id,
+            "authorization": journal.authorization,
+            "nonce": str(uuid4()),
+            "timeout": 5.0,
+        })
+
+    try:
+        # 1. Refusal without live CutoverLock authority, then authorized adopt + activate.
+        owner_route = cast(Any, _route)(owner.instance)
+        with gen2.transaction(timeout=5, environment={}) as guard:
+            journal = WatchJournal.begin(
+                gen2, guard, target=runtime, target_manifest=manifest,
+                predecessor=None, environment={},
+            )
+            journal.bind_successor(owner.instance, route=owner_route)
+            journal.advance("draining")
+            journal.advance("released")
+
+        # Transaction lock is released; authorize_control must refuse adopt before writer.lock.
+        refused = send_control(owner, journal, "adopt")
+        assert refused == {"error": "watch-owner-control-refused", "retryable": False}
+        assert not owner.writer.writer_held
+        assert not owner.writer.read_ready
+
+        with gen2.transaction(timeout=5, environment={}) as guard:
+            recovered = WatchJournal.recover(gen2, guard, environment={})
+            adopted = send_control(owner, recovered, "adopt")
+            assert adopted["accepted"] is True
+            assert adopted["writerHeld"] is True
+            assert adopted["readReady"] is True
+            assert adopted["effectsEnabled"] is False
+            assert SUBSCRIBER_CWD in adopted["capabilities"]
+
+            recovered.advance("read-ready")
+            recovered.advance("publishing")
+            cast(Any, _select)(gen2, runtime, route=owner_route)
+            recovered.commit(read_health=owner.health)
+            activated = send_control(owner, recovered, "activate")
+            assert activated["accepted"] is True
+            assert activated["effectsEnabled"] is True
+            recovered.finish(read_health=owner.health)
+            recovered.archive()
+
+        # Verify live isolated v2 registration through WatchControlOwner.compute.
+        reg = owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 55,
+            "subscriber_id": "ctrl-sub",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(caller_dir)},
+        })
+        assert reg["registered"] is True
+        assert reg["callback_cwd"] == str(caller_dir)
+
+        # 2. Authorized drain + rollback resume through WatchControlOwner._control.
+        import subprocess
+
+        from zdd import diagnostics, process_exit
+
+        short_child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(0.05)"],
+        )
+        try:
+            child_start = diagnostics.process_start_time(short_child.pid)
+            assert child_start is not None
+            child_ref = process_exit.open_process(short_child.pid, child_start)
+            successor = WatchInstance(runtime, short_child.pid, child_start, str(uuid4()))
+            with gen2.transaction(timeout=5, environment={}) as guard:
+                journal2 = WatchJournal.begin(
+                    gen2, guard, target=runtime, target_manifest=manifest,
+                    predecessor=owner.instance, environment={},
+                )
+                journal2.bind_successor(successor, route=cast(Any, _route)(successor))
+                journal2.advance("draining")
+                drained = send_control(owner, journal2, "drain")
+                assert drained["accepted"] is True
+                assert drained["writerHeld"] is False
+                assert drained["effectsEnabled"] is False
+                journal2.advance("released")
+                journal2.rollback()
+                short_child.wait(timeout=5)
+                journal2.record_exit("successor", child_ref, timeout=5.0)
+
+                resumed = send_control(owner, journal2, "resume")
+                assert resumed["accepted"] is True
+                assert resumed["writerHeld"] is True
+                assert resumed["readReady"] is True
+                assert resumed["effectsEnabled"] is True
+                assert SUBSCRIBER_CWD in resumed["capabilities"]
+                journal2.finish(read_health=owner.health)
+                journal2.archive()
+        finally:
+            short_child.wait(timeout=5)
+    finally:
+        owner.writer.close(timeout=3)
