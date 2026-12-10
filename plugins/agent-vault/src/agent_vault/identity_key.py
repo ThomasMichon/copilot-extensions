@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import time
 from argparse import Namespace
 from pathlib import Path
@@ -41,18 +42,51 @@ class IdentityKeyError(RuntimeError):
         self.code = code
 
 
-def validate_key(value: str) -> str:
+_MAX_KEYRING_BYTES = 32768
+_MAX_KEYS = 32
+_KID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def _is_canonical_key(value: object) -> bool:
     if not isinstance(value, str):
-        raise IdentityKeyError("malformed_key", "Owner key must be a canonical base64 string for 32 bytes.")
+        return False
     try:
         decoded = base64.b64decode(value, validate=True)
     except (ValueError, binascii.Error):
-        decoded = b""
-    if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != value:
-        raise IdentityKeyError(
-            "malformed_key", "Existing owner key is not canonical base64 for 32 bytes; never replace it."
-        )
-    return value
+        return False
+    return len(decoded) == 32 and base64.b64encode(decoded).decode("ascii") == value
+
+
+def validate_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise IdentityKeyError("malformed_key", "Owner key must be a canonical base64 string for 32 bytes or a v1 keyring.")
+    if _is_canonical_key(value):
+        return value
+    stripped = value.strip()
+    if stripped.startswith("{") and len(value.encode("utf-8")) <= _MAX_KEYRING_BYTES:
+        try:
+            doc = json.loads(stripped)
+        except ValueError:
+            doc = None
+        if (
+            isinstance(doc, dict)
+            and type(doc.get("version")) is int
+            and doc["version"] == 1
+            and isinstance(doc.get("active_kid"), str)
+            and bool(_KID_RE.fullmatch(doc["active_kid"]))
+            and isinstance(doc.get("keys"), dict)
+            and 1 <= len(doc["keys"]) <= _MAX_KEYS
+            and doc["active_kid"] in doc["keys"]
+            and all(
+                isinstance(k, str) and bool(_KID_RE.fullmatch(k)) and _is_canonical_key(v)
+                for k, v in doc["keys"].items()
+            )
+        ):
+            return value
+    raise IdentityKeyError(
+        "malformed_key",
+        "Existing owner key is neither canonical base64 for 32 bytes nor a valid v1 keyring; never replace it.",
+    )
 
 
 def source_context(context: config.ResolvedVault | None = None) -> dict[str, Any]:
