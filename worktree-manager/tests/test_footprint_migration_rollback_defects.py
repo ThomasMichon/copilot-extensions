@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -235,8 +236,8 @@ def test_surviving_service_honors_configured_drain_timeout_for_delayed_shutdown(
         if clock["now"] >= 103.0:
             world.running.clear()
 
-    monkeypatch.setattr(receivers.time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(receivers.time, "sleep", fake_sleep)
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
     footprints = FakeFootprints(home, DISPATCH)
     steps = world.steps(footprints)
     steps.runner = lambda _argv, _env, _timeout, _log: 0
@@ -274,11 +275,13 @@ def test_vault_start_preserves_stopped_failure_distinguishes_inactive_from_parse
 
     # 2. Exit 2 WITHOUT inactive message (e.g., argparse error) must NOT be treated as opt-out.
     steps2 = world1.steps(footprints)
-    steps2.runner = lambda _a, _e, _t, log: (
+
+    def parser_error_runner(_a: Any, _e: Any, _t: float, log: Path) -> int:
         log.parent.mkdir(parents=True, exist_ok=True)
-        or log.write_text("usage: agent-vault: error: unrecognized arguments\n", encoding="utf-8")
-        and 2
-    )
+        log.write_text("usage: agent-vault: error: unrecognized arguments\n", encoding="utf-8")
+        return 2
+
+    steps2.runner = parser_error_runner
     ctx2 = migration.Context(
         home=home, direction=migration.FORWARD, state=states.build_map(home),
         migration_id="m-parser-exit2", enumerator=world1.enumerate,
