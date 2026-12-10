@@ -987,7 +987,14 @@ entry points they call:
   review:)_ a fenced resolver returns a distinct result, so the CLI front
   doors (`bin/agent-worktrees`, the payload launcher) exit 75 rather than
   provision or fall back to a `PATH` interpreter, and managed-session
-  lookup finds no interpreter for that call. Hook processes run payload
+  lookup finds no interpreter for that call. _(Agent-recommended revision,
+  #15943:)_ the forward plan refuses (`front-door-not-fence-aware`) unless
+  every installed AW door honors the fence: the extensionless and `.ps1`
+  doors and any `agent-worktrees.sh` (legacy installs none; an app-footprint
+  activation writes one) carry the fence marker, and the `.cmd` hands off to
+  the `.ps1` beside it. A rollback checks the apply's recorded legacy doors,
+  publishes them before its fence and moves activation-only doors aside.
+  Hook processes run payload
   scripts under a shared interpreter whose image and command line name no
   migrated root, so each takes a writer lease
   (`<suite>/footprint-writers/<pid>.<start>`, an empty file removed when the
