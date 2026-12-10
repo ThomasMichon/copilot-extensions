@@ -459,14 +459,18 @@ def test_create_refuses_invalid_claimant_dir_before_creating_pr(
     assert "--claimant-dir" in payload["error"]
 
 
-def test_create_refuses_claimant_dir_with_worktrees_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+def test_create_routes_claimant_dir_to_native_when_worktrees_command_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     claimant = tmp_path / "tracked"
     claimant.mkdir()
-    monkeypatch.setattr(
-        cli, "_cmd_native", lambda *_a, **_k: pytest.fail("must refuse before native dispatch"),
-    )
+    captured: list[tuple[str | None, str | None]] = []
+
+    def fake_native(args: Any) -> int:
+        captured.append((args.worktrees_command, args.claimant_dir))
+        return 0
+
+    monkeypatch.setattr(cli, "_cmd_native", fake_native)
     rc = cli.main([
         "create",
         "--repo", "octo/example",
@@ -476,9 +480,30 @@ def test_create_refuses_claimant_dir_with_worktrees_command(
         "--claimant-dir", str(claimant),
         "--json",
     ])
+    assert rc == 0
+    assert captured == [(str(tmp_path / "aw"), str(claimant))]
+
+
+def test_merge_refuses_claimant_dir_without_worktrees_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    claimant = tmp_path / "tracked"
+    claimant.mkdir()
+    monkeypatch.setattr(
+        cli, "_github_merge", lambda *_a, **_k: pytest.fail("must refuse legacy merge with --claimant-dir"),
+    )
+    rc = cli.main([
+        "merge",
+        "--repo", "octo/example",
+        "--number", "7",
+        "--claimant-dir", str(claimant),
+        "--json",
+    ])
     assert rc == 2
     payload = json.loads(capsys.readouterr().out)
     assert "--claimant-dir" in payload["error"]
+    assert payload["repo"] == "octo/example"
+    assert payload["number"] == 7
 
 
 def test_governed_claim_resolution_uses_same_cell_prefix_not_path(

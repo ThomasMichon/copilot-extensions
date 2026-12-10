@@ -2,11 +2,29 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
 
 from .native_command import run_command
+
+
+def claimant_run_kwargs(args: Any) -> dict[str, Any]:
+    """Validate ``--claimant-dir`` and return ``run_command`` ``cwd``/``env`` overrides."""
+    raw = getattr(args, "claimant_dir", None)
+    if raw is None:
+        return {}
+    from .github_peer import claimant_subprocess_env, validate_claimant_dir
+
+    return {"cwd": validate_claimant_dir(raw), "env": claimant_subprocess_env()}
+
+
+def anchor_caller_path(raw: str, *, has_claimant_dir: bool) -> str:
+    """Resolve relative caller paths before changing child CWD to ``--claimant-dir``."""
+    if not has_claimant_dir or not raw or "\0" in raw or Path(raw).is_absolute():
+        return raw
+    return os.path.abspath(raw)
 
 
 def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
@@ -28,6 +46,11 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
         }[name], allow_abbrev=False)
         author.add_argument("--repo", required=True, type=repo_type)
         author.add_argument("--worktrees-command", required=True, type=validate_selector)
+        author.add_argument(
+            "--claimant-dir",
+            default=None,
+            help="absolute path to the tracked claimant worktree when running from an arbitrary directory",
+        )
         author.add_argument("--config", help="Explicit delivered worker policy (native only)")
         author.add_argument("--json", action="store_true")
         author.set_defaults(handler=handler)
@@ -70,10 +93,13 @@ def config_options(args: Any) -> list[str]:
 
 
 def capability(args: Any, prefix: list[str], operation: str | None = None) -> dict[str, Any]:
+    run_kwargs = claimant_run_kwargs(args)
     options = config_options(args)
     try:
         response = run_command(
-            [*prefix, "pr-author-capabilities", f"--repo={args.repo}", "--json", *options], timeout=20.0,
+            [*prefix, "pr-author-capabilities", f"--repo={args.repo}", "--json", *options],
+            timeout=20.0,
+            **run_kwargs,
         )
     except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ValueError(
@@ -106,6 +132,7 @@ def capability(args: Any, prefix: list[str], operation: str | None = None) -> di
 
 
 def create_options(args: Any, prefix: list[str]) -> list[str]:
+    has_claimant = getattr(args, "claimant_dir", None) is not None
     workspace = getattr(args, "source_workspace", None)
     expected = getattr(args, "expected_head", None)
     if bool(workspace) != bool(expected):
@@ -115,7 +142,8 @@ def create_options(args: Any, prefix: list[str]) -> list[str]:
             capability(args, prefix, "qualified-create")
         return config_options(args)
     capability(args, prefix, "qualified-create")
-    return [f"--source-workspace={workspace}", f"--expected-head={expected}", *config_options(args)]
+    anchored_workspace = anchor_caller_path(workspace, has_claimant_dir=has_claimant)
+    return [f"--source-workspace={anchored_workspace}", f"--expected-head={expected}", *config_options(args)]
 
 
 def readiness_failure(repo: str, number: int, error: str, *,
@@ -138,8 +166,13 @@ def run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
 
 
 def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
+    run_kwargs = claimant_run_kwargs(args)
+    has_claimant = bool(run_kwargs)
     if args.command == "author-capabilities":
-        return 0, {**capability(args, prefix), "frontend": {"worker-policy-config": True}}
+        return 0, {
+            **capability(args, prefix),
+            "frontend": {"worker-policy-config": True, "claimant-dir": True},
+        }
     if args.command == "ready" and args.number < 1:
         raise ValueError("--number must be positive")
     operation = {"update": "metadata-update", "push": "source-push", "ready": "draft-ready"}[args.command]
@@ -154,7 +187,7 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
         if args.title is not None:
             argv.append(f"--title={args.title}")
         if args.body_file:
-            argv.append(f"--body-file={args.body_file}")
+            argv.append(f"--body-file={anchor_caller_path(args.body_file, has_claimant_dir=has_claimant)}")
         elif args.body is not None:
             argv.append(f"--body={args.body}")
         for value in args.reviewer:
@@ -164,8 +197,9 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     elif args.command == "ready":
         argv.append(f"--number={args.number}")
     else:
+        anchored_workspace = anchor_caller_path(args.workspace, has_claimant_dir=has_claimant)
         argv.extend((
-            f"--workspace={args.workspace}", f"--branch={args.head}",
+            f"--workspace={anchored_workspace}", f"--branch={args.head}",
             f"--expected-head={args.expected_head}",
         ))
         if args.expected_remote_head is not None:
@@ -174,7 +208,7 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
         argv.append(f"--publication-origin={args.publication_origin}")
     argv.extend(f"--publication-label={label}" for label in getattr(args, "publication_label", ()))
     try:
-        return _execute(args, prefix, argv, support)
+        return _execute(args, prefix, argv, support, run_kwargs=run_kwargs)
     except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError) as exc:
         if args.command == "update" and support.get("provider") in ("github", "gitea"):
             from .native_metadata import failure
@@ -187,9 +221,10 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
 
 
 def _execute(args: Any, prefix: list[str], argv: list[str],
-             support: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+             support: dict[str, Any], *,
+             run_kwargs: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
     try:
-        result = run_command([*prefix, *argv], timeout=90.0)
+        result = run_command([*prefix, *argv], timeout=90.0, **(run_kwargs or {}))
     except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
         raise RuntimeError(
             "Native author response is unconfirmed; reconcile the same source/PR before retrying"
