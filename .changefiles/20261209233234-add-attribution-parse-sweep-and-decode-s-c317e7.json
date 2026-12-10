@@ -1,0 +1,9 @@
+{
+  "comment": "Add attribution parse, sweep, and decode subcommands to agent-pull-requests with ranked fleet ownership resolution across the worktrees process boundary.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}

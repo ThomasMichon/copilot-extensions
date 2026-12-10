@@ -777,12 +777,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    from .workspace_cli import add_parser as add_workspace_parser
-    cast(Callable[[Any], None], add_workspace_parser)(subparsers)
-    from .report_cli import add_parser as add_report_parser
-    cast(Callable[[Any], None], add_report_parser)(subparsers)
-    from .attention_cli import add_parser as add_attention_parser
-    add_attention_parser(subparsers)
+    from . import attention_cli, attribution_cli, report_cli, workspace_cli
+    cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
+    cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
+    attention_cli.add_parser(subparsers)
+    attribution_cli.add_parser(subparsers)
 
     status = subparsers.add_parser("status", help="read one pull request by owner/repo + number")
     status.add_argument(

@@ -28,7 +28,24 @@ agent-pull-requests status --repo <owner/repo> --number <n> [--json]
 agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--json]
 agent-pull-requests merge  --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--json]
 agent-pull-requests wait   --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--json]
+agent-pull-requests attribution parse (--text <t> | --body-file <f>) [--json]
+agent-pull-requests attribution sweep --repo <owner/repo> --worktrees-command <path> [--fleet] [--commands <f>] [--author <u>] [--owner-machine <m>] [--unattributed-only] [--match-patch-id] [--json]
+agent-pull-requests attribution decode <token-or-marker> --worktrees-command <path> [--json]
 ```
+
+## Source attribution (`attribution`)
+
+- `attribution parse` extracts `<!-- agent-worktrees:source ... -->` markers
+  (`codename`, `root`, `enc`, `workflow`, or raw internal fields) locally with
+  no external peer invocation.
+- `attribution sweep` delegates to `<worktrees-command> pr-sweep` across the
+  explicit process boundary, ranks each open PR's highest-confidence owner
+  (decrypted `enc=` identity > active claim > local git worktree/ref >
+  exact suffixed codename/session > tracked candidate > workflow automation;
+  bare two-word codename collisions remain unpromoted), and supports
+  `--owner-machine` and `--unattributed-only` filtering.
+- `attribution decode` delegates `enc=` decryption to `<worktrees-command>
+  identity-github decode`.
 
 ## Native `diff`
 
