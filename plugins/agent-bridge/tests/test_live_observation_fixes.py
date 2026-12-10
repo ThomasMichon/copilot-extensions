@@ -349,7 +349,117 @@ def test_duplicate_turn_end_does_not_advance_and_open_tool_preserves_completion(
     assert r_held.json()["ingested"] == 0
     info_held = client.get("/api/v1/live-sessions/sess-held").json()
     assert info_held["turn_state"] == "idle"
-    assert isinstance(info_held["last_turn_completed_at"], float)
+    held_completed = info_held["last_turn_completed_at"]
+    assert isinstance(held_completed, float)
+
+    # Retrying the same held turn_end while replay is still pending must not advance completion time.
+    time.sleep(0.02)
+    r_held_dup = client.post(
+        "/api/v1/live-sessions/sess-held/events",
+        json={"events": [{"type": "assistant.turn_end", "id": "te-held", "data": {}}]},
+    )
+    assert r_held_dup.status_code == 200
+    assert r_held_dup.json()["ingested"] == 0
+    assert client.get("/api/v1/live-sessions/sess-held").json()["last_turn_completed_at"] == held_completed
+
+
+def test_replay_monotonically_advances_stale_completion_without_lowering_live(
+    tmp_db: Database,
+) -> None:
+    client, store, bf = _client(tmp_db)
+    t0 = bf.started_at - 20.0
+    tmp_db.register_live_session(
+        "sess-mono", machine="m", cwd="/w", worktree_id="wt-mono",
+        repo="r", branch="b", pid=509, role=None, now=t0,
+    )
+    t_old = t0 - 50.0
+    t_newer = t0 - 10.0
+    t_older = t0 - 90.0
+    tmp_db.update_live_turn_state(
+        "sess-mono", turn_state="running", last_activity_at=t0, last_turn_completed_at=t_old,
+    )
+    reg = tmp_db.get_live_session("sess-mono")
+    assert reg is not None
+    assert bf.maybe_start(tmp_db, store, reg, now=time.time())
+    r = client.post(
+        "/api/v1/live-sessions/sess-mono/events?replay=true",
+        json={"events": [{"type": "assistant.turn_end", "id": "te-m1", "timestamp": t_newer, "data": {}}]},
+    )
+    assert r.status_code == 200
+    info = client.get("/api/v1/live-sessions/sess-mono").json()
+    assert info["turn_state"] == "running"
+    assert info["last_turn_completed_at"] == t_newer
+
+    # An older completion timestamp must never lower last_turn_completed_at.
+    assert tmp_db.merge_last_turn_completed_at("sess-mono", last_turn_completed_at=t_older) == 0
+    assert client.get("/api/v1/live-sessions/sess-mono").json()["last_turn_completed_at"] == t_newer
+
+
+def test_post_rollover_ingress_session_id_consumes_retained_handoff(tmp_db: Database) -> None:
+    client, _store, bf = _client(tmp_db)
+    now = bf.started_at + 1.0
+    pstart = now - 30.0
+    owner = RuntimeInstallation(
+        "installation-roll",
+        "source-roll",
+        str(tmp_db.db_path.parent),
+        str(tmp_db.db_path.absolute()),
+    )
+    epoch = tmp_db.initialize_runtime_epoch(owner)
+    producer = RuntimeProducer("frontend-roll", 602, "birth-roll")
+    admission = tmp_db.enroll_runtime_producer(owner, epoch.epoch, producer)
+    consumer = InboxConsumer("sess-roll-old", "inc-roll", 602, pstart)
+    assert tmp_db.create_cli_mode_reservation("wt-roll-h", now=now) is not None
+    assert (
+        tmp_db.register_live_session(
+            "sess-roll-old", machine="m", cwd="/w", worktree_id="wt-roll-h",
+            repo="r", branch="b", pid=602, role=None, now=now, process_started_at=pstart,
+        )
+        == "live"
+    )
+    tmp_db.enroll_inbox_consumer(owner, admission, consumer, expected_incarnation=None, now=now)
+    mid = tmp_db.enqueue_live_message(
+        "sess-roll-old", "peer", "rollover steer", now, delivery="steer", runtime_admission=admission,
+    )
+    polled = tmp_db.poll_live_message_handoffs(owner, admission, consumer, now=now)
+    handoff_id = str(polled[0]["handoff"]["id"])
+    assert tmp_db.begin_live_message_handoff(owner, admission, consumer, mid, handoff_id, now=now)
+    assert (
+        tmp_db.record_live_message_handoff(consumer, mid, handoff_id, outcome="sdk_accepted", now=now)
+        == "sdk_accepted"
+    )
+
+    # Same-process session-ID rollover creates alias sess-roll-old -> sess-roll-new.
+    assert (
+        tmp_db.register_live_session(
+            "sess-roll-new", machine="m", cwd="/w", worktree_id="wt-roll-h",
+            repo="r", branch="b", pid=602, role=None, now=now + 1.0, process_started_at=pstart,
+        )
+        == "live"
+    )
+
+    # Original-session event arriving via /live-sessions/sess-roll-old/events clears sdk_accepted.
+    resp = client.post(
+        "/api/v1/live-sessions/sess-roll-old/events",
+        json={
+            "events": [
+                {
+                    "type": "user.message",
+                    "id": "ev-roll-ok",
+                    "data": {
+                        "source": "agent-bridge",
+                        "content": (
+                            f'<agent-message retained-session="sess-roll-old" retained-consumer="inc-roll" '
+                            f'retained-handoff="{handoff_id}" msg-id="{mid}">rollover steer</agent-message>'
+                        ),
+                    },
+                }
+            ]
+        },
+    )
+    assert resp.status_code == 200
+    receipt = tmp_db.live_message_receipt("sess-roll-old", mid)
+    assert receipt is not None and receipt["stage"] == "consumed"
 
 
 def test_same_process_session_id_rollover_preserves_last_turn_completed_at(

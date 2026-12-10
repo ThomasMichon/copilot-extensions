@@ -256,17 +256,19 @@ class _LiveSessionsMixin(LiveControlsMixin):
         )
         return cur.rowcount
 
-    def init_last_turn_completed_at_if_unset(
+    def merge_last_turn_completed_at(
         self,
         session_id: str,
         *,
         last_turn_completed_at: float,
     ) -> int:
-        """Backfill ``last_turn_completed_at`` from replay when still null."""
+        """Monotonically advance ``last_turn_completed_at`` from replay without
+        lowering a newer live timestamp or changing ``turn_state``."""
         cur = self.execute_write(
             "UPDATE live_sessions SET last_turn_completed_at=? "
-            f"WHERE session_id={_CANON} AND last_turn_completed_at IS NULL",
-            (last_turn_completed_at, session_id, session_id),
+            f"WHERE session_id={_CANON} "
+            "AND (last_turn_completed_at IS NULL OR last_turn_completed_at < ?)",
+            (last_turn_completed_at, session_id, session_id, last_turn_completed_at),
         )
         return cur.rowcount
 

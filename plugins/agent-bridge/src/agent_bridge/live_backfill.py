@@ -76,6 +76,19 @@ class HistoryBackfill:
             for batch in p["held"]:
                 store.ingest(sid, batch, worktree_id=worktree_of(sid))
 
+    def held_event_ids(self, session_id: str) -> frozenset[str]:
+        """Return SDK event IDs currently held while *session_id*'s replay is pending."""
+        with self._lock:
+            pending = self._pending.get(session_id)
+            if pending is None:
+                return frozenset()
+            return frozenset(
+                str(ev["id"])
+                for batch in pending["held"]
+                for ev in batch
+                if isinstance(ev, dict) and isinstance(ev.get("id"), str) and ev["id"]
+            )
+
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                worktree_id: str | None) -> int:
         """Ingest a live batch, or hold it while the session's replay is awaited."""

@@ -163,11 +163,11 @@ def apply_replayed_turn_state(
                 last_activity_at=activity_at,
                 last_turn_completed_at=completed_at,
             )
-            return
-    # Migrated v51 sessions already have non-null turn_state but null completion time:
-    # backfill last_turn_completed_at independently without overwriting live turn_state.
-    if completed_at is not None and registration.get("last_turn_completed_at") is None:
-        db.init_last_turn_completed_at_if_unset(
+    # Monotonically merge replayed completion timestamps into populated rows
+    # (migrated v51 rows with null completion, or post-outage rows with stale T1 < T2)
+    # without overwriting live turn_state or lowering a newer live timestamp.
+    if completed_at is not None:
+        db.merge_last_turn_completed_at(
             session_id,
             last_turn_completed_at=completed_at,
         )

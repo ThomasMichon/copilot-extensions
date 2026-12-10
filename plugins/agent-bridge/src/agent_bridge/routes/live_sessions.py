@@ -577,10 +577,12 @@ async def ingest_live_events(
     registered live session -- representation follows registration.
     """
     db = _db(request)
+    ingress_session_id = session_id
     registration = db.get_live_session(session_id)
     if registration is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    # A retired id forwards here: ingest, derive and report under the current id.
+    # A retired id forwards here: ingest, derive and report under the current id,
+    # while receipt consumption preserves the ingress id for retained custody rows.
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
@@ -590,9 +592,14 @@ async def ingest_live_events(
         snapshot_seen_ids,
     )
 
-    already_seen = snapshot_seen_ids(store, session_id) if not replay else frozenset()
+    already_seen = (
+        snapshot_seen_ids(store, session_id)
+        | _backfill.backfill(request.app.state).held_event_ids(session_id)
+        if not replay
+        else frozenset()
+    )
     ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
-    record_consumption(db, session_id, raw)
+    record_consumption(db, ingress_session_id, raw)
 
     if replay:  # an older history, replayed: never overwrites live state or latest_progress
         apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
