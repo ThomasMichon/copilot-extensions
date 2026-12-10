@@ -1,0 +1,9 @@
+{
+  "comment": "Generalize the no-handoff close-out rule (recursive claim settlement, WIP landing, effort reconciliation, and direct finalize) into worktree and finalizing-worktrees skills.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

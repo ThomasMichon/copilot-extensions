@@ -11,6 +11,12 @@ semantics allow a resource to persist without blocking completion merely because
 its bytes remain. Preserve effort, PR, protected-pair and accepted-transfer gates;
 do not clear unfinished responsibility with a generic release.
 
+**No-handoff close-out:** complete the close-out chain directly in the current
+session rather than handing off solely to finalize — recursively settle
+outbound child claims bottom-up, land or explicitly dispose of remaining WIP,
+reconcile the owning effort/tracker, and run `finalize` to a passing result.
+Preserve all safety, PR, and operator-approval gates while doing so.
+
 Finalization does not require deletion. Physical reclamation is a separate
 explicit cleanup decision, initiated by an agent or the user under applicable
 scope and retention policy. Record finalized-retained storage honestly.

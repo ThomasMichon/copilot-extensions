@@ -19,3 +19,10 @@ Verify the parent objective, required publication/merge gates, artifact
 dispositions and child responsibilities. Do not substitute a completed phase
 or a clean Git tree for completion. Report logical finality, retained history
 and actual checkout removal separately; never reconstruct finalization by hand.
+
+**No-handoff close-out:** when the assigned work is complete and only close-out
+remains, finish the full close-out sequence directly in this session — settle
+child claims recursively (`claims show` / `claims sweep`), land or resolve any
+remaining WIP, reconcile the owning effort/tracker, and run `finalize` to a
+clean pass. Never trigger a context handoff solely to close out an
+already-completed worktree.
