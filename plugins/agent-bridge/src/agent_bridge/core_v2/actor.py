@@ -577,18 +577,18 @@ class SessionActor:
                 # durable status before terminating so a stale concurrent retry cannot stop
                 # a replacement Host launched after the first retry completed.
                 async def _recover_pending_stop() -> SessionSnapshot:
-                    self._active_stops += 1
-                    try:
-                        async with self._stop_lock:
-                            if self._closing:
-                                raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-                            fresh = await self._coordinator._run_store(
-                                self._coordinator._store.get,
-                                scope=f"session:{self.session_id}",
-                                dedup_key=dedup_key,
-                            )
-                            if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
-                                return self.snapshot()
+                    async with self._stop_lock:
+                        if self._closing:
+                            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+                        fresh = await self._coordinator._run_store(
+                            self._coordinator._store.get,
+                            scope=f"session:{self.session_id}",
+                            dedup_key=dedup_key,
+                        )
+                        if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
+                            return self.snapshot()
+                        self._active_stops += 1
+                        try:
                             self._stop_generation += 1
                             self._state = SessionState.STOPPED
                             snap = await self._stop_locked()
@@ -601,8 +601,8 @@ class SessionActor:
                                 result={"session_id": snap.session_id, "state": snap.state.value},
                             )
                             return snap
-                    finally:
-                        self._active_stops -= 1
+                        finally:
+                            self._active_stops -= 1
 
                 recovery_task: asyncio.Task[SessionSnapshot] = asyncio.create_task(_recover_pending_stop())
                 self._pending_stop_tasks.add(recovery_task)

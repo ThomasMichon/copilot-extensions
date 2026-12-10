@@ -1198,3 +1198,111 @@ def test_stop_waits_for_delayed_launch_that_loses_reply_and_terminates_host(tmp_
         await engine.shutdown()
 
     asyncio.run(_run())
+
+
+def test_stale_pending_stop_retry_does_not_trip_stopping_during_replacement_attach(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.operations import OperationStore
+
+    async def _run() -> None:
+        db_path = tmp_path / "engine.db"
+        transport = _FakeVenueTransport()
+        attach_calls = 0
+        replacement_attach_entered = asyncio.Event()
+        release_replacement_attach = asyncio.Event()
+
+        async def staged_attach(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            nonlocal attach_calls
+            attach_calls += 1
+            if attach_calls == 2:
+                replacement_attach_entered.set()
+                await release_replacement_attach.wait()
+            return _FakeDriver()
+
+        engine1 = SessionEngine(
+            db_path,
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=staged_attach),
+        )
+        actor1 = engine1.register_session(session_id="sess-stale-pstop", transport=transport, secret_hex=_SECRET_A)
+        snap1 = await actor1.ensure()
+        assert snap1.launch_id is not None
+        await engine1.shutdown()
+
+        with OperationStore(db_path) as store:
+            store.acquire(scope="session:sess-stale-pstop", dedup_key="stop-stale", kind="stop", payload={})
+
+        engine2 = SessionEngine(
+            db_path,
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=staged_attach),
+        )
+        actor2 = engine2.register_session(
+            session_id="sess-stale-pstop",
+            transport=transport,
+            secret_hex=_SECRET_A,
+            launch_id=snap1.launch_id,
+        )
+
+        # Gate retry #2 right after acquire() reads PENDING, and also gate its store.get()
+        # so replacement attach completes WHILE stale retry #2 is blocked inside store.get().
+        retry2_read_pending = threading.Event()
+        release_retry2_acquire = threading.Event()
+        retry2_in_get = threading.Event()
+        release_retry2_get = threading.Event()
+        orig_acquire = engine2._store.acquire
+        orig_get = engine2._store.get
+        acquire_calls = 0
+        get_calls = 0
+
+        def staged_acquire(**kwargs: Any) -> Any:
+            nonlocal acquire_calls
+            res = orig_acquire(**kwargs)
+            if kwargs.get("dedup_key") == "stop-stale":
+                acquire_calls += 1
+                if acquire_calls == 2:
+                    retry2_read_pending.set()
+                    release_retry2_acquire.wait(timeout=5.0)
+            return res
+
+        def staged_get(**kwargs: Any) -> Any:
+            nonlocal get_calls
+            if kwargs.get("dedup_key") == "stop-stale":
+                get_calls += 1
+                if get_calls == 2:
+                    retry2_in_get.set()
+                    release_retry2_get.wait(timeout=5.0)
+            return orig_get(**kwargs)
+
+        engine2._store.acquire = staged_acquire  # type: ignore[method-assign]
+        engine2._store.get = staged_get  # type: ignore[method-assign]
+
+        t_stop1 = asyncio.create_task(actor2.stop(dedup_key="stop-stale"))
+        t_stop2 = asyncio.create_task(actor2.stop(dedup_key="stop-stale"))
+        await asyncio.to_thread(retry2_read_pending.wait, 5.0)
+        await t_stop1
+        assert transport.stops == 1
+
+        # Start replacement ensure (pauses in attach), then let stale retry #2 enter store.get().
+        engine2._store.acquire = orig_acquire  # type: ignore[method-assign]
+        t_replace = asyncio.create_task(actor2.ensure())
+        await asyncio.wait_for(replacement_attach_entered.wait(), timeout=5.0)
+        release_retry2_acquire.set()
+        await asyncio.to_thread(retry2_in_get.wait, 5.0)
+
+        # While stale retry #2 is blocked inside store.get(), replacement finishes attaching:
+        # _stopping must NOT be True, so replacement succeeds and stays IDLE.
+        release_replacement_attach.set()
+        replacement = await asyncio.wait_for(t_replace, timeout=5.0)
+        assert replacement.state is SessionState.IDLE
+        assert transport.launches == 2
+
+        release_retry2_get.set()
+        await t_stop2
+        assert transport.stops == 1
+        assert actor2.snapshot().state is SessionState.IDLE
+        engine2._store.get = orig_get  # type: ignore[method-assign]
+        await engine2.shutdown()
+
+    asyncio.run(_run())
