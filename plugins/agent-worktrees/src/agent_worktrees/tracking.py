@@ -110,11 +110,6 @@ WorktreeKind = Literal["session", "system", "bridge"]
 # shown in the Picker (visibility keys on ``origin`` -- see MANAGED_ORIGINS).
 MANAGED_KINDS: tuple[WorktreeKind, ...] = ("system", "bridge")
 
-# Agent-hosting worktree kinds eligible for a paired external knowledge
-# worktree (`-k`) when the harness requires an external state root. Only
-# daemon-owned `"system"` worktrees are excluded from pairing.
-PAIRABLE_KINDS: tuple[WorktreeKind, ...] = ("session", "bridge")
-
 # A worktree's two orthogonal marks (see the test-chamber
 # worktree-origin-interface-visibility effort / agent-fabric vision behavior
 # ``origin-and-interface-are-marked``):

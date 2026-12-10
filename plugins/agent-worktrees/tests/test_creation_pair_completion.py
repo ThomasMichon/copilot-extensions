@@ -68,14 +68,23 @@ def test_intentional_nonreceiving_no_pair_does_not_consult_receiving_journal(
 
 def test_bridge_kind_carves_and_stamps_paired_knowledge_while_system_skips() -> None:
     calls: list[str] = []
+
+    def carve(*_args: object, **_kwargs: object) -> dict[str, object]:
+        calls.append("carve")
+        return {"pair_id": "bridge-wt"}
+
+    def stamp(*_args: object, **_kwargs: object) -> dict[str, object]:
+        calls.append("stamp")
+        return {"action": "composed"}
+
     bridge_record = cast("WorktreeRecord", SimpleNamespace(
         kind="bridge", worktree_id="bridge-wt", platform="linux", machine_identity=None,
         worktree_path="/synthetic/bridge", receiving_allocation_present=False,
     ))
     assert complete_created_pair(
         _NO_CONFIG, bridge_record, timestamp="20261026-123456", suffix="abcd", no_pair=False,
-        carve=lambda *a, **k: (calls.append("carve"), {"pair_id": "bridge-wt"})[1],
-        stamp=lambda *a, **k: (calls.append("stamp"), {"action": "composed"})[1],
+        carve=carve,
+        stamp=stamp,
     )
     assert calls == ["carve", "stamp"]
 

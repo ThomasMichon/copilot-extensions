@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import codename_tracking, permissions
 from .launch_progress import step
-from .tracking import PAIRABLE_KINDS
+from .paired_allocation_location import PAIRABLE_KINDS
 
 if TYPE_CHECKING:
     from . import config as cfg, tracking

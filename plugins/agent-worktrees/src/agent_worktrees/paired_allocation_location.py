@@ -6,21 +6,37 @@ import json
 import os
 import secrets
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import config as cfg, repos, state_root
+
+if TYPE_CHECKING:
+    from . import tracking
+
+# Agent-hosting worktree kinds eligible for a paired external knowledge
+# worktree (`-k`) when the harness requires an external state root. Only
+# daemon-owned `"system"` worktrees are excluded from pairing.
+PAIRABLE_KINDS: tuple[str, ...] = ("session", "bridge")
 
 
 def _path(project: str, worktree_id: str) -> Path:
     return cfg.tracking_dir(project) / f"{worktree_id}.paired-allocation.json"
 
 
-def reserve(config, worktree_id: str, nonce: str, *, kind="session", no_pair=False, machine_identity=None, platform_name=None) -> None:
-    from .tracking import PAIRABLE_KINDS
-
+def reserve(
+    config: cfg.Config,
+    worktree_id: str,
+    nonce: str,
+    *,
+    kind: str = "session",
+    no_pair: bool = False,
+    machine_identity: object | None = None,
+    platform_name: str | None = None,
+) -> None:
     if kind not in PAIRABLE_KINDS or no_pair or os.environ.get("AGENT_WORKTREES_NO_PAIR"):
         return
     root = state_root.resolve_state_root(config)
-    if not root.requires_external or not root.bound:
+    if not (root.requires_external and root.bound and root.repo and root.path):
         return
     entry = repos.find_repo(root.repo)
     if entry is None or repos.normalize_class(entry.repo_class) not in {"worktree", "knowledge"}:
@@ -68,15 +84,17 @@ def reserve(config, worktree_id: str, nonce: str, *, kind="session", no_pair=Fal
     files([path])
 
 
-def original(record, root, *, legacy: bool = True) -> Path | None:
+def original(record: tracking.WorktreeRecord, root: state_root.StateRoot, *, legacy: bool = True) -> Path | None:
     path = _path(record.repo, record.worktree_id)
     if not path.exists():
         # Before this contract, companion creation always derived from its
         # anchor, even when that repository configured an independent root.
+        assert root.path is not None
         return Path(cfg.derive_worktree_root(root.path)) / f"{record.worktree_id}-k" if legacy else None
     if path.is_symlink() or path.stat().st_size > 16 * 1024:
         raise ValueError("paired allocation intent is redirected or oversized")
     data = json.loads(path.read_text(encoding="utf-8"))
+    assert root.path is not None
     if (
         not isinstance(data, dict)
         or set(data) - {"schema", "project", "worktree_id", "creation_nonce", "repo", "anchor", "path", "owner"}
@@ -97,9 +115,12 @@ def original(record, root, *, legacy: bool = True) -> Path | None:
     return target
 
 
-def receiver_root(config, worktree_id: str, root, retained_path: Path | None) -> tuple[str, Path | None]:
+def receiver_root(
+    config: cfg.Config, worktree_id: str, root: state_root.StateRoot, retained_path: Path | None,
+) -> tuple[str, Path | None]:
     from . import tracking
 
+    assert root.repo is not None and root.path is not None
     receiving = cfg.load_project_config(root.repo, include_control_plane_related_pr=False)
     if receiving.repo_name != root.repo or Path(receiving.default_repo.anchor).resolve() != Path(root.path).resolve():
         raise ValueError("paired allocation conflicts with its receiving repository")
@@ -110,7 +131,8 @@ def receiver_root(config, worktree_id: str, root, retained_path: Path | None) ->
     return (str(retained.parent) if retained else receiving.default_repo.worktree_root), retained
 
 
-def require_receiver_root(root, worktree_root: str, *, retained: bool) -> None:
+def require_receiver_root(root: state_root.StateRoot, worktree_root: str, *, retained: bool) -> None:
+    assert root.repo is not None and root.path is not None
     receiving = cfg.load_project_config(root.repo, include_control_plane_related_pr=False)
     if (
         receiving.repo_name != root.repo
