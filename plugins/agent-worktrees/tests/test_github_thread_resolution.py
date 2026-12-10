@@ -35,7 +35,9 @@ class GitHubBackend:
     def __init__(self, *, resolved: bool = False, outdated: bool = False, host: str = "github.com") -> None:
         self.host = host
         self.actor = "reviewer-bot"
-        self.viewer_permission = "WRITE"
+        self.viewer_permission: str | None = "WRITE"
+        self.viewer_can_resolve: bool | None = None
+        self.viewer_can_unresolve: bool | None = None
         self.pr_author = "pr-author"
         self.pr_state = "OPEN"
         self.repo_id = REPO_ID
@@ -317,23 +319,24 @@ class GitHubBackend:
             else:
                 page_comments = all_comments
                 page_info = {"hasNextPage": False, "endCursor": None}
+            node_payload: dict[str, Any] = {
+                "id": matched_thread["id"],
+                "isResolved": matched_thread["isResolved"],
+                "isOutdated": matched_thread["isOutdated"],
+                "path": matched_thread["path"],
+                "line": matched_thread["line"],
+                "originalLine": matched_thread["originalLine"],
+                "pullRequest": deepcopy(matched_thread["pullRequest"]),
+                "comments": {"pageInfo": page_info, "nodes": deepcopy(page_comments)},
+            }
+            if self.viewer_can_resolve is not None:
+                node_payload["viewerCanResolve"] = self.viewer_can_resolve
+            if self.viewer_can_unresolve is not None:
+                node_payload["viewerCanUnresolve"] = self.viewer_can_unresolve
             return subprocess.CompletedProcess(
                 args,
                 0,
-                json.dumps({
-                    "data": {
-                        "node": {
-                            "id": matched_thread["id"],
-                            "isResolved": matched_thread["isResolved"],
-                            "isOutdated": matched_thread["isOutdated"],
-                            "path": matched_thread["path"],
-                            "line": matched_thread["line"],
-                            "originalLine": matched_thread["originalLine"],
-                            "pullRequest": deepcopy(matched_thread["pullRequest"]),
-                            "comments": {"pageInfo": page_info, "nodes": deepcopy(page_comments)},
-                        }
-                    }
-                }),
+                json.dumps({"data": {"node": node_payload}}),
                 "",
             )
 
@@ -849,3 +852,36 @@ def test_scoped_capture_rechecks_candidate_after_nested_comment_pagination(
     assert report["complete"] is True
     assert report["resolution_candidate"]["available"] is False
     assert report["resolution_candidate"]["changed"] is True
+
+
+def test_app_installation_token_with_null_viewer_permission_uses_thread_capability(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    backend = GitHubBackend(resolved=False)
+    backend.actor = "my-automation-app[bot]"
+    backend.viewer_permission = None
+    backend.viewer_can_resolve = True
+    backend.viewer_can_unresolve = True
+    _configure_env(monkeypatch, tmp_path, backend)
+
+    resolve_exp = backend.expectations(op_id="app:resolve")
+    res = _resolve_gh(resolve_exp)
+    assert res["actions"]["resolution"]["status"] == "confirmed"
+    assert res["actor"] == "my-automation-app[bot]"
+
+    reopen_exp = backend.expectations(op_id="app:reopen")
+    res_reopen = _resolve_gh(reopen_exp, reopening=True)
+    assert res_reopen["actions"]["reopening"]["status"] == "confirmed"
+    assert backend.mutations == [
+        ("resolveReviewThread", THREAD_A),
+        ("unresolveReviewThread", THREAD_A),
+    ]
+
+    # Native false capability refuses even if repository viewerPermission is WRITE.
+    backend.viewer_permission = "WRITE"
+    backend.viewer_can_resolve = False
+    denied_exp = backend.expectations(op_id="app:denied")
+    denied = _resolve_gh(denied_exp)
+    assert denied["actions"]["resolution"]["status"] == "not-attempted"
+    assert "permission" in denied["error"]
+    assert len(backend.mutations) == 2

@@ -254,8 +254,9 @@ a display index is not a native identity.
 
 The owner requires actual authenticated principal and effective native
 permissions (ADO read/PR contribution at repository and target branch; GitHub
-repository `ADMIN`/`MAINTAIN`/`WRITE`/`TRIAGE` permission or PR authorship on
-an `OPEN` PR). It brackets complete candidate/thread reads and rechecks before
+thread `viewerCanResolve`/`viewerCanUnresolve`, falling back to repository
+`ADMIN`/`MAINTAIN`/`WRITE`/`TRIAGE` permission or PR authorship only when those
+fields are absent, on an `OPEN` PR). It brackets complete candidate/thread reads and rechecks before
 dispatch. Only a live active/unresolved discussion qualifies (on ADO, with
 native iteration association); resolved, closed, pending, deleted and
 system/vote-only threads refuse. Comment ownership is not a substitute for native

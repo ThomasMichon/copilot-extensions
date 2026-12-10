@@ -49,7 +49,7 @@ _CONTEXT_QUERY = (
 _THREAD_NODE_QUERY = (
     "query($threadId:ID!,$after:String){"
     "node(id:$threadId){... on PullRequestReviewThread{"
-    "id isResolved isOutdated path line originalLine "
+    "id isResolved isOutdated viewerCanResolve viewerCanUnresolve path line originalLine "
     "pullRequest{id number repository{id nameWithOwner}}"
     "comments(first:50,after:$after){pageInfo{hasNextPage endCursor}"
     "nodes{id databaseId author{login} body createdAt updatedAt "
@@ -511,7 +511,7 @@ class GitHubResolver:
         candidate = candidate_from_pull(self.host, self.repo, self.number, repository, pull)
         return actor, permission, pr_state, candidate, {"author": pr_author}
 
-    def _read_thread(self, expected_candidate: dict[str, Any]) -> dict[str, Any]:
+    def _read_thread(self, expected_candidate: dict[str, Any]) -> tuple[dict[str, Any], dict[str, bool | None]]:
         comments: list[dict[str, Any]] = []
         seen_cursors: set[str] = set()
         after: str | None = None
@@ -548,7 +548,10 @@ class GitHubResolver:
             elif any(
                 node.get(field) != first_node.get(field)
                 or type(node.get(field)) is not type(first_node.get(field))
-                for field in ("isResolved", "isOutdated", "path", "line", "originalLine")
+                for field in (
+                    "isResolved", "isOutdated", "viewerCanResolve", "viewerCanUnresolve",
+                    "path", "line", "originalLine",
+                )
             ):
                 raise RemediationError("Selected discussion changed during nested comment pagination")
             conn = node.get("comments")
@@ -565,7 +568,13 @@ class GitHubResolver:
                     comments.append(parsed)
             if not info["hasNextPage"]:
                 assert first_node is not None
-                return canonical_thread_state(
+                raw_can_resolve = first_node.get("viewerCanResolve")
+                raw_can_unresolve = first_node.get("viewerCanUnresolve")
+                thread_perms: dict[str, bool | None] = {
+                    "can_resolve": raw_can_resolve if type(raw_can_resolve) is bool else None,
+                    "can_unresolve": raw_can_unresolve if type(raw_can_unresolve) is bool else None,
+                }
+                state = canonical_thread_state(
                     native_id=first_node.get("id"),
                     is_resolved=first_node.get("isResolved"),
                     is_outdated=first_node.get("isOutdated"),
@@ -574,6 +583,7 @@ class GitHubResolver:
                     original_line=first_node.get("originalLine"),
                     comments=comments,
                 )
+                return state, thread_perms
             cursor = info.get("endCursor")
             if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
                 raise RemediationError("Native nested discussion pagination cursor is invalid")
@@ -581,7 +591,20 @@ class GitHubResolver:
             after = cursor
         raise RemediationError("Native nested discussion exceeded page bound")
 
-    def _require_permission(self, actor: str, permission: str, pr_author: str) -> None:
+    def _require_permission(
+        self,
+        actor: str,
+        permission: str,
+        pr_author: str,
+        thread_perms: dict[str, bool | None],
+    ) -> None:
+        native_can = thread_perms["can_unresolve"] if self.reopening else thread_perms["can_resolve"]
+        if native_can is True:
+            return
+        if native_can is False:
+            raise RemediationError(
+                "Authenticated principal lacks native thread-resolution permission on this PR"
+            )
         if permission in _WRITE_PERMISSIONS:
             return
         if pr_author and actor.casefold() == pr_author.casefold():
@@ -598,9 +621,9 @@ class GitHubResolver:
             raise RemediationError("Actual authenticated native principal changed")
         if require_open and pr_state != "OPEN":
             raise RemediationError(f"Selected PR is not open (state={pr_state})")
+        thread_state, thread_perms = self._read_thread(before)
         if require_open:
-            self._require_permission(actor, permission, meta["author"])
-        thread_state = self._read_thread(before)
+            self._require_permission(actor, permission, meta["author"], thread_perms)
         fingerprint = thread_fingerprint(thread_state)
         self.observed_thread = {
             "id": self.thread,
@@ -616,7 +639,7 @@ class GitHubResolver:
         if require_open and after_state != "OPEN":
             raise RemediationError(f"Selected PR is not open (state={after_state})")
         if require_open:
-            self._require_permission(after_actor, after_perm, after_meta["author"])
+            self._require_permission(after_actor, after_perm, after_meta["author"], thread_perms)
         if before != after:
             raise RemediationError("Native candidate changed during discussion acquisition")
         target = "github-" + digest([self.host, after["repository_id"], self.number])
