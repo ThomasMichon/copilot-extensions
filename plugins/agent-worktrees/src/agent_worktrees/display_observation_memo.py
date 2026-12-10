@@ -119,7 +119,10 @@ class _PackedReads:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._reads: dict[str, tuple[tuple[int, ...], dict[str, str], bool]] = {}
-        self._upstream: dict[tuple[str, int, str], tuple[tuple[str, str] | None, tuple[int, int] | None]] = {}
+        self._upstream: dict[
+            tuple[str, int, str],
+            tuple[tuple[str, str] | None, tuple[tuple[int, ...] | None, ...]],
+        ] = {}
         self._common_settings: dict[str, tuple[Any, ...]] = {}
         self._closed = False
 
@@ -155,22 +158,25 @@ class _PackedReads:
         self, name: str, git_dir: Path, common: Path, packed: dict[str, str],
     ) -> tuple[str, str] | None:
         """Resolve an upstream ref once per common dir inside one display sweep."""
+        if (
+            not name or name.startswith("-") or _refs._is_object_id(name)
+            or any(token in name for token in _refs._UNSAFE)
+        ):
+            return None
         if not name.startswith("refs/") and (git_dir / name).exists():
             return None
         cache_key = (os.path.normcase(os.path.normpath(common)), id(packed), name)
+        before = tuple(_file_identity(common / rule.format(name)) for rule in _refs._RULES)
         with self._lock:
             cached = None if self._closed else self._upstream.get(cache_key)
-        if cached is not None:
-            resolved, loose_stamp = cached
-            if resolved is not None and (
-                loose_stamp is None or _refs._stamp(common / resolved[0]) == loose_stamp
-            ):
-                return resolved
+        if cached is not None and cached[1] == before:
+            return cached[0]
         resolved = _refs._resolve(name, git_dir, common, packed)
-        loose_stamp = _refs._stamp(common / resolved[0]) if resolved is not None else None
-        with self._lock:
-            if not self._closed:
-                self._upstream[cache_key] = (resolved, loose_stamp)
+        after = tuple(_file_identity(common / rule.format(name)) for rule in _refs._RULES)
+        if after == before:
+            with self._lock:
+                if not self._closed:
+                    self._upstream[cache_key] = (resolved, before)
         return resolved
 
     def shared_settings(self, git_dir: Path, common: Path) -> tuple[Any, ...] | None:
@@ -527,7 +533,9 @@ def _lookup(
     if current is None or current.local != entry.stamp.local:
         _drop(memo_key, entry)
         return None
-    if current.upstream != entry.stamp.upstream and now - entry.stored_at >= tier.upstream_grace:
+    if current.upstream != entry.stamp.upstream and (
+        entry.provisional_ttl is not None or now - entry.stored_at >= tier.upstream_grace
+    ):
         _drop(memo_key, entry)
         return None
     if dirty_count is not None and now - entry.verified_at >= tier.dirty_ttl:

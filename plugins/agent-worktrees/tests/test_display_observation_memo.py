@@ -320,6 +320,31 @@ def test_patch_equivalent_completed_is_provisionally_reused_only_in_display_scop
     # Ref movement invalidates immediately even within the provisional window.
     _ref(common, "refs/heads/worktree/x", _MOVED)
     assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+    # Upstream movement also invalidates provisional entries immediately, bypassing upstream_grace.
+    _ref(common, "refs/remotes/origin/main", _MOVED)
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_same_scope_upstream_cache_observes_loose_override_and_competing_ref(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+) -> None:
+    common, _git_dir, worktree = layout
+    _pack_upstream(common, _BASE)
+    assert _classify(worktree, tier=memo.HOT).state is WorktreeState.WIP
+
+    # 1. Packed-only upstream gains a loose override inside the same display_scope.
+    with memo.display_scope({_ID: memo.HOT}):
+        assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
+        _ref(common, "refs/remotes/origin/main", _MOVED)
+        assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
+        assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
+
+        # 2. Competing ref makes origin/main ambiguous inside the same display_scope.
+        _ref(common, "refs/heads/origin/main", _BLOB)
+        assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
 
 
 @pytest.mark.portfolio_tier("T1")
