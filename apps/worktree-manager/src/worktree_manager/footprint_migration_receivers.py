@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
 from . import footprint_migration_processes as processes
+from . import footprint_migration_registrations as registrations_mod
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
 
@@ -266,6 +267,7 @@ class ReceiverSteps:
         runner: Runner = run_logged, retire: Retire = retire_other,
         service_timeout: float = SERVICE_TIMEOUT_S, stage_deadline: float = STAGE_DEADLINE_S,
         monitor: Monitor = monitors.retire, monitor_grace: float = monitors.GRACE_S,
+        registrations: registrations_mod.Backend | None = None,
     ) -> None:
         self.footprint = footprint
         self.footprints: Footprints = footprints or RealFootprints()
@@ -273,6 +275,7 @@ class ReceiverSteps:
         self.retire = retire
         self.monitor = monitor
         self.monitor_grace = monitor_grace
+        self.registrations = registrations
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
@@ -287,6 +290,22 @@ class ReceiverSteps:
         self.started: list[str] = []
         self.activated = False
         self.incoming_snapshot: Path | None = None
+
+    def _registrations(self, home: Path) -> registrations_mod.Registrations:
+        backend = (
+            self.registrations if self.registrations is not None
+            else registrations_mod.host_backend(home)
+        )
+        return registrations_mod.Registrations(home, backend)
+
+    @staticmethod
+    def _sides(context: Context) -> tuple[str, str]:
+        if context.direction == FORWARD:
+            return registrations_mod.LEGACY, registrations_mod.NEW
+        return registrations_mod.NEW, registrations_mod.LEGACY
+
+    def describe(self, context: Context) -> dict[str, Any]:
+        return self._registrations(context.home).describe()
 
     # -- planning -------------------------------------------------------------
 
@@ -360,6 +379,12 @@ class ReceiverSteps:
             refusals.append({"step": "switch", "reason": "manager-launcher-missing",
                              "detail": "the Manager daemon hand-off runs 'worktree-manager "
                              "mux-daemon ensure' through the global launcher"})
+        registration_info = self._registrations(home).describe()
+        if "registrationScanError" in registration_info:
+            refusals.append({
+                "step": "quiesce", "reason": "registration-scan-failed",
+                "detail": registration_info["registrationScanError"],
+            })
         return refusals
 
     @staticmethod
@@ -514,6 +539,8 @@ class ReceiverSteps:
         # Filled as each stop runs, so a failure restarts only what may have stopped.
         self.stopped = []
         self.retired = []
+        outgoing, _incoming = self._sides(context)
+        held_regs = self._registrations(context.home).hold(context.migration_id, outgoing)
         vault = lifecycle.configuration_prefix(holders.get("agent-vault", ()))
         if vault:
             self.service_options["agent-vault"] = vault
@@ -528,6 +555,8 @@ class ReceiverSteps:
             error.partial.update({
                 "waitingFor": [*waiting, *self._unretired(holders)], "notes": self._notes(done),
             })
+            if held_regs["held"]:
+                error.partial["registrations"] = held_regs
             if self.retired:
                 error.partial["retired"] = list(self.retired)
             raise
@@ -535,6 +564,8 @@ class ReceiverSteps:
             "stopped": stopped, "waitingFor": [*waiting, *self._unretired(holders)],
             "notes": self._notes(stopped),
         }
+        if held_regs["held"]:
+            result["registrations"] = held_regs
         if self.retired:
             result["retired"] = list(self.retired)
         return result
@@ -591,8 +622,13 @@ class ReceiverSteps:
                       "manager": self._hand_off(context, home / ".worktree-manager")}
         if self.owed:
             result["restart"] = list(self.owed)
+        _outgoing, incoming = self._sides(context)
+        reg_result, reg_errors = self._registrations(home).align(context.migration_id, incoming)
+        if any(reg_result.values()):
+            result["registrations"] = reg_result
         result["started"], failures = self._attempt_start(context, starting)
         result["notes"] = self._notes(result["started"])
+        failures = [*reg_errors, *failures]
         if failures:
             raise StepFailed(failures, result)
         return result
@@ -634,10 +670,14 @@ class ReceiverSteps:
         if not self.activated:
             return {"status": "nothing-switched"}
         home = context.home
+        outgoing, _incoming = self._sides(context)
+        held_regs = self._registrations(home).hold(context.migration_id, outgoing)
         # Activation may itself start services, so stop every incoming one found running.
         incoming = self._running(context, self._incoming_roots(context))
         running = set(self.started) | set(incoming)
         result: dict[str, Any] = {"stopped": self._stop(context, sorted(running), incoming)}
+        if held_regs["held"]:
+            result["registrations"] = held_regs
         # A stop is acknowledged before its server exits: nothing moves back to the
         # outgoing side, nor is its state compared, while an incoming writer remains.
         found = processes.drain(
@@ -734,6 +774,16 @@ class ReceiverSteps:
                 )
             except Exception as error:  # noqa: BLE001 - the services still start
                 failures.append(f"manager hand-off failed: {_failure(error)}")
+        _outgoing, incoming = self._sides(context)
+        try:
+            reg_result, reg_errors = self._registrations(context.home).align(
+                context.migration_id, incoming,
+            )
+            if any(reg_result.values()):
+                result["registrations"] = reg_result
+            failures += reg_errors
+        except Exception as error:  # noqa: BLE001 - the services still start on the kept side
+            failures.append(f"registration alignment failed: {_failure(error)}")
         result["started"], started_failures = self._attempt_start(
             context, [*self.stopped, *self.owed],
         )
@@ -746,10 +796,24 @@ class ReceiverSteps:
         """Restart what quiesce stopped; ``unswitch`` already restored the launchers."""
         if self.activated:
             raise RuntimeError("the incoming launchers are still in place; services not started")
-        started, failures = self._attempt_start(context, self.stopped)
+        outgoing, _incoming = self._sides(context)
+        result: dict[str, Any] = {}
+        failures: list[str] = []
+        try:
+            reg_result, reg_errors = self._registrations(context.home).align(
+                context.migration_id, outgoing,
+            )
+            if any(reg_result.values()):
+                result["registrations"] = reg_result
+            failures += reg_errors
+        except Exception as error:  # noqa: BLE001 - services still restart
+            failures.append(f"registration alignment failed: {_failure(error)}")
+        started, start_failures = self._attempt_start(context, self.stopped)
+        result["started"] = started
+        failures += start_failures
         if failures:
-            raise StepFailed(failures, {"started": started})
-        return {"started": started}
+            raise StepFailed(failures, result)
+        return result
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         home = context.home

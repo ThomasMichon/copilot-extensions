@@ -351,6 +351,9 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
         "revertible": applied["migrationId"] if applied else None,
         "forwarding": forwarding.report(home),
     }
+    describe = getattr(steps, "describe", None)
+    if callable(describe):
+        report.update(describe(context))
     recorded = None if context.direction == FORWARD or applied is None else applied["migrationId"]
     refusals += forwarding.front_door_refusals(home, recorded) + steps.preflight(context)
     return report, refusals

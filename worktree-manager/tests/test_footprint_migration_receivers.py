@@ -362,7 +362,7 @@ MONITORED = {**DISPATCH, "agent-worktrees": ("1.0", ("agent-worktrees",))}
 def monitor_profile(home: Path) -> World:
     dispatch_profile(home)
     write(home / ".agent-worktrees" / "current-version", "1.0\n")
-    install_launcher(home, "agent-worktrees", "legacy agent-worktrees\n")
+    install_launcher(home, "agent-worktrees", "legacy agent-worktrees %~dp0agent-worktrees.ps1 AW_FENCED\n")
     world = World(home)
     world.start("agent-worktrees", "legacy")
     world.start("agent-dispatch", "legacy")
