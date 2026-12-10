@@ -607,18 +607,24 @@ def test_already_resolved_refuses_resolve_and_active_refuses_reopen(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     backend = GitHubBackend(resolved=True)
+    backend.dynamic_capabilities = True
     _configure_env(monkeypatch, tmp_path, backend)
-    expected = backend.expectations()
-    res = _resolve_gh(expected)
-    assert res["actions"]["resolution"]["status"] == "not-attempted"
-    assert not backend.mutations
+    res = _resolve_gh(backend.expectations())
+    assert res["actions"]["resolution"]["status"] == "not-attempted" and not backend.mutations
+    assert "Only an unresolved" in res["error"] and res["observed_thread"]["is_resolved"] is True
 
     backend2 = GitHubBackend(resolved=False)
+    backend2.dynamic_capabilities = True
     _configure_env(monkeypatch, tmp_path, backend2)
-    expected2 = backend2.expectations(op_id="reopen:active")
-    res2 = _resolve_gh(expected2, reopening=True)
-    assert res2["actions"]["reopening"]["status"] == "not-attempted"
-    assert not backend2.mutations
+    res2 = _resolve_gh(backend2.expectations(op_id="reopen:active"), reopening=True)
+    assert res2["actions"]["reopening"]["status"] == "not-attempted" and not backend2.mutations
+    assert "Only a resolved" in res2["error"] and res2["observed_thread"]["is_resolved"] is False
+
+    stale_exp = backend2.expectations(op_id="resolve:raced")
+    backend2.threads[THREAD_A]["isResolved"] = True
+    raced = _resolve_gh(stale_exp)
+    assert raced["actions"]["resolution"]["status"] == "not-attempted"
+    assert "fingerprint changed" in raced["error"] and raced["observed_thread"]["is_resolved"] is True
 
 
 @pytest.mark.parametrize("fault,expected_status", [
@@ -889,6 +895,7 @@ def test_app_installation_token_with_null_viewer_permission_uses_thread_capabili
     denied = _resolve_gh(denied_exp)
     assert denied["actions"]["resolution"]["status"] == "not-attempted"
     assert "permission" in denied["error"]
+    assert denied["observed_thread"]["is_resolved"] is False
     assert len(backend.mutations) == 2
 
 

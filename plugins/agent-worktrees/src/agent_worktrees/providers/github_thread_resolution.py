@@ -627,8 +627,6 @@ class GitHubResolver:
         if require_open and pr_state != "OPEN":
             raise RemediationError(f"Selected PR is not open (state={pr_state})")
         thread_state, thread_perms = self._read_thread(before)
-        if require_open and check_permission:
-            self._require_permission(actor, permission, meta["author"], thread_perms)
         fingerprint = thread_fingerprint(thread_state)
         self.observed_thread = {
             "id": self.thread,
@@ -637,13 +635,20 @@ class GitHubResolver:
             "is_resolved": thread_state["is_resolved"],
             "is_outdated": thread_state["is_outdated"],
         }
+        state_eligible = (
+            thread_state["is_resolved"] is True
+            if self.reopening
+            else thread_state["is_resolved"] is False
+        )
+        if require_open and check_permission and state_eligible:
+            self._require_permission(actor, permission, meta["author"], thread_perms)
         after_actor, after_perm, after_state, after, after_meta = self._read_context()
         self.observed_candidate = after
         if after_actor != actor:
             raise RemediationError("Actual authenticated native principal changed")
         if require_open and after_state != "OPEN":
             raise RemediationError(f"Selected PR is not open (state={after_state})")
-        if require_open and check_permission:
+        if require_open and check_permission and state_eligible:
             self._require_permission(after_actor, after_perm, after_meta["author"], thread_perms)
         if before != after:
             raise RemediationError("Native candidate changed during discussion acquisition")
