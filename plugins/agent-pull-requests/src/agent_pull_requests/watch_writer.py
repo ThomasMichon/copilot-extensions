@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from zdd.cutover_lock import CutoverLock
 
     from .watch_installation import WatchInstallation
+    from .watch_transition_active import ActiveAuthority
 
 
 class WatchWriter:
@@ -54,6 +55,7 @@ class WatchWriter:
         self._drain_started = False
         self._preparation_guard: Callable[[], None] | None = None
         self._strict_custody = False
+        self._active_authority: ActiveAuthority | None = None
         self._closed = False
 
     @property
@@ -98,6 +100,8 @@ class WatchWriter:
         self._remaining(deadline)
 
     def _acquire_and_reload(self, deadline: float) -> None:
+        if self._active_authority is not None:
+            raise PermissionError("active isolated watch writer cannot fall back to legacy adoption")
         self._read_ready = False
         guard = self._preparation_guard
         try:
@@ -143,7 +147,15 @@ class WatchWriter:
             return
         try:
             self._assert_process()
-            self._lease.held_file_identity()
+            held = self._lease.held_file_identity()
+            if self._active_authority is not None:
+                from .watch_storage import watch_state_paths
+
+                if (
+                    self._lease.lock_path != watch_state_paths(self.root).writer_lock
+                    or held != self._active_authority.lease_identity
+                ):
+                    raise PermissionError("watch active isolated writer lease identity changed")
             if not self.read_ready:
                 raise PermissionError("watch writer requires readoption before callback effects")
         except Exception:
@@ -343,6 +355,100 @@ class WatchWriter:
             timeout=timeout, installation=installation, guard=guard, sealed=True, importing=True,
         )
 
+    def _bind_active_authority(self, authority: ActiveAuthority, deadline: float) -> None:
+        from .watch_transition_active import (
+            read_active_subscriptions,
+            write_active_subscriptions,
+        )
+
+        def read_isolated() -> list[dict[str, Any]]:
+            return read_active_subscriptions(
+                self.root, self._lease,
+                expected_journal=authority.journal_bytes,
+                expected_lease_identity=authority.lease_identity,
+            )
+
+        def write_isolated(
+            entries: list[dict[str, Any]], before_replace: Callable[[], None] | None,
+        ) -> None:
+            write_active_subscriptions(
+                self.root, self._lease, entries,
+                expected_journal=authority.journal_bytes,
+                expected_lease_identity=authority.lease_identity,
+                before_replace=before_replace,
+            )
+
+        self.daemon.set_state_storage(
+            read_state=read_isolated, write_state=write_isolated,
+            timeout=self._remaining(deadline),
+        )
+        self.daemon.reload_state(
+            timeout=self._remaining(deadline),
+            read_state=read_isolated,
+            retain_legacy=True,
+        )
+        if self._lease.held_file_identity() != authority.lease_identity:
+            raise PermissionError("watch active isolated writer lease identity changed during reload")
+        self.daemon.set_persistence_guard(None, timeout=self._remaining(deadline))
+        self._preparation_guard = None
+        self._active_authority = authority
+        self._strict_custody = True
+        self._read_ready = True
+
+    def adopt_active_state_transition(
+        self, *, timeout: float, installation: WatchInstallation | None = None,
+        guard: CutoverLock | None = None,
+    ) -> dict[str, Any]:
+        """Adopt a committed active isolated root under writer.lock; effects remain off."""
+        from zdd.cutover_lock import lock_path
+
+        from .watch_transition_active import adopt_active
+        from .watch_transition_recovery import _controller_environment
+
+        with self._operation(timeout) as deadline:
+            def validate() -> None:
+                self._validate("adopt-active-state-transition", deadline)
+                if installation is not None:
+                    if guard is None:
+                        raise PermissionError("watch active adoption requires an installation transaction")
+                    guard.require_owned()
+                    if guard.path != lock_path(installation.run_root):
+                        raise PermissionError("watch active adoption requires its own installation transaction")
+                    installation.require_current(environment=_controller_environment())
+                    if installation.state_root != self.root:
+                        raise PermissionError("watch active adoption installation state root differs")
+                elif guard is not None:
+                    raise PermissionError("watch legacy active adoption has no installation transaction")
+                if not self.daemon.quiescent:
+                    if not self._strict_custody or self.daemon.effects_enabled:
+                        raise PermissionError("watch active adoption requires completed quiescence")
+                if self.daemon.effects_enabled:
+                    raise PermissionError("watch active adoption requires completed quiescence")
+                if self.daemon.has_legacy_pending() and self._active_authority is None:
+                    raise RuntimeError("watch active adoption cannot discard queued legacy callbacks")
+
+            def check_deadline() -> None:
+                self._remaining(deadline)
+
+            validate()
+            if not self.daemon.quiescent:
+                self._reject_preparation()
+                self.daemon.settle_workers(
+                    timeout=self._remaining(deadline), preserve_queued=True,
+                )
+            self._read_ready = False
+            self._strict_custody = True
+            try:
+                authority, _ = adopt_active(
+                    self.root, self._lease, installation=installation, guard=guard,
+                    validate=validate, check_deadline=check_deadline,
+                )
+                self._bind_active_authority(authority, deadline)
+                return authority.journal
+            except BaseException:
+                self._reject_preparation()
+                raise
+
     def _recover_state_transition(
         self, *, timeout: float, installation: WatchInstallation | None,
         guard: CutoverLock | None, sealed: bool, sealing: bool = False, importing: bool = False,
@@ -476,7 +582,28 @@ class WatchWriter:
             if not self._drain_started:
                 raise RuntimeError("watch writer is not a drained predecessor")
             if not self.writer_held:
-                self._acquire_and_reload(deadline)
+                if self._active_authority is not None:
+                    if self._active_authority.governed:
+                        raise PermissionError(
+                            "governed active watch writer requires adopt_active_state_transition",
+                        )
+                    from .watch_transition_active import adopt_active
+
+                    def check_resume_deadline() -> None:
+                        self._remaining(deadline)
+
+                    try:
+                        authority, _ = adopt_active(
+                            self.root, self._lease, installation=None, guard=None,
+                            validate=lambda: self._validate("resume", deadline),
+                            check_deadline=check_resume_deadline,
+                        )
+                        self._bind_active_authority(authority, deadline)
+                    except Exception:
+                        self._reject_preparation()
+                        raise
+                else:
+                    self._acquire_and_reload(deadline)
             if not self.read_ready:
                 raise RuntimeError("watch writer must be read-ready before resumption")
             try:
