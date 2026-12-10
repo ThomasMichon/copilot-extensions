@@ -319,6 +319,7 @@ async def start(
                     ))
                     from .session_manager import DaemonDrainingError
                     from .local_launch_preparation import LocalLaunchPreparationError
+                    from .placement_admission import PlacementAdmissionError
 
                     async def before_launch() -> None:
                         try:
@@ -353,6 +354,12 @@ async def start(
                         _update(db, digest, state="allocated")
                         raise AcquisitionRefused(
                             "creation_preparation_failed", str(exc), effect="not_started",
+                        ) from exc
+                    except PlacementAdmissionError as exc:
+                        if db.get_session(operation["session_id"]) is None:
+                            _update(db, digest, state="allocated")
+                        raise AcquisitionRefused(
+                            exc.code, exc.message, effect="not_started",
                         ) from exc
                     except AgentHostingError:
                         if db.get_session(operation["session_id"]) is None:

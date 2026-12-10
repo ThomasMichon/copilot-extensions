@@ -216,7 +216,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             self.execute_write(
                 "UPDATE live_sessions SET turn_state=?, last_activity_at=?, "
                 "last_turn_completed_at=?, updated_at=? "
-                f"WHERE session_id={_CANON}",
+                f"WHERE session_id={_CANON} AND status != 'taken-over'",
                 (
                     turn_state,
                     last_activity_at,
@@ -229,7 +229,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             return
         self.execute_write(  # alias-aware like ack_live_messages (rollover between them)
             "UPDATE live_sessions SET turn_state=?, last_activity_at=?, "
-            f"updated_at=? WHERE session_id={_CANON}",
+            f"updated_at=? WHERE session_id={_CANON} AND status != 'taken-over'",
             (turn_state, last_activity_at, last_activity_at, session_id, session_id),
         )
 
@@ -286,7 +286,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
         """
         cur = self.execute_write(
             "UPDATE live_sessions SET latest_progress=?, updated_at=? "
-            f"WHERE session_id={_CANON}",  # alias-aware: a beat to a retired id still lands
+            f"WHERE session_id={_CANON} AND status != 'taken-over'",  # alias-aware: a beat to a retired id still lands
             (latest_progress, now, session_id, session_id),
         )
         return cur.rowcount > 0

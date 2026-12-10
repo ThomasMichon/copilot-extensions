@@ -42,7 +42,7 @@ def prepare_live_session_canonical_cwds(db: Any) -> dict[str, str]:
 
 
 def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]:
-    """Resolve canonical checkout/realpath keys OUTSIDE DB locks for legacy managed sessions."""
+    """Resolve canonical checkout/realpath keys OUTSIDE DB locks for uncached legacy managed sessions."""
     from .placement_admission import _dir_keys
 
     if db is None:
@@ -51,18 +51,75 @@ def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]
         rows = db.execute_read(
             "SELECT id, target_dir FROM sessions "
             "WHERE target_type = 'local' AND target_dir IS NOT NULL "
+            "AND status != 'ended' "
+            "AND (successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle')) "
             "AND (config_json IS NULL OR json_valid(config_json) != 1 "
             "OR json_extract(config_json, '$.placement_dir') IS NULL)",
         )
     except Exception:
         return {}
+    cache: dict[str, tuple[str, frozenset[str]]] = getattr(db, "_legacy_dir_keys_cache", None) or {}
+    db._legacy_dir_keys_cache = cache
+    live_ids: set[str] = set()
     overrides: dict[str, frozenset[str]] = {}
     for row in rows:
         sid = row["id"]
-        keys = _dir_keys(row["target_dir"])
-        if sid and keys:
+        raw_dir = row["target_dir"]
+        if not sid or not raw_dir:
+            continue
+        live_ids.add(sid)
+        cached = cache.get(sid)
+        if cached is not None and cached[0] == raw_dir:
+            keys = cached[1]
+        else:
+            keys = _dir_keys(raw_dir)
+            cache[sid] = (raw_dir, keys)
+        if keys:
             overrides[sid] = keys
+    for stale_sid in set(cache) - live_ids:
+        cache.pop(stale_sid, None)
     return overrides
+
+
+def fence_stale_live_sessions_in_tx(
+    conn: Any,
+    *,
+    worktree_id: str | None,
+    dir_keys: frozenset[str],
+    exclude: set[str],
+    local_machine: str | None,
+    live_canonical_overrides: Mapping[str, str] | None = None,
+) -> None:
+    """Mark stale local CLI rows at this placement ``taken-over`` inside the admission tx."""
+    from .placement_admission import (
+        _is_local_live_row,
+        _live_session_rows,
+        lexical_path_key,
+    )
+
+    if not worktree_id and not dir_keys:
+        return
+    overrides = live_canonical_overrides or {}
+    for row in _live_session_rows(conn, where="status != 'taken-over'"):
+        sid = row["session_id"]
+        if sid in exclude or not _is_local_live_row(dict(row), local_machine):
+            continue
+        row_dirs = {
+            d
+            for d in (
+                lexical_path_key(row["cwd"]),
+                lexical_path_key(row["canonical_cwd"]),
+                lexical_path_key(overrides.get(sid)),
+            )
+            if d is not None
+        }
+        if (worktree_id and row["worktree_id"] == worktree_id) or (
+            dir_keys and bool(row_dirs & dir_keys)
+        ):
+            conn.execute(
+                "UPDATE live_sessions SET status='taken-over' WHERE session_id=?",
+                (sid,),
+            )
 
 
 def make_pre_plugin_placement_check(
@@ -245,6 +302,14 @@ def restore_placement_ownership_for_resume(
                 (ts, session.session_id),
             )
         if not allow_additional:
+            fence_stale_live_sessions_in_tx(
+                conn,
+                worktree_id=worktree_id,
+                dir_keys=dir_keys,
+                exclude=exclude,
+                local_machine=local_host,
+                live_canonical_overrides=live_overrides,
+            )
             if worktree_id:
                 conn.execute(
                     "INSERT OR REPLACE INTO worktree_ownership "

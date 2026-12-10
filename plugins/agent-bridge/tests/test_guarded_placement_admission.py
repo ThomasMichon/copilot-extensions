@@ -858,7 +858,7 @@ def test_id_only_heartbeat_cannot_revive_stale_cli_in_starting_managed_worktree(
             target_json=target.to_json(),
             placement_worktree_id="wt-revive",
         )
-        # ID-only heartbeat omits worktree_id; ON CONFLICT must check retained worktree_id against STARTING.
+        # ID-only heartbeat omits worktree_id; managed STARTING fences stale CLI (taken-over / reserved).
         revived = other_conn.register_live_session(
             session_id="cli-stale",
             machine=None,
@@ -870,7 +870,7 @@ def test_id_only_heartbeat_cannot_revive_stale_cli_in_starting_managed_worktree(
             role=None,
             now=time.time(),
         )
-        assert revived == "reserved"
+        assert revived in {"reserved", "taken-over"}
     finally:
         other_conn.close()
 
@@ -2319,6 +2319,218 @@ def test_worktree_id_create_refuses_occupied_resolved_checkout_before_plugin_pre
 
     asyncio.run(exercise())
     plugin_prep.assert_not_awaited()
+
+
+def test_stale_cli_fenced_during_managed_admission_cannot_revive_via_events_or_progress(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Managed admission marks stale CLI rows taken-over so events/progress cannot revive freshness."""
+    wt_dir = tmp_path / "wt-stale-fence"
+    wt_dir.mkdir()
+    stale_ts = time.time() - 3600.0
+    assert tmp_db.register_live_session(
+        session_id="cli-stale-fence",
+        machine=local_machine_key(),
+        worktree_id="wt-stale-fence",
+        repo="example",
+        branch="main",
+        cwd=str(wt_dir),
+        pid=9701,
+        role="worker",
+        now=stale_ts,
+    ) == "live"
+
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id="wt-stale-fence",
+        explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "managed-fence-owner", "mfo", "example", str(wt_dir), "local", "starting", time.time(),
+        target_json=target.to_json(),
+        placement_worktree_id="wt-stale-fence",
+        placement_explicit_dir=norm_path(str(wt_dir)),
+    )
+    fenced = tmp_db.get_live_session("cli-stale-fence")
+    assert fenced is not None and fenced["status"] == "taken-over"
+
+    now = time.time()
+    tmp_db.update_live_turn_state(
+        "cli-stale-fence", turn_state="running", last_activity_at=now,
+    )
+    assert tmp_db.update_live_progress(
+        "cli-stale-fence", latest_progress='{"step":"late"}', now=now,
+    ) is False
+    after = tmp_db.get_live_session("cli-stale-fence")
+    assert after is not None
+    assert after["status"] == "taken-over"
+    assert after["updated_at"] == stale_ts
+
+
+def test_active_resumed_predecessor_with_successor_id_still_blocks_placement_create(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After A->B handoff, stopping B, resuming A, and ending B leaves A active and blocking creates."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-p-a", "native-p-b", "native-p-c"])
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)),
+    )
+    wt_dir = tmp_path / "wt-resumed-pred"
+    wt_dir.mkdir()
+    manager = SessionManager(tmp_db)
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id="wt-resumed-pred",
+        explicit_cwd=True,
+    )
+
+    async def exercise() -> None:
+        sess_a = await manager.start_session(target, agent_name="example")
+        sess_b = await manager.handoff_session(sess_a.session_id, seed_text="brief")
+        assert sess_a.successor_id == sess_b.session_id
+
+        await manager.stop_session(sess_b.session_id)
+        resumed_a = await manager.resume_session(sess_a.session_id, drain=False)
+        assert resumed_a.status == SessionStatus.IDLE
+        assert resumed_a.successor_id == sess_b.session_id
+
+        await manager.end_session(sess_b.session_id)
+
+        # Active resumed predecessor A MUST still block a new directory-targeted create!
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+                agent_name=None,
+            )
+        assert blocked.value.code == "placement_assigned"
+        assert blocked.value.extra.get("existing_session_id") == sess_a.session_id
+
+    asyncio.run(exercise())
+
+
+def test_admission_directory_checks_do_not_scale_filesystem_scans_with_roster_size(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persisted placement_dir avoids per-session fs scans; legacy rows are cached across stages."""
+    from agent_bridge import placement_admission as pa
+
+    now = time.time()
+    # 15 sessions with persisted placement_dir (must trigger 0 norm_path calls).
+    for i in range(15):
+        d = tmp_path / f"persisted-{i}"
+        d.mkdir()
+        t = SpawnTarget(type="local", cwd=str(d), explicit_cwd=True)
+        tmp_db.create_session(
+            f"persisted-{i}", f"p{i}", None, str(d), "local", "stopped", now,
+            target_json=t.to_json(),
+            placement_explicit_dir=norm_path(str(d)),
+        )
+    # 2 active/stopped legacy rows without placement_dir (scanned ONCE then cached).
+    for i in range(2):
+        d = tmp_path / f"legacy-live-{i}"
+        d.mkdir()
+        t = SpawnTarget(type="local", cwd=str(d), explicit_cwd=True)
+        tmp_db.create_session(
+            f"legacy-live-{i}", f"l{i}", None, str(d), "local", "stopped", now,
+            target_json=t.to_json(), config_json=None,
+        )
+    # 3 ended/superseded legacy rows (must be excluded from SQL query altogether).
+    for i in range(3):
+        d = tmp_path / f"legacy-ended-{i}"
+        d.mkdir()
+        t = SpawnTarget(type="local", cwd=str(d), explicit_cwd=True)
+        tmp_db.create_session(
+            f"legacy-ended-{i}", f"e{i}", None, str(d), "local", "ended", now,
+            target_json=t.to_json(), config_json=None,
+        )
+
+    manager = SessionManager(tmp_db)
+    fresh_dir = tmp_path / "fresh-check-target"
+    fresh_dir.mkdir()
+    fresh_target = SpawnTarget(type="local", cwd=str(fresh_dir), explicit_cwd=True)
+
+    calls: list[str] = []
+    real_norm = pa.norm_path
+
+    def _counting_norm(raw: str | None) -> str | None:
+        if raw:
+            calls.append(raw)
+        return real_norm(raw)
+
+    monkeypatch.setattr(pa, "norm_path", _counting_norm)
+
+    # First pass scans only fresh_dir + the 2 uncached legacy rows (NOT the 15 persisted or 3 ended).
+    pa.check_placement_before_start(manager, fresh_target)
+    first_calls = list(calls)
+    assert not any("persisted-" in c for c in first_calls), first_calls
+    assert not any("legacy-ended-" in c for c in first_calls), first_calls
+    assert any("legacy-live-" in c for c in first_calls), first_calls
+
+    # Second pass hits the cache -> 0 legacy-live scans!
+    calls.clear()
+    pa.check_placement_before_start(manager, fresh_target)
+    assert not any("legacy-live-" in c for c in calls), calls
+    assert not any("persisted-" in c for c in calls), calls
+
+
+def test_keyed_creation_restores_allocated_and_retries_after_directory_incumbent_ends(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-launch PlacementAdmissionError in workspace_creation restores allocated + releases gate for retry."""
+    from agent_bridge import workspace_creation
+    from agent_bridge.acquisition_contract import AcquisitionRefused
+
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-incumbent", "native-keyed-ok"])
+    wt_dir = tmp_path / "wt-keyed-retry"
+    wt_dir.mkdir()
+    manager = SessionManager(tmp_db)
+
+    # Seed stopped directory-only incumbent at wt_dir (no worktree_id -> passes _sessionless check).
+    async def _seed_incumbent() -> str:
+        sess = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(wt_dir), explicit_cwd=True),
+            agent_name=None,
+        )
+        await manager.stop_session(sess.session_id)
+        return sess.session_id
+
+    incumbent_id = asyncio.run(_seed_incumbent())
+
+    ws_record = {
+        "id": "wt-keyed-retry",
+        "repo": "example",
+        "path": str(wt_dir),
+        "creation_nonce": "nonce-keyed-1",
+        "status": "active",
+        "session_count": 0,
+        "sessions_indexed": True,
+    }
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
+    monkeypatch.setattr(workspace_creation, "allocate_workspace", AsyncMock(return_value=ws_record))
+    monkeypatch.setattr(workspace_creation, "_workspace", AsyncMock(return_value=(ws_record, None)))
+    monkeypatch.setattr(workspace_creation, "worktree_command", AsyncMock(return_value={}))
+
+    target = SpawnTarget(type="local", project="example", cwd=str(tmp_path), explicit_cwd=False)
+
+    async def exercise() -> None:
+        # 1. Keyed creation fails cleanly with AcquisitionRefused (409), NOT 500 or stuck preparing/gate.
+        with pytest.raises(AcquisitionRefused) as refused:
+            await workspace_creation.start(manager, target, key="key-retry-1")
+        assert refused.value.code == "placement_assigned"
+        assert refused.value.effect == "not_started"
+        gates = tmp_db.execute_read(
+            "SELECT * FROM acquisition_launch_gates WHERE worktree_id=?", ("wt-keyed-retry",),
+        )
+        assert gates == []
+        emb = tmp_db.execute_read("SELECT state FROM workspace_embodiments")[0]
+        assert emb["state"] == "allocated"
+
+        # 2. End incumbent -> retry with the EXACT same creation key succeeds!
+        await manager.end_session(incumbent_id)
+        created, _meta = await workspace_creation.start(manager, target, key="key-retry-1")
+        assert created.acp_session_id == "native-keyed-ok"
+
+    asyncio.run(exercise())
+
 
 
 

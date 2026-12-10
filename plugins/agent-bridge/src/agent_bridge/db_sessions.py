@@ -169,6 +169,17 @@ class _SessionsMixin:
                 # reservation until link_succession commits, so a failed successor
                 # spawn never exposes the live predecessor's worktree to CLI races.
                 if not exclude_session_ids:
+                    if not allow_additional_anchor:
+                        from .placement_resume import fence_stale_live_sessions_in_tx
+
+                        fence_stale_live_sessions_in_tx(
+                            conn,
+                            worktree_id=placement_worktree_id,
+                            dir_keys=explicit_keys | anchor_keys,
+                            exclude={session_id, *exclude_session_ids},
+                            local_machine=local_host,
+                            live_canonical_overrides=live_overrides,
+                        )
                     if placement_worktree_id is not None and not allow_additional_anchor:
                         conn.execute(
                             "INSERT OR REPLACE INTO worktree_ownership "

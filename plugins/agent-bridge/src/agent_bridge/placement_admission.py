@@ -30,6 +30,15 @@ AnchorBreakGlass = Literal["direct-anchor", "additional-anchor"]
 _DIR_OWNERSHIP_PREFIX = "dir:"
 
 
+_ACTIVE_SESSION_STATUSES = frozenset({"created", "starting", "running", "idle"})
+_ACTIVE_OR_UNSUPERSEDED_SQL = (
+    "(successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle'))"
+)
+_JOIN_ACTIVE_OR_UNSUPERSEDED_SQL = (
+    "(s.successor_id IS NULL OR s.status IN ('created', 'starting', 'running', 'idle'))"
+)
+
+
 class PlacementAdmissionError(ValueError):
     """Structured 409 refusal for occupied placements or unapproved anchor use."""
 
@@ -372,7 +381,7 @@ def _anchor_session_ids(
         "CASE WHEN json_valid(config_json) = 1 "
         "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
         "json_extract(target_json, '$.worktree_id') AS wid "
-        "FROM sessions WHERE status != 'ended' AND successor_id IS NULL AND target_type = 'local'",
+        f"FROM sessions WHERE status != 'ended' AND {_ACTIVE_OR_UNSUPERSEDED_SQL} AND target_type = 'local'",
     ).fetchall():
         sid = row["id"]
         if sid in exclude:
@@ -498,7 +507,7 @@ def assert_placement_free_in_tx(
     if worktree_id:
         for row in conn.execute(
             "SELECT id, status FROM sessions "
-            "WHERE status != 'ended' AND successor_id IS NULL AND target_type = 'local' "
+            f"WHERE status != 'ended' AND {_ACTIVE_OR_UNSUPERSEDED_SQL} AND target_type = 'local' "
             "AND json_extract(target_json, '$.worktree_id') = ?",
             (worktree_id,),
         ).fetchall():
@@ -514,7 +523,7 @@ def assert_placement_free_in_tx(
         for row in conn.execute(
             "SELECT wo.session_id FROM worktree_ownership wo "
             "JOIN sessions s ON s.id = wo.session_id "
-            "WHERE wo.worktree_id = ? AND s.status != 'ended' AND s.successor_id IS NULL",
+            f"WHERE wo.worktree_id = ? AND s.status != 'ended' AND {_JOIN_ACTIVE_OR_UNSUPERSEDED_SQL}",
             (worktree_id,),
         ).fetchall():
             if row["session_id"] not in exclude:
@@ -551,7 +560,7 @@ def assert_placement_free_in_tx(
             "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
             "json_extract(target_json, '$.worktree_id') AS wid, "
             "json_extract(target_json, '$.explicit_cwd') AS ecwd "
-            "FROM sessions WHERE status != 'ended' AND successor_id IS NULL "
+            f"FROM sessions WHERE status != 'ended' AND {_ACTIVE_OR_UNSUPERSEDED_SQL} "
             "AND target_type = 'local' "
             "AND (target_dir IS NOT NULL OR (json_valid(config_json) = 1 "
             "AND json_extract(config_json, '$.placement_dir') IS NOT NULL))",
@@ -579,7 +588,7 @@ def assert_placement_free_in_tx(
             for row in conn.execute(
                 "SELECT wo.session_id FROM worktree_ownership wo "
                 "JOIN sessions s ON s.id = wo.session_id "
-                "WHERE wo.worktree_id = ? AND s.status != 'ended' AND s.successor_id IS NULL",
+                f"WHERE wo.worktree_id = ? AND s.status != 'ended' AND {_JOIN_ACTIVE_OR_UNSUPERSEDED_SQL}",
                 (dkey,),
             ).fetchall():
                 if row["session_id"] not in exclude:
@@ -704,20 +713,20 @@ def check_placement_before_start(
     sess_overrides = prepare_managed_session_canonical_dirs(manager.db)
     if not allow_additional_anchor:
         for existing in manager._sessions.values():
+            ex_status = existing.status.value
+            ex_active = ex_status in _ACTIVE_SESSION_STATUSES
             if (
                 existing.session_id in exclude
-                or existing.status.value == "ended"
-                or getattr(existing, "successor_id", None) is not None
+                or ex_status == "ended"
+                or (getattr(existing, "successor_id", None) is not None and not ex_active)
                 or existing.target.type != "local"
             ):
                 continue
             matches_wt = bool(worktree_id and existing.target.worktree_id == worktree_id)
-            existing_dirs = (
-                set(sess_overrides.get(existing.session_id, frozenset()))
-                | set(_dir_keys(existing.target.cwd))
-                if explicit_keys
-                else set()
-            )
+            existing_lex = lexical_path_key(existing.target.cwd)
+            existing_dirs = set(sess_overrides.get(existing.session_id, frozenset()))
+            if existing_lex is not None:
+                existing_dirs.add(existing_lex)
             matches_dir = bool(
                 explicit_keys
                 and (
@@ -730,9 +739,14 @@ def check_placement_before_start(
             if not matches_wt and not matches_dir:
                 continue
             # Consult persisted succession in case lineage was linked outside
-            # this Session object (e.g. direct DB link or snapshot hydration).
+            # this Session object; never skip a still-active resumed predecessor.
             db_row = manager.db.get_session(existing.session_id)
-            if db_row is not None and db_row.get("successor_id"):
+            if (
+                not ex_active
+                and db_row is not None
+                and db_row.get("successor_id")
+                and db_row.get("status") not in _ACTIVE_SESSION_STATUSES
+            ):
                 existing.successor_id = db_row["successor_id"]
                 continue
             if matches_wt:
