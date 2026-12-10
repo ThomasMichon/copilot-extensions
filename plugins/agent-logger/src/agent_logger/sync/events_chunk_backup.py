@@ -1,14 +1,17 @@
-"""Verified pre-chunk ZIP backups and safe rollback for ``events.jsonl``."""
+"""Verified pre-chunk ZIP backups, session ownership, and safe rollback."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
 import stat
+import sys
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +20,7 @@ from typing import Any
 from agent_logger import journal_chain
 from agent_logger.sync.events_chunk_schema import utc_now_iso
 from agent_logger.sync.events_prune import session_is_idle
-from agent_logger.sync.events_rotate import session_in_use
+from agent_logger.sync.events_rotate import _INUSE_RE, _hold_in_use, _pid_alive
 from agent_logger.sync.provenance import is_link_or_reparse
 
 DEFAULT_BACKUP_SUBDIR = "events-backups"
@@ -31,6 +34,10 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 class BackupError(RuntimeError):
     """Raised when creating, verifying, or restoring a pre-chunk ZIP backup fails."""
+
+
+class SessionOwnershipError(RuntimeError):
+    """Raised when exclusive runtime-compatible session ownership cannot be held."""
 
 
 @dataclass
@@ -94,6 +101,100 @@ def resolve_backup_root(home: Path, override: Path | None = None) -> Path:
     return (home / DEFAULT_BACKUP_SUBDIR).resolve()
 
 
+def _other_session_owner(session_dir: Path, *, ignore_pid: int | None = None) -> str | None:
+    """Return why another live owner holds ``session_dir``, else ``None``."""
+    try:
+        names = sorted(os.listdir(session_dir))
+    except OSError as exc:
+        return f"unreadable: {exc}"
+    for name in names:
+        m = _INUSE_RE.match(name)
+        if not m:
+            continue
+        pid, kind = int(m.group(1)), m.group(2)
+        if ignore_pid is not None and pid == ignore_pid:
+            continue
+        if kind == "hold" and _hold_in_use(session_dir / name):
+            return f"hold-locked:{pid}"
+        if kind == "lock" and _pid_alive(pid):
+            return f"owner-alive:{pid}"
+    return None
+
+
+@contextlib.contextmanager
+def acquire_session_ownership(session_dir: Path) -> Iterator[None]:
+    """Hold runtime-compatible ``inuse.<pid>.hold`` + ``inuse.<pid>.lock`` markers.
+
+    Prevents Copilot CLI (and concurrent ``agent-logger`` maintenance commands)
+    from adopting the session during final validation, publication, and restore
+    cleanup. Raises :class:`SessionOwnershipError` if another owner is active.
+    """
+    my_pid = os.getpid()
+    existing = _other_session_owner(session_dir)
+    if existing:
+        raise SessionOwnershipError(existing)
+
+    hold_path = session_dir / f"inuse.{my_pid}.hold"
+    lock_path = session_dir / f"inuse.{my_pid}.lock"
+    win_handle: int | None = None
+    posix_fd: int | None = None
+    created_lock = False
+
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            # GENERIC_READ | GENERIC_WRITE (0xC0000000), dwShareMode=0 (exclusive),
+            # CREATE_ALWAYS (2)
+            handle = kernel32.CreateFileW(str(hold_path), 0xC0000000, 0, None, 2, 0x80, None)
+            if handle == wintypes.HANDLE(-1).value:
+                raise SessionOwnershipError(f"hold-lock-failed:{ctypes.get_last_error()}")
+            win_handle = int(handle)
+        else:
+            import fcntl
+
+            fd = os.open(hold_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                os.close(fd)
+                raise SessionOwnershipError(f"hold-lock-failed:{exc}") from exc
+            posix_fd = fd
+
+        lock_path.write_text(f"{my_pid}\n", encoding="utf-8")
+        created_lock = True
+
+        # Re-check for any other owner that raced us before our hold landed.
+        racer = _other_session_owner(session_dir, ignore_pid=my_pid)
+        if racer:
+            raise SessionOwnershipError(racer)
+
+        yield
+    finally:
+        if created_lock:
+            with contextlib.suppress(OSError):
+                lock_path.unlink(missing_ok=True)
+        if win_handle is not None:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle(win_handle)
+            with contextlib.suppress(OSError):
+                hold_path.unlink(missing_ok=True)
+        if posix_fd is not None:
+            import fcntl
+
+            with contextlib.suppress(OSError):
+                fcntl.flock(posix_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(posix_fd)
+            with contextlib.suppress(OSError):
+                hold_path.unlink(missing_ok=True)
+
+
 def _snapshot_head_stat(events_path: Path) -> tuple[bool, int, int, int, int] | None:
     """Return ``(exists, st_dev, st_ino, st_size, st_mtime_ns)`` or ``None`` if invalid."""
     try:
@@ -108,11 +209,7 @@ def _snapshot_head_stat(events_path: Path) -> tuple[bool, int, int, int, int] | 
 
 
 def _verify_predecessor_chain(session_dir: Path, first_previous: str) -> str | None:
-    """Verify every linked predecessor segment from ``first_previous`` exists and is valid.
-
-    Returns ``None`` on success, or a human-readable error reason when any
-    predecessor segment is missing, symlinked, or forms an invalid link.
-    """
+    """Verify every linked predecessor segment from ``first_previous`` exists and is valid."""
     current_name: str | None = first_previous
     current_num: int | None = None
     seen = 0
@@ -143,6 +240,25 @@ def _verify_predecessor_chain(session_dir: Path, first_previous: str) -> str | N
     return None
 
 
+def validate_session_backup_dir(backup_root: Path, session_dir: Path, session_id: str) -> Path:
+    """Validate and return the per-session backup directory outside ``session_dir``."""
+    validate_session_id(session_id)
+    resolved_session = session_dir.resolve()
+    resolved_root = backup_root.expanduser().resolve()
+    raw_dest = resolved_root / session_id
+    if raw_dest.exists() and not is_plain_directory(raw_dest):
+        raise BackupError("session backup directory must be a plain directory")
+    resolved_dest = raw_dest.resolve()
+    for candidate in (resolved_root, resolved_dest):
+        try:
+            candidate.relative_to(resolved_session)
+        except ValueError:
+            pass
+        else:
+            raise BackupError("backup directory must be outside session directory")
+    return resolved_dest
+
+
 def create_events_backup(
     events_path: Path,
     backup_root: Path,
@@ -152,13 +268,14 @@ def create_events_backup(
     max_chunk_bytes: int,
 ) -> BackupInfo:
     """Write and verify a lossless ZIP backup of ``events_path`` outside ``session-state``."""
-    validate_session_id(session_id)
     if not journal_chain.is_plain_segment(events_path) or not events_path.exists():
         raise BackupError(f"events file is missing or not a plain file: {events_path}")
 
+    session_backup_dir = validate_session_backup_dir(backup_root, events_path.parent, session_id)
     st_before = events_path.stat()
-    session_backup_dir = backup_root / session_id
     session_backup_dir.mkdir(parents=True, exist_ok=True)
+    if not is_plain_directory(session_backup_dir):
+        raise BackupError("session backup directory is not a plain directory")
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     final_zip = session_backup_dir / f"events-{stamp}.zip"
@@ -240,10 +357,8 @@ def create_events_backup(
             final_zip = session_backup_dir / f"events-{stamp}-{secrets.token_hex(4)}.zip"
         os.replace(tmp_zip, final_zip)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             tmp_zip.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
     return BackupInfo(
@@ -272,8 +387,6 @@ def restore_events_backup(
         status="failed",
     )
 
-    # Check symlink/reparse status BEFORE resolving paths so a redirected entry
-    # cannot steer restoration outside session-state.
     if not is_plain_directory(raw_session_dir):
         result.reason = f"session directory missing or not a plain directory: {raw_session_dir}"
         return result
@@ -285,12 +398,6 @@ def restore_events_backup(
     resolved_zip = raw_backup_zip.resolve()
     result.session_dir = str(resolved_dir)
     result.backup_path = str(resolved_zip)
-
-    in_use = session_in_use(resolved_dir)
-    if in_use:
-        result.status = "skipped"
-        result.reason = f"session in use ({in_use})"
-        return result
 
     events_path = resolved_dir / journal_chain.HEAD_SEGMENT
     initial_head = _snapshot_head_stat(events_path)
@@ -306,115 +413,111 @@ def restore_events_backup(
 
     tmp_events = resolved_dir / f".events.jsonl.restore-{os.getpid()}-{secrets.token_hex(4)}.tmp"
     try:
-        with zipfile.ZipFile(resolved_zip, "r") as zf:
-            bad_member = zf.testzip()
-            if bad_member is not None:
-                result.reason = f"backup ZIP failed CRC check on {bad_member}"
+        with acquire_session_ownership(resolved_dir):
+            with zipfile.ZipFile(resolved_zip, "r") as zf:
+                bad_member = zf.testzip()
+                if bad_member is not None:
+                    result.reason = f"backup ZIP failed CRC check on {bad_member}"
+                    return result
+                manifest = json.loads(zf.read(_BACKUP_MANIFEST_MEMBER).decode("utf-8"))
+                if (
+                    not isinstance(manifest, dict)
+                    or manifest.get("schema_version") != _BACKUP_SCHEMA_VERSION
+                ):
+                    result.reason = "unsupported backup manifest schema"
+                    return result
+                if manifest.get("session_id") != session_id:
+                    result.reason = (
+                        f"backup session_id {manifest.get('session_id')!r} "
+                        f"does not match {session_id!r}"
+                    )
+                    return result
+                expected_sha = manifest.get("original_sha256")
+                expected_bytes = manifest.get("original_bytes")
+                head_prev = manifest.get("head_previous_file")
+                if not isinstance(expected_sha, str) or not isinstance(expected_bytes, int):
+                    result.reason = "backup manifest missing original digest or byte count"
+                    return result
+                if head_prev is not None:
+                    if (
+                        not isinstance(head_prev, str)
+                        or journal_chain.segment_number(head_prev) is None
+                    ):
+                        result.reason = f"invalid head_previous_file in manifest: {head_prev!r}"
+                        return result
+                    chain_err = _verify_predecessor_chain(resolved_dir, head_prev)
+                    if chain_err is not None:
+                        result.reason = chain_err
+                        return result
+
+                sha = hashlib.sha256()
+                written = 0
+                with zf.open(_BACKUP_EVENTS_MEMBER, "r") as src, open(tmp_events, "wb") as dst:
+                    while True:
+                        chunk = src.read(_COPY_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        sha.update(chunk)
+                        dst.write(chunk)
+                        written += len(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+
+            if written != expected_bytes or sha.hexdigest() != expected_sha:
+                result.reason = "restored events.jsonl failed SHA-256 verification"
                 return result
-            manifest = json.loads(zf.read(_BACKUP_MANIFEST_MEMBER).decode("utf-8"))
-            if (
-                not isinstance(manifest, dict)
-                or manifest.get("schema_version") != _BACKUP_SCHEMA_VERSION
-            ):
-                result.reason = "unsupported backup manifest schema"
+
+            # Predecessor validation already ran above while holding exclusive
+            # session ownership; now perform final directory, stat, and idleness checks
+            # immediately before atomic swap and cleanup.
+            if not is_plain_directory(raw_session_dir):
+                result.reason = "session directory changed or became a link during restore"
                 return result
-            if manifest.get("session_id") != session_id:
+            current_head = _snapshot_head_stat(events_path)
+            if current_head != initial_head:
                 result.reason = (
-                    f"backup session_id {manifest.get('session_id')!r} "
-                    f"does not match {session_id!r}"
+                    "events.jsonl changed during restore; aborting to preserve new events"
                 )
                 return result
-            expected_sha = manifest.get("original_sha256")
-            expected_bytes = manifest.get("original_bytes")
-            head_prev = manifest.get("head_previous_file")
-            if not isinstance(expected_sha, str) or not isinstance(expected_bytes, int):
-                result.reason = "backup manifest missing original digest or byte count"
-                return result
-            if head_prev is not None:
-                if (
-                    not isinstance(head_prev, str)
-                    or journal_chain.segment_number(head_prev) is None
-                ):
-                    result.reason = f"invalid head_previous_file in manifest: {head_prev!r}"
-                    return result
-                chain_err = _verify_predecessor_chain(resolved_dir, head_prev)
-                if chain_err is not None:
-                    result.reason = chain_err
-                    return result
-
-            sha = hashlib.sha256()
-            written = 0
-            with zf.open(_BACKUP_EVENTS_MEMBER, "r") as src, open(tmp_events, "wb") as dst:
-                while True:
-                    chunk = src.read(_COPY_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    sha.update(chunk)
-                    dst.write(chunk)
-                    written += len(chunk)
-                dst.flush()
-                os.fsync(dst.fileno())
-
-        if written != expected_bytes or sha.hexdigest() != expected_sha:
-            result.reason = "restored events.jsonl failed SHA-256 verification"
-            return result
-
-        # Re-verify session directory, lock state, idleness, and live head stat
-        # immediately before replacement so concurrent appends are never lost.
-        if not is_plain_directory(raw_session_dir):
-            result.reason = "session directory changed or became a link during restore"
-            return result
-        in_use_now = session_in_use(resolved_dir)
-        if in_use_now:
-            result.status = "skipped"
-            result.reason = f"session became active ({in_use_now})"
-            return result
-        current_head = _snapshot_head_stat(events_path)
-        if current_head != initial_head:
-            result.reason = "events.jsonl changed during restore; aborting to preserve new events"
-            return result
-        if current_head[0] and min_idle_seconds > 0 and not session_is_idle(
-            events_path, min_idle_seconds=min_idle_seconds
-        ):
-            result.status = "skipped"
-            result.reason = "recently-written"
-            return result
-        if isinstance(head_prev, str):
-            chain_err = _verify_predecessor_chain(resolved_dir, head_prev)
-            if chain_err is not None:
-                result.reason = chain_err
-                return result
-
-        os.replace(tmp_events, events_path)
-        mtime_ns = manifest.get("original_mtime_ns")
-        if isinstance(mtime_ns, int) and mtime_ns > 0:
-            try:
-                os.utime(events_path, ns=(mtime_ns, mtime_ns))
-            except OSError:
-                pass
-
-        prev_num = journal_chain.segment_number(head_prev) if isinstance(head_prev, str) else 0
-        assert prev_num is not None
-        removed: list[str] = []
-        for child in sorted(resolved_dir.iterdir()):
-            seg_num = journal_chain.segment_number(child.name)
-            if (
-                seg_num is not None
-                and seg_num > prev_num
-                and journal_chain.is_plain_segment(child)
+            if current_head[0] and not session_is_idle(
+                events_path, min_idle_seconds=min_idle_seconds
             ):
-                child.unlink()
-                removed.append(child.name)
+                result.status = "skipped"
+                result.reason = "recently-written"
+                return result
 
-        result.status = "restored"
-        result.restored_bytes = written
-        result.removed_segments = removed
+            os.replace(tmp_events, events_path)
+            mtime_ns = manifest.get("original_mtime_ns")
+            if isinstance(mtime_ns, int) and mtime_ns > 0:
+                with contextlib.suppress(OSError):
+                    os.utime(events_path, ns=(mtime_ns, mtime_ns))
+
+            prev_num = (
+                journal_chain.segment_number(head_prev) if isinstance(head_prev, str) else 0
+            )
+            assert prev_num is not None
+            removed: list[str] = []
+            for child in sorted(resolved_dir.iterdir()):
+                seg_num = journal_chain.segment_number(child.name)
+                if (
+                    seg_num is not None
+                    and seg_num > prev_num
+                    and journal_chain.is_plain_segment(child)
+                ):
+                    child.unlink()
+                    removed.append(child.name)
+
+            result.status = "restored"
+            result.restored_bytes = written
+            result.removed_segments = removed
+            return result
+    except SessionOwnershipError as exc:
+        result.status = "skipped"
+        result.reason = f"session in use ({exc})"
         return result
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         result.reason = str(exc)
         return result
     finally:
-        try:
+        with contextlib.suppress(OSError):
             tmp_events.unlink(missing_ok=True)
-        except OSError:
-            pass

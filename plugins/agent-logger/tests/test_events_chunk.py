@@ -641,3 +641,114 @@ def test_restore_rejects_missing_predecessor_concurrent_append_and_redirected_di
     redir_restore = restore_events_backup(Path(r3.backup.path), sdir)
     assert redir_restore.status == "failed"
     assert "plain directory" in redir_restore.reason
+
+
+def test_limit_skips_active_sessions_and_ctrl_c_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    big_lines, _ = _sample_history("a-active-biggest", filler_count=16)
+    small_lines, _ = _sample_history("b-idle-smaller", filler_count=8)
+    active_dir = _make_session(state, "a-active-biggest", big_lines)
+    (active_dir / f"inuse.{os.getpid()}.lock").write_text("", encoding="utf-8")
+    _make_session(state, "b-idle-smaller", small_lines)
+
+    # --limit 1 must skip active largest session and still chunk the idle one
+    summary = chunk_inactive_sessions(
+        state,
+        threshold_bytes=500,
+        max_chunk_bytes=3000,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+        limit=1,
+    )
+    assert summary.skipped_active == 1
+    assert summary.chunked == 1
+    assert [r.session_id for r in summary.results if r.status == "chunked"] == ["b-idle-smaller"]
+
+    # KeyboardInterrupt during staging must clean up and propagate (never swallowed)
+    sid_ci = "c-cancel"
+    ci_lines, _ = _sample_history(sid_ci, filler_count=8)
+    ci_dir = _make_session(state, sid_ci, ci_lines)
+
+    def _raise_interrupt(*_a: object, **_kw: object) -> None:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(os, "fsync", _raise_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        chunk_session(
+            ci_dir,
+            threshold_bytes=500,
+            max_chunk_bytes=3000,
+            min_idle_seconds=60.0,
+            backup_root=None,
+        )
+    assert list(ci_dir.glob(".*.tmp")) == []
+    assert list(ci_dir.glob("inuse.*")) == []
+
+
+def test_sequential_packing_allows_large_seg1_record_and_commit_rechecks_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_logger.sync import events_chunk_backup
+
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-pack-seg1"
+    # Large record fits in unframed segment 1 (<= 2000), while later short records
+    # spill into segment 2 (framed). Would have failed a naive global-max check.
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev("user.message", {"content": "L" * 1450}),
+        _ev("session.context_cleared", {"reason": "new_context"}),
+        _ev("user.message", {"content": "s" * 300}),
+        _ev("assistant.message", {"content": "r" * 300}),
+    ]
+    sdir = _make_session(state, sid, lines)
+
+    # Direct call to create_events_backup must reject destination inside session dir
+    with pytest.raises(events_chunk.BackupError, match="outside session directory"):
+        events_chunk_backup.create_events_backup(
+            sdir / "events.jsonl",
+            state,
+            session_id=sid,
+            head_previous_file=None,
+            max_chunk_bytes=2000,
+        )
+
+    # Writer opened during staging (session_is_idle returns False on 2nd check) aborts commit
+    idle_calls = 0
+
+    def _idle_then_busy(*_a: object, **_kw: object) -> bool:
+        nonlocal idle_calls
+        idle_calls += 1
+        return idle_calls == 1
+
+    monkeypatch.setattr(events_chunk, "session_is_idle", _idle_then_busy)
+    aborted = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=2000,
+        min_idle_seconds=60.0,
+        backup_root=None,
+    )
+    assert aborted.status == "failed"
+    assert "active or open" in aborted.reason
+    assert list(sdir.glob("events.*.jsonl")) == []
+    assert list(sdir.glob("inuse.*")) == []
+
+    # With normal idleness, sequential packing succeeds with events.1.jsonl + events.2.jsonl
+    monkeypatch.setattr(events_chunk, "session_is_idle", lambda *_a, **_kw: True)
+    ok = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=2000,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+    )
+    assert ok.status == "chunked" and ok.verified_conservation
+    assert len(ok.segments) == 2
+    assert all(seg.bytes <= 2000 for seg in ok.segments)
+    assert list(sdir.glob("inuse.*")) == []
+    assert "".join(journal_chain.iter_session_history(sdir)).encode("utf-8") == b"".join(lines)

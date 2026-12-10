@@ -10,9 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+
+from agent_logger import journal_chain
+from agent_logger.sync.events_prune import _event_is_child_owned
+
+_ASSET_ID_RE = re.compile(rb'"assetId"\s*:\s*"([^"]+)"')
 
 # Known persisted session event types accepted as `Keep` by the runtime's
 # journal classifier. Types outside this set classify as `Skip`, which is
@@ -442,3 +449,150 @@ def is_checkpoint_eligible_event(ev: dict[str, Any], *, drop_noise: bool) -> boo
     if _has_unknown_nested_discriminator(event_type, data):
         return False
     return True
+
+
+def parse_existing_prefix(events_path: Path) -> tuple[str | None, int]:
+    """Return ``(previousFile, prefix_line_count)`` for ``events_path``."""
+    prefix = journal_chain.PrefixFilter()
+    previous: str | None = None
+    skip = 0
+    with open(events_path, "rb") as fh:
+        while prefix.state != "done":
+            raw = fh.readline()
+            if not raw:
+                break
+            history, found = prefix.accept(raw)
+            if history:
+                break
+            previous = previous or found
+            skip += 1
+    return previous, skip
+
+
+def read_last_event_id(path: Path) -> str | None:
+    size = path.stat().st_size
+    if size == 0:
+        return None
+    window = min(size, 256 * 1024)
+    with open(path, "rb") as fh:
+        fh.seek(size - window)
+        data = fh.read()
+    for raw in reversed(data.splitlines()):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            ev_id = obj.get("id")
+            if isinstance(ev_id, str):
+                return ev_id
+    return None
+
+
+def extract_event_id(raw: bytes | None) -> str | None:
+    if not raw or b'"id"' not in raw:
+        return None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(obj, dict):
+        ev_id = obj.get("id")
+        if isinstance(ev_id, str):
+            return ev_id
+    return None
+
+
+def scan_fallback_tail_metadata(
+    events_path: Path,
+    boundary_idx: int,
+    prefix_lines: int,
+) -> tuple[
+    dict[tuple[str, str | None], int],
+    dict[str, int],
+    set[str],
+    set[str],
+    set[str],
+    list[int],
+]:
+    """Bounded helper used only when ``fallback_tail_bytes`` selects the boundary."""
+    latest_state: dict[tuple[str, str | None], int] = {}
+    latest_accounting: dict[str, int] = {}
+    active_schedules: dict[str, int] = {}
+    tail_has_accounting: set[str] = set()
+    tail_skill_refs: set[str] = set()
+    tail_asset_refs: set[str] = set()
+
+    with open(events_path, "rb") as fh:
+        for idx, raw in enumerate(fh):
+            if idx == 0 and prefix_lines > 0:
+                continue
+            if idx < boundary_idx:
+                if (
+                    b'"session.' not in raw
+                    and b'"system.message"' not in raw
+                    and b'"instruction.update"' not in raw
+                ):
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(parsed, dict) or _event_is_child_owned(parsed):
+                    continue
+                t = parsed.get("type")
+                raw_data = parsed.get("data")
+                data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                if t == "instruction.update":
+                    iname = data.get("name")
+                    latest_state[(t, iname if isinstance(iname, str) else None)] = idx
+                elif t == "system.message":
+                    role = data.get("role")
+                    sname = data.get("name")
+                    latest_state[(t, f"{role or 'system'}:{sname or ''}")] = idx
+                elif t in LATEST_STATE_TYPES:
+                    latest_state[(t, None)] = idx
+                elif t in FALLBACK_ACCOUNTING_TYPES:
+                    latest_accounting[t] = idx
+                elif t in (
+                    "session.schedule_created",
+                    "session.schedule_cancelled",
+                    "session.schedule_rearmed",
+                ):
+                    sched_key = str(data.get("scheduleId") or data.get("id") or idx)
+                    if t == "session.schedule_cancelled":
+                        active_schedules.pop(sched_key, None)
+                    else:
+                        active_schedules[sched_key] = idx
+            else:
+                if b'"assetId"' in raw and b'"session.binary_asset"' not in raw:
+                    for m in _ASSET_ID_RE.finditer(raw):
+                        tail_asset_refs.add(m.group(1).decode("utf-8", errors="ignore"))
+                if b'"session.' in raw or b'"skill.' in raw:
+                    try:
+                        parsed = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    t = parsed.get("type")
+                    raw_data = parsed.get("data")
+                    data = raw_data if isinstance(raw_data, dict) else {}
+                    if t in FALLBACK_ACCOUNTING_TYPES and not _event_is_child_owned(parsed):
+                        tail_has_accounting.add(t)
+                    elif t in ("skill.invoked_ref", "skill.context_delivered_ref"):
+                        ref_cid = data.get("contentId")
+                        if isinstance(ref_cid, str):
+                            tail_skill_refs.add(ref_cid)
+
+    return (
+        latest_state,
+        latest_accounting,
+        tail_has_accounting,
+        tail_skill_refs,
+        tail_asset_refs,
+        list(active_schedules.values()),
+    )
