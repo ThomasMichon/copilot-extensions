@@ -40,6 +40,7 @@ from agent_procutil import no_window_kwargs
 from machine_transport import resolve_machine_selection, resolve_ssh_target
 
 from . import config as cfg
+from . import config_cache
 from . import legacy_wsl_record_locality
 from . import machine_identity
 from . import tracking
@@ -49,7 +50,7 @@ _LOG = logging.getLogger(__name__)
 
 
 def _record_execution_conflicts(record: tracking.WorktreeRecord, owner: tracking_claims.ClaimRef, config: Any) -> bool:
-    actual = cast(Callable[[], str], getattr(cfg, "detect_platform"))()
+    actual = config_cache.memoize_in_scope(cast(Callable[[], str], getattr(cfg, "detect_platform")))
     conflict = record.platform != actual
     if conflict:
         _LOG.warning("Claimant record platform conflicts with the actual execution context")

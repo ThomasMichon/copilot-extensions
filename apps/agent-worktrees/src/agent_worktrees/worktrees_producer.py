@@ -23,6 +23,7 @@ from .worktrees_runtime import PublicationEpochChanged, WorktreesRuntime
 
 _T = TypeVar("_T")
 _EPOCH_CONFLICT_RETRIES = 2
+_DEFAULT_LIST_RECORDS = tracking.list_records
 
 
 class ObservationOwner(SegmentOwner, Protocol):
@@ -226,7 +227,7 @@ def _collect_transitive_claim_projects(
                 candidate = cfg.tracking_dir(cur_proj) / f"{cur_wid}.yaml"
                 if not candidate.is_file():
                     continue
-                child = tracking.load_record(candidate)
+                child = tracking.load_record(candidate, copy_result=False)
             except Exception:
                 continue
             if loaded_records is not None:
@@ -252,11 +253,36 @@ def _publish_active_project(
     expected_epoch: tuple[str, int] | tuple[str, int, int] | None = None,
     dep_epochs_snapshot: dict[str, int] | None = None,
 ) -> int:
-    from . import __main__ as core, worktrees_reporting
-
     # The roster is only as fresh as the first fact read for it.
     collected_from = runtime.clock()
-    records = tracking.list_records(cfg.tracking_dir(project))
+    with config_cache.cached_load_config_scope():
+        tracking_dir = cfg.tracking_dir(project)
+        records = (
+            tracking.list_records(tracking_dir, copy_records=False)
+            if tracking.list_records is _DEFAULT_LIST_RECORDS
+            else tracking.list_records(tracking_dir)
+        )
+        return _publish_active_project_records(
+            runtime, project, records, collected_from=collected_from,
+            observe_records=observe_records, managed_mux_cache=managed_mux_cache,
+            on_progress=on_progress, content_paths=content_paths,
+            publication_guard=publication_guard, expected_epoch=expected_epoch,
+            dep_epochs_snapshot=dep_epochs_snapshot,
+        )
+
+
+def _publish_active_project_records(
+    runtime: WorktreesRuntime, project: str, records: list[tracking.WorktreeRecord], *,
+    collected_from: float,
+    observe_records: Callable[[str, list[tracking.WorktreeRecord]], object] | None = None,
+    managed_mux_cache: Any = None, on_progress: Callable[[], None] | None = None,
+    content_paths: set[str] | None = None,
+    publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
+    expected_epoch: tuple[str, int] | tuple[str, int, int] | None = None,
+    dep_epochs_snapshot: dict[str, int] | None = None,
+) -> int:
+    from . import __main__ as core, worktrees_reporting
+
     if observe_records is not None:
         observe_records(project, records)
     pending_refreshes = runtime.refreshes.pending(project)

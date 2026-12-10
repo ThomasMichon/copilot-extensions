@@ -131,10 +131,13 @@ def _receiving_repo(
     *retired* proves the same ledger membership for a checkout that no longer
     exists on disk instead of requiring its linked-worktree marker.
     """
-    from . import record_cache, tracking
+    from . import config_cache, record_cache, tracking
 
     repo = config.repos.get(record.repo)
-    if repo is None or config.repo_name != record.repo or config.platform != cfg.detect_platform():
+    if (
+        repo is None or config.repo_name != record.repo
+        or config.platform != config_cache.memoize_in_scope(cfg.detect_platform)
+    ):
         return None
     checkout = Path(record.worktree_path)
     ledger = cfg.project_dir(record.repo) / "worktrees" / f"{record.worktree_id}.yaml"
@@ -529,7 +532,14 @@ def resolve_owner(
         path = cfg.project_dir(ref.project) / "worktrees" / f"{ref.worktree_id}.yaml"
         if not path.is_file() or path.is_symlink():
             return None
-        record = tracking.load_record(path, copy_result=False)
+        reporting_context = (
+            child._reporting_context
+            if child is not None and ref.project == child.repo
+            else None
+        )
+        record = tracking.load_record(
+            path, copy_result=False, reporting_context=reporting_context,
+        )
         if ref.machine != record.execution_machine:
             from .tracking_lookup import local_pair_subjects, original_owned_claim
 
