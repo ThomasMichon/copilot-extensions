@@ -474,7 +474,7 @@ def _repair_application_engine(
 
     from . import application_footprints, footprint_migration_shims
     from .runtime_source_prepare import prepare_footprint, preparer
-    from .self_install import default_root
+    from .self_install import current_version, default_root
 
     home = Path.home()
     apps_root = home / ".copilot-extensions" / "apps"
@@ -491,7 +491,10 @@ def _repair_application_engine(
         )
         if len(applications) != 1 or applications[0].name != "agent-worktrees":
             raise RuntimeError("Prepared application footprint does not contain agent-worktrees")
-        application_footprints.install(applications, stage=False, deadline=deadline)
+        selected = application_footprints.select_generation(
+            applications[0], current_version(apps_root / "agent-worktrees"), deadline=deadline,
+        )
+        application_footprints.install((selected,), stage=False, deadline=deadline)
     if not (apps_root / "agent-worktrees" / "current-version").is_file():
         raise RuntimeError("Application engine repair did not select current-version")
     footprint_migration_shims.install(home)

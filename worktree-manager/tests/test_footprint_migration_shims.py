@@ -712,16 +712,21 @@ def test_repair_installation_accepts_marketplace_new_footprint_effective_selecti
         recorded["plan_footprint"] = fp
         recorded["plan_apps_root"] = apps_root
         recorded["plan_selected"] = selected
-        return (SimpleNamespace(name="agent-worktrees", root=apps_root / "agent-worktrees"),)
+        return (SimpleNamespace(name="agent-worktrees", version="0.9.99-dev1", root=apps_root / "agent-worktrees"),)
+
+    def fake_select(app: Any, current: str | None, **_kw: Any) -> Any:
+        recorded["select_generation"] = (app.name, current)
+        return SimpleNamespace(name=app.name, version="0.9.99-dev1.repair.abc", root=app.root)
 
     def fake_install(apps: tuple[Any, ...], *, stage: bool, deadline: float) -> None:
-        recorded["installed"] = ([a.name for a in apps], stage)
+        recorded["installed"] = ([(a.name, a.version) for a in apps], stage)
         assert deadline > 0
         target = apps[0].root
         target.mkdir(parents=True, exist_ok=True)
-        (target / "current-version").write_text("0.9.99-dev1\n", encoding="utf-8")
+        (target / "current-version").write_text(f"{apps[0].version}\n", encoding="utf-8")
 
     monkeypatch.setattr(application_footprints, "plan", fake_plan)
+    monkeypatch.setattr(application_footprints, "select_generation", fake_select)
     monkeypatch.setattr(application_footprints, "install", fake_install)
     monkeypatch.setattr(
         footprint_migration_shims,
@@ -735,8 +740,114 @@ def test_repair_installation_accepts_marketplace_new_footprint_effective_selecti
     assert recorded["prepare_applications"] == ("agent-worktrees",)
     assert recorded["plan_apps_root"] == home / ".copilot-extensions" / "apps"
     assert recorded["plan_selected"] == ("agent-worktrees",)
-    assert recorded["installed"] == (["agent-worktrees"], False)
+    assert recorded["select_generation"] == ("agent-worktrees", None)
+    assert recorded["installed"] == ([("agent-worktrees", "0.9.99-dev1.repair.abc")], False)
     assert recorded["shims_home"] == home
+
+
+def test_engine_repair_allocates_fresh_generation_when_existing_slot_is_damaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the installed agent-worktrees slot is damaged (e.g. bin/setup.sh deleted), repair selects a fresh .repair.<hex> generation."""
+    from types import SimpleNamespace
+
+    from worktree_manager import (
+        application_footprints,
+        footprint_migration_shims,
+        runtime_application_inputs,
+        runtime_source_prepare,
+        self_install,
+        update_bootstrap,
+    )
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    (home / ".copilot-extensions").mkdir(parents=True, exist_ok=True)
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+    apps_root = home / ".copilot-extensions" / "apps"
+
+    # Build a valid prepared source tree for agent-worktrees with bin/setup.sh.
+    version = "0.9.99-dev1"
+    source_slot = tmp_path / "prepared-footprint" / "apps" / "agent-worktrees"
+    (source_slot / "bin").mkdir(parents=True, exist_ok=True)
+    (source_slot / "pyproject.toml").write_text("[project]\nname='agent-worktrees'\n", encoding="utf-8")
+    (source_slot / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (source_slot / "bin" / "setup.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (source_slot / "bin" / "setup.ps1").write_text("exit 0\n", encoding="utf-8")
+    decl_obj = {
+        "schema_version": 1,
+        "name": "agent-worktrees",
+        "version": version,
+        "construction": {"mode": "source"},
+    }
+    decl_bytes = json.dumps(decl_obj, indent=2).encode("utf-8")
+    (source_slot / "application.json").write_bytes(decl_bytes)
+
+    # Seed an existing installed slot for the SAME version, then delete bin/setup.sh to damage it.
+    app_root = apps_root / "agent-worktrees"
+    existing_slot = app_root / "versions" / version
+    (existing_slot / "bin").mkdir(parents=True, exist_ok=True)
+    (existing_slot / "pyproject.toml").write_text("[project]\nname='agent-worktrees'\n", encoding="utf-8")
+    (existing_slot / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (existing_slot / "bin" / "setup.ps1").write_text("exit 0\n", encoding="utf-8")
+    (existing_slot / "application.json").write_bytes(decl_bytes)
+    (app_root / "current-version").write_text(f"{version}\n", encoding="utf-8")
+
+    planned_app = application_footprints.Application(
+        name="agent-worktrees",
+        version=version,
+        environment="agent-worktrees",
+        source=source_slot,
+        root=app_root,
+        declaration=decl_bytes,
+        dependencies=(),
+    )
+
+    # Stub only the external installer-engine validation so select_generation exercises real damaged-slot detection.
+    fake_owner = SimpleNamespace(
+        _validate_application=lambda _r: None,
+        _construction_metadata=lambda *_a, **_kw: None,
+    )
+    fake_loader = SimpleNamespace(_load=lambda *_a, **_kw: fake_owner)
+    real_import_module = application_footprints.importlib.import_module
+    monkeypatch.setattr(
+        application_footprints.importlib,
+        "import_module",
+        lambda name, *a, **kw: fake_loader if name == "runtime_application_install" else real_import_module(name, *a, **kw),
+    )
+    monkeypatch.setattr(application_footprints, "_validate_declaration", lambda _r: None)
+    monkeypatch.setattr(runtime_application_inputs, "provider_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        self_install,
+        "_runtime_installer",
+        lambda: SimpleNamespace(runtime="py", engine="eng"),
+    )
+    monkeypatch.setattr(runtime_source_prepare, "preparer", lambda: "fake-preparer")
+    monkeypatch.setattr(
+        runtime_source_prepare,
+        "prepare_footprint",
+        lambda *_a, **_kw: tmp_path / "prepared-footprint",
+    )
+    monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_kw: (planned_app,))
+
+    installed_versions: list[str] = []
+
+    def fake_install(apps: tuple[Any, ...], *, stage: bool, deadline: float) -> None:
+        assert stage is False
+        assert len(apps) == 1
+        app = apps[0]
+        installed_versions.append(app.version)
+        assert app.version.startswith(f"{version}.repair."), app.version
+        (app.root / "current-version").write_text(f"{app.version}\n", encoding="utf-8")
+
+    monkeypatch.setattr(application_footprints, "install", fake_install)
+    monkeypatch.setattr(footprint_migration_shims, "install", lambda _h, **_kw: {"status": "installed"})
+
+    res = update_bootstrap._repair_application_engine(SimpleNamespace(), {})  # type: ignore[arg-type]
+    assert res.exit_code == 0
+    assert len(installed_versions) == 1
+    assert installed_versions[0].startswith(f"{version}.repair.")
 
 
 def test_rollback_compensation_forces_shim_reinstall_despite_opt_out_env(
