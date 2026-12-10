@@ -1,0 +1,9 @@
+{
+  "comment": "Add owner-authored per-worktree charter sidecar metadata (status flags + fleet snapshot projection) and automatic release of cached terminal PR claims",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}

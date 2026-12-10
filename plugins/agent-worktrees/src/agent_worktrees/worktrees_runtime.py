@@ -50,24 +50,16 @@ class PublicationEpochChanged(ProjectionUnavailable):
 CONTRACT_VERSION = 1
 READ_ACTION = "worktrees-read"
 CAPABILITY = "worktrees-current-v1"
+CHARTER_CAPABILITY = "worktrees-charter-v1"
 _DEMAND_LINGER_SECONDS = 30.0
 _FRESHNESS_FLOOR_SECONDS = 45.0
 _CHANGED_PATH_LIMIT = 256
 _CHANGED_RETRY_SWEEPS = 3
-_FIELDS = frozenset(
-    {
-        "contract_version",
-        "project",
-        "worktree_id",
-        "codename",
-        "status_filter",
-        "platform_filter",
-        "include_missing",
-        "bootstrap",
-        "passive",
-        "refresh_id",
-    }
-)
+_FIELDS = frozenset({
+    "contract_version", "project", "worktree_id", "codename",
+    "status_filter", "platform_filter", "include_missing",
+    "include_charter", "bootstrap", "passive", "refresh_id",
+})
 
 
 def request_selection(payload: _Document) -> tuple[str, _Document]:
@@ -88,7 +80,7 @@ def request_selection(payload: _Document) -> tuple[str, _Document]:
     if type(include_missing) is not bool:
         raise ProjectionError("invalid include_missing")
     selection["include_missing"] = include_missing
-    for flag in ("bootstrap", "passive"):
+    for flag in ("bootstrap", "passive", "include_charter"):
         if flag in payload and type(payload[flag]) is not bool:
             raise ProjectionError(f"invalid {flag}")
     Selection(**selection)
@@ -311,7 +303,7 @@ class WorktreesRuntime:
         with self._lock:
             result: _Document = {
                 "capabilities": [
-                    CAPABILITY, FEED_CAPABILITY, BOOTSTRAP_CAPABILITY, REFRESH_CAPABILITY,
+                    CAPABILITY, CHARTER_CAPABILITY, FEED_CAPABILITY, BOOTSTRAP_CAPABILITY, REFRESH_CAPABILITY,
                     observations.CAPABILITY, "picker-bootstrap-v1",
                     worktrees_reporting.CAPABILITY,
                     "worktree-agendas-v1",
@@ -618,6 +610,7 @@ class WorktreesRuntime:
         try:
             result = self.read_publication(
                 project, **selection, contract_version=payload["contract_version"],
+                include_charter=bool(payload.get("include_charter", False)),
             )
         except ProjectionUnavailable as exc:
             if demand:
