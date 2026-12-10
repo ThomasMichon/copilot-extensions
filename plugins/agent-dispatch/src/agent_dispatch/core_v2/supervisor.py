@@ -152,13 +152,19 @@ class SupervisorV2:
                     log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
                     report.errors.append(f"workspace_cleanup:{tid}:{exc}")
 
-        # 1b. Drain deferred keyed session-teardown obligations (e.g. task abandoned after
-        # an uncertain ensure_session timeout before attachment was bound).
-        for pending_dk, tid in self._store.list_session_cleanups(
+        # 1b. Drain deferred session-teardown obligations (e.g. task abandoned after
+        # an uncertain ensure_session timeout, or yielded after attachment binding).
+        for pending_dk, tid, known_sid in self._store.list_session_cleanups(
             repo=self._repo, target=self._target
         ):
             try:
-                if self._bridge.stop_session_by_dedup_key(
+                if known_sid is not None:
+                    self._bridge.stop_session(
+                        known_sid,
+                        dedup_key=stop_dedup_key_for(tid, known_sid),
+                    )
+                    self._store.complete_session_cleanup(pending_dk)
+                elif self._bridge.stop_session_by_dedup_key(
                     pending_dk,
                     stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
                 ):
@@ -258,9 +264,15 @@ class SupervisorV2:
                             now=ts,
                         )
 
-        # 3. Reclaim any remaining expired local leases in scope (unattached or unreachable).
+        # 3. Reclaim remaining unattached expired local leases in scope (attached tasks
+        # are already reconciled in step 2, so an inconclusive probe never duplicates them).
         report.expired_leases.extend(
-            self._store.release_expired_leases(repo=self._repo, target=self._target, now=ts)
+            self._store.release_expired_leases(
+                repo=self._repo,
+                target=self._target,
+                exclude_attached=True,
+                now=ts,
+            )
         )
 
         # 4. Dispatch eligible queued tasks up to max_concurrent.

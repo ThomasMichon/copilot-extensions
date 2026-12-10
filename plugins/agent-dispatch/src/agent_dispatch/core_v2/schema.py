@@ -181,9 +181,15 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS v2_session_cleanups (
             dedup_key TEXT PRIMARY KEY,
             task_id TEXT NOT NULL,
+            bridge_session_id TEXT,
             repo TEXT,
             target TEXT,
             created_at REAL NOT NULL
         )
         """
     )
+    sc_cols = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(v2_session_cleanups)")
+    }
+    if "bridge_session_id" not in sc_cols:
+        conn.execute("ALTER TABLE v2_session_cleanups ADD COLUMN bridge_session_id TEXT")

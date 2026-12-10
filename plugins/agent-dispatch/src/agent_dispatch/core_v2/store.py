@@ -363,9 +363,9 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                 )
                 self._conn.execute(
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
-                    "attempt = ?, pending_dedup_key = ?, not_before = 0.0, updated_at = ? "
-                    "WHERE id = ?",
-                    (worker, lease_until, next_attempt, dedup_key, ts, task_id),
+                    "attempt = ?, pending_dedup_key = ?, target = COALESCE(target, ?), "
+                    "not_before = 0.0, updated_at = ? WHERE id = ?",
+                    (worker, lease_until, next_attempt, dedup_key, target, ts, task_id),
                 )
                 self._audit(
                     task_id,
@@ -522,6 +522,7 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         *,
         repo: str | None = None,
         target: str | None = None,
+        exclude_attached: bool = False,
         now: float | None = None,
     ) -> list[str]:
         """Return expired ``claimed``/``started`` tasks in scope to ``queued`` atomically."""
@@ -529,12 +530,21 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                att_filter = (
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM task_attachments a "
+                    "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                    ") "
+                    if exclude_attached
+                    else ""
+                )
                 rows = self._conn.execute(
                     "SELECT id, status, owner FROM tasks "
                     "WHERE status IN ('claimed', 'started') "
                     "AND lease_until IS NOT NULL AND lease_until <= ? "
                     "AND (? IS NULL OR repo = ?) "
-                    "AND (? IS NULL OR target IS NULL OR target = ?)",
+                    "AND (? IS NULL OR target IS NULL OR target = ?) "
+                    f"{att_filter}",
                     (ts, repo, repo, target, target),
                 ).fetchall()
                 released: list[str] = []
@@ -641,6 +651,48 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                         (not_before, ts, task_id),
                     )
                 else:
+                    # If an active attachment already exists for this yielded task, detach it
+                    # and record durable session + workspace cleanup obligations atomically so
+                    # the next dispatch attempt never leaks the prior worker or workspace.
+                    active_att = self._conn.execute(
+                        "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                        "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if active_att is not None:
+                        att_sid = str(active_att["bridge_session_id"] or "")
+                        if att_sid:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO v2_session_cleanups "
+                                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (
+                                    f"yield-stop:{task_id}:{att_sid}",
+                                    task_id,
+                                    att_sid,
+                                    task.repo,
+                                    task.target,
+                                    ts,
+                                ),
+                            )
+                        if active_att["worktree_id"] is not None:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                                "(worktree_id, task_id, repo, target, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (
+                                    str(active_att["worktree_id"]),
+                                    task_id,
+                                    task.repo,
+                                    task.target,
+                                    ts,
+                                ),
+                            )
+                        self._conn.execute(
+                            "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
+                            "WHERE id = ? AND detached_at IS NULL",
+                            (ts, "yielded", int(active_att["id"])),
+                        )
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
@@ -806,7 +858,10 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                         else None
                     )
                 )
-                if task.pending_worktree_id:
+                awaiting_verification = (
+                    target_status is TaskStatusV2.SUBMITTED and task.require_verification
+                )
+                if task.pending_worktree_id and not awaiting_verification:
                     self._conn.execute(
                         "INSERT OR IGNORE INTO v2_workspace_cleanups "
                         "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -821,14 +876,16 @@ class TaskStoreV2(_StoreAttachmentsMixin):
                     if has_active_att is None:
                         self._conn.execute(
                             "INSERT OR IGNORE INTO v2_session_cleanups "
-                            "(dedup_key, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
+                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
+                            "VALUES (?, ?, NULL, ?, ?, ?)",
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts),
                         )
+                next_pending_wt = task.pending_worktree_id if awaiting_verification else None
                 self._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
-                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = ?, "
                     "updated_at = ? WHERE id = ?",
-                    (target_status.value, result_json, ts, task_id),
+                    (target_status.value, result_json, next_pending_wt, ts, task_id),
                 )
                 self._audit(
                     task_id,

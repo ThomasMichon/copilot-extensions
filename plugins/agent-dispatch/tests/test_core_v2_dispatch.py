@@ -632,9 +632,9 @@ def test_supervisor_v2_abandon_after_timeout_scoping_takeover_race_and_no_worksp
         takeover_done = False
         orig_probe = bridge1.get_session_status
 
-        def delayed_probe_with_takeover(sid: str) -> BridgeSessionStatus | None:
+        def delayed_probe_with_takeover(bridge_session_id: str) -> BridgeSessionStatus | None:
             nonlocal takeover_done
-            if sid == att1.bridge_session_id and not takeover_done:
+            if bridge_session_id == att1.bridge_session_id and not takeover_done:
                 takeover_done = True
                 # While sup1's probe is in flight, sup_a2 replaces expired attempt 1 with attempt 2!
                 store.reconcile_lost_attachment(
@@ -648,7 +648,7 @@ def test_supervisor_v2_abandon_after_timeout_scoping_takeover_race_and_no_worksp
                 )
                 sup_a2.run_cycle(now=251.0)
                 return None  # Old probe finally returns gone!
-            return orig_probe(sid)
+            return orig_probe(bridge_session_id)
 
         bridge1.get_session_status = delayed_probe_with_takeover  # type: ignore[method-assign]
         r_stale = sup1.run_cycle(now=252.0)
@@ -681,5 +681,122 @@ def test_supervisor_v2_abandon_after_timeout_scoping_takeover_race_and_no_worksp
         r_with_ws = sup_a2.run_cycle(now=270.0)
         assert t_race.id in r_with_ws.cleaned_attachments
         assert store.active_attachment(t_race.id) is None
+    finally:
+        store.close()
+
+
+def test_supervisor_v2_target_pinning_yield_cleanup_verified_pending_submit_and_probe_outage(
+    tmp_path: Path,
+) -> None:
+    store = TaskStoreV2(tmp_path / "dispatch.db")
+    try:
+        # 1. Task with target=None pins supervisor A's target atomically on claim so a timeout
+        # retry never jumps to supervisor B on a different target!
+        bridge_a = _FakeKeyedBridge()
+        bridge_b = _FakeKeyedBridge()
+        ws_a = _FakeWorkspaceAuthority()
+        ws_b = _FakeWorkspaceAuthority()
+        sup_a = SupervisorV2(
+            store=store,
+            bridge=bridge_a,
+            workspaces=ws_a,
+            supervisor_id="sup-a",
+            repo="org/repo",
+            target="host-a",
+            max_concurrent=2,
+            lease_seconds=30.0,
+        )
+        sup_b = SupervisorV2(
+            store=store,
+            bridge=bridge_b,
+            workspaces=ws_b,
+            supervisor_id="sup-b",
+            repo="org/repo",
+            target="host-b",
+            max_concurrent=2,
+            lease_seconds=30.0,
+        )
+        t_pin = store.create_task(repo="org/repo", prompt="pin target", target=None, now=10.0).task
+        orig_a = bridge_a.ensure_session
+
+        def timeout_a(**kw: object) -> BridgeSessionRef:
+            orig_a(**kw)  # type: ignore[arg-type]
+            raise TimeoutError("host-a timeout after create")
+
+        bridge_a.ensure_session = timeout_a  # type: ignore[method-assign]
+        sup_a.run_cycle(now=10.0)
+        bridge_a.ensure_session = orig_a  # type: ignore[method-assign]
+        pinned = store.get_task(t_pin.id)
+        assert pinned is not None and pinned.target == "host-a"
+        # After backoff expires, supervisor B (host-b) MUST NOT claim the host-a task!
+        assert sup_b.run_cycle(now=60.0).dispatched == []
+        # Supervisor A (host-a) retries and converges on the same remote session!
+        r_retry_a = sup_a.run_cycle(now=60.0)
+        assert r_retry_a.dispatched == [t_pin.id]
+        assert len(bridge_a.sessions_by_key) == 1
+        assert len(bridge_b.sessions_by_key) == 0
+
+        # 2. Yielding an attached STARTED task detaches and records session + workspace cleanups!
+        att_before_yield = store.active_attachment(t_pin.id)
+        assert att_before_yield is not None
+        old_sid = att_before_yield.bridge_session_id
+        old_wt = att_before_yield.worktree_id
+        assert old_wt is not None
+        store.yield_task(t_pin.id, "sup-a", note="retry fresh", now=70.0)
+        assert store.active_attachment(t_pin.id) is None
+        assert len(store.list_session_cleanups(repo="org/repo", target="host-a")) == 1
+        assert len(store.list_workspace_cleanups(repo="org/repo", target="host-a")) == 1
+        sup_a.run_cycle(now=75.0)
+        assert bridge_a.states[old_sid] == "stopped"
+        assert (old_wt, t_pin.id) in ws_a.release_calls
+        assert store.list_session_cleanups(repo="org/repo", target="host-a") == []
+        assert store.list_workspace_cleanups(repo="org/repo", target="host-a") == []
+        att_after_yield = store.active_attachment(t_pin.id)
+        assert att_after_yield is not None and att_after_yield.bridge_session_id != old_sid
+
+        # 3. Verified task submitted BEFORE attachment binding retains pending_worktree_id until
+        # completion or abandonment!
+        t_ver = store.create_task(
+            repo="org/repo",
+            prompt="fast verified submit",
+            target="host-b",
+            require_verification=True,
+            now=100.0,
+        ).task
+        claimed_v = store.claim_next("sup-b", repo="org/repo", target="host-b", now=100.0)
+        assert claimed_v is not None
+        store.record_pending_workspace(
+            t_ver.id, "sup-b", expected_attempt=claimed_v.attempt, worktree_id="wt-ver-1", now=101.0
+        )
+        store.submit_task(t_ver.id, "sup-b", result={"pr": 99}, now=102.0)
+        assert store.list_workspace_cleanups(repo="org/repo", target="host-b") == []
+        v_sub = store.get_task(t_ver.id)
+        assert v_sub is not None and v_sub.pending_worktree_id == "wt-ver-1"
+        sup_b.run_cycle(now=105.0)
+        assert ("wt-ver-1", t_ver.id) not in ws_b.release_calls
+        # Once accepted to COMPLETED, pending_worktree_id is enqueued and released!
+        store.complete_task(t_ver.id, now=110.0)
+        assert any(wt == "wt-ver-1" for wt, _tid in store.list_workspace_cleanups(repo="org/repo", target="host-b"))
+        sup_b.run_cycle(now=115.0)
+        assert ("wt-ver-1", t_ver.id) in ws_b.release_calls
+
+        # 4. Probe outage spanning lease expiry MUST NOT requeue/duplicate an attached task!
+        att_live = store.active_attachment(t_pin.id)
+        assert att_live is not None
+        bridge_a.probe_error = RuntimeError("bridge temporarily unreachable")
+        # Jump well past lease_until (75 + 30 = 105 -> now = 200):
+        r_outage = sup_a.run_cycle(now=200.0)
+        assert r_outage.expired_leases == []
+        assert r_outage.dispatched == []
+        assert store.active_attachment(t_pin.id) == att_live
+        t_pin_outage = store.get_task(t_pin.id)
+        assert t_pin_outage is not None and t_pin_outage.status is TaskStatusV2.STARTED
+        # Once outage resolves, supervisor adopts/renews the surviving session cleanly!
+        bridge_a.probe_error = None
+        r_recovered = sup_a.run_cycle(now=210.0)
+        assert r_recovered.expired_leases == []
+        t_pin_ok = store.get_task(t_pin.id)
+        assert t_pin_ok is not None and t_pin_ok.lease_until == 240.0
+        assert store.active_attachment(t_pin.id) == att_live
     finally:
         store.close()

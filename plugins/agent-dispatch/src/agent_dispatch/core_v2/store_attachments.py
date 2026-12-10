@@ -327,6 +327,7 @@ class _StoreAttachmentsMixin:
         dedup_key: str,
         *,
         task_id: str,
+        bridge_session_id: str | None = None,
         repo: str | None = None,
         target: str | None = None,
         now: float | None = None,
@@ -336,8 +337,9 @@ class _StoreAttachmentsMixin:
         with store._lock:
             store._conn.execute(
                 "INSERT OR IGNORE INTO v2_session_cleanups "
-                "(dedup_key, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
-                (dedup_key, task_id, repo, target, ts),
+                "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (dedup_key, task_id, bridge_session_id, repo, target, ts),
             )
 
     def list_session_cleanups(
@@ -345,11 +347,11 @@ class _StoreAttachmentsMixin:
         *,
         repo: str | None = None,
         target: str | None = None,
-    ) -> list[tuple[str, str]]:
+    ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
         with store._lock:
             rows = store._conn.execute(
-                "SELECT sc.dedup_key, sc.task_id "
+                "SELECT sc.dedup_key, sc.task_id, sc.bridge_session_id "
                 "FROM v2_session_cleanups sc "
                 "LEFT JOIN tasks t ON t.id = sc.task_id "
                 "WHERE (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
@@ -358,7 +360,14 @@ class _StoreAttachmentsMixin:
                 "ORDER BY sc.created_at ASC",
                 (repo, repo, target, target),
             ).fetchall()
-            return [(str(r["dedup_key"]), str(r["task_id"])) for r in rows]
+            return [
+                (
+                    str(r["dedup_key"]),
+                    str(r["task_id"]),
+                    str(r["bridge_session_id"]) if r["bridge_session_id"] is not None else None,
+                )
+                for r in rows
+            ]
 
     def complete_session_cleanup(self, dedup_key: str) -> bool:
         store = cast("TaskStoreV2", self)
