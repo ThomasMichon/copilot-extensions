@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from email.message import Message
 from http.client import IncompleteRead
 from io import BytesIO
 import json
@@ -11,18 +12,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 import pytest
 
-from agent_worktrees import __main__ as cli, config as cfg, output, pr_cli, pr_config
+from agent_worktrees import __main__ as cli, config as cfg, front_door_cli, output, pr_cli, pr_config
 from agent_worktrees import pr_ado_remediation, pr_author_cli
 from agent_worktrees.providers import azure_devops as azure, azure_observation_reads as reads
-from agent_worktrees.providers.azure_discussions import get_report
+from agent_worktrees.providers.azure_discussions import get_report as _raw_get_report
 from agent_worktrees.providers.azure_remediation import thread_fingerprint
 from agent_worktrees.providers.azure_thread_resolution import resolve
+
+get_report: Any = _raw_get_report
 
 REPO = "Project/repository"
 ORG = "https://dev.azure.com/example"
@@ -34,7 +37,7 @@ AT = "2026-11-09T01:00:00Z"
 
 class Response:
     status = 200
-    headers: dict = {}
+    headers: dict[str, str] = {}
 
     def __init__(self, value: Any, *, truncated: bool = False) -> None:
         self.data = BytesIO(value if isinstance(value, bytes) else json.dumps(value).encode())
@@ -56,7 +59,7 @@ class Backend:
     def __init__(self, root: Path | None = None, *, reopening: bool = False) -> None:
         self.root = root
         self.desired_status = "active" if reopening else "closed"
-        self.pull = {
+        self.pull: dict[str, Any] = {
             "pullRequestId": 7, "status": "active", "createdBy": {"id": "author"},
             "repository": {"id": REPOSITORY, "name": "repository",
                            "project": {"id": PROJECT, "name": "Project"}},
@@ -66,12 +69,12 @@ class Backend:
             "isDraft": True, "reviewers": [{"id": ACTOR, "vote": -10}],
             "labels": ["paused"], "autoCompleteSetBy": {"id": "existing"},
         }
-        self.iterations = [{
+        self.iterations: list[dict[str, Any]] = [{
             "id": 1, "sourceRefCommit": {"commitId": "a" * 40},
             "targetRefCommit": {"commitId": "b" * 40},
             "commonRefCommit": {"commitId": "c" * 40},
         }]
-        self.rows = [{
+        self.rows: list[dict[str, Any]] = [{
             "id": 9, "status": "active", "lastUpdatedDate": AT,
             "pullRequestThreadContext": {"iterationContext": {
                 "firstComparingIteration": 1, "secondComparingIteration": 1}},
@@ -85,9 +88,9 @@ class Backend:
         if root is not None and (root / "native.json").exists():
             self.rows = json.loads((root / "native.json").read_text())
         self.actor = ACTOR
-        self.writes = []
+        self.writes: list[tuple[str, str, dict[str, Any]]] = []
         self.pr_reads = 0
-        self.on_pr = None
+        self.on_pr: Callable[[Backend], Any] | None = None
         self.fault = ""
         self.allowed = True
         self.count = True
@@ -106,7 +109,7 @@ class Backend:
                 with (self.root / "writes").open("a") as stream:
                     stream.write("PATCH\n")
             if self.fault == "reject":
-                raise HTTPError(url, 403, "denied", {}, None)
+                raise HTTPError(url, 403, "denied", Message(), None)
             if self.fault == "timeout":
                 raise TimeoutError("bounded send expired")
             self.rows[0]["status"] = self.desired_status
@@ -163,9 +166,9 @@ class Backend:
             return Response({"count": 2, "value": [True, self.allowed]})
         values = self.iterations if path.endswith("/iterations") else self.rows
         assert path.endswith(("/iterations", "/threads"))
-        response = Response({"value": values, **({"count": len(values)} if self.count else {})})
-        response.headers = {"x-ms-continuationtoken": "unsupported"} if self.continuation else {}
-        return response
+        reply = Response({"value": values, **({"count": len(values)} if self.count else {})})
+        reply.headers = {"x-ms-continuationtoken": "unsupported"} if self.continuation else {}
+        return reply
 
     def change_base(self) -> None:
         self.pull["lastMergeTargetCommit"]["commitId"] = "d" * 40
@@ -188,7 +191,7 @@ def configure(monkeypatch: pytest.MonkeyPatch, root: Path, backend: Backend) -> 
     config = cfg.Config(srcroot=str(root), machine="test", platform="linux", repo_name="caller",
                         repos={"caller": caller}, explicit_pr_target=target)
     monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
-    monkeypatch.setattr(cli.front_door_cli, "resolve_invocation_project", lambda *a: True)
+    monkeypatch.setattr(front_door_cli, "resolve_invocation_project", lambda *a: True)
     monkeypatch.setattr(pr_cli, "require_claimant_worktree", lambda *_: ("claimant", ""))
     from agent_worktrees import providers
     monkeypatch.setattr(providers, "account_token_for_slug",
@@ -203,12 +206,12 @@ def backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Backend:
     return server
 
 
-def execute(backend: Backend, **kwargs: Any) -> dict:
+def execute(backend: Backend, **kwargs: Any) -> dict[str, Any]:
     return resolve(azure.AzureDevOpsProvider(), REPO, 7, 9, api_base=ORG, token="fixture", **kwargs)
 
 
-def status(result: dict) -> str:
-    return result["actions"]["resolution"]["status"]
+def status(result: dict[str, Any]) -> str:
+    return str(result["actions"]["resolution"]["status"])
 
 
 def arguments(expected: dict[str, str]) -> list[str]:
@@ -412,17 +415,23 @@ def test_original_consumed_outcome_survives_terminal_pr_and_principal_change(bac
     assert len(backend.writes) == 1
 
 
-@pytest.mark.parametrize("provider", ["github", "gitea"])
+@pytest.mark.parametrize("provider,expected_reason", [("gitea", "unsupported"), ("github", "invalid-input")])
 def test_unsupported_binding_never_calls_legacy_bulk_or_token_owner(
-    backend: Backend, monkeypatch: pytest.MonkeyPatch, provider: str,
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, provider: str, expected_reason: str,
 ) -> None:
     from agent_worktrees import pr_thread_resolution, providers
     target = cfg.RepoConfig(anchor="", worktree_root="", pr=cfg.PRConfig(enabled=True, provider=provider))
     monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
                         lambda *_: pr_config.ForeignRepoResolution(target, REPO))
     monkeypatch.setattr(providers, "get_provider", lambda *_: pytest.fail("legacy bulk fallback"))
-    result = pr_thread_resolution.resolve(None, REPO, 7, 9, **backend.expectations())
-    assert status(result) == "not-attempted" and result["reason"] == "unsupported"
+    expected = backend.expectations()
+    result = pr_thread_resolution.resolve(
+        cfg.load_config(), REPO, 7, 9,
+        operation_id=expected["operation_id"],
+        expected_candidate=expected["expected_candidate"],
+        expected_thread=expected["expected_thread"],
+    )
+    assert status(result) == "not-attempted" and result["reason"] == expected_reason
     assert not backend.writes
 
 
@@ -456,10 +465,10 @@ def test_strict_cli_never_expands_selection(backend: Backend, extra: list[str]) 
 
 def process_main(root: str, argv: list[str]) -> int:
     """Actual source CLI with a fixture-only native transport and private ledger."""
-    root = Path(root)
-    backend = Backend(root, reopening=argv[0] == "pr-thread-reopen")
+    root_path = Path(root)
+    backend = Backend(root_path, reopening=argv[0] == "pr-thread-reopen")
     with pytest.MonkeyPatch.context() as monkeypatch:
-        configure(monkeypatch, root, backend)
+        configure(monkeypatch, root_path, backend)
         with output.capture_json_output() as capture:
             code = cli.main(argv)
         print(capture.getvalue())
@@ -501,7 +510,7 @@ def test_real_process_concurrent_owners_share_consumed_before_write_ledger(
 
 @pytest.mark.parametrize("reopening", [False, True])
 def test_actual_frontend_to_owner_to_native_transport_across_real_process(
-    backend: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    backend: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     reopening: bool,
 ) -> None:
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "agent-pull-requests" / "src"))
