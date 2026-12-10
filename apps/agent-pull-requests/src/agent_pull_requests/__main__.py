@@ -485,10 +485,11 @@ def _watch_boot() -> None:
         return
     from agent_procutil import spawn_daemon
 
-    from .watch_daemon import read_watch_state, state_dir
+    from .watch_daemon import state_dir
+    from .watch_transition_active import preflight_watch_state
 
     root = state_dir().resolve()
-    read_watch_state(root)
+    preflight_watch_state(root)
     root.mkdir(parents=True, exist_ok=True)
     # The child runs from ``root``: a relative override would resolve again there.
     home = "AGENT_PULL_REQUESTS_HOME"
@@ -620,22 +621,29 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         return 0
     if getattr(args, "passive_instance", None) or getattr(args, "port", 0):
         raise PermissionError("watch passive entry requires an explicit installation context")
-    from .watch_daemon import read_watch_state
+    from .watch_transition_active import preflight_watch_state
 
-    read_watch_state()
+    preflight_watch_state()
     return cast(Callable[[argparse.Namespace], int], _serve_legacy)(args)
 
 
 @daemon_entrypoint("agent-pull-requests", source=__file__, purpose="production")
 def _serve_legacy(args: argparse.Namespace) -> int:
-    """Admit only the actual legacy foreground owner, not its controller."""
+    """Admit only the actual standalone foreground owner, not its controller."""
     from single_instance_lease import AlreadyRunningError, SingleInstance
     from work_coalescing_singleton import CoalescingServer
 
     from .watch_daemon import WatchDaemon, rendezvous_fields, state_dir, write_lock_data
     from .watch_retirement import WatchRetirement
+    from .watch_transition_active import preflight_watch_state, serve_active_isolated
 
-    lease = SingleInstance(state_dir(), service="agent-pull-requests-watch")
+    root = state_dir()
+    if preflight_watch_state(root) == "active":
+        return serve_active_isolated(
+            root, fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
+            poll_interval=args.poll_interval, drain_timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S,
+        )
+    lease = SingleInstance(root, service="agent-pull-requests-watch")
     try:
         lease.acquire()
     except AlreadyRunningError as exc:
@@ -717,21 +725,41 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
         return 0
     from single_instance_lease import AlreadyRunningError, SingleInstance
 
-    from .watch_daemon import read_watch_state, state_dir
-    from .watch_storage import WATCH_ENGINE_GENERATION
+    from .watch_daemon import state_dir
+    from .watch_storage import WATCH_ENGINE_GENERATION, WATCH_MAP_ENGINE_GENERATION
+    from .watch_transition_active import active_lease_probe, preflight_watch_state
 
-    read_watch_state()
-    lease = SingleInstance(state_dir(), service="agent-pull-requests-watch")
-    try:
-        lease.acquire()
-    except AlreadyRunningError:
-        was_running = True
+    root = state_dir()
+    mode = preflight_watch_state(root)
+    expected_identity: tuple[int, int] | None = None
+    lease: SingleInstance | None
+    if mode == "active":
+        probe = active_lease_probe(root)
+        lease, expected_identity = (None, None) if probe is None else probe
+        restart_generation = WATCH_MAP_ENGINE_GENERATION
     else:
-        lease.release()
+        lease = SingleInstance(root, service="agent-pull-requests-watch")
+        restart_generation = WATCH_ENGINE_GENERATION
+
+    def _probe_lease(target: SingleInstance) -> None:
+        if expected_identity is None:
+            target.acquire()
+        else:
+            target.acquire(expected_file_identity=expected_identity)
+
+    if lease is None:
         was_running = False
-    if was_running:
+    else:
+        try:
+            _probe_lease(lease)
+        except AlreadyRunningError:
+            was_running = True
+        else:
+            lease.release()
+            was_running = False
+    if was_running and lease is not None:
         stop_result = _watch_request(
-            "shutdown", {"repo": "", "number": 0, "restart_engine_generation": WATCH_ENGINE_GENERATION},
+            "shutdown", {"repo": "", "number": 0, "restart_engine_generation": restart_generation},
             boot_wait_s=0.0, boot=False,
         )
         if not stop_result.get("shutting_down"):
@@ -741,7 +769,7 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
         deadline = time.monotonic() + _WATCH_RESTART_STOP_TIMEOUT_S
         while time.monotonic() < deadline:
             try:
-                lease.acquire()
+                _probe_lease(lease)
             except AlreadyRunningError:
                 time.sleep(0.2)
             else:
