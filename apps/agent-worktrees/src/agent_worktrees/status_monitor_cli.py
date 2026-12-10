@@ -17,7 +17,7 @@ from .status_monitor_idle import (
     _wait_for_tracking_write_idle as _wait_for_tracking_write_idle,
 )
 from .status_monitor_presentation import PresentationProgress, run_monitor_sweep
-from .status_monitor_roster_demand import scheduled_roster_projects
+from .status_monitor_roster_demand import RosterPublishCadence, scheduled_roster_projects
 from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
 from .checkout_hydration_resident import DehydrationMaintenance
@@ -237,10 +237,9 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     segment_cache = status_segment_cache_type(cache_ttl)
     presentation_progress = PresentationProgress(interval) if mux == "psmux" else None
     wake_event = threading.Event()
+    roster_cadence = RosterPublishCadence()
     installation_context = registry_paths.installation_context()
-    repositories_runtime = repository_map.RepositoryMapRuntime(
-        status_monitor_runtime._aw_runtime_home()
-    )
+    repositories_runtime = repository_map.RepositoryMapRuntime(status_monitor_runtime._aw_runtime_home())
     worktrees_runtime = WorktreesRuntime.for_monitor(wake_event, handover.read_admitted, installation_context, interval=interval)
     resident_push.bind(wake_event, segment_cache, changed=worktrees_runtime.note_changed)
     published: dict[tuple[str, str], str] = {}
@@ -658,7 +657,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 ready=lambda: guarded_recovery.serving_ready(_handle_control("health", {})),
             )
             trace.emit("complete", "ok")
-            wake_event.set()
+            roster_cadence.reset(); wake_event.set()
             return {"adopted": True}
         if action == "shutdown":
             with state_lock:
@@ -707,7 +706,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                             return {"draining": True, "error": "monitor discovery publication refused"}
                     exit_reason = "loop-error"
             trace.emit("complete", "ok")
-            wake_event.set()
+            roster_cadence.reset(); wake_event.set()
             return {"draining": False}
         if action != "drain":
             return {"ok": False, "error": f"unsupported action {action!r}"}
@@ -875,31 +874,27 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         "contract_version": 1, "project": project, "passive": True,
                     }),
                     interval=interval,
-                    picker_projects=external_projects | worktrees_runtime.take_changed_projects(fast_project_resolver),
-                    catalog_observer=reconciler.observe_mux,
-                    pane_observer=pane_reconciler.observe,
-                    segment_cache=segment_cache,
-                    published=published,
-                    incarnations=incarnations,
-                    session_projects=session_projects,
-                    project_lock=state_lock,
-                    lifecycle_priority=lifecycle_priority,
-                    governance=governance,
+                    picker_projects=roster_cadence.select_projects(
+                        external_projects,
+                        worktrees_runtime.take_changed_projects(fast_project_resolver),
+                        worktrees_runtime.refreshes.pending_projects(),
+                        interval=interval,
+                    ),
+                    catalog_observer=reconciler.observe_mux, pane_observer=pane_reconciler.observe,
+                    segment_cache=segment_cache, published=published, incarnations=incarnations,
+                    session_projects=session_projects, project_lock=state_lock,
+                    lifecycle_priority=lifecycle_priority, governance=governance,
                     managed_mux_cache=managed_mux_runtime.cache,
                     config_cache_for_project=_config_cache_for_project,
-                    roster_publisher=lambda: publish_active_project(
+                    roster_publisher=lambda: roster_cadence.publish_active(lambda: publish_active_project(
                         worktrees_runtime, observe_records=allocation_linker.observe,
-                        managed_mux_cache=managed_mux_runtime.cache,
-                        on_progress=presentation_progress,
-                        content_cache=segment_cache,
-                        content_admitted=lambda: not lifecycle_priority.is_set(),
-                        content_recheck=lambda: core._status_monitor_recheck(
-                            governance, "pre-mutation:render-status",
-                        ),
+                        managed_mux_cache=managed_mux_runtime.cache, on_progress=presentation_progress,
+                        content_cache=segment_cache, content_admitted=lambda: not lifecycle_priority.is_set(),
+                        content_recheck=lambda: core._status_monitor_recheck(governance, "pre-mutation:render-status"),
                         publication_lock=state_lock, retry_epoch_conflicts=2,
                         publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
-                    ),
+                    )),
                     roster_failure=worktrees_runtime.producer_failed,
                 )
                 fast_project_resolver.refresh_sessions()
@@ -931,7 +926,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 time.sleep(core._GOVERNANCE_BACKOFF_SECONDS)
                 continue
             if served < 0:
-                _wake_interruptible_wait(wake_event, interval)
+                roster_cadence.wait(wake_event, external_projects, interval=interval, wait_fn=_wake_interruptible_wait)
                 continue
 
             if (
@@ -970,7 +965,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         empty_strikes = 0
             else:
                 empty_strikes = 0
-            _wake_interruptible_wait(wake_event, interval)
+            roster_cadence.wait(wake_event, external_projects, interval=interval, wait_fn=_wake_interruptible_wait)
     finally:
         from .status_monitor_retirement import retire_monitor
         def _close_monitor_admission() -> None:
