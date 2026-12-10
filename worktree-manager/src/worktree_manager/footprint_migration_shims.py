@@ -26,6 +26,7 @@ from typing import Any
 from . import application_footprints as footprints
 from . import footprint_follow as follow
 from . import footprint_migration_copy as copying
+from . import footprint_migration_forwarding as forwarding
 from . import footprint_migration_state as states
 
 SHIM_MARKER = "copilot-extensions-legacy-shim: 1"
@@ -83,10 +84,8 @@ def _root_env_names(app: str, root_env: str | None = None) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _ps1_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
-    declared = root_env or _default_root_env(app)
-    envs = ", ".join(f"'{name}'" for name in _root_env_names(app, declared))
-    fence_guard = (
+def _ps1_fence_guard(cmd: str) -> str:
+    return (
         "$frontDoor = Join-Path (Join-Path (Join-Path $profileRoot '.local') 'bin') "
         f"'{cmd}.ps1'\n"
         "if ((Test-Path -LiteralPath $frontDoor -PathType Leaf) -and "
@@ -99,15 +98,44 @@ def _ps1_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         "    }\n"
         "    exit $LASTEXITCODE\n"
         "}\n"
-        "$fenceFile = Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') "
-        "'footprint-migration') 'fence.json'\n"
-        "if (Test-Path -LiteralPath $fenceFile -PathType Leaf) {\n"
-        "    [Console]::Error.WriteLine('Footprint migration write fence is active; refusing direct legacy shim entry.')\n"
-        "    exit 126\n"
+        "$migDir = Join-Path (Join-Path $profileRoot '.copilot-extensions') 'footprint-migration'\n"
+        "$recFile = Join-Path $migDir 'recovery'\n"
+        "if (Test-Path -LiteralPath $recFile -PathType Leaf) {\n"
+        "    $selPath = Join-Path (Join-Path $profileRoot '.copilot-extensions') 'install-footprint'\n"
+        "    $selVal = try { (Get-Content -LiteralPath $selPath -Raw -ErrorAction Stop).Trim() } catch { '' }\n"
+        "    if ($selVal -ne 'new' -and $selVal -ne 'legacy') {\n"
+        "        [Console]::Error.WriteLine('Footprint migration recovery hold is active; refusing legacy shim entry.')\n"
+        "        exit 126\n"
+        "    }\n"
         "}\n"
-        if app == "agent-worktrees"
-        else ""
+        "$fenceFile = Join-Path $migDir 'fence'\n"
+        "if (Test-Path -LiteralPath $fenceFile -PathType Leaf) {\n"
+        "    $fRaw = try { (Get-Content -LiteralPath $fenceFile -Raw -ErrorAction Stop).Trim() } catch { $null }\n"
+        "    $fParts = if ($fRaw) { $fRaw -split '\\s+' } else { @() }\n"
+        "    if ($fParts.Count -lt 3) {\n"
+        "        [Console]::Error.WriteLine('Footprint migration write fence is active; refusing legacy shim entry.')\n"
+        "        exit 126\n"
+        "    }\n"
+        "    $fOwner = [Environment]::GetEnvironmentVariable('COPILOT_FOOTPRINT_FENCE_OWNER')\n"
+        "    if (-not $fOwner -or $fOwner -ne $fParts[2]) {\n"
+        "        $fPid = 0; $fExp = 0.0\n"
+        "        $fOk = [int]::TryParse($fParts[0], [ref]$fPid) -and "
+        "[double]::TryParse($fParts[1], [Globalization.NumberStyles]::Float, "
+        "[Globalization.CultureInfo]::InvariantCulture, [ref]$fExp)\n"
+        "        $fNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\n"
+        "        if (-not $fOk -or ($fExp -gt $fNow -and (Get-Process -Id $fPid -ErrorAction SilentlyContinue))) {\n"
+        "            [Console]::Error.WriteLine('Footprint migration write fence is active; refusing legacy shim entry.')\n"
+        "            exit 126\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
     )
+
+
+def _ps1_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
+    declared = root_env or _default_root_env(app)
+    envs = ", ".join(f"'{name}'" for name in _root_env_names(app, declared))
+    fence_guard = _ps1_fence_guard(cmd) if app == "agent-worktrees" else ""
     return (
         f"# {SHIM_MARKER}\n"
         f"{PIPELINE_INPUT_CAPABILITY}\n"
@@ -168,9 +196,32 @@ def _sh_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         f'if [ -x "$front_door" ] && ! grep -qF "{SHIM_MARKER}" "$front_door" 2>/dev/null; then\n'
         '    exec "$front_door" "$@"\n'
         "fi\n"
-        'if [ -f "$profile/.copilot-extensions/footprint-migration/fence.json" ]; then\n'
-        '    echo "Footprint migration write fence is active; refusing direct legacy shim entry." >&2\n'
-        "    exit 126\n"
+        '_mig_dir="$profile/.copilot-extensions/footprint-migration"\n'
+        'if [ -f "$_mig_dir/recovery" ]; then\n'
+        '    _sel="$(tr -d \' \\t\\r\\n\' < "$profile/.copilot-extensions/install-footprint" 2>/dev/null || true)"\n'
+        '    if [ "$_sel" != "new" ] && [ "$_sel" != "legacy" ]; then\n'
+        '        echo "Footprint migration recovery hold is active; refusing legacy shim entry." >&2\n'
+        "        exit 126\n"
+        "    fi\n"
+        "fi\n"
+        'if [ -f "$_mig_dir/fence" ]; then\n'
+        '    _f_pid=""; _f_exp=""; _f_id=""\n'
+        '    read -r _f_pid _f_exp _f_id _f_rest < "$_mig_dir/fence" 2>/dev/null || true\n'
+        '    if [ -z "$_f_pid" ] || [ -z "$_f_exp" ] || [ -z "$_f_id" ]; then\n'
+        '        echo "Footprint migration write fence is active; refusing legacy shim entry." >&2\n'
+        "        exit 126\n"
+        "    fi\n"
+        '    if [ "${COPILOT_FOOTPRINT_FENCE_OWNER:-}" != "$_f_id" ]; then\n'
+        '        _f_exp_i="${_f_exp%%.*}"\n'
+        '        _f_now="$(date +%s 2>/dev/null || echo 0)"\n'
+        '        case "$_f_pid:$_f_exp_i" in\n'
+        '            *[!0-9:]*|*:*[!0-9]*) echo "Footprint migration write fence is active." >&2; exit 126 ;;\n'
+        "        esac\n"
+        '        if [ "$_f_exp_i" -gt "$_f_now" ] && kill -0 "$_f_pid" 2>/dev/null; then\n'
+        '            echo "Footprint migration write fence is active; refusing legacy shim entry." >&2\n'
+        "            exit 126\n"
+        "        fi\n"
+        "    fi\n"
         "fi\n"
         if app == "agent-worktrees"
         else ""
@@ -203,15 +254,46 @@ def _cmd_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         f'set "CE_FRONT_DOOR=%USERPROFILE%\\.local\\bin\\{cmd}.cmd"\r\n'
         'if exist "%CE_FRONT_DOOR%" (\r\n'
         f'    findstr /C:"{SHIM_MARKER}" "%CE_FRONT_DOOR%" >nul 2>nul\r\n'
-        "    if errorlevel 1 (\r\n"
-        '        call "%CE_FRONT_DOOR%" %*\r\n'
-        "        exit /b %ERRORLEVEL%\r\n"
-        "    )\r\n"
+        "    if errorlevel 1 goto ce_run_front_door\r\n"
         ")\r\n"
-        'if exist "%USERPROFILE%\\.copilot-extensions\\footprint-migration\\fence.json" (\r\n'
-        "    echo Footprint migration write fence is active; refusing direct legacy shim entry. 1>&2\r\n"
-        "    exit /b 126\r\n"
+        'set "CE_MIG_DIR=%USERPROFILE%\\.copilot-extensions\\footprint-migration"\r\n'
+        'if exist "%CE_MIG_DIR%\\recovery" (\r\n'
+        "    call :ce_check_fence\r\n"
+        "    if errorlevel 1 exit /b 126\r\n"
         ")\r\n"
+        'if exist "%CE_MIG_DIR%\\fence" (\r\n'
+        "    call :ce_check_fence\r\n"
+        "    if errorlevel 1 exit /b 126\r\n"
+        ")\r\n"
+        if app == "agent-worktrees"
+        else ""
+    )
+    fence_sub = (
+        ":ce_run_front_door\r\n"
+        'call "%CE_FRONT_DOOR%" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n"
+        ":ce_check_fence\r\n"
+        'powershell -NoProfile -NonInteractive -Command "'
+        "$p=$env:USERPROFILE; $m=Join-Path $p '.copilot-extensions\\footprint-migration';"
+        "if (Test-Path (Join-Path $m 'recovery')) {"
+        "  $s=try{(Get-Content (Join-Path $p '.copilot-extensions\\install-footprint') -Raw -EA Stop).Trim()}catch{''};"
+        "  if ($s -ne 'new' -and $s -ne 'legacy') { [Console]::Error.WriteLine('Footprint migration recovery hold is active.'); exit 126 }"
+        "};"
+        "$f=Join-Path $m 'fence';"
+        "if (Test-Path $f) {"
+        "  $r=try{(Get-Content $f -Raw -EA Stop).Trim()}catch{$null};"
+        "  $a=if($r){$r -split '\\s+'}else{@()};"
+        "  if ($a.Count -lt 3) { [Console]::Error.WriteLine('Footprint migration write fence is active.'); exit 126 };"
+        "  if ($env:COPILOT_FOOTPRINT_FENCE_OWNER -ne $a[2]) {"
+        "    $pid0=0;$exp0=0.0;"
+        "    $ok=[int]::TryParse($a[0],[ref]$pid0) -and [double]::TryParse($a[1],[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$exp0);"
+        "    $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();"
+        "    if (-not $ok -or ($exp0 -gt $now -and (Get-Process -Id $pid0 -EA SilentlyContinue))) {"
+        "      [Console]::Error.WriteLine('Footprint migration write fence is active.'); exit 126"
+        "    }"
+        "  }"
+        '}"\r\n'
+        "exit /b\r\n"
         if app == "agent-worktrees"
         else ""
     )
@@ -250,13 +332,13 @@ def _cmd_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
         "    endlocal\r\n"
         ")\r\n"
         "exit /b 0\r\n"
+        f"{fence_sub}"
     )
 
 
 def _resolve_runtime_ps1_shim() -> str:
     return (
         f"# {SHIM_MARKER}\n"
-        f"# {follow.MARKER}\n"
         "param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal')\n"
         "$AgentRtPy = $null\n"
         "$AwPy = $null\n"
@@ -285,7 +367,6 @@ def _resolve_runtime_sh_shim() -> str:
     return (
         "# shellcheck shell=sh\n"
         f"# {SHIM_MARKER}\n"
-        f"# {follow.MARKER}\n"
         'AGENT_RT_PY=""\n'
         'AW_PY=""\n'
         '_rt_profile="${HOME:-${USERPROFILE:-}}"\n'
@@ -395,7 +476,8 @@ def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
     app_names = {name for name, _ in apps}
     if "agent-worktrees" in app_names:
         aw_bin = home / ".agent-worktrees" / "bin"
-        for name, content, executable in (
+        canonical_dir = forwarding.source(home)
+        for name, fallback_content, executable in (
             ("resolve-runtime.ps1", _resolve_runtime_ps1_shim().encode("utf-8"), False),
             ("resolve-runtime.sh", _resolve_runtime_sh_shim().encode("utf-8"), True),
             ("resolve-runtime.cmd", _resolve_runtime_cmd_shim().encode("utf-8"), False),
@@ -405,6 +487,11 @@ def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
                 existing = dest.read_bytes()
                 if follow.MARKER.encode("utf-8") in existing and not is_shim_bytes(existing):
                     continue
+            content = (
+                (canonical_dir / name).read_bytes()
+                if canonical_dir is not None and (canonical_dir / name).is_file()
+                else fallback_content
+            )
             targets.append((dest, content, executable))
     local_bin = home / ".local" / "bin"
     for app, new_version in apps:
@@ -521,6 +608,7 @@ def install(home: Path, *, enabled: bool | None = None) -> dict[str, Any]:
                 entries[key] = {"path": key, "existed": False, "createdDirs": created_dirs}
         else:
             _ensure_parent_dirs(target)
+        entries[key]["installedSha256"] = hashlib.sha256(content).hexdigest()
         # Persist the backup mapping before replacing the target so a mid-run
         # write/chmod failure still has a durable restoration record on rollback/retry.
         _save_ledger(home, entries)
@@ -532,6 +620,13 @@ def install(home: Path, *, enabled: bool | None = None) -> dict[str, Any]:
     return {"status": "installed", "installed": written, "tracked": len(entries)}
 
 
+def _matches_installed(data: bytes, entry: dict[str, Any]) -> bool:
+    if is_shim_bytes(data):
+        return True
+    installed_sha = entry.get("installedSha256")
+    return isinstance(installed_sha, str) and hashlib.sha256(data).hexdigest() == installed_sha
+
+
 def remove(home: Path) -> dict[str, Any]:
     """Remove installed shims and restore pre-shim legacy files byte-for-byte."""
     entries = _load_ledger(home)
@@ -540,7 +635,7 @@ def remove(home: Path) -> dict[str, Any]:
     restored = removed = skipped = 0
     for entry in reversed(list(entries.values())):
         target = Path(entry["path"])
-        if target.is_file() and not target.is_symlink() and not is_shim_bytes(target.read_bytes()):
+        if target.is_file() and not target.is_symlink() and not _matches_installed(target.read_bytes(), entry):
             skipped += 1
             continue
         if entry.get("existed"):

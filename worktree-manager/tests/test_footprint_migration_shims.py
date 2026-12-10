@@ -427,7 +427,9 @@ def test_e9_targets_refuse_pre_fix_engine_and_exclude_ssh_carriers_on_new_footpr
 def test_agent_worktrees_slot_shims_enforce_fence_in_all_shell_variants(
     tmp_path: Path,
 ) -> None:
-    """Worktrees slot/bin shims route through the fence-aware front door and refuse active fence."""
+    """Worktrees slot/bin shims honor canonical raise_fence(), owner/expiry/recovery, and front-door exit codes."""
+    from worktree_manager import footprint_follow as follow
+
     def _write(path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -435,41 +437,153 @@ def test_agent_worktrees_slot_shims_enforce_fence_in_all_shell_variants(
     home = tmp_path
     _write(home / ".copilot-extensions" / "install-footprint", "new\n")
     _write(home / ".copilot-extensions" / "apps" / "agent-worktrees" / "current-version", "2.0.0\n")
+    new_slot = home / ".copilot-extensions" / "apps" / "agent-worktrees" / "versions" / "2.0.0"
+    _write(new_slot / "agent-worktrees.ps1", "Write-Output 'new-slot-ok'\nexit 0\n")
+    _write(new_slot / "agent-worktrees.cmd", "@echo new-slot-ok\r\n@exit /b 0\r\n")
+    new_sh = new_slot / "agent-worktrees.sh"
+    _write(new_sh, "#!/bin/sh\necho new-slot-ok\nexit 0\n")
+    if os.name != "nt":
+        new_sh.chmod(0o755)
     _write(home / ".agent-worktrees" / "current-version", "1.0.0\n")
     _write(home / ".agent-worktrees" / "versions" / "1.0.0" / "agent-worktrees.ps1", "old")
     shims.install(home)
 
     slot = home / ".agent-worktrees" / "versions" / "1.0.0"
-    ps1_text = (slot / "agent-worktrees.ps1").read_text(encoding="utf-8")
-    sh_text = (slot / "agent-worktrees.sh").read_text(encoding="utf-8")
-    cmd_text = (slot / "agent-worktrees.cmd").read_text(encoding="utf-8")
-    for text in (ps1_text, sh_text, cmd_text):
-        assert "fence.json" in text
-        assert ".local" in text
+    for name in ("agent-worktrees.ps1", "agent-worktrees.sh", "agent-worktrees.cmd"):
+        text = (slot / name).read_text(encoding="utf-8")
+        assert "COPILOT_FOOTPRINT_FENCE_OWNER" in text
+        assert "recovery" in text
+        assert "fence.json" not in text
 
-    # Raise a rollback write fence and verify real shim execution refuses with exit 126.
-    _write(home / ".copilot-extensions" / "footprint-migration" / "fence.json", '{"migrationId":"m1"}\n')
+    # Raise canonical fence via follow.raise_fence() and verify active/owner/expired/recovery.
+    follow.raise_fence(home, "mig-owner-1", 60.0)
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    owner_env = {**env, follow.FENCE_OWNER_ENV: "mig-owner-1"}
     if os.name == "nt":
         shell = shutil.which("pwsh") or shutil.which("powershell")
         assert shell is not None
-        res_ps1 = subprocess.run(
-            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(slot / "agent-worktrees.ps1")],
-            env=env, capture_output=True, text=True, check=False,
-        )
-        assert res_ps1.returncode == 126, res_ps1.stderr
-        res_cmd = subprocess.run(
-            ["cmd.exe", "/d", "/c", str(slot / "agent-worktrees.cmd")],
-            env=env, capture_output=True, text=True, check=False,
-        )
-        assert res_cmd.returncode == 126, res_cmd.stderr
-        # When a fence-aware front door exists in .local/bin, the slot shim delegates to it.
+        ps1_cmd = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(slot / "agent-worktrees.ps1")]
+        cmd_cmd = ["cmd.exe", "/d", "/c", str(slot / "agent-worktrees.cmd")]
+        # Active fence refuses with exit 126.
+        assert subprocess.run(ps1_cmd, env=env, capture_output=True, text=True, check=False).returncode == 126
+        assert subprocess.run(cmd_cmd, env=env, capture_output=True, text=True, check=False).returncode == 126
+        # Matching fence owner bypasses fence and reaches the new slot.
+        res_ps1_own = subprocess.run(ps1_cmd, env=owner_env, capture_output=True, text=True, check=False)
+        assert res_ps1_own.returncode == 0 and "new-slot-ok" in res_ps1_own.stdout
+        res_cmd_own = subprocess.run(cmd_cmd, env=owner_env, capture_output=True, text=True, check=False)
+        assert res_cmd_own.returncode == 0 and "new-slot-ok" in res_cmd_own.stdout
+        # Expired fence allows entry.
+        _write(home / ".copilot-extensions" / "footprint-migration" / "fence", f"{os.getpid()} 1.0 mig-owner-1\n")
+        assert subprocess.run(ps1_cmd, env=env, capture_output=True, text=True, check=False).returncode == 0
+        assert subprocess.run(cmd_cmd, env=env, capture_output=True, text=True, check=False).returncode == 0
+        follow.lower_fence(home, "mig-owner-1")
+        # Recovery marker with invalid selector refuses with exit 126.
+        _write(home / ".copilot-extensions" / "footprint-migration" / "recovery", "mig-owner-1\n")
+        _write(home / ".copilot-extensions" / "install-footprint", "corrupt\n")
+        assert subprocess.run(ps1_cmd, env=env, capture_output=True, text=True, check=False).returncode == 126
+        assert subprocess.run(cmd_cmd, env=env, capture_output=True, text=True, check=False).returncode == 126
+        _write(home / ".copilot-extensions" / "install-footprint", "new\n")
+        # Front door delegation in CMD preserves nonzero exit code (e.g. exit 7, not 0).
+        _write(home / ".local" / "bin" / "agent-worktrees.cmd", "@echo front-door-fail\r\n@exit /b 7\r\n")
+        res_cmd_door = subprocess.run(cmd_cmd, env=env, capture_output=True, text=True, check=False)
+        assert res_cmd_door.returncode == 7, res_cmd_door.stdout + res_cmd_door.stderr
+        assert "front-door-fail" in res_cmd_door.stdout
+        # Front door delegation in PS1.
         _write(home / ".local" / "bin" / "agent-worktrees.ps1", "Write-Output 'front-door-hit'\nexit 0\n")
-        res_door = subprocess.run(
-            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(slot / "agent-worktrees.ps1")],
-            env=env, capture_output=True, text=True, check=False,
-        )
+        res_door = subprocess.run(ps1_cmd, env=env, capture_output=True, text=True, check=False)
         assert res_door.returncode == 0 and "front-door-hit" in res_door.stdout
+    else:
+        sh_cmd = [str(slot / "agent-worktrees.sh")]
+        assert subprocess.run(sh_cmd, env=env, capture_output=True, text=True, check=False).returncode == 126
+        res_sh_own = subprocess.run(sh_cmd, env=owner_env, capture_output=True, text=True, check=False)
+        assert res_sh_own.returncode == 0 and "new-slot-ok" in res_sh_own.stdout
+        _write(home / ".copilot-extensions" / "footprint-migration" / "fence", f"{os.getpid()} 1.0 mig-owner-1\n")
+        assert subprocess.run(sh_cmd, env=env, capture_output=True, text=True, check=False).returncode == 0
+        follow.lower_fence(home, "mig-owner-1")
+        _write(home / ".copilot-extensions" / "footprint-migration" / "recovery", "mig-owner-1\n")
+        _write(home / ".copilot-extensions" / "install-footprint", "corrupt\n")
+        assert subprocess.run(sh_cmd, env=env, capture_output=True, text=True, check=False).returncode == 126
+
+
+def test_missing_resolver_installs_canonical_follow_aware_and_fallback_omits_marker(
+    tmp_path: Path,
+) -> None:
+    """Missing legacy resolvers get canonical follow-aware copies when available; fallbacks omit MARKER."""
+    from worktree_manager import footprint_follow as follow
+
+    def _write(path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    # 1. Without a canonical source in the app slot, fallback shims must NOT advertise follow.MARKER.
+    home_fb = tmp_path / "fallback"
+    _write(home_fb / ".copilot-extensions" / "install-footprint", "new\n")
+    _write(home_fb / ".copilot-extensions" / "apps" / "agent-worktrees" / "current-version", "2.0.0\n")
+    shims.install(home_fb)
+    for name in ("resolve-runtime.ps1", "resolve-runtime.sh"):
+        text = (home_fb / ".agent-worktrees" / "bin" / name).read_text(encoding="utf-8")
+        assert follow.MARKER not in text, name
+
+    # 2. With a canonical follow-aware source in the app slot, shims.install() installs those canonical
+    #    files (preserving fence admission) and shims.remove() cleanly removes them on rollback.
+    home_can = tmp_path / "canonical"
+    _write(home_can / ".copilot-extensions" / "install-footprint", "new\n")
+    _write(home_can / ".copilot-extensions" / "apps" / "agent-worktrees" / "current-version", "2.0.0\n")
+    scripts_dir = (
+        home_can / ".copilot-extensions" / "apps" / "agent-worktrees" / "versions" / "2.0.0" / "scripts"
+    )
+    canonical_ps1 = f"# {follow.MARKER}\n# canonical-ps1-fence-aware\n"
+    canonical_sh = f"#!/bin/sh\n# {follow.MARKER}\n# canonical-sh-fence-aware\n"
+    _write(scripts_dir / "resolve-runtime.ps1", canonical_ps1)
+    _write(scripts_dir / "resolve-runtime.sh", canonical_sh)
+
+    shims.install(home_can)
+    assert (home_can / ".agent-worktrees" / "bin" / "resolve-runtime.ps1").read_text(encoding="utf-8") == canonical_ps1
+    assert (home_can / ".agent-worktrees" / "bin" / "resolve-runtime.sh").read_text(encoding="utf-8") == canonical_sh
+
+    removed = shims.remove(home_can)
+    assert removed["removed"] >= 2
+    assert not (home_can / ".agent-worktrees" / "bin" / "resolve-runtime.ps1").exists()
+    assert not (home_can / ".agent-worktrees" / "bin" / "resolve-runtime.sh").exists()
+
+
+def test_rollback_partial_shim_removal_failure_reinstates_or_holds_maintenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rollback shims.remove() failure reinstates forwarding, or holds maintenance if reinstatement fails."""
+    from _footprint_migration_fixtures import FakeSteps, isolate_home, legacy_profile, run
+
+    from worktree_manager import footprint_migration as migration
+
+    # Case A: shims.remove() raises, reinstatement succeeds -> forwarding restored, resume allowed.
+    dir_a = tmp_path / "case_a"
+    dir_a.mkdir()
+    home_a = isolate_home(dir_a, monkeypatch)
+    legacy_profile(home_a)
+    steps_a = FakeSteps(home_a)
+    assert run(migration.apply, home_a, steps_a)["outcome"] == "applied"
+
+    reinstated: list[Path] = []
+    monkeypatch.setattr(shims, "remove", lambda _h: (_ for _ in ()).throw(OSError("partial remove")))
+    monkeypatch.setattr(shims, "install", lambda h, **_kw: (reinstated.append(h), {"status": "installed"})[1])
+    res_a = run(migration.rollback, home_a, FakeSteps(home_a))
+    assert res_a["outcome"] == "failed"
+    assert reinstated == [home_a]
+
+    # Case B: shims.remove() raises AND reinstatement also raises -> maintenance held, no resume.
+    monkeypatch.undo()
+    dir_b = tmp_path / "case_b"
+    dir_b.mkdir()
+    home_b = isolate_home(dir_b, monkeypatch)
+    legacy_profile(home_b)
+    assert run(migration.apply, home_b, FakeSteps(home_b))["outcome"] == "applied"
+    steps_b = FakeSteps(home_b)
+    monkeypatch.setattr(shims, "remove", lambda _h: (_ for _ in ()).throw(OSError("partial remove")))
+    monkeypatch.setattr(shims, "install", lambda _h, **_kw: (_ for _ in ()).throw(OSError("reinstate boom")))
+    res_b = run(migration.rollback, home_b, steps_b)
+    assert res_b["outcome"] == "failed"
+    assert "resume" not in steps_b.calls, steps_b.calls
+    assert (home_b / ".copilot-extensions" / "maintenance").is_file()
 
 
 def test_failed_shim_restoration_during_switch_rollback_holds_maintenance(
@@ -477,6 +591,7 @@ def test_failed_shim_restoration_during_switch_rollback_holds_maintenance(
 ) -> None:
     """If shims.remove() fails during forward-switch compensation, hold maintenance and do not resume."""
     from _footprint_migration_fixtures import FakeSteps, isolate_home, legacy_profile, run
+
     from worktree_manager import footprint_migration as migration
 
     home = isolate_home(tmp_path, monkeypatch)

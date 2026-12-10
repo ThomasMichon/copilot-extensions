@@ -861,7 +861,20 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
         })
-        _run(context, "legacy-shims-remove", lambda: shims.remove(home))
+        try:
+            _run(context, "legacy-shims-remove", lambda: shims.remove(home))
+        except Exception:
+            if read_selector(home) == "new":
+                try:
+                    shims.install(home)
+                except Exception as reinstate:  # noqa: BLE001 - hold maintenance on partial restore
+                    context.uncertain = "legacy-shims-uncertain"
+                    journal["state"] = "failed"
+                    journal["error"] = (
+                        f"legacy-shims-uncertain: {type(reinstate).__name__}: {reinstate}"
+                    )
+                    states.write_journal(home, journal)
+            raise
         try:
             _switch_and_verify(context, steps, journal, "legacy", "new")
         except Exception:
