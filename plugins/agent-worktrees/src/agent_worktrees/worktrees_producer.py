@@ -12,7 +12,7 @@ from typing import Any, Protocol, TypeVar
 
 from . import config as cfg
 from . import config_cache, display_observation_memo, reclaim, sessions, tracking, push_timeout, git_ops
-from . import worktrees_incremental
+from . import worktrees_incremental, worktrees_incremental_liveness
 from .monitor_projection_cache import SegmentOwner
 from .observation_progress import progress_scope
 from .status_monitor_content import ContentOwner, refresh_content_segments
@@ -577,7 +577,7 @@ def _publish_active_project_incremental(
     # Scoped bridge/bare-orphan checks (never sweep all of <session-state> on incremental wakes).
     if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
         bridge_live_wts, bridge_live_locks, bridge_changed = (
-            worktrees_incremental.targeted_bridge_live_worktrees(
+            worktrees_incremental_liveness.targeted_bridge_live_worktrees(
                 snapshot, dirty_records, removed_ids=plan.removed_ids,
             )
         )
@@ -587,17 +587,21 @@ def _publish_active_project_incremental(
         bridge_changed = (bridge_live_wts ^ set(snapshot.bridge_live_wts)) & records_by_id.keys()
 
     if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
-        bare_orphan_wts, bare_changed = worktrees_incremental.targeted_bare_orphan_worktrees(
-            snapshot, dirty_records, records_by_id=records_by_id, removed_ids=plan.removed_ids,
+        bare_orphan_wts, bare_orphan_sessions, bare_changed = (
+            worktrees_incremental_liveness.targeted_bare_orphan_worktrees(
+                snapshot, dirty_records, records_by_id=records_by_id, removed_ids=plan.removed_ids,
+            )
         )
     else:
         bare_orphan_wts = reclaim.bare_orphan_worktree_ids()
+        bare_orphan_sessions = {}
         bare_changed = (bare_orphan_wts ^ set(snapshot.bare_orphan_wts)) & records_by_id.keys()
 
     extra_dirty = (bridge_changed | bare_changed) - dirty_ids
     if extra_dirty:
         dirty_ids = worktrees_incremental.expand_dependents(
             project, dirty_ids | extra_dirty, set(plan.removed_ids), records_by_id, snapshot,
+            mux_changed_ids=frozenset(extra_dirty),
         )
         dirty_records = [records_by_id[wid] for wid in sorted(dirty_ids)]
 
@@ -683,7 +687,7 @@ def _publish_active_project_incremental(
                     sessions._normalize_path(record.worktree_path),
                 )
         worktrees_incremental.annotate_dirty_delegates(
-            dirty_rows, clean_rows=snapshot.rows, dirty_ids=frozen_dirty_ids,
+            dirty_rows, clean_rows=snapshot.rows, excluded_ids=frozen_dirty_ids | plan.removed_ids,
         )
     else:
         dirty_rows = []
@@ -746,6 +750,7 @@ def _publish_active_project_incremental(
                 mux_map=mux_map,
                 unobserved_mux_ids=unobserved_mux_ids,
                 bare_orphan_wts=bare_orphan_wts,
+                bare_orphan_sessions=bare_orphan_sessions,
                 bridge_live_wts=bridge_live_wts,
                 bridge_live_locks=bridge_live_locks,
                 dirty_active_claims=dirty_active_claims,
@@ -790,7 +795,13 @@ def _publish_active_project_records(
             records, project, runtime, managed_mux_cache, refreshed,
         )
     refresh_requests = _filter_refresh_requests_for_mux(runtime, refresh_requests, mux_observed, mux_map)
-    bare_orphan_wts = reclaim.bare_orphan_worktree_ids()
+    if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
+        bare_orphan_wts, bare_orphan_sessions = (
+            worktrees_incremental_liveness.collect_bare_orphan_observations()
+        )
+    else:
+        bare_orphan_wts = reclaim.bare_orphan_worktree_ids()
+        bare_orphan_sessions = {}
     bridge_live_wts = reclaim.live_bridge_worktrees()
     repo = cfg.load_config(cfg.project_dir(project) / "config.yaml", project=project).default_repo
     # Idle records reuse unchanged display observations; point refreshes do not.
@@ -892,7 +903,7 @@ def _publish_active_project_records(
             new_rev = runtime.store.current_revision(project)
             if new_rev is not None:
                 bridge_live_locks = (
-                    worktrees_incremental.collect_bridge_live_locks(bridge_live_wts)
+                    worktrees_incremental_liveness.collect_bridge_live_locks(bridge_live_wts)
                     if bridge_live_wts and reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS
                     else {}
                 )
@@ -913,6 +924,7 @@ def _publish_active_project_records(
                         mux_observed=mux_observed,
                         unobserved_mux_ids=unobserved_mux_ids,
                         bare_orphan_wts=bare_orphan_wts,
+                        bare_orphan_sessions=bare_orphan_sessions,
                         bridge_live_wts=bridge_live_wts,
                         bridge_live_locks=bridge_live_locks,
                         active_claims_by_id=active_claims_by_id,

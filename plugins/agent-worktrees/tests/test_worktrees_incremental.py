@@ -399,3 +399,238 @@ def test_point_refresh_runs_incrementally_and_issues_matching_receipt(
     assert second["point_refresh"]["request_id"] == req_id
     assert second["point_refresh"]["worktree_id"] == target.worktree_id
     rt.shutdown()
+
+
+def test_controller_relation_head_change_refreshes_controller_only_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    ctrl = _make_record(
+        wt_root, track_dir, "ctrl-wt",
+        sessions_list=[tracking.SessionEntry(session_id="sess-old", started_at="2026-12-10T00:00:00+00:00")],
+    )
+    ctrl.head_session = "sess-old"
+    tracking.save_record(ctrl, track_dir / "ctrl-wt.yaml")
+
+    child = _make_record(wt_root, track_dir, "ctrl-child")
+    child.controller_revision = 1
+    child.controllers = [
+        tracking.ControllerRelation(
+            kind="worktree",
+            source="explicit",
+            relation_revision=1,
+            created_at="2026-12-10T00:00:00+00:00",
+            controller_ref=f"{ctrl.execution_machine}/demo/ctrl-wt",
+            controller_session_id="sess-old",
+        ),
+    ]
+    tracking.save_record(child, track_dir / "ctrl-child.yaml")
+    for i in range(8):
+        _make_record(wt_root, track_dir, f"other-{i:02d}")
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 10
+    calls["classified"].clear()
+
+    # Rotate controller head session -> child linked only via ControllerRelation must refresh.
+    ctrl.sessions = [
+        tracking.SessionEntry(
+            session_id="sess-old", started_at="2026-12-10T00:00:00+00:00",
+            ended_at="2026-12-10T01:00:00+00:00",
+        ),
+        tracking.SessionEntry(session_id="sess-new", started_at="2026-12-10T01:00:01+00:00"),
+    ]
+    ctrl.head_session = "sess-new"
+    tracking.save_record(ctrl, track_dir / "ctrl-wt.yaml")
+    rt.note_changed(ctrl.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == ctrl.worktree_path else None)
+
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert sorted(calls["classified"]) == ["ctrl-child", "ctrl-wt"]
+
+    rt_full = WorktreesRuntime(tmp_path / "full-ctrl.db")
+    rt_full.activate()
+    assert producer.publish_active_project(rt_full, allow_incremental=False) == 10
+    inc_child = rt.store.read("demo", worktree_id="ctrl-child", contract_version=2)["worktrees"][0]
+    full_child = rt_full.store.read("demo", worktree_id="ctrl-child", contract_version=2)["worktrees"][0]
+    inc_child.pop("semantic_revision", None)
+    full_child.pop("semantic_revision", None)
+    assert inc_child == full_child
+    rt.shutdown()
+    rt_full.shutdown()
+
+
+def test_three_level_claim_chain_propagates_invalidation_to_root_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    leaf = _make_record(wt_root, track_dir, "chain-c")
+    mid = _make_record(
+        wt_root, track_dir, "chain-b",
+        resources=[tracking.ResourceClaim(
+            kind="worktree", ref=f"{leaf.execution_machine}/demo/chain-c", state="active",
+        )],
+    )
+    root = _make_record(
+        wt_root, track_dir, "chain-a",
+        resources=[tracking.ResourceClaim(
+            kind="worktree", ref=f"{mid.execution_machine}/demo/chain-b", state="active",
+        )],
+    )
+    _ = root
+    for i in range(8):
+        _make_record(wt_root, track_dir, f"unrelated-{i:02d}")
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 11
+    calls["classified"].clear()
+
+    # Mutate only leaf C's PR claim; B's YAML is untouched, yet A must refresh too.
+    leaf.resources = [tracking.ResourceClaim(kind="pr", ref="owner/repo#777", state="active")]
+    tracking.save_record(leaf, track_dir / "chain-c.yaml")
+    rt.note_changed(leaf.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == leaf.worktree_path else None)
+
+    assert producer.publish_active_project(rt, allow_incremental=True) == 11
+    assert sorted(calls["classified"]) == ["chain-a", "chain-b", "chain-c"]
+
+    rt_full = WorktreesRuntime(tmp_path / "full-chain.db")
+    rt_full.activate()
+    assert producer.publish_active_project(rt_full, allow_incremental=False) == 11
+    inc_a = rt.store.read("demo", worktree_id="chain-a", contract_version=2)["worktrees"][0]
+    full_a = rt_full.store.read("demo", worktree_id="chain-a", contract_version=2)["worktrees"][0]
+    assert any("777" in str(link) for link in inc_a.get("claims_links", []))
+    inc_a.pop("semantic_revision", None)
+    full_a.pop("semantic_revision", None)
+    assert inc_a == full_a
+    rt.shutdown()
+    rt_full.shutdown()
+
+
+def test_multiple_bridge_locks_keep_worktree_live_until_last_lock_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import locks
+
+    wt_root, track_dir, rt, _calls = _setup_project(tmp_path, monkeypatch)
+    _make_record(wt_root, track_dir, "wt-bridge")
+    other = _make_record(wt_root, track_dir, "wt-other")
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"pad-{i:02d}")
+
+    state_dir = sessions._session_state_dir()
+    lock1 = state_dir / "bridge-s1" / "bridge.lock"
+    lock2 = state_dir / "bridge-s2" / "bridge.lock"
+    for lp in (lock1, lock2):
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text(json.dumps({"pid": 99999, "worktree_id": "wt-bridge"}), encoding="utf-8")
+    monkeypatch.setattr(locks, "lock_is_live", lambda data: bool(data and data.get("pid") == 99999))
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 8
+    assert rt.store.read("demo", worktree_id="wt-bridge")["worktrees"][0].get("session_bridge_live") is True
+
+    # Removing one lock must NOT clear liveness while the second lock stays live.
+    lock1.unlink()
+    rt.note_changed(other.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == other.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert rt.store.read("demo", worktree_id="wt-bridge")["worktrees"][0].get("session_bridge_live") is True
+
+    # Removing the final lock clears liveness on the next incremental wake.
+    lock2.unlink()
+    rt.note_changed(other.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == other.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert not rt.store.read("demo", worktree_id="wt-bridge")["worktrees"][0].get("session_bridge_live")
+    rt.shutdown()
+
+
+def test_unregistered_bare_orphan_session_preserved_across_incremental_wakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import reclaim, reclaim_binding
+
+    wt_root, track_dir, rt, _calls = _setup_project(tmp_path, monkeypatch)
+    wt_bare = _make_record(wt_root, track_dir, "wt-bare", sessions_list=[])
+    other = _make_record(wt_root, track_dir, "wt-other")
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"pad-{i:02d}")
+
+    state_dir = sessions._session_state_dir()
+    unreg_dir = state_dir / "unreg-sess-1"
+    unreg_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = unreg_dir / "inuse.88888.lock"
+    lock_file.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(reclaim, "build_process_table", lambda: {88888: {"pid": 88888, "ppid": 1}})
+    monkeypatch.setattr(reclaim, "descendants_of", lambda pid, table: set())
+
+    def fake_resolve(*, session_ids: Any = None, worktree_id: str | None = None, **kw: Any) -> list[dict[str, Any]]:
+        if not lock_file.exists():
+            return []
+        if session_ids is not None and "unreg-sess-1" not in set(session_ids):
+            return []
+        if worktree_id is not None and worktree_id != "wt-bare":
+            return []
+        return [{
+            "session_id": "unreg-sess-1",
+            "pid": 88888,
+            "start_time": 1.0,
+            "cwd": wt_bare.worktree_path,
+            "worktree_id": "wt-bare",
+            "homing": "bare",
+        }]
+
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", fake_resolve)
+    monkeypatch.setattr(reclaim_binding, "resolve_bound_copilots", fake_resolve)
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 8
+    assert rt.store.read("demo", worktree_id="wt-bare")["worktrees"][0].get("session_bare_orphan") is True
+
+    # Unrelated incremental wake must preserve the unregistered live bare orphan.
+    rt.note_changed(other.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == other.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert rt.store.read("demo", worktree_id="wt-bare")["worktrees"][0].get("session_bare_orphan") is True
+
+    # Once the unregistered session lock exits, the next incremental wake clears it.
+    lock_file.unlink()
+    rt.note_changed(other.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == other.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert not rt.store.read("demo", worktree_id="wt-bare")["worktrees"][0].get("session_bare_orphan")
+    rt.shutdown()
+
+
+def test_deleting_finalized_caller_clears_delegate_finalizable_to_match_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    host = _make_record(wt_root, track_dir, "host-done", status="finalized")
+    _make_record(wt_root, track_dir, "child-del", caller_worktree="host-done")
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"other-{i:02d}")
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 8
+    before = rt.store.read("demo", worktree_id="child-del")["worktrees"][0]
+    assert before["caller_state"]["state"] == "resolved"
+    assert before["delegate_finalizable"] is True
+
+    # Delete the finalized caller record; incremental publish must not read it from snapshot.rows.
+    calls["classified"].clear()
+    (track_dir / "host-done.yaml").unlink()
+    rt.note_changed(host.worktree_path)
+    rt.take_changed_projects(lambda p: "demo" if p == host.worktree_path else None)
+    assert producer.publish_active_project(rt, allow_incremental=True) == 7
+    assert calls["classified"] == ["child-del"]
+
+    rt_full = WorktreesRuntime(tmp_path / "full-del.db")
+    rt_full.activate()
+    assert producer.publish_active_project(rt_full, allow_incremental=False) == 7
+    inc_del = rt.store.read("demo", worktree_id="child-del", contract_version=2)["worktrees"][0]
+    full_del = rt_full.store.read("demo", worktree_id="child-del", contract_version=2)["worktrees"][0]
+    assert inc_del["caller_state"]["state"] == "unresolved"
+    assert inc_del["delegate_finalizable"] is False
+    inc_del.pop("semantic_revision", None)
+    full_del.pop("semantic_revision", None)
+    assert inc_del == full_del
+    rt.shutdown()
+    rt_full.shutdown()

@@ -120,6 +120,48 @@ def _owner_ref_target_id(project: str, record: tracking.WorktreeRecord) -> str |
     return parsed.worktree_id or None
 
 
+def _record_session_ids(record: tracking.WorktreeRecord | None) -> set[str]:
+    if record is None:
+        return set()
+    sids: set[str] = set()
+    head = getattr(record, "resolved_head_session", None)
+    if isinstance(head, str) and head:
+        sids.add(head)
+    for entry in getattr(record, "sessions", None) or ():
+        sid = getattr(entry, "session_id", None)
+        if isinstance(sid, str) and sid:
+            sids.add(sid)
+    return sids
+
+
+def _controller_targets(
+    project: str, record: tracking.WorktreeRecord,
+) -> tuple[set[str], set[str]]:
+    """Return ``(controller_worktree_ids, controller_session_ids)`` referenced by ``record``."""
+    from . import tracking
+
+    local_machine = getattr(record, "execution_machine", "") or ""
+    wt_ids: set[str] = set()
+    sess_ids: set[str] = set()
+    for rel in getattr(record, "controllers", ()) or ():
+        ref_raw = getattr(rel, "controller_ref", None)
+        if isinstance(ref_raw, str) and ref_raw:
+            parsed = tracking.parse_claim_ref(ref_raw)
+            if parsed is not None:
+                if (
+                    (not parsed.project or parsed.project == project)
+                    and (not parsed.machine or not local_machine or parsed.machine == local_machine)
+                    and parsed.worktree_id
+                ):
+                    wt_ids.add(parsed.worktree_id)
+                if parsed.session:
+                    sess_ids.add(parsed.session)
+        ctrl_sid = getattr(rel, "controller_session_id", None)
+        if isinstance(ctrl_sid, str) and ctrl_sid:
+            sess_ids.add(ctrl_sid)
+    return wt_ids, sess_ids
+
+
 @dataclass
 class ProjectPublishSnapshot:
     """In-memory snapshot of one project's last accepted resident publication."""
@@ -137,8 +179,9 @@ class ProjectPublishSnapshot:
     mux_observed: bool
     unobserved_mux_ids: frozenset[str]
     bare_orphan_wts: frozenset[str]
+    bare_orphan_sessions: dict[str, frozenset[str]]
     bridge_live_wts: frozenset[str]
-    bridge_live_locks: dict[str, Path]
+    bridge_live_locks: dict[str, frozenset[Path]]
     active_claims_by_id: dict[str, frozenset[tuple[str, str]]]
     claim_deps_by_id: dict[str, frozenset[str]]
     in_project_claim_targets: dict[str, frozenset[str]]
@@ -146,6 +189,8 @@ class ProjectPublishSnapshot:
     delegate_children: dict[str, set[str]]
     pair_siblings: dict[str, set[str]]
     owner_ref_dependents: dict[str, set[str]]
+    controller_dependents: dict[str, set[str]]
+    controller_session_dependents: dict[str, set[str]]
     active_worktree_ids: frozenset[str]
     content_path_by_id: dict[str, str]
     record_heads: dict[str, dict[str, Any]]
@@ -234,12 +279,16 @@ def _rebuild_reverse_maps(
     dict[str, set[str]],
     dict[str, set[str]],
     dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
 ]:
     in_project_targets: dict[str, frozenset[str]] = {}
     claim_parents: dict[str, set[str]] = {}
     delegate_children: dict[str, set[str]] = {}
     pair_siblings: dict[str, set[str]] = {}
     owner_ref_dependents: dict[str, set[str]] = {}
+    controller_dependents: dict[str, set[str]] = {}
+    controller_session_dependents: dict[str, set[str]] = {}
 
     for wid, rec in records.items():
         targets = _in_project_claim_targets(project, rec)
@@ -256,6 +305,11 @@ def _rebuild_reverse_maps(
         owner_wid = _owner_ref_target_id(project, rec)
         if owner_wid:
             owner_ref_dependents.setdefault(owner_wid, set()).add(wid)
+        ctrl_wids, ctrl_sids = _controller_targets(project, rec)
+        for ctrl_wid in ctrl_wids:
+            controller_dependents.setdefault(ctrl_wid, set()).add(wid)
+        for ctrl_sid in ctrl_sids:
+            controller_session_dependents.setdefault(ctrl_sid, set()).add(wid)
 
     return (
         in_project_targets,
@@ -263,6 +317,8 @@ def _rebuild_reverse_maps(
         delegate_children,
         pair_siblings,
         owner_ref_dependents,
+        controller_dependents,
+        controller_session_dependents,
     )
 
 
@@ -281,8 +337,9 @@ def build_snapshot(
     mux_observed: bool,
     unobserved_mux_ids: set[str],
     bare_orphan_wts: set[str],
+    bare_orphan_sessions: dict[str, frozenset[str]],
     bridge_live_wts: set[str],
-    bridge_live_locks: dict[str, Path],
+    bridge_live_locks: dict[str, frozenset[Path]],
     active_claims_by_id: dict[str, frozenset[tuple[str, str]]],
     claim_deps_by_id: dict[str, frozenset[str]],
     active_worktree_ids: set[str],
@@ -297,6 +354,8 @@ def build_snapshot(
         delegate_children,
         pair_siblings,
         owner_ref_dependents,
+        controller_dependents,
+        controller_session_dependents,
     ) = _rebuild_reverse_maps(project, records_by_id)
     return ProjectPublishSnapshot(
         generation=generation,
@@ -312,6 +371,7 @@ def build_snapshot(
         mux_observed=mux_observed,
         unobserved_mux_ids=frozenset(unobserved_mux_ids),
         bare_orphan_wts=frozenset(bare_orphan_wts),
+        bare_orphan_sessions=dict(bare_orphan_sessions),
         bridge_live_wts=frozenset(bridge_live_wts),
         bridge_live_locks=dict(bridge_live_locks),
         active_claims_by_id=dict(active_claims_by_id),
@@ -321,6 +381,8 @@ def build_snapshot(
         delegate_children=delegate_children,
         pair_siblings=pair_siblings,
         owner_ref_dependents=owner_ref_dependents,
+        controller_dependents=controller_dependents,
+        controller_session_dependents=controller_session_dependents,
         active_worktree_ids=frozenset(active_worktree_ids),
         content_path_by_id=dict(content_path_by_id),
         record_heads=dict(record_heads),
@@ -339,8 +401,9 @@ def update_snapshot(
     mux_map: dict[str, sessions.MuxInfo],
     unobserved_mux_ids: set[str],
     bare_orphan_wts: set[str],
+    bare_orphan_sessions: dict[str, frozenset[str]],
     bridge_live_wts: set[str],
-    bridge_live_locks: dict[str, Path],
+    bridge_live_locks: dict[str, frozenset[Path]],
     dirty_active_claims: dict[str, frozenset[tuple[str, str]]],
     dirty_claim_deps: dict[str, frozenset[str]],
     dirty_active_ids: set[str],
@@ -386,6 +449,8 @@ def update_snapshot(
         delegate_children,
         pair_siblings,
         owner_ref_dependents,
+        controller_dependents,
+        controller_session_dependents,
     ) = _rebuild_reverse_maps(project, records_by_id)
     return ProjectPublishSnapshot(
         generation=snapshot.generation,
@@ -401,6 +466,7 @@ def update_snapshot(
         mux_observed=snapshot.mux_observed,
         unobserved_mux_ids=frozenset(unobserved_mux_ids),
         bare_orphan_wts=frozenset(bare_orphan_wts),
+        bare_orphan_sessions=dict(bare_orphan_sessions),
         bridge_live_wts=frozenset(bridge_live_wts),
         bridge_live_locks=dict(bridge_live_locks),
         active_claims_by_id=active_claims,
@@ -410,6 +476,8 @@ def update_snapshot(
         delegate_children=delegate_children,
         pair_siblings=pair_siblings,
         owner_ref_dependents=owner_ref_dependents,
+        controller_dependents=controller_dependents,
+        controller_session_dependents=controller_session_dependents,
         active_worktree_ids=frozenset(active_worktree_ids),
         content_path_by_id=content_paths,
         record_heads=record_heads,
@@ -520,6 +588,29 @@ def _forward_claim_inputs_changed(
     )
 
 
+def _controller_inputs_changed(
+    prev: tracking.WorktreeRecord | None,
+    cur: tracking.WorktreeRecord | None,
+) -> bool:
+    if prev is None or cur is None:
+        return True
+    return (
+        prev.status != cur.status
+        or prev.head_session != cur.head_session
+        or prev.resolved_head_session != cur.resolved_head_session
+        or getattr(prev, "head_session_yielded", None) != getattr(cur, "head_session_yielded", None)
+        or prev.sessions != cur.sessions
+        or getattr(prev, "handoffs", None) != getattr(cur, "handoffs", None)
+        or getattr(prev, "pending_handoff", None) != getattr(cur, "pending_handoff", None)
+        or prev.reaped_at != cur.reaped_at
+        or prev.completed_at != cur.completed_at
+        or prev.worktree_path != cur.worktree_path
+        or prev.machine != cur.machine
+        or prev.platform != cur.platform
+        or prev.execution_machine != cur.execution_machine
+    )
+
+
 def expand_dependents(
     project: str,
     seed_ids: set[str],
@@ -531,11 +622,13 @@ def expand_dependents(
 ) -> set[str]:
     """Close ``seed_ids`` over in-project cross-row dependencies whose inputs changed."""
     dirty = set(seed_ids) & records_by_id.keys()
-    # Include newly added/changed records' own claim/delegate/pair/owner edges too.
+    # Include newly added/changed records' own claim/delegate/pair/owner/controller edges too.
     new_claim_parents: dict[str, set[str]] = {}
     new_delegate_children: dict[str, set[str]] = {}
     new_pair_siblings: dict[str, set[str]] = {}
     new_owner_dependents: dict[str, set[str]] = {}
+    new_controller_dependents: dict[str, set[str]] = {}
+    new_controller_session_dependents: dict[str, set[str]] = {}
     for wid in dirty:
         rec = records_by_id[wid]
         for target_wid in _in_project_claim_targets(project, rec):
@@ -549,24 +642,44 @@ def expand_dependents(
         owner_wid = _owner_ref_target_id(project, rec)
         if owner_wid:
             new_owner_dependents.setdefault(owner_wid, set()).add(wid)
+        ctrl_wids, ctrl_sids = _controller_targets(project, rec)
+        for ctrl_wid in ctrl_wids:
+            new_controller_dependents.setdefault(ctrl_wid, set()).add(wid)
+        for ctrl_sid in ctrl_sids:
+            new_controller_session_dependents.setdefault(ctrl_sid, set()).add(wid)
 
     queue = list(dirty | removed_ids)
     visited = set(queue)
+    # Multi-hop claim projection chains (A -> B -> C): changing C invalidates B
+    # AND must keep walking up claim_parents to A even when B's own YAML did not change.
+    claim_tainted: set[str] = set()
     while queue:
         wid = queue.pop()
         prev_rec = snapshot.records.get(wid)
         cur_rec = records_by_id.get(wid)
         mux_changed = wid in mux_changed_ids
         neighbors: set[str] = set()
-        if _claim_parent_inputs_changed(prev_rec, cur_rec):
-            neighbors.update(snapshot.claim_parents.get(wid, ()))
-            neighbors.update(new_claim_parents.get(wid, ()))
+        if wid in claim_tainted or _claim_parent_inputs_changed(prev_rec, cur_rec):
+            parents = set(snapshot.claim_parents.get(wid, ())) | set(new_claim_parents.get(wid, ()))
+            for parent in parents:
+                if parent in records_by_id and parent not in claim_tainted:
+                    claim_tainted.add(parent)
+                    # Re-enqueue an already-visited ancestor if it was visited before becoming tainted.
+                    if parent in visited:
+                        queue.append(parent)
+            neighbors.update(parents)
         if _delegate_host_changed(prev_rec, cur_rec):
             neighbors.update(snapshot.delegate_children.get(wid, ()))
             neighbors.update(new_delegate_children.get(wid, ()))
         if _owner_liveness_changed(prev_rec, cur_rec, mux_changed=mux_changed):
             neighbors.update(snapshot.owner_ref_dependents.get(wid, ()))
             neighbors.update(new_owner_dependents.get(wid, ()))
+        if _controller_inputs_changed(prev_rec, cur_rec):
+            neighbors.update(snapshot.controller_dependents.get(wid, ()))
+            neighbors.update(new_controller_dependents.get(wid, ()))
+            for sid in _record_session_ids(prev_rec) | _record_session_ids(cur_rec):
+                neighbors.update(snapshot.controller_session_dependents.get(sid, ()))
+                neighbors.update(new_controller_session_dependents.get(sid, ()))
         if _forward_claim_inputs_changed(prev_rec, cur_rec, mux_changed=mux_changed):
             neighbors.update(snapshot.in_project_claim_targets.get(wid, ()))
             if cur_rec is not None:
@@ -702,165 +815,17 @@ def active_in_project_claimed_targets(
     return claimed
 
 
-def collect_bridge_live_locks(bridge_live_wts: Iterable[str]) -> dict[str, Path]:
-    """Record ``{worktree_id: bridge_lock_path}`` for currently live bridge locks."""
-    from . import locks, sessions
-
-    live = set(bridge_live_wts)
-    if not live:
-        return {}
-    found: dict[str, Path] = {}
-    try:
-        state_dir = sessions._session_state_dir()
-        if not state_dir.exists():
-            return found
-        for lock_path in state_dir.glob("*/bridge.lock"):
-            data = locks.read_lock(lock_path)
-            if data and locks.lock_is_live(data):
-                wt = data.get("worktree_id")
-                if wt and str(wt) in live:
-                    found[str(wt)] = lock_path
-    except OSError:
-        return found
-    return found
-
-
-def targeted_bridge_live_worktrees(
-    snapshot: ProjectPublishSnapshot,
-    dirty_records: Iterable[tracking.WorktreeRecord],
-    *,
-    removed_ids: frozenset[str],
-) -> tuple[set[str], dict[str, Path], set[str]]:
-    """Update ``bridge_live_wts`` touching ONLY known live locks and dirty records' sessions."""
-    from . import locks, sessions
-
-    live_wts = set(snapshot.bridge_live_wts) - removed_ids
-    live_locks = {
-        wid: path for wid, path in snapshot.bridge_live_locks.items() if wid not in removed_ids
-    }
-    newly_changed: set[str] = set()
-
-    # Re-verify previously live bridge locks (usually 0-5 files, never a directory sweep).
-    for wid, lock_path in list(live_locks.items()):
-        data = locks.read_lock(lock_path)
-        if not (data and locks.lock_is_live(data) and str(data.get("worktree_id") or "") == wid):
-            live_locks.pop(wid, None)
-            if wid in live_wts:
-                live_wts.discard(wid)
-                newly_changed.add(wid)
-
-    state_dir = sessions._session_state_dir()
-    for rec in dirty_records:
-        wid = rec.worktree_id
-        was_live = wid in live_wts
-        found_path: Path | None = None
-        if state_dir.exists():
-            for entry in getattr(rec, "sessions", None) or ():
-                sid = getattr(entry, "session_id", None)
-                if not sid or "/" in sid or "\\" in sid or ".." in sid:
-                    continue
-                lock_path = state_dir / sid / "bridge.lock"
-                data = locks.read_lock(lock_path)
-                if data and locks.lock_is_live(data) and str(data.get("worktree_id") or "") == wid:
-                    found_path = lock_path
-                    break
-        if found_path is not None:
-            live_wts.add(wid)
-            live_locks[wid] = found_path
-        elif wid not in live_locks:
-            live_wts.discard(wid)
-        if (wid in live_wts) != was_live:
-            newly_changed.add(wid)
-    return live_wts, live_locks, newly_changed
-
-
-def targeted_bare_orphan_worktrees(
-    snapshot: ProjectPublishSnapshot,
-    dirty_records: Iterable[tracking.WorktreeRecord],
-    *,
-    records_by_id: Mapping[str, tracking.WorktreeRecord],
-    removed_ids: frozenset[str],
-) -> tuple[set[str], set[str]]:
-    """Update ``bare_orphan_wts`` touching ONLY dirty and previously-orphan records' sessions."""
-    from . import process_table_cache, reclaim, reclaim_binding, session_dir_cache, sessions
-
-    bare_wts = set(snapshot.bare_orphan_wts) - removed_ids
-    newly_changed: set[str] = set()
-    state_dir = sessions._session_state_dir()
-    if not state_dir.exists():
-        if bare_wts:
-            newly_changed.update(bare_wts)
-            bare_wts.clear()
-        return bare_wts, newly_changed
-
-    check_ids = {rec.worktree_id for rec in dirty_records} | (bare_wts & records_by_id.keys())
-    if not check_ids:
-        return bare_wts, newly_changed
-
-    me = os.getpid()
-    table: dict[int, dict[str, Any]] | None = None
-
-    for wid in sorted(check_ids):
-        rec = records_by_id.get(wid)
-        if rec is None:
-            continue
-        was_bare = wid in bare_wts
-        reg_sessions = getattr(rec, "sessions", None) or ()
-        sids = [
-            entry.session_id for entry in reg_sessions
-            if getattr(entry, "session_id", None)
-            and "/" not in entry.session_id
-            and "\\" not in entry.session_id
-            and ".." not in entry.session_id
-        ]
-        # Skip process-table construction when none of this record's sessions hold a lock.
-        candidate_sids: list[str] = []
-        for sid in sids:
-            sdir = state_dir / sid
-            if not sdir.is_dir():
-                continue
-            pids = (
-                session_dir_cache.read_lock_pids_cached(sdir, reclaim._lock_pids_checked)
-                if reclaim._lock_pids is reclaim._read_lock_pids
-                else reclaim._lock_pids(sdir)
-            )
-            if pids:
-                candidate_sids.append(sid)
-
-        is_bare = False
-        if candidate_sids:
-            if table is None:
-                table = process_table_cache.cached(reclaim.build_process_table)
-            for finding in reclaim_binding.resolve_bound_copilots(
-                session_ids=candidate_sids,
-                worktree_id=wid,
-                worktree_path=rec.worktree_path,
-                table=table,
-            ):
-                if finding.get("homing") != "bare":
-                    continue
-                subtree = {finding["pid"]} | reclaim.descendants_of(finding["pid"], table)
-                if me not in subtree:
-                    is_bare = True
-                    break
-
-        if is_bare:
-            bare_wts.add(wid)
-        else:
-            bare_wts.discard(wid)
-        if is_bare != was_bare:
-            newly_changed.add(wid)
-
-    return bare_wts, newly_changed
-
-
 def annotate_dirty_delegates(
     dirty_rows: list[dict[str, Any]],
     *,
     clean_rows: Mapping[str, dict[str, Any]],
-    dirty_ids: frozenset[str],
+    excluded_ids: frozenset[str],
 ) -> None:
-    """Annotate ``dirty_rows`` identically to full ``annotate_delegate_graph(rows, current_only=True)``."""
+    """Annotate ``dirty_rows`` identically to full ``annotate_delegate_graph(rows, current_only=True)``.
+
+    ``excluded_ids`` must include both dirty IDs (already present in ``dirty_rows``)
+    and removed IDs so deleted callers are never resurrected from ``clean_rows``.
+    """
     if not dirty_rows:
         return
     from . import delegate_cli
@@ -874,7 +839,7 @@ def annotate_dirty_delegates(
             raw_caller,
             default_project=row.get("repo") if isinstance(row.get("repo"), str) else None,
         )
-        if caller_id and caller_id not in dirty_ids and caller_id in clean_rows:
+        if caller_id and caller_id not in excluded_ids and caller_id in clean_rows:
             needed_host_ids.add(caller_id)
 
     # Clone clean lookup hosts so annotate_delegate_graph never mutates snapshot dicts.
