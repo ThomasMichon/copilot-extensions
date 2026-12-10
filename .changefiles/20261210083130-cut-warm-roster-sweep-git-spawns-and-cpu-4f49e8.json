@@ -1,0 +1,9 @@
+{
+  "comment": "Cut warm roster sweep git spawns and CPU via detached-HEAD and patch-ID display reuse, sweep-shared upstream/settings validation, batched copilot binding lookups, faster absent charter_path checks, and incremental reverse-map updates",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

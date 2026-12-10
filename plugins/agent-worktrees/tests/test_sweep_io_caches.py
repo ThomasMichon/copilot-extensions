@@ -10,11 +10,19 @@ from pathlib import Path
 import pytest
 
 from agent_worktrees import (
+    charter_metadata,
+    config as cfg,
+    config_cache,
     display_observation_memo,
     git_classification_memo,
+    locks,
+    reclaim,
+    reclaim_binding,
     session_dir_cache,
+    sessions,
     tracking,
     tracking_session_registry,
+    worktrees_incremental,
 )
 
 
@@ -177,3 +185,197 @@ def test_missing_or_detached_head_skips_packed_refs_read(
     (common / "config").write_text("[core]\n", encoding="utf-8")
     snapshot_stamp = display_observation_memo._snapshot_stamp(detached_wt)
     assert snapshot_stamp is not None and snapshot_stamp.short is None
+
+    # Detached classify stamp with an explicit resolvable branch + upstream models cleanly.
+    (common / "refs" / "heads").mkdir(parents=True, exist_ok=True)
+    (common / "refs" / "remotes" / "origin").mkdir(parents=True, exist_ok=True)
+    (common / "refs" / "heads" / "wt-branch").write_text("c" * 40 + "\n", encoding="utf-8")
+    (common / "refs" / "remotes" / "origin" / "main").write_text("d" * 40 + "\n", encoding="utf-8")
+    detached_stamp = display_observation_memo._classify_stamp(
+        detached_wt, False, "origin/main", branch="wt-branch",
+    )
+    assert detached_stamp is not None and detached_stamp.short is None
+    assert display_observation_memo._classify_stamp(
+        detached_wt, False, "origin/main", branch="missing-branch",
+    ) is None
+
+
+def test_resolve_bound_copilots_loads_tracking_records_once_across_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    wt_a = tmp_path / "wt-a"
+    wt_a.mkdir()
+    rec_a = tracking.WorktreeRecord(
+        worktree_id="wt-a",
+        branch="worktree/wt-a",
+        worktree_path=str(wt_a),
+        repo="proj",
+        machine="host",
+        platform="linux",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="A",
+        status="active",
+        completed_at=None,
+    )
+    rec_b = tracking.WorktreeRecord(
+        worktree_id="wt-b",
+        branch="worktree/wt-b",
+        worktree_path=str(tmp_path / "wt-b"),
+        repo="proj",
+        machine="host",
+        platform="linux",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="B",
+        status="active",
+        completed_at=None,
+        sessions=[tracking.SessionEntry(session_id="sess-2", started_at="2026-01-01T00:00:00")],
+    )
+    tracking.save_record(rec_a, tracking_dir / "wt-a.yaml")
+    tracking.save_record(rec_b, tracking_dir / "wt-b.yaml")
+
+    state_dir = tmp_path / "session-state"
+    for sid in ("sess-1", "sess-2", "sess-3"):
+        (state_dir / sid).mkdir(parents=True)
+
+    list_calls = 0
+    orig_list = tracking.list_records
+
+    def spy_list(path: Path, **kwargs: object) -> list[tracking.WorktreeRecord]:
+        nonlocal list_calls
+        list_calls += 1
+        return orig_list(path, copy_records=bool(kwargs.get("copy_records", True)))
+
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    monkeypatch.setattr(tracking, "list_records", spy_list)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(reclaim, "_lock_pids", lambda entry: [100 + int(entry.name[-1])])
+    monkeypatch.setattr(sessions, "_is_process_alive", lambda _pid: True)
+    monkeypatch.setattr(sessions, "_is_copilot_process", lambda _pid: True)
+    monkeypatch.setattr(sessions, "_is_detached_session", lambda _entry: False)
+    cwds = {"sess-1": str(wt_a), "sess-2": str(tmp_path / "elsewhere"), "sess-3": str(tmp_path / "unmatched")}
+    monkeypatch.setattr(reclaim, "_session_cwd", lambda entry: cwds[entry.name])
+    monkeypatch.setattr(reclaim, "homing_of", lambda _pid, _table: "mux")
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: None)
+
+    rows = reclaim_binding.resolve_bound_copilots(table={})
+    assert list_calls == 1
+    by_sid = {row["session_id"]: row["worktree_id"] for row in rows}
+    assert by_sid == {"sess-1": "wt-a", "sess-2": "wt-b", "sess-3": None}
+
+
+def test_charter_path_skips_resolve_for_absent_sidecar_but_blocks_symlink_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracking_dir = tmp_path / "worktrees"
+    tracking_dir.mkdir()
+    outside = tmp_path / "outside.charter"
+    outside.write_text("charter_kind: standing\n", encoding="utf-8")
+
+    resolves = 0
+    orig_resolve = Path.resolve
+
+    def spy_resolve(self: Path, strict: bool = False) -> Path:
+        nonlocal resolves
+        resolves += 1
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+    with config_cache.cached_load_config_scope():
+        for idx in range(5):
+            path = charter_metadata.charter_path(tracking_dir, f"wt-{idx}")
+            assert path.name == f"wt-{idx}.charter"
+    # Only tracking_dir itself resolved once inside the config-cache scope.
+    assert resolves == 1
+
+    # Existing symlink escaping tracking_dir must still be rejected.
+    escape_link = tracking_dir / "wt-escape.charter"
+    try:
+        escape_link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+    with pytest.raises(ValueError, match="escaped"):
+        charter_metadata.charter_path(tracking_dir, "wt-escape")
+
+
+def test_update_reverse_maps_matches_full_rebuild_and_preserves_previous_snapshot() -> None:
+    def _rec(
+        wid: str,
+        *,
+        claims: tuple[str, ...] = (),
+        caller: str | None = None,
+        pair_id: str | None = None,
+        owner_ref: str | None = None,
+    ) -> tracking.WorktreeRecord:
+        return tracking.WorktreeRecord(
+            worktree_id=wid,
+            branch=f"worktree/{wid}",
+            worktree_path=f"/wt/{wid}",
+            repo="proj",
+            machine="m",
+            platform="linux",
+            started_at="2026-01-01T00:00:00",
+            last_resumed_at="2026-01-01T00:00:00",
+            resume_count=0,
+            title=wid,
+            status="active",
+            completed_at=None,
+            caller_worktree=caller,
+            pair_id=pair_id,
+            owner_ref=owner_ref,
+            resources=[
+                tracking.ResourceClaim(kind="worktree", ref=f"m/proj/{target}", state="active")
+                for target in claims
+            ],
+        )
+
+    initial = [
+        _rec("wt-a", claims=("wt-b",), pair_id="p1"),
+        _rec("wt-b", caller="wt-a", pair_id="p1", owner_ref="m/proj/wt-a"),
+        _rec("wt-c", claims=("wt-b",)),
+    ]
+    repo = cfg.RepoConfig(anchor="/anchor", worktree_root="/wt", default_branch="main", remote="origin")
+    snap = worktrees_incremental.build_snapshot(
+        project="proj",
+        generation="g1",
+        revision=1,
+        wire_platform="linux",
+        repo=repo,
+        records=initial,
+        rows=[{"id": r.worktree_id} for r in initial],
+        selection_rows={},
+        state_map={},
+        mux_map={},
+        mux_observed=True,
+        unobserved_mux_ids=set(),
+        bare_orphan_wts=set(),
+        bare_orphan_sessions={},
+        bridge_live_wts=set(),
+        bridge_live_locks={},
+        session_state_dir_mtime_ns=None,
+        known_bridge_dirs=frozenset(),
+        active_claims_by_id={},
+        claim_deps_by_id={},
+        active_worktree_ids=set(),
+        content_path_by_id={},
+        record_heads={},
+    )
+    prior_claim_parents_b = set(snap.claim_parents["wt-b"])
+
+    updated_records = {
+        "wt-a": _rec("wt-a", claims=("wt-d",), pair_id="p1"),
+        "wt-b": initial[1],
+        "wt-d": _rec("wt-d", caller="wt-b", owner_ref="m/proj/wt-b"),
+    }
+    patched = worktrees_incremental._update_reverse_maps(
+        "proj", snap, updated_records, frozenset({"wt-a", "wt-d"}), frozenset({"wt-c"}),
+    )
+    rebuilt = worktrees_incremental._rebuild_reverse_maps("proj", updated_records)
+    assert patched == rebuilt
+    # Previous snapshot's set was not mutated in place.
+    assert snap.claim_parents["wt-b"] == prior_claim_parents_b

@@ -282,7 +282,6 @@ def test_upstream_move_is_tolerated_only_within_tier_grace(
     [
         ("failed_reflog", WorktreeState.UNUSED),
         ("failed_status", WorktreeState.WIP),
-        ("patch_equivalent", WorktreeState.COMPLETED),
     ],
 )
 def test_answers_the_branch_memo_refuses_are_not_stored(
@@ -293,11 +292,96 @@ def test_answers_the_branch_memo_refuses_are_not_stored(
     if shape == "failed_reflog":
         fake.overrides["rev-list"] = "0\t0\n"
         fake.failing.add("reflog")
-    elif shape == "failed_status":
-        fake.failing.add("status")
     else:
-        fake.overrides["cherry"] = f"- {_TIP}\n"
+        fake.failing.add("status")
     assert _classify(worktree, tier=memo.DORMANT).state is expected
+    assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_patch_equivalent_completed_is_provisionally_reused_only_in_display_scope(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+) -> None:
+    common, _git_dir, worktree = layout
+    fake.overrides["cherry"] = f"- {_TIP}\n"
+
+    assert _classify(worktree, tier=memo.DORMANT).state is WorktreeState.COMPLETED
+    # Consecutive display sweeps reuse the bounded provisional entry without spawning Git.
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+    # Authoritative classification outside display_scope still recomputes git cherry.
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=None))
+    # Point refresh bypasses provisional reuse.
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT, fresh=(_ID,)))
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+    # Provisional expiry forces recomputation at max(CHERRY_BACKOFF_SECONDS, tier.dirty_ttl).
+    clock.now += memo.DORMANT.dirty_ttl
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+    # Ref movement invalidates immediately even within the provisional window.
+    _ref(common, "refs/heads/worktree/x", _MOVED)
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+    # Upstream movement also invalidates provisional entries immediately, bypassing upstream_grace.
+    _ref(common, "refs/remotes/origin/main", _MOVED)
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_same_scope_upstream_cache_observes_loose_override_and_competing_ref(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+) -> None:
+    common, _git_dir, worktree = layout
+    _pack_upstream(common, _BASE)
+    assert _classify(worktree, tier=memo.HOT).state is WorktreeState.WIP
+
+    # 1. Consecutive packed-refs replacements within one scope invalidate every time.
+    with memo.display_scope({_ID: memo.HOT}):
+        assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
+        for idx, oid in enumerate((_MOVED, _BLOB, _BASE), start=1):
+            packed_tmp = common / f"packed-refs.new.{idx}"
+            packed_tmp.write_text(f"{oid} refs/remotes/origin/main\n", encoding="utf-8")
+            packed_tmp.replace(common / "packed-refs")
+            assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
+            assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
+
+        # 2. Packed-only upstream gains a loose override inside the same display_scope.
+        _ref(common, "refs/remotes/origin/main", _MOVED)
+        assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
+        assert _calls(fake, lambda: _classify(worktree, tier=None)) == []
+
+        # 3. Competing ref makes origin/main ambiguous inside the same display_scope.
+        _ref(common, "refs/heads/origin/main", _BLOB)
+        assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=None))
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_detached_head_with_modelable_branch_is_reused_and_invalidates(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+) -> None:
+    common, git_dir, worktree = layout
+    (git_dir / "HEAD").write_text(f"{_TIP}\n", encoding="utf-8")
+    fake.branch = "HEAD"
+    fake.overrides["rev-list"] = "0\t5\n"
+
+    first = _classify(worktree, tier=memo.DORMANT)
+    assert first.state is WorktreeState.UNUSED
+    assert first.current_branch is None
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+
+    # Moving detached HEAD invalidates immediately.
+    (git_dir / "HEAD").write_text(f"{_MOVED}\n", encoding="utf-8")
+    assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+
+    # Moving the recorded branch ref invalidates immediately.
+    _ref(common, "refs/heads/worktree/x", _MOVED)
+    assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+
+    # Missing recorded branch ref makes detached HEAD unmodelable (never stored).
+    (common / "refs" / "heads" / "worktree" / "x").unlink()
+    _classify(worktree, tier=memo.DORMANT)
     assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
 
 
@@ -333,13 +417,13 @@ def test_active_answers_track_head_only(
 
 @pytest.mark.portfolio_tier("T1")
 @pytest.mark.effect("filesystem")
-@pytest.mark.parametrize("shape", ["detached", "reported_branch", "symbolic_outside_heads", "reftable"])
+@pytest.mark.parametrize("shape", ["corrupt_head", "reported_branch", "symbolic_outside_heads", "reftable"])
 def test_unmodelled_checkouts_are_not_stored(
     fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock, shape: str,
 ) -> None:
     common, git_dir, worktree = layout
-    if shape == "detached":
-        (git_dir / "HEAD").write_text(f"{_TIP}\n", encoding="utf-8")
+    if shape == "corrupt_head":
+        (git_dir / "HEAD").write_text("not-a-valid-oid\n", encoding="utf-8")
         fake.branch = "HEAD"
     elif shape == "reported_branch":
         fake.branch = "heads/worktree/x"

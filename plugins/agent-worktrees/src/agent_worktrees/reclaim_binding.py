@@ -10,7 +10,49 @@ import platform
 import os
 import re
 
+from . import config as cfg
 from . import locks, process_table_cache, session_dir_cache, sessions, tracking
+
+_DEFAULT_FIND_BY_CWD = tracking.find_worktree_id_by_cwd
+_DEFAULT_FIND_BY_SESSION = tracking.find_worktree_id_by_session
+
+
+def _build_record_lookup() -> tuple[list[tuple[str, str]], dict[str, str | None]]:
+    """Load the active project's tracked records once for cwd/session resolution."""
+    try:
+        tracking_path = cfg.tracking_dir()
+        if not tracking_path.exists():
+            return [], {}
+        records = tracking.list_records(tracking_path, copy_records=False)
+    except Exception:
+        return [], {}
+    cwd_entries: list[tuple[str, str]] = []
+    session_matches: dict[str, set[str]] = {}
+    for rec in records:
+        wp = rec.worktree_path
+        if wp:
+            wnorm = os.path.normcase(os.path.normpath(wp)).rstrip("/\\")
+            cwd_entries.append((wnorm, rec.worktree_id))
+        for entry in rec.sessions or ():
+            if entry.session_id:
+                session_matches.setdefault(entry.session_id, set()).add(rec.worktree_id)
+    session_map: dict[str, str | None] = {
+        sid: next(iter(wids)) if len(wids) == 1 else None
+        for sid, wids in session_matches.items()
+    }
+    return cwd_entries, session_map
+
+
+def _lookup_cwd(cwd: str, cwd_entries: list[tuple[str, str]]) -> str | None:
+    norm = os.path.normcase(os.path.normpath(cwd)).rstrip("/\\")
+    best_id: str | None = None
+    best_len = -1
+    for wnorm, wid in cwd_entries:
+        if norm == wnorm or norm.startswith(wnorm + os.sep):
+            if len(wnorm) > best_len:
+                best_len = len(wnorm)
+                best_id = wid
+    return best_id
 
 
 def resolve_bound_copilots(
@@ -61,6 +103,12 @@ def resolve_bound_copilots(
     table = process_table_cache.cached(reclaim.build_process_table) if table is None else table
     posix = platform.system() != "Windows"
     pane_ttys: list[set[str] | None] = [None]
+    use_batch_lookup = (
+        reclaim._resolve_worktree_id_for_cwd is reclaim._DEFAULT_RESOLVE_WORKTREE_ID_FOR_CWD
+        and tracking.find_worktree_id_by_cwd is _DEFAULT_FIND_BY_CWD
+        and tracking.find_worktree_id_by_session is _DEFAULT_FIND_BY_SESSION
+    )
+    batch_lookup: tuple[list[tuple[str, str]], dict[str, str | None]] | None = None
 
     for entry in entries:
         if not strict and not (
@@ -122,13 +170,22 @@ def resolve_bound_copilots(
         wt_id: str | None
         if session_ids is not None and worktree_id:
             wt_id = worktree_id
+        elif use_batch_lookup:
+            if batch_lookup is None:
+                batch_lookup = _build_record_lookup()
+            cwd_entries, session_map = batch_lookup
+            wt_id = _lookup_cwd(cwd, cwd_entries) if cwd else None
+            if wt_id is None and cwd:
+                wt_id = reclaim._worktree_id_from_path(cwd)
+            if wt_id is None:
+                wt_id = session_map.get(sid)
         else:
             wt_id = reclaim._resolve_worktree_id_for_cwd(cwd) if cwd else None
-        if wt_id is None:
-            try:
-                wt_id = tracking.find_worktree_id_by_session(sid)
-            except Exception:
-                wt_id = None
+            if wt_id is None:
+                try:
+                    wt_id = tracking.find_worktree_id_by_session(sid)
+                except Exception:
+                    wt_id = None
         if worktree_id and wt_id != worktree_id:
             continue
         for pid in live_pids:
