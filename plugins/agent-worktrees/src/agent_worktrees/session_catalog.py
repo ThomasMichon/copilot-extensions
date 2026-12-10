@@ -60,7 +60,10 @@ def _path_key(path: str) -> str:
 def _read_lock_pids_checked(entry: Path) -> tuple[list[int], bool]:
     try:
         with os.scandir(entry) as items:
-            names = [item.name for item in items if item.name.startswith("inuse.") and item.name.endswith(".lock")]
+            names = [
+                norm for item in items
+                if (norm := os.path.normcase(item.name)).startswith("inuse.") and norm.endswith(".lock")
+            ]
     except OSError:
         return [], False
     pids: list[int] = []
