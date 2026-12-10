@@ -456,3 +456,96 @@ def test_github_scoped_report_capture_paginates_and_preserves_native_identities(
     assert len(captured_calls) == 3
 
 
+def test_gitea_mixed_resolution_stays_active_and_missing_comment_id_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = gitea.GiteaProvider()
+
+    def mixed_curl(
+        method: str, url: str, token: Any, *, payload: Any = None,
+    ) -> CountedResponse | tuple[int, str]:
+        if "/reviews?" in url:
+            return CountedResponse(200, json.dumps([{"id": 21}]), total_count=1)
+        return 200, json.dumps([
+            {"id": 1, "user": {"login": "rev"}, "body": "already fixed", "path": "a.py",
+             "resolver": {"login": "maintainer"}},
+            {"id": 2, "user": {"login": "rev"}, "body": "still open", "path": "b.py"},
+        ])
+
+    monkeypatch.setattr(provider, "_curl_with_retry", mixed_curl)
+    report = thread_report(provider, "org/repo", 7, api_base="https://gitea.example", token="tok")
+    assert report["complete"] is True
+    assert report["threads"][0]["status"] == "active"
+
+    def missing_id_curl(
+        method: str, url: str, token: Any, *, payload: Any = None,
+    ) -> CountedResponse | tuple[int, str]:
+        if "/reviews?" in url:
+            return CountedResponse(200, json.dumps([{"id": 22}]), total_count=1)
+        return 200, json.dumps([{"body": "finding without id", "user": {"login": "rev"}}])
+
+    monkeypatch.setattr(provider, "_curl_with_retry", missing_id_curl)
+    report2 = thread_report(provider, "org/repo", 7, api_base="https://gitea.example", token="tok")
+    assert report2["complete"] is False
+    assert "native comment id" in report2["error"]
+
+
+def test_github_public_api_hostname_normalized_and_missing_ids_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _new_github_provider()
+    seen_hosts: list[str] = []
+
+    def ok_cli(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args[:5] == ["gh", "api", "--hostname", "github.com", "graphql"]
+        seen_hosts.append(args[3])
+        return _proc(stdout=json.dumps({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [],
+            }}}},
+        }))
+
+    monkeypatch.setattr(github_threads, "run_cli", ok_cli)
+    ok = thread_report(provider, "org/repo", 7, api_base="https://api.github.com", token="tok")
+    assert ok["complete"] is True and seen_hosts == ["github.com"]
+
+    # Single-page thread missing native id must fail closed before processing comments.
+    def missing_thread_id(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _proc(stdout=json.dumps({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{
+                    "isResolved": False, "path": "a.py",
+                    "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+                        {"id": "PRRC_1", "author": {"login": "rev"}, "body": "finding"},
+                    ]},
+                }],
+            }}}},
+        }))
+
+    monkeypatch.setattr(github_threads, "run_cli", missing_thread_id)
+    bad_thread = thread_report(provider, "org/repo", 7, token="tok")
+    assert bad_thread["complete"] is False
+    assert "native node id" in bad_thread["error"]
+
+    # Terminal comment page missing comment id must fail closed.
+    def missing_comment_id(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _proc(stdout=json.dumps({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{
+                    "id": "PRRT_1", "isResolved": False, "path": "a.py",
+                    "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+                        {"author": {"login": "rev"}, "body": "finding"},
+                    ]},
+                }],
+            }}}},
+        }))
+
+    monkeypatch.setattr(github_threads, "run_cli", missing_comment_id)
+    bad_comment = thread_report(provider, "org/repo", 7, token="tok")
+    assert bad_comment["complete"] is False
+    assert "native comment node id" in bad_comment["error"]
+
+
+

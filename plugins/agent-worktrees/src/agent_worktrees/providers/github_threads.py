@@ -107,16 +107,25 @@ def _graphql_page(
     return payload, ""
 
 
-def _comment_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
+def _comment_entry(
+    raw: dict[str, Any], *, require_id: bool = True,
+) -> dict[str, Any] | None:
     body = str(raw.get("body") or "").strip()
     if not body:
         return None
+    raw_id = raw.get("id")
+    if isinstance(raw_id, str) and raw_id.strip():
+        comment_id = raw_id.strip()
+    elif require_id:
+        raise ValueError("missing valid native comment node id")
+    else:
+        comment_id = ""
     author = raw.get("author")
     commit = raw.get("commit")
     original_commit = raw.get("originalCommit")
     db_id = raw.get("databaseId")
     return {
-        "id": str(raw.get("id") or ""),
+        "id": comment_id,
         "database_id": db_id if type(db_id) is int else None,
         "author": str(author.get("login") or "") if isinstance(author, dict) else "",
         "text": body,
@@ -165,17 +174,21 @@ def _paginate_thread_comments(
         nodes = conn.get("nodes")
         if not isinstance(nodes, list):
             return comments, False, f"invalid comment nodes for thread {thread_id}"
-        for raw in nodes:
-            if not isinstance(raw, dict):
-                return comments, False, f"invalid comment object in thread {thread_id}"
-            entry = _comment_entry(raw)
-            if entry is not None:
-                comments.append(entry)
         has_next, cursor, verified, err = _page_info(conn, allow_absent=allow_absent_page_info)
         if err:
             return comments, False, f"thread {thread_id} comments: {err}"
         if not verified:
             page_info_verified = False
+        require_comment_id = verified or not allow_absent_page_info
+        for raw in nodes:
+            if not isinstance(raw, dict):
+                return comments, False, f"invalid comment object in thread {thread_id}"
+            try:
+                entry = _comment_entry(raw, require_id=require_comment_id)
+            except ValueError as exc:
+                return comments, False, f"thread {thread_id} comments: {exc}"
+            if entry is not None:
+                comments.append(entry)
         if not has_next:
             return comments, page_info_verified, ""
         assert cursor is not None
@@ -231,6 +244,8 @@ def get_report(
                 ):
                     raise ValueError("invalid configured endpoint")
             host = provider.authority_endpoint(api_base)
+            if host in ("api.github.com", "api.github.com:443"):
+                host = "github.com"
         except ValueError:
             return _report(
                 repo,
@@ -272,6 +287,12 @@ def get_report(
                 error=f"GitHub did not return reviewThreads for {repo}#{number}",
                 threads=threads,
             )
+        has_next, cursor, verified, err = _page_info(conn, allow_absent=scoped_capture)
+        if err:
+            return _report(repo, number, supported=True, complete=False, error=err, threads=threads)
+        if not verified:
+            completeness_verified = False
+        require_thread_id = verified or not scoped_capture
         for node in conn["nodes"]:
             if not isinstance(node, dict):
                 return _report(
@@ -283,7 +304,20 @@ def get_report(
                     threads=threads,
                 )
             display_index += 1
-            native_id = str(node.get("id") or "")
+            raw_thread_id = node.get("id")
+            if isinstance(raw_thread_id, str) and raw_thread_id.strip():
+                native_id = raw_thread_id.strip()
+            elif require_thread_id:
+                return _report(
+                    repo,
+                    number,
+                    supported=True,
+                    complete=False,
+                    error=f"GitHub reviewThread #{display_index} missing valid native node id",
+                    threads=threads,
+                )
+            else:
+                native_id = ""
             comment_conn = node.get("comments")
             if not isinstance(comment_conn, dict):
                 return _report(
@@ -328,11 +362,6 @@ def get_report(
                 "resolvable": bool(native_id),
                 "comments": comments,
             })
-        has_next, cursor, verified, err = _page_info(conn, allow_absent=scoped_capture)
-        if err:
-            return _report(repo, number, supported=True, complete=False, error=err, threads=threads)
-        if not verified:
-            completeness_verified = False
         if not has_next:
             return _report(
                 repo,

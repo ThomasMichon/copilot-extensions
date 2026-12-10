@@ -41,14 +41,15 @@ def _comment_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     body = str(raw.get("body") or "").strip()
     if not body:
         return None
+    raw_id = raw.get("id")
+    if type(raw_id) is int and raw_id > 0:
+        comment_id = str(raw_id)
+    elif isinstance(raw_id, str) and raw_id.strip():
+        comment_id = raw_id.strip()
+    else:
+        raise ValueError("missing valid native comment id")
     user = raw.get("user")
     resolver = raw.get("resolver")
-    raw_id = raw.get("id")
-    comment_id = (
-        str(raw_id)
-        if (type(raw_id) is int and raw_id > 0) or (isinstance(raw_id, str) and raw_id.strip())
-        else ""
-    )
     return {
         "id": comment_id,
         "author": str(user.get("login") or "") if isinstance(user, dict) else "",
@@ -192,7 +193,7 @@ def get_report(
                 threads=threads,
             )
         comments: list[dict[str, Any]] = []
-        resolved = False
+        all_resolved = True
         file_path = ""
         for raw_comment in raw_comments:
             if not isinstance(raw_comment, dict):
@@ -204,19 +205,30 @@ def get_report(
                     error=f"gitea review #{rid} comments contained invalid item",
                     threads=threads,
                 )
-            if raw_comment.get("resolver"):
-                resolved = True
+            try:
+                entry = _comment_entry(raw_comment)
+            except ValueError as exc:
+                return _report(
+                    repo,
+                    number,
+                    supported=True,
+                    complete=False,
+                    error=f"gitea review #{rid} comments invalid: {exc}",
+                    threads=threads,
+                )
+            if entry is None:
+                continue
+            if not raw_comment.get("resolver"):
+                all_resolved = False
             if not file_path and isinstance(raw_comment.get("path"), str) and raw_comment["path"]:
                 file_path = raw_comment["path"]
-            entry = _comment_entry(raw_comment)
-            if entry is not None:
-                comments.append(entry)
+            comments.append(entry)
         if not comments:
             continue
         threads.append({
             "id": rid,
             "native_id": str(rid),
-            "status": "resolved" if resolved else "active",
+            "status": "resolved" if all_resolved else "active",
             "file_path": file_path,
             "commit_id": str(review.get("commit_id") or ""),
             "submitted_at": str(review.get("submitted_at") or ""),
