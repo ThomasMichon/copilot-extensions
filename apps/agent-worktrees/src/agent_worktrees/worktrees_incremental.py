@@ -210,41 +210,45 @@ class IncrementalPublicationState:
     """Thread-safe holder for per-project snapshots and bounded changed paths."""
 
     def __init__(self) -> None:
+        from .worktrees_runtime_contract import SnapshotRootIndex
+
         self._lock = threading.Lock()
         self._snapshots: dict[str, ProjectPublishSnapshot] = {}
-        # project -> set of paths, or None when an untargeted/global resweep is required.
         self._targets: dict[str, set[str] | None] = {}
+        self.root_index = SnapshotRootIndex()
 
     def get(self, project: str) -> ProjectPublishSnapshot | None:
         with self._lock:
             return self._snapshots.get(project)
 
-    def put(self, project: str, snapshot: ProjectPublishSnapshot) -> None:
+    def unique_worktree_path(self, worktree_id: str) -> str | None:
         with self._lock:
-            self._snapshots[project] = snapshot
+            matches = {str(h["workspace"]) for s in self._snapshots.values() if (h := s.record_heads.get(worktree_id)) and h.get("workspace")}
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    def worktree_path_for(self, project: str, worktree_id: str) -> str | None:
+        with self._lock:
+            snap = self._snapshots.get(project)
+            return str(h["workspace"]) if snap and (h := snap.record_heads.get(worktree_id)) and h.get("workspace") else None
+
+    def put(self, project: str, snapshot: ProjectPublishSnapshot, *, full: bool = False) -> None:
+        with self._lock: self._snapshots[project] = snapshot
+        self.root_index.set_project(project, snapshot.record_heads, refresh_canonical=full)
 
     def discard(self, project: str) -> None:
-        with self._lock:
-            self._snapshots.pop(project, None)
-            self._targets.pop(project, None)
+        with self._lock: self._snapshots.pop(project, None); self._targets.pop(project, None)
+        self.root_index.remove_project(project)
 
     def clear(self) -> None:
-        with self._lock:
-            self._snapshots.clear()
-            self._targets.clear()
+        with self._lock: self._snapshots.clear(); self._targets.clear()
+        self.root_index.clear()
 
-    def record_targets(
-        self,
-        targeted: Mapping[str, set[str]],
-        full_projects: Iterable[str],
-    ) -> None:
+    def record_targets(self, targeted: Mapping[str, set[str]], full_projects: Iterable[str]) -> None:
         with self._lock:
             for project in full_projects:
                 self._targets[project] = None
             for project, paths in targeted.items():
-                if not paths:
-                    continue
-                if project in self._targets and self._targets[project] is None:
+                if not paths or (project in self._targets and self._targets[project] is None):
                     continue
                 bucket = self._targets.setdefault(project, set())
                 assert bucket is not None
@@ -256,12 +260,8 @@ class IncrementalPublicationState:
     def targets_for(self, project: str) -> tuple[bool, frozenset[str]]:
         """Return ``(has_bounded_targets, paths)``; ``(False, empty)`` if full or absent."""
         with self._lock:
-            if project not in self._targets:
-                return False, frozenset()
-            entry = self._targets[project]
-            if entry is None:
-                return False, frozenset()
-            return True, frozenset(entry)
+            entry = self._targets.get(project)
+            return (True, frozenset(entry)) if entry is not None else (False, frozenset())
 
     def has_untargeted(self, project: str) -> bool:
         with self._lock:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -102,6 +105,324 @@ def owner_generation(db_path: Path) -> str | None:
     ):
         raise ProjectionError("invalid current-roster owner generation")
     return generation
+
+
+def label_passive_freshness(
+    result: _Document,
+    refreshed_at: float | None,
+    *,
+    now: float,
+    bound: float,
+    label: bool = True,
+) -> None:
+    """Annotate passive freshness age and mark overdue demand-free reads stale."""
+    age = None if refreshed_at is None else max(0.0, now - refreshed_at)
+    result["projection"] = {
+        **result["projection"],
+        "freshness": {
+            "refreshed_age_s": None if age is None else round(age, 3),
+            "bound_s": bound,
+        },
+    }
+    if not label or "availability" in result:
+        return
+    if age is None:
+        reason = "current roster has not been refreshed by this resident"
+    elif age > bound:
+        reason = f"current roster refresh overdue ({age:.0f}s > {bound:.0f}s)"
+    else:
+        return
+    result["availability"] = {"status": "stale", "reason": reason}
+
+
+def set_claim_dependencies(
+    project: str,
+    claim_dependencies: Iterable[str],
+    project_dependencies: dict[str, set[str]],
+    dependent_projects: dict[str, set[str]],
+) -> None:
+    """Update forward and reverse cross-project claim dependency edges."""
+    new_deps = {dep for dep in claim_dependencies if dep and dep != project}
+    old_deps = project_dependencies.get(project, set())
+    for removed in old_deps - new_deps:
+        parents = dependent_projects.get(removed)
+        if parents is not None:
+            parents.discard(project)
+            if not parents:
+                dependent_projects.pop(removed, None)
+    for added in new_deps - old_deps:
+        dependent_projects.setdefault(added, set()).add(project)
+    if new_deps:
+        project_dependencies[project] = new_deps
+    else:
+        project_dependencies.pop(project, None)
+
+
+def affected_projects(project: str, dependent_projects: dict[str, set[str]]) -> set[str]:
+    """Return ``project`` plus every transitive dependent project."""
+    affected = {project}
+    stack = [project]
+    while stack:
+        current = stack.pop()
+        for parent in dependent_projects.get(current, ()):
+            if parent not in affected:
+                affected.add(parent)
+                stack.append(parent)
+    return affected
+
+
+def epoch_changed(
+    epoch: tuple[Any, ...],
+    *,
+    generation: str,
+    publication_epoch: int,
+    activation_epoch: int,
+    publication_writers: int,
+    project_writers: dict[str, int],
+    project_epochs: dict[str, int],
+    project: str | None = None,
+    dependency_epochs: dict[str, int] | None = None,
+) -> bool:
+    """True if state changed since *epoch* was captured (while still admitted)."""
+    if publication_writers or (project is not None and project_writers.get(project, 0)):
+        return True
+    if project is not None:
+        current: tuple[Any, ...] = (
+            (generation, publication_epoch, project_epochs.get(project, 0), activation_epoch)
+            if len(epoch) == 4
+            else (generation, publication_epoch, project_epochs.get(project, 0))
+        )
+    else:
+        current = (
+            (generation, publication_epoch, activation_epoch)
+            if len(epoch) == 3
+            else (generation, publication_epoch)
+        )
+    if epoch != current:
+        return True
+    if dependency_epochs:
+        for dep, dep_epoch in dependency_epochs.items():
+            if project_writers.get(dep, 0) or project_epochs.get(dep, 0) != dep_epoch:
+                return True
+    return False
+
+
+def untargeted_mid_sweep_changed(
+    epoch: tuple[Any, ...],
+    *,
+    project: str,
+    publication_epoch: int,
+    publication_writers: int,
+    project_writers: dict[str, int],
+    project_epochs: dict[str, int],
+    project_untargeted_epochs: dict[str, int],
+    dependency_epochs: dict[str, int] | None,
+) -> bool:
+    """True when an untargeted invalidation or active writer overlapped ``epoch``."""
+    if publication_writers or project_writers.get(project, 0):
+        return True
+    if publication_epoch != epoch[1]:
+        return True
+    if len(epoch) >= 3 and project_untargeted_epochs.get(project, 0) > epoch[2]:
+        return True
+    if dependency_epochs:
+        for dep, dep_ep in dependency_epochs.items():
+            if project_writers.get(dep, 0) or project_epochs.get(dep, 0) != dep_ep:
+                return True
+    return False
+
+
+def age_changed_pending(
+    changed_pending: dict[str, int],
+    projects: set[str],
+    *,
+    deferred: set[str],
+    retry_sweeps: int,
+) -> tuple[list[str], set[str]]:
+    """Advance retry counters for non-deferred pending projects and return ``(expired, pending)``."""
+    for project in projects:
+        changed_pending[project] = 0
+    expired = [p for p, s in changed_pending.items() if s >= retry_sweeps and p not in deferred]
+    for project in expired:
+        del changed_pending[project]
+    for project in changed_pending:
+        if project not in deferred:
+            changed_pending[project] += 1
+    return expired, set(changed_pending)
+
+
+class SnapshotRootIndex:
+    """Cached lexical + canonical worktree-root index refreshed off ``state_lock``."""
+
+    _ALIAS_CACHE_LIMIT = 512
+    _DEFAULT_ALIAS_TTL_S = 30.0
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        alias_ttl: float = _DEFAULT_ALIAS_TTL_S,
+    ) -> None:
+        self._clock = clock
+        self._alias_ttl = max(0.0, float(alias_ttl))
+        self._lock = threading.Lock()
+        self._project_paths: dict[str, tuple[str, ...]] = {}
+        self._root_real_cache: dict[str, str] = {}
+        self._norm_roots: tuple[tuple[str, str], ...] = ()
+        self._real_roots: tuple[tuple[str, str], ...] = ()
+        self._alias_cache: dict[str, tuple[str | None, float]] = {}
+
+    def _rebuild_locked(self) -> None:
+        norm_roots: list[tuple[str, str]] = []
+        real_roots: list[tuple[str, str]] = []
+        seen_norm: set[str] = set()
+        seen_real: set[str] = set()
+        active_raw: set[str] = set()
+        for paths in self._project_paths.values():
+            for raw in paths:
+                active_raw.add(raw)
+                norm = os.path.normcase(os.path.normpath(raw)).rstrip("/\\")
+                if norm and norm not in seen_norm:
+                    seen_norm.add(norm)
+                    norm_roots.append((norm, raw))
+                real = self._root_real_cache.get(raw)
+                if real and real not in seen_real:
+                    seen_real.add(real)
+                    real_roots.append((real, raw))
+        for stale in [k for k in self._root_real_cache if k not in active_raw]:
+            self._root_real_cache.pop(stale, None)
+        norm_roots.sort(key=lambda item: len(item[0]), reverse=True)
+        real_roots.sort(key=lambda item: len(item[0]), reverse=True)
+        self._norm_roots = tuple(norm_roots)
+        self._real_roots = tuple(real_roots)
+        self._alias_cache.clear()
+
+    def set_project(
+        self, project: str, record_heads: dict[str, dict[str, Any]],
+        *, refresh_canonical: bool = False,
+    ) -> None:
+        raw_paths = tuple(
+            str(h["workspace"]) for h in record_heads.values() if h.get("workspace")
+        )
+        with self._lock:
+            if not refresh_canonical and self._project_paths.get(project) == raw_paths:
+                return
+            to_resolve = list(raw_paths) if refresh_canonical else [
+                p for p in raw_paths if p not in self._root_real_cache
+            ]
+        resolved: dict[str, str] = {}
+        for raw in to_resolve:
+            try:
+                r_norm = os.path.normcase(os.path.realpath(raw)).rstrip("/\\")
+            except OSError:
+                r_norm = ""
+            if r_norm:
+                resolved[raw] = r_norm
+        with self._lock:
+            if refresh_canonical:
+                for raw in raw_paths:
+                    if raw in resolved:
+                        self._root_real_cache[raw] = resolved[raw]
+                    else:
+                        self._root_real_cache.pop(raw, None)
+            else:
+                self._root_real_cache.update(resolved)
+            self._project_paths[project] = raw_paths
+            self._rebuild_locked()
+
+    def remove_project(self, project: str) -> None:
+        with self._lock:
+            if project in self._project_paths:
+                del self._project_paths[project]
+                self._rebuild_locked()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._project_paths.clear()
+            self._root_real_cache.clear()
+            self._norm_roots = ()
+            self._real_roots = ()
+            self._alias_cache.clear()
+
+    @staticmethod
+    def _prefix_match(target_norm: str, roots: tuple[tuple[str, str], ...]) -> str | None:
+        sep = os.sep
+        for root_norm, root_raw in roots:
+            if target_norm == root_norm or target_norm.startswith(root_norm + sep):
+                return root_raw
+        return None
+
+    def match(
+        self, paths: Iterable[str], *, fallback_cwd: str | None = None,
+    ) -> tuple[tuple[str, ...], bool]:
+        with self._lock:
+            norm_roots = self._norm_roots
+            real_roots = self._real_roots
+        if not norm_roots:
+            return (), False
+        now = self._clock()
+        matched: list[str] = []
+        matched_seen: set[str] = set()
+        all_matched = True
+        any_path = False
+        for raw in paths:
+            if not raw:
+                continue
+            any_path = True
+            candidate = os.path.join(fallback_cwd, raw) if (fallback_cwd and not os.path.isabs(raw)) else raw
+            norm = os.path.normcase(os.path.normpath(candidate)).rstrip("/\\")
+            hit = self._prefix_match(norm, norm_roots)
+            if hit is None and real_roots:
+                cached_entry: tuple[str | None, float] | None = None
+                with self._lock:
+                    if self._norm_roots is norm_roots:
+                        cached_entry = self._alias_cache.get(norm)
+                if cached_entry is not None and now < cached_entry[1]:
+                    hit = cached_entry[0]
+                else:
+                    try:
+                        cand_real = os.path.normcase(os.path.realpath(candidate)).rstrip("/\\")
+                    except OSError:
+                        cand_real = ""
+                    hit = self._prefix_match(cand_real, real_roots) if cand_real else None
+                    if self._alias_ttl > 0:
+                        with self._lock:
+                            if self._norm_roots is norm_roots:
+                                if len(self._alias_cache) >= self._ALIAS_CACHE_LIMIT:
+                                    self._alias_cache.clear()
+                                self._alias_cache[norm] = (hit, now + self._alias_ttl)
+            if hit is None:
+                all_matched = False
+            elif hit not in matched_seen:
+                matched_seen.add(hit)
+                matched.append(hit)
+        return tuple(matched), (any_path and all_matched)
+
+
+def settle_unready_tokens(
+    project: str,
+    unready_tokens: dict[str, set[str]],
+    attempted_unready: dict[str, set[str]],
+    *,
+    is_ready: Callable[[str, str], bool],
+) -> None:
+    """Move still-unresolved observation tokens to cooldown tracking and clear ready ones."""
+    tokens = unready_tokens.pop(project, None)
+    attempted = attempted_unready.get(project)
+    if attempted is not None:
+        for tok in list(attempted):
+            wid = tok.removeprefix("unready:")
+            if wid != "*" and is_ready(project, wid):
+                attempted.discard(tok)
+        if not attempted:
+            attempted_unready.pop(project, None)
+    if tokens:
+        unresolved = {
+            tok for tok in tokens
+            if (wid := tok.removeprefix("unready:")) == "*" or not is_ready(project, wid)
+        }
+        if unresolved:
+            attempted_unready.setdefault(project, set()).update(unresolved)
 
 
 def native_write_project(
