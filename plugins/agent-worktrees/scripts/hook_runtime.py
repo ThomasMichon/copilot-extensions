@@ -466,7 +466,9 @@ def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.ti
     }
     if os.name == "nt":
         # Outlive a hook job when it allows breakaway; the monitor itself is launched durably.
-        detached = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200,
+        )
         for flags in (detached | 0x01000000, detached):
             try:
                 subprocess.Popen(argv, creationflags=flags, **options)  # type: ignore[call-overload]

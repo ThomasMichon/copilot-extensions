@@ -3739,7 +3739,12 @@ def test_cmd_ensure_uses_ordinary_ensure_boundary(
     else:
         monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     calls: list[bool] = []
-    monkeypatch.setattr(m, "_ensure_status_monitor", lambda: calls.append(True) or ensured)
+
+    def ensure() -> bool:
+        calls.append(True)
+        return ensured
+
+    monkeypatch.setattr(m, "_ensure_status_monitor", ensure)
     monkeypatch.setattr(
         m, "_restart_status_monitor", lambda **_kwargs: pytest.fail("ensure must never reap"),
     )
