@@ -23,9 +23,11 @@ for _entry in (str(_TOOLS_DIR), str(_WM_SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
+import _local_promoted_footprint_fs as producer_fs
 import local_install_source
 import local_promoted_footprint as producer
 import published_application
+from source_preparation_process import procutil_module
 from worktree_manager import promoted_footprint
 
 _CREATION_FLAGS: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
@@ -427,6 +429,130 @@ def test_promote_local_preexisting_empty_output_remains_retryable_after_failure(
     assert promoted_footprint.validate_promoted_directory(output)["manifest"]["source_commit"] == dev_commit
 
 
+def test_promote_local_rebuilds_when_closure_project_and_artifacts_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev_commit = _make_repo(tmp_path)
+    calls: list[str] = []
+    _install_fake_pipeline(monkeypatch, calls=calls)
+    output = tmp_path / "promoted"
+
+    first = producer.promote_local(
+        repo, output, commit=dev_commit, apps=("demo-app", "beta-app"), uv="/fake/uv",
+    )
+    assert first["action"] == "promoted"
+    assert len(calls) == 2
+
+    # Remove beta-app from install-source.json and delete its payload + wheels while keeping apps/beta-app.
+    gen_root = output / first["manifest"]["generation_dir"]
+    install_source_path = gen_root / "install-source.json"
+    record = json.loads(install_source_path.read_text(encoding="utf-8"))
+    del record["projects"]["beta-app"]
+    install_source_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    shutil.rmtree(gen_root / "source" / "plugins" / "beta-app")
+    shutil.rmtree(gen_root / "wheels" / "beta-app")
+    assert (gen_root / "apps" / "beta-app").is_dir()
+
+    repaired = producer.promote_local(
+        repo, output, commit=dev_commit, apps=("demo-app", "beta-app"), uv="/fake/uv",
+    )
+    assert repaired["action"] == "promoted"
+    assert len(calls) == 4
+    new_gen = output / repaired["manifest"]["generation_dir"]
+    new_record = json.loads((new_gen / "install-source.json").read_text(encoding="utf-8"))
+    assert set(new_record["projects"]) == {"beta-app", "demo-app"}
+    assert (new_gen / "wheels" / "beta-app" / "beta_app-0.1.0-py3-none-any.whl").is_file()
+
+
+def test_promote_local_reader_lease_blocks_pruning_even_with_zero_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev1 = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+
+    first = producer.promote_local(repo, output, commit=dev1, apps=("demo-app",), uv="/fake/uv")
+    first_gen = first["manifest"]["generation_dir"]
+
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 41\n")
+    dev2 = _commit(repo, "Second commit while reader holds lease")
+
+    with producer.hold_generation_lease(output, first_gen) as leased_gen:
+        second = producer.promote_local(
+            repo, output, commit=dev2, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+        )
+        assert second["action"] == "promoted"
+        assert leased_gen.is_dir()
+        assert promoted_footprint.validate_promoted_directory(leased_gen)["manifest"]["source_commit"] == dev1
+        assert (leased_gen / "wheels" / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
+
+    # Once the reader releases its lease, subsequent pruning removes the expired retired generation.
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 42\n")
+    dev3 = _commit(repo, "Third commit after reader lease released")
+    third = producer.promote_local(
+        repo, output, commit=dev3, apps=("demo-app",), uv="/fake/uv", retain_retired_seconds=0.0,
+    )
+    assert third["action"] == "promoted"
+    assert not (output / first_gen).exists()
+
+
+def test_promote_local_recovers_after_abruptly_interrupted_first_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev_commit = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+
+    # Interrupted first build left our ownership breadcrumb and generations/, with no manifest yet.
+    interrupted = tmp_path / "interrupted-first"
+    (interrupted / "generations" / "abandoned-gen").mkdir(parents=True)
+    producer_fs.write_owner_marker(interrupted)
+
+    recovered = producer.promote_local(repo, interrupted, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert recovered["action"] == "promoted"
+    assert not (interrupted / producer_fs.OWNER_MARKER_NAME).exists()
+    assert promoted_footprint.validate_promoted_directory(interrupted)["manifest"]["source_commit"] == dev_commit
+
+    # A directory with generations/ but NO ownership breadcrumb remains refused as unrelated.
+    unowned = tmp_path / "unowned-generations"
+    (unowned / "generations").mkdir(parents=True)
+    with pytest.raises(producer.LocalPromotionError, match="unrelated directory"):
+        producer.promote_local(repo, unowned, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+
+
+def test_promote_local_retains_staging_on_owned_cleanup_error_and_protects_across_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev_commit = _make_repo(tmp_path)
+    owned_cleanup_error = procutil_module("owned_process").OwnedCleanupError
+    output = tmp_path / "promoted"
+    observed_staged: list[Path] = []
+
+    def unsettled_compose(
+        repository: Path, commit: str, main_head: str | None, staged_out: Path, **_kwargs: Any,
+    ) -> dict[str, Any]:
+        staged_out.mkdir(parents=True, mode=0o700)
+        (staged_out / "source.tar").write_bytes(b"in-flight-archive")
+        observed_staged.append(staged_out)
+        raise owned_cleanup_error("git child still writing")
+
+    monkeypatch.setattr(local_install_source, "compose", unsettled_compose)
+    with pytest.raises(owned_cleanup_error, match="native child cleanup"):
+        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+
+    assert len(observed_staged) == 1
+    retained = observed_staged[0]
+    assert retained.is_dir()
+    assert (retained / "source.tar").read_bytes() == b"in-flight-archive"
+    assert not output.exists()
+
+    # A subsequent retry must succeed WITHOUT deleting the earlier retained staging directory.
+    _install_fake_pipeline(monkeypatch)
+    retried = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert retried["action"] == "promoted"
+    assert retained.is_dir()
+    assert (retained / "source.tar").read_bytes() == b"in-flight-archive"
+
+
 def test_promote_local_preserves_live_output_when_selector_replace_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -495,14 +621,14 @@ def test_windows_lock_waits_without_initializing_empty_lockfile(tmp_path: Path) 
 
     fake_msvcrt = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=fake_locking)
     try:
-        producer._lock_windows_fd(fd, msvcrt_mod=fake_msvcrt, deadline=time.monotonic() + 10.0)
-        producer._unlock_windows_fd(fd, msvcrt_mod=fake_msvcrt)
+        producer_fs.lock_windows_fd(fd, msvcrt_mod=fake_msvcrt, deadline=time.monotonic() + 10.0)
+        producer_fs.unlock_windows_fd(fd, msvcrt_mod=fake_msvcrt)
         assert os.fstat(fd).st_size == 0
     finally:
         os.close(fd)
 
     assert attempts == 2
-    assert seen_offsets == [producer._WIN_LOCK_OFFSET] * 3
+    assert seen_offsets == [producer_fs.WIN_LOCK_OFFSET] * 3
 
 
 def test_promote_local_refuses_unsafe_targets_and_invalid_inputs(
