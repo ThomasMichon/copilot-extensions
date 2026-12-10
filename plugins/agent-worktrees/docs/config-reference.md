@@ -986,7 +986,7 @@ that settings file). The settings file may contain `//` line comments
 (JSON-with-comments); the reader tolerates them rather than silently
 dropping every preference on a strict-JSON parse failure.
 
-The launcher passes the configured Fusion tier through unchanged. It does not choose a tier or verify the CLI's orchestration behavior. Set `fusionTier` only for a Copilot CLI that accepts `--fusion-tier`; the flag is not present in every CLI's help. Removing the setting disables its injection without changing the other preferences.
+The launcher passes the configured `fusionTier` as `--fusion-tier` only when the effective launch model is `auto` (matching Copilot CLI's requirement that Fusion tier applies only to `auto`). When the effective model is a named non-`auto` model or is unset, `fusionTier` is omitted so Copilot CLI does not reject the launch. It does not choose a tier or verify the CLI's orchestration behavior. Removing the setting disables its injection without changing the other preferences.
 
 Resume, including recovery, embodiment and restart of an existing conversation,
 does not inject ambient `model`, `effortLevel`, or `fusionTier` defaults. Instead,
