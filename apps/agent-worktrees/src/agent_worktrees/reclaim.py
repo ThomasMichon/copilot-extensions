@@ -333,6 +333,9 @@ def _resolve_worktree_id_for_cwd(cwd: str) -> str | None:
     return _worktree_id_from_path(cwd)
 
 
+_DEFAULT_RESOLVE_WORKTREE_ID_FOR_CWD = _resolve_worktree_id_for_cwd
+
+
 # ---------------------------------------------------------------------------
 # Surfacing -- read-only bare-orphan discovery (derive-don't-duplicate)
 # ---------------------------------------------------------------------------
