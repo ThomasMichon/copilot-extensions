@@ -84,7 +84,7 @@ async def end_exact(
         try:
             async with deadline_scope(deadline):
                 await locks.enter_async_context(session._turn_start_lock)
-                locks.enter_context(teardown_fence(session, defer_send=True))
+                fence = locks.enter_context(teardown_fence(session, defer_send=True))
                 await locks.enter_async_context(end_lock_scope(session))
         except (TimeoutError, asyncio.TimeoutError) as exc:
             raise ValueError("native_end_lifecycle_busy") from exc
@@ -103,8 +103,35 @@ async def end_exact(
             if manager.db.count_pending_prompts(session_id) > 0:
                 raise ValueError("native_end_pending_prompts")
         worktree_id = session.target.worktree_id
+        from .creation_worktree_writer import JOURNAL_KEY
+
+        if worktree_id and (session.target.venue or {}).get(JOURNAL_KEY):
+            from .acquisition_contract import AcquisitionRefused
+            from .acquisition_executor import executor
+
+            try:
+                locks.enter_context(
+                    executor(manager.db, f"retained-recovery:{worktree_id}"),
+                )
+            except AcquisitionRefused as exc:
+                raise ValueError("native_end_lifecycle_busy") from exc
+            if manager.db.has_retained_custody(session_id):
+                raise RuntimeCustodyError(
+                    "Retained runtime custody requires outcome reconciliation before teardown",
+                )
+        fence.commit()
         try:
-            await manager.end_session(session_id, force=False)
+            await manager._quiesce_session(
+                session,
+                preserve_workspace=True,
+                expected_native_session_id=native_session_id,
+            )
+        except SessionBusyError:
+            raise
+        except Exception as exc:
+            raise RuntimeError("native_end_unconfirmed") from exc
+        try:
+            await manager._end_session_owned(session_id, force=False)
         except (KeyError, RuntimeCustodyError, SessionBusyError):
             raise
         except Exception as exc:

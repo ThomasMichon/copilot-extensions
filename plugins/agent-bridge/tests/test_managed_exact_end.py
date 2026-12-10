@@ -68,6 +68,11 @@ def _make_local_session(
     session.event_log = EventLog(db=tmp_db, session_id=session.session_id)
     client = Mock()
     client.acp_session_id = native_id
+    client._prompt_in_flight = False
+    client._connection = None
+    client._host_mode = False
+    client._host_closer = None
+    client._process = None
     client.has_active_background_tasks = False
     client.active_background_tasks = []
     client.shutdown = AsyncMock()
@@ -278,7 +283,7 @@ def test_exact_end_reports_unconfirmed_when_postcondition_fails(
     tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, session, _client, _marker = _make_local_session(tmp_path, tmp_db)
-    monkeypatch.setattr(manager, "end_session", AsyncMock(return_value=None))
+    monkeypatch.setattr(manager, "_end_session_owned", AsyncMock(return_value=None))
     with TestClient(_api(manager)) as api:
         response = api.post(
             f"/api/v1/sessions/{session.session_id}/end/exact",
@@ -286,6 +291,51 @@ def test_exact_end_reports_unconfirmed_when_postcondition_fails(
         )
     assert response.status_code == 502
     assert response.json()["detail"] == {"code": "native_end_unconfirmed"}
+
+
+def test_exact_end_retains_assignment_when_client_shutdown_fails(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    manager, session, client, _marker = _make_local_session(tmp_path, tmp_db)
+    client.shutdown = AsyncMock(side_effect=OSError("shutdown failed"))
+    with TestClient(_api(manager)) as api:
+        response = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": "native-original"},
+        )
+    assert response.status_code == 502
+    assert response.json()["detail"] == {"code": "native_end_unconfirmed"}
+    assert manager.get_session("managed-original", exact=True) is session
+    assert session.client is client
+    assert tmp_db.get_session("managed-original") is not None
+    owner = tmp_db.get_worktree_ownership("wt-example")
+    assert owner is not None and owner["session_id"] == "managed-original"
+
+
+def test_exact_end_retains_assignment_when_local_process_survives_termination(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, session, client, _marker = _make_local_session(tmp_path, tmp_db)
+    proc = Mock()
+    proc.returncode = None
+    client._host_mode = False
+    client._process = proc
+    terminate = AsyncMock(return_value=None)  # leaves proc.returncode as None
+    monkeypatch.setattr("agent_bridge.acp_client._terminate_process_tree", terminate)
+    with TestClient(_api(manager)) as api:
+        response = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": "native-original"},
+        )
+    assert response.status_code == 502
+    assert response.json()["detail"] == {"code": "native_end_unconfirmed"}
+    terminate.assert_awaited_once_with(proc)
+    assert manager.get_session("managed-original", exact=True) is session
+    assert session.client is client
+    assert client._process is proc
+    assert tmp_db.get_session("managed-original") is not None
+    owner = tmp_db.get_worktree_ownership("wt-example")
+    assert owner is not None and owner["session_id"] == "managed-original"
 
 
 def test_client_end_managed_exact_refuses_when_capability_absent() -> None:
