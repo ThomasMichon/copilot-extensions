@@ -187,6 +187,8 @@ class AcpSessionDriver:
                 log.debug("acp client mark_host_child_exited raised", exc_info=True)
 
     def _handle_transport_lost(self) -> None:
+        if self._closed:
+            return
         self._transport_lost_seen = True
         self._forward_transport_lost(self._acp_client or self._connecting_client)
         if self._on_transport_lost is not None:
@@ -279,6 +281,7 @@ class AcpSessionDriver:
                     adopt_fn = getattr(client, "adopt_session", None)
                     if adopt and callable(adopt_fn):
                         adopt_fn(self._acp_session_id)
+                        client.adopted_hosted_turn = True
                     else:
                         await client.load_session(
                             cwd=self._config.cwd,
@@ -351,13 +354,19 @@ class AcpSessionDriver:
             result.setdefault("dedup_key", dedup_key)
         return result
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, *, force: bool = False) -> None:
         """Cancel an in-flight ACP prompt turn without killing the SessionHost."""
         client = self._acp_client
         if client is None:
             return
         cancel = getattr(client, "cancel_prompt", None)
         if callable(cancel):
+            if force:
+                import inspect
+
+                if "force" in inspect.signature(cancel).parameters:
+                    await cancel(force=True)
+                    return
             await cancel()
 
     async def close(self) -> None:

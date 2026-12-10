@@ -73,6 +73,11 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         self._event_logs: dict[str, EventLog] = {}
         self._permission_callbacks: dict[str, Any] = {}
         self._progress: dict[str, dict[str, Any]] = {}
+        self._usage_cache: dict[str, dict[str, Any]] = {}
+        self._last_output_at: dict[str, float] = {}
+        self._pending_meta_patches: dict[str, dict[str, Any]] = {}
+        self._meta_flush_task: asyncio.Task[None] | None = None
+        self._replay_capture: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._crossed_thresholds: dict[str, set[str]] = {}
         self._adopted_hosts: set[str] = set()
         self._handoffs_in_progress: set[str] = set()
@@ -289,7 +294,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             raw_pid = getattr(hello, "child_pid", None)
             if isinstance(raw_pid, int) and raw_pid > 0:
                 pid = raw_pid
-        return build_session_view(
+        view = build_session_view(
             record,
             snapshot=snap,
             event_log=self._event_log_for(record.session_id),
@@ -299,6 +304,25 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             prompt_task=self._turn_tasks.get(record.session_id),
             progress=self._progress.get(record.session_id),
         )
+        cached_usage = self._usage_cache.get(record.session_id)
+        if cached_usage is not None:
+            if cached_usage.get("context_size") is not None:
+                view.context_size = cached_usage["context_size"]
+            if cached_usage.get("context_used") is not None:
+                view.context_used = cached_usage["context_used"]
+            if cached_usage.get("usage_model"):
+                view.usage_model = cached_usage["usage_model"]
+            if cached_usage.get("last_usage_at") is not None:
+                view.last_usage_at = cached_usage["last_usage_at"]
+        if record.session_id in self._last_output_at:
+            view.last_output_at = self._last_output_at[record.session_id]
+        return view
+
+    def _on_actor_reconnected(self, session_id: str) -> None:
+        actor = self._engine.get_actor(session_id)
+        if actor is not None:
+            self._sync_record(actor.snapshot())
+        self._schedule_pending_drain(session_id)
 
     async def _ensure_actor_for_record(self, record: CoreV2SessionRecord) -> SessionActor:
         async with self._register_lock:
@@ -324,6 +348,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                 launch_id=record.launch_id,
                 last_acked=record.last_acked,
                 initial_state=initial_state,
+                on_reconnected=self._on_actor_reconnected,
             )
 
     def _require_record(self, session_id: str) -> CoreV2SessionRecord:
@@ -503,6 +528,8 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
 
             record = self._registry.get(sid)
             if record is None:
+                if self._registry.is_ended(sid):
+                    raise ValueError(f"Session {sid!r} has already ended")
                 if self._legacy.get_session(sid) is not None:
                     raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
                 transport = self._transport_factory(sid, meta)
@@ -556,19 +583,25 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         if record is None:
             return await self._legacy.interrupt_turn(session_id)
         sid = record.session_id
-        # Fence admitted-but-unsent facade turn tasks immediately BEFORE acquiring
-        # the turn lock so an immediate interrupt after submit_prompt() drops unsent work.
+        # Fence admitted-but-unsent facade turn tasks AND queued actor turns immediately
+        # BEFORE acquiring the turn lock so an interrupt in any pre-send window drops them.
         self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
         handle = self._turn_handles.get(sid)
-        if handle is not None and not handle.dispatched:
+        if handle is not None:
             handle.interrupted = True
-            self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+            if not handle.dispatched:
+                self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
         async with self._turn_lock_for(sid):
             cleared = self._registry.clear_pending_prompts(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
             actor = await self._ensure_actor_for_record(record)
-            await actor.interrupt()
+            driver = actor.driver
+            client = getattr(driver, "acp_client", None) if driver is not None else None
+            force_adopted = sid in self._adopted_hosts or bool(
+                getattr(client, "adopted_hosted_turn", False)
+            )
+            await actor.interrupt(force=force_adopted)
             snap = actor.snapshot()
             self._sync_record(snap)
             return self._view_from_record(self._require_record(sid), snapshot=snap)
@@ -718,6 +751,30 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         self._sync_record(snap, background_recovery_enabled=False)
         return self._view_from_record(self._require_record(sid), snapshot=snap)
 
+    def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
+        """Remove a confirmed-ended session from active registries and clean up state."""
+        from agent_bridge.session_status import SessionStatus
+
+        self._flush_meta_patches_sync()
+        final_view = self._view_from_record(self._require_record(sid), snapshot=snap)
+        final_view.status = SessionStatus.ENDED
+        self._registry.remove_session(sid)
+        self._engine.unregister_session(sid)
+        self._transports.pop(sid, None)
+        self._event_logs.pop(sid, None)
+        self._permission_callbacks.pop(sid, None)
+        self._progress.pop(sid, None)
+        self._usage_cache.pop(sid, None)
+        self._last_output_at.pop(sid, None)
+        self._pending_meta_patches.pop(sid, None)
+        self._crossed_thresholds.pop(sid, None)
+        self._adopted_hosts.discard(sid)
+        db = self._legacy_db()
+        if db is not None and callable(getattr(db, "delete_session", None)):
+            with contextlib.suppress(Exception):
+                db.delete_session(sid)
+        return final_view
+
     async def end_session(
         self,
         session_id: str,
@@ -740,7 +797,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             cleared = self._registry.clear_pending_prompts(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
-            return await self.stop_session(
+            await self.stop_session(
                 sid,
                 force=force,
                 reap_host=True,
@@ -748,6 +805,13 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                 allow_background_recovery=False,
                 dedup_key=dedup_key,
             )
+            actor_after = self._engine.get_actor(sid)
+            snap = (
+                actor_after.snapshot()
+                if actor_after is not None
+                else SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, 0, 0, None)
+            )
+            return self._retire_ended_session(sid, snap)
 
     async def end_session_if_idle(
         self,
@@ -782,9 +846,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                 or sid in self._adopted_hosts
             ),
         )
-        self._adopted_hosts.discard(sid)
-        self._sync_record(snap, background_recovery_enabled=False)
-        return self._view_from_record(self._require_record(sid), snapshot=snap)
+        return self._retire_ended_session(sid, snap)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

@@ -10,7 +10,6 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_bridge import adopted_turn
-from agent_bridge.events import EventLog
 
 from .actor import SessionActor, SessionState
 from .session_view import deserialize_spawn_target
@@ -24,9 +23,44 @@ log = logging.getLogger("agent-bridge.core-v2.facade")
 class _FacadeOpsMixin:
     """ACP event reduction, background/adopted busy checks, and interactive/resync/handoff ops."""
 
+    def _schedule_meta_flush(self) -> None:
+        """Schedule a single coalesced background flush of hot metadata projections."""
+        facade = cast("CoreV2SessionFacade", self)
+        if facade._closed:
+            return
+        task = facade._meta_flush_task
+        if task is not None and not task.done():
+            return
+
+        async def _flush_later() -> None:
+            try:
+                await asyncio.sleep(0.1)
+                await asyncio.to_thread(facade._flush_meta_patches_sync)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("Coalesced metadata flush failed", exc_info=True)
+
+        with contextlib.suppress(RuntimeError):
+            facade._meta_flush_task = asyncio.get_running_loop().create_task(_flush_later())
+
+    def _flush_meta_patches_sync(self) -> None:
+        """Persist any queued in-memory projection patches to SQLite."""
+        facade = cast("CoreV2SessionFacade", self)
+        pending = dict(facade._pending_meta_patches)
+        facade._pending_meta_patches.clear()
+        for sid, patch in pending.items():
+            if patch and facade._registry.get(sid) is not None:
+                with contextlib.suppress(Exception):
+                    facade._registry.merge_metadata(sid, patch)
+
     def _reduce_acp_event(self, session_id: str, event_type: str, data: dict[str, Any]) -> None:
         """Journal an ACP event and update progress, usage, and context-threshold state."""
         facade = cast("CoreV2SessionFacade", self)
+        capture = facade._replay_capture.get(session_id)
+        if capture is not None:
+            capture.append((event_type, dict(data)))
+            return
         event_log = facade._event_log_for(session_id)
         event_log.append(event_type, data)
 
@@ -34,7 +68,9 @@ class _FacadeOpsMixin:
             return
 
         now = time.time()
-        meta_patch: dict[str, Any] = {"last_output_at": now}
+        facade._last_output_at[session_id] = now
+        meta_patch = facade._pending_meta_patches.setdefault(session_id, {})
+        meta_patch["last_output_at"] = now
 
         if event_type == "agent_message":
             from agent_bridge.session_manager import _parse_progress_markers
@@ -46,24 +82,29 @@ class _FacadeOpsMixin:
                 meta_patch["progress"] = dict(prog)
 
         if event_type == "usage_update":
-            rec = facade._registry.get(session_id)
-            prev_meta = rec.metadata if rec is not None else {}
-            ctx_size = (
-                data.get("context_size")
-                if "context_size" in data
-                else prev_meta.get("context_size")
-            )
-            ctx_used = (
-                data.get("context_used")
-                if "context_used" in data
-                else prev_meta.get("context_used")
-            )
+            cached = facade._usage_cache.get(session_id)
+            if cached is None:
+                rec = facade._registry.get(session_id)
+                prev_meta = rec.metadata if rec is not None else {}
+                cached = {
+                    "context_size": prev_meta.get("context_size"),
+                    "context_used": prev_meta.get("context_used"),
+                    "usage_model": prev_meta.get("usage_model"),
+                    "last_usage_at": prev_meta.get("last_usage_at"),
+                }
+                facade._usage_cache[session_id] = cached
+            if "context_size" in data:
+                cached["context_size"] = data.get("context_size")
+            if "context_used" in data:
+                cached["context_used"] = data.get("context_used")
             incoming_model = data.get("model")
-            usage_model = (
-                str(incoming_model)
-                if isinstance(incoming_model, str) and incoming_model
-                else prev_meta.get("usage_model")
-            )
+            if isinstance(incoming_model, str) and incoming_model:
+                cached["usage_model"] = incoming_model
+            cached["last_usage_at"] = now
+
+            ctx_size = cached["context_size"]
+            ctx_used = cached["context_used"]
+            usage_model = cached["usage_model"]
             meta_patch["context_size"] = ctx_size
             meta_patch["context_used"] = ctx_used
             if usage_model:
@@ -88,28 +129,36 @@ class _FacadeOpsMixin:
                 and ctx_used >= 0
             ):
                 pct = (ctx_used / ctx_size) * 100.0
-                thresholds = getattr(facade._legacy, "_context_thresholds", None)
-                if isinstance(thresholds, dict):
-                    crossed = facade._crossed_thresholds.setdefault(session_id, set())
-                    for level, threshold_pct in thresholds.items():
-                        if (
-                            isinstance(threshold_pct, (int, float))
-                            and pct >= float(threshold_pct)
-                            and level not in crossed
-                        ):
-                            crossed.add(str(level))
-                            event_log.append(
-                                "context_threshold",
-                                {
-                                    "level": str(level),
-                                    "pct": round(pct, 1),
-                                    "context_used": ctx_used,
-                                    "context_size": ctx_size,
-                                },
-                            )
+                thresholds = getattr(facade._legacy, "_thresholds", None)
+                crit = getattr(thresholds, "critical", None)
+                warn = getattr(thresholds, "warning", None)
+                crossed = facade._crossed_thresholds.setdefault(session_id, set())
+                if isinstance(crit, (int, float)) and pct >= float(crit) and "critical" not in crossed:
+                    crossed.add("critical")
+                    event_log.append(
+                        "context_critical",
+                        {
+                            "context_size": ctx_size,
+                            "context_used": ctx_used,
+                            "context_pct": round(pct, 1),
+                            "threshold": crit,
+                            "message": "Context window usage critical -- consider handoff",
+                        },
+                    )
+                elif isinstance(warn, (int, float)) and pct >= float(warn) and "warning" not in crossed:
+                    crossed.add("warning")
+                    event_log.append(
+                        "context_warning",
+                        {
+                            "context_size": ctx_size,
+                            "context_used": ctx_used,
+                            "context_pct": round(pct, 1),
+                            "threshold": warn,
+                            "message": "Context window usage elevated -- prepare for handoff",
+                        },
+                    )
 
-        with contextlib.suppress(Exception):
-            facade._registry.merge_metadata(session_id, meta_patch)
+        facade._schedule_meta_flush()
 
     def _restore_progress_from_events(self, session_id: str) -> None:
         """Rebuild in-memory progress projection from durable metadata and EventLog."""
@@ -158,27 +207,59 @@ class _FacadeOpsMixin:
         if not marked:
             return False
 
-        # Inspect the attached SessionHostClient (or compatible mock) with a bounded timeout.
+        # Inspect using authenticated v2 far-side inspection for real SessionHostClient
+        # attachments (which carry no legacy v1 _inspection_credential), or a test double's inspect().
         connected = getattr(driver, "_connected", None) if driver is not None else None
         attachment = getattr(connected, "attachment", None) if connected is not None else None
         hc = getattr(attachment, "client", attachment) if attachment is not None else None
-        state: bool | None = None
-        if hc is not None:
-            inspect_fn = getattr(hc, "inspect", None)
-            if callable(inspect_fn):
+        observed: dict[str, Any] | None = None
+        from agent_remote_driver.session_host.client import SessionHostClient
+
+        if isinstance(hc, SessionHostClient) and connected is not None:
+            record = facade._registry.get(session_id)
+            reg = getattr(connected, "registration", None)
+            tunnel = getattr(connected, "tunnel", None)
+            if record is not None and reg is not None and tunnel is not None:
+                from agent_bridge.session_host import far_side_client
+                from agent_remote_driver.session_host import host_auth
+
                 try:
-                    observed = await inspect_fn(timeout=adopted_turn.INSPECT_TIMEOUT_S)
+                    auth = host_auth.HostAuth(
+                        key=bytes.fromhex(record.secret_hex),
+                        sid=reg.session_id,
+                        launch_id=reg.launch_id,
+                    )
+                    expected = host_auth.HostIdentity(
+                        port=reg.remote_port,
+                        host_pid=reg.host_pid,
+                        host_start_ticks=str(reg.host_start_ticks),
+                        boot_id=reg.boot_id,
+                    )
+                    observed = await far_side_client.inspect(
+                        tunnel.local_host,
+                        tunnel.local_port,
+                        auth,
+                        expected,
+                        timeout=adopted_turn.INSPECT_TIMEOUT_S,
+                    )
                 except Exception:
                     observed = None
-                if isinstance(observed, dict) and observed.get("state") == "responsive":
-                    snap = observed.get("snapshot") or {}
-                    val = snap.get("turn_in_flight")
-                    if val is True:
-                        state = True
-                    elif val is False and snap.get("turn_tracking_reliable") is True:
-                        state = False
-            else:
-                state = await adopted_turn.hosted_turn_state(hc)
+        elif hc is not None and callable(getattr(hc, "inspect", None)):
+            try:
+                raw_obs = await hc.inspect(timeout=adopted_turn.INSPECT_TIMEOUT_S)
+                if isinstance(raw_obs, dict):
+                    observed = raw_obs
+            except Exception:
+                observed = None
+
+        state: bool | None = None
+        if isinstance(observed, dict) and observed.get("state") == "responsive":
+            snap = observed.get("snapshot") or {}
+            val = snap.get("turn_in_flight")
+            if val is True:
+                state = True
+            elif val is False and snap.get("turn_tracking_reliable") is True:
+                state = False
 
         if state is False:
             facade._adopted_hosts.discard(session_id)
@@ -261,24 +342,55 @@ class _FacadeOpsMixin:
             ):
                 raise ValueError(f"Session {sid} is running; cannot resync mid-turn")
 
-            # Detach local connection only (preserving Host), replace EventLog, then
-            # reconnect with suppress_replay=False to capture full authoritative replay.
-            await actor.detach(cancel_turn=False)
-            fresh_log = EventLog()
-            facade._event_logs[sid] = fresh_log
-            await actor.ensure()
-            driver = actor.driver
-            connect_fn = getattr(driver, "connect", None) if driver is not None else None
-            if callable(connect_fn):
-                params = inspect.signature(connect_fn).parameters
-                kw: dict[str, Any] = {}
-                if "adopt" in params:
-                    kw["adopt"] = False
-                if "suppress_replay" in params:
-                    kw["suppress_replay"] = False
-                await connect_fn(**kw)
+            # Capture authoritative replay separately, then atomically rebuild the existing
+            # DB-backed EventLog ONLY after load succeeds so DB binding & SSE subscribers survive.
+            existing_log = facade._event_log_for(sid)
+            captured: list[tuple[str, dict[str, Any]]] = []
+            facade._replay_capture[sid] = captured
+            try:
+                await actor.detach(cancel_turn=False)
+                await actor.ensure()
+                driver = actor.driver
+                connect_fn = getattr(driver, "connect", None) if driver is not None else None
+                if callable(connect_fn):
+                    params = inspect.signature(connect_fn).parameters
+                    kw: dict[str, Any] = {}
+                    if "adopt" in params:
+                        kw["adopt"] = False
+                    if "suppress_replay" in params:
+                        kw["suppress_replay"] = False
+                    await connect_fn(**kw)
+            finally:
+                facade._replay_capture.pop(sid, None)
+            rebuilt_count = existing_log.rebuild(captured)
             facade._sync_record(actor.snapshot(), background_recovery_enabled=True)
-            return len(fresh_log.get_events(0))
+            return rebuilt_count
+
+    def _synthesize_handoff_brief(self, session_id: str, reason: str | None) -> str:
+        """Synthesize a concise warm-start continuation brief from predecessor state."""
+        facade = cast("CoreV2SessionFacade", self)
+        rec = facade._registry.get(session_id)
+        cwd = rec.cwd if rec is not None else "."
+        prog = facade._progress.get(session_id, {})
+        tail_lines: list[str] = []
+        for ev in facade._event_log_for(session_id).get_events(0)[-8:]:
+            if ev.event == "user_message":
+                txt = str(ev.data.get("content", "")).strip()
+                if txt:
+                    tail_lines.append(f"User: {txt[:300]}")
+            elif ev.event == "agent_message":
+                txt = str(ev.data.get("text", "")).strip()
+                if txt:
+                    tail_lines.append(f"Assistant: {txt[:300]}")
+        parts = [
+            f"Continuing handoff from session {session_id} (cwd: {cwd}; reason: {reason or 'manual'})."
+        ]
+        if prog:
+            parts.append(f"Recorded progress: {prog}.")
+        if tail_lines:
+            parts.append("Recent context:\n" + "\n".join(tail_lines[-4:]))
+        parts.append("Review workspace state and continue the task from where the predecessor left off.")
+        return "\n\n".join(parts)
 
     async def handoff_session(
         self,
@@ -309,8 +421,21 @@ class _FacadeOpsMixin:
             raise ValueError(f"Session {sid} handoff is already in progress")
         facade._handoffs_in_progress.add(sid)
         try:
-            meta = dict(record.metadata)
-            target = deserialize_spawn_target(meta.get("target"), record.cwd)
+            async with facade._turn_lock_for(sid):
+                fresh = facade._require_record(sid)
+                actor = await facade._ensure_actor_for_record(fresh)
+                if (
+                    actor.snapshot().state is SessionState.RUNNING
+                    or facade._has_active_turn_task(sid)
+                    or await facade._is_adopted_turn_live(sid, actor)
+                ):
+                    raise ValueError(f"Session {sid} is running; cannot hand off mid-turn")
+
+            meta = dict(fresh.metadata)
+            target = deserialize_spawn_target(meta.get("target"), fresh.cwd)
+            succ_meta: dict[str, Any] = {"predecessor_session_id": sid}
+            if meta.get("requires_manual_permission"):
+                succ_meta["requires_manual_permission"] = True
             successor = await facade.start_session(
                 target=target,
                 agent_name=meta.get("agent_name"),
@@ -323,9 +448,9 @@ class _FacadeOpsMixin:
                 caller_owner_ref=meta.get("caller_owner_ref"),
                 model=meta.get("model"),
                 effort=meta.get("effort"),
-                cwd=record.cwd,
+                cwd=fresh.cwd,
                 use_core_v2=True,
-                metadata={"predecessor_session_id": sid},
+                metadata=succ_meta,
             )
             succ_id = str(successor.session_id)
             facade._registry.merge_metadata(sid, {"successor_session_id": succ_id})
@@ -337,8 +462,13 @@ class _FacadeOpsMixin:
             }
             facade._event_log_for(sid).append("session_handoff", handoff_data)
             facade._event_log_for(succ_id).append("session_handoff", handoff_data)
-            if seed and seed_text:
-                await facade.submit_prompt(succ_id, seed_text)
+            if seed:
+                opening = (
+                    seed_text
+                    if isinstance(seed_text, str) and seed_text.strip()
+                    else facade._synthesize_handoff_brief(sid, reason)
+                )
+                await facade.submit_prompt(succ_id, opening)
             await facade.stop_session(
                 sid,
                 reap_host=False,
@@ -541,6 +671,12 @@ class _FacadeOpsMixin:
         if facade._turn_tasks:
             await asyncio.gather(*facade._turn_tasks.values(), return_exceptions=True)
             facade._turn_tasks.clear()
+        flush_task = facade._meta_flush_task
+        if flush_task is not None and not flush_task.done():
+            flush_task.cancel()
+            await asyncio.gather(flush_task, return_exceptions=True)
+        facade._meta_flush_task = None
+        facade._flush_meta_patches_sync()
         try:
             await facade._engine.shutdown()
         except Exception as exc:

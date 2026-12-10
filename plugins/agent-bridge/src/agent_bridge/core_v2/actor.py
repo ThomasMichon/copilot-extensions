@@ -25,6 +25,8 @@ from .actor_types import (
     SessionState as SessionState,
     SessionStoppedError as SessionStoppedError,
     _QueuedPrompt,
+    cancel_and_drain,
+    close_driver_or_connected,
 )
 from .operations import (
     AsyncOperationCoordinator,
@@ -62,6 +64,7 @@ class SessionActor:
         reconnect_initial_backoff_s: float = 0.5,
         reconnect_max_backoff_s: float = 15.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        on_reconnected: Callable[[str], None] | None = None,
     ) -> None:
         if not secret_hex or not secret_hex.strip():
             raise ValueError("secret_hex must be a non-empty caller-owned credential")
@@ -76,6 +79,7 @@ class SessionActor:
         self._reconnect_initial_backoff_s = reconnect_initial_backoff_s
         self._reconnect_max_backoff_s = reconnect_max_backoff_s
         self._sleep_fn = sleep_fn
+        self._on_reconnected = on_reconnected
 
         self._state: SessionState = (
             SessionState.DISCONNECTED
@@ -225,6 +229,10 @@ class SessionActor:
 
             item = self._queue.popleft()
             if item.future.cancelled():
+                continue
+            if item.cancelled_check is not None and item.cancelled_check():
+                if not item.future.done():
+                    item.future.set_result({"stop_reason": "interrupted"})
                 continue
             self._state = SessionState.RUNNING
             driver = self._driver
@@ -394,7 +402,9 @@ class SessionActor:
                 self._state = SessionState.STOPPED
                 self._last_error = reconcile.reason
                 self._fail_queued(SessionStoppedError("SessionHost is no longer running on target"))
-            elif was_reconnecting and self._state is not SessionState.STOPPED:
+            elif (
+                was_reconnecting or reconcile.outcome is ReconcileOutcome.UNREACHABLE
+            ) and self._state is not SessionState.STOPPED:
                 self._last_error = reconcile.reason or reconcile.outcome.value
                 self._reconnect_task = asyncio.create_task(self._reconnect_loop())
             return None
@@ -542,6 +552,7 @@ class SessionActor:
         *,
         dedup_key: str | None = None,
         retry_failed: bool = False,
+        cancelled_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Submit a prompt to the session's FIFO queue, deduplicating matching keys."""
         if self._closing:
@@ -556,6 +567,9 @@ class SessionActor:
         self._pending_admissions[seq] = dedup_key
 
         async def _enqueue_and_wait() -> dict[str, Any]:
+            if cancelled_check is not None and cancelled_check():
+                self._finish_admission(seq)
+                return {"stop_reason": "interrupted"}
             if (
                 self._closing
                 or self._stopping
@@ -569,8 +583,6 @@ class SessionActor:
                 and self._state is SessionState.DISCONNECTED
                 and (self._reconnect_task is None or self._reconnect_task.done())
             ):
-                # Active recovery for a dormant preserved session (for example after
-                # passive reattach skipped a sleeping CodeSpace): wake/reattach now.
                 try:
                     await self._ensure_impl(admitted_gen=admitted_gen, allow_launch=True)
                 except BaseException:
@@ -584,10 +596,15 @@ class SessionActor:
                 ):
                     self._finish_admission(seq)
                     raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
+            if cancelled_check is not None and cancelled_check():
+                self._finish_admission(seq)
+                return {"stop_reason": "interrupted"}
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             effective_seq = self._claim_key_admission_seq(seq, dedup_key)
-            self._insert_queued(_QueuedPrompt(seq=effective_seq, prompt=prompt, dedup_key=dedup_key, future=fut))
+            self._insert_queued(
+                _QueuedPrompt(effective_seq, prompt, dedup_key, fut, cancelled_check)
+            )
             self._ensure_drain_running()
             return await fut
 
@@ -621,11 +638,24 @@ class SessionActor:
         finally:
             self._finish_admission(seq)
 
-    async def interrupt(self) -> None:
-        """Forward an interrupt to the currently running turn, if any."""
+    async def interrupt(self, *, force: bool = False) -> None:
+        """Drop cancelled queued items and forward an interrupt to a running or adopted turn."""
+        if self._queue:
+            kept: deque[_QueuedPrompt] = deque()
+            while self._queue:
+                item = self._queue.popleft()
+                if item.cancelled_check is not None and item.cancelled_check():
+                    if not item.future.done():
+                        item.future.set_result({"stop_reason": "interrupted"})
+                else:
+                    kept.append(item)
+            self._queue = kept
         driver = self._driver
-        if driver is not None and self._state is SessionState.RUNNING:
-            await driver.interrupt()
+        if driver is not None and (self._state is SessionState.RUNNING or force):
+            if force and "force" in inspect.signature(driver.interrupt).parameters:
+                await driver.interrupt(force=True)  # type: ignore[call-arg]
+            else:
+                await driver.interrupt()
 
     async def on_child_exit(self, exit_code: int) -> None:
         """Handle a reported Host child exit by closing the dead driver and transitioning STOPPED."""
@@ -696,24 +726,12 @@ class SessionActor:
                             await connect_fn()
                     except Exception as exc:
                         self._last_error = f"adopt-failed:{exc}"
-                        close_fn = getattr(driver, "close", None)
-                        if callable(close_fn):
-                            with contextlib.suppress(Exception):
-                                await close_fn()
-                        else:
-                            with contextlib.suppress(Exception):
-                                await result.connected.close()
+                        await close_driver_or_connected(driver, result.connected)
                         backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
                         await self._sleep_fn(backoff)
                         continue
                 if self._reconnect_aborted(gen) or self._connected is not None:
-                    close_fn = getattr(driver, "close", None)
-                    if callable(close_fn):
-                        with contextlib.suppress(Exception):
-                            await close_fn()
-                    else:
-                        with contextlib.suppress(Exception):
-                            await result.connected.close()
+                    await close_driver_or_connected(driver, result.connected)
                     return
                 self._connected = result.connected
                 self._registration = result.connected.registration
@@ -723,6 +741,9 @@ class SessionActor:
                 self._confirmed_stopped = False
                 self._state = SessionState.IDLE
                 self._ensure_drain_running()
+                if self._on_reconnected is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_reconnected(self.session_id)
                 return
             if result.outcome is ReconcileOutcome.ABSENT:
                 self._state = SessionState.STOPPED
@@ -961,18 +982,8 @@ class SessionActor:
         self._closing = True
         self._stop_generation += 1
         await self._cancel_reconnect_task()
-        if self._keyed_submits:
-            keyed = list(self._keyed_submits)
-            for t in keyed:
-                t.cancel()
-            await asyncio.gather(*keyed, return_exceptions=True)
-            self._keyed_submits.clear()
-        if self._pending_stop_tasks:
-            pending_stops = list(self._pending_stop_tasks)
-            for t in pending_stops:
-                t.cancel()
-            await asyncio.gather(*pending_stops, return_exceptions=True)
-            self._pending_stop_tasks.clear()
+        await cancel_and_drain(self._keyed_submits)
+        await cancel_and_drain(self._pending_stop_tasks)
         if self._drain_task is not None and not self._drain_task.done():
             self._drain_task.cancel()
             await asyncio.gather(self._drain_task, return_exceptions=True)

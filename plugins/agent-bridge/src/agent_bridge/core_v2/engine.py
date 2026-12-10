@@ -45,6 +45,7 @@ class SessionEngine:
         reconnect_initial_backoff_s: float = 0.5,
         reconnect_max_backoff_s: float = 15.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        on_reconnected: Callable[[str], None] | None = None,
     ) -> SessionActor:
         """Register or return the existing ``SessionActor`` for ``session_id``."""
         from .actor import SessionActor, SessionState
@@ -68,9 +69,14 @@ class SessionEngine:
             reconnect_initial_backoff_s=reconnect_initial_backoff_s,
             reconnect_max_backoff_s=reconnect_max_backoff_s,
             sleep_fn=sleep_fn,
+            on_reconnected=on_reconnected,
         )
         self._actors[session_id] = actor
         return actor
+
+    def unregister_session(self, session_id: str) -> None:
+        """Remove a retired session actor from the engine registry."""
+        self._actors.pop(session_id, None)
 
     def get_actor(self, session_id: str) -> SessionActor | None:
         return self._actors.get(session_id)

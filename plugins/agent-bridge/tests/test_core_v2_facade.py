@@ -57,6 +57,12 @@ class _FakeRawHostClient:
     async def ack(self, seq: int) -> None:
         self.acked.append(seq)
 
+    async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+        return {
+            "state": "responsive",
+            "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True},
+        }
+
     async def write(self, data: bytes) -> None:
         self.written.append(data)
 
@@ -794,9 +800,9 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     assert await facade1.submit_prompt("v2-1", "hi-v2", dedup_key="p-1") == 0
     result = await facade1.wait_turn("v2-1")
     assert result is not None and result["acp_session_id"] == "acp-v2-1"
-    # Event log captured turn lifecycle events.
+    # Event log captured canonical turn lifecycle events.
     ev_names = [e.event for e in v2_view.event_log.get_events(0)]
-    assert "turn_start" in ev_names and "turn_complete" in ev_names
+    assert "user_message" in ev_names and "session_state_changed" in ev_names and "turn_complete" in ev_names
 
     # Reversible drain keeps stores open & readable, refuses new submits, and undrain restores (Thread 18).
     await facade1.drain()
@@ -869,10 +875,12 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     assert resumed_turn == 2
     await facade2.wait_turn("v2-1")
 
-    # end_session reaps the Host.
+    # end_session reaps the Host and retires the session from active registries!
     stopped_v2 = await facade2.end_session("v2-1", dedup_key="stop-v2-1")
-    assert stopped_v2.status is SessionStatus.STOPPED
+    assert stopped_v2.status is SessionStatus.ENDED
     assert transports["v2-1"].stop_calls == 1
+    assert facade2.get_session("v2-1") is None
+    assert all(s.session_id != "v2-1" for s in facade2.list_sessions())
 
     await facade2.shutdown_core_v2()
 

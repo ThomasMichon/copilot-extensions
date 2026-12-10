@@ -720,12 +720,13 @@ async def test_round3_platform_driver_cleanup_reconnect_adopt_and_child_exit(
 async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_id_and_ops(
     tmp_path: Path,
 ) -> None:
+    from agent_bridge.models import ContextThresholds
     from agent_bridge.session_manager import DaemonDrainingError, SessionBusyError
 
     db = Database(tmp_path / "bridge-r3.db")
     db.start_writer()
     legacy = _LegacyStub(db=db)
-    legacy._context_thresholds = {"warning": 75.0, "critical": 90.0}  # type: ignore[attr-defined]
+    legacy._thresholds = ContextThresholds(warning=75, critical=90)  # type: ignore[attr-defined]
     tr = _Transport()
     run_turn_calls: list[str] = []
     fail_next_turn = False
@@ -785,8 +786,8 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
         async def connect(self, *, adopt: bool = False, suppress_replay: bool | None = None) -> str:
             if suppress_replay is False:
                 resync_replays.append(True)
-                facade_box[0]._event_log_for(self.sid).append(
-                    "agent_message", {"text": "replayed-history", "history_replay": True}
+                facade_box[0]._reduce_acp_event(
+                    self.sid, "agent_message", {"text": "replayed-history", "history_replay": True}
                 )
             return f"acp-native-{self.sid}"
 
@@ -875,17 +876,20 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
         assert view_after_usage.usage_model == "gpt-5.4"
         assert view_after_usage.context_used == 820
         assert any(
-            e.event == "context_threshold" and e.data.get("level") == "warning"
+            e.event == "context_warning" and e.data.get("threshold") == 75
             for e in facade1._event_log_for("s-r3").get_events(0)
         )
 
-        # Round 3 #16: interactive answer_ask_user, answer_permission, and resync_session work on v2!
+        # Round 3 #16 + Round 4 #1: interactive answer_ask_user, answer_permission, and resync_session
+        # rebuild the existing DB-backed EventLog in place!
+        log_before_resync = facade1._event_log_for("s-r3")
         assert await facade1.answer_ask_user("acp-native-s-r3", "tc-1", {"ok": True}) is True
         assert await facade1.answer_permission("acp-native-s-r3", "req-1", "allow_once") is True
         assert elicitation_calls == [("tc-1", {"ok": True}, "accept")]
         assert permission_calls == [("req-1", "allow_once")]
         rebuilt_cnt = await facade1.resync_session("s-r3")
-        assert rebuilt_cnt >= 1 and resync_replays == [True]
+        assert rebuilt_cnt == 1 and resync_replays == [True]
+        assert facade1._event_log_for("s-r3") is log_before_resync
 
         # Round 3 #14: resume_session refuses worktree_writer on v2 BEFORE side effects!
         with pytest.raises(ValueError, match="worktree_writer"):
@@ -943,25 +947,268 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
 
         run_turn_calls.clear()
         await facade2.reattach_session_hosts()
-        # Wait briefly for admitted-turn drain recovery.
+        # Round 4 #4 & #8: while adopted Host reports turn_in_flight=True, direct submit_prompt is
+        # rejected (AdoptedTurnBusyError), pending/admitted work is held, and end_session_if_idle refuses!
+        from agent_bridge.adopted_turn import AdoptedTurnBusyError
+
+        with pytest.raises(AdoptedTurnBusyError):
+            await facade2.submit_prompt("s-r3", "blocked-by-adopted-turn")
+        with pytest.raises(SessionBusyError):
+            await facade2.end_session_if_idle("s-r3")
+        assert "never-sent-before-crash" not in run_turn_calls
+        assert "sent-before-crash" not in run_turn_calls
+        assert len(facade2._registry.list_turns_by_status("s-r3", "unknown_interrupted")) == 1
+
+        # Once Host confirms turn_in_flight=False & turn_tracking_reliable=True, admitted turn drains
+        # and end_session_if_idle succeeds & retires the session completely!
+        inspect_response = {
+            "state": "responsive",
+            "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True},
+        }
+        facade2._schedule_pending_drain("s-r3")
         for _ in range(50):
             if "never-sent-before-crash" in run_turn_calls and not facade2._has_active_turn_task("s-r3"):
                 break
             await asyncio.sleep(0.01)
         assert "never-sent-before-crash" in run_turn_calls
-        assert "sent-before-crash" not in run_turn_calls
-        assert len(facade2._registry.list_turns_by_status("s-r3", "unknown_interrupted")) == 1
-
-        # Round 3 #6: end_session_if_idle refuses while adopted Host reports turn_in_flight=True,
-        # and succeeds once Host confirms turn_in_flight=False & turn_tracking_reliable=True!
-        with pytest.raises(SessionBusyError):
-            await facade2.end_session_if_idle("s-r3")
-        inspect_response = {
-            "state": "responsive",
-            "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True},
-        }
         ended = await facade2.end_session_if_idle("s-r3")
-        assert ended.status is SessionStatus.STOPPED
+        assert ended.status is SessionStatus.ENDED
+        assert facade2.get_session("s-r3") is None
+        assert all(s.session_id != "s-r3" for s in facade2.list_sessions())
         await facade2.shutdown_core_v2()
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_round4_ssh_shell_close_adopt_unreachable_interrupt_handoff_and_v2_inspect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host import far_side_client
+    from agent_remote_driver.session_host.client import SessionHostClient
+
+    # Round 4 #17: Windows SSH shells delegate to legacy via far_side_ssh_supported().
+    assert (
+        supports_core_v2_target(
+            SpawnTarget(type="ssh", host="win-box", cwd="C:\\ws", ssh_shell="pwsh"),
+            platform="linux",
+        )
+        is False
+    )
+    assert (
+        supports_core_v2_target(
+            SpawnTarget(type="ssh", host="win-box", cwd="C:\\ws", ssh_shell="cmd"),
+            platform="linux",
+        )
+        is False
+    )
+    assert (
+        supports_core_v2_target(
+            SpawnTarget(type="ssh", host="linux-box", cwd="/ws", ssh_shell="bash"),
+            platform="linux",
+        )
+        is True
+    )
+
+    # Round 4 #5 & #6: AcpSessionDriver ignores transport-lost during intentional close()
+    # AND sets adopted_hosted_turn=True when connecting with adopt=True!
+    transport_lost_callbacks = 0
+
+    def _on_tl() -> None:
+        nonlocal transport_lost_callbacks
+        transport_lost_callbacks += 1
+
+    class _AdoptClient:
+        def __init__(self) -> None:
+            self.adopted_hosted_turn = False
+            self.adopted_ids: list[str] = []
+            self.cancel_force_calls: list[bool] = []
+            self._on_permission: Any = None
+            self.auto_approve = True
+
+        async def start_streams(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def adopt_session(self, sid: str) -> None:
+            self.adopted_ids.append(sid)
+
+        async def cancel_prompt(self, *, force: bool = False) -> None:
+            self.cancel_force_calls.append(force)
+
+        async def shutdown(self) -> None:
+            return None
+
+    class _StreamsThatFireLostOnClose:
+        def __init__(self) -> None:
+            self.reader = object()
+            self.writer = object()
+            self.on_transport_lost: Any = None
+            self.on_child_exit: Any = None
+
+        async def aclose(self) -> None:
+            if callable(self.on_transport_lost):
+                self.on_transport_lost()
+
+    adopt_client = _AdoptClient()
+    close_streams = _StreamsThatFireLostOnClose()
+    reg = HostRegistration("s-r4", _LAUNCH_A, 51000, 1234, 50, _BOOT_ID)
+    connected = ConnectedHost(
+        registration=reg,
+        tunnel=DirectTunnel("127.0.0.1", 51000),
+        attachment=_Attachment(),
+    )
+
+    async def _open_adopt(*_a: Any, **_kw: Any) -> Any:
+        return close_streams
+
+    drv = AcpSessionDriver(
+        connected,
+        AcpDriverConfig(cwd="/ws", acp_session_id="acp-existing"),
+        acp_client_factory=lambda **_kw: adopt_client,
+        streams_opener=_open_adopt,
+        on_transport_lost=_on_tl,
+    )
+    await drv.connect(adopt=True)
+    assert adopt_client.adopted_ids == ["acp-existing"]
+    assert adopt_client.adopted_hosted_turn is True
+    # Round 4 #8: interrupt(force=True) forwards force=True to cancel_prompt!
+    await drv.interrupt(force=True)
+    assert adopt_client.cancel_force_calls == [True]
+    # Intentional close() firing on_transport_lost MUST be ignored!
+    await drv.close()
+    assert transport_lost_callbacks == 0
+
+    # Round 4 #7, #12, #13, #15, #16:
+    # - try_reattach() on initial UNREACHABLE starts passive reconnect loop & wakes pending queue
+    # - _is_adopted_turn_live() calls authenticated far_side_client.inspect() for real SessionHostClient
+    # - handoff_session() preserves requires_manual_permission & synthesizes brief when seed_text=None
+    # - interrupt_turn() cancels a prompt queued inside SessionActor before _drain_loop() runs!
+    tr = _Transport()
+    tr.unreachable = True
+    tr.live_regs.append(HostRegistration("s-unreach", _LAUNCH_A, 51000, 1234, 50, _BOOT_ID))
+    legacy = _LegacyStub()
+    inspect_v2_calls: list[tuple[str, int, str]] = []
+
+    async def _fake_v2_inspect(
+        host: str, port: int, auth: Any, expected: Any, *, timeout: float = 1.0
+    ) -> dict[str, Any]:
+        inspect_v2_calls.append((host, port, auth.launch_id))
+        return {
+            "state": "responsive",
+            "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True},
+        }
+
+    monkeypatch.setattr(far_side_client, "inspect", _fake_v2_inspect)
+
+    real_shc = SessionHostClient.__new__(SessionHostClient)
+    real_shc._closed = True
+
+    class _RealShcAttachment(_Attachment):
+        def __init__(self) -> None:
+            super().__init__()
+            self.client: Any = real_shc
+
+    async def _attach_real_shc(
+        _host: str, _port: int, _reg: HostRegistration, _target: Any
+    ) -> _RealShcAttachment:
+        return _RealShcAttachment()
+
+    sent_prompts: list[tuple[str, str]] = []
+    cancel_force_seen: list[bool] = []
+
+    class _SimpleDriver:
+        def __init__(self, conn: ConnectedHost) -> None:
+            self._connected = conn
+            self.sid = conn.registration.session_id
+            self.last_acked = 0
+            self.acp_client = types.SimpleNamespace(
+                active_background_tasks=[],
+                has_active_background_tasks=False,
+                adopted_hosted_turn=True,
+                _on_permission=None,
+                auto_approve=True,
+            )
+
+        async def connect(self, *, adopt: bool = False) -> str:
+            return f"acp-{self.sid}"
+
+        async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+            sent_prompts.append((self.sid, prompt))
+            return {"ok": True}
+
+        async def interrupt(self, *, force: bool = False) -> None:
+            cancel_force_seen.append(force)
+
+        async def close(self) -> None:
+            await self._connected.close()
+
+    engine = SessionEngine(
+        tmp_path / "ops-r4.db",
+        reconciler=RegistrationReconciler(attach_fn=_attach_real_shc),
+        driver_factory=_SimpleDriver,
+    )
+    reg_store = SessionRegistryStore(tmp_path / "reg-r4.db")
+    reg_store.upsert(
+        session_id="s-unreach",
+        venue_id="local:test",
+        secret_hex="ab" * 32,
+        cwd="/ws",
+        state=SessionState.DISCONNECTED,
+        launch_id=_LAUNCH_A,
+        metadata={"requires_manual_permission": True, "target": {"type": "local", "cwd": "/ws"}},
+    )
+    reg_store.enqueue_pending_prompt("s-unreach", "wake-after-reconnect")
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine,
+        registry=reg_store,
+        transport_factory=lambda _sid, _m: tr,
+        enabled=True,
+    )
+    try:
+        # Initial passive reattach encounters UNREACHABLE -> starts passive reconnect loop!
+        assert await facade.reattach_session_hosts() == 0
+        actor = engine.get_actor("s-unreach")
+        assert actor is not None and actor._reconnect_task is not None
+        # Restore reachability -> reconnect loop succeeds, runs authenticated v2 inspect, & drains queue!
+        tr.unreachable = False
+        for _ in range(100):
+            if ("s-unreach", "wake-after-reconnect") in sent_prompts and not facade._has_active_turn_task("s-unreach"):
+                break
+            await asyncio.sleep(0.02)
+        assert ("s-unreach", "wake-after-reconnect") in sent_prompts
+        assert len(inspect_v2_calls) >= 1 and inspect_v2_calls[0][2] == _LAUNCH_A
+
+        # Round 4 #8: interrupt_turn on adopted session forwards force=True!
+        facade._adopted_hosts.add("s-unreach")
+        await facade.interrupt_turn("s-unreach")
+        assert True in cancel_force_seen
+
+        # Round 4 #3 & #13: handoff_session preserves requires_manual_permission (even without callback)
+        # AND synthesizes a continuation brief when seed=True, seed_text=None!
+        facade._adopted_hosts.discard("s-unreach")
+        succ = await facade.handoff_session("s-unreach", reason="context-full", seed=True)
+        await facade.wait_turn(succ.session_id)
+        assert facade._acp_driver_config_for(succ.session_id).auto_approve is False
+        assert any(
+            sid == succ.session_id and "Continuing handoff from session s-unreach" in p
+            for sid, p in sent_prompts
+        )
+
+        # Round 4 #15: interrupt drops a prompt queued inside SessionActor before _drain_loop() runs!
+        sent_before = len(sent_prompts)
+        facade._turn_generations[succ.session_id] = facade._turn_generations.get(succ.session_id, 0)
+        succ_actor = engine.get_actor(succ.session_id)
+        assert succ_actor is not None
+        submit_coro = asyncio.create_task(
+            succ_actor.submit(
+                "queued-then-cancelled",
+                cancelled_check=lambda: True,
+            )
+        )
+        res = await submit_coro
+        assert res.get("stop_reason") == "interrupted"
+        assert len(sent_prompts) == sent_before
+    finally:
+        await facade.shutdown_core_v2()

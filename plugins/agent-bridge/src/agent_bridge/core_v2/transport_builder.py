@@ -59,7 +59,9 @@ def supports_core_v2_target(
     if isinstance(target.container, dict) and target.container.get("name"):
         return isinstance(target.container.get("ssh"), dict)
     if target.type == "ssh":
-        return True
+        from agent_bridge.session_host.ssh_transport import far_side_ssh_supported
+
+        return far_side_ssh_supported(target)
     if target.type in {"local", "command"}:
         return eff_platform.startswith("linux")
     return False

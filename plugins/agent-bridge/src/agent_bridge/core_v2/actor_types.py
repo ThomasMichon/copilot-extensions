@@ -3,12 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 from .reconciler import ConnectedHost
+
+
+async def close_driver_or_connected(driver: Any, connected: ConnectedHost) -> None:
+    """Close ``driver`` if it provides ``close()``, else close ``connected``."""
+    close_fn = getattr(driver, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            await close_fn()
+    else:
+        with contextlib.suppress(Exception):
+            await connected.close()
+
+
+async def cancel_and_drain(tasks: set[asyncio.Task[Any]]) -> None:
+    """Cancel and await every task in ``tasks``, then clear the set."""
+    if not tasks:
+        return
+    snapshot = list(tasks)
+    for t in snapshot:
+        t.cancel()
+    await asyncio.gather(*snapshot, return_exceptions=True)
+    tasks.clear()
 
 
 class SessionState(str, Enum):
@@ -58,3 +81,4 @@ class _QueuedPrompt:
     prompt: str
     dedup_key: str | None
     future: asyncio.Future[dict[str, Any]]
+    cancelled_check: Callable[[], bool] | None = None

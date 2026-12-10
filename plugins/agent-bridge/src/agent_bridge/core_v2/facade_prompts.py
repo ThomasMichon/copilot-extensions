@@ -44,18 +44,33 @@ class _FacadePromptsMixin:
     ) -> dict[str, Any]:
         facade = cast("CoreV2SessionFacade", self)
         event_log = facade._event_log_for(session_id)
-        if handle.interrupted or facade._turn_generations.get(session_id, 0) != handle.generation:
+
+        def _is_interrupted() -> bool:
+            return (
+                handle.interrupted
+                or facade._turn_generations.get(session_id, 0) != handle.generation
+            )
+
+        if _is_interrupted():
             facade._registry.update_turn_status(session_id, turn_index, "interrupted")
             event_log.append(
                 "turn_complete",
                 {"turn_index": turn_index, "stop_reason": "interrupted"},
             )
             return {"stop_reason": "interrupted", "turn_index": turn_index}
-        start_evt = event_log.append("turn_start", {"turn_index": turn_index, "prompt": prompt})
+        start_evt = event_log.append("user_message", {"content": prompt, "turn_index": turn_index})
+        event_log.append(
+            "session_state_changed",
+            {"status": SessionStatus.RUNNING.value, "turn_index": turn_index},
+        )
         handle.dispatched = True
         facade._registry.update_turn_status(session_id, turn_index, "dispatched")
         try:
-            result = await actor.submit(prompt, dedup_key=dedup_key)
+            result = await actor.submit(
+                prompt,
+                dedup_key=dedup_key,
+                cancelled_check=_is_interrupted,
+            )
         except Exception as exc:
             facade._registry.update_turn_status(session_id, turn_index, "failed")
             facade._sync_record(actor.snapshot())
@@ -66,8 +81,15 @@ class _FacadePromptsMixin:
                     "error",
                     {"message": str(exc), "turn_index": turn_index},
                 )
+            event_log.append(
+                "session_state_changed",
+                {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
+            )
             raise
-        facade._registry.update_turn_status(session_id, turn_index, "completed")
+        if isinstance(result, dict) and result.get("stop_reason") == "interrupted":
+            facade._registry.update_turn_status(session_id, turn_index, "interrupted")
+        else:
+            facade._registry.update_turn_status(session_id, turn_index, "completed")
         acp_sid = result.get("acp_session_id") if isinstance(result, dict) else None
         facade._sync_record(
             actor.snapshot(),
@@ -86,6 +108,10 @@ class _FacadePromptsMixin:
                 "turn_complete",
                 {"turn_index": turn_index, "stop_reason": stop_reason},
             )
+        event_log.append(
+            "session_state_changed",
+            {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
+        )
         return result
 
     def _wake_queued_sessions(self) -> None:
@@ -96,7 +122,7 @@ class _FacadePromptsMixin:
             if rec.state is not SessionState.STOPPED:
                 facade._schedule_pending_drain(rec.session_id)
 
-    def _schedule_pending_drain(self, session_id: str) -> None:
+    def _schedule_pending_drain(self, session_id: str, *, delay: float = 0.0) -> None:
         facade = cast("CoreV2SessionFacade", self)
         if facade._closed or facade._is_draining():
             return
@@ -110,11 +136,15 @@ class _FacadePromptsMixin:
             return
 
         async def _drain_next() -> None:
+            if delay > 0.0:
+                await asyncio.sleep(delay)
             facade._active_v2_admissions += 1
             try:
                 async with facade._turn_lock_for(session_id):
                     while True:
                         if facade._closed or facade._is_draining():
+                            return
+                        if session_id in facade._handoffs_in_progress:
                             return
                         if facade._has_active_turn_task(session_id):
                             return
@@ -142,7 +172,15 @@ class _FacadePromptsMixin:
                                 facade._sync_record(snap)
                             except Exception as exc:
                                 log.debug("Pending drain deferred for %s: %s", session_id, exc)
+                                next_delay = min(max(delay * 2.0, 0.25), 5.0)
+                                reconn = getattr(actor, "_reconnect_task", None)
+                                if reconn is None or reconn.done():
+                                    facade._schedule_pending_drain(session_id, delay=next_delay)
                                 return
+                        if await facade._is_adopted_turn_live(session_id, actor):
+                            next_delay = min(max(delay * 2.0, 0.25), 5.0)
+                            facade._schedule_pending_drain(session_id, delay=next_delay)
+                            return
                         if facade._closed or facade._is_draining():
                             return
                         if admitted is not None:
@@ -359,8 +397,14 @@ class _FacadePromptsMixin:
 
                 actor = await facade._ensure_actor_for_record(fresh)
                 snap = actor.snapshot()
+                if sid in facade._handoffs_in_progress:
+                    raise ValueError(f"Session {sid} handoff is in progress")
                 if snap.state is SessionState.RUNNING or facade._has_active_turn_task(sid):
                     raise ValueError(f"Session {sid} is running, not idle")
+                if await facade._is_adopted_turn_live(sid, actor):
+                    from agent_bridge.adopted_turn import AdoptedTurnBusyError
+
+                    raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
                 if facade._registry.count_pending_prompts(sid) > 0:
                     raise ValueError(f"Session {sid} has queued prompts, not idle")
                 if no_resume and snap.state is SessionState.STOPPED:
@@ -434,9 +478,12 @@ class _FacadePromptsMixin:
                     raise SessionStoppedError(
                         f"{SessionStoppedError.code}: Session {sid} is stopped"
                     )
+                adopted_busy = await facade._is_adopted_turn_live(sid, actor)
                 must_queue = (
                     snap.state is SessionState.RUNNING
                     or facade._has_active_turn_task(sid)
+                    or adopted_busy
+                    or sid in facade._handoffs_in_progress
                     or facade._registry.count_pending_prompts(sid) > 0
                     or facade._is_draining()
                 )

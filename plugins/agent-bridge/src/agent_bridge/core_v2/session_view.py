@@ -374,6 +374,14 @@ class SessionRegistryStore:
             WHERE dedup_key IS NOT NULL
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_ended_sessions (
+                session_id TEXT PRIMARY KEY,
+                ended_at REAL NOT NULL
+            )
+            """
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -383,6 +391,34 @@ class SessionRegistryStore:
         with self._lock:
             row = self._conn.execute("SELECT 1 FROM v2_sessions LIMIT 1").fetchone()
             return row is not None
+
+    def is_ended(self, session_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM v2_ended_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return row is not None
+
+    def remove_session(self, session_id: str) -> None:
+        """Atomically retire an ended session while preserving create-key tombstones."""
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO v2_ended_sessions (session_id, ended_at) VALUES (?, ?)",
+                    (session_id, now),
+                )
+                self._conn.execute("DELETE FROM v2_pending_prompts WHERE session_id = ?", (session_id,))
+                self._conn.execute("DELETE FROM v2_turns WHERE session_id = ?", (session_id,))
+                self._conn.execute("DELETE FROM v2_turn_keys WHERE session_id = ?", (session_id,))
+                self._conn.execute("DELETE FROM v2_sessions WHERE session_id = ?", (session_id,))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def resolve_create_key(
         self,
