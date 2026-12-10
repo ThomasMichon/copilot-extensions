@@ -1,0 +1,779 @@
+"""Per-session four-state actor and simplified internal session engine (core_v2).
+
+Replaces the 15-mixin shared-state ``SessionManager`` core with one
+``SessionActor`` per logical session and four states (``IDLE``, ``RUNNING``,
+``DISCONNECTED``, ``STOPPED``). Anti-retry protection uses caller-supplied
+``dedup_key`` values through ``AsyncOperationCoordinator``, distinct prompts
+queue FIFO, and SSH drops or bridge restarts recover through
+``RegistrationReconciler`` reading Copilot Driver target registration files.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from .operations import (
+    AsyncOperationCoordinator,
+    OperationStatus,
+    OperationStore,
+)
+from .reconciler import (
+    ConnectedHost,
+    ReconcileOutcome,
+    RegistrationReconciler,
+    SessionHostTarget,
+)
+from .transports import (
+    HostRegistration,
+    TransportUnavailableError,
+    VenueTransport,
+    select_registration,
+)
+
+
+class SessionState(str, Enum):
+    """Lifecycle states owned by a single ``SessionActor``."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    DISCONNECTED = "disconnected"
+    STOPPED = "stopped"
+
+
+class SessionStoppedError(RuntimeError):
+    """Raised when a queued operation cannot run because the session stopped."""
+
+
+@runtime_checkable
+class SessionDriver(Protocol):
+    """Execution boundary over a connected Copilot Driver SessionHost/ACP front."""
+
+    @property
+    def last_acked(self) -> int: ...
+
+    async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]: ...
+
+    async def interrupt(self) -> None: ...
+
+
+DriverFactory = Callable[[ConnectedHost], SessionDriver]
+
+
+@dataclass(frozen=True)
+class SessionSnapshot:
+    """Immutable read-only view of a ``SessionActor``."""
+
+    session_id: str
+    venue_id: str
+    state: SessionState
+    launch_id: str | None
+    last_acked: int
+    queued_prompts: int
+    last_error: str | None
+
+
+@dataclass
+class _QueuedPrompt:
+    seq: int
+    prompt: str
+    dedup_key: str | None
+    future: asyncio.Future[dict[str, Any]]
+
+
+class SessionActor:
+    """Single-owner async actor for one logical agent-bridge session."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        transport: VenueTransport,
+        coordinator: AsyncOperationCoordinator,
+        reconciler: RegistrationReconciler,
+        driver_factory: DriverFactory,
+        secret_hex: str,
+        launch_id: str | None = None,
+        last_acked: int = 0,
+        reconnect_initial_backoff_s: float = 0.5,
+        reconnect_max_backoff_s: float = 15.0,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if not secret_hex or not secret_hex.strip():
+            raise ValueError("secret_hex must be a non-empty caller-owned credential")
+        self.session_id = session_id
+        self._transport = transport
+        self._coordinator = coordinator
+        self._reconciler = reconciler
+        self._driver_factory = driver_factory
+        self._secret_hex = secret_hex
+        self._launch_id = launch_id
+        self._last_acked = last_acked
+        self._reconnect_initial_backoff_s = reconnect_initial_backoff_s
+        self._reconnect_max_backoff_s = reconnect_max_backoff_s
+        self._sleep_fn = sleep_fn
+
+        self._state: SessionState = SessionState.STOPPED
+        self._connected: ConnectedHost | None = None
+        self._driver: SessionDriver | None = None
+        self._registration: HostRegistration | None = None
+        self._last_error: str | None = None
+        self._queue: deque[_QueuedPrompt] = deque()
+        self._next_submit_seq = 0
+        self._pending_admissions: dict[int, str | None] = {}
+        self._admit_event = asyncio.Event()
+        self._keyed_submits: set[asyncio.Task[Any]] = set()
+        self._pending_stop_tasks: set[asyncio.Task[Any]] = set()
+        self._in_flight_launch: asyncio.Future[None] | None = None
+        self._drain_task: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._ensure_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
+        self._stop_generation = 0
+        self._active_stops = 0
+        self._confirmed_stopped = False
+        self._closing = False
+
+    @property
+    def _stopping(self) -> bool:
+        return self._active_stops > 0
+
+    def snapshot(self) -> SessionSnapshot:
+        """Return an immutable snapshot of current session state."""
+        last_acked = self._driver.last_acked if self._driver is not None else self._last_acked
+        return SessionSnapshot(
+            session_id=self.session_id,
+            venue_id=self._transport.venue_id,
+            state=self._state,
+            launch_id=self._launch_id,
+            last_acked=last_acked,
+            queued_prompts=len(self._queue),
+            last_error=self._last_error,
+        )
+
+    def _target(self) -> SessionHostTarget:
+        last_acked = self._driver.last_acked if self._driver is not None else self._last_acked
+        return SessionHostTarget(
+            session_id=self.session_id,
+            secret_hex=self._secret_hex,
+            launch_id=self._launch_id,
+            last_acked=last_acked,
+        )
+
+    def _bind_connected(self, connected: ConnectedHost) -> None:
+        self._connected = connected
+        self._registration = connected.registration
+        self._launch_id = connected.registration.launch_id
+        self._driver = self._driver_factory(connected)
+        self._last_error = None
+        self._state = SessionState.IDLE
+        self._ensure_drain_running()
+
+    async def _close_local_connection(self) -> None:
+        connected = self._connected
+        if self._driver is not None:
+            self._last_acked = max(self._last_acked, self._driver.last_acked)
+        self._driver = None
+        if connected is not None:
+            await connected.close()
+            if self._connected is connected:
+                self._connected = None
+
+    def _ensure_drain_running(self) -> None:
+        if self._closing or not self._queue or self._driver is None:
+            return
+        if self._drain_task is not None and not self._drain_task.done():
+            return
+        self._drain_task = asyncio.create_task(self._drain_loop())
+
+    def _insert_queued(self, item: _QueuedPrompt) -> None:
+        if not self._queue or self._queue[-1].seq <= item.seq:
+            self._queue.append(item)
+            return
+        ordered = sorted((*self._queue, item), key=lambda q: q.seq)
+        self._queue = deque(ordered)
+
+    def _finish_admission(self, seq: int) -> None:
+        if seq in self._pending_admissions:
+            self._pending_admissions.pop(seq, None)
+            self._admit_event.set()
+
+    def _claim_key_admission_seq(self, seq: int, dedup_key: str | None) -> int:
+        """Return the earliest pending admission seq for ``dedup_key`` and release duplicates.
+
+        Prevents a duplicate keyed caller that obtained a lower ``seq`` (but lost
+        acquisition to a later caller with the same key) from blocking the winner
+        in ``_drain_loop``.
+        """
+        effective_seq = seq
+        if dedup_key is not None:
+            matching = [s for s, k in self._pending_admissions.items() if k == dedup_key]
+            if matching:
+                effective_seq = min(min(matching), seq)
+                for s in matching:
+                    self._pending_admissions.pop(s, None)
+                self._admit_event.set()
+        self._finish_admission(seq)
+        return effective_seq
+
+    async def _drain_loop(self) -> None:
+        while not self._closing and self._queue and self._driver is not None:
+            head_seq = self._queue[0].seq
+            while not self._closing and any(p < head_seq for p in self._pending_admissions):
+                self._admit_event.clear()
+                if not any(p < head_seq for p in self._pending_admissions):
+                    break
+                await self._admit_event.wait()
+                if not self._queue or self._driver is None:
+                    return
+                head_seq = self._queue[0].seq
+            if self._closing or not self._queue or self._driver is None:
+                return
+
+            item = self._queue.popleft()
+            if item.future.cancelled():
+                continue
+            self._state = SessionState.RUNNING
+            driver = self._driver
+            try:
+                result = await driver.run_turn(item.prompt, dedup_key=item.dedup_key)
+                self._last_acked = max(self._last_acked, driver.last_acked)
+                if not item.future.done():
+                    item.future.set_result(result)
+                if self._driver is driver and self._state is SessionState.RUNNING:
+                    self._state = SessionState.IDLE
+            except (TransportUnavailableError, OSError) as exc:
+                if not item.future.done():
+                    item.future.set_exception(exc)
+                if self._driver is driver:
+                    await self.on_disconnect(str(exc) or type(exc).__name__)
+                    return
+                # A replacement driver is already bound; keep draining queued prompts on it.
+                continue
+            except asyncio.CancelledError:
+                if not item.future.done():
+                    item.future.cancel()
+                raise
+            except Exception as exc:
+                if self._driver is driver and self._state is SessionState.RUNNING:
+                    self._state = SessionState.IDLE
+                if not item.future.done():
+                    item.future.set_exception(exc)
+
+    async def _cancel_reconnect_task(self) -> None:
+        task = self._reconnect_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self._reconnect_task is task:
+            self._reconnect_task = None
+
+    async def ensure(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
+        """Ensure a live, connected SessionHost exists for this session.
+
+        Rediscovers any already-running Copilot Driver SessionHost on the target
+        via registration files before launching a new one. Concurrent or retried
+        calls sharing ``dedup_key`` converge on one execution; replaying an
+        already-succeeded key after a bridge restart reconciles the recorded
+        Host without blindly launching a duplicate.
+        """
+        if self._closing:
+            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+        if self._stopping:
+            raise SessionStoppedError(f"Session {self.session_id!r} is stopping")
+        admitted_gen = self._stop_generation
+
+        async def _do_ensure() -> dict[str, Any]:
+            snap = await self._ensure_impl(admitted_gen=admitted_gen, allow_launch=True)
+            return {
+                "session_id": snap.session_id,
+                "launch_id": snap.launch_id,
+                "state": snap.state.value,
+            }
+
+        if dedup_key is not None:
+            res = await self._coordinator.run(
+                scope=f"session:{self.session_id}",
+                dedup_key=dedup_key,
+                kind="ensure",
+                payload={"venue_id": self._transport.venue_id},
+                fn=_do_ensure,
+                retry_failed=retry_failed,
+            )
+            if res.record.status is OperationStatus.FAILED:
+                raise RuntimeError(res.record.error or "ensure failed")
+            if not res.executed:
+                if self._closing or self._stopping or self._stop_generation != admitted_gen:
+                    raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
+                recorded_launch = (res.record.result or {}).get("launch_id")
+                if self._launch_id is None and isinstance(recorded_launch, str) and recorded_launch:
+                    self._launch_id = recorded_launch
+                if self._connected is None:
+                    # Replay after a bridge restart (or unresolved prior-process PENDING):
+                    # reconcile the surviving Host without blindly launching a duplicate.
+                    await self._ensure_impl(admitted_gen=admitted_gen, allow_launch=False)
+            return self.snapshot()
+
+        await self._ensure_impl(admitted_gen=admitted_gen, allow_launch=True)
+        return self.snapshot()
+
+    async def _ensure_impl(self, *, admitted_gen: int, allow_launch: bool) -> SessionSnapshot:
+        async with self._ensure_lock:
+            if self._closing:
+                raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+            if self._stopping or self._stop_generation != admitted_gen:
+                raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
+            if self._connected is not None and self._state in (SessionState.IDLE, SessionState.RUNNING):
+                return self.snapshot()
+
+            self._confirmed_stopped = False
+            # Cancel any background reconnect loop so only one path probes/attaches at a time.
+            await self._cancel_reconnect_task()
+            if self._closing or self._stopping or self._stop_generation != admitted_gen:
+                raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
+            if self._connected is not None and self._state in (SessionState.IDLE, SessionState.RUNNING):
+                return self.snapshot()
+
+            reconcile = await self._reconciler.reconcile_once(
+                self._target(),
+                self._transport,
+                passive=False,
+            )
+            if self._closing or self._stopping or self._stop_generation != admitted_gen:
+                if reconcile.connected is not None:
+                    await reconcile.connected.close()
+                if not self._closing and reconcile.registration is not None:
+                    try:
+                        stopped = await self._transport.stop_host(reconcile.registration)
+                    except TransportUnavailableError:
+                        stopped = False
+                    if not stopped:
+                        self._registration = reconcile.registration
+                        self._launch_id = reconcile.registration.launch_id
+                        self._confirmed_stopped = False
+                raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
+            if reconcile.outcome is ReconcileOutcome.RECONNECTED and reconcile.connected is not None:
+                self._bind_connected(reconcile.connected)
+                return self.snapshot()
+            if reconcile.outcome is ReconcileOutcome.UNREACHABLE:
+                self._state = SessionState.DISCONNECTED
+                await self.on_disconnect(reconcile.reason or "target-unreachable")
+                raise TransportUnavailableError(reconcile.reason or "target-unreachable")
+            if reconcile.outcome is ReconcileOutcome.ATTACH_REFUSED:
+                self._last_error = reconcile.reason
+                self._state = SessionState.DISCONNECTED
+                raise RuntimeError(f"SessionHost attach refused: {reconcile.reason}")
+
+            if not allow_launch:
+                self._state = SessionState.STOPPED
+                self._last_error = reconcile.reason or "registration-not-found"
+                self._fail_queued(SessionStoppedError("SessionHost is no longer running on target"))
+                return self.snapshot()
+
+            # Target is reachable and no matching live Host registration exists: launch fresh.
+            # Record the attempted launch_id and reset the frame cursor before awaiting launch()
+            # so a lost launch reply lets retries rediscover that Host instead of launching a twin.
+            new_launch_id = secrets.token_hex(16)
+            self._launch_id = new_launch_id
+            self._registration = None
+            self._last_acked = 0
+            launch_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._in_flight_launch = launch_done
+            try:
+                reg = await self._transport.launch(
+                    session_id=self.session_id,
+                    launch_id=new_launch_id,
+                    secret_hex=self._secret_hex,
+                )
+            finally:
+                if self._in_flight_launch is launch_done:
+                    self._in_flight_launch = None
+                if not launch_done.done():
+                    launch_done.set_result(None)
+            if self._closing or self._stopping or self._stop_generation != admitted_gen:
+                if not self._closing:
+                    try:
+                        stopped = await self._transport.stop_host(reg)
+                    except TransportUnavailableError:
+                        stopped = False
+                    if not stopped:
+                        self._registration = reg
+                        self._launch_id = reg.launch_id
+                        self._confirmed_stopped = False
+                raise SessionStoppedError(f"Session {self.session_id!r} stopped during launch")
+            self._launch_id = reg.launch_id
+            self._registration = reg
+            attached = await self._reconciler.reconcile_once(
+                self._target(),
+                self._transport,
+                passive=False,
+            )
+            if self._closing or self._stopping or self._stop_generation != admitted_gen:
+                if attached.connected is not None:
+                    await attached.connected.close()
+                if not self._closing:
+                    try:
+                        stopped = await self._transport.stop_host(reg)
+                    except TransportUnavailableError:
+                        stopped = False
+                    if not stopped:
+                        self._registration = reg
+                        self._launch_id = reg.launch_id
+                        self._confirmed_stopped = False
+                raise SessionStoppedError(f"Session {self.session_id!r} stopped during attach")
+            if attached.outcome is not ReconcileOutcome.RECONNECTED or attached.connected is None:
+                reason = attached.reason or attached.outcome.value
+                self._last_error = reason
+                self._state = SessionState.DISCONNECTED
+                if attached.outcome is ReconcileOutcome.UNREACHABLE:
+                    await self.on_disconnect(reason)
+                raise TransportUnavailableError(f"Launched SessionHost could not be attached: {reason}")
+            self._bind_connected(attached.connected)
+            return self.snapshot()
+
+    async def submit(
+        self,
+        prompt: str,
+        *,
+        dedup_key: str | None = None,
+        retry_failed: bool = False,
+    ) -> dict[str, Any]:
+        """Submit a prompt to the session's FIFO queue, deduplicating matching keys."""
+        if self._closing:
+            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+        if not prompt or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        if self._stopping or self._state is SessionState.STOPPED:
+            raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
+        admitted_gen = self._stop_generation
+        seq = self._next_submit_seq
+        self._next_submit_seq += 1
+        self._pending_admissions[seq] = dedup_key
+
+        async def _enqueue_and_wait() -> dict[str, Any]:
+            if (
+                self._closing
+                or self._stopping
+                or self._state is SessionState.STOPPED
+                or self._stop_generation != admitted_gen
+            ):
+                self._finish_admission(seq)
+                raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            effective_seq = self._claim_key_admission_seq(seq, dedup_key)
+            self._insert_queued(_QueuedPrompt(seq=effective_seq, prompt=prompt, dedup_key=dedup_key, future=fut))
+            self._ensure_drain_running()
+            return await fut
+
+        if dedup_key is not None:
+
+            async def _run_keyed() -> dict[str, Any]:
+                try:
+                    res = await self._coordinator.run(
+                        scope=f"session:{self.session_id}",
+                        dedup_key=dedup_key,
+                        kind="submit",
+                        payload={"prompt": prompt},
+                        fn=_enqueue_and_wait,
+                        retry_failed=retry_failed,
+                    )
+                    if res.record.status is OperationStatus.FAILED:
+                        raise RuntimeError(res.record.error or "submit failed")
+                    if res.record.status is OperationStatus.PENDING:
+                        return {"status": "pending", "dedup_key": dedup_key}
+                    return dict(res.record.result or {})
+                finally:
+                    self._finish_admission(seq)
+
+            submit_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_run_keyed())
+            self._keyed_submits.add(submit_task)
+            submit_task.add_done_callback(self._keyed_submits.discard)
+            return await asyncio.shield(submit_task)
+
+        try:
+            return await _enqueue_and_wait()
+        finally:
+            self._finish_admission(seq)
+
+    async def interrupt(self) -> None:
+        """Forward an interrupt to the currently running turn, if any."""
+        driver = self._driver
+        if driver is not None and self._state is SessionState.RUNNING:
+            await driver.interrupt()
+
+    async def on_disconnect(self, reason: str | None = None) -> None:
+        """Handle transport/SSH loss without stopping the remote SessionHost.
+
+        Closes the broken local tunnel, transitions to ``DISCONNECTED``, and
+        starts a single coalesced background ``RegistrationReconciler`` loop.
+        """
+        if self._closing or self._stopping or self._state is SessionState.STOPPED:
+            return
+        self._last_error = reason
+        self._state = SessionState.DISCONNECTED
+        await self._close_local_connection()
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        gen = self._stop_generation
+        result = await self._reconciler.wait_and_reconnect(
+            self._target(),
+            self._transport,
+            initial_backoff_s=self._reconnect_initial_backoff_s,
+            max_backoff_s=self._reconnect_max_backoff_s,
+            passive=True,
+            sleep_fn=self._sleep_fn,
+        )
+        if self._closing or self._stopping or self._state is SessionState.STOPPED or self._stop_generation != gen:
+            if result.connected is not None:
+                await result.connected.close()
+            return
+        if result.outcome is ReconcileOutcome.RECONNECTED and result.connected is not None:
+            if self._connected is not None:
+                await result.connected.close()
+                return
+            self._bind_connected(result.connected)
+        elif result.outcome is ReconcileOutcome.ABSENT:
+            self._state = SessionState.STOPPED
+            self._last_error = result.reason
+            self._fail_queued(SessionStoppedError("SessionHost is no longer running on target"))
+        else:
+            self._last_error = result.reason or result.outcome.value
+
+    def _fail_queued(self, exc: Exception) -> None:
+        while self._queue:
+            item = self._queue.popleft()
+            if not item.future.done():
+                item.future.set_exception(exc)
+
+    async def stop(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
+        """Idempotently stop the SessionHost and transition to ``STOPPED``.
+
+        If the remote transport is unavailable while stopping, Host identity is
+        retained and ``TransportUnavailableError`` is raised so a subsequent
+        call (or keyed retry with ``retry_failed=True``) can finish stopping it.
+        """
+        if self._closing:
+            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+
+        async def _do_stop() -> dict[str, Any]:
+            snap = await self._stop_impl()
+            return {"session_id": snap.session_id, "state": snap.state.value}
+
+        if dedup_key is not None:
+            res = await self._coordinator.run(
+                scope=f"session:{self.session_id}",
+                dedup_key=dedup_key,
+                kind="stop",
+                payload={},
+                fn=_do_stop,
+                retry_failed=retry_failed,
+            )
+            if res.record.status is OperationStatus.FAILED:
+                raise RuntimeError(res.record.error or "stop failed")
+            if not res.executed and res.record.status is OperationStatus.PENDING:
+                # Coalesce prior-process PENDING stop recovery under _stop_lock in a tracked
+                # task so shutdown cancels/drains it before closing SQLite, and re-check
+                # durable status before terminating so a stale concurrent retry cannot stop
+                # a replacement Host launched after the first retry completed.
+                async def _recover_pending_stop() -> SessionSnapshot:
+                    async with self._stop_lock:
+                        if self._closing:
+                            raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+                        fresh = await self._coordinator._run_store(
+                            self._coordinator._store.get,
+                            scope=f"session:{self.session_id}",
+                            dedup_key=dedup_key,
+                        )
+                        if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
+                            return self.snapshot()
+                        self._active_stops += 1
+                        try:
+                            self._stop_generation += 1
+                            self._state = SessionState.STOPPED
+                            snap = await self._stop_locked()
+                            if self._closing:
+                                raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+                            await self._coordinator._run_store(
+                                self._coordinator._store.complete,
+                                scope=f"session:{self.session_id}",
+                                dedup_key=dedup_key,
+                                result={"session_id": snap.session_id, "state": snap.state.value},
+                            )
+                            return snap
+                        finally:
+                            self._active_stops -= 1
+
+                recovery_task: asyncio.Task[SessionSnapshot] = asyncio.create_task(_recover_pending_stop())
+                self._pending_stop_tasks.add(recovery_task)
+                recovery_task.add_done_callback(self._pending_stop_tasks.discard)
+                return await recovery_task
+            return self.snapshot()
+
+        return await self._stop_impl()
+
+    async def _stop_impl(self) -> SessionSnapshot:
+        self._active_stops += 1
+        self._stop_generation += 1
+        self._state = SessionState.STOPPED
+        try:
+            async with self._stop_lock:
+                return await self._stop_locked()
+        finally:
+            self._active_stops -= 1
+
+    async def _stop_locked(self) -> SessionSnapshot:
+        await self._cancel_reconnect_task()
+        if self._drain_task is not None and not self._drain_task.done():
+            self._drain_task.cancel()
+            await asyncio.gather(self._drain_task, return_exceptions=True)
+        self._drain_task = None
+        self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} stopped"))
+
+        if self._in_flight_launch is not None:
+            # Wait for any in-flight transport.launch() RPC to settle before inspecting
+            # registrations so a delayed launch that registers a Host and loses its reply
+            # is still discovered and terminated before stop reports success.
+            await asyncio.shield(self._in_flight_launch)
+
+        reg = self._registration
+        await self._close_local_connection()
+        if reg is None and (
+            self._launch_id is not None or self._ensure_lock.locked() or not self._confirmed_stopped
+        ):
+            # Rediscover any live registration for this session (including restored actors
+            # without a cached registration or launch_id, or stops racing an ensure attach).
+            regs = await self._transport.list_registrations(self.session_id)
+            reg = select_registration(
+                regs,
+                session_id=self.session_id,
+                preferred_launch_id=self._launch_id,
+            )
+        if reg is not None:
+            # Retain Host identity and raise TransportUnavailableError if stop_host() fails
+            # or returns False so callers can retry termination once the Host can be stopped.
+            stopped = await self._transport.stop_host(reg)
+            if not stopped:
+                self._registration = reg
+                self._launch_id = reg.launch_id
+                self._confirmed_stopped = False
+                raise TransportUnavailableError(f"SessionHost stop was not confirmed for launch {reg.launch_id}")
+        self._registration = None
+        self._launch_id = None
+        self._last_error = None
+        self._confirmed_stopped = not self._ensure_lock.locked()
+        return self.snapshot()
+
+    async def shutdown(self) -> None:
+        """Close local tasks and tunnels without stopping the remote SessionHost."""
+        self._closing = True
+        self._stop_generation += 1
+        await self._cancel_reconnect_task()
+        if self._keyed_submits:
+            keyed = list(self._keyed_submits)
+            for t in keyed:
+                t.cancel()
+            await asyncio.gather(*keyed, return_exceptions=True)
+            self._keyed_submits.clear()
+        if self._pending_stop_tasks:
+            pending_stops = list(self._pending_stop_tasks)
+            for t in pending_stops:
+                t.cancel()
+            await asyncio.gather(*pending_stops, return_exceptions=True)
+            self._pending_stop_tasks.clear()
+        if self._drain_task is not None and not self._drain_task.done():
+            self._drain_task.cancel()
+            await asyncio.gather(self._drain_task, return_exceptions=True)
+        self._drain_task = None
+        self._fail_queued(RuntimeError(f"SessionActor {self.session_id!r} shut down"))
+        await self._close_local_connection()
+
+
+class SessionEngine:
+    """Simplified multi-session coordinator fitting behind the SessionManager seam."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        driver_factory: DriverFactory,
+        reconciler: RegistrationReconciler | None = None,
+    ) -> None:
+        self._store = OperationStore(db_path)
+        self._coordinator = AsyncOperationCoordinator(self._store)
+        self._reconciler = reconciler or RegistrationReconciler()
+        self._driver_factory = driver_factory
+        self._actors: dict[str, SessionActor] = {}
+        self._closing = False
+
+    def register_session(
+        self,
+        *,
+        session_id: str,
+        transport: VenueTransport,
+        secret_hex: str,
+        launch_id: str | None = None,
+        last_acked: int = 0,
+        reconnect_initial_backoff_s: float = 0.5,
+        reconnect_max_backoff_s: float = 15.0,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> SessionActor:
+        """Register or return the existing ``SessionActor`` for ``session_id``."""
+        if self._closing:
+            raise RuntimeError("SessionEngine is shutting down")
+        existing = self._actors.get(session_id)
+        if existing is not None:
+            return existing
+        actor = SessionActor(
+            session_id=session_id,
+            transport=transport,
+            coordinator=self._coordinator,
+            reconciler=self._reconciler,
+            driver_factory=self._driver_factory,
+            secret_hex=secret_hex,
+            launch_id=launch_id,
+            last_acked=last_acked,
+            reconnect_initial_backoff_s=reconnect_initial_backoff_s,
+            reconnect_max_backoff_s=reconnect_max_backoff_s,
+            sleep_fn=sleep_fn,
+        )
+        self._actors[session_id] = actor
+        return actor
+
+    def get_actor(self, session_id: str) -> SessionActor | None:
+        return self._actors.get(session_id)
+
+    def get_snapshot(self, session_id: str) -> SessionSnapshot | None:
+        actor = self._actors.get(session_id)
+        return actor.snapshot() if actor is not None else None
+
+    def list_snapshots(self) -> list[SessionSnapshot]:
+        return [actor.snapshot() for actor in self._actors.values()]
+
+    async def shutdown(self) -> None:
+        """Shut down all actors (preserving remote Hosts), drain coordinator, and close SQLite.
+
+        Always drains reconciler pending tunnels, coordinator tasks/workers, and
+        SQLite before surfacing any actor tunnel-cleanup error.
+        """
+        self._closing = True
+        actors = list(self._actors.values())
+        actor_errors: list[BaseException] = []
+        try:
+            if actors:
+                results = await asyncio.gather(*(a.shutdown() for a in actors), return_exceptions=True)
+                actor_errors = [r for r in results if isinstance(r, BaseException)]
+        finally:
+            await self._coordinator.shutdown()
+            await self._reconciler.close_pending_tunnels()
+            self._store.close()
+        if actor_errors:
+            raise actor_errors[0]

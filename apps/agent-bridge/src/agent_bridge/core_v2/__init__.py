@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from .actor import (
+    DriverFactory,
+    SessionActor,
+    SessionDriver,
+    SessionEngine,
+    SessionSnapshot,
+    SessionState,
+    SessionStoppedError,
+)
 from .operations import (
     AcquireResult,
     AsyncOperationCoordinator,
@@ -38,6 +47,7 @@ __all__ = [
     "AttachFn",
     "ConnectedHost",
     "DirectTunnel",
+    "DriverFactory",
     "ExecuteResult",
     "HostRegistration",
     "OperationConflictError",
@@ -47,7 +57,13 @@ __all__ = [
     "ReconcileOutcome",
     "ReconcileResult",
     "RegistrationReconciler",
+    "SessionActor",
+    "SessionDriver",
+    "SessionEngine",
     "SessionHostTarget",
+    "SessionSnapshot",
+    "SessionState",
+    "SessionStoppedError",
     "TransportUnavailableError",
     "TunnelHandle",
     "VenueCapabilities",
