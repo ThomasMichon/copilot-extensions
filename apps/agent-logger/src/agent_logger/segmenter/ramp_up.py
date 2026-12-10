@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from collections import deque
@@ -73,6 +74,11 @@ from agent_logger.segmenter.digest import (
     format_turn,
     format_turn_stats,
     read_workspace,
+)
+from agent_logger.segmenter.live_ramp_up import (
+    DEFAULT_LIVE_MAX_CHARS,
+    build_live_digest,
+    format_live_output,
 )
 from agent_logger.segmenter.platform import detect_machine
 
@@ -223,17 +229,19 @@ def _is_local_machine(name: str | None) -> bool:
     return n == local or local.startswith(n) or n.startswith(local)
 
 
-def _delegate_remote(machine: str, ref: str, passthrough: list[str]) -> int:
+def _delegate_remote(machine: str, ref: str | None, passthrough: list[str]) -> int:
     """Run ``ramp-up-session`` on *machine* over SSH and relay its output.
 
     The session's raw ``events.jsonl`` lives on the machine that produced it, so
-    a worktree on another host is ramped up *there*. ``machine`` is used as the
-    SSH destination directly — in a multi-machine system whose SSH aliases are the machine
-    names this "just works"; anywhere else it must be an SSH-resolvable host
-    with ``ramp-up-session`` on PATH.
+    a worktree or session on another host is ramped up *there*. ``machine`` is
+    used as the SSH destination directly — in a multi-machine system whose SSH
+    aliases are the machine names this "just works"; anywhere else it must be
+    an SSH-resolvable host with ``ramp-up-session`` on PATH.
     """
-    remote = ["ramp-up-session", ref, *passthrough]
-    print(f"# Hunting worktree '{ref}' on {machine} via ssh...", file=sys.stderr)
+    raw_remote = ["ramp-up-session", *([ref] if ref is not None else []), *passthrough]
+    remote = [shlex.quote(arg) for arg in raw_remote]
+    target_desc = f"worktree '{ref}'" if ref is not None else "session"
+    print(f"# Hunting {target_desc} on {machine} via ssh...", file=sys.stderr)
     try:
         proc = subprocess.run(["ssh", machine, *remote], check=False, **no_window_kwargs())
     except FileNotFoundError:
@@ -427,6 +435,22 @@ def main() -> None:
         help="Ephemeral digest output dir (default: $TEMP/session-digest/<id>)",
     )
     parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Bounded, cursor-neutral read of a live session without writing an ephemeral digest",
+    )
+    parser.add_argument(
+        "--since",
+        default=None,
+        help="Incremental cursor (line:<N>) or ISO-8601 timestamp for --live reads",
+    )
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_LIVE_MAX_CHARS,
+        help=f"Maximum emitted character budget for --live mode (default: {DEFAULT_LIVE_MAX_CHARS})",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit a JSON summary instead of the Markdown brief",
@@ -438,24 +462,33 @@ def main() -> None:
 
     ref = args.worktree
 
-    # ── Cross-machine: delegate the hunt over SSH ──
-    # A worktree on another host has its session data there, so ramp it up there.
-    # (Not for --session, which is a raw UUID meaningful only where it lives, nor
-    # for an explicit local path.)
-    if args.machine and not _is_local_machine(args.machine) and not args.session:
-        if Path(ref).is_dir():
+    # ── Cross-machine: delegate over SSH ──
+    # A worktree or live session on another host keeps its raw events.jsonl
+    # there, so delegate both worktree-suffix and --session lookups to that host.
+    if args.machine and not _is_local_machine(args.machine):
+        if not args.session and Path(ref).is_dir():
             print(
                 "error: --machine names another host but a local path was given; "
-                "pass the worktree suffix instead.",
+                "pass the worktree suffix or --session <uuid> instead.",
                 file=sys.stderr,
             )
             sys.exit(1)
-        passthrough: list[str] = ["--tail-turns", str(args.tail_turns)]
+        passthrough: list[str] = []
+        if args.session:
+            passthrough.extend(["--session", args.session])
+        if args.live:
+            passthrough.append("--live")
+            if args.since:
+                passthrough.extend(["--since", args.since])
+            if args.max_chars != DEFAULT_LIVE_MAX_CHARS:
+                passthrough.extend(["--max-chars", str(args.max_chars)])
+        else:
+            passthrough.extend(["--tail-turns", str(args.tail_turns)])
         if args.list:
             passthrough.append("--list")
         if args.json:
             passthrough.append("--json")
-        sys.exit(_delegate_remote(args.machine, ref, passthrough))
+        sys.exit(_delegate_remote(args.machine, None if args.session else ref, passthrough))
 
     machine = (args.machine or detect_machine()).lower()
 
@@ -532,6 +565,22 @@ def main() -> None:
     chosen = sessions[0]
     session_dir: Path = chosen["dir"]
     session_id: str = chosen["id"]
+
+    # ── Live bounded read mode (cursor-neutral, no ephemeral digest write) ──
+    if args.live:
+        try:
+            live_digest = build_live_digest(
+                session_dir,
+                machine=machine,
+                since=args.since,
+                max_chars=args.max_chars,
+            )
+            rendered = format_live_output(live_digest, as_json=args.json)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(2)
+        print(rendered)
+        return
 
     # ── Collate (the shared digest engine) into an ephemeral digest ──
     out_dir = Path(args.output_dir) if args.output_dir else _default_output_dir(session_id)
