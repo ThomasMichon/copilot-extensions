@@ -19,6 +19,7 @@ import shutil
 import signal
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_flags
@@ -517,6 +518,35 @@ exit 1
     return lines[-1] if lines else None
 
 
+def _agent_index_enabled(work_dir: str | None, env: dict[str, str]) -> bool:
+    """Return True when ``agent-index`` is active for this local launch."""
+    from plugin_activation import resolve_active_plugins
+
+    override = env.get("COPILOT_HOME", "").strip()
+    copilot_home = (
+        Path(override) if override and os.path.isabs(override) else Path.home() / ".copilot"
+    )
+    project_root: Path | None = None
+    if work_dir:
+        candidate = Path(work_dir).expanduser()
+        if candidate.is_dir():
+            project_root = candidate
+            for parent in (candidate, *candidate.parents):
+                if (parent / ".git").exists():
+                    project_root = parent
+                    break
+    try:
+        report = resolve_active_plugins(
+            copilot_home=copilot_home,
+            include_projects=False,
+            plugin_names=("agent-index",),
+            project_root=project_root,
+        )
+    except Exception:
+        return False
+    return bool(report.active)
+
+
 async def resolve_local_launch(
     target: SpawnTarget,
     *,
@@ -574,8 +604,10 @@ async def resolve_local_launch(
         copilot = _find_copilot(env, cwd=target.cwd, explicit_path=target.copilot_path)
         cmd = [copilot]
         work_dir = target.cwd
-        # Project launches receive this default from agent-worktrees' launch env.
+        # Project launches receive these defaults from agent-worktrees' launch env.
         env.setdefault("COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES", str(100 * 1024 * 1024))
+        if "USE_TGREP" not in env and _agent_index_enabled(work_dir, env):
+            env["USE_TGREP"] = "false"
 
     require_path_hosting(work_dir)
     native_args = target.copilot_args

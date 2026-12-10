@@ -1506,6 +1506,69 @@ class TestLocalResolveBridgeFallback:
         assert env["COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"] == expected
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("inherited", "expected"), [(None, "false"), ("true", "true"), ("", "")])
+    async def test_local_launch_disables_tgrep_when_agent_index_active(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        inherited: str | None, expected: str,
+    ) -> None:
+        copilot_home = tmp_path / "copilot"
+        plugin_dir = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-index"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text(
+            json.dumps({"name": "agent-index", "version": "0.1.0"}), encoding="utf-8",
+        )
+        (copilot_home / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": False}}),
+            encoding="utf-8",
+        )
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        subdir = repo / "nested"
+        subdir.mkdir()
+        settings = repo / ".github" / "copilot" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": True}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+        if inherited is None:
+            monkeypatch.delenv("USE_TGREP", raising=False)
+        else:
+            monkeypatch.setenv("USE_TGREP", inherited)
+        executable = tmp_path / "copilot.exe"
+        executable.touch()
+        target = SpawnTarget(
+            type="local", cwd=str(subdir), explicit_cwd=True, copilot_path=str(executable),
+        )
+
+        _args, _cwd, env = await resolve_local_launch(target)
+
+        assert env["USE_TGREP"] == expected
+
+    @pytest.mark.asyncio
+    async def test_local_launch_leaves_tgrep_unset_when_agent_index_inactive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        copilot_home = tmp_path / "copilot"
+        copilot_home.mkdir()
+        (copilot_home / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": False}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+        monkeypatch.delenv("USE_TGREP", raising=False)
+        executable = tmp_path / "copilot.exe"
+        executable.touch()
+        target = SpawnTarget(
+            type="local", cwd=str(tmp_path), explicit_cwd=True, copilot_path=str(executable),
+        )
+
+        _args, _cwd, env = await resolve_local_launch(target)
+
+        assert "USE_TGREP" not in env
+
+    @pytest.mark.asyncio
     async def test_native_resume_without_worktree_reuses_explicit_cwd(self, tmp_path: Path) -> None:
         # A session created in an explicit directory never had a worktree.
         # Resuming it must relaunch in that directory, not `resolve --new`.

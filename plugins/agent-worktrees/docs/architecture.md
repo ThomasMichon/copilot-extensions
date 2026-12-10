@@ -45,17 +45,23 @@ the wire protocol or runtime replacement authority. The native Git/Copilot
 mapping model remains the governing intent; registration-policy work retains
 its separate contributor and acceptance gates.
 
-### Session event-log rotation default
+### Session event-log rotation and tgrep defaults
 
 Copilot keeps a session's `events.jsonl` unbounded unless
-`COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES` is set. Copilot launches planned by
-agent-worktrees set it to 104857600 (100 MiB) when the launching environment
-does not define it. An inherited value, including an empty string or `0`, is
+`COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES` is set, and automatically starts a
+per-checkout `tgrep` indexer on large repositories unless `USE_TGREP=false`.
+Copilot launches planned by agent-worktrees default
+`COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES` to `104857600` (100 MiB) when the
+launching environment does not define it, and set `USE_TGREP=false` when the
+launching environment does not define `USE_TGREP` and `agent-index` is active
+for the launch (globally or in the target checkout's Copilot settings). When
+`agent-index` is not active, `USE_TGREP` is left unset unless inherited or
+configured. An inherited value (including an empty string, `0`, or `true`) is
 carried into the launch plan unchanged so an existing tmux server receives it
 instead of its own older value. Repository session environment and profile
 environment entries override either value. agent-bridge applies the same
-default to non-project local launches, which do not use this launch planner.
-Sessions that are already running keep the threshold they started with.
+defaults to non-project local launches, which do not use this launch planner.
+Sessions that are already running keep the environment they started with.
 
 ## Required-application New admission
 

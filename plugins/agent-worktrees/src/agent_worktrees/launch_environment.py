@@ -4,11 +4,45 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from . import config as cfg
 
 # Copilot keeps events.jsonl unbounded unless this opt-in threshold is set.
 EVENT_LOG_ROTATION_ENV = "COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"
 DEFAULT_EVENT_LOG_ROTATION_BYTES = str(100 * 1024 * 1024)
+
+# When agent-index is active for a launch, disable Copilot's per-checkout
+# tgrep indexer by default so sessions use agent-index/ripgrep instead.
+USE_TGREP_ENV = "USE_TGREP"
+DEFAULT_USE_TGREP = "false"
+
+
+def _agent_index_enabled(
+    work_dir: str | None = None,
+    *,
+    config: cfg.Config | None = None,
+) -> bool:
+    """Return True when the ``agent-index`` plugin is active for this launch."""
+    from plugin_activation import resolve_active_plugins
+
+    candidate_root: Path | None = None
+    anchor = config.default_repo.anchor if config is not None else None
+    for raw in (work_dir, anchor):
+        if raw:
+            path = Path(raw).expanduser()
+            if path.is_dir():
+                candidate_root = path
+                break
+    try:
+        report = resolve_active_plugins(
+            copilot_home=cfg.copilot_home(),
+            include_projects=False,
+            plugin_names=("agent-index",),
+            project_root=candidate_root,
+        )
+    except Exception:
+        return False
+    return bool(report.active)
 
 
 def _build_env(
@@ -23,8 +57,10 @@ def _build_env(
     Path-list profile values append to automatic values. PR hooks use the
     selected config when available; ownership is resolved from CWD or argv.
     The event-log rotation threshold carries an inherited value (even empty)
-    into the plan so tmux servers receive it; otherwise it defaults to
-    100 MiB. Repository or profile values override either.
+    into the plan so tmux servers receive it; otherwise it defaults to 100 MiB.
+    ``USE_TGREP`` also carries any inherited value unchanged, and defaults to
+    ``false`` only when ``agent-index`` is active for this launch. Repository
+    or profile values override either.
     """
     env: dict[str, str] = {}
     launch_config = config
@@ -38,6 +74,10 @@ def _build_env(
             env["AGENT_WORKTREES_HOOKS"] = "1"
     except Exception:
         pass
+    if USE_TGREP_ENV in os.environ:
+        env[USE_TGREP_ENV] = os.environ[USE_TGREP_ENV]
+    elif _agent_index_enabled(work_dir, config=launch_config):
+        env[USE_TGREP_ENV] = DEFAULT_USE_TGREP
     if session_env:
         env.update(session_env)
     if profile and profile.env:
