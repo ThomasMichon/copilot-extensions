@@ -2617,6 +2617,32 @@ attempt fails. Disabled and already-current cases still return zero, as does a
 successful spawn; this exit status does not prove acquired monitor ownership or
 serving readiness. The installer's separate cutover result handling is unchanged.
 
+### Absent-resident ensure from tool hooks
+
+The monitor idle-exits (`idle-no-demand`) when no mux session, Picker, list
+consumer or recent tool hook needs it. A plain, non-mux Copilot session has no
+other demand, so after a quiet period its next write/shell tool hook used to
+find no resident and stay without one until something else called
+`_ensure_status_monitor()`. On the native Windows PowerShell path, every such
+hook then reported that it could not evaluate policy.
+
+Both tool-hook paths now ask the selected runtime to start an absent
+resident. The Python client does it when its request found no
+`status-monitor.lock` or nothing accepted on the published endpoint; the
+native PowerShell path does the same and starts the request through WMI so it
+is not tied to the hook's process tree. The request
+(`hook_runtime.request_resident_ensure`) is rate-limited to one per 30 seconds
+through `~/.agent-worktrees/status-monitor-ensure.requested`, never waits,
+and runs only when the selected runtime's packaged
+`hook-runtime-contract.json` declares `resident-ensure-v1`. It launches
+`status-monitor-ensure`, which calls the ordinary `_ensure_status_monitor()`
+boundary: enablement, resident-recovery holds and single-active ownership
+stay with the runtime, and it never reaps. Older runtimes that do not declare
+the capability are left unchanged. The current event is still answered by its
+existing path (local fallback or the unavailable notice); later events reach
+the restarted resident. Contextual installations
+(`COPILOT_EXTENSIONS_CONTEXT`) are out of scope.
+
 A version bump publishes a fresh `~/.agent-worktrees/versions/<v>` slot and
 calls `status-monitor-restart` (`_restart_status_monitor`) from that new
 slot's interpreter. Alongside reaping the singleton status-monitor's own

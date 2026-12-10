@@ -3722,6 +3722,32 @@ def test_cmd_restart_exit_status(
     assert (spawned["argv"] is not None) is (not disabled and not already_current)
 
 
+@pytest.mark.parametrize(
+    ("disabled", "ensured", "expected_rc", "summary"),
+    [
+        (False, True, 0, "current monitor live or started"),
+        (False, False, 1, "not started"),
+        (True, True, 0, "disabled for this test run -- skipped"),
+    ],
+)
+def test_cmd_ensure_uses_ordinary_ensure_boundary(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    disabled: bool, ensured: bool, expected_rc: int, summary: str,
+) -> None:
+    if disabled:
+        monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", "0")
+    else:
+        monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
+    calls: list[bool] = []
+    monkeypatch.setattr(m, "_ensure_status_monitor", lambda: calls.append(True) or ensured)
+    monkeypatch.setattr(
+        m, "_restart_status_monitor", lambda **_kwargs: pytest.fail("ensure must never reap"),
+    )
+    assert m.main(["status-monitor-ensure"]) == expected_rc
+    assert summary in capsys.readouterr().out
+    assert calls == ([] if disabled else [True])
+
+
 # ---------------------------------------------------------------------------
 # stale_runtime_reap.reap() wiring into _restart_status_monitor -- #4268: a
 # one-shot CLI verb invocation mid-flight on a superseded runtime slot has no

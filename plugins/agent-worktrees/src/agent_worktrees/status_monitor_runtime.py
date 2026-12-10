@@ -59,6 +59,11 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "one (invoked by the auto-update cutover so a deploy never leaves "
         "live sessions' status bars frozen)",
     )
+    sub.add_parser(
+        "status-monitor-ensure",
+        help="Start the resident monitor if no current one is live (asked "
+        "by tool hooks that found the resident absent; never reaps)",
+    )
 
 
 _STATUS_MONITOR_ENV = "AGENT_WORKTREES_STATUS_MONITOR"
@@ -742,6 +747,22 @@ def cmd_status_monitor_restart(args: argparse.Namespace) -> int:
     bits.extend(stale_runtime_reap.summary_bits(r.get("stale_runtime_reaped")))
     print("status-monitor: " + ", ".join(bits))
     return 0 if r.get("spawned") else 1
+
+
+def cmd_status_monitor_ensure(args: argparse.Namespace) -> int:
+    """``status-monitor-ensure`` -- the ordinary ensure boundary as a command.
+
+    Tool hooks that find the resident absent ask for this instead of spawning
+    the monitor themselves, so enablement, resident-recovery holds and
+    single-active ownership stay with the selected runtime."""
+    if not _status_monitor_enabled():
+        print("status-monitor: disabled for this test run -- skipped")
+        return 0
+    if _core_helper("_ensure_status_monitor", _ensure_status_monitor)():
+        print("status-monitor: current monitor live or started")
+        return 0
+    print("status-monitor: not started (recovery held or spawn failed)")
+    return 1
 
 
 def cmd_reconcile_sessions(args: argparse.Namespace) -> int:

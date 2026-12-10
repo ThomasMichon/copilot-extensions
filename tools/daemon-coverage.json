@@ -320,6 +320,8 @@
       "t:reproducer-lab/Dockerfile::<script>::ENTRYPOINT": 1
     },
     "finite-worker": {
+      "r:plugins/agent-worktrees/scripts/hook_runtime.py::request_resident_ensure::Popen": 2,
+      "r:plugins/agent-worktrees/scripts/post-tool-hook.ps1::<script>::Win32_Process.Create": 1,
       "r:plugins/customizing-copilot/skills/capturing-client-requests/scripts/capture-client-request.py::capture::Popen": 1,
       "d:execution_cli.py::_spawn_detached_waiter::Popen": 1,
       "d:spawn_script_body.py::make_script_spawn.spawn::Popen": 1,

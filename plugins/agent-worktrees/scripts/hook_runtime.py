@@ -429,6 +429,58 @@ def resident_started(runtime: Path, launch_key: str) -> bool:
     )
 
 
+RESIDENT_ENSURE_CAPABILITY = "resident-ensure-v1"
+_RESIDENT_ENSURE_MARKER = "status-monitor-ensure.requested"
+_RESIDENT_ENSURE_INTERVAL_S = 30.0
+
+
+def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.time) -> bool:
+    """Ask the selected runtime to start an absent resident; never wait for it.
+
+    The runtime's ``status-monitor-ensure`` keeps enablement, recovery holds and
+    single-active ownership; this side only rate-limits the request and starts it
+    when the selected runtime declares support.
+    """
+    marker = runtime / _RESIDENT_ENSURE_MARKER
+    try:
+        if 0 <= now() - marker.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    python = runtime_python(runtime)
+    if python is None or RESIDENT_ENSURE_CAPABILITY not in (lifecycle_capabilities(python) or []):
+        return False
+    try:
+        marker.touch()
+        os.utime(marker, (now(), now()))
+    except OSError:
+        return False
+    import subprocess
+
+    argv = [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
+    options: dict[str, object] = {
+        "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+        "cwd": str(runtime), "close_fds": True,
+    }
+    if os.name == "nt":
+        # Outlive a hook job when it allows breakaway; the monitor itself is launched durably.
+        detached = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        for flags in (detached | 0x01000000, detached):
+            try:
+                subprocess.Popen(argv, creationflags=flags, **options)  # type: ignore[call-overload]
+                return True
+            except OSError:
+                continue
+        return False
+    try:
+        subprocess.Popen(argv, start_new_session=True, **options)  # type: ignore[call-overload]
+    except OSError:
+        return False
+    return True
+
+
 def _load_runtime_file(path: Path, name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:

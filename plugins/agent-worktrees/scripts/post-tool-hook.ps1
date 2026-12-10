@@ -159,6 +159,8 @@ function Invoke-ResidentPostTool {
                 $remaining * 1000, [Net.Sockets.SelectMode]::SelectWrite) -or
             [int]$socket.GetSocketOption(
                 [Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::Error) -ne 0) {
+            # Nothing accepted on the published endpoint: the rendezvous is stale.
+            try { Request-SelectedResidentEnsure -Runtime (Get-PostToolRuntimeRoot) } catch {}
             return $null
         }
         $offset = 0
@@ -237,6 +239,34 @@ function Invoke-ResidentPostTool {
     }
 }
 
+function Request-SelectedResidentEnsure {
+    param([string]$Runtime)
+    # Ask only; the selected runtime keeps enablement, recovery holds and ownership.
+    if ($env:COPILOT_EXTENSIONS_CONTEXT) { return }
+    try {
+        $marker = [IO.Path]::Combine($Runtime, 'status-monitor-ensure.requested')
+        if ([IO.File]::Exists($marker)) {
+            $age = ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($marker)).TotalSeconds
+            if ($age -ge 0 -and $age -lt 30) { return }
+        }
+        $client = [IO.Path]::Combine($PSScriptRoot, 'hook_client.py')
+        if (-not [IO.File]::Exists($client)) { return }
+        if ($null -eq $ExecutionContext.InvokeCommand.GetCommand(
+                'Get-ManagedWorktreesPython', [Management.Automation.CommandTypes]::Function)) {
+            . ([IO.Path]::Combine($PSScriptRoot, 'managed-session.ps1'))
+        }
+        $python = Get-ManagedWorktreesPython
+        if (-not $python) { return }
+        # WMI starts the request outside this hook's process tree and job.
+        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+        $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine = '"' + $python + '" -I -S -B "' + $client + '" residentEnsure "' + $Runtime.TrimEnd('\') + '"'
+            CurrentDirectory = $Runtime
+            ProcessStartupInformation = $startup
+        } -ErrorAction Stop
+    } catch {}
+}
+
 function Invoke-SelectedResidentToolHook {
     param(
         [ValidateSet('preToolUse', 'postToolUse')][string]$Kind,
@@ -254,7 +284,10 @@ function Invoke-SelectedResidentToolHook {
     $runtime = Get-PostToolRuntimeRoot
     $snapshot = $null
     $endpoint = Read-PostToolBoundedJson ([IO.Path]::Combine($runtime, 'status-monitor.lock')) 16384 ([ref]$snapshot)
-    if ($null -eq $endpoint) { throw 'Selected resident rendezvous is unavailable' }
+    if ($null -eq $endpoint) {
+        Request-SelectedResidentEnsure -Runtime $runtime
+        throw 'Selected resident rendezvous is unavailable'
+    }
     $endpoint = ConvertFrom-ManagedWorktreesJson $snapshot
     if (-not (Test-PostToolDiscoveryContext -Discovery $endpoint -RuntimeRoot $runtime)) {
         throw 'Selected resident installation does not match'

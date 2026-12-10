@@ -3357,6 +3357,96 @@ def test_nested_hook_uses_installed_contract_not_payload_version(
         assert "does not declare" in result["_stderr"]
 
 
+def _selected_slot(tmp_path: Path, capabilities: None | list[str]) -> tuple[Path, Path]:
+    root = tmp_path / ".agent-worktrees"
+    version = "1.0.0+source." + "b" * 40
+    slot = root / "versions" / version
+    environment = slot / ".venv"
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (slot / ".install-complete.json").write_text(json.dumps({
+        "version": version, "completed_at": "2026-11-04T00:00:00Z", "pid": 1,
+    }), encoding="utf-8")
+    (root / "current-version").write_text(version, encoding="utf-8")
+    if capabilities is not None:
+        site = environment / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
+        descriptor = site / "agent_worktrees/_runtime_assets/scripts/hook-runtime-contract.json"
+        descriptor.parent.mkdir(parents=True)
+        descriptor.write_text(json.dumps({
+            "schema": "agent-worktrees.hook-runtime", "version": 1, "capabilities": capabilities,
+        }), encoding="utf-8")
+    return root, python
+
+
+@pytest.mark.parametrize("endpoint", ["missing", "stale"])
+@pytest.mark.parametrize("capabilities", [None, ["session-lifecycle-v1"], ["resident-ensure-v1"]])
+def test_absent_resident_tool_hook_requests_runtime_ensure_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capabilities: None | list[str], endpoint: str,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    root, python = _selected_slot(tmp_path, capabilities)
+    if endpoint == "stale":
+        # A rendezvous left by a monitor that exited: nothing listens on its port.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        (root / "status-monitor.lock").write_text(json.dumps({
+            "hook_transport": "tcp", "hook_endpoint": f"127.0.0.1:{port}", "hook_token": "t",
+            "hook_generation": "g", "hook_capabilities": ["native-tool-policy-v1"],
+        }), encoding="utf-8")
+    launches: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: launches.append((argv, kwargs)))
+    monkeypatch.setattr(hook_client, "_fallback_pre", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(hook_client, "_fallback_post", lambda *_args, **_kwargs: {})
+    hook_client._RESIDENT_ABSENT.clear()
+    event = {"sessionId": "plain-cli", "cwd": str(tmp_path), "toolName": "edit", "toolArgs": {}}
+    assert hook_client.decide("preToolUse", event, home=tmp_path) == {}
+    assert hook_client.decide("postToolUse", event, home=tmp_path) == {}
+    if capabilities and "resident-ensure-v1" in capabilities:
+        # One request per interval, whatever the number of tool events.
+        assert len(launches) == 1
+        argv, kwargs = launches[0]
+        assert argv == [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
+        assert kwargs["cwd"] == str(root)
+        assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+    else:
+        assert not launches
+        assert not (root / "status-monitor-ensure.requested").exists()
+
+
+def test_resident_ensure_request_rate_limit_expires(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    root, _python = _selected_slot(tmp_path, ["resident-ensure-v1"])
+    launches: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **_kwargs: launches.append(argv))
+    request = hook_client._RUNTIME.request_resident_ensure
+    clock = time.time()
+    assert request(root, now=lambda: clock)
+    assert not request(root, now=lambda: clock + 29)
+    assert request(root, now=lambda: clock + 31)
+    assert len(launches) == 2
+
+
+def test_live_resident_tool_hook_requests_no_ensure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(
+        hook_client, "_request_resident_ensure",
+        lambda _home: pytest.fail("a live resident needs no ensure"),
+    )
+    server = HookIpcServer(lambda _kind, _payload, _deadline: {"additionalContext": "resident"})
+    server.start()
+    try:
+        runtime = tmp_path / ".agent-worktrees"
+        runtime.mkdir()
+        (runtime / "status-monitor.lock").write_text(json.dumps(server.rendezvous()), encoding="utf-8")
+        hook_client._RESIDENT_ABSENT.clear()
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: False)
+        result = hook_client.decide("preToolUse", {"toolName": "edit", "toolArgs": {}}, home=tmp_path)
+        assert result == {"additionalContext": "resident"}
+    finally:
+        server.close()
+
+
 def test_hook_runtime_refuses_unordered_source_recovery(tmp_path: Path) -> None:
     root = tmp_path / "runtime"
     version = "1.0.0+source." + "a" * 40

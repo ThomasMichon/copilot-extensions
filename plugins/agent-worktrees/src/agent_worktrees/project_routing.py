@@ -37,6 +37,7 @@ _NO_PROJECT_COMMANDS = {
     "status-monitor-cleanup",
     "reconcile-sessions",
     "status-monitor-restart",
+    "status-monitor-ensure",
     "restart",
     "register-launch",
     "register-session",

@@ -120,6 +120,28 @@ class _DeliveryUnconfirmed(Exception):
     """The request reached the resident, but its reply was not confirmed."""
 
 
+# Event kinds whose request found no resident endpoint or no listener behind it.
+_RESIDENT_ABSENT: set[str] = set()
+
+
+def _request_resident_ensure(home: Path) -> bool:
+    """Ask the selected runtime to restart an absent resident (rate-limited, detached)."""
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return False
+    runtime = _selected_runtime_root(home)
+    return runtime is not None and _request_resident_ensure_at(runtime)
+
+
+def _request_resident_ensure_at(runtime: Path) -> bool:
+    request = getattr(_RUNTIME, "request_resident_ensure", None)
+    if not callable(request):
+        return False
+    try:
+        return bool(request(runtime))
+    except Exception:
+        return False
+
+
 def _native_tool_transport() -> bool:
     # Windows tool hooks reach this client only through the exec entry, which
     # replaced the PowerShell native-policy request it must keep honoring.
@@ -151,6 +173,7 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
         return None
     endpoint = _read_json(runtime / "status-monitor.lock")
     if not endpoint:
+        _RESIDENT_ABSENT.add(kind)
         return None
     if not _lock_matches_context(endpoint, home):
         return None
@@ -206,10 +229,12 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
         return None
     # Only an unanswered post event can have applied an effect a fallback would repeat.
     sent = False
+    connected = False
     try:
         with socket.create_connection(
             (host, int(port_text)), timeout=min(_CONNECT_TIMEOUT_S, timeout)
         ) as conn:
+            connected = True
             conn.settimeout(timeout)
             conn.sendall(request)
             sent = kind == "postToolUse"
@@ -226,6 +251,9 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
     except OSError:
         if sent:
             raise _DeliveryUnconfirmed from None
+        if not connected:
+            # A published endpoint nobody accepts on is a stale rendezvous.
+            _RESIDENT_ABSENT.add(kind)
         return None
     raw = b"".join(chunks).split(b"\n", 1)[0]
     try:
@@ -855,6 +883,8 @@ def decide(
         return {"_stderr": _POST_UNCONFIRMED}
     if remote is not None:
         return remote
+    if kind in {"preToolUse", "postToolUse"} and kind in _RESIDENT_ABSENT:
+        _request_resident_ensure(home)
     if kind == "sessionStart" and not contextual and _resident_started(payload, home):
         return {}
     if kind == "preToolUse":
@@ -871,6 +901,12 @@ def decide(
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     kind = argv[0] if argv else ""
+    if kind == "residentEnsure":
+        # The native PowerShell tool path found its selected resident absent.
+        runtime = Path(argv[1]) if len(argv) == 2 else None
+        if runtime is not None and runtime.is_absolute() and runtime.is_dir():
+            _request_resident_ensure_at(runtime)
+        return 0
     if kind == "preToolUseStrict":
         kind = "preToolUse"
         argv.append("--require-policy")
