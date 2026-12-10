@@ -154,6 +154,8 @@ class ReplayObserver:
             )(store, identities) if identities else None
         self._repository_cursor = 0
         self._repository_reconcile_cursor = 0
+        self._deferred_member_resume: dict[str, TargetKey] = {}
+        self._deferred_reconcile_resume: dict[str, TargetKey] = {}
         self._query_cursors: dict[str, int] = {}
         self._cycle = threading.Lock()
 
@@ -212,6 +214,7 @@ class ReplayObserver:
         def check() -> None:
             self.store.check_current(expires_at, checkpoint)
 
+        deferred_scopes: set[str] = set()
         prepared: dict[TargetKey, Document | None] = {}
         inventoried = False
         backpressured = False
@@ -257,7 +260,9 @@ class ReplayObserver:
             current = [target for target in waiting if (
                 target.account, target.repo
             ) == (binding.account, binding.repo)]
-            result = self._consume(current, on_read=capture, **authority)
+            result = self._consume(
+                current, on_read=capture, deferred_scopes=deferred_scopes, **authority,
+            )
             if result["status"] != "observed":
                 return result
             for name in totals:
@@ -302,12 +307,16 @@ class ReplayObserver:
         keys = sorted(key for key in repository_targets if key not in seen and key[:2] in qualified)
         if keys:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
-            members = [key for key in keys if key in current_keys]
-            reconcile = [key for key in keys if key not in current_keys]
-            member_start = self._repository_cursor % len(members) if members else 0
-            reconcile_start = self._repository_reconcile_cursor % len(reconcile) if reconcile else 0
-            members = (members[member_start:] + members[:member_start])[:_MAX_REPOSITORY_READS]
-            reconcile = (reconcile[reconcile_start:] + reconcile[:reconcile_start])[:_MAX_READS]
+            all_members = [key for key in keys if key in current_keys]
+            all_reconcile = [key for key in keys if key not in current_keys]
+            members, rotated_members, member_start = self._select_window(
+                all_members, self._repository_cursor, _MAX_REPOSITORY_READS,
+                self._deferred_member_resume,
+            )
+            reconcile, rotated_reconcile, reconcile_start = self._select_window(
+                all_reconcile, self._repository_reconcile_cursor, _MAX_READS,
+                self._deferred_reconcile_resume,
+            )
             selected: list[TargetKey] = []
             width = max(1, _MAX_READS - 1)
             for offset in range(0, len(members), width):
@@ -317,27 +326,56 @@ class ReplayObserver:
                     selected.append(reconcile[index])
             selected.extend(reconcile[(len(members) + width - 1) // width:])
             selected = selected[:_MAX_REPOSITORY_READS]
+            selected_set = set(selected)
+            selected_members = [key for key in members if key in selected_set]
+            selected_reconcile = [key for key in reconcile if key in selected_set]
             member_keys = set(members)
             completed = [0, 0]
+            completed_keys: set[TargetKey] = set()
+            deferred_keys: set[TargetKey] = set()
 
             def progress(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
                 key = (target.account, target.repo, target.number)
+                completed_keys.add(key)
                 completed[0 if key in member_keys else 1] += 1
                 capture(target, snapshot)
 
             targets = [repository_targets[key] for key in selected]
+            result = {}
             try:
                 if any(binding.snapshot_batch is not None for binding in self.bindings.values()):
                     result = self._consume(
-                        targets, cache_keys=set(selected), member_keys=member_keys, on_read=progress, **authority,
+                        targets, cache_keys=selected_set, member_keys=member_keys,
+                        on_read=progress, deferred_scopes=deferred_scopes,
+                        deferred_keys=deferred_keys, **authority,
                     )
                 else:
-                    result = self._consume(targets, cache_keys=set(selected), on_read=progress, **authority)
+                    result = self._consume(
+                        targets, cache_keys=selected_set, on_read=progress,
+                        deferred_scopes=deferred_scopes, deferred_keys=deferred_keys,
+                        **authority,
+                    )
             finally:
-                if members:
-                    self._repository_cursor = member_start + max(1, completed[0])
-                if reconcile:
-                    self._repository_reconcile_cursor = reconcile_start + max(1, completed[1])
+                raw_deferred = result.get("deferred_keys") if isinstance(result, dict) else None
+                if isinstance(raw_deferred, (set, frozenset)):
+                    deferred_keys.update(raw_deferred)
+                if deferred_scopes:
+                    batch_deferred = {"batch:" + scope_id for scope_id in deferred_scopes}
+                    for key in selected:
+                        if key not in completed_keys and self._scope_id(key) in batch_deferred:
+                            deferred_keys.add(key)
+                if all_members:
+                    self._repository_cursor = self._advance_window(
+                        all_members, rotated_members, selected_members, member_start,
+                        completed_keys, deferred_keys, completed[0],
+                        self._deferred_member_resume,
+                    )
+                if all_reconcile:
+                    self._repository_reconcile_cursor = self._advance_window(
+                        all_reconcile, rotated_reconcile, selected_reconcile, reconcile_start,
+                        completed_keys, deferred_keys, completed[1],
+                        self._deferred_reconcile_resume,
+                    )
             if result["status"] != "observed":
                 return result
             for name in totals:
@@ -405,18 +443,104 @@ class ReplayObserver:
             totals["observed"] += result["observed"]
         return {"status": "observed", **totals}
 
+    def _scope_id(self, key: TargetKey) -> str:
+        binding = self.bindings.get(key[:2])
+        if (
+            binding is not None and binding.snapshot_batch is not None
+            and binding.repository_identity is not None
+            and binding.repository_identity.provider == "github"
+        ):
+            from .snapshot_batch_state import scope
+            return "batch:" + scope(binding.repository_identity)
+        return f"binding:{key[0]}\0{key[1]}"
+
+    def _select_window(
+        self, all_keys: list[TargetKey], cursor: int, limit: int,
+        resume: dict[str, TargetKey],
+    ) -> tuple[list[TargetKey], list[TargetKey], int]:
+        if not all_keys:
+            return [], [], 0
+        start = cursor % len(all_keys)
+        rotated = all_keys[start:] + all_keys[:start]
+        for scope_key, target_key in list(resume.items()):
+            indices = [idx for idx, key in enumerate(rotated) if self._scope_id(key) == scope_key]
+            if not indices:
+                resume.pop(scope_key, None)
+                continue
+            scope_sorted = sorted(rotated[idx] for idx in indices)
+            offset = next((i for i, key in enumerate(scope_sorted) if key >= target_key), 0)
+            scope_rotated = scope_sorted[offset:] + scope_sorted[:offset]
+            for idx, key in zip(indices, scope_rotated):
+                rotated[idx] = key
+        return rotated[:limit], rotated, start
+
+    def _advance_window(
+        self, all_keys: list[TargetKey], rotated: list[TargetKey], window: list[TargetKey],
+        start: int, completed_keys: set[TargetKey], deferred_keys: set[TargetKey],
+        completed_count: int, resume: dict[str, TargetKey],
+    ) -> int:
+        by_scope: dict[str, list[TargetKey]] = {}
+        for key in window:
+            by_scope.setdefault(self._scope_id(key), []).append(key)
+        window_deferred = [key for key in window if key in deferred_keys]
+        for scope_key, items in by_scope.items():
+            first_deferred = next(
+                (key for key in items if key in deferred_keys and key not in completed_keys), None,
+            )
+            first_unfinished = next((key for key in items if key not in completed_keys), None)
+            if first_deferred is not None:
+                resume[scope_key] = first_deferred
+            elif scope_key in resume:
+                if first_unfinished is not None:
+                    resume[scope_key] = first_unfinished
+                else:
+                    all_scope = sorted(key for key in all_keys if self._scope_id(key) == scope_key)
+                    if not all_scope or items[-1] == all_scope[-1]:
+                        resume.pop(scope_key, None)
+                    else:
+                        idx = all_scope.index(items[-1])
+                        resume[scope_key] = all_scope[(idx + 1) % len(all_scope)]
+        if not window_deferred:
+            return start + max(1, completed_count)
+        deferred_scope_ids = {self._scope_id(key) for key in window_deferred}
+        prefix = 0
+        for key in window:
+            if key in completed_keys:
+                prefix += 1
+            else:
+                break
+        if any(self._scope_id(key) not in deferred_scope_ids for key in all_keys):
+            for offset in [*range(prefix, len(rotated)), *range(0, prefix)]:
+                if self._scope_id(rotated[offset]) not in deferred_scope_ids:
+                    return start + int(offset)
+        return start + prefix
+
     def _consume(
         self, targets: Iterable[ObservationTarget], *, expires_at: int, checkpoint: Checkpoint | None,
         cache_keys: Collection[TargetKey] = frozenset(),
         on_read: Callable[[ObservationTarget, PRSnapshot | None], None] | None = None,
         member_keys: Collection[TargetKey] = frozenset(),
+        deferred_scopes: set[str] | None = None,
+        deferred_keys: set[TargetKey] | None = None,
     ) -> Document:
         authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
         if self.store.github_snapshot_batches:
             from .snapshot_batch_observer import consume
             if member_keys and any(binding.snapshot_batch is not None for binding in self.bindings.values()):
+                if deferred_scopes is not None or deferred_keys is not None:
+                    return consume(
+                        self, targets, cache_keys=cache_keys, member_keys=member_keys,
+                        on_read=on_read, deferred_scopes=deferred_scopes,
+                        deferred_keys=deferred_keys, **authority,
+                    )
                 return consume(
-                    self, targets, cache_keys=cache_keys, member_keys=member_keys, on_read=on_read, **authority,
+                    self, targets, cache_keys=cache_keys, member_keys=member_keys,
+                    on_read=on_read, **authority,
+                )
+            if deferred_scopes is not None or deferred_keys is not None:
+                return consume(
+                    self, targets, cache_keys=cache_keys, on_read=on_read,
+                    deferred_scopes=deferred_scopes, deferred_keys=deferred_keys, **authority,
                 )
             return consume(self, targets, cache_keys=cache_keys, on_read=on_read, **authority)
         targets = iter(targets)
