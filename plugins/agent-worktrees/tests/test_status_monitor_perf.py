@@ -279,6 +279,12 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
     wt_b_git.mkdir(parents=True)
     (wt_a_git / "commondir").write_text("../..\n", encoding="utf-8")
     (wt_b_git / "commondir").write_text("../..\n", encoding="utf-8")
+    (common / "config").write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+    remote_ref = common / "refs" / "remotes" / "origin" / "dev"
+    remote_ref.parent.mkdir(parents=True, exist_ok=True)
+    commit_a = "a" * 40
+    commit_b = "b" * 40
+    remote_ref.write_text(f"{commit_a}\n", encoding="utf-8")
     wt_a = tmp_path / "wt-a"
     wt_b = tmp_path / "wt-b"
     wt_a.mkdir()
@@ -292,13 +298,18 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
     fetch_args: list[tuple[str, ...]] = []
     mode = "timeout"
 
-    def fake_git(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def fake_git(*args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
         if args and args[0] == "fetch":
             fetch_args.append(args)
             if mode == "timeout":
                 err = subprocess.TimeoutExpired(["git", *args], 9.8)
                 setattr(err, "observation_started", True)
                 raise err
+            cwd = kwargs.get("cwd")
+            if cwd is not None and Path(str(cwd)) == wt_b and (wt_b_git / "config.worktree").exists():
+                remote_ref.write_text(f"{commit_b}\n", encoding="utf-8")
+            else:
+                remote_ref.write_text(f"{commit_a}\n", encoding="utf-8")
             return subprocess.CompletedProcess(["git", *args], 0, "", "")
         if args and args[0] == "rev-list":
             return subprocess.CompletedProcess(["git", *args], 0, "0\t0\n", "")
@@ -370,6 +381,40 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
             )
             assert not res_next.fetch_failed and len(fetch_args) == 4
 
+        # 3b. Opt-in cross-tick reuse window satisfies sibling fetches across staggered
+        # sweep scopes until expiry, while explicit force=True (outside the scope) still fetches.
+        import time as _time
+        git_classification_memo.clear()
+        clock = [1000.0]
+        monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_r1 = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_r1.fetch_failed and len(fetch_args) == 5
+        clock[0] += 30.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_r2 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_r2.fetch_failed and len(fetch_args) == 5
+        # Outside fetch_backoff_scope (force=True path), a real fetch still runs.
+        res_forced = go.classify_worktree(
+            str(wt_b), "worktree/x", fetch=True, remote="origin",
+            default_branch="dev", active_paths=set(),
+        )
+        assert not res_forced.fetch_failed and len(fetch_args) == 6
+        # Past reuse_seconds, a subsequent scope fetches again.
+        clock[0] += 61.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_r3 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_r3.fetch_failed and len(fetch_args) == 7
+
         # 4. A sibling worktree with per-worktree config.worktree retains checkout-specific
         # fetch scope so custom remote.origin.url overrides are never conflated with siblings.
         (wt_b_git / "config.worktree").write_text("[remote \"origin\"]\n\turl = https://example.invalid/custom.git\n", encoding="utf-8")
@@ -386,7 +431,70 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
                 default_branch="dev", active_paths=set(),
             )
             assert not res_a2.fetch_failed and not res_b2.fetch_failed
-            assert len(fetch_args) == 6
+            assert len(fetch_args) == 9
+
+        # 5. A -> B -> A regression with different upstream commits: B's custom-remote
+        # fetch overwrites shared refs/remotes/origin/dev, so A's next scope within
+        # reuse_seconds must NOT reuse A's earlier fetch and must re-fetch commit_a.
+        git_classification_memo.clear()
+        clock[0] = 2000.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_a3 = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_a3.fetch_failed and len(fetch_args) == 10
+            assert remote_ref.read_text(encoding="utf-8").strip() == commit_a
+        clock[0] += 10.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_b3 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_b3.fetch_failed and len(fetch_args) == 11
+            assert remote_ref.read_text(encoding="utf-8").strip() == commit_b
+        clock[0] += 10.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_a4 = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_a4.fetch_failed and len(fetch_args) == 12
+            assert remote_ref.read_text(encoding="utf-8").strip() == commit_a
+
+        # External change to the shared remote ref also invalidates reuse.
+        remote_ref.write_text(f"{commit_b}\n", encoding="utf-8")
+        clock[0] += 10.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_a5 = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_a5.fetch_failed and len(fetch_args) == 13
+            assert remote_ref.read_text(encoding="utf-8").strip() == commit_a
+
+        # 6. Included Git config files disable cross-tick reuse so changing only
+        # an included remote file never reuses a stale successful fetch.
+        included = wt_b_git / "remote.conf"
+        included.write_text("[remote \"origin\"]\n\turl = https://example.invalid/one.git\n", encoding="utf-8")
+        (wt_b_git / "config.worktree").write_text(f"[include]\n\tpath = {included}\n", encoding="utf-8")
+        git_classification_memo.clear()
+        clock[0] = 3000.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_inc1 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_inc1.fetch_failed and len(fetch_args) == 14
+        # Change only the included file (config.worktree and remote_ref unchanged).
+        included.write_text("[remote \"origin\"]\n\turl = https://example.invalid/two.git\n", encoding="utf-8")
+        clock[0] += 10.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_inc2 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_inc2.fetch_failed and len(fetch_args) == 15
     finally:
         git_classification_memo.clear()
 

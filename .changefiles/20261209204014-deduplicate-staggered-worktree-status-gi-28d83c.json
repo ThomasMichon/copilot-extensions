@@ -1,0 +1,9 @@
+{
+  "comment": "Deduplicate staggered worktree-status git fetches across ticks and cache settled empty lock directories during orphan scans",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

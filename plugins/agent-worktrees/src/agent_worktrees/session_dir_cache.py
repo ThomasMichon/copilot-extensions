@@ -20,6 +20,7 @@ _PLACEHOLDER = ("", "|-", "|", ">-", ">", "null", "Untitled")
 # Bounded LRU cap and racy-mtime guard (1 s) so rapidly overwritten files never
 # serve stale entries on coarse-mtime filesystems.
 MAX_ENTRIES = 8192
+MAX_EMPTY_LOCK_DIRS = 16384
 _RACY_WINDOW_NS = 1_000_000_000
 
 _FileId = tuple[int, int, int, int, int]
@@ -60,6 +61,7 @@ _workspace_cache: collections.OrderedDict[str, tuple[_FileId, WorkspaceMetadata]
 _messages_cache: collections.OrderedDict[
     str, tuple[tuple[_FileId | None, _FileId | None, _FileId | None], tuple[int, str | None]]
 ] = collections.OrderedDict()
+_empty_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
 
 
 def clear() -> None:
@@ -67,6 +69,7 @@ def clear() -> None:
     with _lock:
         _workspace_cache.clear()
         _messages_cache.clear()
+        _empty_lock_dirs.clear()
 
 
 def _file_id(st: os.stat_result | None) -> _FileId | None:
@@ -301,6 +304,45 @@ def read_messages_cached(
         with _lock:
             _messages_cache.pop(cache_key, None)
     return result
+
+
+def read_lock_pids_cached(
+    entry: Path,
+    loader: Callable[[Path], tuple[list[int], bool]],
+) -> list[int]:
+    """Read lock PIDs via ``loader``, caching settled directories with no locks.
+
+    Uses ``os.stat(entry)`` directly (never parent ``DirEntry.stat()``), because
+    NTFS updates the directory's own ``$STANDARD_INFORMATION`` timestamp on child
+    file create/unlink while leaving the parent's cached ``WIN32_FIND_DATA`` entry
+    unchanged. Directories that hold any lock file or fail to scan are never cached.
+    """
+    cache_key = os.path.normcase(str(entry))
+    st = _stat_or_none(entry)
+    if st is None:
+        with _lock:
+            _empty_lock_dirs.pop(cache_key, None)
+        return []
+    identity = _file_id(st)
+    assert identity is not None
+    if _is_settled(st, time.time_ns()):
+        with _lock:
+            if _empty_lock_dirs.get(cache_key) == identity:
+                _empty_lock_dirs.move_to_end(cache_key)
+                return []
+    pids, ok = loader(entry)
+    after = _stat_or_none(entry)
+    after_id = _file_id(after)
+    if ok and not pids and after_id == identity and _is_settled(after, time.time_ns()):
+        with _lock:
+            _empty_lock_dirs[cache_key] = identity
+            _empty_lock_dirs.move_to_end(cache_key)
+            while len(_empty_lock_dirs) > MAX_EMPTY_LOCK_DIRS:
+                _empty_lock_dirs.popitem(last=False)
+    else:
+        with _lock:
+            _empty_lock_dirs.pop(cache_key, None)
+    return pids
 
 
 # Bounded tail window (bytes) for coarse rest inference from events.jsonl.
