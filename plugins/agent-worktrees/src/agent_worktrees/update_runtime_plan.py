@@ -364,7 +364,10 @@ def plan_registered(
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
-    if reconcile.install_footprint() == "new" and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None:
+    if (
+        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
         return dataclasses.replace(
             step, status="SKIPPED (application footprint; run worktree-manager update)",
         )
@@ -474,7 +477,10 @@ def plan_module(
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
-    if reconcile.install_footprint() == "new" and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None:
+    if (
+        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
         return dataclasses.replace(
             step, status="SKIPPED (application footprint; run worktree-manager update)",
         )
@@ -628,7 +634,10 @@ def plan_engine(
         raise ValueError("Unsupported native engine installation action")
     if source is not None and source.application is not None:
         return _application_step(step, force=force or action == "repair")
-    if reconcile.install_footprint() == "new" and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None:
+    if (
+        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
         return dataclasses.replace(
             step, status="SKIPPED (application footprint; run worktree-manager update)",
         )
