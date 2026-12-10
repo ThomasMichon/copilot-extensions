@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_codespaces.model_launch import build_model_flags, model_copilot_args, resolve_model_config
+from agent_codespaces.model_launch import build_model_flags
+from venue_copilot.models import model_copilot_args, resolve_model_config
 
 
 def _settings(home: Path, text: str) -> None:

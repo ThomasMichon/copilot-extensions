@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from agent_bridge import preference_attestation as a
-from agent_bridge import session_preferences as p
-from agent_bridge.session_host import protocol
+from agent_remote_driver import preference_attestation as a
+from agent_remote_driver import session_preferences as p
+from agent_remote_driver.session_host import protocol
 
 ROOT = Path(__file__).parents[1] / "contract" / "fixtures" / "session-host" / "current"
 
