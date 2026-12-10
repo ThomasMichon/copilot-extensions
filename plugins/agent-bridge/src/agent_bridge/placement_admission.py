@@ -258,12 +258,24 @@ def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
     return known
 
 
+def _iter_anchor_configs(resolver: Any) -> list[Any]:
+    """Yield local AgentConfig entries from both ``resolver.agents`` and ``resolver.inventory_sources``."""
+    if resolver is None:
+        return []
+    out: list[Any] = []
+    for attr in ("agents", "inventory_sources"):
+        mapping = getattr(resolver, attr, None)
+        if isinstance(mapping, dict):
+            out.extend(mapping.values())
+    return out
+
+
 def _find_anchor_by_repo(resolver: Any, repo_name: str) -> tuple[Any | None, str | None]:
-    agents = getattr(resolver, "agents", None) if resolver is not None else None
-    if not isinstance(agents, dict):
+    configs = _iter_anchor_configs(resolver)
+    if not configs:
         return None, None
     want = _normalize_repo_basename(repo_name)
-    for cfg in agents.values():
+    for cfg in configs:
         if getattr(cfg, "type", "local") != "local":
             continue
         names = {getattr(cfg, "name", None), getattr(cfg, "project", None)}
@@ -276,18 +288,19 @@ def _find_anchor_agent(
     resolver: Any, agent_name: str | None, target: SpawnTarget,
 ) -> tuple[Any | None, str | None]:
     """Return ``(agent_config, repo_name)`` if ``target`` points to a registered anchor root."""
-    agents = getattr(resolver, "agents", None) if resolver is not None else None
-    if not isinstance(agents, dict):
+    configs = _iter_anchor_configs(resolver)
+    if not configs:
         return None, None
+    agents = getattr(resolver, "agents", None)
     target_norm = norm_path(target.cwd)
-    if agent_name and agent_name in agents:
+    if agent_name and isinstance(agents, dict) and agent_name in agents:
         cfg = agents[agent_name]
         if getattr(cfg, "type", "local") == "local":
             cfg_norm = norm_path(getattr(cfg, "cwd", None))
             if cfg_norm and target_norm and cfg_norm == target_norm:
                 return cfg, getattr(cfg, "project", None) or getattr(cfg, "name", None) or agent_name
     if target_norm:
-        for cfg in agents.values():
+        for cfg in configs:
             if getattr(cfg, "type", "local") != "local":
                 continue
             if norm_path(getattr(cfg, "cwd", None)) == target_norm:
@@ -355,6 +368,141 @@ def _anchor_session_ids(
     return managed, live
 
 
+def _anchor_historical_session_ids(
+    conn: sqlite3.Connection,
+    *,
+    anchor_keys: frozenset[str],
+    anchor_key: str | None,
+    exclude: set[str],
+) -> list[str]:
+    """Return all local anchor session IDs (including superseded/historical) for custody checks."""
+    matched: list[str] = []
+    for row in conn.execute(
+        "SELECT id, target_dir, "
+        "CASE WHEN json_valid(config_json) = 1 "
+        "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
+        "json_extract(target_json, '$.worktree_id') AS wid "
+        "FROM sessions WHERE target_type = 'local'",
+    ).fetchall():
+        sid = row["id"]
+        if sid in exclude:
+            continue
+        row_dirs = {
+            d for d in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"]))
+            if d is not None
+        }
+        if (anchor_key and row["wid"] == anchor_key) or bool(row_dirs & anchor_keys):
+            matched.append(sid)
+    return matched
+
+
+def restore_placement_ownership_for_resume(
+    manager: SessionManager,
+    session: Any,
+    *,
+    now: float | None = None,
+) -> None:
+    """Atomically verify no competing CLI occupies a local placement and restore its reservation."""
+    ts = time.time() if now is None else now
+    target = session.target
+    if getattr(target, "type", None) != "local":
+        manager.db.update_session_status(session.session_id, "starting", ts)
+        return
+    import json as _json
+
+    row = manager.db.get_session(session.session_id)
+    placement_dir: str | None = None
+    allow_additional = False
+    if row and row.get("config_json"):
+        try:
+            cfg_obj = _json.loads(row["config_json"])
+            if isinstance(cfg_obj, dict):
+                raw_dir = cfg_obj.get("placement_dir")
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    placement_dir = raw_dir
+                allow_additional = bool(cfg_obj.get("allow_additional_anchor"))
+        except ValueError:
+            pass
+    if placement_dir is None and getattr(target, "explicit_cwd", False):
+        placement_dir = target.cwd
+    worktree_id = getattr(target, "worktree_id", None)
+    canonical_dir = norm_path(placement_dir) if placement_dir else None
+    dir_keys = _dir_keys(placement_dir) if placement_dir else frozenset()
+    canon_dir_owner = (
+        dir_ownership_key(canonical_dir)
+        if canonical_dir and not allow_additional
+        else None
+    )
+    local_host = _manager_local_machine(manager)
+    exclude = {
+        sid for sid in (session.session_id, getattr(session, "acp_session_id", None))
+        if sid
+    }
+    with manager.db._runtime_transaction(write=True, membership=True) as conn:
+        if not allow_additional and (worktree_id or dir_keys):
+            for lrow in _live_session_rows(conn):
+                lrow_dict = dict(lrow)
+                if (
+                    lrow["session_id"] in exclude
+                    or not _is_local_live_row(lrow_dict, local_host)
+                    or not live_session_is_fresh(lrow_dict, ts, LIVE_SESSION_STALE_SECONDS)
+                ):
+                    continue
+                if worktree_id and lrow["worktree_id"] == worktree_id:
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Workspace {worktree_id} has a live session ({lrow['session_id']}); "
+                        "cannot resume while it is active",
+                        worktree_id=worktree_id,
+                        existing_session_id=lrow["session_id"],
+                    )
+                lrow_dirs = {
+                    d for d in (lexical_path_key(lrow["cwd"]), lexical_path_key(lrow["canonical_cwd"]))
+                    if d is not None
+                }
+                if dir_keys and bool(lrow_dirs & dir_keys):
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Directory {canonical_dir or placement_dir} has a live session "
+                        f"({lrow['session_id']}); cannot resume while it is active",
+                        worktree_id=lrow["worktree_id"] or worktree_id,
+                        existing_session_id=lrow["session_id"],
+                    )
+            for key in (worktree_id, canon_dir_owner):
+                if not key:
+                    continue
+                holder = conn.execute(
+                    "SELECT wo.session_id FROM worktree_ownership wo "
+                    "JOIN sessions s ON s.id = wo.session_id "
+                    "WHERE wo.worktree_id = ? AND s.status IN ('created', 'starting', 'running', 'idle')",
+                    (key,),
+                ).fetchone()
+                if holder is not None and holder["session_id"] not in exclude:
+                    raise PlacementAdmissionError(
+                        "placement_assigned",
+                        f"Placement {key} is currently active under session {holder['session_id']}",
+                        worktree_id=worktree_id,
+                        existing_session_id=holder["session_id"],
+                    )
+        conn.execute(
+            "UPDATE sessions SET status='starting', pid=NULL, updated_at=? WHERE id=?",
+            (ts, session.session_id),
+        )
+        if not allow_additional:
+            if worktree_id:
+                conn.execute(
+                    "INSERT OR REPLACE INTO worktree_ownership "
+                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (worktree_id, session.session_id, ts, ts),
+                )
+            if canon_dir_owner:
+                conn.execute(
+                    "INSERT OR REPLACE INTO worktree_ownership "
+                    "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (canon_dir_owner, session.session_id, ts, ts),
+                )
+
+
 def assert_placement_free_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -382,15 +530,13 @@ def assert_placement_free_in_tx(
     )
 
     if require_no_anchor_custody and eff_anchor_keys:
-        managed_anchor, _live_anchor = _anchor_session_ids(
+        historical_anchor = _anchor_historical_session_ids(
             conn,
             anchor_keys=eff_anchor_keys,
             anchor_key=worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None,
             exclude=exclude,
-            now=ts,
-            local_machine=local_host,
         )
-        for sid, _status in managed_anchor:
+        for sid in historical_anchor:
             pred = retained_recovery_predicate or "0"
             held = conn.execute(
                 "SELECT 1 FROM sessions WHERE id=? AND "

@@ -115,6 +115,8 @@ class _SessionsMixin:
             except ValueError:
                 cfg_obj = {}
             cfg_obj["placement_assigned"] = True
+            if allow_additional_anchor:
+                cfg_obj["allow_additional_anchor"] = True
             if canonical_owner_dir:
                 cfg_obj["placement_dir"] = canonical_owner_dir
             config_json = _json.dumps(cfg_obj)

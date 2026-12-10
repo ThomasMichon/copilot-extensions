@@ -437,10 +437,9 @@ class _SessionResumeMixin:
                     ENVIRONMENT_KEY: recovery_operation.environment(writer.request.worktree_writer),
                 })
 
+            from .placement_admission import restore_placement_ownership_for_resume
+            restore_placement_ownership_for_resume(self, session)
             publish(session, status=SessionStatus.STARTING)
-            self._db.update_session_status(
-                session_id, SessionStatus.STARTING.value, time.time()
-            )
 
             def on_acp_event(event_type: str, data: dict[str, Any]) -> None:
                 self._route_acp_event(session, event_type, data)

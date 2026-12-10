@@ -1661,6 +1661,148 @@ def test_canonical_cli_registration_blocks_realpath_directory_and_anchor_create(
     asyncio.run(exercise())
 
 
+def test_resume_restores_directory_reservation_and_blocks_cli_race(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Directory-only create -> stop -> resume restores canonical-dir ownership and rejects live CLI races."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-dir-resume"])
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)),
+    )
+    dir_a = tmp_path / "dir-resume-a"
+    dir_b = tmp_path / "dir-resume-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    manager = SessionManager(tmp_db)
+
+    async def exercise() -> None:
+        # Order A: create -> stop -> resume restores ownership -> CLI registration returns 'reserved'.
+        sess_a = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(dir_a), explicit_cwd=True),
+            agent_name=None,
+        )
+        await manager.stop_session(sess_a.session_id)
+        resumed = await manager.resume_session(sess_a.session_id, drain=False)
+        assert resumed.status == SessionStatus.IDLE
+        cli_a = tmp_db.register_live_session(
+            session_id="cli-race-after-resume",
+            machine=local_machine_key(),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(dir_a),
+            pid=9191,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_a == "reserved"
+
+        # Order B: create -> stop -> fresh CLI registers -> resume refuses with placement_assigned.
+        sess_b = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(dir_b), explicit_cwd=True),
+            agent_name=None,
+        )
+        await manager.stop_session(sess_b.session_id)
+        cli_b = tmp_db.register_live_session(
+            session_id="cli-before-resume",
+            machine=local_machine_key(),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(dir_b),
+            pid=9292,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_b == "live"
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.resume_session(sess_b.session_id, drain=False)
+        assert blocked.value.code == "placement_assigned"
+
+    asyncio.run(exercise())
+
+
+def test_inventory_only_root_with_no_exposed_agent_enforces_anchor_guard(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Registered inventory_sources roots enforce anchor break-glass even when resolver.agents is empty."""
+    from agent_bridge.agent_registry import AgentConfig
+
+    anchor_dir = tmp_path / "inventory-only-repo"
+    anchor_dir.mkdir()
+    inv_cfg = AgentConfig(
+        name="inventory:hidden-repo",
+        project="hidden-repo",
+        cwd=str(anchor_dir),
+        worktree_discovery=True,
+        supports_worktrees=True,
+    )
+    resolver = SimpleNamespace(agents={}, inventory_sources={"inventory:hidden-repo": inv_cfg})
+    manager = SessionManager(tmp_db)
+    target = SpawnTarget(type="local", cwd=str(anchor_dir), explicit_cwd=True)
+
+    with pytest.raises(PlacementAdmissionError) as refused:
+        enforce_anchor_policy(
+            StartSessionRequest(target_dir=str(anchor_dir)),
+            target, resolver, manager,
+        )
+    assert refused.value.code == "anchor_direct_requires_break_glass"
+
+
+def test_superseded_anchor_predecessor_with_retained_custody_blocks_additional_anchor(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retained turn custody on a superseded anchor predecessor still blocks additional-anchor."""
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-anc-pred", "native-anc-succ"])
+    anchor_dir = tmp_path / "superseded-custody-anchor"
+    anchor_dir.mkdir()
+    manager = SessionManager(tmp_db)
+
+    async def exercise() -> None:
+        pred = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(anchor_dir), project="example", explicit_cwd=True),
+            agent_name="example",
+            placement_anchor_dir=norm_path(str(anchor_dir)),
+            allow_additional_anchor=False,
+        )
+        owner = RuntimeInstallation(
+            "installation-sup", "source-sup", str(tmp_db.db_path.parent), str(tmp_db.db_path.absolute()),
+        )
+        epoch = tmp_db.initialize_runtime_epoch(owner)
+        admission = tmp_db.enroll_runtime_producer(
+            owner, epoch.epoch, RuntimeProducer("frontend-sup", 303, "native-birth-sup"),
+        )
+        tmp_db.execute_write(
+            "INSERT INTO turns(session_id,turn_index,prompt,runtime_custody_json) VALUES (?,?,?,?)",
+            (pred.session_id, 0, "held-turn", admission.document()),
+        )
+        # Link succession so pred becomes superseded (successor_id IS NOT NULL).
+        succ = await manager.start_session(
+            SpawnTarget(type="local", cwd=str(anchor_dir), project="example", explicit_cwd=True),
+            agent_name="example",
+            placement_anchor_dir=norm_path(str(anchor_dir)),
+            allow_additional_anchor=False,
+            replace_session_id=pred.session_id,
+        )
+        tmp_db.link_succession(pred.session_id, succ.session_id, time.time())
+        pred.successor_id = succ.session_id
+
+        # Additional-anchor at the same anchor must still inspect historical/superseded custody and refuse!
+        with pytest.raises(PlacementAdmissionError) as custody_blocked:
+            await manager.start_session(
+                SpawnTarget(type="local", cwd=str(anchor_dir), project="example", explicit_cwd=True),
+                agent_name="example",
+                placement_anchor_dir=norm_path(str(anchor_dir)),
+                allow_additional_anchor=True,
+            )
+        assert custody_blocked.value.code == "anchor_custody_held"
+        assert custody_blocked.value.extra.get("existing_session_id") == pred.session_id
+
+    asyncio.run(exercise())
+
+
+
 
 
 
