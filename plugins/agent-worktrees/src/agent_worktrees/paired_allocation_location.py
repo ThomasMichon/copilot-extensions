@@ -15,7 +15,9 @@ def _path(project: str, worktree_id: str) -> Path:
 
 
 def reserve(config, worktree_id: str, nonce: str, *, kind="session", no_pair=False, machine_identity=None, platform_name=None) -> None:
-    if kind != "session" or no_pair or os.environ.get("AGENT_WORKTREES_NO_PAIR"):
+    from .tracking import PAIRABLE_KINDS
+
+    if kind not in PAIRABLE_KINDS or no_pair or os.environ.get("AGENT_WORKTREES_NO_PAIR"):
         return
     root = state_root.resolve_state_root(config)
     if not root.requires_external or not root.bound:

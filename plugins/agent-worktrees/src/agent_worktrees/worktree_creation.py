@@ -679,14 +679,15 @@ def _create_worktree_core(
     # `_carve_paired_knowledge`'s own preflight/revalidation stay in place as defense in
     # depth for the narrower TOCTOU window between here and its own carve.
     #
-    # Pairing applies to every `kind == "session"` worktree regardless of `origin`
-    # (#catch-22 follow-up to #3207): a delegate/system-origin dispatch worker needs its
-    # own paired knowledge sibling exactly as much as an interactive operator does --
+    # Pairing applies to every agent-hosting kind (`session` and `bridge`,
+    # excluding daemon-owned `system`) regardless of `origin` (#catch-22
+    # follow-up to #3207): a delegate/bridge or dispatch worker needs its own
+    # paired knowledge sibling just as much as an interactive operator does --
     # reciprocal disposal (see `terminal_conclusion.conclude_disposable_worktree`) is what
     # lets a dispatch attempt's conclusion release both halves together, so origin is no
     # longer a reason to skip the carve. `no_pair` is the intentional, explicit per-call
     # opt-out for a registrar/pool with no bound knowledge repo to hand its workers.
-    if kind == "session" and not no_pair:
+    if kind in tracking.PAIRABLE_KINDS and not no_pair:
         with step("Validating paired worktree policy", worktree_id=worktree_id):
             core._paired_knowledge_allocation_preflight(config)
 
@@ -817,7 +818,7 @@ def _create_worktree_core(
                         "execution_origin": creation_replay.execution_origin(config),
                         "pairing": (
                             receiving_creation_recovery.pairing_facts(config)
-                            if kind == "session" and not no_pair else None
+                            if kind in tracking.PAIRABLE_KINDS and not no_pair else None
                         ),
                     }}
                 creation_intent({

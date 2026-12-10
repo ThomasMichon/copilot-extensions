@@ -64,3 +64,27 @@ def test_intentional_nonreceiving_no_pair_does_not_consult_receiving_journal(
         carve=lambda *a, **k: pytest.fail("intentional no-pair must not carve"),
         stamp=lambda *a, **k: pytest.fail("intentional no-pair must not stamp"),
     )
+
+
+def test_bridge_kind_carves_and_stamps_paired_knowledge_while_system_skips() -> None:
+    calls: list[str] = []
+    bridge_record = cast("WorktreeRecord", SimpleNamespace(
+        kind="bridge", worktree_id="bridge-wt", platform="linux", machine_identity=None,
+        worktree_path="/synthetic/bridge", receiving_allocation_present=False,
+    ))
+    assert complete_created_pair(
+        _NO_CONFIG, bridge_record, timestamp="20261026-123456", suffix="abcd", no_pair=False,
+        carve=lambda *a, **k: (calls.append("carve"), {"pair_id": "bridge-wt"})[1],
+        stamp=lambda *a, **k: (calls.append("stamp"), {"action": "composed"})[1],
+    )
+    assert calls == ["carve", "stamp"]
+
+    system_record = cast("WorktreeRecord", SimpleNamespace(
+        kind="system", worktree_id="sys-wt", platform="linux", machine_identity=None,
+        worktree_path="/synthetic/sys", receiving_allocation_present=False,
+    ))
+    assert complete_created_pair(
+        _NO_CONFIG, system_record, timestamp="20261026-123456", suffix="abcd", no_pair=False,
+        carve=lambda *a, **k: pytest.fail("system worktree must not carve a knowledge pair"),
+        stamp=lambda *a, **k: pytest.fail("system worktree must not stamp a knowledge pair"),
+    )

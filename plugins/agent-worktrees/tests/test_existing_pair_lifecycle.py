@@ -650,6 +650,44 @@ def test_joint_cleanup_admits_both_members_and_removes_together(
     assert paired_cleanup.completed_path(parent).is_file()
 
 
+def test_bridge_kind_harness_recovers_pair_and_reserves_location_while_system_refuses(
+    existing: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import paired_allocation_location, state_root
+
+    bridge_rec = tracking.load_record(existing.record.yaml_path)
+    bridge_rec.kind = "bridge"
+    bridge_rec.origin = "delegate"
+    tracking.save_record(bridge_rec)
+    existing.record = tracking.load_record(existing.record.yaml_path)
+
+    paired_allocation_location.reserve(
+        existing.configs["harness"],
+        existing.record.worktree_id,
+        existing.record.creation_nonce,
+        kind="bridge",
+    )
+    assert paired_allocation_location._path(
+        existing.configs["harness"].repo_name, existing.record.worktree_id,
+    ).exists()
+
+    code, dry = _recover(existing, apply=False)
+    assert code == 0 and dry["action"] == "allocate" and not dry["applied"], json.dumps(dry)
+
+    parent, child = _pair(existing)
+    assert parent.kind == "bridge"
+    assert child.pair_role == "knowledge"
+    pair = state_root.resolve_pair(existing.configs["harness"], cwd=parent.worktree_path)
+    assert pair.paired and pair.sibling is not None and pair.sibling.worktree_id == child.worktree_id
+
+    sys_rec = tracking.load_record(existing.record.yaml_path)
+    sys_rec.kind = "system"
+    tracking.save_record(sys_rec)
+    existing.record = tracking.load_record(existing.record.yaml_path)
+    code, err_report = _recover(existing, apply=False)
+    assert code == 1 and "active managed harness" in str(err_report["error"])
+
+
 def test_interrupted_joint_cleanup_preserves_records_and_can_retry(
     existing: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

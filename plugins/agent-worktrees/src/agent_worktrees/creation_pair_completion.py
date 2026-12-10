@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import codename_tracking, permissions
 from .launch_progress import step
+from .tracking import PAIRABLE_KINDS
 
 if TYPE_CHECKING:
     from . import config as cfg, tracking
@@ -23,7 +24,7 @@ def complete_created_pair(
         from .receiving_creation_recovery import requires_pair
 
         required_pair = requires_pair(record, config)
-    if record.kind != "session" or no_pair and not required_pair:
+    if record.kind not in PAIRABLE_KINDS or no_pair and not required_pair:
         return True
     composition_ready = True
     try:

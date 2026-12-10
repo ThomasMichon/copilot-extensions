@@ -78,7 +78,7 @@ def _validate(
     if (
         record.worktree_id != path.stem or record.repo != config.repo_name
         or record.platform != config.platform or record.platform != platform_detector()
-        or record.kind != "session"
+        or record.kind not in tracking.PAIRABLE_KINDS
         or record.status != "active"
         or getattr(config.default_repo, "knowledge_only", False)
     ):

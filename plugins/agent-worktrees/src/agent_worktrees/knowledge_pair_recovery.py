@@ -28,7 +28,7 @@ def _subject(config: cfg.Config, worktree_id: str) -> tuple[Path, tracking.Workt
     record = tracking.load_record(path)
     if (
         record.repo != config.repo_name or record.worktree_id != worktree_id
-        or record.kind != "session" or record.status != "active"
+        or record.kind not in tracking.PAIRABLE_KINDS or record.status != "active"
         or not record.checkout_managed
         or not identity._repair_namespace_matches(record, config)
     ):
