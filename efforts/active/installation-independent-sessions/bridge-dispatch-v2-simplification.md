@@ -38,7 +38,7 @@ All changes fit **strictly inside the existing app, slot, CLI, HTTP, and MCP mou
 3. **`agent-worktrees` (ground layer):**
    - Owns worktree/workspace allocation, durable claims, and removal safety.
 4. **`agent-dispatch` (delegation layer — keeps existing app/slot/CLI/HTTP/MCP mould):**
-   - Owns SQLite tasks (`(repo, dedup_key)` unique), local atomic claims/leases, event history, and card/steer inboxes.
+   - Owns SQLite tasks (active-work deduplication on `(repo, dedup_key)` kept distinct from request idempotency so recurring tasks can reuse a key after completion), local atomic claims/leases, event history, and card/steer inboxes.
    - Calls `agent-bridge` with the task's stable `dedup_key` and delegates workspace safety/cleanup to `agent-worktrees`, rather than duplicating session liveness probes or workspace custody.
 
 ## 3. Conceptual internal v2: `agent-bridge`
@@ -60,7 +60,7 @@ Lives inside `plugins/agent-bridge/src/agent_bridge/core_v2/` behind the existin
 
 Follows once `agent-bridge` exposes keyed idempotent session operations and registration-file rediscovery, staying inside `agent-dispatch`'s existing CLI/HTTP/MCP mould:
 
-- **Minimal SQLite core:** `tasks(id, repo, dedup_key, status, payload, result, target, owner, lease_until)` with unique `(repo, dedup_key)`, `task_events`, `task_inbox` (card/steer), and `task_attachments(task_id, bridge_session_id, worktree_id)`.
+- **Minimal SQLite core:** `tasks(id, repo, dedup_key, status, payload, result, target, owner, lease_until)` with active-work deduplication (releasing `dedup_key` after terminal/unverified completion for recurring tasks, separate from bounded request-idempotency records and compatible with retained histories that already contain reused keys), `task_events`, `task_inbox` (card/steer), and `task_attachments(task_id, bridge_session_id, worktree_id)`.
 - **Minimal coordinator + supervisor (~5–9k LOC core target):** local atomic SQLite claim/status transitions; supervisor polls eligible tasks, calls `agent-bridge` with the task's stable `dedup_key`, stores the returned bridge/worktree references, and reconciles via `agent-bridge` and `agent-worktrees`.
 - **Deletion candidates after cutover:** startup fencing (`supervisor_startup_fence`, `spawn_reservation_machine`), duplicate bridge settlement/receipts (`bridge_native_settlement`, `acquisition_receipts`), duplicate workspace relinquishment closeout, and forwarding-only micro-modules.
 
@@ -69,12 +69,15 @@ Follows once `agent-bridge` exposes keyed idempotent session operations and regi
 1. **V2-1 (`agent-bridge`):** Add `core_v2/operations.py` (`v2_operations` table + `OperationStore`) with focused unit tests for matching-key replay, concurrent duplicates, and payload-mismatch rejection.
 2. **V2-2 (`agent-bridge`):** Add `core_v2/transports.py` + `core_v2/reconciler.py` (single registration-file rediscovery and reconnect loop over Copilot Driver SessionHost/ACP across Local, Container, CodeSpace, and Mesh SSH).
 3. **V2-3 (`agent-bridge`):** Add `core_v2/actor.py` + `facade.py` behind the existing `SessionManager` seam, converging process-owned and SessionHost paths onto Copilot Driver SessionHost/ACP.
-4. **V2-4 (`agent-bridge`):** Live end-to-end verification (real SSH drop + registration-file rediscovery + reconnect + bridge restart), flip internal default, and delete legacy custody/fence/v1/process-owned modules and obsolete schema validators.
-5. **V2-5 (`agent-dispatch`):** Simplify coordinator/supervisor internals onto `agent-bridge`'s keyed idempotent API and `agent-worktrees` cleanup authority, then retire redundant dispatch fencing/custody modules.
+4. **V2-4 (`agent-bridge`):** Live end-to-end verification (real SSH drop + registration-file rediscovery + reconnect + bridge restart) and flip the internal launch default to `core_v2`, while keeping read/attach/stop/rollback handling for existing v1/process-owned sessions and durable records intact per `session-contract-survives-default-changes`.
+5. **V2-5 (`agent-bridge` retirement):** Only after the upgrade/rollback window closes and legacy-state migration/drain validation passes, delete the legacy custody, fence, far-side v1, and process-owned handlers and obsolete schema validators.
+6. **V2-6 (`agent-dispatch`):** Simplify coordinator/supervisor internals onto `agent-bridge`'s keyed idempotent API and `agent-worktrees` cleanup authority (preserving recurring-task key release and retained histories), then retire redundant dispatch fencing/custody modules.
 
 ## 6. Validation Plan
 
 - **Idempotency & duplicate tolerance:** focused unit tests proving duplicate and concurrent `create`/`ensure`, `submit`, and `stop` calls carrying the same `dedup_key` converge on one outcome, conflicting payloads for an existing key fail explicitly, and distinct concurrent prompts queue FIFO.
+- **Recurring-task key reuse & retained history migration (`agent-dispatch`):** automated tests confirming live-work deduplication stays distinct from request idempotency, completed/unverified tasks release `dedup_key` for recurring runs, and existing SQLite databases with historical reused keys migrate without rejecting rows.
 - **SSH drop & bridge restart survival (live + automated):** automated subprocess/transport tests plus a live integration run where a Copilot Driver SessionHost is launched on a remote target, the SSH connection is severed mid-session (and separately the bridge daemon is restarted), and `agent-bridge` rediscovers the running SessionHost from target registration files, reconnects with `last_acked`, and continues managing the session without duplicating or killing it.
+- **Legacy-session preservation & rollback (`agent-bridge`):** automated upgrade/rollback tests proving existing v1 and process-owned sessions and their durable records remain readable, stoppable, and recoverable across the default flip and supported rollback before any legacy handler is retired.
 - **Venue policy preservation:** automated tests confirming stopped CodeSpaces are not woken merely by passive reconciliation, and local kill paths retain PID-identity checks.
 - **Interface compatibility:** existing `agent-bridge` and `agent-dispatch` CLI/HTTP/MCP contract suites remain green throughout cutover without requiring any caller or skill to change app names, slots, or command invocations.
