@@ -102,13 +102,20 @@ def saw_turn_end(
     return False
 
 
-def last_turn_end_timestamp(raw_events: list[dict[str, Any]]) -> float | None:
-    """Return the latest finite timestamp on a non-subagent ``assistant.turn_end``."""
+def last_turn_end_timestamp(
+    raw_events: list[dict[str, Any]],
+    *,
+    already_seen: frozenset[str] = frozenset(),
+) -> float | None:
+    """Return the latest finite timestamp on a newly observed non-subagent ``assistant.turn_end``."""
     import math
 
     found: float | None = None
     for event in raw_events:
         if is_subagent_event(event) or event.get("type") != _TURN_END_TYPE:
+            continue
+        eid = event.get("id")
+        if isinstance(eid, str) and eid and eid in already_seen:
             continue
         ts = event.get("timestamp")
         if isinstance(ts, (int, float)) and math.isfinite(ts):
@@ -199,5 +206,10 @@ def apply_live_turn_state(
             session_id,
             turn_state=new_state,
             last_activity_at=now,
-            last_turn_completed_at=now if turn_ended else None,
+        )
+    if turn_ended:
+        event_ts = last_turn_end_timestamp(raw, already_seen=already_seen)
+        db.merge_last_turn_completed_at(
+            session_id,
+            last_turn_completed_at=event_ts if event_ts is not None else now,
         )

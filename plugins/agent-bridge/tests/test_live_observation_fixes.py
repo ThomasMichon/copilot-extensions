@@ -490,3 +490,29 @@ def test_same_process_session_id_rollover_preserves_last_turn_completed_at(
     row = tmp_db.get_live_session("sess-new")
     assert row is not None
     assert row["last_turn_completed_at"] == now - 5.0
+
+
+def test_live_turn_end_prefers_finite_event_timestamp_and_stays_monotonic(
+    tmp_db: Database,
+) -> None:
+    client, _store, bf = _client(tmp_db)
+    now = bf.started_at + 1.0
+    tmp_db.register_live_session(
+        "sess-evts", machine="m", cwd="/w", worktree_id="wt-evts",
+        repo="r", branch="b", pid=615, role=None, now=now,
+    )
+    delayed_ts = now - 120.0
+    r1 = client.post(
+        "/api/v1/live-sessions/sess-evts/events",
+        json={"events": [{"type": "assistant.turn_end", "id": "te-delay-1", "timestamp": delayed_ts, "data": {}}]},
+    )
+    assert r1.status_code == 200
+    assert client.get("/api/v1/live-sessions/sess-evts").json()["last_turn_completed_at"] == delayed_ts
+
+    # A later-arriving even older turn_end timestamp must never lower last_turn_completed_at.
+    r2 = client.post(
+        "/api/v1/live-sessions/sess-evts/events",
+        json={"events": [{"type": "assistant.turn_end", "id": "te-delay-2", "timestamp": delayed_ts - 60.0, "data": {}}]},
+    )
+    assert r2.status_code == 200
+    assert client.get("/api/v1/live-sessions/sess-evts").json()["last_turn_completed_at"] == delayed_ts
