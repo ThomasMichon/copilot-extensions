@@ -28,9 +28,9 @@ credential workaround or silent switch to GitHub.
 ## Arbitrary-CWD claimant custody (`--claimant-dir`)
 
 Native `author-capabilities`, `create`, `update`, `push`, `ready`, `nudge`,
-`resolve-thread`, `reopen-thread`, and `merge` accept
-`--claimant-dir <abs-path>`. `author-capabilities` advertises this frontend
-support via `frontend.claimant-dir: true`.
+`resolve-thread`, `reopen-thread`, `merge`, `complete`, `cancel-creation`, and
+`associations` accept `--claimant-dir <abs-path>`. `author-capabilities`
+advertises this frontend support via `frontend.claimant-dir: true`.
 
 Before any capability probe or Worktrees dispatch, the frontend validates that
 `--claimant-dir` is an absolute path to an existing directory without control
@@ -44,10 +44,6 @@ strips inherited `GIT_*` repository selector environment variables (`GIT_DIR`,
 Worktrees runtime inside `cwd=<claimant-dir>` so Worktrees resolves claimant
 custody and project policy strictly from that directory. Passing a non-worktree
 directory still refuses inside Worktrees with no CWD fallback.
-
-Local source reconciliation (`complete`) and unpublished-creation cancellation
-(`cancel-creation`) remain CWD-bound per their contracts and reject
-`--claimant-dir`.
 
 ## GitHub and Gitea title and description updates
 
