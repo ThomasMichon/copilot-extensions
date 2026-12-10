@@ -911,3 +911,75 @@ def test_retry_during_preflight_outage_preserves_consumed_uncertainty_and_confli
     assert gt_actor_conflict["ok"] is False
     assert gt_actor_conflict["reason"] == "operation-conflict"
     assert gt_actor_conflict["actions"]["comment"]["status"] == "not-attempted"
+
+
+def test_credential_loss_during_replay_preserves_ledger_state_and_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh_backend = _GitHubBackend()
+    gh_prov = github_mod.GitHubProvider()
+    gt_backend = _GiteaBackend()
+    gt_prov = gitea_mod.GiteaProvider()
+
+    # Record both a confirmed Gitea comment and an unknown GitHub comment.
+    gt_ok = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="cred-gt-1", body="Saved Gitea",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_backend.curl,
+    )
+    assert gt_ok["ok"] is True
+
+    gh_backend.drop_write_response = True
+    gh_unk = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="cred-gh-1", body="Uncertain GitHub",
+        token="tok", state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert gh_unk["actions"]["comment"]["status"] == "unknown"
+
+    # Replay via top-level pr_author_feedback when account_token_for_slug fails or returns None.
+    def _cred_boom(_repo: str, _prcfg: Any) -> str | None:
+        raise RuntimeError("vault unreachable")
+
+    monkeypatch.setattr(providers, "account_token_for_slug", _cred_boom)
+
+    gt_cfg = _make_config("gitea", GITEA_REPO, api_base="https://gitea.local")
+    gt_replay = pr_author_feedback.post_comment(
+        gt_cfg, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="cred-gt-1", body="Saved Gitea",
+        state_dir=tmp_path,
+    )
+    assert gt_replay["ok"] is True
+    assert gt_replay["reconciled"] is True
+    assert gt_replay["receipt"]["id"] == 500
+    assert "vault unreachable" in gt_replay["reconciliation_error"]
+
+    gt_conflict = pr_author_feedback.post_comment(
+        gt_cfg, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="cred-gt-1", body="Different Gitea",
+        state_dir=tmp_path,
+    )
+    assert gt_conflict["reason"] == "operation-conflict"
+    assert gt_conflict["actions"]["comment"]["status"] == "not-attempted"
+
+    gh_cfg = _make_config("github", GH_REPO)
+    gh_replay = pr_author_feedback.post_comment(
+        gh_cfg, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="cred-gh-1", body="Uncertain GitHub",
+        state_dir=tmp_path,
+    )
+    assert gh_replay["ok"] is False
+    assert gh_replay["reconciled"] is True
+    assert gh_replay["actions"]["comment"]["status"] == "unknown"
+    assert "vault unreachable" in gh_replay["reconciliation_error"]
+
+    # Fresh unconsumed operation with missing credentials still refuses preflight.
+    gt_fresh = pr_author_feedback.post_comment(
+        gt_cfg, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="cred-gt-fresh", body="Never sent",
+        state_dir=tmp_path,
+    )
+    assert gt_fresh["ok"] is False
+    assert gt_fresh["reason"] == "preflight-refused"
+    assert gt_fresh["actions"]["comment"]["status"] == "not-attempted"

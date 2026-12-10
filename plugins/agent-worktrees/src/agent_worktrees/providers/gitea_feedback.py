@@ -97,6 +97,7 @@ class _GiteaFeedbackExecutor:
         event: str = "",
         api_base: str = "",
         token: str | None = None,
+        token_error: str = "",
         state_dir: Path | None = None,
         curl_runner: CurlRunner | None = None,
     ) -> None:
@@ -111,9 +112,10 @@ class _GiteaFeedbackExecutor:
         self.api_base = provider.authority_endpoint(api_base)
         if not self.api_base:
             raise RemediationError("Gitea provider needs 'pr.api_base' for candidate-fenced feedback")
-        if not token:
-            raise RemediationError("Gitea provider needs a token for candidate-fenced feedback")
-        self.token = token
+        self.token = token or ""
+        self.token_error = token_error or (
+            "" if self.token else "Gitea provider needs a token for candidate-fenced feedback"
+        )
         self.state_dir = state_dir
         self.curl_runner = curl_runner
         self.actor: str | None = None
@@ -376,6 +378,8 @@ class _GiteaFeedbackExecutor:
         with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
             prior = deepcopy(ledger.records.get(key))
         if prior is not None:
+            if self.token_error:
+                return self._consumed_outage(prior, caller_hash, RemediationError(self.token_error))
             try:
                 actor = self._read_actor()
                 self.actor = actor
@@ -392,6 +396,8 @@ class _GiteaFeedbackExecutor:
             ])
             return self._consumed(ledger_target, key, prior, request_hash)
 
+        if self.token_error:
+            raise RemediationError(self.token_error)
         actor = self._read_actor()
         self.actor = actor
         repo_id, pr_state, merged, head_sha = self._read_pull()
@@ -499,6 +505,7 @@ def _execute(
     event: str = "",
     api_base: str = "",
     token: str | None = None,
+    token_error: str = "",
     state_dir: Path | None = None,
     curl_runner: CurlRunner | None = None,
 ) -> dict[str, Any]:
@@ -508,7 +515,7 @@ def _execute(
             provider, repo, number,
             kind=kind, expected_head=expected_head, operation_id=operation_id,
             body=body, event=event, api_base=api_base, token=token,
-            state_dir=state_dir, curl_runner=curl_runner,
+            token_error=token_error, state_dir=state_dir, curl_runner=curl_runner,
         )
         return executor.run()
     except (
@@ -535,6 +542,7 @@ def post_comment(
     body: str,
     api_base: str = "",
     token: str | None = None,
+    token_error: str = "",
     state_dir: Path | None = None,
     curl_runner: CurlRunner | None = None,
 ) -> dict[str, Any]:
@@ -542,7 +550,8 @@ def post_comment(
     return _execute(
         provider, repo, number, kind="comment",
         expected_head=expected_head, operation_id=operation_id, body=body,
-        api_base=api_base, token=token, state_dir=state_dir, curl_runner=curl_runner,
+        api_base=api_base, token=token, token_error=token_error,
+        state_dir=state_dir, curl_runner=curl_runner,
     )
 
 
@@ -557,6 +566,7 @@ def submit_review(
     body: str = "",
     api_base: str = "",
     token: str | None = None,
+    token_error: str = "",
     state_dir: Path | None = None,
     curl_runner: CurlRunner | None = None,
 ) -> dict[str, Any]:
@@ -565,5 +575,6 @@ def submit_review(
         provider, repo, number, kind="review",
         expected_head=expected_head, operation_id=operation_id,
         event=event, body=body,
-        api_base=api_base, token=token, state_dir=state_dir, curl_runner=curl_runner,
+        api_base=api_base, token=token, token_error=token_error,
+        state_dir=state_dir, curl_runner=curl_runner,
     )

@@ -141,7 +141,12 @@ def post_comment(
             return result(provider=policy.provider, reason="invalid-input", error=str(exc))
 
     provider = providers.get_provider(policy.provider)
-    token = providers.account_token_for_slug(repo, policy)
+    token: str | None = None
+    token_error = ""
+    try:
+        token = providers.account_token_for_slug(repo, policy)
+    except Exception as exc:
+        token_error = str(exc)
     if policy.provider == "github":
         from .providers.github import GitHubProvider
         from .providers.github_feedback import post_comment as github_post_comment
@@ -152,7 +157,8 @@ def post_comment(
         return github_post_comment(
             provider, repo, number,
             expected_head=expected_head, operation_id=operation_id, body=body,
-            api_base=policy.api_base, token=token, state_dir=state_dir,
+            api_base=policy.api_base, token=token, token_error=token_error,
+            state_dir=state_dir,
         )
 
     from .providers.gitea import GiteaProvider
@@ -164,7 +170,8 @@ def post_comment(
     return gitea_post_comment(
         provider, repo, number,
         expected_head=expected_head, operation_id=operation_id, body=body,
-        api_base=policy.api_base, token=token, state_dir=state_dir,
+        api_base=policy.api_base, token=token, token_error=token_error,
+        state_dir=state_dir,
     )
 
 
@@ -216,7 +223,12 @@ def submit_review(
             return result(provider=policy.provider, reason="invalid-input", error=str(exc))
 
     provider = providers.get_provider(policy.provider)
-    token = providers.account_token_for_slug(repo, policy)
+    token: str | None = None
+    token_error = ""
+    try:
+        token = providers.account_token_for_slug(repo, policy)
+    except Exception as exc:
+        token_error = str(exc)
     if policy.provider == "github":
         from .providers.github import GitHubProvider
         from .providers.github_feedback import submit_review as github_submit_review
@@ -228,7 +240,8 @@ def submit_review(
             provider, repo, number,
             expected_head=expected_head, operation_id=operation_id,
             event=canonical, body=body,
-            api_base=policy.api_base, token=token, state_dir=state_dir,
+            api_base=policy.api_base, token=token, token_error=token_error,
+            state_dir=state_dir,
         )
 
     from .providers.gitea import GiteaProvider
@@ -241,5 +254,6 @@ def submit_review(
         provider, repo, number,
         expected_head=expected_head, operation_id=operation_id,
         event=canonical, body=body,
-        api_base=policy.api_base, token=token, state_dir=state_dir,
+        api_base=policy.api_base, token=token, token_error=token_error,
+        state_dir=state_dir,
     )

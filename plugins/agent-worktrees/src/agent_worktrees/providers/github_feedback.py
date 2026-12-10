@@ -143,6 +143,7 @@ class _GitHubFeedbackExecutor:
         event: str = "",
         api_base: str = "",
         token: str | None = None,
+        token_error: str = "",
         state_dir: Path | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
@@ -156,6 +157,7 @@ class _GitHubFeedbackExecutor:
         self.event = event
         self.host = normalize_github_host(provider, api_base)
         self.token = token
+        self.token_error = token_error
         self.state_dir = state_dir
         self.runner = runner
         self.actor: str | None = None
@@ -408,6 +410,8 @@ class _GitHubFeedbackExecutor:
         with Ledger(ledger_target, state_dir=self.state_dir).locked() as ledger:
             prior = deepcopy(ledger.records.get(key))
         if prior is not None:
+            if self.token_error:
+                return self._consumed_outage(prior, caller_hash, RemediationError(self.token_error))
             try:
                 actor = self._read_actor()
                 self.actor = actor
@@ -424,6 +428,8 @@ class _GitHubFeedbackExecutor:
             ])
             return self._consumed(ledger_target, key, prior, request_hash)
 
+        if self.token_error:
+            raise RemediationError(self.token_error)
         actor = self._read_actor()
         self.actor = actor
         repo_id, pr_state, merged, head_sha = self._read_pull()
@@ -531,6 +537,7 @@ def _execute(
     event: str = "",
     api_base: str = "",
     token: str | None = None,
+    token_error: str = "",
     state_dir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
@@ -540,7 +547,7 @@ def _execute(
             provider, repo, number,
             kind=kind, expected_head=expected_head, operation_id=operation_id,
             body=body, event=event, api_base=api_base, token=token,
-            state_dir=state_dir, runner=runner,
+            token_error=token_error, state_dir=state_dir, runner=runner,
         )
         return executor.run()
     except (
@@ -567,6 +574,7 @@ def post_comment(
     body: str,
     api_base: str = "",
     token: str | None = None,
+    token_error: str = "",
     state_dir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
@@ -574,7 +582,8 @@ def post_comment(
     return _execute(
         provider, repo, number, kind="comment",
         expected_head=expected_head, operation_id=operation_id, body=body,
-        api_base=api_base, token=token, state_dir=state_dir, runner=runner,
+        api_base=api_base, token=token, token_error=token_error,
+        state_dir=state_dir, runner=runner,
     )
 
 
@@ -589,6 +598,7 @@ def submit_review(
     body: str = "",
     api_base: str = "",
     token: str | None = None,
+    token_error: str = "",
     state_dir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
@@ -597,5 +607,6 @@ def submit_review(
         provider, repo, number, kind="review",
         expected_head=expected_head, operation_id=operation_id,
         event=event, body=body,
-        api_base=api_base, token=token, state_dir=state_dir, runner=runner,
+        api_base=api_base, token=token, token_error=token_error,
+        state_dir=state_dir, runner=runner,
     )
