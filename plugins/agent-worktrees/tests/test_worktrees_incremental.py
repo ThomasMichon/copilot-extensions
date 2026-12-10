@@ -796,4 +796,173 @@ def test_wake_without_targets_or_refreshes_falls_back_to_full_publication(
     rt.invalidate_publication("demo")
     assert producer.publish_active_project(rt, allow_incremental=True) == 8
     assert len(calls["classified"]) == 8
+    assert rt.last_publish_was_incremental("demo") is False
+    rt.shutdown()
+
+
+def test_fallback_full_publication_resets_cadence_backstop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    recs = [_make_record(wt_root, track_dir, f"wt-{i:02d}") for i in range(8)]
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+
+    def _run_pub() -> int:
+        return cadence.publish_active(
+            lambda: producer.publish_active_project(
+                rt, allow_incremental=cadence.incremental_allowed("demo"),
+            ),
+            was_incremental=rt.last_publish_was_incremental,
+        )
+
+    assert cadence.select_projects({"demo"}, set(), {}, interval=30.0) == {"demo"}
+    assert _run_pub() == 8
+    assert rt.last_publish_was_incremental("demo") is False
+
+    # Targeted incremental publish at t=110 keeps full backstop anchored at t=100 (due at t=130).
+    clock[0] = 110.0
+    rt.note_changed(recs[2].worktree_path)
+    changed = rt.take_changed_projects(
+        lambda p: "demo" if p == recs[2].worktree_path else None,
+        deferred=cadence.deferred_projects(),
+    )
+    assert cadence.select_projects({"demo"}, changed, {}, interval=30.0) == {"demo"}
+    calls["classified"].clear()
+    assert _run_pub() == 8
+    assert calls["classified"] == ["wt-02"]
+    assert rt.last_publish_was_incremental("demo") is True
+    assert cadence.wait_seconds({"demo"}, interval=30.0) == pytest.approx(20.0)
+
+    # Untargeted change at t=120 falls back to a full publish and resets the full backstop to t=150.
+    clock[0] = 120.0
+    rt.note_changed(None)
+    changed = rt.take_changed_projects(lambda _p: None, deferred=cadence.deferred_projects())
+    assert cadence.select_projects({"demo"}, changed, {}, interval=30.0) == {"demo"}
+    calls["classified"].clear()
+    assert _run_pub() == 8
+    assert len(calls["classified"]) == 8
+    assert rt.last_publish_was_incremental("demo") is False
+    assert cadence.wait_seconds({"demo"}, interval=30.0) == pytest.approx(30.0)
+    clock[0] = 135.0
+    assert cadence.select_projects({"demo"}, set(), {}, interval=30.0) == set()
+    rt.shutdown()
+
+
+def test_mid_sweep_targeted_note_changed_stays_incremental_on_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    recs = [_make_record(wt_root, track_dir, f"wt-{i:02d}") for i in range(10)]
+    resolver = lambda p: "demo" if str(p).startswith(str(wt_root)) else None
+    rt.set_project_resolver(resolver)
+
+    # Initial full baseline.
+    assert producer.publish_active_project(rt, allow_incremental=False) == 10
+
+    # Mutate wt-01 and inject a mid-sweep targeted change to wt-05 during the publish.
+    recs[1].activity = "first edit"
+    tracking.save_record(recs[1], track_dir / "wt-01.yaml")
+    rt.note_changed(recs[1].worktree_path)
+    assert rt.take_changed_projects(resolver) == {"demo"}
+
+    injected = False
+
+    def _inject_mid_sweep(_project: str, _records: list[tracking.WorktreeRecord]) -> None:
+        nonlocal injected
+        if not injected:
+            injected = True
+            recs[5].activity = "concurrent edit"
+            tracking.save_record(recs[5], track_dir / "wt-05.yaml")
+            rt.note_changed(recs[5].worktree_path)
+
+    calls["classified"].clear()
+    assert producer.publish_active_project(
+        rt, allow_incremental=True, observe_records=_inject_mid_sweep,
+    ) == 10
+    assert calls["classified"] == ["wt-01"]
+
+    # Follow-up sweep must stay 1-of-N incremental for wt-05 (not fall back to all 10 records).
+    assert rt.take_changed_projects(resolver) == {"demo"}
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert calls["classified"] == ["wt-05"]
+    assert rt.last_publish_was_incremental("demo") is True
+    assert rt.store.read("demo", worktree_id="wt-05")["worktrees"][0]["activity"] == "concurrent edit"
+    rt.shutdown()
+
+
+def test_non_roster_wakes_during_throttle_cooldown_preserve_incremental_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    recs = [_make_record(wt_root, track_dir, f"wt-{i:02d}") for i in range(10)]
+    resolver = lambda p: "demo" if str(p).startswith(str(wt_root)) else None
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+
+    assert cadence.select_projects({"demo"}, set(), {}, interval=30.0) == {"demo"}
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(rt, allow_incremental=False),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+
+    # Targeted change arrives inside the 5s throttle window and is deferred.
+    clock[0] = 101.0
+    recs[4].activity = "deferred edit"
+    tracking.save_record(recs[4], track_dir / "wt-04.yaml")
+    rt.note_changed(recs[4].worktree_path)
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert cadence.select_projects({"demo"}, changed, {}, interval=30.0) == set()
+    assert "demo" in cadence.deferred_projects()
+
+    # Five unrelated non-roster wakes arrive inside the cooldown; targets must NOT expire.
+    for tick in (101.5, 102.0, 102.5, 103.0, 104.0):
+        clock[0] = tick
+        changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+        assert cadence.select_projects({"demo"}, changed, {}, interval=30.0) == set()
+
+    # Cooldown elapses at t=105.0 -> runs 1-of-N incremental for wt-04 (not full 10-row fallback).
+    clock[0] = 105.0
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert cadence.select_projects({"demo"}, changed, {}, interval=30.0) == {"demo"}
+    calls["classified"].clear()
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(
+            rt, allow_incremental=cadence.incremental_allowed("demo"),
+        ),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    assert calls["classified"] == ["wt-04"]
+    assert rt.last_publish_was_incremental("demo") is True
+    rt.shutdown()
+
+
+def test_handoff_wake_resolves_uniquely_to_incremental_and_falls_back_when_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    recs = [_make_record(wt_root, track_dir, f"wt-{i:02d}") for i in range(10)]
+    resolver = lambda p: "demo" if str(p).startswith(str(wt_root)) else None
+    rt.set_project_resolver(resolver)
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 10
+
+    # Known worktree_id in snapshot -> 1-of-N incremental publish.
+    recs[3].activity = "handoff pending"
+    tracking.save_record(recs[3], track_dir / "wt-03.yaml")
+    rt.note_handoff_wake("wt-03")
+    assert rt.take_changed_projects(resolver) == {"demo"}
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert calls["classified"] == ["wt-03"]
+    assert rt.last_publish_was_incremental("demo") is True
+
+    # Unknown worktree_id -> safe untargeted fallback publishes the project.
+    rt.note_handoff_wake("wt-never-seen")
+    assert rt.take_changed_projects(resolver) == {"demo"}
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert len(calls["classified"]) == 10
+    assert rt.last_publish_was_incremental("demo") is False
     rt.shutdown()

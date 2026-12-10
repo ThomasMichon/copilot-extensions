@@ -328,6 +328,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
                 if kind in ROSTER_MUTATIONS and targets != []:
                     worktrees_runtime.invalidate_targets(targets, fallback_cwd=core._hook_payload_cwd(payload))
+                elif kind == "handoffWake":
+                    worktrees_runtime.note_handoff_wake(payload.get("worktree_id"), worktree_path=payload.get("worktree_path"))
                 result = core._resident_hook_decision(
                     kind, payload, segment_cache=segment_cache, policy=hook_policy,
                     deadline=deadline, provisioning_start_event=provisioning_start_event,
@@ -876,7 +878,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     interval=interval,
                     picker_projects=roster_cadence.select_projects(
                         external_projects,
-                        worktrees_runtime.take_changed_projects(fast_project_resolver),
+                        worktrees_runtime.take_changed_projects(fast_project_resolver, deferred=roster_cadence.deferred_projects()),
                         worktrees_runtime.refreshes.pending_request_ids(),
                         interval=interval,
                     ),
@@ -895,7 +897,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
                         allow_incremental=roster_cadence.incremental_allowed(core.cfg.project_name()),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
-                    )),
+                    ), was_incremental=worktrees_runtime.last_publish_was_incremental),
                     roster_failure=worktrees_runtime.producer_failed,
                 )
                 fast_project_resolver.refresh_sessions()

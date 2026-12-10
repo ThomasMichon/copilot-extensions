@@ -5810,10 +5810,14 @@ def test_slow_roster_does_not_starve_real_pretool_admission(
                 worker.join(2)
                 assert not worker.is_alive(), "roster worker did not settle"
                 rows = owner.store.read("roster-project")["worktrees"]
-                assert [row["id"] for row in rows] == (["prior"] if invalidates else [])
+                assert [row["id"] for row in rows] == []
+                assert "roster-project" not in owner._publication_errors
+                followup = owner.take_changed_projects(lambda _p: None)
                 if invalidates:
-                    assert owner._refreshed["roster-project"] == refreshed
-                    assert "changed before publication" in owner._publication_errors["roster-project"]
+                    assert owner._refreshed["roster-project"] >= refreshed
+                    assert "roster-project" in followup
+                else:
+                    assert "roster-project" not in followup
 
     monkeypatch.setattr(hook_ipc, "HookIpcServer", Server)
     assert m.cmd_status_monitor(argparse.Namespace(interval=5)) == 0

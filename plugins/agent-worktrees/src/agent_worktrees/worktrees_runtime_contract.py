@@ -104,6 +104,78 @@ def owner_generation(db_path: Path) -> str | None:
     return generation
 
 
+def label_passive_freshness(
+    result: _Document,
+    refreshed_at: float | None,
+    *,
+    now: float,
+    bound: float,
+    label: bool = True,
+) -> None:
+    """Annotate passive freshness age and mark overdue demand-free reads stale."""
+    age = None if refreshed_at is None else max(0.0, now - refreshed_at)
+    result["projection"] = {
+        **result["projection"],
+        "freshness": {
+            "refreshed_age_s": None if age is None else round(age, 3),
+            "bound_s": bound,
+        },
+    }
+    if not label or "availability" in result:
+        return
+    if age is None:
+        reason = "current roster has not been refreshed by this resident"
+    elif age > bound:
+        reason = f"current roster refresh overdue ({age:.0f}s > {bound:.0f}s)"
+    else:
+        return
+    result["availability"] = {"status": "stale", "reason": reason}
+
+
+def untargeted_mid_sweep_changed(
+    epoch: tuple[Any, ...],
+    *,
+    project: str,
+    publication_epoch: int,
+    publication_writers: int,
+    project_writers: dict[str, int],
+    project_epochs: dict[str, int],
+    project_untargeted_epochs: dict[str, int],
+    dependency_epochs: dict[str, int] | None,
+) -> bool:
+    """True when an untargeted invalidation or active writer overlapped ``epoch``."""
+    if publication_writers or project_writers.get(project, 0):
+        return True
+    if publication_epoch != epoch[1]:
+        return True
+    if len(epoch) >= 3 and project_untargeted_epochs.get(project, 0) > epoch[2]:
+        return True
+    if dependency_epochs:
+        for dep, dep_ep in dependency_epochs.items():
+            if project_writers.get(dep, 0) or project_epochs.get(dep, 0) != dep_ep:
+                return True
+    return False
+
+
+def age_changed_pending(
+    changed_pending: dict[str, int],
+    projects: set[str],
+    *,
+    deferred: set[str],
+    retry_sweeps: int,
+) -> tuple[list[str], set[str]]:
+    """Advance retry counters for non-deferred pending projects and return ``(expired, pending)``."""
+    for project in projects:
+        changed_pending[project] = 0
+    expired = [p for p, s in changed_pending.items() if s >= retry_sweeps and p not in deferred]
+    for project in expired:
+        del changed_pending[project]
+    for project in changed_pending:
+        if project not in deferred:
+            changed_pending[project] += 1
+    return expired, set(changed_pending)
+
+
 def native_write_project(
     payload: _Document,
     project_resolver: Callable[[str], str | None] | None,

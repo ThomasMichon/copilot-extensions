@@ -219,6 +219,14 @@ class IncrementalPublicationState:
         with self._lock:
             return self._snapshots.get(project)
 
+    def unique_worktree_path(self, worktree_id: str) -> str | None:
+        with self._lock:
+            matches = {
+                str(head["workspace"]) for snap in self._snapshots.values()
+                if (head := snap.record_heads.get(worktree_id)) and head.get("workspace")
+            }
+        return next(iter(matches)) if len(matches) == 1 else None
+
     def put(self, project: str, snapshot: ProjectPublishSnapshot) -> None:
         with self._lock:
             self._snapshots[project] = snapshot
@@ -233,18 +241,12 @@ class IncrementalPublicationState:
             self._snapshots.clear()
             self._targets.clear()
 
-    def record_targets(
-        self,
-        targeted: Mapping[str, set[str]],
-        full_projects: Iterable[str],
-    ) -> None:
+    def record_targets(self, targeted: Mapping[str, set[str]], full_projects: Iterable[str]) -> None:
         with self._lock:
             for project in full_projects:
                 self._targets[project] = None
             for project, paths in targeted.items():
-                if not paths:
-                    continue
-                if project in self._targets and self._targets[project] is None:
+                if not paths or (project in self._targets and self._targets[project] is None):
                     continue
                 bucket = self._targets.setdefault(project, set())
                 assert bucket is not None
@@ -256,12 +258,8 @@ class IncrementalPublicationState:
     def targets_for(self, project: str) -> tuple[bool, frozenset[str]]:
         """Return ``(has_bounded_targets, paths)``; ``(False, empty)`` if full or absent."""
         with self._lock:
-            if project not in self._targets:
-                return False, frozenset()
-            entry = self._targets[project]
-            if entry is None:
-                return False, frozenset()
-            return True, frozenset(entry)
+            entry = self._targets.get(project)
+            return (True, frozenset(entry)) if entry is not None else (False, frozenset())
 
     def has_untargeted(self, project: str) -> bool:
         with self._lock:

@@ -26,20 +26,19 @@ from .worktrees_projection_index import (
 )
 from .worktrees_runtime_contract import (
     _FIELDS as _FIELDS,
-)
-from .worktrees_runtime_contract import (
     _FRESHNESS_FLOOR_SECONDS as _FRESHNESS_FLOOR_SECONDS,
-)
-from .worktrees_runtime_contract import (
     CAPABILITY,
     CHARTER_CAPABILITY,
     CONTRACT_VERSION,
     READ_ACTION,
     PublicationEpochChanged,
+    age_changed_pending,
     freshness_bound_for,
+    label_passive_freshness,
     native_write_project,
     owner_generation,
     request_selection,
+    untargeted_mid_sweep_changed,
 )
 
 if TYPE_CHECKING:
@@ -127,12 +126,15 @@ class WorktreesRuntime:
         self._freshness_bound = float(freshness_bound)
         self._changed_paths: set[str] = set()
         self._changed_projects: set[str] = set()
+        self._targeted_projects: set[str] = set()
         self._changed_all = False
         self._activation_epoch = 0
         self._publication_epoch = 0
         self._publication_writers = 0
         self._project_epochs: dict[str, int] = {}
+        self._project_untargeted_epochs: dict[str, int] = {}
         self._project_writers: dict[str, int] = {}
+        self._last_publish_incremental: dict[str, bool] = {}
         self._project_resolver: Callable[[str], str | None] | None = None
         self._config_cache_for_project: Callable[[str], Any] | None = None
         self._active_claimed: dict[str, set[tuple[str, str]]] = {}
@@ -209,8 +211,10 @@ class WorktreesRuntime:
                 self._unready_demand.clear()
                 # A (re)elected resident proves freshness only by its own publishes.
                 self._refreshed.clear()
+                self._last_publish_incremental.clear()
                 self._changed_pending.clear()
                 self._changed_projects.clear()
+                self._targeted_projects.clear()
                 self._active_claimed.clear()
                 self._dependent_projects.clear()
                 self._project_dependencies.clear()
@@ -231,8 +235,10 @@ class WorktreesRuntime:
             self._activation_epoch += 1
             self._publication_epoch += 1
             self._reason = reason
+            self._last_publish_incremental.clear()
             self._changed_pending.clear()
             self._changed_projects.clear()
+            self._targeted_projects.clear()
             self._active_claimed.clear()
             self._dependent_projects.clear()
             self._project_dependencies.clear()
@@ -339,15 +345,24 @@ class WorktreesRuntime:
             return None
         return candidate if isinstance(candidate, str) and candidate else None
 
-    def _bump_epochs_locked(self, project: str | None) -> set[str]:
+    def _bump_epochs_locked(
+        self, project: str | None, *, targeted: bool = False,
+    ) -> set[str]:
         """Bump the project's (and dependents') epochs, or the global epoch when unknown."""
         if project is None:
             self._publication_epoch += 1
             return set()
         affected = self._affected_projects_locked(project)
         for name in affected:
-            self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+            next_ep = self._project_epochs.get(name, 0) + 1
+            self._project_epochs[name] = next_ep
+            if not targeted or name != project:
+                self._project_untargeted_epochs[name] = next_ep
         return affected
+
+    def last_publish_was_incremental(self, project: str) -> bool:
+        with self._lock:
+            return bool(self._last_publish_incremental.get(project, False))
 
     def _native_write_project(self, payload: _Document) -> str | None:
         return native_write_project(payload, self._project_resolver)
@@ -359,7 +374,10 @@ class WorktreesRuntime:
             if project is not None:
                 affected = self._affected_projects_locked(project)
                 for name in affected:
-                    self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+                    next_ep = self._project_epochs.get(name, 0) + 1
+                    self._project_epochs[name] = next_ep
+                    if name != project:
+                        self._project_untargeted_epochs[name] = next_ep
                     self._project_writers[name] = self._project_writers.get(name, 0) + 1
             else:
                 self._publication_epoch += 1
@@ -370,7 +388,10 @@ class WorktreesRuntime:
             with self._lock:
                 if affected is not None:
                     for name in affected:
-                        self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+                        next_ep = self._project_epochs.get(name, 0) + 1
+                        self._project_epochs[name] = next_ep
+                        if name != project:
+                            self._project_untargeted_epochs[name] = next_ep
                         remaining = self._project_writers.get(name, 1) - 1
                         if remaining <= 0:
                             self._project_writers.pop(name, None)
@@ -556,31 +577,9 @@ class WorktreesRuntime:
         return result
 
     def _label_passive_freshness(self, result: _Document, refreshed_at: float | None, *, label: bool = True) -> None:
-        """Prove a demand-free read current only from this resident's recent publish.
-
-        Passive readers renew no demand, so a project whose demand lapsed (or
-        whose producer hung after publishing) keeps serving its last rows. The
-        age is measured here, on the reader's thread, so it grows even when the
-        sweep loop makes no progress.
-        """
-        bound = self._freshness_bound
-        age = None if refreshed_at is None else max(0.0, self._now() - refreshed_at)
-        result["projection"] = {
-            **result["projection"],
-            "freshness": {
-                "refreshed_age_s": None if age is None else round(age, 3),
-                "bound_s": bound,
-            },
-        }
-        if not label or "availability" in result:
-            return
-        if age is None:
-            reason = "current roster has not been refreshed by this resident"
-        elif age > bound:
-            reason = f"current roster refresh overdue ({age:.0f}s > {bound:.0f}s)"
-        else:
-            return
-        result["availability"] = {"status": "stale", "reason": reason}
+        label_passive_freshness(
+            result, refreshed_at, now=self._now(), bound=self._freshness_bound, label=label,
+        )
 
     def read_publication(self, project: str, **selection: Any) -> _Document:
         return worktrees_reporting.read_publication(
@@ -837,6 +836,7 @@ class WorktreesRuntime:
                 self._publication_errors.pop(project, None)
                 self._unready_demand.discard(project)
                 self._refreshed[project] = started
+                self._last_publish_incremental[project] = incremental is not None
                 if (
                     mid_sweep_changed
                     or (
@@ -851,7 +851,18 @@ class WorktreesRuntime:
                     # Note concurrent changes for the next throttled sweep instead
                     # of discarding this publication and stun-locking updates.
                     self._changed_pending[project] = 0
-                    self._changed_projects.add(project)
+                    if (
+                        untargeted_mid_sweep_changed(
+                            epoch, project=project, publication_epoch=self._publication_epoch,
+                            publication_writers=self._publication_writers,
+                            project_writers=self._project_writers,
+                            project_epochs=self._project_epochs,
+                            project_untargeted_epochs=self._project_untargeted_epochs,
+                            dependency_epochs=dependency_epochs,
+                        )
+                        or project not in self._targeted_projects
+                    ):
+                        self._changed_projects.add(project)
                     wake_for_followup = self._admitting
                 else:
                     self._changed_pending.pop(project, None)
@@ -861,6 +872,14 @@ class WorktreesRuntime:
         if wake_for_followup and self._wake is not None:
             self._wake.set()
         self.feed.changed(project)
+
+    def note_handoff_wake(self, worktree_id: Any, *, worktree_path: Any = None) -> None:
+        """Route a ``handoffWake`` into a targeted change when uniquely resolvable."""
+        if isinstance(worktree_path, str) and worktree_path:
+            self.note_changed(worktree_path)
+            return
+        resolved = self.incremental.unique_worktree_path(worktree_id) if isinstance(worktree_id, str) and worktree_id else None
+        self.note_changed(resolved)
 
     def note_changed(self, path: str | None) -> None:
         """Queue a worktree state-change event for the next sweep's publish set.
@@ -875,6 +894,20 @@ class WorktreesRuntime:
         with self._lock:
             if not self._admitting:
                 return
+            # Only a new distinct path past capacity overflows; duplicates are no-ops.
+            overflow = key is None or (
+                key not in self._changed_paths
+                and len(self._changed_paths) >= _CHANGED_PATH_LIMIT
+            )
+            if overflow:
+                self._changed_all = True
+                self._changed_paths.clear()
+                self._targeted_projects.clear()
+            elif not self._changed_all and key is not None:
+                self._changed_paths.add(key)
+            is_targeted = not overflow and not self._changed_all and resolved_project is not None
+            if is_targeted and resolved_project is not None:
+                self._targeted_projects.add(resolved_project)
             scope = self._refresh_scope.get()
             if (
                 scope is not None and key == scope.path
@@ -884,34 +917,29 @@ class WorktreesRuntime:
                 scope.own_save = False
                 scope.changed = True
             else:
-                affected = self._bump_epochs_locked(resolved_project)
+                affected = self._bump_epochs_locked(resolved_project, targeted=is_targeted)
                 self._changed_projects.update(affected - {resolved_project})
-            # Only a new distinct path past capacity overflows; duplicates are no-ops.
-            if key is None or (
-                key not in self._changed_paths
-                and len(self._changed_paths) >= _CHANGED_PATH_LIMIT
-            ):
-                self._changed_all = True
-                self._changed_paths.clear()
-            elif not self._changed_all:
-                self._changed_paths.add(key)
         if self._wake is not None:
             self._wake.set()
 
-    def take_changed_projects(self, resolve: Callable[[str], str | None]) -> set[str]:
+    def take_changed_projects(
+        self, resolve: Callable[[str], str | None], *, deferred: Iterable[str] = (),
+    ) -> set[str]:
         """Return projects with unpublished change events; unresolved paths mean all.
 
         A changed project stays pending until a publication succeeds, so a
         sweep that fails or defers before publishing (for example a transient
         mux-listing failure) does not lose its event. Retries are bounded to
         ``_CHANGED_RETRY_SWEEPS`` sweeps per event; after that the project
-        simply ages to stale like any unrefreshed roster.
+        simply ages to stale like any unrefreshed roster. Projects currently
+        held in ``deferred`` (intentional throttle coalescing) do not age out.
         """
         with self._lock:
             paths, everything = self._changed_paths, self._changed_all
             queued_parents = set(self._changed_projects)
             self._changed_paths, self._changed_all = set(), False
             self._changed_projects.clear()
+            self._targeted_projects.clear()
             published = set(self._refreshed)
         from . import worktrees_incremental
 
@@ -924,17 +952,13 @@ class WorktreesRuntime:
                 paths, everything=everything, queued_parents=queued_parents,
                 published=published, resolve=resolve,
             )
+        deferred_set = set(deferred)
         with self._lock:
             if not self._admitting:
                 return set()
-            for project in projects:
-                self._changed_pending[project] = 0
-            expired = [p for p, s in self._changed_pending.items() if s >= _CHANGED_RETRY_SWEEPS]
-            for project in expired:
-                del self._changed_pending[project]
-            for project in self._changed_pending:
-                self._changed_pending[project] += 1
-            pending = set(self._changed_pending)
+            expired, pending = age_changed_pending(
+                self._changed_pending, projects, deferred=deferred_set, retry_sweeps=_CHANGED_RETRY_SWEEPS,
+            )
         if targeted or full_projects:
             self.incremental.record_targets(targeted, full_projects)
         for project in expired:
@@ -945,6 +969,7 @@ class WorktreesRuntime:
         project = _identity(project, name="project")
         with self._lock:
             self._publication_errors[project] = str(error)[:1024] or type(error).__name__
+            self._last_publish_incremental.pop(project, None)
         self.incremental.discard(project)
         self.observations.publication_failed(project, error)
         if self.hook_facts is not None:

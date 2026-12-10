@@ -1,0 +1,9 @@
+{
+  "comment": "Prevent non-roster early wakes from fanning out full publications and preserve incremental targeting across mid-sweep updates, throttle cooldowns, and handoff wakes",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
