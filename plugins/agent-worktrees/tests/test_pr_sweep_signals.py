@@ -248,3 +248,194 @@ def test_pr_sweep_cli_observes_remote_cells_in_parallel(
     assert sorted(concurrent_proved) == ["host-b/linux", "host-c/linux"]
     out = json.loads(capsys.readouterr().out)
     assert [c["cell"] for c in out["cells"]] == ["host-a/linux", "host-b/linux", "host-c/linux"]
+
+
+def test_correlate_matches_paired_and_multiword_handles_and_rejects_fork_branch_collision() -> None:
+    cells = [{
+        "cell": "host-a/linux", "status": "ok", "checked_utc": "2026-12-01T00:00:00Z",
+        "observation": {
+            "claims": [], "errors": [],
+            "roots": [
+                {"project": "widgets", "worktree_id": "quiet-widget-a1b2-k", "codename": "quiet-widget", "status": "active"},
+                {"project": "widgets", "worktree_id": "very-brisk-anvil-c3d4", "codename": "very-brisk-anvil", "status": "active"},
+            ],
+            "git_signals": {
+                "anchor": "/tmp/widgets",
+                "worktrees": [{"path": "/tmp/widgets", "head": "1" * 40, "branch": "main"}],
+                "local_refs": [{"ref": "refs/heads/main", "sha": "1" * 40}],
+            },
+        },
+    }]
+    pr_paired = {
+        "number": 60, "url": f"https://github.com/{REPO}/pull/60", "author": "alice",
+        "head_sha": "9" * 40, "head_ref": "pr/paired-a1b2",
+        "created_at": "2026-12-01T00:00:00Z", "title": "Paired",
+        "source_attribution": {"codename": "quiet-widget-a1b2", "has_enc": False},
+    }
+    pr_multi = {
+        "number": 61, "url": f"https://github.com/{REPO}/pull/61", "author": "alice",
+        "head_sha": "8" * 40, "head_ref": "pr/multi-c3d4",
+        "created_at": "2026-12-01T00:00:00Z", "title": "Multiword",
+        "source_attribution": {"codename": "very-brisk-anvil-c3d4", "has_enc": False},
+    }
+    # Fork PR using branch name `main` with a DIFFERENT commit must NOT match local `main`!
+    pr_fork_main = {
+        "number": 62, "url": f"https://github.com/{REPO}/pull/62", "author": "bob",
+        "head_sha": "7" * 40, "head_ref": "main",
+        "created_at": "2026-12-01T00:00:00Z", "title": "Fork PR on main",
+    }
+    provider_doc = {
+        "status": "ok", "complete": True, "authority": "github.com",
+        "checked_utc": "2026-12-01T00:00:00Z", "prs": [pr_paired, pr_multi, pr_fork_main],
+    }
+    result = pr_sweep.join_inventory(REPO, provider_doc, cells)
+    by_num = {p["number"]: p for p in result["prs"]}
+    assert by_num[60]["attributed"] is True
+    assert any(s["evidence"] == "codename-exact" for s in by_num[60]["signals"])
+    assert by_num[61]["attributed"] is True
+    assert any(s["evidence"] == "codename-exact" for s in by_num[61]["signals"])
+    assert by_num[62]["attributed"] is False
+    assert by_num[62]["signals"] == []
+
+
+def test_identity_key_is_loaded_once_per_sweep_across_multiple_encrypted_prs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = b"\x77" * 32
+    loads = 0
+
+    def counting_loader() -> bytes:
+        nonlocal loads
+        loads += 1
+        return key
+
+    monkeypatch.setattr(pr_sweep_signals, "load_sweep_identity_key", counting_loader)
+    rows = []
+    for n in (1, 2, 3):
+        p = identity_marker.build_identity_payload(worktree_id=f"wt-{n}", machine="box-a")
+        enc = identity_marker.encrypt_identity_payload(p, key=key)
+        rows.append({
+            "number": n, "url": f"https://github.com/{REPO}/pull/{n}", "author": "alice",
+            "head_sha": f"{n}" * 40, "head_ref": f"pr/p-{n}",
+            "created_at": "2026-12-01T00:00:00Z", "title": f"PR {n}",
+            "source_attribution": {"codename": f"brisk-anvil-000{n}", "has_enc": True, "enc": enc},
+        })
+    provider_doc = {
+        "status": "ok", "complete": True, "authority": "github.com",
+        "checked_utc": "2026-12-01T00:00:00Z", "prs": rows,
+    }
+    result = pr_sweep.join_inventory(REPO, provider_doc, [])
+    assert loads == 1
+    assert result["summary"]["attributed_open_count"] == 3
+
+
+def test_full_sweep_matches_identical_patch_id_and_commit_session_across_different_shas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    anchor = tmp_path / "widgets"
+    anchor.mkdir()
+
+    def run_git(*args: str, cwd: Path = anchor) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True,
+        )
+        return proc.stdout.strip()
+
+    run_git("init", "-b", "main")
+    run_git("config", "user.email", "test@example.invalid")
+    run_git("config", "user.name", "Tester")
+    (anchor / "file.txt").write_text("base\n", encoding="utf-8")
+    run_git("add", "file.txt")
+    run_git("commit", "-m", "base")
+    base_sha = run_git("rev-parse", "HEAD")
+
+    # Local worktree with one commit
+    wt_dir = tmp_path / "wt-patch"
+    run_git("worktree", "add", "-b", "worktree/local-branch", str(wt_dir))
+    (wt_dir / "file.txt").write_text("base\nidentical diff\n", encoding="utf-8")
+    run_git("add", "file.txt", cwd=wt_dir)
+    run_git("commit", "-m", "local commit", cwd=wt_dir)
+
+    # Separate PR commit with DIFFERENT SHA, DIFFERENT branch, IDENTICAL diff + Copilot-Session trailer
+    run_git("checkout", "-b", "pr/rebased-copy", base_sha)
+    (anchor / "file.txt").write_text("base\nidentical diff\n", encoding="utf-8")
+    run_git("add", "file.txt")
+    sid = "12345678-1234-4234-8234-1234567890ab"
+    run_git("commit", "-m", f"rebased commit\n\nCopilot-Session: {sid}")
+    pr_sha = run_git("rev-parse", "HEAD")
+    run_git("checkout", "main")
+
+    # Separate PR whose ONLY attribution evidence is a Copilot-Session trailer
+    run_git("checkout", "-b", "pr/session-only", base_sha)
+    (anchor / "other.txt").write_text("session only\n", encoding="utf-8")
+    run_git("add", "other.txt")
+    run_git("commit", "-m", f"session only\n\nCopilot-Session: {sid}")
+    session_pr_sha = run_git("rev-parse", "HEAD")
+    run_git("checkout", "main")
+
+    fake_entry = SimpleNamespace(name="widgets", remote=f"https://github.com/{REPO}.git", default_branch="main")
+    monkeypatch.setattr(repos, "list_repos", lambda: [fake_entry])
+    monkeypatch.setattr(repos, "registered_entry_root", lambda entry: anchor)
+
+    conf = cfg.Config(
+        srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="widgets",
+        repos={"widgets": cfg.RepoConfig(anchor=str(anchor), worktree_root=str(tmp_path))},
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda: conf)
+    git_sig = pr_sweep_signals.collect_local_git_signals(REPO, conf, match_patch_id=True)
+    assert git_sig is not None
+    monkeypatch.setattr(pr_sweep, "collect_local", lambda repo, c, match_patch_id=False: {
+        "schema": pr_sweep.SCHEMA, "version": 1, "repo": repo,
+        "cell": "host-a/linux", "checked_utc": "2026-12-01T00:00:00Z",
+        "roots": [{
+            "project": "widgets", "worktree_id": "owner-wt-0001", "codename": "brisk-anvil",
+            "status": "active", "ownership": {"bound_session_id": sid},
+        }],
+        "claims": [], "errors": [], "git_signals": git_sig,
+    })
+    monkeypatch.setattr(pr_sweep, "provider_inventory", lambda repo, c: {
+        "status": "ok", "complete": True, "authority": "github.com",
+        "checked_utc": "2026-12-01T00:00:00Z",
+        "prs": [
+            {
+                "number": 70, "url": f"https://github.com/{REPO}/pull/70", "author": "alice",
+                "head_sha": pr_sha, "base_sha": base_sha, "head_ref": "pr/different-name",
+                "created_at": "2026-12-01T00:00:00Z", "title": "Rebased identical patch",
+            },
+            {
+                "number": 71, "url": f"https://github.com/{REPO}/pull/71", "author": "alice",
+                "head_sha": session_pr_sha, "base_sha": base_sha, "head_ref": "pr/session-only",
+                "created_at": "2026-12-01T00:00:00Z", "title": "Session only PR",
+            },
+        ],
+    })
+    rc = pr_sweep_cli.run_pr_sweep([REPO, "--match-patch-id", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    by_num = {p["number"]: p for p in out["prs"]}
+    assert any(
+        s["evidence"] == "local-git-worktree" and "patch-id" in s["matched_by"]
+        for s in by_num[70]["signals"]
+    )
+    assert any(
+        s["evidence"] == "session-binding" and sid in s["sessions"]
+        for s in by_num[71]["signals"]
+    )
+
+
+def test_remote_match_patch_id_forwarding_and_unsupported_peer_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cmd = transport.remote_command("bash", "/bin/aw", "host", REPO, match_patch_id=True)
+    assert "--match-patch-id" in cmd
+    monkeypatch.setattr(
+        transport, "run_owned",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv, 2, "", "unrecognized arguments: --match-patch-id",
+        ),
+    )
+    res = transport.observe_remote(
+        {"cell": "host-b/linux", "alias": "host-b", "shell": "bash"},
+        "/bin/aw", project="host", repo=REPO, timeout=10, match_patch_id=True,
+    )
+    assert res["status"] == "unsupported"

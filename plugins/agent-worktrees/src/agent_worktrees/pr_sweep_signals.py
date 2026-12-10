@@ -23,11 +23,12 @@ from pathlib import Path
 import re
 from typing import Any
 
-from . import config as cfg, git_ops, identity_marker, pr_patch_ids, repos
+from . import codename_attribution, config as cfg, git_ops, identity_marker, pr_patch_ids, repos
 from .providers import attribution as attr
 
-_SUFFIXED_HANDLE_RE = re.compile(r"^([a-z0-9]+-[a-z0-9]+)-([0-9a-f]{4})\Z")
 _BRANCH_HEX_RE = re.compile(r"-([0-9a-f]{4})\Z")
+_COPILOT_SESSION_RE = re.compile(r"(?im)^Copilot-Session:\s*([0-9a-f-]{36})\s*$")
+_UNRESOLVED_KEY = object()
 
 
 def parse_source_attribution(body: str | None) -> dict[str, Any] | None:
@@ -60,18 +61,102 @@ def parse_source_attribution(body: str | None) -> dict[str, Any] | None:
     return None
 
 
-def decode_pr_attribution(source_attribution: dict[str, Any] | None) -> dict[str, Any] | None:
+def load_sweep_identity_key() -> bytes | None:
+    """Resolve the shared identity key at most once per sweep invocation."""
+    return identity_marker.load_identity_key()
+
+
+def decode_pr_attribution(
+    source_attribution: dict[str, Any] | None,
+    *,
+    identity_key: bytes | None | object = _UNRESOLVED_KEY,
+) -> dict[str, Any] | None:
     """Best-effort local Tier-0 decryption of an ``enc=`` marker (0 network)."""
     if not isinstance(source_attribution, dict):
         return None
     enc = source_attribution.get("enc")
     if not isinstance(enc, str) or not enc:
         return None
+    if identity_key is _UNRESOLVED_KEY:
+        resolved_key = load_sweep_identity_key()
+    else:
+        resolved_key = identity_key if isinstance(identity_key, bytes) else None
+    if resolved_key is None:
+        return {"status": "unavailable", "error": "shared identity key unavailable"}
     try:
-        payload = identity_marker.decrypt_identity_payload(enc)
+        payload = identity_marker.decrypt_identity_payload(enc, key=resolved_key)
         return {"status": "decoded", "payload": payload}
     except identity_marker.IdentityMarkerError as exc:
         return {"status": "unavailable", "error": str(exc)}
+
+
+def enrich_pr_rows_from_local_git(
+    repo_slug: str, rows: list[dict[str, Any]], *, match_patch_id: bool = False,
+) -> list[dict[str, Any]]:
+    """Populate PR-side ``commit_sessions`` and optional ``patch_id`` from local git objects.
+
+    Uses only already-present local objects in the registered anchor checkout
+    (zero extra network or provider calls). Returns enriched shallow copies of
+    *rows* so provider inventory records are never mutated in place.
+    """
+    resolved = _find_local_anchor_for_slug(repo_slug)
+    if resolved is None or not rows:
+        return list(rows)
+    anchor, default_branch = resolved
+    anchor_str = str(anchor)
+
+    default_base = f"origin/{default_branch}"
+    if git_ops.git("rev-parse", "--verify", default_base, cwd=anchor_str, check=False, timeout=5).returncode != 0:
+        default_base = default_branch
+
+    enriched: list[dict[str, Any]] = []
+    for row in rows:
+        head_sha = str(row.get("head_sha") or "")
+        if not head_sha:
+            enriched.append(row)
+            continue
+        need_sessions = "commit_sessions" not in row
+        need_patch = match_patch_id and not row.get("patch_id")
+        if not need_sessions and not need_patch:
+            enriched.append(row)
+            continue
+        exists = git_ops.git(
+            "cat-file", "-e", f"{head_sha}^{{commit}}", cwd=anchor_str, check=False, timeout=5,
+        )
+        if exists.returncode != 0:
+            enriched.append(row)
+            continue
+
+        base_sha = str(row.get("base_sha") or "")
+        base_commit = ""
+        if base_sha:
+            chk = git_ops.git(
+                "cat-file", "-e", f"{base_sha}^{{commit}}", cwd=anchor_str, check=False, timeout=5,
+            )
+            if chk.returncode == 0:
+                mb = git_ops.git("merge-base", base_sha, head_sha, cwd=anchor_str, check=False, timeout=10)
+                base_commit = mb.stdout.strip() if mb.returncode == 0 else base_sha
+        if not base_commit:
+            mb = git_ops.git("merge-base", default_base, head_sha, cwd=anchor_str, check=False, timeout=10)
+            base_commit = mb.stdout.strip() if mb.returncode == 0 else ""
+
+        updates: dict[str, Any] = {}
+        if need_sessions:
+            rev_range = f"{base_commit}..{head_sha}" if base_commit and base_commit != head_sha else head_sha
+            log_proc = git_ops.git(
+                "log", "-n", "50", "--format=%B", rev_range,
+                cwd=anchor_str, check=False, timeout=10,
+            )
+            if log_proc.returncode == 0 and log_proc.stdout:
+                found_sessions = sorted(set(_COPILOT_SESSION_RE.findall(log_proc.stdout)))
+                if found_sessions:
+                    updates["commit_sessions"] = found_sessions
+        if need_patch and base_commit and base_commit != head_sha:
+            pid = pr_patch_ids._patch_id(base_commit, head_sha, cwd=anchor_str)
+            if pid:
+                updates["patch_id"] = pid
+        enriched.append({**row, **updates} if updates else row)
+    return enriched
 
 
 def _find_local_anchor_for_slug(repo_slug: str) -> tuple[Path, str] | None:
@@ -202,15 +287,23 @@ def validate_git_signals(value: object) -> None:
 
 
 def _matches_suffixed_handle(handle: str, worktree_id: str, codename: str) -> bool:
-    match = _SUFFIXED_HANDLE_RE.fullmatch(handle)
-    if not match:
+    split = codename_attribution.split_codename_selector(handle)
+    if split is None:
         return False
-    bare, suffix = match.group(1), match.group(2)
-    return worktree_id == handle or (codename == bare and worktree_id.endswith(f"-{suffix}"))
+    bare, suffix = split
+    short = codename_attribution.worktree_short_id(worktree_id)
+    if worktree_id == handle:
+        return True
+    if codename and codename == bare and short == suffix:
+        return True
+    return bool(codename and codename_attribution.public_codename(codename, worktree_id) == handle)
 
 
 def correlate_pr_signals(
-    pr_row: dict[str, Any], cells: list[dict[str, Any]],
+    pr_row: dict[str, Any],
+    cells: list[dict[str, Any]],
+    *,
+    identity_key: bytes | None | object = _UNRESOLVED_KEY,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     """Correlate one open PR against Tier-0 decrypted identity and all cell signals.
 
@@ -247,7 +340,7 @@ def correlate_pr_signals(
         })
 
     # 3. Tier-0 instant local decryption of enc= (identifies offline/external machines!)
-    decoded = decode_pr_attribution(source_attr)
+    decoded = decode_pr_attribution(source_attr, identity_key=identity_key)
     if decoded and decoded["status"] == "decoded":
         payload = decoded["payload"]
         decrypted_owner = payload
@@ -271,18 +364,19 @@ def correlate_pr_signals(
             continue
         cell_name = cell.get("cell", "")
 
-        # 4. Local-only Git worktree and ref signals
+        # 4. Local-only Git worktree and ref signals (require commit or content match --
+        # never attribute solely by branch name, which collides with fork PRs on e.g. `main`).
         git_sig = obs.get("git_signals")
         if isinstance(git_sig, dict):
             for wt in git_sig.get("worktrees", ()):
                 reasons: list[str] = []
                 if head_sha and wt.get("head") == head_sha:
                     reasons.append("head-sha")
-                if head_ref and wt.get("branch") == head_ref:
-                    reasons.append("branch")
                 if pr_patch_id and wt.get("patch_id") == pr_patch_id:
                     reasons.append("patch-id")
                 if reasons:
+                    if head_ref and wt.get("branch") == head_ref:
+                        reasons.append("branch")
                     signals.append({
                         "evidence": "local-git-worktree",
                         "cell": cell_name,
@@ -293,11 +387,7 @@ def correlate_pr_signals(
                     })
             for ref in git_sig.get("local_refs", ()):
                 rname = ref.get("ref", "")
-                matched_ref = (
-                    (head_sha and ref.get("sha") == head_sha)
-                    or (head_ref and (rname == f"refs/heads/{head_ref}" or f"/{head_ref}/" in rname))
-                )
-                if matched_ref:
+                if head_sha and ref.get("sha") == head_sha:
                     signals.append({
                         "evidence": "local-git-ref",
                         "cell": cell_name,
@@ -326,6 +416,7 @@ def correlate_pr_signals(
             session_hit = sorted(root_sessions & commit_sessions) if commit_sessions else []
 
             if codename:
+                wid_short = codename_attribution.worktree_short_id(wid)
                 if _matches_suffixed_handle(codename, wid, cn):
                     signals.append({
                         "evidence": "codename-exact",
@@ -335,7 +426,7 @@ def correlate_pr_signals(
                         "codename": cn,
                         "status": status,
                     })
-                elif (cn == codename or wid == codename) and branch_hex and wid.endswith(f"-{branch_hex}"):
+                elif (cn == codename or wid == codename) and branch_hex and wid_short == branch_hex:
                     signals.append({
                         "evidence": "codename-branch-hex",
                         "cell": cell_name,

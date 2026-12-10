@@ -210,23 +210,42 @@ def _run_pr_sweep(argv: list[str]) -> int:
     if len(remote_indices) == 1:
         idx = remote_indices[0]
         cell = selected[idx]
+        remote_kwargs: dict[str, Any] = {
+            "project": commands[cell["cell"]]["project"],
+            "repo": args.repo,
+            "timeout": args.timeout,
+        }
+        if args.match_patch_id:
+            remote_kwargs["match_patch_id"] = True
         observations[idx] = transport.observe_remote(
-            cell, commands[cell["cell"]]["command"], project=commands[cell["cell"]]["project"],
-            repo=args.repo, timeout=args.timeout,
+            cell, commands[cell["cell"]]["command"], **remote_kwargs,
         )
     elif len(remote_indices) > 1:
         def _probe(idx: int) -> tuple[int, dict[str, Any]]:
             c = selected[idx]
-            return idx, transport.observe_remote(
-                c, commands[c["cell"]]["command"], project=commands[c["cell"]]["project"],
-                repo=args.repo, timeout=args.timeout,
-            )
+            rk: dict[str, Any] = {
+                "project": commands[c["cell"]]["project"],
+                "repo": args.repo,
+                "timeout": args.timeout,
+            }
+            if args.match_patch_id:
+                rk["match_patch_id"] = True
+            return idx, transport.observe_remote(c, commands[c["cell"]]["command"], **rk)
 
         with ThreadPoolExecutor(max_workers=min(8, len(remote_indices))) as pool:
             for idx, obs in pool.map(_probe, remote_indices):
                 observations[idx] = obs
 
     resolved_observations = [obs for obs in observations if obs is not None]
+    if provider.get("complete") is True and isinstance(provider.get("prs"), list):
+        from . import pr_sweep_signals
+
+        provider = {
+            **provider,
+            "prs": pr_sweep_signals.enrich_pr_rows_from_local_git(
+                args.repo, provider["prs"], match_patch_id=args.match_patch_id,
+            ),
+        }
     result = pr_sweep.join_inventory(args.repo, provider, resolved_observations, args.author)
     if args.json:
         print(json.dumps(result, ensure_ascii=True))

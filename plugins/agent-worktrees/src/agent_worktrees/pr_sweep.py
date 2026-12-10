@@ -283,6 +283,11 @@ def join_inventory(
             associations.append({**claim, "cell": cell["cell"], "provider_state": state})
     prs = None
     if known:
+        has_any_enc = any(
+            isinstance(row.get("source_attribution"), dict) and row["source_attribution"].get("enc")
+            for row in inventory or []
+        )
+        sweep_identity_key = pr_sweep_signals.load_sweep_identity_key() if has_any_enc else None
         prs = []
         for row in inventory or []:
             row_claimants = [
@@ -295,7 +300,9 @@ def join_inventory(
                 if claim["provider_state"] == "open" and claim["number"] == row["number"]
                 and claim["evidence"] == "tracked-candidate"
             ]
-            signals, ambiguous, decrypted_owner = pr_sweep_signals.correlate_pr_signals(row, cells)
+            signals, ambiguous, decrypted_owner = pr_sweep_signals.correlate_pr_signals(
+                row, cells, identity_key=sweep_identity_key,
+            )
             prs.append({
                 **row,
                 "claimants": row_claimants,

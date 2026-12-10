@@ -175,6 +175,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         help="With history: include remote mirrored events.",
     )
     p.add_argument("--sweep-observation", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--match-patch-id", action="store_true", help=argparse.SUPPRESS)
     producer_views_cli.add_arguments(p)
     derived_claims_cli.add_arguments(p)
     p.add_argument("--json", action="store_true", help="Emit JSON on stdout.")
