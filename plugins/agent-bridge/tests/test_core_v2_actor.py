@@ -872,3 +872,107 @@ def test_submit_preserves_fifo_order_across_delayed_key_acquisition_and_mixed_un
         await engine.shutdown()
 
     asyncio.run(_run())
+
+
+def test_stale_driver_oserror_does_not_disconnect_replacement_driver(tmp_path: Path) -> None:
+    async def _run() -> None:
+        transport = _FakeVenueTransport()
+        old_turn_started = asyncio.Event()
+        release_old_turn = asyncio.Event()
+        old_driver = _FakeDriver(
+            started=old_turn_started,
+            gate=release_old_turn,
+            fail_with=OSError("stale socket broken"),
+        )
+        new_driver = _FakeDriver()
+        drivers = [old_driver, new_driver]
+
+        async def attach_fn(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            return drivers.pop(0)
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=attach_fn),
+        )
+        actor = engine.register_session(session_id="sess-stale-drv", transport=transport, secret_hex=_SECRET_A)
+        await actor.ensure()
+
+        # Start turn 1 on old_driver (paused inside run_turn) and queue turn 2 behind it.
+        t1 = asyncio.create_task(actor.submit("turn-on-old"))
+        await asyncio.wait_for(old_turn_started.wait(), timeout=5.0)
+        t2 = asyncio.create_task(actor.submit("turn-on-replacement"))
+        await asyncio.sleep(0.02)
+
+        # Simulate a reconnect binding new_driver BEFORE old_driver's run_turn unwinds with OSError.
+        assert actor._registration is not None
+        replacement_tunnel = DirectTunnel(local_host="127.0.0.1", local_port=49999)
+        replacement_conn = ConnectedHost(
+            registration=actor._registration,
+            tunnel=replacement_tunnel,
+            attachment=new_driver,
+        )
+        actor._bind_connected(replacement_conn)
+
+        # Now let old_driver unwind with OSError; replacement must stay connected and execute turn 2.
+        release_old_turn.set()
+        with pytest.raises(OSError, match="stale socket broken"):
+            await t1
+        r2 = await asyncio.wait_for(t2, timeout=5.0)
+        assert r2["prompt"] == "turn-on-replacement"
+        assert new_driver.turns == ["turn-on-replacement"]
+        assert actor.snapshot().state is SessionState.IDLE
+        assert replacement_tunnel.closed is False
+        await engine.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_stop_on_restored_actor_without_launch_id_during_rediscovery_terminates_remote_host(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        existing_reg = HostRegistration(
+            session_id="sess-restored-nolau",
+            launch_id="c" * 32,
+            remote_port=55555,
+            host_pid=3333,
+            host_start_ticks=777,
+            boot_id="11111111-1111-1111-1111-111111111111",
+        )
+        transport = _FakeVenueTransport(registrations=[existing_reg])
+        attach_entered = asyncio.Event()
+        release_attach = asyncio.Event()
+
+        async def slow_rediscover_attach(
+            _host: str, _port: int, _reg: HostRegistration, _target: SessionHostTarget
+        ) -> _FakeDriver:
+            attach_entered.set()
+            await release_attach.wait()
+            return _FakeDriver()
+
+        engine = SessionEngine(
+            tmp_path / "engine.db",
+            driver_factory=_extract_driver,
+            reconciler=RegistrationReconciler(attach_fn=slow_rediscover_attach),
+        )
+        # Restored actor has NO launch_id yet; ensure() discovers existing_reg and pauses in attach.
+        actor = engine.register_session(session_id="sess-restored-nolau", transport=transport, secret_hex=_SECRET_A)
+        ensure_task = asyncio.create_task(actor.ensure())
+        await asyncio.wait_for(attach_entered.wait(), timeout=5.0)
+
+        # Stop runs while ensure() is mid-attach -> must rediscover and terminate existing_reg.
+        snap = await actor.stop()
+        assert snap.state is SessionState.STOPPED
+        assert transport.stops == 1
+        assert transport.registrations == []
+
+        release_attach.set()
+        with pytest.raises(SessionStoppedError):
+            await ensure_task
+        assert transport.tunnels[0].closed is True
+        await engine.shutdown()
+
+    asyncio.run(_run())

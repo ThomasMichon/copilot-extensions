@@ -135,6 +135,7 @@ class SessionActor:
         self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
         self._active_stops = 0
+        self._confirmed_stopped = False
         self._closing = False
 
     @property
@@ -248,8 +249,11 @@ class SessionActor:
             except (TransportUnavailableError, OSError) as exc:
                 if not item.future.done():
                     item.future.set_exception(exc)
-                await self.on_disconnect(str(exc) or type(exc).__name__)
-                return
+                if self._driver is driver:
+                    await self.on_disconnect(str(exc) or type(exc).__name__)
+                    return
+                # A replacement driver is already bound; keep draining queued prompts on it.
+                continue
             except asyncio.CancelledError:
                 if not item.future.done():
                     item.future.cancel()
@@ -326,6 +330,7 @@ class SessionActor:
             if self._connected is not None and self._state in (SessionState.IDLE, SessionState.RUNNING):
                 return self.snapshot()
 
+            self._confirmed_stopped = False
             # Cancel any background reconnect loop so only one path probes/attaches at a time.
             await self._cancel_reconnect_task()
             if self._closing or self._stopping or self._stop_generation != admitted_gen:
@@ -341,6 +346,13 @@ class SessionActor:
             if self._closing or self._stopping or self._stop_generation != admitted_gen:
                 if reconcile.connected is not None:
                     await reconcile.connected.close()
+                if not self._closing and reconcile.registration is not None:
+                    try:
+                        await self._transport.stop_host(reconcile.registration)
+                    except TransportUnavailableError:
+                        self._registration = reconcile.registration
+                        self._launch_id = reconcile.registration.launch_id
+                        self._confirmed_stopped = False
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
             if reconcile.outcome is ReconcileOutcome.RECONNECTED and reconcile.connected is not None:
                 self._bind_connected(reconcile.connected)
@@ -576,9 +588,11 @@ class SessionActor:
 
                 reg = self._registration
                 await self._close_local_connection()
-                if reg is None and self._launch_id is not None:
-                    # Restored session with a saved launch_id but no cached registration:
-                    # rediscover its live registration so termination reaches the remote Host.
+                if reg is None and (
+                    self._launch_id is not None or self._ensure_lock.locked() or not self._confirmed_stopped
+                ):
+                    # Rediscover any live registration for this session (including restored actors
+                    # without a cached registration or launch_id, or stops racing an ensure attach).
                     regs = await self._transport.list_registrations(self.session_id)
                     reg = select_registration(
                         regs,
@@ -592,6 +606,7 @@ class SessionActor:
                 self._registration = None
                 self._launch_id = None
                 self._last_error = None
+                self._confirmed_stopped = not self._ensure_lock.locked()
                 return self.snapshot()
         finally:
             self._active_stops -= 1
