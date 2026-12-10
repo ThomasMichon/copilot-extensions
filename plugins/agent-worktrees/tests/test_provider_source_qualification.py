@@ -21,29 +21,36 @@ def _proc(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess
     return subprocess.CompletedProcess(["curl"], returncode, stdout, stderr)
 
 
-def test_gitea_observe_branch_returns_exact_lowercase_tip(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("branch,expected_encoded", [
+    ("refs/heads/feature/my+branch", "feature/my%2Bbranch"),
+    ("feature/#123", "feature/%23123"),
+])
+def test_gitea_observe_branch_returns_exact_lowercase_tip(
+    monkeypatch: pytest.MonkeyPatch, branch: str, expected_encoded: str,
+) -> None:
     captured: list[list[str]] = []
+    expected_name = branch.removeprefix("refs/heads/")
 
     def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         _ = kwargs
         captured.append(args)
-        payload = json.dumps({"name": "feature/my+branch", "commit": {"id": "A" * 40}})
+        payload = json.dumps({"name": expected_name, "commit": {"id": "A" * 40}})
         return _proc(stdout=f"{payload}\n200")
 
     monkeypatch.setattr(gitea, "run_cli", fake_run)
     observed = gitea.GiteaProvider().observe_branch(
         "octo/widget",
-        "refs/heads/feature/my+branch",
+        branch,
         api_base="https://gitea.example",
         token="tok",
     )
     assert observed == {
         "repository": "octo/widget",
-        "branch": "feature/my+branch",
+        "branch": expected_name,
         "head_sha": "a" * 40,
     }
     url = captured[0][captured[0].index("-X") + 2]
-    assert url == "https://gitea.example/api/v1/repos/octo/widget/branches/feature/my%2Bbranch"
+    assert url == f"https://gitea.example/api/v1/repos/octo/widget/branches/{expected_encoded}"
 
 
 @pytest.mark.parametrize("repo,branch,token", [
@@ -54,7 +61,6 @@ def test_gitea_observe_branch_returns_exact_lowercase_tip(monkeypatch: pytest.Mo
     ("octo/widget", "feature/../main", "tok"),
     ("octo/widget", "feature//main", "tok"),
     ("octo/widget", "feature?x=1", "tok"),
-    ("octo/widget", "feature#frag", "tok"),
     ("octo/widget", "main", None),
 ])
 def test_gitea_observe_branch_rejects_invalid_inputs_before_curl(
@@ -167,3 +173,38 @@ def test_github_create_pull_pins_configured_host_over_ambient_gh_host(
     assert res.number == 42
     assert captured["env"]["GH_HOST"] == expected_host
     assert captured["env"]["GH_TOKEN"] == "tok"
+    if expected_host != "github.com":
+        assert captured["env"]["GH_ENTERPRISE_TOKEN"] == "tok"
+
+
+def test_github_api_origin_normalizes_for_destination_matching_and_branch_observation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_worktrees import pr_worker_config
+    from agent_worktrees.providers import github
+
+    monkeypatch.setenv("GH_HOST", "ambient.ghe.example")
+    pr_cfg = cfg.PRConfig(enabled=True, provider="github", api_base="https://api.github.com")
+    assert github.GitHubProvider().authority_endpoint("https://api.github.com") == "github.com"
+    assert pr_worker_config.matches_remote(
+        "https://github.com/octo/widget.git", "octo/widget", pr_cfg, str(tmp_path),
+    )
+
+    captured: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _ = kwargs
+        captured.append(args)
+        payload = json.dumps({
+            "ref": "refs/heads/feature/x",
+            "object": {"type": "commit", "sha": HEAD_SHA},
+        })
+        return subprocess.CompletedProcess(args, 0, payload, "")
+
+    monkeypatch.setattr(github, "run_cli", fake_run)
+    observed = github.GitHubProvider().observe_branch(
+        "octo/widget", "feature/x", api_base="https://api.github.com", token="tok",
+    )
+    assert observed == {"repository": "octo/widget", "branch": "feature/x", "head_sha": HEAD_SHA}
+    assert captured[0][captured[0].index("--hostname") + 1] == "github.com"
+    assert captured[0][-1] == "https://api.github.com/repos/octo/widget/git/ref/heads/feature%2Fx"

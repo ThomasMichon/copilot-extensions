@@ -101,8 +101,9 @@ class GitHubProvider:
                 endpoint = parsed.hostname.lower()
                 if parsed.port is not None:
                     endpoint = f"{endpoint}:{parsed.port}"
-                return endpoint
-        return (os.environ.get("GH_HOST") or "github.com").strip().lower()
+                return "github.com" if endpoint in ("api.github.com", "api.github.com:443") else endpoint
+        host = (os.environ.get("GH_HOST") or "github.com").strip().lower()
+        return "github.com" if host in ("api.github.com", "api.github.com:443") else host
 
     def _env(self, token: str | None, *, host: str = "") -> dict[str, str]:
         env: dict[str, str] = {}
@@ -132,7 +133,6 @@ class GitHubProvider:
         for label in scope.labels:
             args += ["--label", label]
         host = self.authority_endpoint(scope.api_base)
-        host = "github.com" if host in ("api.github.com", "api.github.com:443") else host
         env = self._env(token, host=host)
         if token and host != "github.com":
             env["GH_ENTERPRISE_TOKEN"] = token

@@ -35,7 +35,7 @@ def observe_branch(
     if (
         not normalized_branch
         or normalized_branch.startswith("refs/")
-        or any(ord(char) < 33 or ord(char) == 127 or char in "?#\\" for char in normalized_branch)
+        or any(ord(char) < 33 or ord(char) == 127 or char in "?\\" for char in normalized_branch)
     ):
         raise ProviderError("Branch observation needs a nonempty branch name")
     segments = normalized_branch.split("/")
