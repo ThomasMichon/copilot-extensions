@@ -162,7 +162,10 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
         if verb == "decode":
             from .identity_github_cli import _extract_token
 
-            token = _extract_token(args.token)
+            try:
+                token = _extract_token(args.token)
+            except ValueError as exc:
+                raise identity_marker.IdentityMarkerError(str(exc)) from None
             payload = identity_marker.decrypt_identity_payload(token)
             print(json.dumps(payload, indent=2, sort_keys=True))
             return 0
@@ -193,14 +196,11 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
             if args.initialize_owner != args.confirm_first_owner:
                 raise ValueError("first-owner initialization requires both --initialize-owner and --confirm-first-owner")
             req_opt = getattr(args, "require_encrypted", None)
-            if req_opt is None:
-                try:
-                    prior = settings.load_settings()
-                except (OSError, ValueError):
-                    prior = None
-                effective_require = bool(prior and prior.get("require_encrypted"))
-            else:
-                effective_require = bool(req_opt)
+            effective_require = (
+                settings.require_encrypted_configured()
+                if req_opt is None
+                else bool(req_opt)
+            )
             to_save = {k: v for k, v in selected.items() if k != "require_encrypted"}
             if effective_require:
                 to_save["require_encrypted"] = True

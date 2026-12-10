@@ -33,7 +33,7 @@ def vault_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
         monkeypatch.delenv(var, raising=False)
     vault_cmd = str((tmp_path / "agent-vault").resolve())
     cache_dir = str((tmp_path / "cache").resolve())
-    kpdb = str((tmp_path / "Personal.kdbx").resolve())
+    kpdb = str((tmp_path / "shared.kdbx").resolve())
     return {
         "version": 1,
         "argv": [vault_cmd],
@@ -43,7 +43,7 @@ def vault_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
             "AGENT_VAULT_CACHE": "1",
             "AGENT_VAULT_CACHE_DIR": cache_dir,
             "AGENT_VAULT_PINNED_CONTEXT": json.dumps(
-                {"version": 1, "kpdb": kpdb, "group": "Aperture Science", "vault_name": "", "port": 19999}
+                {"version": 1, "kpdb": kpdb, "group": "Team", "vault_name": "", "port": 19999}
             ),
         },
     }
@@ -106,8 +106,13 @@ def test_require_encrypted_persists_preserves_and_fails_closed(
     with pytest.raises(ValueError, match="boolean"):
         settings.validate_settings({**vault_source, "require_encrypted": 1})
 
-    # Corrupted identity-vault.json fails closed for strict encryption enforcement
+    # Corrupted identity-vault.json fails closed for strict encryption enforcement,
+    # and recovering via setup without --no-require-encrypted preserves strict mode!
     settings.settings_path().write_text("{corrupt", encoding="utf-8")
+    assert identity_marker.is_encrypted_identity_required() is True
+    assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 0
+    recovered = json.loads(capsys.readouterr().out)
+    assert recovered["ready"] is True and recovered["require_encrypted"] is True
     assert identity_marker.is_encrypted_identity_required() is True
 
 
@@ -159,8 +164,16 @@ def test_vault_multikey_keyring_and_decode_cli(
     err = json.loads(capsys.readouterr().err)
     assert err["ready"] is False and err["error"] == "decode_failed"
 
+    # Codename-only marker without enc= reports decode_failed with actionable message
+    codename_only = "<!-- agent-worktrees:source codename=brisk-anvil-5678 -->"
+    parsed_missing = parser.parse_args(["identity-vault", "decode", codename_only, "--json"])
+    assert cli.cmd_identity_vault(parsed_missing) == 1
+    err_missing = json.loads(capsys.readouterr().err)
+    assert err_missing["ready"] is False and err_missing["error"] == "decode_failed"
+    assert "enc=" in err_missing["message"]
 
-def test_real_subprocess_vault_keyring_over_128_bytes(
+
+def test_real_subprocess_vault_keyring_over_128_bytes_uses_single_read(
     vault_source: dict[str, Any],
     tmp_path: Path,
 ) -> None:
@@ -172,13 +185,41 @@ def test_real_subprocess_vault_keyring_over_128_bytes(
     assert len(keyring_bytes) > 128
     payload_file = tmp_path / "keyring.json"
     payload_file.write_bytes(keyring_bytes)
+    count_file = tmp_path / "calls.txt"
 
     adapter = tmp_path / "vault_adapter.py"
     adapter.write_text(
-        f"import pathlib, sys\nsys.stdout.buffer.write(pathlib.Path({str(payload_file)!r}).read_bytes())\n",
+        f"import pathlib, sys\n"
+        f"p = pathlib.Path({str(count_file)!r})\n"
+        f"p.write_text((p.read_text() if p.exists() else '') + '1\\n', encoding='utf-8')\n"
+        f"sys.stdout.buffer.write(pathlib.Path({str(payload_file)!r}).read_bytes())\n",
         encoding="utf-8",
     )
     real_source = {**vault_source, "argv": [sys.executable, str(adapter)]}
     settings.save_settings(real_source)
     assert identity_marker.load_identity_keys() == (new_key, old_key)
+    assert len(count_file.read_text(encoding="utf-8").splitlines()) == 1
     assert cli._cache_ready(real_source) is True
+
+
+def test_agent_vault_validate_key_accepts_v1_keyring_and_rejects_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    av_src = root / "plugins" / "agent-vault" / "src"
+    if not av_src.is_dir():
+        pytest.skip("sibling plugins/agent-vault/src not present")
+    monkeypatch.syspath_prepend(str(av_src))
+    for source in (root / "libs").glob("*/src"):
+        monkeypatch.syspath_prepend(str(source))
+
+    from agent_vault import identity_key
+
+    keyring_str = identity_github.serialize_keyring(
+        "k2", {"k1": b"\x11" * 32, "k2": b"\x22" * 32},
+    ).decode("utf-8")
+    assert identity_key.validate_key(keyring_str) == keyring_str
+
+    with pytest.raises(identity_key.IdentityKeyError) as exc_info:
+        identity_key.validate_key('{"version":1,"active_kid":"missing","keys":{}}')
+    assert exc_info.value.code == "malformed_key"

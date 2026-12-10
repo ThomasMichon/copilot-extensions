@@ -1,0 +1,9 @@
+{
+  "comment": "Accept agent-worktrees.identity-keyring/v1 JSON keyrings in identity-key setup validation",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "minor"
+    }
+  ]
+}

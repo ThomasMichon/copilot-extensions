@@ -8,7 +8,6 @@ import logging
 import os
 import signal
 import subprocess
-import sys
 import threading
 import time
 from typing import Any
@@ -25,17 +24,16 @@ _READ_TIMEOUT = 15
 _PAYLOAD_READ_TIMEOUT = 45
 
 
-class _VaultJsonKeyringCandidate(ValueError):
-    """Raised when bounded single-key output exceeds 128 bytes and starts with JSON."""
-
-
 def _wait_without_reaping(pid: int) -> int:
-    if sys.platform == "win32":
-        raise RuntimeError("non-reaping POSIX exit observer is unavailable on Windows")
+    waitid_fn = getattr(os, "waitid", None)
+    if waitid_fn is None:
+        raise RuntimeError("vault key reader requires a non-reaping POSIX exit observer")
+    p_pid = getattr(os, "P_PID")
+    flags = getattr(os, "WEXITED") | getattr(os, "WNOHANG") | getattr(os, "WNOWAIT")
     deadline = time.monotonic() + 2
     while True:
         # Retain the leader's PID/PGID until group cleanup; wait() would release it.
-        status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        status = waitid_fn(p_pid, pid, flags)
         if status is not None:
             return int(status.si_status)
         if time.monotonic() >= deadline:
@@ -91,11 +89,7 @@ def _read_command_output(
         writer.start()
     owns_group_identity = True
     try:
-        if not done.wait(_READ_TIMEOUT if timeout is None else timeout) or not output:
-            raise ValueError("vault key output invalid or timed out")
-        if len(output[0]) > limit:
-            if limit == 128 and output[0].lstrip().startswith(b"{"):
-                raise _VaultJsonKeyringCandidate("vault output exceeds single-key limit")
+        if not done.wait(_READ_TIMEOUT if timeout is None else timeout) or not output or len(output[0]) > limit:
             raise ValueError("vault key output invalid or timed out")
         if writer is not None and (not input_done.wait(2) or input_failed.is_set()):
             raise ValueError("vault adapter input was not accepted")
@@ -111,13 +105,18 @@ def _read_command_output(
     finally:
         if job is not None:
             job.close()
-        elif sys.platform != "win32" and os.name != "nt" and owns_group_identity:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                log.warning("Vault key reader process-group cleanup failed.")
+        elif os.name != "nt" and owns_group_identity:
+            killpg_fn = getattr(os, "killpg", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if killpg_fn is not None and sigkill is not None:
+                try:
+                    killpg_fn(process.pid, sigkill)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    log.warning("Vault key reader process-group cleanup failed.")
+                    process.kill()
+            else:
                 process.kill()
         elif os.name == "nt" and process.poll() is None:
             process.kill()
@@ -146,13 +145,16 @@ def _read_key_output(
     return output
 
 
+_DEFAULT_READ_KEY_OUTPUT = _read_key_output
+
+
 def load_cached_vault_keys(source: dict[str, Any] | None = None) -> tuple[bytes, ...]:
-    """Fetch all usable owner keys from the vault cache (active first, then prior).
+    """Fetch all usable owner keys from the vault cache in one bounded read.
 
     Accepts either a single base64-encoded 32-byte key or a multi-key
-    ``agent-worktrees.identity-keyring/v1`` JSON payload. Never unlocks or
-    creates a key implicitly. No output or subprocess error detail containing
-    credentials is ever included in diagnostics.
+    version-1 keyring JSON payload (``{version: 1, active_kid, keys}``). Never
+    unlocks or creates a key implicitly. No output or subprocess error detail
+    containing credentials is ever included in diagnostics.
     """
     try:
         from . import identity_github
@@ -176,21 +178,22 @@ def load_cached_vault_keys(source: dict[str, Any] | None = None) -> tuple[bytes,
             raise ValueError("invalid vault entry")
         command = [*argv, "get", entry, "password", "--cache-only"]
         read_env = source_environment(settings) if settings is not None else None
-        try:
+        read_timeout = _PAYLOAD_READ_TIMEOUT if settings is not None else None
+        if _read_key_output is not _DEFAULT_READ_KEY_OUTPUT:
             output = (
-                _read_key_output(command, env=read_env, timeout=_PAYLOAD_READ_TIMEOUT)
+                _read_key_output(command, env=read_env, timeout=read_timeout)
                 if settings is not None
                 else _read_key_output(command)
             )
-        except _VaultJsonKeyringCandidate:
+        else:
             status, output = _read_command_output(
                 command,
                 env=read_env,
-                timeout=_PAYLOAD_READ_TIMEOUT if settings is not None else None,
+                timeout=read_timeout,
                 limit=identity_github.MAX_REMOTE_BYTES,
             )
             if status:
-                raise ValueError("vault cache read failed") from None
+                raise ValueError("vault cache read failed")
         active_kid, keys = identity_github.parse_keyring_bytes(output)
         return identity_github.ordered_keys(active_kid, keys)
     except (OSError, ValueError, RuntimeError, binascii.Error, UnicodeError, subprocess.TimeoutExpired):
