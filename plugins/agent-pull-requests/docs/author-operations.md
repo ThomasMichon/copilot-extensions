@@ -28,9 +28,11 @@ credential workaround or silent switch to GitHub.
 ## Arbitrary-CWD claimant custody (`--claimant-dir`)
 
 Native `author-capabilities`, `create`, `update`, `push`, `ready`, `nudge`,
-`resolve-thread`, `reopen-thread`, `merge`, `complete`, `cancel-creation`, and
-`associations` accept `--claimant-dir <abs-path>`. `author-capabilities`
-advertises this frontend support via `frontend.claimant-dir: true`.
+`resolve-thread`, `reopen-thread`, `comment`, `review`, `merge`, `complete`,
+`cancel-creation`, and `associations` accept `--claimant-dir <abs-path>`.
+`author-capabilities` advertises this frontend support via
+`frontend.claimant-dir: true` (plus `frontend.comment-post: true` and
+`frontend.review-submit: true` for candidate-fenced GitHub/Gitea feedback).
 
 Before any capability probe or Worktrees dispatch, the frontend validates that
 `--claimant-dir` is an absolute path to an existing directory without control
