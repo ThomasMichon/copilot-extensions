@@ -1,6 +1,7 @@
 """Capability-directed authorship forwarding; no alternate forge transport."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -20,11 +21,21 @@ def claimant_run_kwargs(args: Any) -> dict[str, Any]:
     return {"cwd": validate_claimant_dir(raw), "env": claimant_subprocess_env()}
 
 
+def _anchor_path(
+    raw: str, *, path_mod: Any, cwd: str, drive_cwd: Callable[[str], str],
+) -> str:
+    drive, tail = path_mod.splitdrive(raw)
+    if drive and not path_mod.isabs(tail):
+        base = drive_cwd(drive)
+        return str(path_mod.join(base, tail)) if tail else base
+    return str(path_mod.join(cwd, raw))
+
+
 def anchor_caller_path(raw: str, *, has_claimant_dir: bool) -> str:
-    """Prefix caller CWD without lexically collapsing ``..`` across symlinks."""
+    """Prefix caller CWD (or drive CWD on Windows) without collapsing ``..``."""
     if not has_claimant_dir or not raw or "\0" in raw or Path(raw).is_absolute():
         return raw
-    return os.path.join(os.getcwd(), raw)
+    return _anchor_path(raw, path_mod=os.path, cwd=os.getcwd(), drive_cwd=os.path.abspath)
 
 
 def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:

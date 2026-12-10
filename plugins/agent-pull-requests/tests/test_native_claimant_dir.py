@@ -459,6 +459,28 @@ def test_anchor_caller_path_preserves_symlink_dotdot_resolution(
     assert Path(anchored).read_text(encoding="utf-8") == "RIGHT-TARGET-BODY"
 
 
+def test_anchor_path_handles_windows_drive_relative_and_root_relative_paths() -> None:
+    import ntpath
+
+    drive_cwds = {"C:": "C:\\caller", "D:": "D:\\orig-d"}
+
+    assert native_author._anchor_path(
+        "D:body.md", path_mod=ntpath, cwd="C:\\caller", drive_cwd=drive_cwds.__getitem__,
+    ) == "D:\\orig-d\\body.md"
+    assert native_author._anchor_path(
+        "D:link\\..\\body.md", path_mod=ntpath, cwd="C:\\caller", drive_cwd=drive_cwds.__getitem__,
+    ) == "D:\\orig-d\\link\\..\\body.md"
+    assert native_author._anchor_path(
+        "D:", path_mod=ntpath, cwd="C:\\caller", drive_cwd=drive_cwds.__getitem__,
+    ) == "D:\\orig-d"
+    assert native_author._anchor_path(
+        "\\link\\..\\body.md", path_mod=ntpath, cwd="C:\\caller", drive_cwd=drive_cwds.__getitem__,
+    ) == "C:\\link\\..\\body.md"
+    assert native_author._anchor_path(
+        "link\\..\\body.md", path_mod=ntpath, cwd="C:\\caller", drive_cwd=drive_cwds.__getitem__,
+    ) == "C:\\caller\\link\\..\\body.md"
+
+
 def test_complete_and_cancel_creation_still_reject_claimant_dir(tmp_path: Path) -> None:
     aw = _fake_worktrees_bin(tmp_path)
     claimant = tmp_path / "wt"
