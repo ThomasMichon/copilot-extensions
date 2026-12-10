@@ -1,0 +1,9 @@
+{
+  "comment": "Add native merge --consent and --dry-run modes for consent-label, auto-complete, and preview parity across providers",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}
