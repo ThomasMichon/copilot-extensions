@@ -40,8 +40,8 @@ from .worktrees_runtime_contract import (
     native_write_project,
     owner_generation,
     request_selection,
-    resolve_snapshot_worktree_paths,
     set_claim_dependencies,
+    settle_unready_tokens,
     untargeted_mid_sweep_changed,
 )
 
@@ -124,6 +124,7 @@ class WorktreesRuntime:
         self._demand: dict[str, float] = {}
         self._unready_demand: set[str] = set()
         self._unready_tokens: dict[str, set[str]] = {}
+        self._attempted_unready: dict[str, set[str]] = {}
         # Monotonic start of each project's last successful publication by this
         # resident. Passive reads compare it with the bound at request time, so
         # a hung sweep loop ages out instead of vouching for an old roster.
@@ -213,17 +214,10 @@ class WorktreesRuntime:
                 self._publication_epoch += 1
                 self._reason = "ready"
                 self._error = None
-                self._unready_demand.clear()
-                self._unready_tokens.clear()
-                # A (re)elected resident proves freshness only by its own publishes.
-                self._refreshed.clear()
-                self._last_publish_incremental.clear()
-                self._changed_pending.clear()
-                self._changed_projects.clear()
-                self._targeted_projects.clear()
-                self._active_claimed.clear()
-                self._dependent_projects.clear()
-                self._project_dependencies.clear()
+                self._unready_demand.clear(); self._unready_tokens.clear(); self._attempted_unready.clear()
+                self._refreshed.clear(); self._last_publish_incremental.clear()
+                self._changed_pending.clear(); self._changed_projects.clear(); self._targeted_projects.clear()
+                self._active_claimed.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
                 self.refreshes.clear()
                 self.incremental.clear()
             self.feed.activate()
@@ -241,14 +235,9 @@ class WorktreesRuntime:
             self._activation_epoch += 1
             self._publication_epoch += 1
             self._reason = reason
-            self._unready_tokens.clear()
-            self._last_publish_incremental.clear()
-            self._changed_pending.clear()
-            self._changed_projects.clear()
-            self._targeted_projects.clear()
-            self._active_claimed.clear()
-            self._dependent_projects.clear()
-            self._project_dependencies.clear()
+            self._unready_tokens.clear(); self._attempted_unready.clear(); self._last_publish_incremental.clear()
+            self._changed_pending.clear(); self._changed_projects.clear(); self._targeted_projects.clear()
+            self._active_claimed.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
             self.refreshes.clear()
             self.incremental.clear()
         self.feed.close(reason)
@@ -495,6 +484,7 @@ class WorktreesRuntime:
         if previous is None or previous < now - _DEMAND_LINGER_SECONDS:
             self._unready_demand.discard(project)
             self._unready_tokens.pop(project, None)
+            self._attempted_unready.pop(project, None)
         self._demand[project] = now
 
     def register_project_demand(
@@ -510,14 +500,16 @@ class WorktreesRuntime:
                 return
             self._record_demand_locked(project)
             token = f"unready:{worktree_id or '*'}"
+            already_attempted = token in self._attempted_unready.get(project, ())
             is_new_unready = unready and (
                 project not in self._unready_demand
-                or (project in self._refreshed and token not in self._unready_tokens.get(project, ()))
+                or (project in self._refreshed and not already_attempted and token not in self._unready_tokens.get(project, ()))
             )
             if is_new_unready:
                 self._unready_demand.add(project)
                 if project in self._refreshed:
-                    self._unready_tokens.setdefault(project, set()).add(token)
+                    if not already_attempted:
+                        self._unready_tokens.setdefault(project, set()).add(token)
                     if target_path is not None and not self._changed_all and len(self._changed_paths) < _CHANGED_PATH_LIMIT:
                         self._changed_paths.add(target_path)
                         self._targeted_projects.add(project)
@@ -628,6 +620,8 @@ class WorktreesRuntime:
             self._unready_demand.intersection_update(self._demand)
             for stale in [p for p in self._unready_tokens if p not in self._demand]:
                 self._unready_tokens.pop(stale, None)
+            for stale in [p for p in self._attempted_unready if p not in self._demand]:
+                self._attempted_unready.pop(stale, None)
             projects = set(self._demand)
         return (
             projects | self.feed.projects() | self.agendas.feed.projects()
@@ -663,15 +657,15 @@ class WorktreesRuntime:
         self, targets: Iterable[str] | None, *, fallback_cwd: str | None = None,
     ) -> None:
         """Invalidate every project touched by a hook mutation, or globally when unknown."""
-        snapshot_roots = self.incremental.snapshot_worktree_paths()
+        root_index = self.incremental.root_index
         if targets is None:
             self.invalidate_publication()
             if fallback_cwd:
-                for wt_path in resolve_snapshot_worktree_paths(snapshot_roots, (fallback_cwd,))[0]:
+                for wt_path in root_index.match((fallback_cwd,))[0]:
                     self.note_changed(wt_path)
             return
         paths = [str(p) for p in targets if p]
-        matched, all_matched = resolve_snapshot_worktree_paths(snapshot_roots, paths, fallback_cwd=fallback_cwd)
+        matched, all_matched = root_index.match(paths, fallback_cwd=fallback_cwd)
         for wt_path in matched:
             self.note_changed(wt_path)
         if all_matched:
@@ -840,7 +834,10 @@ class WorktreesRuntime:
             with self._lock:
                 self._publication_errors.pop(project, None)
                 self._unready_demand.discard(project)
-                self._unready_tokens.pop(project, None)
+                settle_unready_tokens(
+                    project, self._unready_tokens, self._attempted_unready,
+                    is_ready=self.observations.is_ready,
+                )
                 self._refreshed[project] = started
                 self._last_publish_incremental[project] = incremental is not None
                 if (

@@ -1141,3 +1141,111 @@ def test_tool_mutation_through_symlink_alias_matches_snapshot_worktree(
     assert rt.last_publish_was_incremental("demo") is True
     _ = recs
     rt.shutdown()
+
+
+def test_repeated_missing_observation_reads_across_empty_cycles_respect_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import owner_observation_contract as obs_contract
+
+    wt_root, track_dir, rt, _calls = _setup_project(tmp_path, monkeypatch)
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"wt-{i:02d}")
+    resolver = lambda p: "demo" if str(p).startswith(str(wt_root)) else None
+    rt.set_project_resolver(resolver)
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+    external = {"demo", "sibling"}
+
+    assert cadence.select_projects(external, set(), {}, interval=30.0) == {"demo", "sibling"}
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(rt, allow_incremental=False),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 6
+    cadence.record_published("sibling", now=100.0, full=True)
+
+    # First read of a missing worktree triggers one prompt publish for demo only.
+    clock[0] = 100.2
+    missing_req = {
+        "contract_version": obs_contract.VERSION,
+        "project": "demo",
+        "worktree_id": "wt-does-not-exist",
+        "expected_head_session_id": None,
+        "after_cursor": None,
+    }
+    first = rt.observation_read(missing_req)
+    assert first["type"] == "error"
+    assert first["error"]["code"] == "unready"
+
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert cadence.select_projects(external, changed, rt.pending_refresh_ids(), interval=30.0) == {"demo"}
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(
+            rt, allow_incremental=cadence.incremental_allowed("demo"),
+        ),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 6
+    assert rt.pending_refresh_ids() == {}
+
+    # Intervening empty-pending sweep cycle.
+    clock[0] = 100.5
+    assert cadence.select_projects(external, set(), rt.pending_refresh_ids(), interval=30.0) == set()
+
+    # Repeated read of the still-missing worktree inside min_change_interval must NOT
+    # re-emit a fresh refresh token or bypass cooldown.
+    clock[0] = 101.0
+    second = rt.observation_read(missing_req)
+    assert second["type"] == "error"
+    assert rt.pending_refresh_ids() == {}
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert cadence.select_projects(external, changed, rt.pending_refresh_ids(), interval=30.0) == set()
+
+    # Once min_change_interval elapses, the deferred retry runs for demo only.
+    clock[0] = 105.2
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert cadence.select_projects(external, changed, rt.pending_refresh_ids(), interval=30.0) == {"demo"}
+    rt.shutdown()
+
+
+def test_repeated_symlink_alias_mutations_avoid_fleet_realpath_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    for i in range(10):
+        _make_record(wt_root, track_dir, f"wt-{i:02d}")
+    alias_root = tmp_path / "cached-alias-checkouts"
+    try:
+        alias_root.symlink_to(wt_root, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable in this test environment")
+    alias_wt2 = alias_root / "wt-02"
+    resolver = lambda p: "demo" if (str(p).startswith(str(wt_root)) or str(p).startswith(str(alias_root))) else None
+    rt.set_project_resolver(resolver)
+
+    # Initial publish populates SnapshotRootIndex canonical roots off state_lock.
+    assert producer.publish_active_project(rt, allow_incremental=False) == 10
+
+    orig_realpath = os.path.realpath
+    realpath_calls: list[str] = []
+
+    def counting_realpath(p: Any, *a: Any, **kw: Any) -> Any:
+        realpath_calls.append(str(p))
+        return orig_realpath(p, *a, **kw)
+
+    monkeypatch.setattr(os.path, "realpath", counting_realpath)
+
+    # Five repeated mutations through the same symlink alias must resolve realpath
+    # at most once (for the candidate only, never re-scanning all 10 published roots).
+    target_file = str(alias_wt2 / "src" / "app.py")
+    for _ in range(5):
+        rt.invalidate_targets([target_file], fallback_cwd=str(alias_wt2))
+    assert len(realpath_calls) == 1
+
+    # Next incremental sweep still updates only wt-02.
+    assert rt.take_changed_projects(resolver) == {"demo"}
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert calls["classified"] == ["wt-02"]
+    assert rt.last_publish_was_incremental("demo") is True
+    rt.shutdown()

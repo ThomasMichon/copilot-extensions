@@ -116,6 +116,11 @@ class OwnerObservationAdapter:
         if self.runtime is not None:
             self.runtime.close_admission("unavailable")
 
+    def is_ready(self, project: str, worktree_id: str) -> bool:
+        key = project, worktree_id
+        with self._condition:
+            return key in self._ready and key not in self._errors
+
     def status(self) -> dict[str, Any]:
         with self._condition:
             result = {
