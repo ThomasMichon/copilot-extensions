@@ -1941,9 +1941,9 @@ def test_pinned_resume_directory_survives_normalized_powershell_launch(
 @pytest.mark.parametrize("override,fresh_defaults", [
     ([], ["--model", "auto", "--reasoning-effort", "medium", "--fusion-tier", "high"]),
     (["--fusion-tier=max"], ["--model", "auto", "--reasoning-effort", "medium"]),
-    (["--model=fusion", "--auto-tier=intelligence"],
+    (["--model=auto", "--auto-tier=intelligence"],
      ["--reasoning-effort", "medium", "--fusion-tier", "high"]),
-    (["--model=claude-sonnet-5", "--reasoning-effort=high"], ["--fusion-tier", "high"]),
+    (["--model=claude-sonnet-5", "--reasoning-effort=high"], []),
 ])
 def test_preferences_reach_the_native_consumer_without_ambient_resume_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: bool, resuming: bool,

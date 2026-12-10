@@ -132,7 +132,7 @@ def test_only_overridden_keys_are_skipped_others_still_injected(tmp_path: Path, 
 
 
 @pytest.mark.parametrize("tier", ["high", "max"])
-def test_fusion_tier_uses_the_persisted_value(
+def test_fusion_tier_uses_the_persisted_value_when_model_is_auto(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str,
 ) -> None:
     _write_settings(
@@ -144,20 +144,64 @@ def test_fusion_tier_uses_the_persisted_value(
     ]
 
 
+@pytest.mark.parametrize("settings_model,passthrough", [
+    ("gemini-4-neon", []),
+    ("hydrafusion", []),
+    (None, []),
+    ("auto", ["--model", "gemini-4-neon"]),
+    ("auto", ["--model=claude-sonnet-5"]),
+])
+def test_fusion_tier_is_skipped_unless_effective_model_is_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    settings_model: str | None, passthrough: list[str],
+) -> None:
+    data: dict[str, object] = {
+        "effortLevel": "high",
+        "fusionTier": "high",
+        "contextTier": "long_context",
+    }
+    if settings_model is not None:
+        data["model"] = settings_model
+    _write_settings(tmp_path, monkeypatch, data)
+    flags = prefs.resolve_launch_pref_flags(passthrough)
+    assert "--fusion-tier" not in flags
+    assert "--context" in flags
+
+
+def test_fusion_tier_is_injected_when_cli_overrides_model_to_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": "gemini-4-neon", "fusionTier": "high", "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags(["--model", "AUTO"]) == [
+        "--fusion-tier", "high", "--context", "long_context",
+    ]
+
+
 @pytest.mark.parametrize("tier", [None, False, 5, [], "", "   "])
 def test_invalid_fusion_tier_does_not_add_a_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: object,
 ) -> None:
-    _write_settings(tmp_path, monkeypatch, {"fusionTier": tier, "contextTier": "long_context"})
-    assert prefs.resolve_launch_pref_flags([]) == ["--context", "long_context"]
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": "auto", "fusionTier": tier, "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags([]) == ["--model", "auto", "--context", "long_context"]
 
 
 @pytest.mark.parametrize("arguments", [["--fusion-tier", "max"], ["--fusion-tier=max"]])
 def test_explicit_fusion_tier_wins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str],
 ) -> None:
-    _write_settings(tmp_path, monkeypatch, {"fusionTier": "high", "contextTier": "long_context"})
-    assert prefs.resolve_launch_pref_flags(arguments) == ["--context", "long_context"]
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": "auto", "fusionTier": "high", "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags(arguments) == [
+        "--model", "auto", "--context", "long_context",
+    ]
 
 
 def test_resume_leaves_model_and_effort_to_the_conversation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

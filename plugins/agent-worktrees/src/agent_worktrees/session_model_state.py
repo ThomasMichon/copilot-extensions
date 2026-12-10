@@ -62,11 +62,12 @@ def _clean(value: object) -> str | None:
     return stripped or None
 
 
+def is_auto_model(model: str | None) -> bool:
+    return model is not None and model.strip().lower() == "auto"
+
+
 def _is_fusion_model(model: str | None) -> bool:
-    if model is None:
-        return True
-    lowered = model.lower()
-    return lowered == "auto" or lowered.startswith("fusion") or lowered.startswith("hydrafusion")
+    return is_auto_model(model)
 
 
 def _iter_native_flags(args: Sequence[str]) -> list[tuple[str, str | None]]:

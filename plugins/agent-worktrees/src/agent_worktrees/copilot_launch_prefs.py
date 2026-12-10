@@ -13,7 +13,8 @@ re-expresses whatever is already persisted as the matching CLI flag, so
 new conversations carry the intended model even when the persisted setting
 alone would be ignored. Resumed conversations keep Copilot's own saved model
 selection, including Fusion routing/tier or named-model reasoning effort.
-Fresh conversations also carry a configured ``fusionTier`` as ``--fusion-tier``.
+Fresh conversations also carry a configured ``fusionTier`` as ``--fusion-tier``
+only when the effective model is ``auto``.
 
 Deliberately reads the plain settings file rather than depending on
 ``agent-machines`` itself: that keeps this launch-time translation correct
@@ -162,5 +163,10 @@ def resolve_launch_pref_flags(
             continue
         if _flag_already_present(combined, flag):
             continue
+        if key == "fusionTier":
+            _, effective_model = session_model_state._flag_value(combined, "--model")
+            if not session_model_state.is_auto_model(effective_model):
+                continue
         flags.extend([flag, value])
+        combined.extend([flag, value])
     return flags

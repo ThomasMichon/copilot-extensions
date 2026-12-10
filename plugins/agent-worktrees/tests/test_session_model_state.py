@@ -221,10 +221,11 @@ def test_persisted_selection_seeds_cold_start_and_resume_fallback(
         reasoning_effort="high",
         context_tier="long_context",
     )
-    # Cold start prefers seeded selection over ambient defaults.
+    # Cold start prefers seeded selection over ambient defaults and omits fusionTier for non-auto.
     cold = prefs.resolve_launch_pref_flags([], resuming=False, persisted_selection=seeded)
     assert "--model" in cold and cold[cold.index("--model") + 1] == "gpt-6.2-astra"
     assert "--reasoning-effort" in cold and cold[cold.index("--reasoning-effort") + 1] == "high"
+    assert "--fusion-tier" not in cold
     assert "--context" in cold and cold[cold.index("--context") + 1] == "long_context"
     # Resume without events.jsonl falls back to persisted selection.
     resumed = prefs.resolve_launch_pref_flags(
