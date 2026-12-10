@@ -1,0 +1,13 @@
+{
+  "comment": "Add explicit GitHub draft-only readiness (pr-author-ready / ready) with GraphQL preflight and readback",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
