@@ -22,7 +22,7 @@ Paths below are relative to the repository root.
 | Protected inline-anchored new comments | No corresponding selected-action shape in `review_intent.py` | Unsupported by this finite protected contract; an unanchored comment is not inline coverage |
 | Standalone issue comments | No issue-publication entry in the reviewed PR workspace/CLI contract | Outside that API; adopter/SDK/MCP issue publishers require their own owner integration |
 | Other SDK/MCP or direct forge-tool writes | Workspace descriptors reuse `WorkspaceTools`; separately registered forge tools and direct vendor CLIs do not automatically traverse it | Source descriptors are not tool registration, all-tool enforcement or installed adoption |
-| Protected GitHub/Gitea equivalents | No equivalent protected native adapter in the examined submission path | Unsupported in this ADO-only executor; ordinary provider support above is not receipt parity |
+| Protected GitHub/Gitea equivalents | `pr-author-comment` / `pr-author-review` (`pr_author_feedback.py` -> `providers/github_feedback.py`, `providers/gitea_feedback.py`) and native `agent-pull-requests comment` / `review` (`native_feedback.py`) | Explicit candidate-fenced (`--expected-head` + live GitHub `observe_branch`), operation-ID-sharded ledger, and receipt-verified source delivered (#16079, #16084); ADO-only `WorkspaceOperations` executor, compact comment-identity preparation, and installed/live write adoption remain open |
 
 This is the bounded inventory of the current Worktrees/PR-owner source paths,
 not a census of independently installed tools or external forge clients.
