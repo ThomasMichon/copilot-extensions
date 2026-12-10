@@ -98,6 +98,14 @@ class RefreshRequests:
                 if value["receipt"] is None and value["error"] is None
             }
 
+    def pending_request_ids(self) -> dict[str, set[str]]:
+        with self._lock:
+            by_project: dict[str, set[str]] = {}
+            for request_id, value in self._requests.items():
+                if value["receipt"] is None and value["error"] is None:
+                    by_project.setdefault(value["project"], set()).add(request_id)
+            return by_project
+
     def reject(self, request_id: str, message: str, *, code: str = "invalid-request") -> None:
         with self._lock:
             item = self._requests.get(request_id)

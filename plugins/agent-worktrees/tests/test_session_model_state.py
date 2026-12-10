@@ -670,4 +670,28 @@ def test_deregister_preserves_persisted_context_when_events_omit_context_tier(
     )
 
 
+def test_to_cli_flags_only_emits_valid_startup_combinations() -> None:
+    # No model -> never emit --fusion-tier (Copilot rejects without auto/fusion).
+    assert sms.SessionModelSelection(fusion_tier="high").to_cli_flags([]) == []
+    # Concrete or hydrafusion model -> never emit --fusion-tier.
+    assert sms.SessionModelSelection(model="hydrafusion", fusion_tier="high").to_cli_flags([]) == [
+        "--model", "hydrafusion",
+    ]
+    # Auto/fusion with conflicting CLI flags -> never emit --fusion-tier.
+    assert sms.SessionModelSelection(model="auto", fusion_tier="max").to_cli_flags(
+        ["--auto-tier", "intelligence"],
+    ) == ["--model", "auto"]
+    # --effort alias suppresses duplicate --reasoning-effort.
+    assert sms.SessionModelSelection(
+        model="gemini-4-neon", reasoning_effort="high", context_tier="long_context",
+    ).to_cli_flags(["--effort", "low"]) == [
+        "--model", "gemini-4-neon", "--context", "long_context",
+    ]
+    # Unknown enum values are not passed through to CLI argument parsing.
+    assert sms.SessionModelSelection(
+        model="auto", reasoning_effort="bogus", fusion_tier="unmanaged", context_tier="huge",
+    ).to_cli_flags([]) == ["--model", "auto"]
+
+
+
 

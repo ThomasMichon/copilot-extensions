@@ -24,12 +24,10 @@ from agent_worktrees.worktrees_runtime import CONTRACT_VERSION, WorktreesRuntime
 from agent_worktrees.hook_facts_publication import HookFactsPublisher
 
 
-@pytest.mark.parametrize("change", [
-    "mutation", "push", "reactivation", "closed", "native-write",
-    "refresh-other-record", "refresh-other-thread", "refresh-finished",
-    "refresh-unverified", "refresh-after-verification",
-])
-def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any) -> None:
+@pytest.mark.parametrize("change", ["reactivation", "closed"])
+def test_collection_epoch_fences_closed_or_reactivated_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any,
+) -> None:
     from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
 
     owner = WorktreesRuntime(tmp_path / "current.sqlite3")
@@ -41,17 +39,51 @@ def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path: Path
     ))
 
     def records(*args: Any) -> Any:
+        if change == "reactivation":
+            owner.activate()
+        elif change == "closed":
+            owner.close_admission()
+        return []
+
+    monkeypatch.setattr(tracking, "list_records", records)
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _: sessions.SessionContext())
+    monkeypatch.setattr(sessions, "mux_status_many", lambda _: {})
+    monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
+    monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
+    try:
+        with pytest.raises(ProjectionUnavailable, match="changed before publication|not admitted"):
+            producer.publish_active_project(owner)
+        assert owner.store.read("project")["worktrees"][0]["id"] == "before"
+    finally:
+        owner.shutdown()
+
+
+@pytest.mark.parametrize("change", [
+    "mutation", "push", "native-write",
+    "refresh-other-record", "refresh-other-thread", "refresh-finished",
+    "refresh-unverified", "refresh-after-verification",
+])
+def test_mid_sweep_change_publishes_and_queues_followup_instead_of_stunlocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any,
+) -> None:
+    import threading
+
+    wake = threading.Event()
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3", wake=wake)
+    owner.activate()
+    owner.publish("project", [{"id": "before"}], observed_at=1.0)
+    wake.clear()
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: SimpleNamespace(
+        default_repo=SimpleNamespace(anchor=str(tmp_path)),
+    ))
+
+    def records(*args: Any) -> Any:
         if change == "mutation":
             owner.invalidate_publication()
         elif change == "push":
             owner.note_changed(str(tmp_path))
-        elif change == "reactivation":
-            owner.activate()
-        elif change == "closed":
-            owner.close_admission()
         elif change.startswith("refresh-"):
-            import threading
-
             path = str(tmp_path)
             with owner.refreshing_record(path) as incorporated:
                 if change == "refresh-other-record":
@@ -76,16 +108,19 @@ def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path: Path
     monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
     monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
     try:
-        def publish() -> Any:
-            with pytest.raises(ProjectionUnavailable, match="changed before publication|not admitted"):
-                producer.publish_active_project(owner)
-
         if change == "native-write":
-            monkeypatch.setattr(owner.native_observations, "compute", lambda *a: publish())
+            monkeypatch.setattr(
+                owner.native_observations, "compute",
+                lambda *a: producer.publish_active_project(owner),
+            )
             owner.native_compute("trackingWrite", {})
         else:
-            publish()
-        assert owner.store.read("project")["worktrees"][0]["id"] == "before"
+            assert producer.publish_active_project(owner) == 0
+        # Completed sweep publishes (no stun-lock) and notes the concurrent
+        # update for the next throttled sweep.
+        assert owner.store.read("project")["worktrees"] == []
+        assert "project" in owner.take_changed_projects(lambda _p: None)
+        assert wake.is_set()
     finally:
         owner.shutdown()
 
@@ -595,8 +630,6 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
     unsubscribe: Callable[[], None] = lambda: None
     try:
         owner.publish("project", [{"id": "one", "session_bound_live": True}], observed_at=1)
-        previous = owner.store.read("project")
-        previous_freshness = dict(owner._refreshed)
         assert owner.handle(query)["error"]["code"] == "unready"
         if failure == "verification-read":
             from agent_worktrees import record_liveness_refresh
@@ -674,12 +707,10 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
             "verification-read", "subscriber-write", "subscriber-other-record", "subscriber-opaque",
             "lifecycle-changed",
         }:
-            from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
-
-            with pytest.raises(ProjectionUnavailable, match="changed before publication"):
-                producer.publish_active_project(owner, **options)
-            assert owner.store.read("project") == previous
-            assert owner._refreshed == previous_freshness
+            # Mid-sweep changes publish the roster (never stun-lock), queue a
+            # follow-up sweep, and still refuse/defer the point-refresh receipt.
+            assert producer.publish_active_project(owner, **options) == len(paths)
+            assert "project" in owner.take_changed_projects(lambda _p: None)
             rejected = owner.handle(query)
             assert rejected["error"]["code"] == (
                 "unready" if failure == "subscriber-other-record" else "refresh-unavailable"
@@ -1137,7 +1168,8 @@ def test_per_project_epoch_isolates_unrelated_project_and_retries_transient_conf
 
         monkeypatch.setattr(tracking, "list_records", transient_same_project_change)
         assert producer.publish_active_project(owner, retry_epoch_conflicts=2) == 0
-        assert calls == 2
+        assert calls == 1
+        assert "project" in owner.take_changed_projects(lambda _p: None)
         reply = owner.handle({"contract_version": 1, "project": "project"})
         assert reply["ok"] is True and "availability" not in reply
 
@@ -1149,7 +1181,7 @@ def test_per_project_epoch_isolates_unrelated_project_and_retries_transient_conf
         owner.invalidate_targets(None, fallback_cwd=str(tmp_path / "other"))
         assert owner.publication_epoch("project") != epoch_before
 
-        # An active writer conflict retries instead of failing publication immediately.
+        # An active writer during a sweep publishes and queues a follow-up sweep without aborting.
         writer_calls = 0
 
         def transient_writer(*_a: Any, **_k: Any) -> list[Any]:
@@ -1162,8 +1194,12 @@ def test_per_project_epoch_isolates_unrelated_project_and_retries_transient_conf
             return []
 
         monkeypatch.setattr(tracking, "list_records", transient_writer)
-        assert producer.publish_active_project(owner, retry_epoch_conflicts=2) == 0
-        assert writer_calls == 2
+        try:
+            assert producer.publish_active_project(owner, retry_epoch_conflicts=2) == 0
+            assert writer_calls == 1
+            assert "project" in owner.take_changed_projects(lambda _p: None)
+        finally:
+            owner._project_writers.pop("project", None)
         reply = owner.handle({"contract_version": 1, "project": "project"})
         assert reply["ok"] is True and "availability" not in reply
 
@@ -1260,7 +1296,8 @@ def test_per_project_epoch_isolates_unrelated_project_and_retries_transient_conf
 
         monkeypatch.setattr(tracking, "list_records", records_with_c_change)
         assert producer.publish_active_project(owner, retry_epoch_conflicts=2) == 1
-        assert c_calls == 2
+        assert c_calls == 1
+        assert "proj-a" in owner.take_changed_projects(lambda _p: None)
         assert "proj-a" in owner._dependent_projects.get("proj-c", set())
 
         # Unsafe separator-bearing IDs, cross-machine claims, and unavailable descendant state roots
