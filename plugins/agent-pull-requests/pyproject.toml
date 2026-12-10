@@ -56,6 +56,9 @@ agent-pull-requests = "agent_pull_requests.__main__:main"
 setup = []
 start = []
 
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

@@ -68,6 +68,9 @@ dev = [
 [project.scripts]
 agent-index-engine = "agent_index_engine.app:main"
 
+[tool.copilot-extensions.application-sources]
+agent-index = "agent-index"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
