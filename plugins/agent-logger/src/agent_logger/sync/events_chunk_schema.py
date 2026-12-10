@@ -477,22 +477,28 @@ def read_last_event_id(path: Path) -> str | None:
     if size == 0:
         return None
     window = min(size, 256 * 1024)
-    with open(path, "rb") as fh:
-        fh.seek(size - window)
-        data = fh.read()
-    for raw in reversed(data.splitlines()):
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            ev_id = obj.get("id")
-            if isinstance(ev_id, str):
-                return ev_id
-    return None
+    while True:
+        with open(path, "rb") as fh:
+            fh.seek(size - window)
+            data = fh.read()
+        lines = data.splitlines()
+        # If we started mid-file, line 0 may be a truncated fragment unless window == size.
+        candidates = lines if window >= size else lines[1:]
+        for raw in reversed(candidates):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                ev_id = obj.get("id")
+                if isinstance(ev_id, str):
+                    return ev_id
+        if window >= size:
+            return None
+        window = min(size, window * 4)
 
 
 def extract_event_id(raw: bytes | None) -> str | None:

@@ -240,20 +240,24 @@ def chunk_session(
         status="failed",
     )
 
-    prev_seg_name, prefix_lines = parse_existing_prefix(events_path)
-    base_seg_num = journal_chain.segment_number(prev_seg_name) if prev_seg_name else 0
-    assert base_seg_num is not None
-    if prev_seg_name is not None:
-        prev_seg_path = resolved_dir / prev_seg_name
-        if not prev_seg_path.exists() or not journal_chain.is_plain_segment(prev_seg_path):
-            result.reason = f"existing predecessor segment missing or invalid: {prev_seg_name}"
-            return result
+    try:
+        prev_seg_name, prefix_lines = parse_existing_prefix(events_path)
+        base_seg_num = journal_chain.segment_number(prev_seg_name) if prev_seg_name else 0
+        assert base_seg_num is not None
+        if prev_seg_name is not None:
+            prev_seg_path = resolved_dir / prev_seg_name
+            if not prev_seg_path.exists() or not journal_chain.is_plain_segment(prev_seg_path):
+                result.reason = f"existing predecessor segment missing or invalid: {prev_seg_name}"
+                return result
 
-    existing_nums = [
-        num
-        for p in resolved_dir.iterdir()
-        if (num := journal_chain.segment_number(p.name)) is not None
-    ]
+        existing_nums = [
+            num
+            for p in resolved_dir.iterdir()
+            if (num := journal_chain.segment_number(p.name)) is not None
+        ]
+    except OSError as exc:
+        result.reason = str(exc)
+        return result
     max_existing = max(existing_nums) if existing_nums else 0
     if max_existing > base_seg_num:
         result.reason = (
@@ -311,7 +315,12 @@ def chunk_session(
 
     cum_bytes = 0
     last_raw_ends_newline = True
-    with open(events_path, "rb") as fh:
+    try:
+        fh_pass1 = open(events_path, "rb")
+    except OSError as exc:
+        result.reason = str(exc)
+        return result
+    with fh_pass1 as fh:
         for idx, raw in enumerate(fh):
             last_raw_ends_newline = raw.endswith(b"\n")
             raw_len = len(raw)
@@ -943,18 +952,27 @@ def chunk_inactive_sessions(
             break
         if verbose:
             print(f"session-sync chunk-events: processing {session_dir.name}...", file=sys.stderr)
-        res = chunk_session(
-            session_dir,
-            threshold_bytes=threshold_bytes,
-            max_chunk_bytes=max_chunk_bytes,
-            min_idle_seconds=min_idle_seconds,
-            fallback_tail_bytes=fallback_tail_bytes,
-            drop_noise_in_head=drop_noise_in_head,
-            backup_root=backup_root,
-            excluded_backup_roots=effective_excluded,
-            dry_run=dry_run,
-            verify=verify,
-        )
+        try:
+            res = chunk_session(
+                session_dir,
+                threshold_bytes=threshold_bytes,
+                max_chunk_bytes=max_chunk_bytes,
+                min_idle_seconds=min_idle_seconds,
+                fallback_tail_bytes=fallback_tail_bytes,
+                drop_noise_in_head=drop_noise_in_head,
+                backup_root=backup_root,
+                excluded_backup_roots=effective_excluded,
+                dry_run=dry_run,
+                verify=verify,
+            )
+        except OSError as exc:
+            res = ChunkResult(
+                session_dir.name,
+                str(session_dir / journal_chain.HEAD_SEGMENT),
+                0,
+                "failed",
+                str(exc),
+            )
         if res.status == "skipped" and res.reason != "below-threshold":
             summary.skipped_active += 1
         else:
