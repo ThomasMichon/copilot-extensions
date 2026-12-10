@@ -27,16 +27,25 @@ def ready(config: Config, repo: str, number: int) -> dict[str, Any]:
     if not repo or type(number) is not int or number < 1:
         return outcome(repo, number, error="Readiness needs a target and positive PR number")
     resolution = pr_config.resolve_repo_config_for_slug(config, repo)
-    if not resolution.resolved:
+    if not resolution.resolved or resolution.repo_config is None:
         return outcome(repo, number, error=resolution.error or "Readiness needs a registered PR target")
     policy = resolution.repo_config.pr
-    if not policy.enabled or policy.provider != "azure-devops":
+    if not policy.enabled or policy.provider not in ("azure-devops", "github"):
         return outcome(repo, number, provider=policy.provider,
                        error="Selected target does not support draft-ready")
     provider = providers.get_provider(policy.provider)
+    if policy.provider == "github":
+        from .providers.github import GitHubProvider
+        from .providers.github_readiness import ready as github_ready
+
+        if not isinstance(provider, GitHubProvider):
+            return outcome(repo, number, provider=policy.provider,
+                           error="Selected provider does not support draft-ready")
+        token = providers.account_token_for_slug(repo, policy)
+        return github_ready(provider, repo, number, api_base=policy.api_base, token=token)
     operation = getattr(provider, "ready_pull", None)
     if not callable(operation):
         return outcome(repo, number, provider=policy.provider,
                        error="Selected provider does not support draft-ready")
     token = providers.account_token_for_slug(repo, policy)
-    return operation(repo, number, api_base=policy.api_base, token=token)
+    return dict(operation(repo, number, api_base=policy.api_base, token=token))
