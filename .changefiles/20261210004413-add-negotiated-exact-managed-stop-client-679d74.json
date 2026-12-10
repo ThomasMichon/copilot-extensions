@@ -1,0 +1,9 @@
+{
+  "comment": "Add negotiated exact managed stop client and opt-in stop --bridge selector",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

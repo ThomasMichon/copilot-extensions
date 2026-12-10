@@ -486,11 +486,13 @@ that proof. No retirement of pre-expansion readers is claimed here.
 The following provider behavior is staged and is not currently enabled.
 The future optional `managed_exact_stop: 1` health capability adds
 `POST /api/v1/sessions/{managed_session_id}/stop/exact`. Its strict JSON body is
-`{"native_session_id": "<selected native ID>"}`. This provider-first expansion
-does not change ordinary `stop`/`end` selectors, add a CLI caller, or deprecate
-the existing managed stop endpoint. A caller must negotiate support with the
-executing daemon before using this route. An older or downgraded daemon cannot
-apply the request through the legacy route.
+`{"native_session_id": "<selected native ID>"}`. `BridgeClient.stop_managed_exact`
+and opt-in `agent-bridge stop --bridge <target>` negotiate `managed_exact_stop: 1`
+before posting, resolve one exact local managed bridge (supporting `--all-projects`,
+`--machine`, and `--namespace` with `--bridge`), refuse `--force`/`--grace`/`--reap-host`
+and non-managed CLI/mux targets, and never fall back to the legacy stop route.
+Plain `agent-bridge stop` (or `--legacy-selector`) retains its existing behavior
+while production exact-stop writes remain disabled (`WRITE_VERSION = 0`).
 
 The provider accepts the exact managed record ID, not a name, prefix, workspace
 handle or native alias. Its existing local ACP owner checks the same in-memory
