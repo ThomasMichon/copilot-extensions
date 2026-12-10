@@ -375,7 +375,10 @@ def _main_commits_for_dev_head(
             raise
         except PromotedFootprintError:
             continue
-        if parsed["last_promotion"]["dev_head"] == dev_head:
+        if (
+            parsed["last_promotion"]["dev_head"] == dev_head
+            and parsed["last_promotion"]["main_before"] == stop_at
+        ):
             matched.append(candidate)
     return matched
 
