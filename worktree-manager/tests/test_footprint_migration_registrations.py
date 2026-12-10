@@ -22,6 +22,7 @@ from test_footprint_migration_receivers import (
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_registration_backends as backends
 from worktree_manager import footprint_migration_registrations as regs
+from worktree_manager.footprint_migration_processes import ProcessInfo
 from worktree_manager.footprint_migration_registration_backends import (
     RUN_VALUE,
     SYSTEMD_UNIT,
@@ -456,7 +457,7 @@ def test_pre_switch_drain_stop_resumes_held_legacy_registrations(home: Path) -> 
     world = World(home)
     world.start("agent-dispatch", "legacy")
     # Unmanaged holder prevents drain from finishing, stopping before copy/switch.
-    world.running["other"] = migration.processes.ProcessInfo(
+    world.running["other"] = ProcessInfo(
         pid=99999, parent=1, exe=str(home / ".agent-dispatch" / "python.exe"),
         cmdline=f'"{home / ".agent-dispatch" / "python.exe"}" worker.py',
     )
