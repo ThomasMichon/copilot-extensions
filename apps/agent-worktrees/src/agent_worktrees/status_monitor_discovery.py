@@ -16,8 +16,10 @@ from agent_procutil import no_window_kwargs
 from agent_remote_driver.mux_creation import is_psmux
 
 from . import config as cfg
-from . import installer, mux_link, mux_status_link, sessions, tracking
+from . import config_cache, installer, mux_link, mux_status_link, sessions, tracking
 from .observation_progress import capture_inventory
+
+_DEFAULT_LIST_RECORDS = tracking.list_records
 
 LOG = logging.getLogger(__name__)
 _last_session: str | None = None
@@ -139,10 +141,17 @@ def _tracked_worktrees() -> Iterator[tuple[str, tracking.WorktreeRecord]]:
     projects = installer.read_projects_registry().get("projects", {})
     if not isinstance(projects, dict):
         return
-    for project in projects:
-        for record in tracking.list_records(cfg.tracking_dir(project)):
-            if record.status not in {"archived", "finalized"}:
-                yield project, record
+    with config_cache.cached_load_config_scope():
+        for project in projects:
+            tracking_dir = cfg.tracking_dir(project)
+            records = (
+                tracking.list_records(tracking_dir, copy_records=False)
+                if tracking.list_records is _DEFAULT_LIST_RECORDS
+                else tracking.list_records(tracking_dir)
+            )
+            for record in records:
+                if record.status not in {"archived", "finalized"}:
+                    yield project, record
 
 
 def discover_via_manager(payload: dict[str, Any]) -> dict[str, Any] | None:
