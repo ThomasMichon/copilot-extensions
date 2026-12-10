@@ -261,13 +261,21 @@ def _canonical_endpoint(provider: str, raw: object) -> str:
     return f"{parsed.scheme.lower()}://{netloc}{parsed.path.rstrip('/')}"
 
 
+def _snapshot_prefix(launch: list[str], project: str) -> list[str]:
+    if not project or project != project.strip() or project.startswith("-") or any(ord(ch) < 32 for ch in project):
+        raise ValueError("Worktrees association bundle lacks a valid project identifier")
+    return [*launch, f"--project={project}"]
+
+
 def _enrich_live(
     entries: list[dict[str, Any]],
     *,
     worktrees_command: str,
     prefix: list[str],
+    project: str,
     run_kwargs: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], bool]:
+    snapshot_prefix = _snapshot_prefix(prefix, project)
     cache: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     enriched: list[dict[str, Any]] = []
     live_complete = True
@@ -325,7 +333,7 @@ def _enrich_live(
         if key not in cache:
             try:
                 snapshot = fetch_snapshot(
-                    repo, number, worktrees_command, prefix=prefix,
+                    repo, number, worktrees_command, prefix=snapshot_prefix,
                     runner=lambda argv: _run_read(argv, timeout=NATIVE_SNAPSHOT_TIMEOUT, **run_kwargs),
                 )
                 snap_dict = snapshot.native_snapshot if isinstance(snapshot.native_snapshot, dict) else {}
@@ -484,14 +492,22 @@ def run(
         )
         claims_confirmed, pr_claims = _extract_pr_claims(assoc_bundle)
         entries: list[dict[str, Any]] = copy.deepcopy(assoc_val["associations"])
-        live_complete = True
+        enriched_complete = False
         if args.live and assoc_val["available"]:
-            entries, live_complete = _enrich_live(
+            entries, enriched_complete = _enrich_live(
                 entries,
                 worktrees_command=args.worktrees_command,
                 prefix=launch,
+                project=assoc_val["project"],
                 run_kwargs=run_kwargs,
             )
+        live_complete = bool(
+            args.live
+            and assoc_val["available"]
+            and assoc_val["complete"]
+            and assoc_val["omitted"] == 0
+            and enriched_complete
+        )
 
         payload: dict[str, Any] = {
             "schema": SCHEMA,
@@ -503,7 +519,7 @@ def run(
             "complete": assoc_val["complete"],
             "omitted": assoc_val["omitted"],
             "live_requested": bool(args.live),
-            "live_complete": live_complete if args.live else True,
+            "live_complete": live_complete,
             "associations": entries,
             "pr_claims": pr_claims,
             "claims_confirmed": claims_confirmed,

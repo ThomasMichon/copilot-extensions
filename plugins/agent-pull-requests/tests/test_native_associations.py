@@ -259,8 +259,9 @@ def test_associations_live_deduplicates_snapshots_and_reports_per_entry_failure_
                 )),
                 stderr="",
             )
-        if argv[1:3] == ["pr-watch", "snapshot"]:
-            repo, num = argv[3], int(argv[4])
+        if argv[2:4] == ["pr-watch", "snapshot"]:
+            assert argv[1] == "--project=sample"
+            repo, num = argv[4], int(argv[5])
             snapshot_calls.append((repo, num))
             if num == 10:
                 return subprocess.CompletedProcess(argv, 0, stdout=_snapshot_json(repo, num, merged=True), stderr="")
@@ -305,7 +306,7 @@ def test_associations_live_rejects_mismatched_provider_snapshot(
                 )),
                 stderr="",
             )
-        if argv[1:3] == ["pr-watch", "snapshot"]:
+        if argv[2:4] == ["pr-watch", "snapshot"]:
             return subprocess.CompletedProcess(
                 argv, 0, stdout=_snapshot_json("octo/one", 10, provider="gitea"), stderr="",
             )
@@ -409,7 +410,8 @@ def test_real_subprocess_associations_honors_claimant_dir_and_live_snapshot(
         "                }},\n"
         "            },\n"
         "        }))\n"
-        "elif sys.argv[1:3] == ['pr-watch', 'snapshot']:\n"
+        "elif sys.argv[2:4] == ['pr-watch', 'snapshot']:\n"
+        "    assert sys.argv[1] == '--project=demo'\n"
         "    print(json.dumps({'schema': 'agent-worktrees.pr-snapshot', 'version': 1, 'repo': 'o/r', 'pr': 5, 'provider': 'github', 'endpoint': 'github.com', 'api_base': '', 'pr_state': 'open', 'merged': False, 'head_sha': 'b'*40, 'base_ref': 'main', 'mergeable': True, 'checks_state': 'success', 'title': 'Demo', 'draft': False}))\n"
         "else:\n"
         "    sys.exit(2)\n",
@@ -501,7 +503,7 @@ def test_associations_live_rejects_mismatched_api_base(
                 stdout=json.dumps(_bundle(worktree_id="wt-gt", associations=[gitea_assoc])),
                 stderr="",
             )
-        if argv[1:3] == ["pr-watch", "snapshot"]:
+        if argv[2:4] == ["pr-watch", "snapshot"]:
             return subprocess.CompletedProcess(
                 argv, 0,
                 stdout=_snapshot_json(
@@ -674,8 +676,8 @@ def test_associations_settles_owned_cleanup_error_before_next_snapshot_or_return
                 )),
                 stderr="",
             )
-        if argv[1:3] == ["pr-watch", "snapshot"]:
-            repo = argv[3]
+        if argv[2:4] == ["pr-watch", "snapshot"]:
+            repo = argv[4]
             events.append(f"dispatch-{repo}")
             if repo == "octo/first":
                 raise OwnedCleanupError(None, cleanup_retry=retry_snapshot)
@@ -723,3 +725,101 @@ def test_associations_settles_owned_cleanup_error_before_next_snapshot_or_return
     out_bundle = json.loads(capsys.readouterr().out)
     assert out_bundle["available"] is False
     assert bundle_events == ["dispatch-bundle", "bundle-retry-1"]
+
+
+def test_associations_live_explicit_worktree_passes_bundle_project_from_unrelated_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    unrelated = tmp_path / "unrelated-cwd"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    snapshot_argvs: list[list[str]] = []
+
+    def fake_run(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "worktree-status-bundle":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps(_bundle(
+                    worktree_id="wt-remote-proj",
+                    project="other-project",
+                    associations=[_assoc(repo="octo/r", number=8, bound=True)],
+                )),
+                stderr="",
+            )
+        if argv[2:4] == ["pr-watch", "snapshot"]:
+            snapshot_argvs.append(argv)
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=_snapshot_json("octo/r", 8, endpoint="github.com"), stderr="",
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(native_associations, "run_observation_command", fake_run)
+    rc = cli.main([
+        "associations", "--worktree", "wt-remote-proj", "--live",
+        "--worktrees-command", str(aw), "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["live_complete"] is True
+    assert len(snapshot_argvs) == 1
+    assert snapshot_argvs[0][1] == "--project=other-project"
+
+
+def test_associations_live_marks_incomplete_when_discovery_unavailable_or_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+
+    # 1. Truncated discovery (omitted > 0, complete=False) must report live_complete=False and exit 1.
+    def fake_truncated(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "worktree-status-bundle":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps(_bundle(
+                    worktree_id="wt-trunc",
+                    associations=[_assoc(repo="octo/r", number=1, bound=True)],
+                    complete=False,
+                    omitted=3,
+                )),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=_snapshot_json("octo/r", 1, endpoint="github.com"), stderr="",
+        )
+
+    monkeypatch.setattr(native_associations, "run_observation_command", fake_truncated)
+    assert cli.main([
+        "associations", "--worktree", "wt-trunc", "--live",
+        "--worktrees-command", str(aw), "--json",
+    ]) == 1
+    trunc_out = json.loads(capsys.readouterr().out)
+    assert trunc_out["available"] is True
+    assert trunc_out["complete"] is False
+    assert trunc_out["omitted"] == 3
+    assert trunc_out["live_requested"] is True
+    assert trunc_out["live_complete"] is False
+    assert trunc_out["associations"][0]["live"]["available"] is True
+
+    # 2. Unavailable association fact under --live must also report live_complete=False and exit 1.
+    def fake_unavail(argv: list[str], *, timeout: float, **_k: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout=json.dumps(_bundle(
+                worktree_id="wt-unavail",
+                available=False,
+                complete=False,
+                reason="record-changed",
+            )),
+            stderr="",
+        )
+
+    monkeypatch.setattr(native_associations, "run_observation_command", fake_unavail)
+    assert cli.main([
+        "associations", "--worktree", "wt-unavail", "--live",
+        "--worktrees-command", str(aw), "--json",
+    ]) == 1
+    unavail_out = json.loads(capsys.readouterr().out)
+    assert unavail_out["available"] is False
+    assert unavail_out["live_requested"] is True
+    assert unavail_out["live_complete"] is False
