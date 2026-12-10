@@ -152,12 +152,7 @@ def _verify_setup(directory: Path, *, locked: bool = True) -> None:
             raise ValueError(f"application setup input is unavailable: {path}")
 
 
-def plan(
-    footprint: Path, apps_root: Path, *, selected: tuple[str, ...] = (),
-) -> tuple[Application, ...]:
-    """Order explicit IPC dependency edges; never resolve or build packages."""
-    footprint = _ordinary(footprint.absolute())
-    apps_root = _ordinary(apps_root.absolute())
+def _parse_footprint_apps(footprint: Path) -> list[dict[str, Any]]:
     record = json.loads(_read_footprint(footprint), object_pairs_hook=_unique)
     if (
         not isinstance(record, dict) or set(record) != {"schema", "version", "apps"}
@@ -166,10 +161,8 @@ def plan(
         or not isinstance(record["apps"], list) or not 0 < len(record["apps"]) <= 64
     ):
         raise ValueError("unsupported application footprint declaration")
-    applications: dict[str, Application] = {}
-    commands: dict[str, str] = {}
-    environments: set[str] = set()
-    retained_bytes = 0
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
     for row in record["apps"]:
         if (
             not isinstance(row, dict) or set(row) != {"name", "version", "dependencies"}
@@ -180,9 +173,31 @@ def plan(
             or any(not isinstance(name, str) or not _NAME.fullmatch(name)
                    for name in row["dependencies"])
             or len(set(row["dependencies"])) != len(row["dependencies"])
-            or row["name"] in applications
+            or row["name"] in seen
         ):
             raise ValueError("invalid or duplicate application footprint entry")
+        seen.add(row["name"])
+        rows.append(row)
+    return rows
+
+
+def inventory(footprint: Path) -> tuple[str, ...]:
+    """Return the validated application names declared in ``footprint`` without planning conflicts."""
+    footprint = _ordinary(footprint.absolute())
+    return tuple(row["name"] for row in _parse_footprint_apps(footprint))
+
+
+def plan(
+    footprint: Path, apps_root: Path, *, selected: tuple[str, ...] = (),
+) -> tuple[Application, ...]:
+    """Order explicit IPC dependency edges; never resolve or build packages."""
+    footprint = _ordinary(footprint.absolute())
+    apps_root = _ordinary(apps_root.absolute())
+    rows = _parse_footprint_apps(footprint)
+    applications: dict[str, Application] = {}
+    app_commands: dict[str, tuple[str, ...]] = {}
+    retained_bytes = 0
+    for row in rows:
         name, version = row["name"], row["version"]
         source = footprint / "apps" / name
         root = apps_root / name
@@ -204,14 +219,8 @@ def plan(
             or app["construction"].get("runtime_version") != version
         ):
             raise ValueError(f"application differs from its footprint entry: {name}")
-        if app["root_environment"] in environments:
-            raise ValueError("application root-environment declarations conflict")
-        environments.add(app["root_environment"])
-        for command in app["commands"]:
-            if command in commands:
-                raise ValueError(f"application command has multiple owners: {command}")
-            commands[command] = name
         _verify_setup(source)
+        app_commands[name] = tuple(app["commands"])
         applications[name] = Application(
             name, version, source, root, app["root_environment"],
             declaration, tuple(row["dependencies"]),
@@ -229,7 +238,18 @@ def plan(
     for name in reversed(ordered):
         if name in wanted:
             wanted.update(graph[name])
-    return tuple(applications[name] for name in ordered if name in wanted)
+    planned = tuple(applications[name] for name in ordered if name in wanted)
+    environments: set[str] = set()
+    commands: dict[str, str] = {}
+    for item in planned:
+        if item.environment in environments:
+            raise ValueError("application root-environment declarations conflict")
+        environments.add(item.environment)
+        for command in app_commands[item.name]:
+            if command in commands:
+                raise ValueError(f"application command has multiple owners: {command}")
+            commands[command] = item.name
+    return planned
 
 
 def _selector_path(home: Path | None = None) -> Path:

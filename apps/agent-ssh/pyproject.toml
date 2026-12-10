@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-ssh"
-version = "0.4.13-dev1"
+version = "0.4.14-dev1"
 description = "SSH profile emitter, verifier, and transport-provider contract for the agent fabric"
 readme = "README.md"
 license = "MIT"
@@ -74,6 +74,9 @@ agent-remote-login-shell = { path = "libs/remote-login-shell" }
 
 [project.scripts]
 agent-ssh = "agent_ssh.__main__:main"
+
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
 
 [tool.setuptools.packages.find]
 where = ["src"]
