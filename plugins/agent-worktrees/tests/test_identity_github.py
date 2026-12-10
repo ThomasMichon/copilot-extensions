@@ -515,3 +515,21 @@ def test_preflight_pr_encryption_uses_frozen_policy_and_blocks_push_changes_befo
         record, codename_pr, live_attribution=False, source_attribution_configured=False,
     )
     assert err is not None and "Encrypted PR attribution is required" in err
+
+    # Readable key + unavailable crypto backend MUST fail preflight before any push
+    key_file = tmp_path / "k.key"
+    key_file.write_text(base64.b64encode(b"\x55" * 32).decode("ascii"), encoding="utf-8")
+    monkeypatch.setenv(identity_marker.KEY_ENV_VAR, str(key_file))
+    monkeypatch.setattr(
+        identity_marker, "_aesgcm",
+        lambda k: (_ for _ in ()).throw(identity_marker.IdentityMarkerError("no crypto")),
+    )
+    err_crypto = identity_marker.preflight_pr_encryption(
+        record, codename_pr, live_attribution="codename", source_attribution_configured=True,
+    )
+    assert err_crypto is not None and "encryption backend is unavailable" in err_crypto
+
+    # Non-null invalid record must raise in strict mode rather than returning None
+    bad_record = SimpleNamespace(worktree_id="", machine="", execution_machine="", sessions=[])
+    with pytest.raises(identity_marker.IdentityMarkerError):
+        root_chain._identity_field_for_marker(bad_record, SimpleNamespace(repo_name="demo", machine="h"))  # type: ignore[arg-type]

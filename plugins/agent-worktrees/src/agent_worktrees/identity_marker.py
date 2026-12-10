@@ -173,10 +173,17 @@ def preflight_codename_encryption(
                 "Encrypted PR attribution is required, but this worktree's codename "
                 "provenance is not authorized for publication."
             )
-    if load_identity_key() is None:
+    key = load_identity_key()
+    if key is None:
         return (
             "Encrypted PR attribution is required, but no shared identity key is available. "
             "Run `agent-worktrees identity-github refresh` (or `identity-vault setup`)."
+        )
+    try:
+        _aesgcm(key).encrypt(b"\x00" * NONCE_BYTES, b"{}", None)
+    except Exception:
+        return (
+            "Encrypted PR attribution is required, but the encryption backend is unavailable."
         )
     return None
 
@@ -202,6 +209,31 @@ def preflight_pr_encryption(
         effective_attribution=effective,
         source_attribution_configured=explicit,
         allow_missing_codename=allow_missing_codename,
+    )
+
+
+def preflight_create_encryption(
+    record: tracking.WorktreeRecord | None,
+    *,
+    new: bool,
+    branch: str | None,
+    live_attribution: object,
+    source_attribution_configured: bool,
+) -> str | None:
+    """Resolve any live reused PR target and preflight its effective encryption policy."""
+    cand = None if new or record is None else (record.active_pr() or record.pr)
+    existing = (
+        cand
+        if cand is not None
+        and cand.state in ("", "open", "creating")
+        and (not branch or cand.branch == branch)
+        else None
+    )
+    return preflight_pr_encryption(
+        record, existing,
+        live_attribution=live_attribution,
+        source_attribution_configured=source_attribution_configured,
+        allow_missing_codename=True,
     )
 
 

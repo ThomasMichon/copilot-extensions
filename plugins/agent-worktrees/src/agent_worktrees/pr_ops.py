@@ -468,11 +468,9 @@ def create_pr(
             source_attribution_configured=prcfg.source_attribution_configured,
         )
     from . import identity_marker as _id_marker
-    _existing_pr = None if new or record is None else (record.active_pr() or record.pr)
-    _enc_err = _id_marker.preflight_pr_encryption(
-        record, _existing_pr, live_attribution=_want_attribution,
+    _enc_err = _id_marker.preflight_create_encryption(
+        record, new=new, branch=branch, live_attribution=_want_attribution,
         source_attribution_configured=prcfg.source_attribution_configured,
-        allow_missing_codename=True,
     )
     if _enc_err:
         return {**base, "error": _enc_err}

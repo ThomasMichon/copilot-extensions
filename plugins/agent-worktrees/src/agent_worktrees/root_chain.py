@@ -603,9 +603,14 @@ def _identity_field_for_marker(
             )
         return None
     project = getattr(config, "repo_name", None) or ""
-    return identity_marker.identity_marker_field_for_record(
+    token = identity_marker.identity_marker_field_for_record(
         record, project=project, head=head, this_machine=getattr(config, "machine", "") or "",
     )
+    if not token and identity_marker.is_encrypted_identity_required():
+        raise identity_marker.IdentityMarkerError(
+            "Encrypted PR attribution is required, but source identity encryption produced no envelope."
+        )
+    return token
 
 
 def build_codename_marker_with_root(
