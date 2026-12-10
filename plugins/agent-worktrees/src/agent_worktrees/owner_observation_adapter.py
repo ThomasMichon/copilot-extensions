@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import config as cfg
 from . import owner_observation_contract as c
@@ -116,7 +116,12 @@ class OwnerObservationAdapter:
         if self.runtime is not None:
             self.runtime.close_admission("unavailable")
 
-    def status(self) -> dict:
+    def is_ready(self, project: str, worktree_id: str) -> bool:
+        key = project, worktree_id
+        with self._condition:
+            return key in self._ready and key not in self._errors
+
+    def status(self) -> dict[str, Any]:
         with self._condition:
             result = {
                 "contract_version": 1,
@@ -160,7 +165,7 @@ class OwnerObservationAdapter:
                 self._errors.pop(key, None)
 
     def select(
-        self, payload: dict, *, history: bool = False
+        self, payload: dict[str, Any], *, history: bool = False
     ) -> tuple[c.Selection, OwnerObservationRuntime, object]:
         selected, _values = c.request(payload, history=history)
         if cfg._PROJECT_NAME_RE.fullmatch(selected.project) is None:
@@ -178,7 +183,9 @@ class OwnerObservationAdapter:
             unready = key not in self._ready or key in self._errors
             runtime = self.runtime
             epoch = self._epoch
-        self.owner.register_project_demand(selected.project, unready=unready)
+        self.owner.register_project_demand(
+            selected.project, unready=unready, worktree_id=selected.worktree_id,
+        )
         return selected, runtime, epoch
 
     def gate(
@@ -216,7 +223,7 @@ class OwnerObservationAdapter:
             raise c.ObservationError("accepted selection has not been materialized", code)
         return ready
 
-    def point(self, payload: dict, *, history: bool = False) -> dict:
+    def point(self, payload: dict[str, Any], *, history: bool = False) -> dict[str, Any]:
         runtime: OwnerObservationRuntime | None = None
         epoch = object()
         with self._condition:
@@ -383,7 +390,7 @@ class OwnerObservationAdapter:
                     expected_cursor=cursor,
                 )
 
-    def stream(self, payload: dict, disconnected: Callable[[], bool]) -> Iterator[dict]:
+    def stream(self, payload: dict[str, Any], disconnected: Callable[[], bool]) -> Iterator[dict[str, Any]]:
         from .owner_observation_provider_feed import stream
 
         yield from stream(self, payload, disconnected)

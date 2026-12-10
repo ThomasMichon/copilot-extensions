@@ -536,8 +536,9 @@ def test_roster_publish_cadence_skips_unrelated_fresh_projects_on_targeted_early
         external | {"proj-c"}, set(), set(), interval=30.0,
     ) == {"proj-a"}
 
-    # Untargeted early wake (e.g. handoffWake) still publishes every external project.
-    assert cadence.select_projects(external, set(), set(), interval=30.0) == {"proj-a", "proj-b"}
+    # Non-roster early wake (e.g. postToolUse segment invalidation or observation
+    # wake) must NOT fan out full publications to fresh projects.
+    assert cadence.select_projects(external, set(), set(), interval=30.0) == set()
 
     # Once proj-b reaches its 30s backstop, even a proj-a wake includes overdue proj-b.
     clock[0] = 130.0
