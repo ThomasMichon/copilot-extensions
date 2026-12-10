@@ -876,3 +876,38 @@ def test_retry_during_preflight_outage_preserves_consumed_uncertainty_and_confli
     assert gt_confirmed_replay["actions"]["comment"]["status"] == "confirmed"
     assert gt_confirmed_replay["receipt"]["id"] == 500
     assert gt_confirmed_replay["reconciliation_error"]
+
+    # Partial preflight failure: /user resolves a DIFFERENT actor, then PR read fails -> operation-conflict.
+    def gh_other_actor_pr_down(
+        args: list[str], *, env: dict[str, str] | None = None,
+        input_text: str | None = None, **_: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        if args[-1] == "user":
+            return subprocess.CompletedProcess(args, 0, _http(200, {"login": "other-actor"}), "")
+        raise OSError("PR read outage")
+
+    gh_actor_conflict = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="confirmed-outage-gh", body="Confirmed body",
+        token="tok", state_dir=tmp_path, runner=gh_other_actor_pr_down,
+    )
+    assert gh_actor_conflict["ok"] is False
+    assert gh_actor_conflict["reason"] == "operation-conflict"
+    assert gh_actor_conflict["actions"]["comment"]["status"] == "not-attempted"
+
+    def gt_other_actor_pr_down(
+        method: str, url: str, token: str, *, payload: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
+        if url.endswith("/api/v1/user"):
+            return 200, json.dumps({"login": "bob"})
+        return 503, json.dumps({"message": "PR read outage"})
+
+    gt_actor_conflict = gitea_feedback.post_comment(
+        gt_prov, GITEA_REPO, 9,
+        expected_head=HEAD_SHA, operation_id="confirmed-outage-gt", body="Confirmed body",
+        api_base="https://gitea.local", token="gitea-secret",
+        state_dir=tmp_path, curl_runner=gt_other_actor_pr_down,
+    )
+    assert gt_actor_conflict["ok"] is False
+    assert gt_actor_conflict["reason"] == "operation-conflict"
+    assert gt_actor_conflict["actions"]["comment"]["status"] == "not-attempted"

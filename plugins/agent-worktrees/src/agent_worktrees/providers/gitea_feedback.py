@@ -337,10 +337,13 @@ class _GiteaFeedbackExecutor:
         self, prior: dict[str, Any], caller_hash: str, exc: Exception,
     ) -> dict[str, Any]:
         """Preserve consumed uncertainty when preflight refresh fails during an outage."""
-        if prior.get("caller_hash") != caller_hash:
+        if (
+            prior.get("caller_hash") != caller_hash
+            or (self.actor is not None and prior.get("actor") != self.actor)
+        ):
             res = self.result(
                 reason="operation-conflict",
-                error="Operation ID already binds another target, action, head or payload",
+                error="Operation ID already binds another target, actor, action, head or payload",
             )
             res["original_operation"] = deepcopy(prior.get("result"))
             return res
