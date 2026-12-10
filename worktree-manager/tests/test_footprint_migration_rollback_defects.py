@@ -572,12 +572,18 @@ def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: P
         cmdline=linux_cmdline,
         argv=linux_argv,
     )
+    bash_errexit_plan = ProcessInfo(
+        pid=5008, parent=1,
+        exe="/bin/bash",
+        cmdline=f"bash -e {slot / 'worktree-manager.sh'} footprint migrate --plan",
+    )
 
     result = processes.census(
         [root, spaced_root],
         enumerator=lambda: [
             status_poller, plan_reader, pwsh_status,
-            mutating_apply, wrapped_status, bundled_bash_inline, linux_spaced_status,
+            mutating_apply, wrapped_status, bundled_bash_inline,
+            linux_spaced_status, bash_errexit_plan,
         ],
         self_pid=9999,
     )
@@ -587,6 +593,7 @@ def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: P
     assert excluded_reasons[5002] == "migration-observer"
     assert excluded_reasons[5003] == "migration-observer"
     assert excluded_reasons[5007] == "migration-observer"
+    assert excluded_reasons[5008] == "migration-observer"
     assert 5004 in holder_pids
     assert 5005 in holder_pids
     assert 5006 in holder_pids

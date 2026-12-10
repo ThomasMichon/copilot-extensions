@@ -352,7 +352,7 @@ def _manager_daemon(launch: _Launch | None) -> bool:
 _READ_ONLY_MIGRATION_MODES = frozenset({"--status", "--plan"})
 _MUTATING_MIGRATION_MODES = frozenset({"--apply", "--rollback", "--settle-launch"})
 _SHELL_HOSTS = frozenset({"pwsh", "powershell", "bash", "sh", "dash", "zsh"})
-_SHELL_INLINE = frozenset({"-c", "-command", "-encodedcommand", "-ec", "-e", "-commandwithargs", "-cwa"})
+_PWSH_INLINE = frozenset({"-c", "-command", "-encodedcommand", "-ec", "-e", "-commandwithargs", "-cwa"})
 _SHELL_VALUED = frozenset({
     "-executionpolicy", "-ep", "-ex", "-workingdirectory", "-wd", "-windowstyle", "-w",
     "-configurationname", "-inputformat", "-outputformat", "-settingsfile", "-custompipename",
@@ -365,23 +365,24 @@ def _unwrap_shell_script(launch: _Launch) -> tuple[str | None, tuple[str, ...]]:
     host = _stem(launch.argv0)
     if host not in _SHELL_HOSTS:
         return None, ()
+    is_pwsh = host in ("pwsh", "powershell")
     args = launch.args
     index = 0
     while index < len(args):
         token = args[index]
         lowered = token.casefold()
-        if lowered in ("-file", "-f") and host in ("pwsh", "powershell"):
+        if is_pwsh and lowered in ("-file", "-f"):
             if index + 1 < len(args):
                 return args[index + 1], args[index + 2:]
             return None, ()
-        if lowered == "--" and host not in ("pwsh", "powershell"):
+        if not is_pwsh and lowered == "--":
             if index + 1 < len(args):
                 return args[index + 1], args[index + 2:]
             return None, ()
-        if lowered in _SHELL_INLINE:
+        if is_pwsh and lowered in _PWSH_INLINE:
             return None, ()
         if (
-            host not in ("pwsh", "powershell")
+            not is_pwsh
             and lowered.startswith("-")
             and not lowered.startswith("--")
             and ("c" in lowered[1:] or "s" in lowered[1:])
