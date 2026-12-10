@@ -303,10 +303,10 @@ def service_for(process: ProcessInfo) -> Service | None:
 def incoming_writer_blockers(
     holders: Sequence[ProcessInfo],
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """E12: classify incoming-side writers that compensation cannot stop automatically."""
+    """E12: classify incoming-side writers that quiesce/drain will not stop."""
     blockers = [
         classify(process) for process in holders
-        if service_for(process) is None and not hosted_session(process)
+        if not hosted_session(process)
     ]
     if not blockers:
         return [], None
@@ -455,7 +455,7 @@ def side_environment(
     child[f"{prefix}_INSTALL_DIR"] = root
     child[f"{prefix}_ROOT"] = root
     child[f"{prefix}_HOME"] = root
-    child.setdefault(f"{prefix}_COMMAND_MODULE", app.replace("-", "_"))
+    child[f"{prefix}_COMMAND_MODULE"] = app.replace("-", "_")
     child.setdefault("PYTHONUTF8", "1")
     return child
 
@@ -477,6 +477,8 @@ def launcher_argv(path: Path, arguments: Iterable[str]) -> list[str]:
         ]
     if suffix in (".cmd", ".bat"):
         return [os.environ.get("ComSpec") or "cmd.exe", "/d", "/c", str(path), *arguments]
+    if suffix == ".sh":
+        return [shutil.which("bash") or "bash", str(path), *arguments]
     return [str(path), *arguments]
 
 

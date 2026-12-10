@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -356,10 +357,55 @@ def test_e10_side_launcher_resolves_legacy_dispatch_runtime_gate(home: Path) -> 
     assert pin_root is True
 
     env = services.side_environment(
-        services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=pin_root,
+        services.scrubbed_environment({"AGENT_DISPATCH_COMMAND_MODULE": "agent_dispatch.board_cli"}),
+        home, "agent-dispatch", "legacy", pin_root=pin_root,
     )
     assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(legacy_root)
     assert env["AGENT_DISPATCH_COMMAND_MODULE"] == "agent_dispatch"
     assert env["PYTHONUTF8"] == "1"
+
+    # POSIX runtime-gate.sh is installed non-executable; launcher_argv invokes it through bash.
+    sh_gate = write(legacy_root / "bin" / "runtime-gate.sh", "echo gate-ok:$1\n")
+    sh_argv = services.launcher_argv(sh_gate, ("_stop-coordinator",))
+    assert Path(sh_argv[0]).stem.lower() == "bash", sh_argv
+    assert sh_argv[1:] == [str(sh_gate), "_stop-coordinator"]
+    if os.name != "nt":
+        sh_gate.chmod(0o644)
+        completed = subprocess.run(sh_argv, capture_output=True, text=True, check=False)
+        assert completed.returncode == 0, completed.stderr
+        assert "gate-ok:_stop-coordinator" in completed.stdout
+
+
+def test_e12_rollback_plan_refuses_when_incoming_service_is_already_running(home: Path) -> None:
+    """E12: an already-running legacy Dispatch coordinator blocks rollback before copy_back()."""
+    dispatch_profile(home)
+    write(home / ".copilot-extensions" / "install-footprint", "new\n")
+    applied_id = "20261210T041500Z-eeee5555"
+    services.snapshot(home, ["worktree-manager", "agent-dispatch"],
+                      states.migration_dir(home, applied_id) / "launchers")
+    states.write_journal(home, {
+        "schema": states.JOURNAL_SCHEMA,
+        "version": 1,
+        "migrationId": applied_id,
+        "sequence": 1,
+        "direction": migration.FORWARD,
+        "state": "switched",
+        "createdAt": "2026-12-10T04:15:00Z",
+        "home": str(home),
+        "entries": [],
+        "restart": [],
+    })
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+
+    planned = run(migration.plan, home, steps, enumerator=world.enumerate)
+    assert planned["ready"] is False
+    incoming_refusals = [r for r in planned["refusals"] if r["reason"] == "incoming-writers-running"]
+    assert len(incoming_refusals) == 1, planned["refusals"]
+    assert any(h["class"] == "service" and h["app"] == "agent-dispatch"
+               for h in incoming_refusals[0]["holders"])
+
 
 
