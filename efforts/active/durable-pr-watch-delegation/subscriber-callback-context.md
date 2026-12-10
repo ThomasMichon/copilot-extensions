@@ -17,9 +17,11 @@ adoption (#15992) are merged. Provider-side `subscriber_cwd/v1` capability
 advertisement, `legacy_callback_cwd/v1` and `acknowledged_notifications/v1`
 callback-cwd validation/execution, and `stateByVersion["2"]` subscription-ID
 map persistence are implemented on active isolated authority (gated off for
-ordinary legacy `watch-subscriptions.json` writers); CLI `--notify-context`
-migration, native Windows/POSIX-boot qualification, and ordinary startup
-integration remain open.
+ordinary legacy `watch-subscriptions.json` writers); the strict subscribe CLI
+selector `--notify-context caller|legacy` is implemented (defaulting to
+`legacy` until provider support is published separately from flipping the CLI
+default to `caller`); ordinary startup integration, native Windows/POSIX-boot
+qualification, and caller-default cutover remain open.
 **Scope:** P5947-3/4, V5947-3/4 and G5947-3/4. This does not complete those
 items, expiry acceptance, M1, or the parent effort.
 **Vision reconciliation:** Closes the existing
