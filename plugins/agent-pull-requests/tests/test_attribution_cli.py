@@ -264,3 +264,106 @@ def test_human_output_escapes_control_chars_and_handles_launch_timeout_and_unsup
     )
     assert dec_args.handler(dec_args) == 2
     assert json.loads(capsys.readouterr().err)["unsupported"] is True
+
+
+def test_real_agent_worktrees_parser_and_decode_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify attribution sweep and decode emit exact CLI arguments accepted by the
+    landed agent-worktrees pr-sweep and identity-github parsers (Linux + Windows)."""
+    import argparse
+    import base64
+    import contextlib
+    import io
+
+    root = Path(__file__).resolve().parents[3]
+    wt_src = root / "plugins" / "agent-worktrees" / "src"
+    if not wt_src.is_dir():
+        pytest.skip("sibling plugins/agent-worktrees/src not present in standalone test layout")
+    monkeypatch.syspath_prepend(str(wt_src))
+    for source in (root / "libs").glob("*/src"):
+        monkeypatch.syspath_prepend(str(source))
+
+    from agent_worktrees import (
+        config as aw_cfg,
+        identity_github_cli,
+        identity_marker,
+        pr_sweep as aw_pr_sweep,
+        pr_sweep_cli,
+        pr_sweep_transport,
+    )
+
+    wt_cmd = str((tmp_path / "agent-worktrees").resolve())
+    key = b"\x42" * 32
+    key_file = tmp_path / "id.key"
+    key_file.write_text(base64.b64encode(key).decode("ascii"), encoding="utf-8")
+    monkeypatch.setenv(identity_marker.KEY_ENV_VAR, str(key_file))
+    payload = identity_marker.build_identity_payload(
+        worktree_id="brisk-anvil-1a2b", machine="work-box", project="widgets",
+    )
+    token = identity_marker.encrypt_identity_payload(payload, key=key)
+    assert isinstance(token, str)
+
+    # 1. Run attribution decode -> real identity_github_cli parser + AES-GCM decryption
+    def run_real_decode(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        identity_github_cli.add_parsers(sub)
+        parsed = parser.parse_args(argv[1:])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = identity_github_cli.cmd_identity_github(parsed)
+        return subprocess.CompletedProcess(argv, rc, buf.getvalue(), "")
+
+    monkeypatch.setattr(attribution_cli, "_run_peer", run_real_decode)
+    dec_args = cli.build_parser().parse_args([
+        "attribution", "decode", token, "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert dec_args.handler(dec_args) == 0
+    dec_out = json.loads(capsys.readouterr().out)
+    assert dec_out["machine"] == "work-box"
+    assert dec_out["worktree_id"] == "brisk-anvil-1a2b"
+    assert dec_out["project"] == "widgets"
+
+    # 2. Run attribution sweep (--match-patch-id --author) -> real pr_sweep_cli parser + join
+    conf = aw_cfg.Config(
+        srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="widgets",
+        repos={"widgets": aw_cfg.RepoConfig(anchor=str(tmp_path), worktree_root=str(tmp_path))},
+    )
+    monkeypatch.setattr(aw_cfg, "load_config", lambda: conf)
+    monkeypatch.setattr(aw_pr_sweep, "provider_inventory", lambda repo, c: {
+        "status": "ok", "complete": True, "authority": "github.com",
+        "checked_utc": "2026-12-01T00:00:00Z",
+        "prs": [{
+            "number": 101, "url": "https://github.com/example/widgets/pull/101",
+            "title": "Encrypted PR", "author": "alice", "head_sha": "c" * 40,
+            "head_ref": "pr/enc-1a2b", "created_at": "2026-12-01T00:00:00Z",
+            "source_attribution": {"codename": "brisk-anvil-1a2b", "has_enc": True, "enc": token},
+        }],
+    })
+    monkeypatch.setattr(aw_pr_sweep, "collect_local", lambda repo, c, **_k: {
+        "schema": aw_pr_sweep.SCHEMA, "version": 1, "repo": repo, "cell": "host-a/linux",
+        "checked_utc": "2026-12-01T00:00:00Z", "roots": [], "claims": [], "errors": [],
+    })
+    monkeypatch.setattr(pr_sweep_transport, "targets", lambda c, fleet: [
+        {"cell": "host-a/linux", "local": True, "available": True, "shell": "", "alias": ""},
+    ])
+
+    def run_real_sweep(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        assert argv[1] == "pr-sweep"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = pr_sweep_cli.run_pr_sweep(argv[2:])
+        return subprocess.CompletedProcess(argv, rc, buf.getvalue(), "")
+
+    monkeypatch.setattr(attribution_cli, "_run_peer", run_real_sweep)
+    sweep_args = cli.build_parser().parse_args([
+        "attribution", "sweep", "--repo", "example/widgets",
+        "--author", "alice", "--match-patch-id", "--worktrees-command", wt_cmd, "--json",
+    ])
+    assert sweep_args.handler(sweep_args) == 0
+    sweep_out = json.loads(capsys.readouterr().out)
+    assert sweep_out["complete"] is True
+    assert sweep_out["summary"]["attributed_count"] == 1
+    assert sweep_out["prs"][0]["resolved_owner"]["machine"] == "work-box"
+    assert sweep_out["prs"][0]["resolved_owner"]["source"] == "decrypted-identity"
