@@ -39,6 +39,20 @@ the real-machine dogfood and a fleet
 [migration](app-footprint-transition.md#real-machine-migration-operator-directed)
 (F6); the default flip stays an operator decision.
 
+**Source footprint vs. promoted footprint (2026-12-09 amendment, merged in #15959):**
+a **source footprint** (raw `dev`, PR branch, or worktree) is never a valid
+install-source; promotion turns it into a **promoted footprint**, which is the
+only valid install-source. Repository suite declarations may pin only
+promoted-footprint refspecs (`main`, `main` ancestors, or promotion-snapshot
+branches) or a registered repository name resolving to a local promoted-footprint
+folder. A machine-local override may redirect the install-source to a local
+folder receiving atomic local-promotion snapshots (consuming its locally-produced
+wheels), while unoverridden machines resolve remote promoted refs and pull
+pre-built GitHub Release wheels (preserving `runtime-assembly`'s governed
+client-source fallback from verified promoted inputs when Release assets are
+unavailable). See [F7](#manager-owned-application-footprints) and
+[app-footprint-transition.md](app-footprint-transition.md#promotion-produces-the-installable-unit).
+
 > For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
 
 Use the [portfolio manifest](portfolio-manifest.md) as the work queue:
@@ -922,6 +936,23 @@ Existing checked rows below retain only their historical scope.
   fix #15681, route legacy launchers by the selector, add a journaled,
   reversible Manager-owned `footprint migrate`, dogfood with a rollback drill
   and soak, then migrate the fleet one machine at a time with SSH kept up.
+- [ ] F7: Realize the **promoted-footprint install-source contract** (#15959):
+  (a) validate promoted footprints fail-closed and refuse raw source footprints
+  (`dev`/PR branches/worktrees) across bootstrap, Manager update and repository
+  suite declarations (allowing only promoted-footprint refspecs or a registered
+  repo name resolving to a local promoted-footprint folder);
+  (b) provide an atomic local-promotion producer CLI (`dev` checkout -> local
+  promoted-footprint folder carrying locally-produced wheels);
+  (c) wire the machine-local promoted-footprint folder override in
+  `install/new-footprint` (`bootstrap.{sh,ps1}`, `onboard.py`) and Manager
+  (`harness_onboarding`, `runtime_application_update`, `update`) so overridden
+  machines consume the local folder and its local wheels while unoverridden
+  machines resolve remote promoted refs and GitHub Release wheels (preserving
+  governed client-source fallback from verified promoted inputs when Release
+  assets are unavailable);
+  (d) clear remaining footprint activation/roster blockers (#15666, #15671,
+  #15672) and verify unchanged/advancing-cycle updates from a periodically
+  promoted local folder.
 
 ### Incremental source-install integration
 
