@@ -985,3 +985,46 @@ def test_context_bound_update_ignores_profile_new_footprint_selector(
         "agent-logger", "agent-ssh", "agent-worktrees",
     ]
 
+
+def test_context_bound_update_orchestration_skips_profile_shim_reinstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit COPILOT_EXTENSIONS_CONTEXT updates must not touch the user profile's legacy shims."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from worktree_manager import (
+        engine_client as ec,
+        manager_update_check,
+        runtime_source_update,
+        update_orchestration,
+    )
+
+    home = tmp_path / "home"
+    (home / ".copilot-extensions").mkdir(parents=True, exist_ok=True)
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell" / "context.json"))
+    monkeypatch.setattr(
+        shims, "install",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("profile shims.install called for context cell")),
+    )
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        runtime_source_update, "prepare_suite",
+        lambda *_a, **_kw: runtime_source_update.PreparedSuite(arguments=[]),
+    )
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+    monkeypatch.setattr(ec, "run_engine_passthrough", lambda *_a, **_kw: 0)
+    run_obj = SimpleNamespace(
+        child_environment=lambda env: dict(env or {}),
+        self_update_phase=lambda: nullcontext(),
+        say=lambda *_a, **_kw: None,
+        record_self_update=lambda *_a, **_kw: None,
+        record_engine_error=lambda *_a, **_kw: None,
+    )
+    assert update_orchestration.run_update_steps(
+        [], run_obj, version="0.9.17-dev1", fresh_manager=True,  # type: ignore[arg-type]
+    ) == 0
+
