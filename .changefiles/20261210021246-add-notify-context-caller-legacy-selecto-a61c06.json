@@ -1,0 +1,9 @@
+{
+  "comment": "Add --notify-context caller|legacy selector to watch subscribe CLI with subscriber_cwd/v1 negotiation and echo validation",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}

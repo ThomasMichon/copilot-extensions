@@ -178,7 +178,7 @@ open.
 ## `watch subscribe`, `watch health`, `watch status`, `watch unsubscribe`
 
 ```text
-agent-pull-requests watch subscribe --repo <owner/repo> --number <n> --subscriber-id <id> [--until <transition>] [--timeout <seconds>] [--acknowledged-notifications] [--notify-timeout <seconds>] [--json] --notify-argv <argv...>
+agent-pull-requests watch subscribe --repo <owner/repo> --number <n> --subscriber-id <id> [--until <transition>] [--timeout <seconds>] [--acknowledged-notifications] [--notify-timeout <seconds>] [--notify-context caller|legacy] [--json] --notify-argv <argv...>
 agent-pull-requests watch health [--json]
 agent-pull-requests watch status [--json]
 agent-pull-requests watch unsubscribe --repo <owner/repo> --number <n> --subscriber-id <id> [--registration-id <generation>] [--json]
@@ -231,11 +231,21 @@ numeric inputs and nonfinite timeouts are rejected. Do not persist secrets in
 argv. The consumer must handle ambiguous registration failures by reconciling
 its exact registration rather than arming two wait owners.
 
-The current owner does not capture a subscriber's working directory. Supply
-absolute executable and callback script/file paths; do not rely on the
-registering caller's relative configuration or data paths. An absolute
-executable does not resolve a relative script argument. `notify.cwd` and
-`--notify-context` are not currently supported registration options.
+`--notify-context caller|legacy` selects callback working-directory semantics
+(default: `legacy` while provider support is released separately from enabling
+caller defaults). With `--notify-context caller` and a nonempty callback `argv`,
+the CLI captures the invoking process's absolute cwd once before registration,
+rejects conflicting structured `notify.cwd` values from `--notify-stdin`,
+negotiates `subscriber_cwd/v1` from `health`, sends `legacy_callback_cwd/v1`
+(non-acknowledged) or `acknowledged_notifications/v1` (acknowledged) with
+`notify.cwd`, and strictly validates the response echo
+(`callback_context_protocol: "subscriber_cwd/v1"` and exact `callback_cwd`),
+reporting `ambiguous_registration` without retrying or falling back on missing
+or mismatched echoes. Empty/no-callback registrations do not acquire a cwd
+requirement. `--notify-context legacy` omits cwd and sends no callback-context
+protocol; use it only when the callback is genuinely cwd-independent (supply
+absolute executable and callback script/file paths; an absolute executable does
+not resolve a relative script argument).
 
 The callback reads one JSON object from stdin, with:
 
