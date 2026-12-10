@@ -38,6 +38,7 @@ class GitHubBackend:
         self.viewer_permission: str | None = "WRITE"
         self.viewer_can_resolve: bool | None = None
         self.viewer_can_unresolve: bool | None = None
+        self.dynamic_capabilities = False
         self.pr_author = "pr-author"
         self.pr_state = "OPEN"
         self.repo_id = REPO_ID
@@ -329,10 +330,14 @@ class GitHubBackend:
                 "pullRequest": deepcopy(matched_thread["pullRequest"]),
                 "comments": {"pageInfo": page_info, "nodes": deepcopy(page_comments)},
             }
-            if self.viewer_can_resolve is not None:
-                node_payload["viewerCanResolve"] = self.viewer_can_resolve
-            if self.viewer_can_unresolve is not None:
-                node_payload["viewerCanUnresolve"] = self.viewer_can_unresolve
+            if self.dynamic_capabilities:
+                node_payload["viewerCanResolve"] = not matched_thread["isResolved"]
+                node_payload["viewerCanUnresolve"] = bool(matched_thread["isResolved"])
+            else:
+                if self.viewer_can_resolve is not None:
+                    node_payload["viewerCanResolve"] = self.viewer_can_resolve
+                if self.viewer_can_unresolve is not None:
+                    node_payload["viewerCanUnresolve"] = self.viewer_can_unresolve
             return subprocess.CompletedProcess(
                 args,
                 0,
@@ -885,3 +890,102 @@ def test_app_installation_token_with_null_viewer_permission_uses_thread_capabili
     assert denied["actions"]["resolution"]["status"] == "not-attempted"
     assert "permission" in denied["error"]
     assert len(backend.mutations) == 2
+
+
+def test_dynamic_github_capability_flags_flipping_after_mutation_still_confirm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Real GitHub flips viewerCanResolve->False on resolve and viewerCanUnresolve->False on reopen."""
+    backend = GitHubBackend(resolved=False)
+    backend.actor = "my-automation-app[bot]"
+    backend.viewer_permission = None
+    backend.dynamic_capabilities = True
+    _configure_env(monkeypatch, tmp_path, backend)
+
+    resolve_exp = backend.expectations(op_id="dyn:resolve")
+    res = _resolve_gh(resolve_exp)
+    assert res["actions"]["resolution"]["status"] == "confirmed"
+    assert res["observed_thread"]["status"] == "resolved"
+
+    reopen_exp = backend.expectations(op_id="dyn:reopen")
+    res2 = _resolve_gh(reopen_exp, reopening=True)
+    assert res2["actions"]["reopening"]["status"] == "confirmed"
+    assert res2["observed_thread"]["status"] == "active"
+    assert backend.mutations == [
+        ("resolveReviewThread", THREAD_A),
+        ("unresolveReviewThread", THREAD_A),
+    ]
+
+
+def test_intermediate_page_candidate_error_keeps_resolution_candidate_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    backend = GitHubBackend(resolved=False)
+    _configure_env(monkeypatch, tmp_path, backend)
+
+    def page_payload(
+        *,
+        thread_id: str,
+        comment_id: str,
+        has_next: bool,
+        end_cursor: str | None,
+        include_candidate: bool,
+    ) -> dict[str, Any]:
+        pr_body: dict[str, Any] = {
+            "reviewThreads": {
+                "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                "nodes": [{
+                    "id": thread_id,
+                    "isResolved": False,
+                    "isOutdated": False,
+                    "path": "src/a.py",
+                    "line": 10,
+                    "originalLine": 10,
+                    "comments": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [{
+                            "id": comment_id,
+                            "databaseId": 1,
+                            "author": {"login": "reviewer-bot"},
+                            "body": "note",
+                            "createdAt": "2026-12-10T01:00:00Z",
+                            "updatedAt": "2026-12-10T01:00:00Z",
+                            "commit": {"oid": HEAD_SHA},
+                            "originalCommit": {"oid": HEAD_SHA},
+                        }],
+                    },
+                }],
+            },
+        }
+        if include_candidate:
+            pr_body.update(backend._pull_payload())
+        return {
+            "data": {
+                "repository": {
+                    "id": REPO_ID,
+                    "nameWithOwner": REPO,
+                    "pullRequest": pr_body,
+                },
+            },
+        }
+
+    pages = [
+        page_payload(thread_id="PRRT_kwDO_p1", comment_id="PRRC_1", has_next=True, end_cursor="p1", include_candidate=True),
+        page_payload(thread_id="PRRT_kwDO_p2", comment_id="PRRC_2", has_next=True, end_cursor="p2", include_candidate=False),
+        page_payload(thread_id="PRRT_kwDO_p3", comment_id="PRRC_3", has_next=False, end_cursor=None, include_candidate=True),
+    ]
+    idx = 0
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal idx
+        _ = kwargs
+        payload = pages[idx]
+        idx += 1
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(github_threads, "run_cli", fake_run)
+    report = github_threads.get_report(_github_provider(), REPO, 7, token="gh-fixture-token")
+    assert report["complete"] is True
+    assert len(report["threads"]) == 3
+    assert report["resolution_candidate"]["available"] is False
+    assert report["resolution_candidate"]["error"]

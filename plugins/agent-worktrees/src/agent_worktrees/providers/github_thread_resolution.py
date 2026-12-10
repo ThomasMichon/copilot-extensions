@@ -284,7 +284,7 @@ def report_evidence(
 ) -> dict[str, Any]:
     """Expose a usable expectation only for one complete, stable GitHub candidate."""
     changed = before != after if before is not None and after is not None else None
-    if before is not None and after is not None and complete_report and not changed:
+    if before is not None and after is not None and complete_report and not changed and not error:
         return {"available": True, "changed": False, "candidate": after, "error": ""}
     return {
         "available": False,
@@ -613,8 +613,13 @@ class GitHubResolver:
             "Authenticated principal lacks native thread-resolution permission on this PR"
         )
 
-    def snapshot(self, *, require_open: bool = True) -> tuple[str, dict[str, Any], dict[str, Any]]:
-        """Bracket complete candidate, permission, and thread acquisition."""
+    def snapshot(
+        self,
+        *,
+        require_open: bool = True,
+        check_permission: bool = True,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        """Bracket complete candidate, optional action-permission, and thread acquisition."""
         actor, permission, pr_state, before, meta = self._read_context()
         self.observed_candidate = before
         if self.actor is not None and actor != self.actor:
@@ -622,7 +627,7 @@ class GitHubResolver:
         if require_open and pr_state != "OPEN":
             raise RemediationError(f"Selected PR is not open (state={pr_state})")
         thread_state, thread_perms = self._read_thread(before)
-        if require_open:
+        if require_open and check_permission:
             self._require_permission(actor, permission, meta["author"], thread_perms)
         fingerprint = thread_fingerprint(thread_state)
         self.observed_thread = {
@@ -638,7 +643,7 @@ class GitHubResolver:
             raise RemediationError("Actual authenticated native principal changed")
         if require_open and after_state != "OPEN":
             raise RemediationError(f"Selected PR is not open (state={after_state})")
-        if require_open:
+        if require_open and check_permission:
             self._require_permission(after_actor, after_perm, after_meta["author"], thread_perms)
         if before != after:
             raise RemediationError("Native candidate changed during discussion acquisition")
@@ -674,7 +679,7 @@ class GitHubResolver:
         result = deepcopy(original)
         result["reconciled"] = True
         try:
-            self.snapshot(require_open=False)
+            self.snapshot(require_open=False, check_permission=False)
         except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError, subprocess.SubprocessError):
             pass
         result["reconciliation_observation"] = {
@@ -753,7 +758,7 @@ class GitHubResolver:
                 or mutated.get("originalLine") != original_state["original_line"]
             ):
                 raise RemediationError("Native mutation response does not confirm the selected discussion")
-            _, observed, after_state = self.snapshot()
+            _, observed, after_state = self.snapshot(require_open=True, check_permission=False)
             if (
                 observed != latest[1]
                 or after_state["is_resolved"] is not self.desired_resolved
