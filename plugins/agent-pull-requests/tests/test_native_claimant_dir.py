@@ -481,25 +481,29 @@ def test_anchor_path_handles_windows_drive_relative_and_root_relative_paths() ->
     ) == "C:\\caller\\link\\..\\body.md"
 
 
-def test_complete_and_cancel_creation_still_reject_claimant_dir(tmp_path: Path) -> None:
+def test_complete_and_cancel_creation_validate_claimant_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     aw = _fake_worktrees_bin(tmp_path)
-    claimant = tmp_path / "wt"
-    claimant.mkdir()
-    with pytest.raises(SystemExit) as exc1:
-        cli.main([
-            "complete", "--repo", "octo/repo",
-            "--expected-branch", "feat/x", "--expected-head", _HEAD_SHA,
-            "--worktrees-command", str(aw), "--claimant-dir", str(claimant), "--json",
-        ])
-    assert exc1.value.code == 2
+    rc1 = cli.main([
+        "complete", "--repo", "octo/repo",
+        "--expected-branch", "feat/x", "--expected-head", _HEAD_SHA,
+        "--worktrees-command", str(aw), "--claimant-dir", "relative/dir", "--json",
+    ])
+    assert rc1 == 1
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["status"] == "not-attempted"
+    assert "--claimant-dir" in out1["error"]
 
-    with pytest.raises(SystemExit) as exc2:
-        cli.main([
-            "cancel-creation", "--worktree", "wt-1", "--creation", "cr-1",
-            "--expected-revision", "1", "--reason", "r", "--confirm",
-            "--worktrees-command", str(aw), "--claimant-dir", str(claimant), "--json",
-        ])
-    assert exc2.value.code == 2
+    rc2 = cli.main([
+        "cancel-creation", "--worktree", "wt-1", "--creation", "cr-1",
+        "--expected-revision", "1", "--reason", "r", "--confirm",
+        "--worktrees-command", str(aw), "--claimant-dir", "relative/dir", "--json",
+    ])
+    assert rc2 == 1
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["frontend"]["cancellation_status"] == "not-attempted"
+    assert "--claimant-dir" in out2["error"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable script seam")
