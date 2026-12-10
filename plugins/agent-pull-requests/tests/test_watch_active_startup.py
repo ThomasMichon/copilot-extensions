@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import pytest
-from single_instance_lease import SingleInstance
+from single_instance_lease import AlreadyRunningError, SingleInstance
 from work_coalescing_singleton.client import request as tcp_request
 
 from agent_pull_requests import (
@@ -24,6 +24,7 @@ from agent_pull_requests import (
     _installation_context as guest_env,
 )
 from agent_pull_requests import (
+    watch_custody,
     watch_entry,
     watch_private,
     watch_transition_active,
@@ -31,8 +32,10 @@ from agent_pull_requests import (
     watch_windows_sealing,
 )
 from agent_pull_requests.watch_contract import MERGED, PRSnapshot
+from agent_pull_requests.watch_control import WatchControlOwner
 from agent_pull_requests.watch_daemon import endpoint_from_rendezvous, read_lock_data
 from agent_pull_requests.watch_installation import WatchInstallation
+from agent_pull_requests.watch_invocation import WatchInvocation
 from agent_pull_requests.watch_notification import (
     LEGACY_CALLBACK_CWD,
     SUBSCRIBER_CWD,
@@ -440,5 +443,125 @@ def test_governed_active_root_preflight_adopt_under_control_and_rollback_resume(
         assert resume_verified
         assert writer.writer_held and writer.read_ready and writer.daemon.effects_enabled
         assert SUBSCRIBER_CWD in writer.compute("health", {})["capabilities"]
+    finally:
+        writer.close(timeout=3)
+
+
+def test_cold_governed_ensure_and_require_absent_on_active_isolated_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_watch_journal import _manifest
+    from test_watch_runtime import _complete
+    from zdd.cutover import CutoverResult
+
+    gen2 = _commit_active_governed_root(tmp_path, monkeypatch)
+    paths = watch_state_paths(gen2.state_root)
+
+    # require_absent passes on unheld writer.lock and absent writer.lock, refuses held writer.lock.
+    watch_custody.require_absent(gen2)
+    holder = SingleInstance(paths.historical_lock, service="writer")
+    holder.acquire()
+    try:
+        with pytest.raises(AlreadyRunningError):
+            watch_custody.require_absent(gen2)
+    finally:
+        holder.release()
+    paths.writer_lock.unlink()
+    watch_custody.require_absent(gen2)
+
+    # Cold ensure() traverses preflight -> incumbent() -> require_absent() -> WatchJournal.begin().
+    from agent_pull_requests import watch_invocation
+
+    runtime = cast(Any, _complete)(gen2, version="2.0.0")
+    (gen2.plugin_root / "deploy-manifest.json").write_bytes(cast(Any, _manifest)(runtime))
+    monkeypatch.setattr(watch_invocation, "capture_running", lambda *_a, **_kw: runtime)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(gen2.receipt))
+    monkeypatch.setenv("AGENT_RT_ROOT", str(gen2.plugin_root))
+    monkeypatch.setenv("COPILOT_PLUGIN_ROOT", str(gen2.payload_root))
+    invocation = WatchInvocation(gen2, runtime, str(gen2.receipt))
+
+    seen_journals: list[str] = []
+
+    def fake_run_target(
+        journal: Any, actual: WatchInvocation, *, poll_interval: float, timeout: float,
+    ) -> CutoverResult:
+        assert actual is invocation
+        seen_journals.append(journal._document["phase"])
+        journal._document["phase"] = "complete"
+        return CutoverResult(ok=True)
+
+    monkeypatch.setattr(watch_entry, "run_target", fake_run_target)
+    assert watch_entry.ensure(invocation) is False
+    assert seen_journals == ["prepared"]
+
+
+def test_watch_control_owner_catches_facade_installation_context_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_watch_runtime import _complete
+
+    from agent_pull_requests import watch_invocation
+
+    gen2 = _commit_active_governed_root(tmp_path, monkeypatch)
+    runtime = cast(Any, _complete)(gen2, version="2.0.0")
+    monkeypatch.setattr(watch_invocation, "capture_running", lambda *_a, **_kw: runtime)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(gen2.receipt))
+    monkeypatch.setenv("AGENT_RT_ROOT", str(gen2.plugin_root))
+    monkeypatch.setenv("COPILOT_PLUGIN_ROOT", str(gen2.payload_root))
+    invocation = WatchInvocation(gen2, runtime, str(gen2.receipt))
+    from uuid import uuid4
+
+    owner = WatchControlOwner(
+        invocation, fetch=lambda *_: PRSnapshot(pr_state="open"), instance_id=str(uuid4()),
+    )
+    facade_error: type[BaseException] = cast(
+        type[BaseException], cast(Any, guest_env).InstallationContextError,
+    )
+
+    def raise_facade_error(_self: WatchInvocation) -> NoReturn:
+        raise facade_error("invalid receipt")
+
+    monkeypatch.setattr(WatchInvocation, "fresh_installation", raise_facade_error)
+    try:
+        reply = owner.compute("health", {})
+        assert reply == {"error": "watch-owner-control-refused", "retryable": False}
+    finally:
+        owner.writer.close(timeout=3)
+
+
+def test_preflight_retries_concurrent_isolated_publication_while_adoption_stays_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    _commit_active_legacy_root(state_root, monkeypatch)
+    paths = watch_state_paths(state_root)
+
+    from agent_pull_requests.watch_storage import _regular_bytes as real_regular_bytes
+
+    calls = 0
+
+    def racing_read(path: Path, *, max_bytes: int | None = 1_048_576) -> bytes | None:
+        nonlocal calls
+        if path == paths.isolated_subscriptions:
+            calls += 1
+            if calls <= 2:
+                raise PermissionError("watch journal metadata changed during its bounded read")
+        return real_regular_bytes(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(watch_transition_active, "_regular_bytes", racing_read)
+    assert preflight_watch_state(state_root) == "active"
+    assert calls == 3
+
+    # Under writer custody (adopt_active), concurrent replacement refuses strictly without retry.
+    calls = 0
+    writer = WatchWriter(
+        root=state_root, authorize=lambda _: None, fetch=lambda *_: PRSnapshot(pr_state="open"),
+    )
+    try:
+        with pytest.raises(PermissionError, match="changed during its bounded read"):
+            writer.adopt_active_state_transition(timeout=3)
+        assert calls == 1
+        assert not writer.writer_held
     finally:
         writer.close(timeout=3)

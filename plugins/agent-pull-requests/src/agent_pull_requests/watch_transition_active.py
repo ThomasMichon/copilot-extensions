@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -105,33 +106,74 @@ def _plain_identity(path: Path, *, directory: bool) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
+_PREFLIGHT_SNAPSHOT_ATTEMPTS = 5
+_PREFLIGHT_SNAPSHOT_RETRY_DELAY_S = 0.01
+
+
+def _is_concurrent_replacement_error(error: BaseException) -> bool:
+    return isinstance(error, PermissionError) and (
+        "changed before its regular-file read" in str(error)
+        or "changed during its bounded read" in str(error)
+    )
+
+
 def _inspect_active_isolated_dir(
     paths: WatchStatePaths, *, allow_staging_tmp: bool = False,
+    retry_concurrent_replace: bool = False,
 ) -> bytes:
-    directory = paths.isolated_subscriptions.parent
-    try:
-        info = directory.lstat()
-    except FileNotFoundError:
-        raise PermissionError("watch active isolated state directory is missing") from None
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
-        raise PermissionError("watch isolated state directory must be a plain directory")
-    if sys.platform == "win32":
-        _windows_private(directory, protect=False)
-    elif info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise PermissionError("watch isolated state directory must be owner-private")
-    for entry in directory.iterdir():
-        if entry == paths.isolated_subscriptions:
+    attempts = _PREFLIGHT_SNAPSHOT_ATTEMPTS if retry_concurrent_replace else 1
+    for attempt in range(attempts):
+        directory = paths.isolated_subscriptions.parent
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            raise PermissionError("watch active isolated state directory is missing") from None
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+        ):
+            raise PermissionError("watch isolated state directory must be a plain directory")
+        if sys.platform == "win32":
+            _windows_private(directory, protect=False)
+        elif info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError("watch isolated state directory must be owner-private")
+        retry_needed = False
+        for entry in directory.iterdir():
+            if entry == paths.isolated_subscriptions:
+                continue
+            if allow_staging_tmp:
+                try:
+                    if _is_staging_tmp(paths, entry):
+                        continue
+                except FileNotFoundError:
+                    if retry_concurrent_replace and attempt + 1 < attempts:
+                        retry_needed = True
+                        break
+                    raise PermissionError(
+                        "watch isolated state directory changed during inspection",
+                    ) from None
+            raise PermissionError("watch isolated state directory has unexpected entries")
+        if retry_needed:
+            time.sleep(_PREFLIGHT_SNAPSHOT_RETRY_DELAY_S)
             continue
-        if allow_staging_tmp and _is_staging_tmp(paths, entry):
-            continue
-        raise PermissionError("watch isolated state directory has unexpected entries")
-    if not os.path.lexists(paths.isolated_subscriptions):
-        raise PermissionError("watch active isolated subscriptions file is missing")
-    require_private(paths.isolated_subscriptions)
-    raw = _regular_bytes(paths.isolated_subscriptions, max_bytes=None)
-    if raw is None:
-        raise PermissionError("watch active isolated subscriptions file is missing")
-    return raw
+        if not os.path.lexists(paths.isolated_subscriptions):
+            raise PermissionError("watch active isolated subscriptions file is missing")
+        try:
+            require_private(paths.isolated_subscriptions)
+            raw = _regular_bytes(paths.isolated_subscriptions, max_bytes=None)
+        except PermissionError as exc:
+            if (
+                retry_concurrent_replace
+                and _is_concurrent_replacement_error(exc)
+                and attempt + 1 < attempts
+            ):
+                time.sleep(_PREFLIGHT_SNAPSHOT_RETRY_DELAY_S)
+                continue
+            raise
+        if raw is None:
+            raise PermissionError("watch active isolated subscriptions file is missing")
+        return raw
+    raise PermissionError("watch isolated subscriptions did not stabilize during preflight")
 
 
 def _entry_uses_callback_cwd(entry: dict[str, Any]) -> bool:
@@ -252,6 +294,7 @@ def _validate_active_root(
     allow_preflight_scope: bool = False,
     expected_journal: bytes | None = None,
     allow_staging_tmp: bool = False,
+    retry_concurrent_replace: bool = False,
 ) -> tuple[Document, bytes, bytes]:
     _require_windows_active()
     if not root.is_absolute() or root.resolve(strict=True) != root:
@@ -311,7 +354,10 @@ def _validate_active_root(
     )
     _validate_windows_barrier(root, document)
     _validate_import_metadata(document["import"])
-    isolated_raw = _inspect_active_isolated_dir(paths, allow_staging_tmp=allow_staging_tmp)
+    isolated_raw = _inspect_active_isolated_dir(
+        paths, allow_staging_tmp=allow_staging_tmp,
+        retry_concurrent_replace=retry_concurrent_replace,
+    )
     require_private(paths.journal)
     if _regular_bytes(paths.journal) != raw:
         raise PermissionError("watch active transition journal changed during validation")
@@ -557,6 +603,7 @@ def preflight_watch_state(
             check_scope=True,
             allow_preflight_scope=installation is not None and guard is None,
             allow_staging_tmp=True,
+            retry_concurrent_replace=True,
         )
         _parse_isolated_envelope(
             isolated_raw, min_engine_generation=document["import"]["engineGeneration"],

@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from work_coalescing_singleton import CoalescingServer
@@ -22,7 +22,7 @@ from work_coalescing_singleton.client import request
 from zdd import diagnostics
 from zdd.process_exit import ProcessExitReference
 
-from ._installation_context_base import InstallationContextError
+from . import _installation_context as api
 from .watch_daemon import Fetch, NativeFetch, Notify
 from .watch_installation import WatchInstallation
 from .watch_invocation import WatchInvocation
@@ -32,6 +32,9 @@ from .watch_runtime import WatchInstance
 from .watch_writer import WatchWriter
 
 log = logging.getLogger(__name__)
+_INSTALLATION_CONTEXT_ERROR: type[BaseException] = cast(
+    type[BaseException], cast(Any, api).InstallationContextError,
+)
 _CONTROL = "owner-control"
 _OPERATIONS = {"drain", "adopt", "activate", "resume", "retire", "withdraw"}
 _CLEANUP_OPERATIONS = {"cleanup-health", "cleanup-stop"}
@@ -146,7 +149,7 @@ class WatchControlOwner:
             if kind == "shutdown":
                 raise PermissionError("governed watch shutdown requires transaction authority")
             return self.writer.compute(kind, payload)
-        except (PermissionError, InstallationContextError):
+        except (PermissionError, _INSTALLATION_CONTEXT_ERROR):
             return {"error": "watch-owner-control-refused", "retryable": False}
         except (OSError, ValueError, RuntimeError) as error:
             log.error("Watch owner request failed (%s)", type(error).__name__)
