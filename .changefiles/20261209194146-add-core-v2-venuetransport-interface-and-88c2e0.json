@@ -1,0 +1,9 @@
+{
+  "comment": "Add core_v2 VenueTransport interface and RegistrationReconciler for registration-file rediscovery and reconnect",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}
