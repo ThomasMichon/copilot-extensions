@@ -876,6 +876,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_rotate_subparser(sub)
 
+    from agent_logger.sync.events_chunk_cli import register_chunk_subparser
+
+    register_chunk_subparser(sub)
+
     p_logs = sub.add_parser(
         "compact-logs",
         help="create verified settled-log ZIP snapshots, retaining all originals",
@@ -980,6 +984,10 @@ def main(argv: list[str] | None = None) -> int:
             from agent_logger.sync.events_rotate_cli import run_rotate_command
 
             return run_rotate_command(cfg, args)
+        if args.command == "chunk-events":
+            from agent_logger.sync.events_chunk_cli import run_chunk_command
+
+            return run_chunk_command(cfg, args)
         if args.command == "compact-hub":
             return do_compact_hub(
                 cfg, dry_run=args.dry_run, verbose=args.verbose

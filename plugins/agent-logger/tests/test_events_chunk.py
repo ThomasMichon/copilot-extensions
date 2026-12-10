@@ -1,0 +1,460 @@
+"""Tests for ``agent_logger.sync.events_chunk`` and ``session-sync chunk-events``."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_logger import journal_chain
+from agent_logger.config import Config
+from agent_logger.sync import engine, events_chunk
+from agent_logger.sync.events_chunk import (
+    chunk_inactive_sessions,
+    chunk_session,
+    restore_events_backup,
+)
+from agent_logger.usage_progress import read_transcript_progress
+
+
+def _ev(
+    event_type: str,
+    data: dict[str, Any],
+    *,
+    event_id: str | None = None,
+    parent_id: str | None = None,
+    ts: str = "2026-01-01T00:00:00.000Z",
+    **extra: Any,
+) -> bytes:
+    obj: dict[str, Any] = {
+        "id": event_id or str(uuid.uuid4()),
+        "timestamp": ts,
+        "parentId": parent_id,
+        "type": event_type,
+        "data": data,
+        **extra,
+    }
+    return (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _make_session(
+    root: Path,
+    sid: str,
+    raw_lines: list[bytes],
+    *,
+    age_seconds: float = 3600.0,
+) -> Path:
+    sdir = root / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    events = sdir / "events.jsonl"
+    events.write_bytes(b"".join(raw_lines))
+    old = time.time() - age_seconds
+    os.utime(events, (old, old))
+    (sdir / "workspace.yaml").write_text(f"id: {sid}\ncwd: {root}\n", encoding="utf-8")
+    return sdir
+
+
+def _sample_history(sid: str, *, filler_count: int = 12) -> tuple[list[bytes], str]:
+    skill_body = "This is a reusable skill body referenced after context clear."
+    skill_cid = "sha256:" + hashlib.sha256(skill_body.encode("utf-8")).hexdigest()
+    asset_id = "asset-abc-123"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev("session.model_change", {"newModel": "gpt-test", "source": "sdk"}),
+        _ev("session.mode_changed", {"newMode": "agent"}),
+        _ev("system.message", {"role": "system", "content": "sys-v1"}),
+        _ev("instruction.update", {"name": "sandbox-guidance", "content": "rules-v1"}),
+        _ev("skill.invoked", {"name": "demo-skill", "content": skill_body}),
+        _ev("session.binary_asset", {"assetId": asset_id, "mimeType": "image/png", "data": "AA=="}),
+    ]
+    for i in range(filler_count):
+        lines.append(_ev("user.message", {"content": f"old turn {i} " + ("x" * 200)}))
+        lines.append(
+            _ev(
+                "session.usage_record",
+                {"usage": {"model": "gpt-test", "inputTokens": 100 + i, "outputTokens": 10}},
+            )
+        )
+        lines.append(_ev("hook.start", {"hookName": "preToolUse"}))
+        lines.append(_ev("hook.end", {"hookName": "preToolUse"}))
+    # Latest pre-boundary state updates
+    lines.append(_ev("system.message", {"role": "system", "content": "sys-v2"}))
+    lines.append(_ev("instruction.update", {"name": "sandbox-guidance", "content": "rules-v2"}))
+    # Context reset boundary
+    lines.append(_ev("session.context_cleared", {"reason": "new_context"}))
+    # Active tail with skill ref, binary asset ref, legacy unknown type, bad abort reason,
+    # unknown nested notification kind, hook noise, and usage record.
+    lines.append(_ev("user.message", {"content": f"active turn referencing {asset_id}"}))
+    lines.append(_ev("tool.execution_complete", {"assetId": asset_id, "success": True}))
+    lines.append(_ev("skill.invoked_ref", {"name": "demo-skill", "contentId": skill_cid}))
+    lines.append(_ev("model.messages_snapshot", {"legacy": True}))
+    lines.append(_ev("abort", {"reason": "subagent_cancelled"}))
+    lines.append(_ev("abort", {"reason": "user_abort"}))
+    lines.append(_ev("system.notification", {"kind": {"type": "future_unknown_kind"}}))
+    lines.append(_ev("hook.start", {"hookName": "tailHook"}))
+    lines.append(
+        _ev(
+            "session.usage_record",
+            {"usage": {"model": "gpt-test", "inputTokens": 999, "outputTokens": 50}},
+        )
+    )
+    lines.append(_ev("assistant.message", {"content": "active reply"}))
+    return lines, skill_cid
+
+
+def test_chunk_session_splits_verifies_backup_and_preserves_history(tmp_path: Path) -> None:
+    state = tmp_path / "copilot" / "session-state"
+    backups = tmp_path / "logger-home" / "events-backups"
+    sid = "sess-chunk-1"
+    raw_lines, skill_cid = _sample_history(sid, filler_count=16)
+    original_bytes = b"".join(raw_lines)
+    original_sha = hashlib.sha256(original_bytes).hexdigest()
+    sdir = _make_session(state, sid, raw_lines)
+
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=2500,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+        dry_run=False,
+        verify=True,
+    )
+
+    assert res.status == "chunked"
+    assert res.verified_conservation is True
+    assert len(res.segments) >= 3
+    assert res.anchored_skill_bodies == 1
+    assert res.anchored_binary_assets == 1
+    assert res.dropped_unknown_in_head == 3  # model.messages_snapshot + bad abort + unknown notification
+    assert res.final_bytes is not None and res.final_bytes < res.original_bytes
+
+    # 1. Verify pre-chunk ZIP backup outside session-state
+    assert res.backup is not None
+    backup_zip = Path(res.backup.path)
+    assert backup_zip.is_file()
+    assert backup_zip.parent == backups / sid
+    assert res.backup.original_sha256 == original_sha
+    with zipfile.ZipFile(backup_zip, "r") as zf:
+        assert zf.testzip() is None
+        assert zf.read("events.jsonl") == original_bytes
+        manifest = json.loads(zf.read("backup-manifest.json").decode("utf-8"))
+        assert manifest["session_id"] == sid
+        assert manifest["original_sha256"] == original_sha
+        assert manifest["head_previous_file"] is None
+
+    # 2. Verify archived segment framing (events.1 has no link; events.2..N have link + session.start checkpoint)
+    seg1_first = json.loads((sdir / "events.1.jsonl").read_bytes().splitlines()[0])
+    assert seg1_first["type"] == "session.start"
+    assert "checkpoint" not in seg1_first
+    for idx in range(2, len(res.segments) + 1):
+        seg_lines = (sdir / f"events.{idx}.jsonl").read_bytes().splitlines()
+        link = json.loads(seg_lines[0])
+        cp_start = json.loads(seg_lines[1])
+        first_orig = json.loads(seg_lines[2])
+        assert link["type"] == "session.journal_link"
+        assert link.get("checkpoint") is not True
+        assert link["data"]["previousFile"] == f"events.{idx - 1}.jsonl"
+        assert link["data"]["sessionId"] == sid
+        assert cp_start["type"] == "session.start"
+        assert cp_start["checkpoint"] is True
+        assert first_orig.get("checkpoint") is not True
+
+    # 3. Verify compact head framing, skill/asset anchors, and Skip filtering
+    head_lines = [json.loads(ln) for ln in (sdir / "events.jsonl").read_bytes().splitlines()]
+    assert head_lines[0]["type"] == "session.journal_link"
+    assert head_lines[0]["data"]["previousFile"] == f"events.{len(res.segments)}.jsonl"
+    assert head_lines[1]["type"] == "session.start"
+    assert all(ev.get("checkpoint") is True for ev in head_lines[1:])
+    head_types = [ev["type"] for ev in head_lines[1:]]
+    assert "model.messages_snapshot" not in head_types
+    assert "hook.start" not in head_types
+    assert "session.usage_record" not in head_types
+    # Only valid abort reason kept
+    aborts = [ev for ev in head_lines[1:] if ev["type"] == "abort"]
+    assert [a["data"]["reason"] for a in aborts] == ["user_abort"]
+    # Skill body anchored strictly before skill.invoked_ref
+    skill_def_idx = next(i for i, ev in enumerate(head_lines) if ev["type"] == "skill.invoked")
+    skill_ref_idx = next(i for i, ev in enumerate(head_lines) if ev["type"] == "skill.invoked_ref")
+    assert skill_def_idx < skill_ref_idx
+    assert head_lines[skill_ref_idx]["data"]["contentId"] == skill_cid
+    # Binary asset anchored before tail
+    asset_def_idx = next(i for i, ev in enumerate(head_lines) if ev["type"] == "session.binary_asset")
+    clear_idx = next(i for i, ev in enumerate(head_lines) if ev["type"] == "session.context_cleared")
+    assert asset_def_idx < clear_idx
+    # Latest system.message and instruction.update retained (not stale v1)
+    sys_msgs = [ev["data"]["content"] for ev in head_lines[1:] if ev["type"] == "system.message"]
+    assert sys_msgs == ["sys-v2"]
+
+    # 4. Verify 100% conservation via agent_logger.journal_chain and read_transcript_progress
+    reconstructed = "".join(journal_chain.iter_session_history(sdir)).encode("utf-8")
+    assert reconstructed == original_bytes
+    cache = tmp_path / "usage-cache"
+    while True:
+        prog = read_transcript_progress(sdir, sid, cache, byte_budget=2048, event_budget=10)
+        if prog.complete:
+            break
+    total_in = sum(r["values"]["input_tokens"] * r.get("multiplicity", 1) for r in prog.records)
+    expected_in = sum(100 + i for i in range(16)) + 999
+    assert total_in == expected_in
+
+
+def test_restore_events_backup_reverts_cleanly_and_rejects_mismatch(tmp_path: Path) -> None:
+    state = tmp_path / "copilot" / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-restore-1"
+    raw_lines, _ = _sample_history(sid, filler_count=10)
+    original_bytes = b"".join(raw_lines)
+    sdir = _make_session(state, sid, raw_lines)
+
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=2000,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+    )
+    assert res.status == "chunked" and res.backup is not None
+    backup_zip = Path(res.backup.path)
+    created_segs = [s.name for s in res.segments]
+    assert len(created_segs) >= 2
+
+    # Wrong session directory must be refused
+    other_dir = _make_session(state, "other-session", raw_lines[:2])
+    bad = restore_events_backup(backup_zip, other_dir)
+    assert bad.status == "failed"
+    assert "does not match" in bad.reason
+
+    # Valid restore reverts events.jsonl byte-for-byte and removes chunked segments
+    restored = restore_events_backup(backup_zip, sdir)
+    assert restored.status == "restored"
+    assert restored.restored_bytes == len(original_bytes)
+    assert sorted(restored.removed_segments) == sorted(created_segs)
+    assert (sdir / "events.jsonl").read_bytes() == original_bytes
+    assert list(sdir.glob("events.*.jsonl")) == []
+
+
+def test_incremental_rechunk_preserves_prior_segments_and_backups(tmp_path: Path) -> None:
+    state = tmp_path / "copilot" / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-inc-1"
+    raw_lines, _ = _sample_history(sid, filler_count=10)
+    sdir = _make_session(state, sid, raw_lines)
+
+    r1 = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=3000,
+        min_idle_seconds=0.0,
+        backup_root=backups,
+    )
+    assert r1.status == "chunked" and r1.backup is not None
+    first_seg_count = len(r1.segments)
+
+    # Simulate Copilot CLI appending new non-checkpoint events to the compact head
+    extra = [
+        _ev("session.resume", {"resumeTime": "2026-01-02T00:00:00.000Z"}),
+        _ev("user.message", {"content": "follow-up turn"}),
+        _ev("assistant.message", {"content": "follow-up answer"}),
+    ]
+    with open(sdir / "events.jsonl", "ab") as fh:
+        fh.writelines(extra)
+
+    r2 = chunk_session(
+        sdir,
+        threshold_bytes=100,
+        max_chunk_bytes=3000,
+        min_idle_seconds=0.0,
+        backup_root=backups,
+    )
+    assert r2.status == "chunked" and r2.verified_conservation
+    assert r2.backup is not None
+    # Earlier backup is preserved (never overwritten)
+    assert r2.backup.path != r1.backup.path
+    assert len(list((backups / sid).glob("events-*.zip"))) == 2
+    assert r2.segments[0].name == f"events.{first_seg_count + 1}.jsonl"
+    assert r2.segments[0].previous_file == f"events.{first_seg_count}.jsonl"
+
+    # Full history across original + incremental segments matches byte-for-byte
+    full = "".join(journal_chain.iter_session_history(sdir)).encode("utf-8")
+    assert full == b"".join(raw_lines) + b"".join(extra)
+
+
+def test_skips_active_recent_small_and_incomplete_trailing_line(tmp_path: Path) -> None:
+    state = tmp_path / "copilot" / "session-state"
+    raw_lines, _ = _sample_history("s", filler_count=4)
+
+    small = _make_session(state, "small", raw_lines[:2])
+    recent = _make_session(state, "recent", raw_lines, age_seconds=0.0)
+    owned = _make_session(state, "owned", raw_lines)
+    (owned / f"inuse.{os.getpid()}.lock").write_text("", encoding="utf-8")
+    torn = _make_session(state, "torn", raw_lines + [b'{"type":"user.message"'])
+
+    r_small = chunk_session(small, threshold_bytes=100_000, min_idle_seconds=60.0)
+    r_recent = chunk_session(recent, threshold_bytes=100, min_idle_seconds=60.0)
+    r_owned = chunk_session(owned, threshold_bytes=100, min_idle_seconds=60.0)
+    r_torn = chunk_session(torn, threshold_bytes=100, min_idle_seconds=60.0)
+
+    assert (r_small.status, r_small.reason) == ("skipped", "below-threshold")
+    assert (r_recent.status, r_recent.reason) == ("skipped", "recently-written")
+    assert (r_owned.status, r_owned.reason) == ("skipped", f"owner-alive:{os.getpid()}")
+    assert r_torn.status == "failed" and "newline" in r_torn.reason
+
+
+def test_cli_chunk_events_dry_run_apply_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copilot_dir = tmp_path / "copilot"
+    state = copilot_dir / "session-state"
+    home = tmp_path / "logger-home"
+    home.mkdir()
+    sid = "sess-cli-1"
+    raw_lines, _ = _sample_history(sid, filler_count=10)
+    original_bytes = b"".join(raw_lines)
+    _make_session(state, sid, raw_lines)
+
+    cfg = Config(data={"sync": {"source": str(copilot_dir)}}, home=home)
+    monkeypatch.setattr(engine, "load_config", lambda **_kw: cfg)
+
+    # Dry run does not mutate or create backups
+    rc = engine.main(
+        [
+            "chunk-events",
+            "--threshold-mb",
+            "0.001",
+            "--max-chunk-mb",
+            "0.002",
+            "--min-idle-seconds",
+            "60",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True
+    assert dry_out["candidates"] == 1
+    assert dry_out["chunked"] == 0
+    assert (state / sid / "events.jsonl").read_bytes() == original_bytes
+    assert not (home / "events-backups").exists()
+
+    # --apply creates verified ZIP backup and chunks the session
+    rc = engine.main(
+        [
+            "chunk-events",
+            "--apply",
+            "--threshold-mb",
+            "0.001",
+            "--max-chunk-mb",
+            "0.002",
+            "--min-idle-seconds",
+            "60",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    apply_out = json.loads(capsys.readouterr().out)
+    assert apply_out["chunked"] == 1
+    backup_path = apply_out["results"][0]["backup"]["path"]
+    assert Path(backup_path).is_file()
+
+    # --restore --apply rolls back to the exact untouched bytes
+    rc = engine.main(
+        [
+            "chunk-events",
+            "--restore",
+            backup_path,
+            "--session",
+            sid,
+            "--min-idle-seconds",
+            "0",
+            "--apply",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    restore_out = json.loads(capsys.readouterr().out)
+    assert restore_out["status"] == "restored"
+    assert (state / sid / "events.jsonl").read_bytes() == original_bytes
+    assert list((state / sid).glob("events.*.jsonl")) == []
+
+
+def test_chunk_inactive_sessions_orders_largest_first_and_respects_limit(tmp_path: Path) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    lines_small, _ = _sample_history("a-small", filler_count=4)
+    lines_big, _ = _sample_history("b-big", filler_count=16)
+    _make_session(state, "a-small", lines_small)
+    _make_session(state, "b-big", lines_big)
+
+    summary = chunk_inactive_sessions(
+        state,
+        threshold_bytes=500,
+        max_chunk_bytes=3000,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+        limit=1,
+        dry_run=False,
+    )
+    assert summary.scanned == 2
+    assert summary.chunked == 1
+    assert [r.session_id for r in summary.results] == ["b-big"]
+    assert summary.backup_bytes > 0
+    assert events_chunk.resolve_backup_root(tmp_path) == (tmp_path / "events-backups").resolve()
+
+
+def test_fallback_tail_without_context_clear_and_backup_safety_guards(tmp_path: Path) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-no-clear"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev("session.model_change", {"newModel": "gpt-test", "source": "sdk"}),
+    ]
+    for i in range(12):
+        lines.append(_ev("user.message", {"content": f"turn {i} " + ("z" * 180)}))
+        lines.append(_ev("assistant.message", {"content": f"reply {i} " + ("q" * 180)}))
+    original_bytes = b"".join(lines)
+    sdir = _make_session(state, sid, lines)
+
+    # Refuse backup_root inside the session directory itself
+    bad_backup = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=2000,
+        min_idle_seconds=60.0,
+        backup_root=sdir / "nested-backups",
+    )
+    assert bad_backup.status == "failed"
+    assert "outside session directory" in bad_backup.reason
+
+    # Fallback byte-tail chunking when no context_cleared / compaction exists
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=2000,
+        fallback_tail_bytes=1200,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+    )
+    assert res.status == "chunked" and res.verified_conservation
+    assert res.boundary_type == "fallback_tail_bytes"
+    assert res.backup is not None
+    assert "".join(journal_chain.iter_session_history(sdir)).encode("utf-8") == original_bytes
+
+    # Tampered backup ZIP must be rejected without modifying live events.jsonl
+    live_before = (sdir / "events.jsonl").read_bytes()
+    tampered = tmp_path / "tampered.zip"
+    with zipfile.ZipFile(res.backup.path, "r") as zin, zipfile.ZipFile(tampered, "w") as zout:
+        zout.writestr("backup-manifest.json", zin.read("backup-manifest.json"))
+        zout.writestr("events.jsonl", b'{"tampered":true}\n')
+    bad_restore = restore_events_backup(tampered, sdir)
+    assert bad_restore.status == "failed"
+    assert "SHA-256" in bad_restore.reason
+    assert (sdir / "events.jsonl").read_bytes() == live_before
