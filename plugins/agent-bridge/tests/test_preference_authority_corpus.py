@@ -4,6 +4,7 @@ import copy
 import json
 import struct
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -14,12 +15,13 @@ from agent_bridge.session_host import protocol
 ROOT = Path(__file__).parents[1] / "contract" / "fixtures" / "session-host" / "current"
 
 
-def read(name):
-    return json.loads((ROOT / name).read_text(encoding="utf-8"))
+def read(name: str) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((ROOT / name).read_text(encoding="utf-8"))
+    return data
 
 
 @pytest.mark.guard
-def test_frozen_authority_and_legacy_prefix():
+def test_frozen_authority_and_legacy_prefix() -> None:
     fixture = read("wrapper-authority-v1.json")
     receipt = fixture["receipt"]
     assert fixture["token"] == a.LAUNCH_TOKEN
@@ -33,7 +35,7 @@ def test_frozen_authority_and_legacy_prefix():
     assert protocol.PROTOCOL_VERSION == fixture["captured_from"]["protocol_generation"]
     for vector in fixture["invalid_vectors"]:
         altered = copy.deepcopy(receipt)
-        cursor = altered
+        cursor: Any = altered
         for key in vector["path"][:-1]:
             cursor = cursor[key]
         cursor[vector["path"][-1]] = vector["value"]
@@ -41,11 +43,11 @@ def test_frozen_authority_and_legacy_prefix():
 
 
 @pytest.mark.guard
-def test_frozen_reader_precedence(monkeypatch, tmp_path):
+def test_frozen_reader_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     fixture = read("wrapper-settings-reader.json")
     assert fixture["keys"] == p.KEYS and fixture["flags"] == p.FLAGS
     assert fixture["source_policies"] == list(p.SOURCES)
-    for key in ("COPILOT_MODEL", "COPILOT_OFFLINE", "COPILOT_PROVIDER_BASE_URL"):
+    for key in ("COPILOT_HOME", "COPILOT_MODEL", "COPILOT_OFFLINE", "COPILOT_PROVIDER_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
     for index, case in enumerate(fixture["cases"]):
         home = tmp_path / str(index)
@@ -62,7 +64,7 @@ def test_frozen_reader_precedence(monkeypatch, tmp_path):
 
 
 @pytest.mark.guard
-def test_frozen_terminal_component_contract():
+def test_frozen_terminal_component_contract() -> None:
     fixture = read("wrapper-exec.json")
     assert fixture["component_digest"] == a.component_digest()
     assert fixture["binding_environment"] == [a.FD_ENV, a.NONCE_ENV, a.DIGEST_ENV, a.MODE_ENV, a.TARGET_ENV]
