@@ -640,27 +640,8 @@ def create_pr(
         return {**base, "error": str(exc)}
 
     from . import identity_marker as _id_marker
-    _reconciled_target = (
-        None
-        if new
-        else (
-            pr_publish._pr_for(record, feature_branch)
-            or (
-                active
-                if active_is_live and active is not None and active.branch == feature_branch
-                else None
-            )
-        )
-    )
-    _enc_err = _id_marker.preflight_create_encryption(
-        record,
-        new=new,
-        branch=feature_branch,
-        live_attribution=effective_attribution,
-        source_attribution_configured=prcfg.source_attribution_configured,
-        target_pr=_reconciled_target,
-    )
-    if _enc_err:
+    _reconciled_target = None if new else (pr_publish._pr_for(record, feature_branch) or (active if active_is_live and active and active.branch == feature_branch else None))
+    if (_enc_err := _id_marker.preflight_create_encryption(record, new=new, branch=feature_branch, live_attribution=effective_attribution, source_attribution_configured=prcfg.source_attribution_configured, target_pr=_reconciled_target)):
         return {**base, "error": _enc_err}
 
     if dry_run:
@@ -750,16 +731,7 @@ def create_pr(
         resume_source = pr_creation_state.publication_source(record, candidate, publish_remote, feature_branch, worktree_path, prcfg)
     except ValueError as exc:
         return {**base, "error": str(exc)}
-    _effective_after_roles = prcfg.source_attribution if attribution is None else attribution
-    _enc_err = _id_marker.preflight_create_encryption(
-        record,
-        new=new,
-        branch=feature_branch,
-        live_attribution=_effective_after_roles,
-        source_attribution_configured=prcfg.source_attribution_configured,
-        target_pr=(None if new else candidate),
-    )
-    if _enc_err:
+    if (_enc_err := _id_marker.preflight_create_encryption(record, new=new, branch=feature_branch, live_attribution=(prcfg.source_attribution if attribution is None else attribution), source_attribution_configured=prcfg.source_attribution_configured, target_pr=(None if new else candidate))):
         return {**base, "error": _enc_err}
     if head_branch == feature_branch or resume_source:
         return _push_existing_feature(
@@ -1406,11 +1378,7 @@ def refresh_source_attribution(
     # config was consulted only once, above, at the freeze moment.
     if target_pr.attribution_mode == "codename":
         from . import codename as codename_mod, identity_marker as _id_marker
-        _strict_err = _id_marker.preflight_codename_encryption(
-            record, effective_attribution="codename",
-            source_attribution_configured=target_pr.attribution_explicit,
-        )
-        if _strict_err:
+        if (_strict_err := _id_marker.preflight_codename_encryption(record, effective_attribution="codename", source_attribution_configured=target_pr.attribution_explicit)):
             return _strict_err
         if not isinstance(record.codename, str) or not codename_mod.is_valid_handle(record.codename):
             return ""
