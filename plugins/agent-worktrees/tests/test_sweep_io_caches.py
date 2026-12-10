@@ -10,14 +10,18 @@ from pathlib import Path
 import pytest
 
 from agent_worktrees import (
+    __main__ as core,
+    activity,
     charter_metadata,
     config as cfg,
     config_cache,
     display_observation_memo,
     git_classification_memo,
+    handoff_trace,
     locks,
     reclaim,
     reclaim_binding,
+    session_catalog,
     session_dir_cache,
     sessions,
     tracking,
@@ -379,3 +383,86 @@ def test_update_reverse_maps_matches_full_rebuild_and_preserves_previous_snapsho
     assert patched == rebuilt
     # Previous snapshot's set was not mutated in place.
     assert snap.claim_parents["wt-b"] == prior_claim_parents_b
+
+
+def test_pending_handoff_retire_requests_skips_logs_without_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _forbidden(*_a: object, **_kw: object) -> object:
+        raise AssertionError("must not read handoff_trace or activity.jsonl without handoff candidates")
+
+    monkeypatch.setattr(handoff_trace, "read_trace", _forbidden)
+    monkeypatch.setattr(activity, "read_events", _forbidden)
+
+    base = tracking.WorktreeRecord(
+        worktree_id="wt-none",
+        branch="worktree/wt-none",
+        worktree_path="/wt/wt-none",
+        repo="proj",
+        machine="m",
+        platform="linux",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="No handoffs",
+        status="finalized",
+        completed_at="2026-01-02T00:00:00",
+        handoffs=[
+            tracking.SessionHandoff(
+                ordinal=1, predecessor="s1", token="tok-1",
+                opened_at="2026-01-01T00:00:00", state="cancelled", successor="s2",
+            ),
+            tracking.SessionHandoff(
+                ordinal=2, predecessor="s1", token="tok-2",
+                opened_at="2026-01-01T00:00:00", state="pending",
+            ),
+        ],
+    )
+    assert core._pending_handoff_retire_requests(base) == []
+
+
+def test_session_catalog_uses_settled_session_dir_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_dir_cache.clear()
+    entry = tmp_path / "sess-cat-1"
+    entry.mkdir()
+    (entry / "events.jsonl").write_text("", encoding="utf-8")
+    ws = entry / "workspace.yaml"
+    ws.write_text(
+        "cwd: /repo/wt-1\nsummary: Untitled\ncreated_at: 2026-06-01T10:00:00Z\n",
+        encoding="utf-8",
+    )
+    _settle(ws)
+    _settle(entry)
+
+    ws_parses = 0
+    orig_parse = session_dir_cache._parse_workspace_yaml
+
+    def spy_parse(path: Path) -> tuple[session_dir_cache.WorkspaceMetadata, bool]:
+        nonlocal ws_parses
+        ws_parses += 1
+        return orig_parse(path)
+
+    lock_scans = 0
+    orig_locks = session_catalog._read_lock_pids_checked
+
+    def spy_locks(path: Path) -> tuple[list[int], bool]:
+        nonlocal lock_scans
+        lock_scans += 1
+        return orig_locks(path)
+
+    monkeypatch.setattr(session_dir_cache, "_parse_workspace_yaml", spy_parse)
+    monkeypatch.setattr(session_catalog, "_read_lock_pids_checked", spy_locks)
+
+    obs1 = session_catalog._session_observation(entry)
+    obs2 = session_catalog._session_observation(entry)
+    assert obs1 == obs2 and obs1 is not None
+    assert obs1["cwd"] == "/repo/wt-1"
+    assert obs1["summary"] == "Untitled"
+    assert ws_parses == 1
+
+    assert session_catalog._session_live_pid(entry) is None
+    assert session_catalog._session_live_pid(entry) is None
+    assert lock_scans == 1
+    session_dir_cache.clear()

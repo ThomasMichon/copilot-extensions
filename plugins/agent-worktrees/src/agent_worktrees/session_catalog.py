@@ -9,10 +9,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Protocol
 
-import yaml
-
 from . import config as cfg
 from . import installer
+from . import session_dir_cache
 from . import session_projection
 from . import sessions
 from . import tracking
@@ -58,17 +57,31 @@ def _path_key(path: str) -> str:
     return os.path.normcase(os.path.normpath(path))
 
 
+def _read_lock_pids_checked(entry: Path) -> tuple[list[int], bool]:
+    try:
+        with os.scandir(entry) as items:
+            names = [item.name for item in items if item.name.startswith("inuse.") and item.name.endswith(".lock")]
+    except OSError:
+        return [], False
+    pids: list[int] = []
+    for name in names:
+        parts = name[:-5].split(".")
+        if len(parts) < 2:
+            continue
+        try:
+            pids.append(int(parts[1]))
+        except ValueError:
+            continue
+    return pids, True
+
+
 def _session_live_pid(entry: Path) -> int | None:
     try:
-        lock_files = list(entry.glob("inuse.*.lock"))
+        pids = session_dir_cache.read_lock_pids_cached(entry, _read_lock_pids_checked)
     except Exception:
         return None
-    for lock_file in lock_files:
+    for pid in pids:
         try:
-            parts = lock_file.stem.split(".")
-            if len(parts) < 2:
-                continue
-            pid = int(parts[1])
             if sessions._is_copilot_process(pid):
                 return pid
         except Exception:
@@ -98,21 +111,16 @@ def _session_observation(entry: Path) -> dict[str, Any] | None:
         ws_file = entry / "workspace.yaml"
         if not ws_file.is_file():
             return None
-        loaded = yaml.safe_load(ws_file.read_text(encoding="utf-8"))
+        meta = session_dir_cache.read_workspace_metadata(ws_file)
     except Exception:
         return None
-    if not isinstance(loaded, dict):
+    if meta is None or not meta.has_mapping or not meta.cwd.strip():
         return None
-    cwd = loaded.get("cwd")
-    if not isinstance(cwd, str) or not cwd.strip():
-        return None
-    summary = loaded.get("summary") or loaded.get("name") or ""
     return {
         "session_id": entry.name,
-        "cwd": cwd,
-        "started_at": _canonical_timestamp(
-            loaded.get("created_at") or loaded.get("updated_at")),
-        "summary": summary.strip() if isinstance(summary, str) else "",
+        "cwd": meta.cwd,
+        "started_at": _canonical_timestamp(meta.started_at_raw or None),
+        "summary": meta.raw_summary,
         "entry": entry,
     }
 
