@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,6 +14,11 @@ from . import execution_spaces, resource_producer as producer, tracking
 from .receiving_allocation import ReceivingAllocation, parsed_receipt
 from .paired_allocation_location import PAIRABLE_KINDS
 from .worktree_naming import pair_stub
+
+
+def _is_legacy_unpaired_bridge(facts: Mapping[str, Any], pairing: object) -> bool:
+    """True for pending bridge allocations recorded before bridge pairing existed."""
+    return facts.get("kind") == "bridge" and pairing is None
 
 
 def pairing_facts(config: cfg.Config) -> dict[str, Any]:
@@ -53,7 +59,11 @@ def requires_pair(record: tracking.WorktreeRecord, config: cfg.Config) -> bool:
     if not isinstance(recovery, dict) or "pairing" not in recovery:
         raise ValueError("receiving pairing has no original configuration")
     pairing = recovery["pairing"]
-    if row["facts"].get("no_pair") is True or row["facts"].get("kind") not in PAIRABLE_KINDS:
+    if (
+        row["facts"].get("no_pair") is True
+        or row["facts"].get("kind") not in PAIRABLE_KINDS
+        or _is_legacy_unpaired_bridge(row["facts"], pairing)
+    ):
         return False
     if not isinstance(pairing, dict) or set(pairing) != {
         "repo", "path", "source", "requires_external", "bound",
@@ -169,7 +179,9 @@ def recover(record: tracking.WorktreeRecord, config: cfg.Config, row: dict[str, 
         or facts.get("remote") != config.default_repo.remote
         or facts.get("default_branch") != config.default_repo.default_branch
         or (
-            not facts.get("no_pair") and facts.get("kind") in PAIRABLE_KINDS
+            not facts.get("no_pair")
+            and facts.get("kind") in PAIRABLE_KINDS
+            and not _is_legacy_unpaired_bridge(facts, recovery["pairing"])
             and recovery["pairing"] != pairing_facts(config)
         )
     ):
@@ -205,7 +217,10 @@ def recover(record: tracking.WorktreeRecord, config: cfg.Config, row: dict[str, 
         else:
             worktree_creation._complete_created_pair(
                 config, record, timestamp=recovery["timestamp"], suffix=recovery["suffix"],
-                no_pair=facts.get("no_pair") is True,
+                no_pair=(
+                    facts.get("no_pair") is True
+                    or _is_legacy_unpaired_bridge(facts, recovery["pairing"])
+                ),
             )
         note_ready(record, config)
         refreshed = creation_requests.inspect(config, admission.key)

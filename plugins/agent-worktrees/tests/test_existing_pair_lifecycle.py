@@ -332,10 +332,11 @@ def test_unrecorded_branch_adoption_preserves_native_dehydration_history(
     assert git_ops.git("rev-parse", branch, cwd=anchor).stdout.strip() == head
 
 
+@pytest.mark.parametrize("harness_kind", ["session", "bridge"])
 @pytest.mark.parametrize("retained_resume", [False, True])
 def test_running_native_launch_keeps_admission_while_recovering_pair(
     existing: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path, retained_resume: bool,
+    tmp_path: Path, harness_kind: str, retained_resume: bool,
 ) -> None:
     from agent_worktrees import launch_seed_exec, locks, session_liveness
 
@@ -349,9 +350,13 @@ def test_running_native_launch_keeps_admission_while_recovering_pair(
     monkeypatch.setattr(sessions, "has_mux_session", lambda *args, **kwargs: False)
     launch_seed_state.state_path(existing.record.yaml_path).unlink()
     record = tracking.load_record(existing.record.yaml_path)
+    record.kind = cast("tracking.WorktreeKind", harness_kind)
+    if harness_kind == "bridge":
+        record.origin = "delegate"
     record.sessions = [tracking.SessionEntry(session_id, record.started_at)]
     record.head_session = session_id
     tracking.save_record(record)
+    existing.record = tracking.load_record(existing.record.yaml_path)
     monkeypatch.chdir(record.worktree_path)
     (directory / "workspace.yaml").write_text(
         json.dumps({"cwd": record.worktree_path}), encoding="utf-8",
