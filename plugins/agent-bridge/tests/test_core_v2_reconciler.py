@@ -514,12 +514,15 @@ def test_reconcile_waits_for_concurrent_close_pending_tunnels_before_reopening()
 
     async def _run() -> None:
         reg = _sample_reg()
-        created: list[_BlockingTunnel] = []
+        created: list[Any] = []
 
         @dataclass
         class _CustomTransport(_FakeTransport):
             async def open_tunnel(self, r: HostRegistration) -> TunnelHandle:
-                t = _BlockingTunnel(local_port=40001 + len(created))
+                if not created:
+                    t: TunnelHandle = _BlockingTunnel(local_port=40001)
+                else:
+                    t = DirectTunnel(local_host="127.0.0.1", local_port=40001 + len(created))
                 created.append(t)
                 return t
 
