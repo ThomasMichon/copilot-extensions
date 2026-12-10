@@ -105,7 +105,7 @@ def _validate(body: dict[str, Any], args: Namespace, provider: str, code: int) -
 
 def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     """Negotiate the selected owner, dispatch once and preserve its envelope."""
-    from .native_author import capability, config_options
+    from .native_author import capability, claimant_run_kwargs, config_options
 
     valid_number = type(args.number) is int and 0 < args.number <= 2**63 - 1
     valid_int_thread = type(args.thread) is int and 0 < args.thread <= 2**63 - 1
@@ -118,6 +118,7 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
                for value in (args.expected_candidate, args.expected_thread))
     ):
         raise ValueError("Exact candidate/thread fingerprints and a bounded operation ID are required")
+    run_kwargs = claimant_run_kwargs(args)
     reopening = args.command == "reopen-thread"
     operation = "thread-reopen" if reopening else "thread-resolve"
     support = capability(args, prefix, operation)
@@ -137,7 +138,7 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     ]
     body = None
     try:
-        response = run_command(argv, timeout=90.0)
+        response = run_command(argv, timeout=90.0, **run_kwargs)
         body = json.loads(response.stdout)
         _validate(body, args, provider, response.returncode)
         return response.returncode, body
