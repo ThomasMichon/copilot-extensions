@@ -16,10 +16,10 @@ from agent_logger.sync.events_chunk import (
     DEFAULT_THRESHOLD_BYTES,
     BackupError,
     ChunkSummary,
-    _validate_session_id,
     chunk_inactive_sessions,
     resolve_backup_root,
     restore_events_backup,
+    validate_session_id,
 )
 from agent_logger.sync.events_rotate_cli import (
     _non_negative_float,
@@ -109,7 +109,7 @@ def _run_restore(cfg: Config, args: argparse.Namespace) -> int:
         return 2
     session_id = args.session[0]
     try:
-        _validate_session_id(session_id)
+        validate_session_id(session_id)
     except BackupError as exc:
         print(f"session-sync chunk-events: {exc}", file=sys.stderr)
         return 2

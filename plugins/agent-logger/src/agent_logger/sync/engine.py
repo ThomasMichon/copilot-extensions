@@ -861,38 +861,23 @@ def build_parser() -> argparse.ArgumentParser:
         register_prune_subparser,
     )
 
-    p_compact = sub.add_parser(
-        "compact",
-        help="archive cold on-device sessions into the compressed store",
-    )
-    p_compact.add_argument(
-        "--dry-run", action="store_true", help="list what would be archived"
-    )
+    p_compact = sub.add_parser("compact", help="archive cold on-device sessions into the compressed store")
+    p_compact.add_argument("--dry-run", action="store_true", help="list what would be archived")
     p_compact.add_argument("--verbose", action="store_true", help="verbose output")
     add_compact_finalized_args(p_compact)
     register_prune_subparser(sub)
 
+    from agent_logger.sync.events_chunk_cli import register_chunk_subparser
     from agent_logger.sync.events_rotate_cli import register_rotate_subparser
 
     register_rotate_subparser(sub)
-
-    from agent_logger.sync.events_chunk_cli import register_chunk_subparser
-
     register_chunk_subparser(sub)
 
-    p_logs = sub.add_parser(
-        "compact-logs",
-        help="create verified settled-log ZIP snapshots, retaining all originals",
-    )
+    p_logs = sub.add_parser("compact-logs", help="create verified settled-log ZIP snapshots, retaining all originals")
     p_logs.add_argument("--dry-run", action="store_true", help="inspect without creating ZIPs")
 
-    p_hub = sub.add_parser(
-        "compact-hub",
-        help="compact cold hub-only sessions in place and reconcile duplicates",
-    )
-    p_hub.add_argument(
-        "--dry-run", action="store_true", help="count what would be compacted"
-    )
+    p_hub = sub.add_parser("compact-hub", help="compact cold hub-only sessions in place and reconcile duplicates")
+    p_hub.add_argument("--dry-run", action="store_true", help="count what would be compacted")
     p_hub.add_argument("--verbose", action="store_true", help="verbose output")
     return parser
 

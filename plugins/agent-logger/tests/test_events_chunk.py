@@ -458,3 +458,184 @@ def test_fallback_tail_without_context_clear_and_backup_safety_guards(tmp_path: 
     assert bad_restore.status == "failed"
     assert "SHA-256" in bad_restore.reason
     assert (sdir / "events.jsonl").read_bytes() == live_before
+
+
+def test_child_events_and_failed_compaction_do_not_advance_boundary_or_overwrite_root_state(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-root-guard"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev("session.model_change", {"newModel": "root-model", "source": "sdk"}),
+        # Child state updates (envelope + nested markers) must not overwrite root model
+        _ev("session.model_change", {"newModel": "child-env", "source": "sdk"}, agentId="sub-1"),
+        _ev("session.model_change", {"newModel": "child-data", "agentId": "sub-2"}),
+        _ev("session.model_change", {"newModel": "child-sub", "subagentId": "sub-3"}),
+        _ev("session.model_change", {"newModel": "child-ptc", "parentToolCallId": "call-1"}),
+        # Applied root compaction sets the real boundary
+        _ev("user.message", {"content": "before compaction " + ("a" * 300)}),
+        _ev("session.compaction_complete", {"success": True, "outcome": "applied"}),
+        _ev("user.message", {"content": "active root prompt to preserve"}),
+        # Failed root compaction must NOT advance past active root prompt
+        _ev("session.compaction_complete", {"success": False, "outcome": "failed"}),
+        # Child resets/compactions (envelope + nested) must NOT advance root boundary
+        _ev("session.context_cleared", {"reason": "new_context"}, agentId="sub-1"),
+        _ev("session.context_cleared", {"reason": "new_context", "agentId": "sub-2"}),
+        _ev("session.context_cleared", {"reason": "new_context", "subagentId": "sub-3"}),
+        _ev("session.context_cleared", {"reason": "new_context", "parentToolCallId": "call-2"}),
+        _ev(
+            "session.compaction_complete",
+            {"success": True, "outcome": "applied", "parentToolCallId": "call-3"},
+        ),
+        _ev("assistant.message", {"content": "root reply"}),
+    ]
+    sdir = _make_session(state, sid, lines)
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=2000,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+    )
+    assert res.status == "chunked" and res.verified_conservation
+    assert res.boundary_type == "session.compaction_complete"
+
+    head_events = [json.loads(ln) for ln in (sdir / "events.jsonl").read_bytes().splitlines()[1:]]
+    models = [ev["data"]["newModel"] for ev in head_events if ev["type"] == "session.model_change"]
+    assert models == ["root-model"]
+    user_msgs = [ev["data"]["content"] for ev in head_events if ev["type"] == "user.message"]
+    assert "active root prompt to preserve" in user_msgs
+
+
+def test_fallback_skips_when_no_tail_boundary_fits_budget(tmp_path: Path) -> None:
+    state = tmp_path / "session-state"
+    sid = "sess-no-fit"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev("user.message", {"content": "single early turn"}),
+        _ev("assistant.message", {"content": "x" * 3000}),
+    ]
+    original = b"".join(lines)
+    sdir = _make_session(state, sid, lines)
+
+    res = chunk_session(
+        sdir,
+        threshold_bytes=500,
+        max_chunk_bytes=5000,
+        fallback_tail_bytes=200,
+        min_idle_seconds=60.0,
+        backup_root=tmp_path / "backups",
+    )
+    assert res.status == "skipped"
+    assert res.reason == "no-tail-boundary-within-budget"
+    assert (sdir / "events.jsonl").read_bytes() == original
+    assert not (tmp_path / "backups").exists()
+
+
+def test_refuses_oversized_records_raw_and_with_framing_overhead(tmp_path: Path) -> None:
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid_raw = "sess-oversized-raw"
+    lines_raw: list[bytes] = [
+        _ev("session.start", {"sessionId": sid_raw, "version": 1, "producer": "copilot-agent"}),
+        _ev("session.context_cleared", {"reason": "new_context"}),
+        _ev("assistant.message", {"content": "x" * 3000}),
+    ]
+    sdir_raw = _make_session(state, sid_raw, lines_raw)
+    res_raw = chunk_session(
+        sdir_raw, threshold_bytes=500, max_chunk_bytes=2000, min_idle_seconds=60.0, backup_root=backups
+    )
+    assert res_raw.status == "failed"
+    assert "exceeds max_chunk_bytes" in res_raw.reason
+    assert not (backups / sid_raw).exists()
+
+    # Record fits raw in max_chunk_bytes, but total exceeds 1 segment and record + seg2 framing overflows.
+    sid_frame = "sess-oversized-frame"
+    lines_frame: list[bytes] = [
+        _ev("session.start", {"sessionId": sid_frame, "version": 1, "producer": "copilot-agent"}),
+        _ev("user.message", {"content": "a" * 800}),
+        _ev("session.context_cleared", {"reason": "new_context"}),
+        _ev("assistant.message", {"content": "b" * 1700}),
+    ]
+    sdir_frame = _make_session(state, sid_frame, lines_frame)
+    res_frame = chunk_session(
+        sdir_frame,
+        threshold_bytes=500,
+        max_chunk_bytes=2000,
+        min_idle_seconds=60.0,
+        backup_root=backups,
+    )
+    assert res_frame.status == "failed"
+    assert "framing" in res_frame.reason
+    assert not (backups / sid_frame).exists()
+
+
+def test_restore_rejects_missing_predecessor_concurrent_append_and_redirected_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_logger.sync import events_chunk_backup
+
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-restore-guards"
+    raw_lines, _ = _sample_history(sid, filler_count=10)
+    sdir = _make_session(state, sid, raw_lines)
+
+    # Pass 1 and Pass 2 chunking
+    r1 = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=3000, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r1.status == "chunked" and r1.backup is not None
+    with open(sdir / "events.jsonl", "ab") as fh:
+        fh.write(_ev("user.message", {"content": "pass 2 turn"}))
+    r2 = chunk_session(
+        sdir, threshold_bytes=100, max_chunk_bytes=3000, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r2.status == "chunked" and r2.backup is not None
+
+    # Restore backup 1 (removes segments created in pass 1 and pass 2)
+    rest1 = restore_events_backup(Path(r1.backup.path), sdir)
+    assert rest1.status == "restored"
+
+    # Attempting to restore backup 2 must fail because its required predecessors are gone
+    before_b2 = (sdir / "events.jsonl").read_bytes()
+    rest2_missing = restore_events_backup(Path(r2.backup.path), sdir)
+    assert rest2_missing.status == "failed"
+    assert "predecessor" in rest2_missing.reason
+    assert (sdir / "events.jsonl").read_bytes() == before_b2
+
+    # Concurrent append during extraction must abort restore and preserve appended bytes
+    r3 = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=3000, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r3.status == "chunked" and r3.backup is not None
+    appended = _ev("user.message", {"content": "appended mid-restore"})
+    orig_fsync = os.fsync
+    injected = False
+
+    def _append_on_fsync(fd: int) -> None:
+        nonlocal injected
+        orig_fsync(fd)
+        if not injected:
+            injected = True
+            with open(sdir / "events.jsonl", "ab") as live_fh:
+                live_fh.write(appended)
+
+    monkeypatch.setattr(os, "fsync", _append_on_fsync)
+    mid_res = restore_events_backup(Path(r3.backup.path), sdir)
+    assert mid_res.status == "failed"
+    assert "changed during restore" in mid_res.reason
+    assert (sdir / "events.jsonl").read_bytes().endswith(appended)
+
+    # Redirected (symlink/reparse) session directory rejected by BOTH chunk_session and restore
+    monkeypatch.setattr(events_chunk_backup, "is_link_or_reparse", lambda p, m: p == sdir)
+    redir_chunk = chunk_session(
+        sdir, threshold_bytes=100, max_chunk_bytes=3000, min_idle_seconds=0.0
+    )
+    assert redir_chunk.status == "skipped"
+    assert redir_chunk.reason == "not-plain-directory"
+    redir_restore = restore_events_backup(Path(r3.backup.path), sdir)
+    assert redir_restore.status == "failed"
+    assert "plain directory" in redir_restore.reason

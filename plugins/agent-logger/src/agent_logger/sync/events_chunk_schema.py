@@ -1,0 +1,444 @@
+"""Schema classification and framing helpers for offline ``events.jsonl`` chunking.
+
+Mirrors the runtime's persisted session-event classifier (``Keep`` vs ``Skip``)
+so every record written into a standalone ``"checkpoint": true`` prefix is
+accepted on resume, while 100% of original lines remain verbatim in archived
+``events.<n>.jsonl`` segments.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+# Known persisted session event types accepted as `Keep` by the runtime's
+# journal classifier. Types outside this set classify as `Skip`, which is
+# forbidden inside a `"checkpoint": true` prefix.
+KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "session.sandbox_state_changed",
+        "ide.connection_changed",
+        "ide.selection_changed",
+        "ide.add_file_reference",
+        "ide.elicitation_complete",
+        "session.journal_link",
+        "session.start",
+        "session.resume",
+        "session.remote_steerable_changed",
+        "session.error",
+        "session.idle",
+        "session.autopilot_stopped",
+        "session.title_changed",
+        "session.schedule_created",
+        "session.schedule_cancelled",
+        "session.schedule_rearmed",
+        "session.autopilot_objective_changed",
+        "session.info",
+        "session.indexed_search",
+        "session.warning",
+        "session.model_change",
+        "session.model_deselected",
+        "session.auto_tier_recommendation",
+        "session.feedback_nudge",
+        "session.auto_tier_switch_failed",
+        "session.mode_changed",
+        "session.mode_notice_delivered",
+        "session.session_limits_changed",
+        "session.response_limits_changed",
+        "session.permissions_changed",
+        "session.plan_changed",
+        "session.todos_changed",
+        "session.memory_changed",
+        "session.workspace_file_changed",
+        "session.handoff",
+        "session.truncation",
+        "session.snapshot_rewind",
+        "session.shutdown",
+        "session.usage_checkpoint",
+        "session.usage_record",
+        "session.fusion_change_checkpoint",
+        "session.request_body_compression_disabled",
+        "session.context_changed",
+        "session.context_cleared",
+        "session.usage_info",
+        "session.quota_observation",
+        "session.sensitivity_label_observation",
+        "session.compaction_start",
+        "session.compaction_summarized",
+        "session.compaction_complete",
+        "session.task_complete",
+        "session.completion_receipt",
+        "session.fusion_route_started",
+        "session.fusion_route_failed",
+        "session.fusion_resolved",
+        "session.fusion_handoff",
+        "session.fusion_commit_started",
+        "session.tool_outcomes_recorded",
+        "session.fusion_completed",
+        "session.permission_recovery",
+        "user.message",
+        "pending_messages.modified",
+        "assistant.turn_start",
+        "assistant.turn_retry",
+        "agent.interrupted",
+        "assistant.intent",
+        "assistant.fusion_phase_started",
+        "assistant.fusion_phase_activity",
+        "assistant.fusion_phase_completed",
+        "assistant.fusion_phase_failed",
+        "assistant.server_tool_progress",
+        "assistant.reasoning",
+        "assistant.reasoning_delta",
+        "assistant.tool_call_delta",
+        "assistant.streaming_delta",
+        "assistant.message",
+        "assistant.message_start",
+        "assistant.message_delta",
+        "assistant.turn_end",
+        "model.call_start",
+        "assistant.idle",
+        "assistant.usage",
+        "prompt_cache_break",
+        "prompt_cache_prefix_change",
+        "prompt_cache_tool_update",
+        "session.tool_baseline",
+        "session.tool_update",
+        "model.call_failure",
+        "model.call_final_result",
+        "model.call_finished",
+        "abort",
+        "tool.user_requested",
+        "tool.execution_start",
+        "program.tool_execution_start",
+        "program.execution",
+        "tool.shell_output",
+        "tool.execution_progress",
+        "tool.execution_complete",
+        "program.tool_execution_complete",
+        "tool_search.activated",
+        "skill.invoked",
+        "skill.invoked_ref",
+        "skill.context_delivered",
+        "skill.context_delivered_ref",
+        "sandbox.decision",
+        "subagent.started",
+        "subagent.configured",
+        "subagent.completed",
+        "subagent.failed",
+        "subagent.selected",
+        "subagent.deselected",
+        "hook.start",
+        "hook.end",
+        "hook.progress",
+        "session.binary_asset",
+        "system.message",
+        "instruction.update",
+        "instruction.update_delivery",
+        "system.notification",
+        "permission.requested",
+        "program.permission_requested",
+        "permission.completed",
+        "session.permission_grants_recorded",
+        "permission.carriedForward",
+        "permission.messageAuthorization",
+        "permission.messageAuthorizationRead",
+        "permission.messageAuthorizationDegraded",
+        "permission.assentDetected",
+        "permission.contextualAuthorization",
+        "user_input.requested",
+        "user_input.completed",
+        "elicitation.requested",
+        "elicitation.completed",
+        "sampling.requested",
+        "sampling.completed",
+        "mcp.oauth_required",
+        "mcp.oauth_completed",
+        "mcp.oauth_recovery_completed",
+        "mcp.headers_refresh_required",
+        "mcp.headers_refresh_completed",
+        "session.custom_notification",
+        "ui.ephemeral_query",
+        "external_tool.requested",
+        "external_tool.completed",
+        "command.queued",
+        "command.execute",
+        "command.completed",
+        "auto_mode_switch.requested",
+        "auto_mode_switch.completed",
+        "auto_mode_recovery_consent.requested",
+        "auto_mode_recovery_consent.completed",
+        "auto_mode_recovery.outcome",
+        "session_limits_exhausted.requested",
+        "session_limits_exhausted.completed",
+        "session.auto_mode_resolved",
+        "session.managed_plugin_progress",
+        "session.managed_settings_resolved",
+        "session.managed_settings_enforced",
+        "commands.changed",
+        "capabilities.changed",
+        "exit_plan_mode.requested",
+        "exit_plan_mode.completed",
+        "human_response.recorded",
+        "session.tools_updated",
+        "session.background_tasks_changed",
+    }
+)
+
+ABORT_REASONS: frozenset[str] = frozenset(
+    {
+        "user_initiated",
+        "remote_command",
+        "user_abort",
+        "autopilot_credit_limit",
+    }
+)
+
+ATTACHMENT_TYPES: frozenset[str] = frozenset(
+    {
+        "file",
+        "directory",
+        "blob",
+        "selection",
+        "github_reference",
+        "github_commit",
+        "github_release",
+        "github_actions_job",
+        "github_repository",
+        "github_file_diff",
+        "github_tree_comparison",
+        "github_url",
+        "github_file",
+        "github_snippet",
+        "extension_context",
+        "session_reference",
+    }
+)
+
+SYSTEM_NOTIFICATION_TYPES: frozenset[str] = frozenset(
+    {
+        "agent_completed",
+        "agent_idle",
+        "new_inbox_message",
+        "shell_completed",
+        "shell_detached_completed",
+        "instruction_discovered",
+        "workflow_completed",
+        "unclassified",
+    }
+)
+
+PERMISSION_REQUEST_KINDS: frozenset[str] = frozenset(
+    {
+        "shell",
+        "write",
+        "read",
+        "mcp",
+        "url",
+        "memory",
+        "custom-tool",
+        "hook",
+        "extension-management",
+        "workflow",
+        "extension-permission-access",
+        "extension-launch",
+        "extension-env-access",
+    }
+)
+
+PERMISSION_PROMPT_KINDS: frozenset[str] = frozenset(
+    {
+        "commands",
+        "write",
+        "read",
+        "mcp",
+        "url",
+        "memory",
+        "custom-tool",
+        "path",
+        "hook",
+        "extension-management",
+        "workflow",
+        "extension-permission-access",
+        "extension-launch",
+        "extension-env-access",
+    }
+)
+
+PERMISSION_RESULT_KINDS: frozenset[str] = frozenset(
+    {
+        "approved",
+        "approved-read-only-for-session",
+        "approved-for-session",
+        "approved-for-location",
+        "cancelled",
+        "denied-by-rules",
+        "denied-no-approval-rule-and-could-not-request-from-user",
+        "denied-interactively-by-user",
+        "denied-by-content-exclusion-policy",
+        "denied-by-permission-request-hook",
+    }
+)
+
+USER_TOOL_SESSION_APPROVAL_KINDS: frozenset[str] = frozenset(
+    {
+        "commands",
+        "read",
+        "write",
+        "mcp",
+        "memory",
+        "custom-tool",
+        "extension-management",
+        "workflow",
+        "extension-permission-access",
+        "extension-launch",
+        "extension-env-access",
+    }
+)
+
+# Root state-bearing event types where the latest pre-boundary occurrence is
+# retained in the standalone checkpoint prefix.
+LATEST_STATE_TYPES: frozenset[str] = frozenset(
+    {
+        "session.permissions_changed",
+        "session.permission_grants_recorded",
+        "session.model_change",
+        "session.auto_mode_resolved",
+        "session.mode_changed",
+        "session.mode_notice_delivered",
+        "session.title_changed",
+        "session.workspace_file_changed",
+        "session.custom_agents_updated",
+        "session.mcp_servers_loaded",
+        "session.skills_loaded",
+        "session.plan_changed",
+        "session.tool_baseline",
+        "session.session_limits_changed",
+        "session.sandbox_state_changed",
+        "session.remote_steerable_changed",
+        "session.autopilot_objective_changed",
+        "session.managed_settings_resolved",
+        "system.message",
+    }
+)
+
+FALLBACK_ACCOUNTING_TYPES: frozenset[str] = frozenset(
+    {
+        "session.usage_checkpoint",
+        "session.shutdown",
+        "session.fusion_change_checkpoint",
+    }
+)
+
+# Events dropped only from the head's `"checkpoint": true` replay (they remain
+# preserved verbatim in events.1..N.jsonl).
+HEAD_REPLAY_NOISE_TYPES: frozenset[str] = frozenset(
+    {
+        "hook.start",
+        "hook.end",
+        "hook.progress",
+        "session.usage_record",
+    }
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def skill_content_id(content: str) -> str:
+    return "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def make_journal_link_line(
+    session_id: str,
+    previous_file: str,
+    parent_id: str | None,
+    timestamp: str | None = None,
+) -> bytes:
+    rec = {
+        "id": str(uuid.uuid4()),
+        "timestamp": timestamp or utc_now_iso(),
+        "parentId": parent_id,
+        "type": "session.journal_link",
+        "data": {
+            "version": 1,
+            "sessionId": session_id,
+            "previousFile": previous_file,
+        },
+    }
+    return (json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def mark_checkpoint(raw_line: bytes) -> bytes:
+    obj = json.loads(raw_line)
+    if not isinstance(obj, dict):
+        return raw_line
+    obj["checkpoint"] = True
+    return (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _obj_has_unknown_disc(value: Any, field_name: str, known: frozenset[str]) -> bool:
+    if not isinstance(value, dict):
+        return False
+    v = value.get(field_name)
+    return not (isinstance(v, str) and v in known)
+
+
+def _has_unknown_nested_discriminator(event_type: str, data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if event_type == "permission.requested":
+        if "permissionRequest" in data and _obj_has_unknown_disc(
+            data["permissionRequest"], "kind", PERMISSION_REQUEST_KINDS
+        ):
+            return True
+        if "promptRequest" in data and _obj_has_unknown_disc(
+            data["promptRequest"], "kind", PERMISSION_PROMPT_KINDS
+        ):
+            return True
+    elif event_type == "permission.completed":
+        res = data.get("result")
+        if isinstance(res, dict):
+            if _obj_has_unknown_disc(res, "kind", PERMISSION_RESULT_KINDS):
+                return True
+            if res.get("kind") in ("approved-for-session", "approved-for-location"):
+                if "approval" in res and _obj_has_unknown_disc(
+                    res["approval"], "kind", USER_TOOL_SESSION_APPROVAL_KINDS
+                ):
+                    return True
+    elif event_type == "system.notification":
+        if "kind" in data and _obj_has_unknown_disc(
+            data["kind"], "type", SYSTEM_NOTIFICATION_TYPES
+        ):
+            return True
+    elif event_type in ("user.message", "session.extensions.attachments_pushed"):
+        atts = data.get("attachments")
+        if isinstance(atts, list):
+            for item in atts:
+                if _obj_has_unknown_disc(item, "type", ATTACHMENT_TYPES):
+                    return True
+    return False
+
+
+def is_checkpoint_eligible_event(ev: dict[str, Any], *, drop_noise: bool) -> bool:
+    """Return ``True`` when ``ev`` is safe inside a standalone checkpoint prefix."""
+    event_type = ev.get("type")
+    if not isinstance(event_type, str):
+        return False
+    if event_type in ("session.journal_link", "session.import_legacy"):
+        return False
+    if event_type not in KNOWN_EVENT_TYPES:
+        return False
+    if drop_noise and event_type in HEAD_REPLAY_NOISE_TYPES:
+        return False
+    data = ev.get("data")
+    if event_type == "abort" and isinstance(data, dict):
+        reason = data.get("reason")
+        if isinstance(reason, str) and reason not in ABORT_REASONS:
+            return False
+    if _has_unknown_nested_discriminator(event_type, data):
+        return False
+    return True
