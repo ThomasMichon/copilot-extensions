@@ -9,13 +9,20 @@ _CONFIRMED_TERMINAL_PR_STATES = frozenset({"merged", "closed"})
 
 
 def _terminal_pr_identities(record: tracking.WorktreeRecord) -> set[str]:
-    """Collect normalized claim refs for every PR with provider-confirmed termination."""
+    """Collect normalized claim refs for every PR with provider-confirmed termination.
+
+    ``closed`` is only ever set from a provider observation; ``merged`` requires
+    explicit ``provider_confirmed_terminal=True`` so legacy or content-contained
+    records (whose PR may still be open on the provider) keep their live claim.
+    """
     identities: set[str] = set()
     for pr in record.prs:
         state = (pr.state or "").strip().lower()
-        if state not in _CONFIRMED_TERMINAL_PR_STATES:
-            continue
-        if getattr(pr, "provider_open_contained", False):
+        if state == "closed":
+            pass
+        elif state == "merged" and getattr(pr, "provider_confirmed_terminal", False):
+            pass
+        else:
             continue
         if pr.url:
             identities.add(pr.url.strip().rstrip("/").lower())

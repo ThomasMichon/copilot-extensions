@@ -26,11 +26,6 @@ def selection_row(record: Any) -> dict[str, Any]:
     for field in ("creation_nonce", "codename"):
         if value := getattr(record, field):
             row[field] = value
-    from . import charter_metadata
-
-    charter = charter_metadata.load_charter_for_record(record)
-    if charter is not None:
-        row["charter"] = charter.to_dict()
     return row
 
 

@@ -207,7 +207,13 @@ def read_health() -> dict[str, Any]:
 
 def _resident(request: dict[str, Any]) -> dict[str, Any]:
     point_request = {key: value for key, value in request.items() if key != "bootstrap"}
-    return validate_result(_control_client().worktrees_read(point_request), request)
+    try:
+        return validate_result(_control_client().worktrees_read(point_request), request)
+    except ProjectionError:
+        if "include_charter" not in point_request:
+            raise
+        legacy_request = {key: value for key, value in point_request.items() if key != "include_charter"}
+        return validate_result(_control_client().worktrees_read(legacy_request), legacy_request)
 
 
 def saved_result(request: dict[str, Any], reason: str, *, db_path: Path | None = None) -> dict[str, Any]:
@@ -217,6 +223,7 @@ def saved_result(request: dict[str, Any], reason: str, *, db_path: Path | None =
     result = worktrees_reporting.read_publication(
         lambda project, **kwargs: read_advisory(path, project, **kwargs), project, **selection,
         contract_version=request["contract_version"],
+        include_charter=bool(request.get("include_charter", False)),
     )
     result.update(
         ok=True, contract_version=request["contract_version"],
@@ -360,6 +367,8 @@ def emit_current(args: Namespace) -> int:
     }
     if passive:
         request["passive"] = True
+    if not getattr(args, "follow", False):
+        request["include_charter"] = True
     if getattr(args, "refresh", False):
         import uuid
 

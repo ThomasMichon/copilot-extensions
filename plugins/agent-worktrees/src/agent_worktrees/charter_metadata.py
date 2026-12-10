@@ -75,7 +75,7 @@ def _validate_kind(value: str) -> str:
 def charter_path(tracking_dir: Path, worktree_id: str) -> Path:
     """Return the confined sidecar path for *worktree_id* under *tracking_dir*."""
     wid = worktree_id.strip()
-    if not _SAFE_WORKTREE_ID.fullmatch(wid) or wid in (".", ".."):
+    if (wid != tracking.ANCHOR_ID and not _SAFE_WORKTREE_ID.fullmatch(wid)) or wid in (".", ".."):
         raise ValueError(f"invalid worktree_id for charter sidecar: {worktree_id!r}")
     root = tracking_dir.resolve()
     candidate = (root / f"{wid}.charter").resolve()
@@ -110,7 +110,7 @@ def load_charter(tracking_dir: Path, worktree_id: str) -> WorktreeCharter | None
         return None
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     return parse_charter(loaded)
 

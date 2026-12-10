@@ -78,27 +78,61 @@ def test_charter_sidecar_crud_projection_and_non_yaml_namespace(tmp_path: Path) 
     assert updated.delivery_bar == "merged"
 
     # Both resident projection (materialize + WorktreesProjection) and non-resident
-    # shared serialization (_worktree_to_dict) include charter.
+    # shared serialization (_worktree_to_dict) include charter, and materialize reads
+    # the sidecar only once (never again in selection_row).
     non_resident: dict[str, Any] = core._worktree_to_dict(rec)
     assert non_resident["charter"]["charter_kind"] == "completion"
     assert non_resident["charter"]["delivery_bar"] == "merged"
+    assert "charter" not in worktrees_current_rows.selection_row(rec)
 
-    rows = worktrees_current_rows.materialize(
-        [rec],
-        serialize=core._worktree_to_dict,
-        observed_at=1.0,
-        state_map={},
-        mux_map={},
-        session_ctx=None,
-        bare_orphan_wts=set(),
-        bridge_live_wts=set(),
-    )
+    read_count = 0
+    real_load = charter_metadata.load_charter
+
+    def _counting_load(tracking_dir: Path, worktree_id: str) -> charter_metadata.WorktreeCharter | None:
+        nonlocal read_count
+        read_count += 1
+        return real_load(tracking_dir, worktree_id)
+
+    orig_load = charter_metadata.load_charter
+    charter_metadata.load_charter = _counting_load
+    try:
+        rows = worktrees_current_rows.materialize(
+            [rec],
+            serialize=core._worktree_to_dict,
+            observed_at=1.0,
+            state_map={},
+            mux_map={},
+            session_ctx=None,
+            bare_orphan_wts=set(),
+            bridge_live_wts=set(),
+        )
+    finally:
+        charter_metadata.load_charter = orig_load
+    assert read_count == 1
+
     store = worktrees_projection.WorktreesProjection(tmp_path / "current.sqlite3")
     store.publish("example-repo", rows, observed_at=1.0)
-    published = store.read("example-repo")
+    # Legacy clients (include_charter=False default) do not receive the new field.
+    legacy_published = store.read("example-repo")
+    assert len(legacy_published["worktrees"]) == 1
+    assert "charter" not in legacy_published["worktrees"][0]
+    # Charter-capable clients opt in via include_charter=True.
+    published = store.read("example-repo", include_charter=True)
     assert len(published["worktrees"]) == 1
     assert published["worktrees"][0]["charter"]["charter_kind"] == "completion"
     assert published["worktrees"][0]["charter"]["delivery_bar"] == "merged"
+
+    # Reserved @anchor ID is allowed while confinement still blocks traversal.
+    anchor_charter = charter_metadata.update_charter(
+        tmp_path, tracking.ANCHOR_ID, charter_kind="standing", root_goal="Anchor goal"
+    )
+    assert anchor_charter is not None and anchor_charter.root_goal == "Anchor goal"
+    assert charter_metadata.load_charter(tmp_path, tracking.ANCHOR_ID) is not None
+
+    # Corrupt non-UTF-8 sidecar degrades cleanly to None without breaking serialization.
+    sidecar.write_bytes(b"\xff\xfe\x00invalid-utf8")
+    assert charter_metadata.load_charter(tmp_path, "wt-charter-1") is None
+    assert "charter" not in core._worktree_to_dict(rec)
 
     # Reject invalid charter_kind and path traversal.
     with pytest.raises(ValueError, match="invalid charter_kind"):
@@ -145,6 +179,7 @@ def test_release_cached_terminal_pr_claims_uses_allowlist_and_respects_content_c
             branch="pr/merged-one",
             repo="org/repo",
             state="merged",
+            provider_confirmed_terminal=True,
         ),
         tracking.PRRecord(
             number=102,
@@ -170,10 +205,9 @@ def test_release_cached_terminal_pr_claims_uses_allowlist_and_respects_content_c
         tracking.PRRecord(
             number=105,
             url="https://github.com/org/repo/pull/105",
-            branch="pr/contained-open",
+            branch="pr/legacy-or-contained-merged",
             repo="org/repo",
             state="merged",
-            provider_open_contained=True,
         ),
     ]
     rec.resources = [
@@ -256,11 +290,11 @@ def test_persist_observation_preserves_claim_when_open_pr_content_contained(
     )
     reloaded = tracking.load_record(rec.yaml_path)
     assert reloaded.prs[0].state == "merged"
-    assert reloaded.prs[0].provider_open_contained is True
+    assert reloaded.prs[0].provider_confirmed_terminal is False
     assert reloaded.resources[0].state == obligations.ACTIVE
     assert terminal_claim_reconcile.release_cached_terminal_pr_claims(reloaded) == []
 
-    # Once the provider confirms termination, provider_open_contained clears and claim releases.
+    # Once the provider confirms termination, provider_confirmed_terminal is set and claim releases.
     pr_observation_persistence.persist_observation(
         reloaded,
         reloaded.prs[0],
@@ -278,5 +312,5 @@ def test_persist_observation_preserves_claim_when_open_pr_content_contained(
         ),
     )
     final_rec = tracking.load_record(rec.yaml_path)
-    assert final_rec.prs[0].provider_open_contained is False
+    assert final_rec.prs[0].provider_confirmed_terminal is True
     assert final_rec.resources[0].state == obligations.RELEASED
