@@ -56,11 +56,35 @@ def effective_copilot_cache_home(
     return base / ".cache" / "copilot"
 
 
-def _volume_root_for(path: Path) -> str | None:
-    anchor = path.anchor
+def _existing_target_for(path: Path) -> Path:
+    """Resolve junctions/symlinks on the deepest existing ancestor of ``path``."""
+    candidate = path
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            break
+        candidate = parent
+    try:
+        return Path(os.path.realpath(candidate))
+    except OSError:
+        return candidate
+
+
+def _volume_root_for(
+    path: Path,
+    *,
+    volume_path_name: Callable[[str], str | None] | None = None,
+) -> str | None:
+    """Return the containing volume mount root (handling mounted folders & junctions)."""
+    resolved = _existing_target_for(path)
+    if volume_path_name is not None:
+        mount = volume_path_name(str(resolved))
+        if mount:
+            return mount if mount.endswith(("\\", "/")) else mount + "\\"
+    anchor = resolved.anchor
     if not anchor:
         try:
-            anchor = path.resolve().anchor
+            anchor = resolved.resolve().anchor
         except OSError:
             return None
     if not anchor:
@@ -68,13 +92,31 @@ def _volume_root_for(path: Path) -> str | None:
     return anchor if anchor.endswith(("\\", "/")) else anchor + "\\"
 
 
-def volume_filesystem(path: Path) -> str | None:
-    """Return the Windows volume filesystem name (e.g. ``NTFS``, ``ReFS``), or None."""
-    if sys.platform != "win32":
+def _win32_volume_path_name(target: str) -> str | None:
+    kernel32 = getattr(ctypes, "windll", None)
+    if kernel32 is None:
         return None
-    root = _volume_root_for(path)
+    buf_len = max(len(target) + 2, 260)
+    buf = ctypes.create_unicode_buffer(buf_len)
+    ok = kernel32.kernel32.GetVolumePathNameW(target, buf, buf_len)
+    return buf.value or None if ok else None
+
+
+def volume_filesystem(
+    path: Path,
+    *,
+    volume_path_name: Callable[[str], str | None] | None = None,
+    volume_info: Callable[[str], str | None] | None = None,
+) -> str | None:
+    """Return the Windows volume filesystem name (e.g. ``NTFS``, ``ReFS``), or None."""
+    if volume_info is None and sys.platform != "win32":
+        return None
+    mount_resolver = _win32_volume_path_name if volume_path_name is None else volume_path_name
+    root = _volume_root_for(path, volume_path_name=mount_resolver)
     if not root:
         return None
+    if volume_info is not None:
+        return volume_info(root)
     fs_buf = ctypes.create_unicode_buffer(64)
     flags = ctypes.c_uint32()
     kernel32 = getattr(ctypes, "windll", None)

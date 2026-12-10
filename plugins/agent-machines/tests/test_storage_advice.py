@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -76,3 +77,58 @@ def test_doctor_json_includes_storage_advisories_without_failing(
     assert rc == 0
     assert payload["ok"] is True
     assert payload["storage_advisories"][0]["code"] == "copilot-home-not-dev-drive"
+
+
+def test_volume_filesystem_uses_mounted_volume_root_not_drive_anchor(tmp_path: Path) -> None:
+    """A Dev Drive mounted at a folder (e.g. C:\\DevDrive) resolves its mount root, not C:\\."""
+    mounted = tmp_path / "DevDrive" / "copilot"
+    mounted.mkdir(parents=True)
+    probed_roots: list[str] = []
+
+    def fake_mount(target: str) -> str:
+        assert target == str(mounted.resolve())
+        return str((tmp_path / "DevDrive").resolve())
+
+    def fake_info(root: str) -> str:
+        probed_roots.append(root)
+        return "ReFS" if "DevDrive" in root else "NTFS"
+
+    fs = storage_advice.volume_filesystem(
+        mounted / "session-state",
+        volume_path_name=fake_mount,
+        volume_info=fake_info,
+    )
+    assert fs == "ReFS"
+    assert len(probed_roots) == 1
+    assert probed_roots[0].endswith(("DevDrive\\", "DevDrive/"))
+
+
+def test_volume_filesystem_resolves_junction_or_symlink_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A directory junction or symlink targeting another volume probes the target's volume."""
+    link_path = tmp_path / "home" / ".copilot"
+    link_path.parent.mkdir(parents=True)
+    link_path.mkdir()
+    real_target = tmp_path / "dev-drive-target"
+    real_target.mkdir()
+    seen_targets: list[str] = []
+
+    monkeypatch.setattr(
+        os.path,
+        "realpath",
+        lambda p: str(real_target) if Path(p) == link_path else str(p),
+    )
+
+    def fake_mount(target: str) -> str:
+        seen_targets.append(target)
+        return str(real_target)
+
+    fs = storage_advice.volume_filesystem(
+        link_path / "session-state",
+        volume_path_name=fake_mount,
+        volume_info=lambda root: "ReFS" if str(real_target) in root else "NTFS",
+    )
+    assert fs == "ReFS"
+    assert seen_targets == [str(real_target)]
+
