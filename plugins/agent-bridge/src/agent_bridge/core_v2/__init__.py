@@ -11,6 +11,15 @@ from .actor import (
     SessionState,
     SessionStoppedError,
 )
+from .driver_transport import (
+    BundleBuilder,
+    DriverRemoteVenueTransport,
+    ForwardFactory,
+    ForwardTunnel,
+    RelayFactory,
+    SecretLookup,
+)
+from .local_driver_transport import LocalDriverVenueTransport
 from .operations import (
     AcquireResult,
     AsyncOperationCoordinator,
@@ -45,11 +54,16 @@ __all__ = [
     "AcquireResult",
     "AsyncOperationCoordinator",
     "AttachFn",
+    "BundleBuilder",
     "ConnectedHost",
     "DirectTunnel",
     "DriverFactory",
+    "DriverRemoteVenueTransport",
     "ExecuteResult",
+    "ForwardFactory",
+    "ForwardTunnel",
     "HostRegistration",
+    "LocalDriverVenueTransport",
     "OperationConflictError",
     "OperationRecord",
     "OperationStatus",
@@ -57,6 +71,8 @@ __all__ = [
     "ReconcileOutcome",
     "ReconcileResult",
     "RegistrationReconciler",
+    "RelayFactory",
+    "SecretLookup",
     "SessionActor",
     "SessionDriver",
     "SessionEngine",
