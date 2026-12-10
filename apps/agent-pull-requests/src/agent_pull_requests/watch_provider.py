@@ -71,7 +71,7 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
         raise ValueError("invalid native snapshot reviews")
     if (
         any(name in data and not isinstance(data[name], str)
-            for name in ("api_base", "author", "cursor"))
+            for name in ("api_base", "endpoint", "author", "cursor"))
         or "checks_complete" in data and data["checks_complete"] is not None
         and type(data["checks_complete"]) is not bool
         or "reviews_complete" in data and data["reviews_complete"] is not None
@@ -128,7 +128,7 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
                 "head_sha", "base_ref", "base_sha", "mergeable", "checks_state", "title", "draft",
                 "observation",
                 "reviews",
-                "api_base", "author", "cursor", "checks_complete", "check_failures",
+                "api_base", "endpoint", "author", "cursor", "checks_complete", "check_failures",
                 "reviews_complete", "updated_at",
             ) if field in data
         },
