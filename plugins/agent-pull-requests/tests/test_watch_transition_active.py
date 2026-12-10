@@ -794,6 +794,52 @@ def test_active_acquisitions_only_touch_writer_lock_never_historical_lock(
         owner.close(timeout=3)
 
 
+def test_active_adoption_confirms_journal_durability_under_writer_lock_before_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.watch_storage import StateCommitUncertain
+
+    paths = watch_state_paths(tmp_path)
+    _commit_active_root(tmp_path, monkeypatch, legacy_doc=[_sample_subscription("durable-1")])
+
+    confirmed_under_lock: list[tuple[Path, bool]] = []
+    real_confirm = watch_transition_active.confirm_private
+
+    failing = _writer(tmp_path)
+    try:
+        def fail_confirm(target: Path) -> None:
+            confirmed_under_lock.append((target, failing.writer_held))
+            raise StateCommitUncertain("controlled active journal confirmation failure")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(watch_transition_active, "confirm_private", fail_confirm)
+            with pytest.raises(StateCommitUncertain, match="confirmation failure"):
+                failing.adopt_active_state_transition(timeout=3)
+        assert confirmed_under_lock == [(paths.journal, True)]
+        assert failing.writer_held
+        assert not failing.read_ready
+        assert not failing.daemon.effects_enabled
+        with pytest.raises(RuntimeError, match="read-ready"):
+            failing.activate(timeout=1)
+    finally:
+        failing.close(timeout=3)
+
+    # Once confirmation succeeds under writer.lock, adoption becomes read-ready.
+    confirmed_under_lock.clear()
+    ok_owner = _writer(tmp_path)
+    try:
+        def record_confirm(target: Path) -> None:
+            confirmed_under_lock.append((target, ok_owner.writer_held))
+            real_confirm(target)
+
+        monkeypatch.setattr(watch_transition_active, "confirm_private", record_confirm)
+        ok_owner.adopt_active_state_transition(timeout=3)
+        assert confirmed_under_lock == [(paths.journal, True)]
+        assert ok_owner.read_ready
+    finally:
+        ok_owner.close(timeout=3)
+
+
 def test_governed_active_adoption_across_newer_installation_generations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

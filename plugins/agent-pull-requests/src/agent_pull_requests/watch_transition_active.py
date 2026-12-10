@@ -27,6 +27,9 @@ from .watch_private import (
     _windows_private as _windows_private,
 )
 from .watch_private import (
+    confirm_private as confirm_private,
+)
+from .watch_private import (
     require_private as require_private,
 )
 from .watch_private import (
@@ -271,6 +274,7 @@ def adopt_active(
     _require_writer_custody(root, lease, lease_identity)
     validate()
     _confirm_pin(root, _record_identity(prior["lease"]))
+    confirm_private(paths.journal)
     _cleanup_abandoned_staging(paths)
     post_doc, post_bytes, isolated_raw = _validate_active_root(
         root, installation=installation, guard=guard, check_scope=True,

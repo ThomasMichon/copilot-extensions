@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from zdd.routing_persistence import PublicationCommitUncertain, windows_replace
+from zdd.routing_persistence import windows_replace
 
 from .watch_storage import StateCommitUncertain
 
@@ -211,12 +211,19 @@ def write_private(
             before_publish()
         if replace:
             if sys.platform == "win32":
+                import zdd.routing_persistence as _routing_persistence
+
+                uncertain_type = getattr(
+                    _routing_persistence, "PublicationCommitUncertain", None,
+                )
                 try:
                     windows_replace(temporary, path)
-                except PublicationCommitUncertain as error:
-                    raise StateCommitUncertain(
-                        "watch capability publication durability is uncertain",
-                    ) from error
+                except OSError as error:
+                    if isinstance(uncertain_type, type) and isinstance(error, uncertain_type):
+                        raise StateCommitUncertain(
+                            "watch capability publication durability is uncertain",
+                        ) from error
+                    raise
             else:
                 os.replace(temporary, path)
         else:
