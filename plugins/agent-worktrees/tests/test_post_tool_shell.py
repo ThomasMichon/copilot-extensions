@@ -2793,7 +2793,7 @@ def test_native_tool_hook_requests_ensure_for_absent_resident(
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
 @pytest.mark.skipif(os.name != "nt", reason="native Windows tool-hook path")
-def test_native_ensure_request_is_an_owned_waited_child(tmp_path: Path, admitted_protocol_script: Path) -> None:
+def test_native_ensure_request_returns_without_waiting(tmp_path: Path, admitted_protocol_script: Path) -> None:
     from agent_procutil import no_window_kwargs
 
     shell = shutil.which("powershell") or shutil.which("pwsh")
@@ -2801,12 +2801,13 @@ def test_native_ensure_request_is_an_owned_waited_child(tmp_path: Path, admitted
         pytest.skip("PowerShell unavailable")
     done = tmp_path / "done.txt"
     child = tmp_path / "child.py"
-    child.write_text(f"import time\ntime.sleep(1)\nopen({str(done)!r}, 'w').write('x')\n", encoding="utf-8")
+    child.write_text(f"import time\ntime.sleep(3)\nopen({str(done)!r}, 'w').write('x')\n", encoding="utf-8")
     harness = tmp_path / "start.ps1"
     harness.write_text(
         f". '{str(admitted_protocol_script).replace(chr(39), chr(39) * 2)}'\n"
+        "$timer = [Diagnostics.Stopwatch]::StartNew()\n"
         f"Start-SelectedResidentEnsure -Python '{sys.executable}' -Arguments '\"{child}\"'\n"
-        f"[Console]::Out.Write([IO.File]::Exists('{done}'))\n",
+        f"[Console]::Out.Write(($timer.Elapsed.TotalSeconds -lt 2) -and -not [IO.File]::Exists('{done}'))\n",
         encoding="utf-8",
     )
     result = subprocess.run(
@@ -2814,8 +2815,12 @@ def test_native_ensure_request_is_an_owned_waited_child(tmp_path: Path, admitted
         capture_output=True, text=True, timeout=30, **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stderr
-    # The request finished before the hook continued, and wrote nothing to the hook's output.
+    # The hook returned at once and its output carries nothing from the request.
     assert result.stdout == "True"
+    deadline = time.monotonic() + 15
+    while not done.exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert done.exists()  # the request still ran to completion on its own
 
 
 @pytest.mark.portfolio_tier("T2")

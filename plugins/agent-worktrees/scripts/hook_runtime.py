@@ -432,7 +432,6 @@ def resident_started(runtime: Path, launch_key: str) -> bool:
 RESIDENT_ENSURE_CAPABILITY = "resident-ensure-v1"
 _RESIDENT_ENSURE_MARKER = "status-monitor-ensure.requested"
 _RESIDENT_ENSURE_INTERVAL_S = 30.0
-_RESIDENT_ENSURE_WAIT_S = 8.0
 
 
 def _claim_resident_ensure(runtime: Path, now: Callable[[], float]) -> bool:
@@ -462,14 +461,13 @@ def _claim_resident_ensure(runtime: Path, now: Callable[[], float]) -> bool:
         claim.unlink(missing_ok=True)
 
 
-def request_resident_ensure(
-    runtime: Path, *, now: Callable[[], float] = time.time, wait_s: float = _RESIDENT_ENSURE_WAIT_S,
-) -> bool:
-    """Run the selected runtime's ``status-monitor-ensure`` as an owned, bounded child.
+def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.time) -> bool:
+    """Submit the selected runtime's ``status-monitor-ensure`` and return at once.
 
     That command keeps enablement, recovery holds, single-active ownership and the
-    monitor's durable launch. This side takes at most one attempt per interval
-    across processes, and only runs it when the selected runtime declares support.
+    monitor's durable, attributed launch. This side takes at most one attempt per
+    interval across processes, only runs it when the selected runtime declares
+    support, and never waits for, reads from or supervises it (hook rule 4).
     """
     try:
         if not _claim_resident_ensure(runtime, now):
@@ -482,18 +480,17 @@ def request_resident_ensure(
     import subprocess
 
     try:
-        process = subprocess.Popen(
+        subprocess.Popen(
             [str(python), "-m", "agent_worktrees", "status-monitor-ensure"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             cwd=os.environ.get("SystemRoot", "C:\\Windows") if os.name == "nt" else "/",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=(
+                getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            ),
+            start_new_session=os.name != "nt",
         )
     except OSError:
         return False
-    try:
-        process.wait(timeout=wait_s)
-    except subprocess.TimeoutExpired:
-        pass  # still this hook's child; never killed or detached here
     return True
 
 

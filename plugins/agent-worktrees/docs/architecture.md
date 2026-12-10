@@ -2639,17 +2639,19 @@ attempt: an exclusive `status-monitor-ensure.requested.claim` file guards the
 check and update of `~/.agent-worktrees/status-monitor-ensure.requested`, so
 overlapping hooks start at most one request per 30 seconds. Unsupported
 runtimes and failed starts spend the attempt too. When the selected runtime's
-packaged `hook-runtime-contract.json` declares `resident-ensure-v1`, it runs
-`status-monitor-ensure` as an ordinary child of the hook and waits for it for
-at most 8 seconds. The request is never detached or launched through WMI. That
+packaged `hook-runtime-contract.json` declares `resident-ensure-v1`, it submits
+`status-monitor-ensure` fire-and-forget, as the
+[hook architecture](../../../docs/patterns/hook-architecture.md#rules) (rule 4)
+requires: detached and hidden, with no inherited output, inside the hook's own
+containment, and never waited on, read or supervised. The native PowerShell
+path starts its `hook_client.py residentEnsure` request the same way. That
 command calls the ordinary `_ensure_status_monitor()` boundary: enablement,
 resident-recovery holds, single-active ownership and the monitor's durable,
-attributed launch stay with the runtime, and it never reaps. It took about
-1.6 seconds on a Windows host. Older runtimes that do not declare the
-capability are left unchanged. The current event is still answered by its
-existing path (local fallback or the unavailable notice); later events reach
-the restarted resident. Post-tool events and contextual installations
-(`COPILOT_EXTENSIONS_CONTEXT`) do not ask.
+attributed launch stay with the runtime, and it never reaps. Older runtimes
+that do not declare the capability are left unchanged. The current event is
+still answered by its existing path (local fallback or the unavailable
+notice) without delay; later events reach the restarted resident. Post-tool
+events and contextual installations (`COPILOT_EXTENSIONS_CONTEXT`) do not ask.
 
 A version bump publishes a fresh `~/.agent-worktrees/versions/<v>` slot and
 calls `status-monitor-restart` (`_restart_status_monitor`) from that new

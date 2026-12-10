@@ -3396,11 +3396,10 @@ def test_absent_resident_tool_hook_requests_runtime_ensure_once(
             "hook_generation": "g", "hook_capabilities": ["native-tool-policy-v1"],
         }), encoding="utf-8")
     launches: list[tuple[list[str], dict[str, Any]]] = []
-    waits: list[float] = []
 
     def popen(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         launches.append((argv, kwargs))
-        return SimpleNamespace(wait=lambda timeout: waits.append(timeout))
+        return SimpleNamespace(wait=lambda *_a, **_k: pytest.fail("the hook must not wait for the request"))
 
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(hook_client, "_fallback_pre", lambda *_args, **_kwargs: {})
@@ -3416,9 +3415,12 @@ def test_absent_resident_tool_hook_requests_runtime_ensure_once(
         assert argv == [str(python), "-m", "agent_worktrees", "status-monitor-ensure"]
         assert kwargs["cwd"] != str(root)  # never hold the runtime directory open
         assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
-        assert "start_new_session" not in kwargs and not kwargs["creationflags"] & 0x01000208
-        # The hook owns and bounds the request; it is never detached.
-        assert waits == [hook_client._RUNTIME._RESIDENT_ENSURE_WAIT_S]
+        # Fire-and-forget inside the hook's own containment: detached, never breakaway.
+        if os.name == "nt":
+            assert kwargs["creationflags"] & 0x00000208 == 0x00000208
+            assert not kwargs["creationflags"] & 0x01000000
+        else:
+            assert kwargs["start_new_session"]
     else:
         assert not launches
 
@@ -3429,7 +3431,7 @@ def test_resident_ensure_request_rate_limit_expires(monkeypatch: pytest.MonkeyPa
 
     def popen(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
         launches.append(argv)
-        return SimpleNamespace(wait=lambda timeout: None)
+        return SimpleNamespace()
 
     monkeypatch.setattr(subprocess, "Popen", popen)
     request = hook_client._RUNTIME.request_resident_ensure

@@ -243,7 +243,7 @@ function Invoke-ResidentPostTool {
 
 function Start-SelectedResidentEnsure {
     param([string]$Python, [string]$Arguments)
-    # An ordinary, owned child; the runtime's ensure boundary does any durable monitor launch.
+    # Fire-and-forget (hook rule 4): hidden, no inherited output, never waited on or read.
     $info = [Diagnostics.ProcessStartInfo]::new($Python, $Arguments)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -252,10 +252,7 @@ function Start-SelectedResidentEnsure {
     $info.RedirectStandardError = $true
     $info.WorkingDirectory = $env:SystemRoot
     $process = [Diagnostics.Process]::Start($info)
-    try {
-        $process.StandardInput.Close()
-        $null = $process.WaitForExit(9000)
-    } finally { $process.Dispose() }
+    try { $process.StandardInput.Close() } finally { $process.Dispose() }
 }
 
 function Request-SelectedResidentEnsure {
