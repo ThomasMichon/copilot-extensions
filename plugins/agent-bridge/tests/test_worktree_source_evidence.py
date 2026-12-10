@@ -297,3 +297,71 @@ async def test_fast_legacy_source_ages_while_a_peer_remains_pending(
     assert evidence["slow"]["freshness"] == "fresh"
     assert cache.get_all()["fast"][0].id == "fast"
     await cache.stop()
+
+
+@pytest.mark.parametrize("classify", [False, True])
+async def test_failed_mux_list_falls_back_to_passive_without_certifying_stale_rows(
+    monkeypatch: pytest.MonkeyPatch, classify: bool,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    resolver = cache._resolver = resolver_for("local", project="sample")
+    calls: list[list[str]] = []
+    stale_doc = envelope(
+        availability={"status": "stale", "reason": "project cleanup pending"},
+        worktrees=[{"id": "wt-local", "last_session_id": "native-1", "session_lock_live": True}],
+    )
+
+    async def source(project: str, args: list[str], **_kwargs: object) -> tuple[str | None, str]:
+        calls.append(list(args))
+        if "--passive" in args:
+            return json.dumps(stale_doc), ""
+        return None, "timed out waiting for current roster: project cleanup pending"
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        cache._sync_sources(resolver)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=classify)
+        rows = cache.get_all()["local"]
+        assert [row.id for row in rows] == ["wt-local"]
+        assert rows[0].last_session_id == "native-1"
+        evidence = cache._refresh.metadata()["sources"]["local"]
+        assert evidence["diagnostic"] == "source-degraded"
+        assert evidence["freshness"] == "unknown"
+        assert evidence["completeness"] == "incomplete"
+        assert calls[-1] == ["list", "--json", "--passive"]
+    finally:
+        await cache.stop()
+
+
+async def test_passive_fallback_caches_unsupported_option_and_skips_fresh_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    resolver = cache._resolver = resolver_for("local", project="sample")
+    calls: list[list[str]] = []
+
+    async def source(project: str, args: list[str], **_kwargs: object) -> tuple[str | None, str]:
+        calls.append(list(args))
+        if "--passive" in args:
+            return None, "usage: sample list\nerror: unrecognized arguments: --passive"
+        return None, "timed out waiting for current roster"
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        cache._sync_sources(resolver)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False)
+        assert "local" in cache._passive_unsupported
+        assert cache._refresh.metadata()["sources"]["local"]["diagnostic"] == "source-read-failed"
+        assert calls == [["list", "--json", "--mux-details"], ["list", "--json", "--passive"]]
+
+        calls.clear()
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False)
+        assert calls == [["list", "--json", "--mux-details"]]
+
+        cache._passive_unsupported.clear()
+        calls.clear()
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=False, fresh=True)
+        assert calls == [["list", "--json", "--mux-details", "--fresh"]]
+    finally:
+        await cache.stop()
+

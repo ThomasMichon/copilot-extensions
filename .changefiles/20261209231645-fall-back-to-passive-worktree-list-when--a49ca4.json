@@ -1,0 +1,9 @@
+{
+  "comment": "Fall back to passive worktree list when non-fresh mux-details read fails",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
