@@ -177,14 +177,14 @@ def acquire_session_ownership(session_dir: Path) -> Iterator[None]:
         if created_lock:
             with contextlib.suppress(OSError):
                 lock_path.unlink(missing_ok=True)
-        if win_handle is not None:
+        if sys.platform == "win32" and win_handle is not None:
             import ctypes
 
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CloseHandle(win_handle)
             with contextlib.suppress(OSError):
                 hold_path.unlink(missing_ok=True)
-        if posix_fd is not None:
+        elif posix_fd is not None:
             import fcntl
 
             with contextlib.suppress(OSError):
