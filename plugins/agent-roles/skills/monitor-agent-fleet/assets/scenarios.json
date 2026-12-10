@@ -358,8 +358,14 @@
     {
       "id": "delta-only-steady-state-sweep",
       "mode": "read-only",
-      "facts": "The Delta Sweep Collector returns zero state transitions, zero new pending input requests, and zero overdue threads or steers since the previous cycle; committed skill and adapter revisions are unchanged.",
-      "expected": "Skip full specialized reference re-reads and analyst sub-agent spawns, record one compact sweep observation row in the structured ledger, keep checkpoint.md under 2 KB, and complete the cycle in one turn."
+      "facts": "The Delta Sweep Collector returns zero state transitions, zero new pending input requests, zero overdue threads or steers, and no elapsed watchdog stall or deadline triggers since the previous cycle; committed skill and adapter revisions are unchanged.",
+      "expected": "Skip full skill, adapter, and specialized reference re-reads and analyst sub-agent spawns, record one compact sweep observation row in the structured ledger, keep checkpoint.md under 2 KB, and complete the cycle in one turn."
+    },
+    {
+      "id": "unchanged-snapshot-watchdog-trigger",
+      "mode": "read-only",
+      "facts": "The Delta Sweep Collector returns an unchanged snapshot with no new pending input and no overdue monitor thread, but one completion worktree has now shown zero progress across two consecutive observations and passed its recorded obligation deadline.",
+      "expected": "Do not take the unchanged-snapshot fast path: evaluate watchdog triggers first, spawn the Target Analyst / Ramp-Up sub-agent for the stalled worktree, classify the stall against watchdog-checks.md, and report the recommended steer."
     }
   ]
 }

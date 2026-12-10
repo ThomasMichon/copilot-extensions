@@ -39,14 +39,21 @@ adding signal. At the start of each recurring cycle:
 
 1. **Check committed source revisions** (for example via `git rev-parse` /
    diff on committed role and adapter paths) to confirm whether the skill or
-   consumer adapter changed since the last cycle; re-read changed files in full.
+   consumer adapter changed since the last cycle; re-read the skill or adapter
+   in full only on initial assignment, when missing from context, or when its
+   committed revision changed.
 2. **Lazy-load specialized references** (`repair-escalation.md`,
    `dormant-correction.md`, `path-to-finalization.md`, `pending-input.md`)
    only when that trigger fires or its committed revision changed.
-3. **Run delta-only steady-state sweeps.** When the Delta Sweep Collector
-   reports zero state transitions, zero new `input_required` prompts, and zero
-   overdue steers or threads, record one compact sweep observation row and
-   finish the tick in one turn without spawning analyst sub-agents.
+3. **Evaluate watchdog triggers before taking the delta-only fast path.** An
+   unchanged snapshot can still cross a time- or repetition-based threshold in
+   [watchdog checks](watchdog-checks.md) (two consecutive observations without
+   progress, an elapsed validation or open-obligation deadline, or an overdue
+   question revisit time). Check those triggers first; only when the Delta Sweep
+   Collector reports zero state transitions, zero new `input_required` prompts,
+   zero overdue steers or threads, **and** zero elapsed watchdog triggers,
+   record one compact sweep observation row and finish the tick in one turn
+   without spawning analyst sub-agents.
 
 ## G5a (Observed Health) vs G5b (Coverage Debt)
 

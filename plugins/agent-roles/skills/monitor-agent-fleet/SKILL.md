@@ -386,13 +386,14 @@ creating its successor, and record the reason; never run two.
 No daemon, cron entry, automatic joining, or background service is supplied.
 
 The monitor's standing charter is committed source: this skill plus any
-consumer adapter in the consuming repository. Re-read both from their current
-committed source at the start of each cycle, not from a copy remembered in the
-session or note, so merged guidance changes take effect on the next sweep; use
-revision-gated lazy loading to check committed revisions first and load
-specialized references (`repair-escalation.md`, `dormant-correction.md`,
-`path-to-finalization.md`) only when triggered or changed, and keep steady-state
-sweeps delta-only (one turn, no sub-agents when nothing changed; see
+consumer adapter in the consuming repository. At the start of each cycle, check
+both committed source revisions rather than relying on a stale copy remembered
+in the session or note, and re-read the skill or adapter in full on initial
+assignment, when missing from context, or when its committed revision changed;
+lazy-load specialized references (`repair-escalation.md`,
+`dormant-correction.md`, `path-to-finalization.md`) only when triggered or
+changed, and keep steady-state sweeps delta-only after confirming no watchdog
+deadline or stall trigger elapsed (see
 [hub-and-spoke ledger](references/hub-and-spoke-ledger.md)). The
 supervisory note holds only tactical, per-target state about active charters;
 durable learnings belong in source through the self-improvement flow below,

@@ -52,12 +52,15 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     backoff; see references/hub-and-spoke-ledger.md>
   Paused venues: <explicitly operator-paused hosts tracked as G5b debt, or none>
   Healthy sweeps to relax: <consecutive healthy sweeps before leaving the
-    confidence cadence, default 2; a sweep is healthy only when every target
-    was read and classified with no waste disposition. Under strict all-venue
-    accounting this rule is absolute. A coverage gap or unknown target earns no healthy-sweep credit
+    confidence cadence, default 2; any waste finding returns to the confidence
+    cadence. Under strict all-venue accounting (default), a sweep is healthy
+    only when every target was read and classified with no waste disposition.
+    A coverage gap or unknown target earns no healthy-sweep credit
     (unreadable state is never healthy) unless the charter explicitly excludes
-    that venue; the unknown-state limit governs reporting, not health. Any
-    waste finding returns to the confidence cadence>
+    that venue; the unknown-state limit governs reporting, not health. When
+    G5a/G5b split is enabled, G5a health is evaluated over all reachable,
+    in-scope targets (zero waste) while known gaps and paused venues stay
+    visible as G5b coverage debt without blocking G5a cadence relaxation>
   Coordinator topology: <standalone monitor | hub-and-spoke front-door (delegates
     delta collection, target analysis, topology planning and self-improvement to
     ephemeral sub-agents; never absorbs direct coding or finite campaign execution)>
