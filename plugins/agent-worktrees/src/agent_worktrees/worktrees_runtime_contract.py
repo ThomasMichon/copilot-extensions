@@ -133,6 +133,78 @@ def label_passive_freshness(
     result["availability"] = {"status": "stale", "reason": reason}
 
 
+def set_claim_dependencies(
+    project: str,
+    claim_dependencies: Iterable[str],
+    project_dependencies: dict[str, set[str]],
+    dependent_projects: dict[str, set[str]],
+) -> None:
+    """Update forward and reverse cross-project claim dependency edges."""
+    new_deps = {dep for dep in claim_dependencies if dep and dep != project}
+    old_deps = project_dependencies.get(project, set())
+    for removed in old_deps - new_deps:
+        parents = dependent_projects.get(removed)
+        if parents is not None:
+            parents.discard(project)
+            if not parents:
+                dependent_projects.pop(removed, None)
+    for added in new_deps - old_deps:
+        dependent_projects.setdefault(added, set()).add(project)
+    if new_deps:
+        project_dependencies[project] = new_deps
+    else:
+        project_dependencies.pop(project, None)
+
+
+def affected_projects(project: str, dependent_projects: dict[str, set[str]]) -> set[str]:
+    """Return ``project`` plus every transitive dependent project."""
+    affected = {project}
+    stack = [project]
+    while stack:
+        current = stack.pop()
+        for parent in dependent_projects.get(current, ()):
+            if parent not in affected:
+                affected.add(parent)
+                stack.append(parent)
+    return affected
+
+
+def epoch_changed(
+    epoch: tuple[Any, ...],
+    *,
+    generation: str,
+    publication_epoch: int,
+    activation_epoch: int,
+    publication_writers: int,
+    project_writers: dict[str, int],
+    project_epochs: dict[str, int],
+    project: str | None = None,
+    dependency_epochs: dict[str, int] | None = None,
+) -> bool:
+    """True if state changed since *epoch* was captured (while still admitted)."""
+    if publication_writers or (project is not None and project_writers.get(project, 0)):
+        return True
+    if project is not None:
+        current: tuple[Any, ...] = (
+            (generation, publication_epoch, project_epochs.get(project, 0), activation_epoch)
+            if len(epoch) == 4
+            else (generation, publication_epoch, project_epochs.get(project, 0))
+        )
+    else:
+        current = (
+            (generation, publication_epoch, activation_epoch)
+            if len(epoch) == 3
+            else (generation, publication_epoch)
+        )
+    if epoch != current:
+        return True
+    if dependency_epochs:
+        for dep, dep_epoch in dependency_epochs.items():
+            if project_writers.get(dep, 0) or project_epochs.get(dep, 0) != dep_epoch:
+                return True
+    return False
+
+
 def untargeted_mid_sweep_changed(
     epoch: tuple[Any, ...],
     *,
@@ -183,7 +255,12 @@ def resolve_snapshot_worktree_paths(
     *,
     fallback_cwd: str | None = None,
 ) -> tuple[tuple[str, ...], bool]:
-    """Match mutation paths to tracked worktree roots from published snapshots."""
+    """Match mutation paths to tracked worktree roots from published snapshots.
+
+    Uses lexical prefix matching first (zero filesystem syscalls) and falls back
+    to ``os.path.realpath`` matching only on lexical misses so symlink aliases of
+    published worktrees still resolve to their exact tracked worktree root.
+    """
     norm_roots: list[tuple[str, str]] = []
     seen_norm: set[str] = set()
     for raw in snapshot_worktree_paths:
@@ -196,22 +273,47 @@ def resolve_snapshot_worktree_paths(
     if not norm_roots:
         return (), False
     norm_roots.sort(key=lambda item: len(item[0]), reverse=True)
+    real_roots: list[tuple[str, str]] | None = None
     sep = os.sep
     matched: list[str] = []
     matched_seen: set[str] = set()
     all_matched = True
     any_path = False
+
+    def _match(target_norm: str, roots: list[tuple[str, str]]) -> str | None:
+        for root_norm, root_raw in roots:
+            if target_norm == root_norm or target_norm.startswith(root_norm + sep):
+                return root_raw
+        return None
+
     for raw in paths:
         if not raw:
             continue
         any_path = True
         candidate = os.path.join(fallback_cwd, raw) if (fallback_cwd and not os.path.isabs(raw)) else raw
         norm = os.path.normcase(os.path.normpath(candidate)).rstrip("/\\")
-        hit: str | None = None
-        for root_norm, root_raw in norm_roots:
-            if norm == root_norm or norm.startswith(root_norm + sep):
-                hit = root_raw
-                break
+        hit = _match(norm, norm_roots)
+        if hit is None:
+            if real_roots is None:
+                built: list[tuple[str, str]] = []
+                seen_real: set[str] = set()
+                for _root_norm, root_raw in norm_roots:
+                    try:
+                        r_norm = os.path.normcase(os.path.realpath(root_raw)).rstrip("/\\")
+                    except OSError:
+                        continue
+                    if r_norm and r_norm not in seen_real:
+                        seen_real.add(r_norm)
+                        built.append((r_norm, root_raw))
+                built.sort(key=lambda item: len(item[0]), reverse=True)
+                real_roots = built
+            if real_roots:
+                try:
+                    cand_real = os.path.normcase(os.path.realpath(candidate)).rstrip("/\\")
+                except OSError:
+                    cand_real = ""
+                if cand_real:
+                    hit = _match(cand_real, real_roots)
         if hit is None:
             all_matched = False
         elif hit not in matched_seen:

@@ -879,7 +879,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     picker_projects=roster_cadence.select_projects(
                         external_projects,
                         worktrees_runtime.take_changed_projects(fast_project_resolver, deferred=roster_cadence.deferred_projects()),
-                        worktrees_runtime.refreshes.pending_request_ids(),
+                        worktrees_runtime.pending_refresh_ids(),
                         interval=interval,
                     ),
                     catalog_observer=reconciler.observe_mux, pane_observer=pane_reconciler.observe,

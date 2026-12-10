@@ -32,13 +32,16 @@ from .worktrees_runtime_contract import (
     CONTRACT_VERSION,
     READ_ACTION,
     PublicationEpochChanged,
+    affected_projects,
     age_changed_pending,
+    epoch_changed,
     freshness_bound_for,
     label_passive_freshness,
     native_write_project,
     owner_generation,
     request_selection,
     resolve_snapshot_worktree_paths,
+    set_claim_dependencies,
     untargeted_mid_sweep_changed,
 )
 
@@ -120,6 +123,7 @@ class WorktreesRuntime:
         self._publication_errors: dict[str, str] = {}
         self._demand: dict[str, float] = {}
         self._unready_demand: set[str] = set()
+        self._unready_tokens: dict[str, set[str]] = {}
         # Monotonic start of each project's last successful publication by this
         # resident. Passive reads compare it with the bound at request time, so
         # a hung sweep loop ages out instead of vouching for an old roster.
@@ -210,6 +214,7 @@ class WorktreesRuntime:
                 self._reason = "ready"
                 self._error = None
                 self._unready_demand.clear()
+                self._unready_tokens.clear()
                 # A (re)elected resident proves freshness only by its own publishes.
                 self._refreshed.clear()
                 self._last_publish_incremental.clear()
@@ -236,6 +241,7 @@ class WorktreesRuntime:
             self._activation_epoch += 1
             self._publication_epoch += 1
             self._reason = reason
+            self._unready_tokens.clear()
             self._last_publish_incremental.clear()
             self._changed_pending.clear()
             self._changed_projects.clear()
@@ -326,15 +332,7 @@ class WorktreesRuntime:
             return projects
 
     def _affected_projects_locked(self, project: str) -> set[str]:
-        affected = {project}
-        stack = [project]
-        while stack:
-            current = stack.pop()
-            for parent in self._dependent_projects.get(current, ()):
-                if parent not in affected:
-                    affected.add(parent)
-                    stack.append(parent)
-        return affected
+        return affected_projects(project, self._dependent_projects)
 
     def _resolve_project(self, path: str | None) -> str | None:
         resolver = self._project_resolver
@@ -496,18 +494,46 @@ class WorktreesRuntime:
         previous = self._demand.get(project)
         if previous is None or previous < now - _DEMAND_LINGER_SECONDS:
             self._unready_demand.discard(project)
+            self._unready_tokens.pop(project, None)
         self._demand[project] = now
 
-    def register_project_demand(self, project: str, *, unready: bool = False) -> None:
-        """Renew admitted producer demand, coalescing wakes for unpublished projects."""
+    def register_project_demand(
+        self, project: str, *, unready: bool = False, worktree_id: str | None = None,
+    ) -> None:
+        """Renew admitted producer demand, coalescing wakes for unready projects."""
+        target_path = (
+            self.incremental.worktree_path_for(project, worktree_id)
+            if unready and worktree_id else None
+        )
         with self._lock:
             if not self._admitting:
                 return
             self._record_demand_locked(project)
-            if unready and project not in self._unready_demand:
+            token = f"unready:{worktree_id or '*'}"
+            is_new_unready = unready and (
+                project not in self._unready_demand
+                or (project in self._refreshed and token not in self._unready_tokens.get(project, ()))
+            )
+            if is_new_unready:
                 self._unready_demand.add(project)
+                if project in self._refreshed:
+                    self._unready_tokens.setdefault(project, set()).add(token)
+                    if target_path is not None and not self._changed_all and len(self._changed_paths) < _CHANGED_PATH_LIMIT:
+                        self._changed_paths.add(target_path)
+                        self._targeted_projects.add(project)
+                    else:
+                        self._changed_projects.add(project)
                 if self._wake is not None:
                     self._wake.set()
+
+    def pending_refresh_ids(self) -> dict[str, set[str]]:
+        """Pending point-refresh request IDs plus coalesced cold-observation demand tokens."""
+        pending = {proj: set(ids) for proj, ids in self.refreshes.pending_request_ids().items()}
+        with self._lock:
+            for proj, tokens in self._unready_tokens.items():
+                if tokens:
+                    pending.setdefault(proj, set()).update(tokens)
+        return pending
 
     def handle(self, payload: _Document) -> _Document:
         try:
@@ -600,6 +626,8 @@ class WorktreesRuntime:
             cutoff = self._now() - linger
             self._demand = {p: at for p, at in self._demand.items() if at >= cutoff}
             self._unready_demand.intersection_update(self._demand)
+            for stale in [p for p in self._unready_tokens if p not in self._demand]:
+                self._unready_tokens.pop(stale, None)
             projects = set(self._demand)
         return (
             projects | self.feed.projects() | self.agendas.feed.projects()
@@ -705,34 +733,12 @@ class WorktreesRuntime:
         self, epoch: tuple[Any, ...], *, project: str | None = None,
         dependency_epochs: dict[str, int] | None = None,
     ) -> bool:
-        """True if state changed since *epoch* was captured (while still admitted)."""
-        if self._publication_writers or (project is not None and self._project_writers.get(project, 0)):
-            return True
-        if project is not None:
-            current: tuple[Any, ...] = (
-                (
-                    self.store.generation, self._publication_epoch,
-                    self._project_epochs.get(project, 0), self._activation_epoch,
-                )
-                if len(epoch) == 4
-                else (
-                    self.store.generation, self._publication_epoch,
-                    self._project_epochs.get(project, 0),
-                )
-            )
-        else:
-            current = (
-                (self.store.generation, self._publication_epoch, self._activation_epoch)
-                if len(epoch) == 3
-                else (self.store.generation, self._publication_epoch)
-            )
-        if epoch != current:
-            return True
-        if dependency_epochs:
-            for dep, dep_epoch in dependency_epochs.items():
-                if self._project_writers.get(dep, 0) or self._project_epochs.get(dep, 0) != dep_epoch:
-                    return True
-        return False
+        return epoch_changed(
+            epoch, generation=self.store.generation, publication_epoch=self._publication_epoch,
+            activation_epoch=self._activation_epoch, publication_writers=self._publication_writers,
+            project_writers=self._project_writers, project_epochs=self._project_epochs,
+            project=project, dependency_epochs=dependency_epochs,
+        )
 
     def _activation_changed_locked(
         self, epoch: tuple[Any, ...], *, project: str | None = None,
@@ -756,20 +762,9 @@ class WorktreesRuntime:
             )
 
     def _set_claim_dependencies_locked(self, project: str, claim_dependencies: Iterable[str]) -> None:
-        new_deps = {dep for dep in claim_dependencies if dep and dep != project}
-        old_deps = self._project_dependencies.get(project, set())
-        for removed in old_deps - new_deps:
-            parents = self._dependent_projects.get(removed)
-            if parents is not None:
-                parents.discard(project)
-                if not parents:
-                    self._dependent_projects.pop(removed, None)
-        for added in new_deps - old_deps:
-            self._dependent_projects.setdefault(added, set()).add(project)
-        if new_deps:
-            self._project_dependencies[project] = new_deps
-        else:
-            self._project_dependencies.pop(project, None)
+        set_claim_dependencies(
+            project, claim_dependencies, self._project_dependencies, self._dependent_projects,
+        )
 
     def publish(
         self, project: str, rows: Iterable[_Document], *, observed_at: float,
@@ -845,6 +840,7 @@ class WorktreesRuntime:
             with self._lock:
                 self._publication_errors.pop(project, None)
                 self._unready_demand.discard(project)
+                self._unready_tokens.pop(project, None)
                 self._refreshed[project] = started
                 self._last_publish_incremental[project] = incremental is not None
                 if (

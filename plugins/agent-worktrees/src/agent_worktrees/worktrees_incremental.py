@@ -228,19 +228,22 @@ class IncrementalPublicationState:
         with self._lock:
             return tuple(str(h["workspace"]) for s in self._snapshots.values() for h in s.record_heads.values() if h.get("workspace"))
 
+    def worktree_path_for(self, project: str, worktree_id: str) -> str | None:
+        with self._lock:
+            snap = self._snapshots.get(project)
+            return str(h["workspace"]) if snap and (h := snap.record_heads.get(worktree_id)) and h.get("workspace") else None
+
     def put(self, project: str, snapshot: ProjectPublishSnapshot) -> None:
         with self._lock:
             self._snapshots[project] = snapshot
 
     def discard(self, project: str) -> None:
         with self._lock:
-            self._snapshots.pop(project, None)
-            self._targets.pop(project, None)
+            self._snapshots.pop(project, None); self._targets.pop(project, None)
 
     def clear(self) -> None:
         with self._lock:
-            self._snapshots.clear()
-            self._targets.clear()
+            self._snapshots.clear(); self._targets.clear()
 
     def record_targets(self, targeted: Mapping[str, set[str]], full_projects: Iterable[str]) -> None:
         with self._lock:

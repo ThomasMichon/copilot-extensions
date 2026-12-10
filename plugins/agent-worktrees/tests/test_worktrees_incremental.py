@@ -1023,3 +1023,121 @@ def test_tool_mutation_between_sweeps_refreshes_only_affected_worktree_excluding
     assert calls["classified"] == ["wt-07"]
     assert rt.last_publish_was_incremental("demo") is True
     rt.shutdown()
+
+
+def test_cold_observation_selection_after_fresh_publish_wakes_only_affected_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    for i in range(10):
+        _make_record(wt_root, track_dir, f"wt-{i:02d}")
+    resolver = lambda p: "demo" if str(p).startswith(str(wt_root)) else None
+    rt.set_project_resolver(resolver)
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+    external = {"demo", "sibling"}
+
+    # Initial full baseline at t=100 for both projects.
+    assert cadence.select_projects(external, set(), {}, interval=30.0) == {"demo", "sibling"}
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(rt, allow_incremental=False),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    cadence.record_published("sibling", now=100.0, full=True)
+
+    # Immediately after publication (inside both throttle and backstop), a cold
+    # observation selection for (demo, wt-04) returns unready and queues a
+    # prompt 1-of-N refresh for demo without dragging sibling.
+    from agent_worktrees import owner_observation_contract as obs_contract
+
+    clock[0] = 100.2
+    obs_req = {
+        "contract_version": obs_contract.VERSION,
+        "project": "demo",
+        "worktree_id": "wt-04",
+        "expected_head_session_id": None,
+        "after_cursor": None,
+    }
+    first_reply = rt.observation_read(obs_req)
+    assert first_reply["type"] == "error"
+    assert first_reply["error"]["code"] == "unready"
+
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    pending = rt.pending_refresh_ids()
+    assert pending == {"demo": {"unready:wt-04"}}
+    assert cadence.select_projects(external, changed, pending, interval=30.0) == {"demo"}
+
+    calls["classified"].clear()
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(
+            rt, allow_incremental=cadence.incremental_allowed("demo"),
+        ),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    assert calls["classified"] == ["wt-04"]
+    assert rt.last_publish_was_incremental("demo") is True
+    assert rt.pending_refresh_ids() == {}
+
+    second_reply = rt.observation_read(obs_req)
+    assert second_reply["type"] != "error"
+    rt.shutdown()
+
+
+def test_tool_mutation_through_symlink_alias_matches_snapshot_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_root, track_dir, rt, calls = _setup_project(tmp_path, monkeypatch)
+    recs = [_make_record(wt_root, track_dir, f"wt-{i:02d}") for i in range(10)]
+    alias_root = tmp_path / "symlink-checkouts"
+    try:
+        alias_root.symlink_to(wt_root, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable in this test environment")
+    alias_wt2 = alias_root / "wt-02"
+    resolver = lambda p: "demo" if (str(p).startswith(str(wt_root)) or str(p).startswith(str(alias_root))) else None
+    rt.set_project_resolver(resolver)
+
+    clock = [100.0]
+    cadence = RosterPublishCadence(clock=lambda: clock[0], min_change_interval=5.0)
+    external = {"demo", "sibling"}
+
+    assert cadence.select_projects(external, set(), {}, interval=30.0) == {"demo", "sibling"}
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(rt, allow_incremental=False),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    cadence.record_published("sibling", now=100.0, full=True)
+
+    # 1. Targeted file edit through a symlink alias refreshes ONLY wt-02 (1-of-N).
+    clock[0] = 106.0
+    rt.invalidate_targets([str(alias_wt2 / "src" / "app.py")], fallback_cwd=str(alias_wt2))
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert cadence.select_projects(external, changed, rt.pending_refresh_ids(), interval=30.0) == {"demo"}
+    calls["classified"].clear()
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(
+            rt, allow_incremental=cadence.incremental_allowed("demo"),
+        ),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    assert calls["classified"] == ["wt-02"]
+    assert rt.last_publish_was_incremental("demo") is True
+
+    # 2. Unknown-scope shell command (targets=None) with symlinked fallback_cwd
+    #    also refreshes ONLY wt-02 (1-of-N) and excludes sibling.
+    clock[0] = 112.0
+    rt.invalidate_targets(None, fallback_cwd=str(alias_wt2))
+    changed = rt.take_changed_projects(resolver, deferred=cadence.deferred_projects())
+    assert cadence.select_projects(external, changed, rt.pending_refresh_ids(), interval=30.0) == {"demo"}
+    calls["classified"].clear()
+    assert cadence.publish_active(
+        lambda: producer.publish_active_project(
+            rt, allow_incremental=cadence.incremental_allowed("demo"),
+        ),
+        was_incremental=rt.last_publish_was_incremental,
+    ) == 10
+    assert calls["classified"] == ["wt-02"]
+    assert rt.last_publish_was_incremental("demo") is True
+    _ = recs
+    rt.shutdown()
