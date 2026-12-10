@@ -643,6 +643,33 @@ The actual-domain/boot, complete released-history, governed-entry and final
 authority-selection gates remain open. No installation, migration, service
 change or rollout is implied.
 
+### Guarded final-source import and `active` commit
+
+The internal `WatchWriter.import_sealed_state_transition()` source API imports
+the final validated legacy snapshot into isolated per-version storage
+(`watch-state/subscriptions.json`, schema `agent-pull-requests.watch-subscriptions`
+version 2, `activeStateVersion: 1`, `stateByVersion["1"]`) under the existing
+inner `writer.lock` lease and commits `phase: "active"` to the version-2 journal
+with immutable `origin`, `binding`, `lease`, `seal`, `controller` and `import`
+provenance (`sourceDigest`, `sourceBytes`, `candidateDigest`, `engineGeneration`).
+`qualify_boot_crossing()` validates same-domain, changed-boot evidence through
+`update_driver.boot.parse_execution_domain_boot_evidence`, refusing missing,
+malformed, same-boot, cross-platform or copied-domain evidence. POSIX roots
+refuse before barrier acquisition or `watch-state/` creation because no
+qualified POSIX execution-domain provider exists yet.
+
+Candidate publication precedes the atomic `active` journal commit; an
+interrupted import with a staged candidate re-reads the final legacy source on
+retry rather than treating staged bytes as authority. Re-entering an already
+committed `active` journal confirms durability without re-importing legacy
+state. Corrupt, missing, tampered, symlinked or higher-`engineGeneration`
+isolated state refuses without falling back to `watch-subscriptions.json` or
+removing the barrier. Ordinary CLI/startup entry, authority selection, read
+readiness, callback effects and map/cwd writes remain unchanged and fenced.
+Actor-free and native-POSIX controls pass in `test_watch_transition_import.py`
+(35 cases); native Windows import execution, actual kernel-boot crossing,
+ordinary authority selection and governed entry remain open gates.
+
 The contained Windows historical-source packet merged in #13681 exercises both
 journal versions against all six pinned historical closures, including three released-source
 snapshots with their own vendored lease/startup dependencies. A delayed native
