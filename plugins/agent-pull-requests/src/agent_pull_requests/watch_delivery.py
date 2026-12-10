@@ -47,6 +47,7 @@ class Deliveries:
         self.legacy_evicted = 0
         self.legacy_fenced = False
         self.unsettled_cleanups: list[OwnedCleanupError] = []
+        self.registration_cleanups: dict[str, OwnedCleanupError] = {}
         if retained_legacy is not None:
             with retained_legacy.lock:
                 if any(thread.is_alive() for thread in retained_legacy._native_threads):
@@ -57,8 +58,10 @@ class Deliveries:
                 self.max_workers = retained_legacy.max_workers
                 self.legacy_fenced = retained_legacy.legacy_fenced
                 self.unsettled_cleanups.extend(retained_legacy.unsettled_cleanups)
+                self.registration_cleanups.update(retained_legacy.registration_cleanups)
                 retained_legacy.legacy_queue.clear()
                 retained_legacy.unsettled_cleanups.clear()
+                retained_legacy.registration_cleanups.clear()
                 retained_legacy.legacy_fenced = True
 
     def fence_legacy(self) -> None:
@@ -254,6 +257,34 @@ class Deliveries:
                         self.shutdown.set()
                         self.fence_legacy()
                         return
+                    with self.lock:
+                        retained_cleanup = self.registration_cleanups.get(sub.registration_id)
+                    if retained_cleanup is not None:
+                        try:
+                            retained_cleanup.retry_cleanup(deadline=time.monotonic() + 5.0)
+                        except Exception:
+                            with self.transaction:
+                                if not self.registry.is_current(event):
+                                    return
+                                pending = sub.pending
+                                if pending is None:
+                                    return
+                                pending["last_error"] = "callback_error"
+                                pending["next_attempt"] = time.time() + min(
+                                    60.0, 2.0 ** min(pending["attempts"], 6),
+                                )
+                                try:
+                                    self.persist()
+                                except StateCommitUncertain:
+                                    return
+                            return
+                        with self.lock:
+                            if self.registration_cleanups.get(sub.registration_id) is retained_cleanup:
+                                del self.registration_cleanups[sub.registration_id]
+                            self.unsettled_cleanups = [
+                                item for item in self.unsettled_cleanups
+                                if item is not retained_cleanup
+                            ]
                     try:
                         result = self.notify(event)
                         error = None if type(result) is int and result == 0 else "callback_nonzero"
@@ -263,6 +294,7 @@ class Deliveries:
                         error = "callback_error"
                         with self.lock:
                             self.unsettled_cleanups.append(cleanup_error)
+                            self.registration_cleanups[sub.registration_id] = cleanup_error
                     except Exception:
                         error = "callback_error"
                     with self.transaction:
@@ -384,6 +416,10 @@ class Deliveries:
                 item for item in self.unsettled_cleanups
                 if item not in pending_cleanups or item in still_unsettled
             ]
+            self.registration_cleanups = {
+                reg_id: item for reg_id, item in self.registration_cleanups.items()
+                if item not in pending_cleanups or item in still_unsettled
+            }
             native = threading.enumerate()
             live = [worker.name for worker in self._native_threads if worker in native]
             self._native_threads.intersection_update(native)

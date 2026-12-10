@@ -626,6 +626,101 @@ def test_legacy_cwd_owned_cleanup_error_retains_custody_until_settled(
         owner.close(timeout=3)
 
 
+def test_acknowledged_cwd_owned_cleanup_error_settles_before_launching_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_pull_requests import watch_notification
+    from agent_pull_requests.watch_registry import WatchKey
+
+    root = tmp_path / "state"
+    sub_dir = tmp_path / "sub-dir"
+    root.mkdir()
+    sub_dir.mkdir()
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+
+    launch_count = 0
+    retry_attempts = 0
+    allow_settle = False
+
+    def retry_fn(_deadline: float) -> None:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        if not allow_settle:
+            raise OSError("acknowledged child job still terminating")
+
+    cleanup_error = OwnedCleanupError(None, cleanup_retry=retry_fn)
+
+    def controlled_owned(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal launch_count
+        launch_count += 1
+        if launch_count == 1:
+            raise cleanup_error
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(watch_notification, "run_owned", controlled_owned)
+
+    snapshots = {1: PRSnapshot(pr_state="open", merged=False, head_sha="a" * 40)}
+    owner = _active_writer(root, fetch=lambda _r, n: snapshots[n], poll_interval=0.02)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.activate(timeout=3)
+        reg = owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 1,
+            "subscriber_id": "ack-cleanup-sub",
+            "until": [MERGED],
+            "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(sub_dir)},
+        })
+        assert reg["registered"] is True
+        reg_id = reg["registration_id"]
+
+        snapshots[1] = PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40)
+        _wait_until(
+            lambda: (
+                launch_count == 1
+                and reg_id in owner.daemon._deliveries.registration_cleanups
+            ),
+            timeout=5.0,
+        )
+
+        # Force the retry deadline immediately while cleanup settlement still fails.
+        key = WatchKey("owner/repo", 1)
+        sub = owner.daemon._registry.subscriber(key, "ack-cleanup-sub")
+        assert sub is not None and sub.pending is not None
+        sub.pending["next_attempt"] = 0.0
+        owner.daemon._deliveries.changed.set()
+
+        _wait_until(lambda: retry_attempts >= 1, timeout=5.0)
+        # No second callback launch is permitted while the retained cleanup is unsettled.
+        assert launch_count == 1
+        assert owner.daemon._deliveries.registration_cleanups[reg_id] is cleanup_error
+        assert owner.daemon._deliveries.unsettled_cleanups == [cleanup_error]
+
+        # Now allow settlement and trigger the next retry tick: cleanup settles, then attempt 2
+        # launches and acknowledges cleanly.
+        allow_settle = True
+        sub.pending["next_attempt"] = 0.0
+        owner.daemon._deliveries.changed.set()
+
+        _wait_until(
+            lambda: (
+                launch_count == 2
+                and owner.compute("status", {})["pending_deliveries"] == []
+            ),
+            timeout=5.0,
+        )
+        assert retry_attempts >= 2
+        assert owner.daemon._deliveries.registration_cleanups == {}
+        assert owner.daemon._deliveries.unsettled_cleanups == []
+    finally:
+        owner.close(timeout=3)
+
+
 def test_poll_loop_persist_refusal_rolls_back_legacy_cwd_with_original_storage_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
