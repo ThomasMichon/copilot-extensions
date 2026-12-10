@@ -422,7 +422,9 @@ def test_post_rollover_ingress_session_id_consumes_retained_handoff(tmp_db: Data
         "sess-roll-old", "peer", "rollover steer", now, delivery="steer", runtime_admission=admission,
     )
     polled = tmp_db.poll_live_message_handoffs(owner, admission, consumer, now=now)
-    handoff_id = str(polled[0]["handoff"]["id"])
+    handoff_obj = polled[0]["handoff"]
+    assert isinstance(handoff_obj, dict)
+    handoff_id = str(handoff_obj["id"])
     assert tmp_db.begin_live_message_handoff(owner, admission, consumer, mid, handoff_id, now=now)
     assert (
         tmp_db.record_live_message_handoff(consumer, mid, handoff_id, outcome="sdk_accepted", now=now)
