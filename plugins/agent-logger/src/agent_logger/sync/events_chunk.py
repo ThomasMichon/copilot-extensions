@@ -52,6 +52,7 @@ from agent_logger.sync.events_chunk_schema import (
     mark_checkpoint,
     parse_existing_prefix,
     read_last_event_id,
+    resolve_prior_chunk_anchors,
     scan_fallback_tail_metadata,
     skill_content_id,
     utc_now_iso,
@@ -516,27 +517,53 @@ def chunk_session(
     result.boundary_line = boundary_idx
 
     anchored_skills = 0
+    missing_skills: set[str] = set()
     for cid in tail_skill_refs:
         def_idx = skill_body_defs.get(cid)
-        if (
-            def_idx is not None
-            and def_idx < boundary_idx
-            and def_idx not in selected_header_indices
-        ):
-            selected_header_indices.add(def_idx)
-            anchored_skills += 1
-    result.anchored_skill_bodies = anchored_skills
+        if def_idx is not None and def_idx < boundary_idx:
+            if def_idx not in selected_header_indices:
+                selected_header_indices.add(def_idx)
+                anchored_skills += 1
+        elif def_idx is None:
+            missing_skills.add(cid)
 
     anchored_assets = 0
+    missing_assets: set[str] = set()
     for aid in tail_asset_refs:
         def_idx = binary_asset_defs.get(aid)
-        if (
-            def_idx is not None
-            and def_idx < boundary_idx
-            and def_idx not in selected_header_indices
-        ):
-            selected_header_indices.add(def_idx)
-            anchored_assets += 1
+        if def_idx is not None and def_idx < boundary_idx:
+            if def_idx not in selected_header_indices:
+                selected_header_indices.add(def_idx)
+                anchored_assets += 1
+        elif def_idx is None:
+            missing_assets.add(aid)
+
+    # On incremental re-chunking, newly appended tail events can reference skill
+    # bodies or binary assets archived in an earlier segment. Resolve them from
+    # prior segments (and fail closed if any required reference is still missing).
+    prior_anchor_lines: list[bytes] = []
+    if missing_skills or missing_assets:
+        if prev_seg_name is not None:
+            prior_anchor_lines, still_skills, still_assets = resolve_prior_chunk_anchors(
+                resolved_dir, missing_skills, missing_assets
+            )
+            anchored_skills += len(missing_skills) - len(still_skills)
+            anchored_assets += len(missing_assets) - len(still_assets)
+            missing_skills, missing_assets = still_skills, still_assets
+        if missing_skills:
+            result.reason = (
+                f"unresolved skill content reference(s) in active tail: "
+                f"{sorted(missing_skills)[0]}"
+            )
+            return result
+        if missing_assets:
+            result.reason = (
+                f"unresolved binary asset reference(s) in active tail: "
+                f"{sorted(missing_assets)[0]}"
+            )
+            return result
+
+    result.anchored_skill_bodies = anchored_skills
     result.anchored_binary_assets = anchored_assets
 
     if dry_run:
@@ -751,6 +778,18 @@ def chunk_session(
                 if prepend_start:
                     hfh.write(seg_checkpoint_start_bytes)
                     head_bytes += len(seg_checkpoint_start_bytes)
+                    for anchor_line in prior_anchor_lines:
+                        hfh.write(anchor_line)
+                        head_bytes += len(anchor_line)
+                elif prior_anchor_lines:
+                    # Insert prior-chunk anchors right after the leading session.start line
+                    # so line 1 stays session.start and anchors precede all tail refs.
+                    first_line = bfh.readline()
+                    hfh.write(first_line)
+                    head_bytes += len(first_line)
+                    for anchor_line in prior_anchor_lines:
+                        hfh.write(anchor_line)
+                        head_bytes += len(anchor_line)
                 while True:
                     chunk = bfh.read(_COPY_CHUNK_BYTES)
                     if not chunk:
@@ -793,7 +832,9 @@ def chunk_session(
 
             result.segments = [info for _, _, info in committed_segments]
             result.final_bytes = head_bytes
-            result.new_head_lines = 1 + head_replay_count + (1 if prepend_start else 0)
+            result.new_head_lines = (
+                1 + head_replay_count + len(prior_anchor_lines) + (1 if prepend_start else 0)
+            )
 
             # Verify conservation end-to-end through journal_chain.iter_session_history
             # while still holding exclusive session ownership.

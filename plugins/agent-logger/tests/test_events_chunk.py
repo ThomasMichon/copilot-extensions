@@ -296,6 +296,44 @@ def test_incremental_rechunk_preserves_prior_segments_and_backups(tmp_path: Path
     assert full == b"".join(raw_lines) + b"".join(extra)
 
 
+def test_incremental_rechunk_resolves_skill_and_asset_from_prior_chunks(tmp_path: Path) -> None:
+    state = tmp_path / "session-state"
+    sid = "sess-inc-prior-ref"
+    early_skill = "Skill archived only in events.1.jsonl."
+    early_cid = "sha256:" + hashlib.sha256(early_skill.encode("utf-8")).hexdigest()
+    early_asset = "early-asset-99"
+    lines: list[bytes] = [
+        _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"}),
+        _ev("skill.invoked", {"name": "early-skill", "content": early_skill}),
+        _ev("session.binary_asset", {"assetId": early_asset, "mimeType": "image/png", "data": "AA=="}),
+        _ev("user.message", {"content": "old turn " + ("x" * 600)}),
+        _ev("session.context_cleared", {"reason": "new_context"}),
+        _ev("user.message", {"content": "clean turn without refs"}),
+    ]
+    sdir = _make_session(state, sid, lines)
+    r1 = chunk_session(sdir, threshold_bytes=400, max_chunk_bytes=2000, min_idle_seconds=0.0)
+    assert r1.status == "chunked"
+    # After pass 1, head does NOT contain early_skill or early_asset (they live only in events.1.jsonl).
+    assert early_skill.encode("utf-8") not in (sdir / "events.jsonl").read_bytes()
+
+    # Now append a new context_cleared + refs to early_skill and early_asset!
+    appended = [
+        _ev("session.context_cleared", {"reason": "new_context"}),
+        _ev("skill.invoked_ref", {"name": "early-skill", "contentId": early_cid}),
+        _ev("tool.execution_complete", {"assetId": early_asset, "success": True}),
+    ]
+    with open(sdir / "events.jsonl", "ab") as fh:
+        fh.writelines(appended)
+
+    r2 = chunk_session(sdir, threshold_bytes=100, max_chunk_bytes=2000, min_idle_seconds=0.0)
+    assert r2.status == "chunked" and r2.verified_conservation
+    assert r2.anchored_skill_bodies == 1 and r2.anchored_binary_assets == 1
+    head_ev = [json.loads(ln) for ln in (sdir / "events.jsonl").read_bytes().splitlines()]
+    assert head_ev[1]["type"] == "session.start"
+    assert any(ev["type"] == "skill.invoked" for ev in head_ev[2:])
+    assert any(ev["type"] == "session.binary_asset" for ev in head_ev[2:])
+
+
 def test_skips_active_recent_small_and_incomplete_trailing_line(tmp_path: Path) -> None:
     state = tmp_path / "copilot" / "session-state"
     raw_lines, _ = _sample_history("s", filler_count=4)

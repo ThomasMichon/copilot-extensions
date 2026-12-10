@@ -599,3 +599,56 @@ def scan_fallback_tail_metadata(
         tail_asset_refs,
         list(active_schedules.values()),
     )
+
+
+def resolve_prior_chunk_anchors(
+    session_dir: Path,
+    missing_skills: set[str],
+    missing_assets: set[str],
+) -> tuple[list[bytes], set[str], set[str]]:
+    """Locate missing inline skill bodies and binary assets from prior archived chunks.
+
+    Returns ``(checkpoint_anchor_lines, still_missing_skills, still_missing_assets)``
+    in chronological order so they can be inserted right after ``session.start`` in
+    the new standalone head.
+    """
+    remaining_skills = set(missing_skills)
+    remaining_assets = set(missing_assets)
+    anchors: list[bytes] = []
+    if not remaining_skills and not remaining_assets:
+        return anchors, remaining_skills, remaining_assets
+
+    for line in journal_chain.iter_session_history(session_dir):
+        if not remaining_skills and not remaining_assets:
+            break
+        if '"skill.' not in line and '"session.binary_asset"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        t = obj.get("type")
+        raw_data = obj.get("data")
+        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+        matched = False
+        if remaining_skills and t in ("skill.invoked", "skill.context_delivered"):
+            content = data.get("content")
+            if isinstance(content, str):
+                cid = skill_content_id(content)
+                if cid in remaining_skills:
+                    remaining_skills.remove(cid)
+                    matched = True
+        elif remaining_assets and t == "session.binary_asset":
+            aid = data.get("assetId")
+            if isinstance(aid, str) and aid in remaining_assets:
+                remaining_assets.remove(aid)
+                matched = True
+        if matched and is_checkpoint_eligible_event(obj, drop_noise=False):
+            obj["checkpoint"] = True
+            anchors.append(
+                (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+            )
+
+    return anchors, remaining_skills, remaining_assets
