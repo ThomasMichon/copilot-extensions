@@ -13,7 +13,7 @@ from ..pr_ado_remediation import Ledger, RemediationError, digest
 from ..pr_author_feedback import outcome
 from . import github_observation
 from .base import ProviderError, reject_copilot_mention, run_cli
-from .github_thread_resolution import _graphql_env, normalize_github_host
+from .github_thread_resolution import _graphql_env, _graphql_request, normalize_github_host
 
 if TYPE_CHECKING:
     from .github import GitHubProvider
@@ -177,13 +177,13 @@ class _GitHubFeedbackExecutor:
         )
 
     def _read_actor(self) -> str:
-        status, parsed, detail = _rest_json(
+        payload = _graphql_request(
             self.provider, host=self.host, token=self.token,
-            method="GET", path="user", runner=self.runner,
+            query="query{viewer{login}}", string_fields={}, runner=self.runner,
         )
-        if status != 200 or not isinstance(parsed, dict):
-            raise RemediationError(f"GitHub authenticated principal read failed (HTTP {status}): {detail}")
-        login = str(parsed.get("login") or "").strip()
+        data = payload.get("data")
+        viewer = data.get("viewer") if isinstance(data, dict) else None
+        login = str(viewer.get("login") or "").strip() if isinstance(viewer, dict) else ""
         if not login:
             raise RemediationError("GitHub authenticated principal login is unavailable")
         return login
@@ -420,8 +420,9 @@ class _GitHubFeedbackExecutor:
     def run(self) -> dict[str, Any]:
         if self.body:
             reject_copilot_mention(self.body, what=f"pr-author-{self.kind}")
-        ledger_target = "feedback-operations"
-        key = "feedback:" + digest(self.operation_id)
+        op_digest = digest(self.operation_id)
+        ledger_target = "feedback-op-" + op_digest
+        key = "feedback:" + op_digest
         caller_hash = digest([
             "github", self.host, self.repo.casefold(), self.number,
             self.kind, self.expected_head, self.event, self.body,

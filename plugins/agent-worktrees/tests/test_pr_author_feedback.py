@@ -35,12 +35,13 @@ def _http(status: int, payload: Any) -> str:
 class _GitHubBackend:
     def __init__(
         self, *, head_sha: str = HEAD_SHA, ref_sha: str | None = None,
-        state: str = "open", merged: bool = False,
+        state: str = "open", merged: bool = False, actor_login: str = "reviewer-bot",
     ) -> None:
         self.head_sha = head_sha
         self.ref_sha = ref_sha
         self.state = state
         self.merged = merged
+        self.actor_login = actor_login
         self.comments: dict[int, dict[str, Any]] = {}
         self.reviews: dict[int, dict[str, Any]] = {}
         self.next_id = 100
@@ -55,6 +56,10 @@ class _GitHubBackend:
         self, args: list[str], *, env: dict[str, str] | None = None,
         input_text: str | None = None, **_: Any,
     ) -> subprocess.CompletedProcess[str]:
+        if "graphql" in args:
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"data": {"viewer": {"login": self.actor_login}}}), "",
+            )
         path = args[-1]
         if "/git/ref/heads/" in path:
             tip = self.ref_sha if self.ref_sha is not None else self.head_sha
@@ -65,7 +70,9 @@ class _GitHubBackend:
         method = args[args.index("-X") + 1]
         payload = json.loads(input_text) if input_text else None
         if method == "GET" and path == "user":
-            return subprocess.CompletedProcess(args, 0, _http(200, {"login": "reviewer-bot"}), "")
+            return subprocess.CompletedProcess(
+                args, 1, _http(403, {"message": "Resource not accessible by integration"}), "",
+            )
         if method == "GET" and path in (f"repos/{GH_REPO}/pulls/7", f"repos/{GH_REPO}/pulls/8"):
             num = int(path.rsplit("/", 1)[1])
             return subprocess.CompletedProcess(args, 0, _http(200, {

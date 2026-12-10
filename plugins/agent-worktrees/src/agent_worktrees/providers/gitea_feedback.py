@@ -369,8 +369,9 @@ class _GiteaFeedbackExecutor:
 
     def run(self) -> dict[str, Any]:
         endpoint = _normalize_gitea_endpoint(self.api_base)
-        ledger_target = "feedback-operations"
-        key = "feedback:" + digest(self.operation_id)
+        op_digest = digest(self.operation_id)
+        ledger_target = "feedback-op-" + op_digest
+        key = "feedback:" + op_digest
         caller_hash = digest([
             "gitea", endpoint, self.repo.casefold(), self.number,
             self.kind, self.expected_head, self.event, self.body,

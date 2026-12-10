@@ -243,13 +243,15 @@ def test_retry_during_preflight_outage_preserves_consumed_uncertainty_and_confli
     assert gt_confirmed_replay["receipt"]["id"] == 500
     assert gt_confirmed_replay["reconciliation_error"]
 
-    # Partial preflight failure: /user resolves a DIFFERENT actor, then PR read fails -> operation-conflict.
+    # Partial preflight failure: GraphQL viewer resolves a DIFFERENT actor, then PR read fails -> operation-conflict.
     def gh_other_actor_pr_down(
         args: list[str], *, env: dict[str, str] | None = None,
         input_text: str | None = None, **_: Any,
     ) -> subprocess.CompletedProcess[str]:
-        if args[-1] == "user":
-            return subprocess.CompletedProcess(args, 0, _http(200, {"login": "other-actor"}), "")
+        if "graphql" in args:
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"data": {"viewer": {"login": "other-actor"}}}), "",
+            )
         raise OSError("PR read outage")
 
     gh_actor_conflict = github_feedback.post_comment(
@@ -346,3 +348,30 @@ def test_credential_loss_during_replay_preserves_ledger_state_and_conflicts(
     assert gt_fresh["ok"] is False
     assert gt_fresh["reason"] == "preflight-refused"
     assert gt_fresh["actions"]["comment"]["status"] == "not-attempted"
+
+
+def test_github_app_installation_token_and_operation_id_sharded_ledgers(tmp_path: Path) -> None:
+    # _GitHubBackend returns HTTP 403 on GET /user, proving GitHub App installation tokens
+    # succeed via GraphQL viewer.login without touching /user.
+    app_backend = _GitHubBackend(actor_login="facility-app[bot]")
+    gh_prov = github_mod.GitHubProvider()
+
+    r1 = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="shard-op-a", body="App comment A",
+        token="ghs_installation", state_dir=tmp_path, runner=app_backend.runner,
+    )
+    assert r1["ok"] is True
+    assert r1["actor"] == "facility-app[bot]"
+
+    r2 = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="shard-op-b", body="App comment B",
+        token="ghs_installation", state_dir=tmp_path, runner=app_backend.runner,
+    )
+    assert r2["ok"] is True
+
+    # Distinct operation IDs occupy distinct sharded ledger files (no shared monolithic file).
+    ledger_files = sorted(p.name for p in tmp_path.glob("feedback-op-*.json"))
+    assert len(ledger_files) == 2
+    assert not (tmp_path / "feedback-operations.json").exists()
