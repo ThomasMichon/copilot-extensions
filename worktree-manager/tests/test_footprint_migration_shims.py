@@ -587,8 +587,40 @@ def test_rollback_partial_shim_removal_failure_reinstates_or_holds_maintenance(
     monkeypatch.setattr(shims, "install", lambda _h, **_kw: (_ for _ in ()).throw(OSError("reinstate boom")))
     res_b = run(migration.rollback, home_b, steps_b)
     assert res_b["outcome"] == "failed"
+    assert res_b["uncertain"] == "legacy-shims-uncertain"
+    assert "keep 'new'" in res_b["recovery"]
+    assert "repair the new-footprint forwarding shims" in res_b["recovery"]
     assert "resume" not in steps_b.calls, steps_b.calls
     assert (home_b / ".copilot-extensions" / "maintenance").is_file()
+
+
+def test_rollback_switch_compensation_shim_reinstall_failure_holds_maintenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If rollback removes shims, switch fails back to new, and reinstall fails, hold maintenance."""
+    from _footprint_migration_fixtures import FakeSteps, isolate_home, legacy_profile, run
+
+    from worktree_manager import footprint_migration as migration
+
+    home = isolate_home(tmp_path, monkeypatch)
+    legacy_profile(home)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+
+    class FailingRollbackVerifySteps(FakeSteps):
+        def verify(self, context: Any) -> list[dict[str, Any]]:
+            return [{"reason": "forced-rollback-verify-failure"}]
+
+    steps = FailingRollbackVerifySteps(home)
+    monkeypatch.setattr(shims, "remove", lambda _h: {"status": "removed", "removed": 1, "restored": 0})
+    monkeypatch.setattr(shims, "install", lambda _h, **_kw: (_ for _ in ()).throw(OSError("reinstall boom")))
+
+    result = run(migration.rollback, home, steps)
+    assert result["outcome"] == "failed", result
+    assert result["uncertain"] == "legacy-shims-uncertain"
+    assert "keep 'new'" in result["recovery"]
+    assert "repair the new-footprint forwarding shims" in result["recovery"]
+    assert "resume" not in steps.calls, steps.calls
+    assert (home / ".copilot-extensions" / "maintenance").is_file()
 
 
 def test_failed_shim_restoration_during_switch_rollback_holds_maintenance(
@@ -616,6 +648,45 @@ def test_failed_shim_restoration_during_switch_rollback_holds_maintenance(
 
     result = run(migration.apply, home, steps)
     assert result["outcome"] == "failed", result
+    assert result["uncertain"] == "legacy-shims-uncertain"
+    assert "keep 'legacy'" in result["recovery"]
+    assert "restore the legacy launchers" in result["recovery"]
     assert "resume" not in steps.calls, steps.calls
     assert (home / ".copilot-extensions" / "maintenance").is_file()
+
+
+def test_repair_installation_accepts_marketplace_new_footprint_effective_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With install-footprint=new and marketplace policy, _repair_installation compares effective_selection."""
+    from types import SimpleNamespace
+
+    from worktree_manager import (
+        application_footprints,
+        runtime_source_config,
+        runtime_source_update,
+        update_bootstrap,
+    )
+
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "new")
+    monkeypatch.setattr(
+        runtime_source_config,
+        "configured_source",
+        lambda: runtime_source_config.RuntimeSource("marketplace"),
+    )
+    effective = runtime_source_update.effective_selection(runtime_source_config.configured_source())
+    assert effective == runtime_source_config.RuntimeSource("main")
+
+    sentinel = RuntimeError("reached-refresh-source")
+
+    def fake_refresh(*_a: Any, **_kw: Any) -> Any:
+        raise sentinel
+
+    monkeypatch.setattr(update_bootstrap, "_refresh_source", fake_refresh)
+    fake_resolved = SimpleNamespace(selection=effective)
+    result = update_bootstrap._repair_installation(tmp_path, runtime_source=fake_resolved)  # type: ignore[arg-type]
+    assert result.exit_code != 0
+    err = capsys.readouterr().err
+    assert "Runtime source policy changed" not in err
+    assert "reached-refresh-source" in err
 

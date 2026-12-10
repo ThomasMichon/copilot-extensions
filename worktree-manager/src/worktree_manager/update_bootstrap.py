@@ -473,6 +473,7 @@ def _repair_installation(
     environment = dict(os.environ)
     try:
         from .runtime_source_config import configured_source, require_marketplace
+        from .runtime_source_update import effective_selection
 
         if prepared_source is not None and runtime_source is not None:
             raise ValueError("Engine repair accepts only one explicit source selection")
@@ -481,7 +482,7 @@ def _repair_installation(
                 raise ValueError("Prepared-source repair requires an authorized legacy installation")
         elif runtime_source is None:
             require_marketplace()
-        elif configured_source() != runtime_source.selection:
+        elif effective_selection(configured_source()) != runtime_source.selection:
             raise ValueError("Runtime source policy changed before engine repair")
         refreshed = _refresh_source(
             source, environment,

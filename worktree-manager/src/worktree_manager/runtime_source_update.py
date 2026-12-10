@@ -29,7 +29,7 @@ class PreparedSuite:
     engine_command: list[str] | None = None
 
 
-def _effective_selection(selection: RuntimeSource) -> RuntimeSource | None:
+def effective_selection(selection: RuntimeSource) -> RuntimeSource | None:
     """Resolve the source selection for suite updates.
 
     On the legacy footprint, ``marketplace`` delegates directly to the legacy
@@ -46,10 +46,13 @@ def _effective_selection(selection: RuntimeSource) -> RuntimeSource | None:
     return RuntimeSource("main", repo=selection.repo)
 
 
+_effective_selection = effective_selection
+
+
 @contextmanager
 def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
     """Hold one service-source choice through engine repair and suite execution."""
-    selection = _effective_selection(configured_source())
+    selection = effective_selection(configured_source())
     if arguments[:1] != ["--repair-engine"] or len(arguments) < 2 or selection is None:
         yield None
         return
