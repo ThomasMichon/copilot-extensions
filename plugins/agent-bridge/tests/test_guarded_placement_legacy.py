@@ -162,3 +162,82 @@ def test_anchor_lookup_filters_remote_agent_configs_and_preserves_local_anchor(
         )
     assert refused_loopback.value.code == "anchor_direct_requires_break_glass"
 
+
+def test_wsl_execution_space_treats_windows_host_key_as_foreign(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On workstation-wsl (OS hostname workstation), workstation registrations stay foreign."""
+    from types import SimpleNamespace
+
+    from agent_bridge.placement_admission import check_placement_before_start, is_local_machine_name
+    from agent_bridge.session_manager import SessionManager
+
+    monkeypatch.setattr("agent_bridge.placement_admission.socket.gethostname", lambda: "workstation")
+    wt_dir = tmp_path / "shared-wt"
+    wt_dir.mkdir()
+    now = time.time()
+
+    resolver = SimpleNamespace(
+        _local_machine=SimpleNamespace(key="workstation-wsl"),
+        machines={
+            "workstation": SimpleNamespace(key="workstation"),
+            "workstation-wsl": SimpleNamespace(key="workstation-wsl"),
+        },
+        agents={},
+    )
+    manager = SessionManager(tmp_db)
+    manager.set_resolver(resolver)
+
+    assert is_local_machine_name("workstation-wsl", "workstation-wsl", foreign_machines={"workstation"}) is True
+    assert is_local_machine_name("workstation", "workstation-wsl", foreign_machines={"workstation"}) is False
+    assert is_local_machine_name("workstation", "workstation-wsl") is False
+
+    # 1. Fresh Windows registration on matching worktree_id must NOT block WSL placement.
+    assert tmp_db.register_live_session(
+        session_id="win-fresh",
+        machine="workstation",
+        worktree_id="wt-shared",
+        repo="example",
+        branch="main",
+        cwd=str(wt_dir),
+        pid=8001,
+        role="worker",
+        now=now,
+    ) == "live"
+    check_placement_before_start(
+        manager,
+        SpawnTarget(
+            type="local", cwd=str(wt_dir), project="example",
+            worktree_id="wt-shared", explicit_cwd=True,
+        ),
+    )
+
+    # 2. Stale Windows registration on matching worktree_id must NOT be fenced taken-over by WSL create.
+    stale_ts = now - 3600
+    assert tmp_db.register_live_session(
+        session_id="win-stale",
+        machine="workstation",
+        worktree_id="wt-stale-shared",
+        repo="example",
+        branch="main",
+        cwd=str(wt_dir),
+        pid=8002,
+        role="worker",
+        now=stale_ts,
+    ) == "live"
+    tmp_db.create_session(
+        "wsl-managed", "wsl-managed", "example", str(wt_dir), "local", "starting", now,
+        target_json=SpawnTarget(
+            type="local", cwd=str(wt_dir), project="example",
+            worktree_id="wt-stale-shared", explicit_cwd=True,
+        ).to_json(),
+        placement_worktree_id="wt-stale-shared",
+        placement_explicit_dir=norm_path(str(wt_dir)),
+        local_machine="workstation-wsl",
+    )
+    stale_row = tmp_db.execute_read(
+        "SELECT status FROM live_sessions WHERE session_id='win-stale'",
+    )[0]
+    assert stale_row["status"] == "live"
+
+

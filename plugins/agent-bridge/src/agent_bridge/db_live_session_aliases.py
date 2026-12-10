@@ -177,7 +177,10 @@ def register_live_session_atomic(
         if isinstance(local_machine, str) and local_machine.strip()
         else local_machine_key(fallback_machine=getattr(db, "_local_machine", None))
     )
-    is_local_req = venue is None and is_local_machine_name(machine, local_host)
+    foreign_hosts = frozenset(getattr(db, "_foreign_machine_keys", frozenset()))
+    is_local_req = venue is None and is_local_machine_name(
+        machine, local_host, foreign_machines=foreign_hosts,
+    )
     canonical_cwd = canonical_placement_dir(cwd) if is_local_req and cwd else None
     if canonical_cwd is None and cwd is None and venue is None:
         # Backfill canonical_cwd OUTSIDE _write_lock for migrated local rows on ID-only heartbeats.
@@ -192,7 +195,9 @@ def register_live_session_atomic(
                     pr["venue"] is None
                     and pr["canonical_cwd"] is None
                     and pr["cwd"]
-                    and is_local_machine_name(pr["machine"], local_host)
+                    and is_local_machine_name(
+                        pr["machine"], local_host, foreign_machines=foreign_hosts,
+                    )
                 ):
                     canonical_cwd = canonical_placement_dir(pr["cwd"])
         except Exception:
@@ -241,6 +246,7 @@ def register_live_session_atomic(
             is_local_eff = eff_venue is None and is_local_machine_name(
                 str(eff_machine) if eff_machine is not None else None,
                 local_host,
+                foreign_machines=foreign_hosts,
             )
             existing_canon = (
                 existing["canonical_cwd"] or lexical_path_key(existing["cwd"])

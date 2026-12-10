@@ -143,6 +143,7 @@ class _SessionsMixin:
                 if isinstance(local_machine, str) and local_machine.strip()
                 else local_machine_key(fallback_machine=getattr(self, "_local_machine", None))
             )
+            foreign_hosts = frozenset(getattr(self, "_foreign_machine_keys", frozenset()))
             with self._runtime_transaction(
                 write=True,
                 full_sync=runtime_admission is not None or _on_create is not None,
@@ -161,6 +162,7 @@ class _SessionsMixin:
                     now=now,
                     retained_recovery_predicate=self._retained_recovery_held_predicate(conn),
                     local_machine=local_host,
+                    foreign_machines=foreign_hosts,
                     live_canonical_overrides=live_overrides,
                     session_canonical_overrides=session_overrides,
                 )
@@ -178,6 +180,7 @@ class _SessionsMixin:
                             dir_keys=explicit_keys | anchor_keys,
                             exclude={session_id, *exclude_session_ids},
                             local_machine=local_host,
+                            foreign_machines=foreign_hosts,
                             live_canonical_overrides=live_overrides,
                         )
                     if placement_worktree_id is not None and not allow_additional_anchor:

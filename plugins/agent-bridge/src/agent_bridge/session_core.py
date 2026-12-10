@@ -234,9 +234,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
     def set_resolver(self, resolver: Any) -> None:
         """Attach the live resolver used for safe provider target refresh."""
+        from .placement_locality import sync_resolver_locality
         self._resolver = resolver
-        local_key = getattr(getattr(resolver, "_local_machine", None), "key", None)
-        self._db._local_machine = local_key.strip().casefold() if isinstance(local_key, str) and local_key.strip() else self._db._local_machine
+        sync_resolver_locality(self._db, resolver)
         if self._remote_acp_catalog is not None:
             from .remote_acp_catalog import RemoteAcpCatalog
             previous = getattr(resolver, "remote_acp_catalog", None)

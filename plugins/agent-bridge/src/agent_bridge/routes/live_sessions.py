@@ -239,15 +239,12 @@ async def register_live_session(
     Idempotent: a re-POST for the same ``session_id`` upserts the row and
     refreshes ``updated_at``, which is how the extension heartbeats liveness.
     """
-    from ..placement_admission import local_machine_key
+    from ..placement_locality import sync_resolver_locality
 
     _require_finite_start(body.process_started_at)
     db = _db(request)
     now = time.time()
-    local_host = local_machine_key(
-        getattr(request.app.state, "resolver", None),
-        fallback_machine=getattr(db, "_local_machine", None),
-    )
+    local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
     # Whether another process may take this id over is decided inside the
     # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
     status = db.register_live_session(

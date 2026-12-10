@@ -102,6 +102,7 @@ def fence_stale_live_sessions_in_tx(
     dir_keys: frozenset[str],
     exclude: set[str],
     local_machine: str | None,
+    foreign_machines: frozenset[str] = frozenset(),
     live_canonical_overrides: Mapping[str, str] | None = None,
 ) -> None:
     """Mark stale local CLI rows at this placement ``taken-over`` inside the admission tx."""
@@ -116,7 +117,9 @@ def fence_stale_live_sessions_in_tx(
     overrides = live_canonical_overrides or {}
     for row in _live_session_rows(conn, where="status != 'taken-over'"):
         sid = row["session_id"]
-        if sid in exclude or not _is_local_live_row(dict(row), local_machine):
+        if sid in exclude or not _is_local_live_row(
+            dict(row), local_machine, foreign_machines=foreign_machines,
+        ):
             continue
         row_dirs = {
             d
@@ -209,6 +212,7 @@ def restore_placement_ownership_for_resume(
         _dir_keys,
         _is_local_live_row,
         _live_session_rows,
+        _manager_foreign_machines,
         _manager_local_machine,
         canonical_placement_dir,
         dir_ownership_key,
@@ -254,6 +258,7 @@ def restore_placement_ownership_for_resume(
         else None
     )
     local_host = _manager_local_machine(manager)
+    foreign_hosts = _manager_foreign_machines(manager)
     live_overrides = prepare_live_session_canonical_cwds(manager.db)
     exclude = {
         sid for sid in (session.session_id, getattr(session, "acp_session_id", None))
@@ -265,7 +270,7 @@ def restore_placement_ownership_for_resume(
                 lrow_dict = dict(lrow)
                 if (
                     lrow["session_id"] in exclude
-                    or not _is_local_live_row(lrow_dict, local_host)
+                    or not _is_local_live_row(lrow_dict, local_host, foreign_machines=foreign_hosts)
                     or not live_session_is_fresh(lrow_dict, ts, LIVE_SESSION_STALE_SECONDS)
                 ):
                     continue
@@ -344,6 +349,7 @@ def restore_placement_ownership_for_resume(
                 dir_keys=dir_keys,
                 exclude=exclude,
                 local_machine=local_host,
+                foreign_machines=foreign_hosts,
                 live_canonical_overrides=live_overrides,
             )
             if worktree_id:

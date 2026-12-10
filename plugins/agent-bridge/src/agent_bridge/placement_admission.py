@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json as _json
 import os
-import socket
+import socket as socket
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -13,6 +13,16 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .agent_registry import _normalize_repo_basename
 from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
+from .placement_locality import (
+    _is_local_agent_config as _is_local_agent_config,
+    _is_local_live_row as _is_local_live_row,
+    _local_machine_aliases as _local_machine_aliases,
+    _manager_foreign_machines as _manager_foreign_machines,
+    _manager_local_machine as _manager_local_machine,
+    _resolver_foreign_machines as _resolver_foreign_machines,
+    is_local_machine_name as is_local_machine_name,
+    local_machine_key as local_machine_key,
+)
 from .placement_resume import (
     prepare_live_session_canonical_cwds as prepare_live_session_canonical_cwds,
     prepare_managed_session_canonical_dirs as prepare_managed_session_canonical_dirs,
@@ -111,56 +121,6 @@ def dir_ownership_key(canonical_dir: str | None) -> str | None:
     if not canonical_dir:
         return None
     return f"{_DIR_OWNERSHIP_PREFIX}{canonical_dir}"
-
-
-def local_machine_key(
-    resolver: Any = None, *, fallback_machine: str | None = None,
-) -> str:
-    """Selected logical execution-space key, with explicit legacy hostname fallback."""
-    selected = getattr(getattr(resolver, "_local_machine", None), "key", None)
-    if isinstance(selected, str) and selected.strip():
-        return selected.strip().casefold()
-    if isinstance(fallback_machine, str) and fallback_machine.strip():
-        return fallback_machine.strip().casefold()
-    return socket.gethostname().split(".", 1)[0].casefold()
-
-
-def _local_machine_aliases(local_machine: str | None) -> frozenset[str]:
-    """Accepted machine names for this execution space: logical key + legacy hostname."""
-    keys: set[str] = set()
-    if isinstance(local_machine, str) and local_machine.strip():
-        clean = local_machine.strip().casefold()
-        keys.add(clean)
-        keys.add(clean.split(".", 1)[0])
-    host = socket.gethostname().strip()
-    if host:
-        keys.add(host.casefold())
-        keys.add(host.split(".", 1)[0].casefold())
-    return frozenset(keys)
-
-
-def is_local_machine_name(machine: str | None, local_machine: str | None) -> bool:
-    """Return True when ``machine`` matches this local execution space or legacy hostname."""
-    if not isinstance(machine, str) or not machine.strip():
-        return True
-    cand = machine.strip().casefold()
-    short = cand.split(".", 1)[0]
-    aliases = _local_machine_aliases(local_machine)
-    return cand in aliases or short in aliases
-
-
-def _is_local_live_row(row: Mapping[str, Any], local_machine: str | None) -> bool:
-    """Return True only when a ``live_sessions`` row belongs to this local execution space."""
-    if row.get("venue"):
-        return False
-    return is_local_machine_name(row.get("machine"), local_machine)
-
-
-def _manager_local_machine(mgr: Any) -> str:
-    resolver = getattr(mgr, "_resolver", None)
-    db = getattr(mgr, "db", None) or getattr(mgr, "_db", None)
-    db_machine = getattr(db, "_local_machine", None)
-    return local_machine_key(resolver, fallback_machine=db_machine)
 
 
 def load_repo_worktree_capabilities() -> dict[str, bool]:
@@ -304,8 +264,9 @@ def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
     list_live = getattr(db, "list_fresh_live_sessions", None)
     if callable(list_live):
         local_host = _manager_local_machine(mgr)
+        foreign_hosts = _manager_foreign_machines(mgr)
         for live in list_live(worktree_id, now=time.time()):
-            if not _is_local_live_row(live, local_host):
+            if not _is_local_live_row(live, local_host, foreign_machines=foreign_hosts):
                 continue
             sid = live.get("session_id")
             if isinstance(sid, str) and sid:
@@ -323,25 +284,6 @@ def _iter_anchor_configs(resolver: Any) -> list[Any]:
         if isinstance(mapping, dict):
             out.extend(mapping.values())
     return out
-
-
-def _is_local_agent_config(resolver: Any, cfg: Any) -> bool:
-    """Return True iff ``cfg`` represents a local target (not command or remote SSH)."""
-    explicit_type = getattr(cfg, "type", None)
-    if explicit_type is not None and explicit_type != "local":
-        return False
-    if getattr(cfg, "spawn_command", None):
-        return False
-    host = getattr(cfg, "host", None)
-    if host:
-        is_loopback = getattr(resolver, "_is_local_loopback_agent", None)
-        if callable(is_loopback):
-            try:
-                return bool(is_loopback(cfg))
-            except Exception:
-                return False
-        return False
-    return True
 
 
 def _find_anchor_by_repo(resolver: Any, repo_name: str) -> tuple[Any | None, str | None]:
@@ -405,6 +347,7 @@ def _anchor_session_ids(
     exclude: set[str],
     now: float,
     local_machine: str | None,
+    foreign_machines: frozenset[str] = frozenset(),
     live_canonical_overrides: Mapping[str, str] | None = None,
     session_canonical_overrides: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
@@ -434,7 +377,7 @@ def _anchor_session_ids(
         row_dict = dict(row)
         if (
             sid in exclude
-            or not _is_local_live_row(row_dict, local_machine)
+            or not _is_local_live_row(row_dict, local_machine, foreign_machines=foreign_machines)
             or not live_session_is_fresh(row_dict, now, LIVE_SESSION_STALE_SECONDS)
         ):
             continue
@@ -496,6 +439,7 @@ def assert_placement_free_in_tx(
     now: float | None = None,
     retained_recovery_predicate: str | None = None,
     local_machine: str | None = None,
+    foreign_machines: frozenset[str] = frozenset(),
     live_canonical_overrides: Mapping[str, str] | None = None,
     session_canonical_overrides: Mapping[str, frozenset[str]] | None = None,
 ) -> None:
@@ -578,7 +522,7 @@ def assert_placement_free_in_tx(
             row_dict = dict(row)
             if (
                 row["session_id"] not in exclude
-                and _is_local_live_row(row_dict, local_host)
+                and _is_local_live_row(row_dict, local_host, foreign_machines=foreign_machines)
                 and live_session_is_fresh(row_dict, ts, LIVE_SESSION_STALE_SECONDS)
             ):
                 raise PlacementAdmissionError(
@@ -658,7 +602,7 @@ def assert_placement_free_in_tx(
             if (
                 row["session_id"] not in exclude
                 and bool(row_dirs & eff_explicit_keys)
-                and _is_local_live_row(row_dict, local_host)
+                and _is_local_live_row(row_dict, local_host, foreign_machines=foreign_machines)
                 and live_session_is_fresh(row_dict, ts, LIVE_SESSION_STALE_SECONDS)
             ):
                 matched_dir = next(iter(row_dirs & eff_explicit_keys))
@@ -679,6 +623,7 @@ def assert_placement_free_in_tx(
             exclude=exclude,
             now=ts,
             local_machine=local_host,
+            foreign_machines=foreign_machines,
             live_canonical_overrides=overrides,
             session_canonical_overrides=sess_overrides,
         )
@@ -816,6 +761,7 @@ def check_placement_before_start(
                     existing_status=existing.status.value,
                 )
     local_host = _manager_local_machine(manager)
+    foreign_hosts = _manager_foreign_machines(manager)
     live_overrides = prepare_live_session_canonical_cwds(manager.db)
     with manager.db._write_lock:
         conn = manager.db._get_conn()
@@ -831,6 +777,7 @@ def check_placement_before_start(
             exclude_session_ids=exclude_session_ids,
             retained_recovery_predicate=manager.db._retained_recovery_held_predicate(conn),
             local_machine=local_host,
+            foreign_machines=foreign_hosts,
             live_canonical_overrides=live_overrides,
             session_canonical_overrides=sess_overrides,
         )
