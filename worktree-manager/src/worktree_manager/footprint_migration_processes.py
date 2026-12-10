@@ -300,7 +300,11 @@ def _interpreted(argv0: str, tokens: Iterable[str]) -> _Launch:
 
 
 def _launch(process: ProcessInfo) -> _Launch | None:
-    tokens = [token.strip("\"'") for token in _TOKEN.findall(process.cmdline or "")]
+    tokens = (
+        list(process.argv)
+        if process.argv
+        else [token.strip("\"'") for token in _TOKEN.findall(process.cmdline or "")]
+    )
     if not tokens:
         return None
     if _INTERPRETER.fullmatch(_stem(tokens[0])):

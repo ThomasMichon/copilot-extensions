@@ -446,7 +446,13 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
 
 _PAYLOAD_PS1_SINGLE = r"\$env:{prefix}_PAYLOAD_ROOT\s*=\s*'((?:''|[^'\r\n])*)'"
 _PAYLOAD_PS1_DOUBLE = r'\$env:{prefix}_PAYLOAD_ROOT\s*=\s*"([^"\r\n$]*)"'
-_PAYLOAD_SH_ASSIGN = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=([^\r\n;]+)"
+_PAYLOAD_SH_ASSIGN = r"(?:^|[;\s])(?:export\s+)?{prefix}_PAYLOAD_ROOT=([^\r\n]+)"
+
+_ANSI_C_SIMPLE = {
+    "a": b"\a", "b": b"\b", "e": b"\x1b", "E": b"\x1b",
+    "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t",
+    "v": b"\v", "\\": b"\\", "'": b"'", '"': b'"', "?": b"?",
+}
 
 
 def _existing_dir(text: str) -> Path | None:
@@ -457,26 +463,88 @@ def _existing_dir(text: str) -> Path | None:
     return candidate if candidate.is_absolute() and candidate.is_dir() else None
 
 
+def _decode_ansi_c_literal(raw: str) -> str | None:
+    """Decode a leading Bash ANSI-C ``$'...'`` token (including octal/hex escapes)."""
+    out = bytearray()
+    i = 2
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "'":
+            return out.decode("utf-8", errors="surrogateescape")
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            return None
+        esc = raw[i]
+        if esc in _ANSI_C_SIMPLE:
+            out.extend(_ANSI_C_SIMPLE[esc])
+            i += 1
+        elif esc in "01234567":
+            end = i + 1
+            while end < min(i + 3, n) and raw[end] in "01234567":
+                end += 1
+            out.append(int(raw[i:end], 8) & 0xFF)
+            i = end
+        elif esc == "x":
+            end = i + 1
+            while end < min(i + 3, n) and raw[end] in "0123456789abcdefABCDEF":
+                end += 1
+            if end == i + 1:
+                return None
+            out.append(int(raw[i + 1 : end], 16))
+            i = end
+        elif esc in ("u", "U"):
+            width = 4 if esc == "u" else 8
+            end = i + 1
+            while end < min(i + 1 + width, n) and raw[end] in "0123456789abcdefABCDEF":
+                end += 1
+            if end == i + 1:
+                return None
+            out.extend(chr(int(raw[i + 1 : end], 16)).encode("utf-8"))
+            i = end
+        else:
+            out.extend(("\\" + esc).encode("utf-8"))
+            i += 1
+    return None
+
+
 def _decode_posix_assignment(rhs: str) -> str | None:
-    """Decode a single POSIX shell value (including Bash %q backslash escapes) without executing."""
-    raw = rhs.strip()
+    """Decode a single POSIX shell value (including Bash %q / $'...' escapes) without executing."""
+    raw = rhs.lstrip()
     if not raw:
         return None
-    if raw.startswith("$'") and "'" in raw[2:]:
-        end = raw.find("'", 2)
-        return raw[2:end].replace("\\'", "'").replace("\\\\", "\\")
+    if raw.startswith("$'"):
+        return _decode_ansi_c_literal(raw)
     if raw.startswith("$"):
         return None
-    if raw.startswith('"') and "$" in raw:
-        return None
+    if raw.startswith('"'):
+        end = 1
+        while end < len(raw):
+            if raw[end] == "\\" and end + 1 < len(raw):
+                end += 2
+                continue
+            if raw[end] == "$":
+                return None
+            if raw[end] == '"':
+                break
+            end += 1
+        if end >= len(raw):
+            return None
+        raw = raw[: end + 1]
+    lexer = shlex.shlex(raw, posix=True, punctuation_chars=";")
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
     try:
-        tokens = shlex.split(raw, posix=True)
+        token = lexer.get_token()
     except ValueError:
         return None
-    if not tokens:
+    if not token or token == ";":
         return None
-    value = tokens[0]
-    return None if value.startswith("$") else value
+    return None if token.startswith("$") else token
 
 
 def _launcher_payload_root(home: Path, app: str, prefix: str) -> Path | None:

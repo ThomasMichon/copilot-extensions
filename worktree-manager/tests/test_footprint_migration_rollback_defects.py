@@ -410,6 +410,32 @@ def test_e13_side_environment_populates_payload_root_from_launcher_or_installed_
     )
     assert Path(env_vault["AGENT_VAULT_PAYLOAD_ROOT"]) == vault_payload
 
+    # 2b. Bash %q escaped semicolon and trailing command delimiter on the same line.
+    semi_payload = home / "payload;semi tree" / "agent-vault"
+    semi_payload.mkdir(parents=True)
+    semi_escaped = semi_payload.as_posix().replace(" ", r"\ ").replace(";", r"\;")
+    write(
+        home / ".local" / "bin" / "agent-vault",
+        f"#!/bin/sh\nexport AGENT_VAULT_PAYLOAD_ROOT={semi_escaped}; exec /bin/true\n",
+    )
+    env_semi = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-vault", "legacy", pin_root=True,
+    )
+    assert Path(env_semi["AGENT_VAULT_PAYLOAD_ROOT"]) == semi_payload
+
+    # 2c. Bash C-locale ANSI-C $'...' octal-escaped non-ASCII path (LC_ALL=C printf '%q').
+    unicode_payload = home / "payload-été" / "agent-vault"
+    unicode_payload.mkdir(parents=True)
+    ansi_c_path = unicode_payload.as_posix().replace("é", r"\303\251")
+    write(
+        home / ".local" / "bin" / "agent-vault",
+        f"#!/bin/sh\nexport AGENT_VAULT_PAYLOAD_ROOT=$'{ansi_c_path}'\n",
+    )
+    env_ansi = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-vault", "legacy", pin_root=True,
+    )
+    assert Path(env_ansi["AGENT_VAULT_PAYLOAD_ROOT"]) == unicode_payload
+
     # 3. Fallback to ~/.copilot/installed-plugins/copilot-extensions/<app> when no launcher/payload-dir.
     installed_payload = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-bridge"
     write(installed_payload / "plugin.json", '{"name":"agent-bridge"}\n')
@@ -532,12 +558,26 @@ def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: P
             f"python {root}/writer.py'"
         ),
     )
+    spaced_root = home / "spaced dir" / ".copilot-extensions" / "apps" / "worktree-manager"
+    spaced_launcher = spaced_root / "versions" / "0.10.1-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    linux_raw = b"\0".join([
+        b"/usr/bin/python3",
+        str(spaced_launcher).encode("utf-8"),
+        b"-m", b"worktree_manager", b"footprint", b"migrate", b"--status",
+    ]) + b"\0"
+    linux_cmdline, linux_argv = processes.linux_command(linux_raw)
+    linux_spaced_status = ProcessInfo(
+        pid=5007, parent=1,
+        exe="/usr/bin/python3",
+        cmdline=linux_cmdline,
+        argv=linux_argv,
+    )
 
     result = processes.census(
-        [root],
+        [root, spaced_root],
         enumerator=lambda: [
             status_poller, plan_reader, pwsh_status,
-            mutating_apply, wrapped_status, bundled_bash_inline,
+            mutating_apply, wrapped_status, bundled_bash_inline, linux_spaced_status,
         ],
         self_pid=9999,
     )
@@ -546,6 +586,7 @@ def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: P
     assert excluded_reasons[5001] == "migration-observer"
     assert excluded_reasons[5002] == "migration-observer"
     assert excluded_reasons[5003] == "migration-observer"
+    assert excluded_reasons[5007] == "migration-observer"
     assert 5004 in holder_pids
     assert 5005 in holder_pids
     assert 5006 in holder_pids
