@@ -179,7 +179,7 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
                 "invocation": bool(selected),
                 "database": bool(selected and selected["env"].get("AGENT_VAULT_PINNED_CONTEXT")),
                 "cache": cached, "overrides": conflicts,
-                "require_encrypted": bool(persisted and persisted.get("require_encrypted")),
+                "require_encrypted": settings.require_encrypted_configured(),
                 "ready": cached and _same_source(persisted, selected),
             }
         elif verb == "verify":
@@ -201,27 +201,26 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
                 if req_opt is None
                 else bool(req_opt)
             )
-            to_save = {k: v for k, v in selected.items() if k != "require_encrypted"}
-            if effective_require:
-                to_save["require_encrypted"] = True
-            command = ["identity-key", "setup", "--entry", to_save["entry"], "--require-running", "--json"]
+            command = ["identity-key", "setup", "--entry", selected["entry"], "--require-running", "--json"]
             if args.prompt:
                 command.append("--prompt")
             if args.initialize_owner:
                 command.extend(["--initialize-owner", "--confirm-first-owner"])
             provisioned = _vault_json(
-                to_save["argv"], command, env=settings.source_environment(to_save),
+                selected["argv"], command, env=settings.source_environment(selected),
                 prompt=args.prompt, timeout=125,
             )
             if provisioned.get("status") not in ("reused", "created") or provisioned.get("cached") is not True:
                 raise ValueError("vault did not confirm protected-cache population; run the vault identity-key setup directly")
-            _fresh_probe(to_save)
-            settings.save_settings(to_save)
+            _fresh_probe(selected)
+            settings.save_settings(selected)
+            settings.save_policy(require_encrypted=effective_require)
             result = {
                 "version": 1, "configured": True, "ready": True,
                 "key": provisioned["status"],
-                "require_encrypted": effective_require,
             }
+            if req_opt is not None or effective_require:
+                result["require_encrypted"] = effective_require
         print(json.dumps(result) if args.json else
               "Shared PR identity ready." if result["ready"] else
               "Shared PR identity not ready; inspect identity-vault status --json and run setup.")

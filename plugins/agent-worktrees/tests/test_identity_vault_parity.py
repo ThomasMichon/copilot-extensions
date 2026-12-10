@@ -81,13 +81,17 @@ def test_require_encrypted_persists_preserves_and_fails_closed(
 
     assert identity_marker.is_encrypted_identity_required() is False
 
-    # Enable strict mode via --require-encrypted
+    # Enable strict mode via --require-encrypted; identity-vault.json MUST keep
+    # its original 4-key schema (rollback compatibility) while policy lives in sidecar
     assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=True)) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ready"] is True and out["require_encrypted"] is True
     assert identity_marker.is_encrypted_identity_required() is True
+    persisted_source = json.loads(settings.settings_path().read_text(encoding="utf-8"))
+    assert set(persisted_source) == {"version", "argv", "entry", "env"}
+    assert settings.policy_path().is_file()
 
-    # Status reports ready=True and require_encrypted=True even when candidate omits require_encrypted
+    # Status reports ready=True and require_encrypted=True
     assert cli.cmd_identity_vault(_vault_args("status")) == 0
     st = json.loads(capsys.readouterr().out)
     assert st["ready"] is True and st["require_encrypted"] is True
@@ -97,23 +101,36 @@ def test_require_encrypted_persists_preserves_and_fails_closed(
     assert json.loads(capsys.readouterr().out)["require_encrypted"] is True
     assert identity_marker.is_encrypted_identity_required() is True
 
-    # Explicit --no-require-encrypted disables strict mode
+    # Explicit --no-require-encrypted disables strict mode and removes sidecar
     assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=False)) == 0
     assert json.loads(capsys.readouterr().out)["require_encrypted"] is False
     assert identity_marker.is_encrypted_identity_required() is False
+    assert not settings.policy_path().exists()
 
-    # Non-boolean require_encrypted is rejected by validation
+    # Ordinary setup without strict flags preserves exact legacy response keys
+    assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "version": 1, "configured": True, "ready": True, "key": "reused",
+    }
+
+    # Non-boolean require_encrypted is rejected by policy validation
     with pytest.raises(ValueError, match="boolean"):
-        settings.validate_settings({**vault_source, "require_encrypted": 1})
+        settings.validate_policy({"version": 1, "require_encrypted": 1})
 
-    # Corrupted identity-vault.json fails closed for strict encryption enforcement,
-    # and recovering via setup without --no-require-encrypted preserves strict mode!
-    settings.settings_path().write_text("{corrupt", encoding="utf-8")
+    # Corrupted policy or source file fails closed, and recovery preserves strict mode
+    settings.policy_path().write_text("{corrupt", encoding="utf-8")
     assert identity_marker.is_encrypted_identity_required() is True
     assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 0
     recovered = json.loads(capsys.readouterr().out)
     assert recovered["ready"] is True and recovered["require_encrypted"] is True
     assert identity_marker.is_encrypted_identity_required() is True
+
+    settings.save_policy(require_encrypted=False)
+    settings.settings_path().write_text("{corrupt", encoding="utf-8")
+    assert identity_marker.is_encrypted_identity_required() is True
+    assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 0
+    recovered_src = json.loads(capsys.readouterr().out)
+    assert recovered_src["ready"] is True and recovered_src["require_encrypted"] is True
 
 
 def test_vault_multikey_keyring_and_decode_cli(
@@ -214,11 +231,27 @@ def test_agent_vault_validate_key_accepts_v1_keyring_and_rejects_malformed(
         monkeypatch.syspath_prepend(str(source))
 
     from agent_vault import identity_key
+    import threading
+    from types import SimpleNamespace
 
     keyring_str = identity_github.serialize_keyring(
         "k2", {"k1": b"\x11" * 32, "k2": b"\x22" * 32},
     ).decode("utf-8")
     assert identity_key.validate_key(keyring_str) == keyring_str
+
+    # Full agent_vault.identity_key.provision() enrollment with an existing JSON keyring
+    fake_service: Any = SimpleNamespace(
+        _request_ctx=SimpleNamespace(allow_prompt=False),
+        _credential_lock=threading.Lock(),
+        _check_password_ttl=lambda: None,
+        ensure_unlocked=lambda kpdb: True,
+        cli=SimpleNamespace(read_identity_key=lambda kpdb, entry, deadline: keyring_str),
+        cache={},
+        _credential_generations={},
+    )
+    prov = identity_key.provision(fake_service, "/tmp/shared.kdbx", "Identity/PR-attribution", False, False)
+    assert prov["ok"] is True and prov["status"] == "reused" and prov["value"] == keyring_str
+    assert fake_service.cache[("/tmp/shared.kdbx", "Identity/PR-attribution", "password")] == keyring_str
 
     with pytest.raises(identity_key.IdentityKeyError) as exc_info:
         identity_key.validate_key('{"version":1,"active_kid":"missing","keys":{}}')
