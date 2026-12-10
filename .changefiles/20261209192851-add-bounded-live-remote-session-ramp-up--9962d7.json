@@ -1,0 +1,9 @@
+{
+  "comment": "Add bounded live remote-session ramp-up (--live, --since, --max-chars) and remote --session SSH delegation",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "minor"
+    }
+  ]
+}
