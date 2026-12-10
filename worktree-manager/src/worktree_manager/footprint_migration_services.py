@@ -25,7 +25,7 @@ from typing import Any
 from .footprint_migration_copy import write_json_private, write_private
 from .footprint_migration_lifecycle import configuration_prefix
 from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem
-from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS
+from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
 LAUNCHER_SUFFIXES = ("", ".ps1", ".cmd", ".bat", ".sh", ".exe")
@@ -300,6 +300,27 @@ def service_for(process: ProcessInfo) -> Service | None:
     return next((service for service in SERVICES if service.matches(process)), None)
 
 
+def incoming_writer_blockers(
+    holders: Sequence[ProcessInfo],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """E12: classify incoming-side writers that compensation cannot stop automatically."""
+    blockers = [
+        classify(process) for process in holders
+        if service_for(process) is None and not hosted_session(process)
+    ]
+    if not blockers:
+        return [], None
+    return blockers, {
+        "step": "plan", "reason": "incoming-writers-running",
+        "detail": (
+            "writers on the incoming footprint are already running and cannot be "
+            "stopped automatically if a failed switch must roll back; stop them "
+            "before running --apply or --rollback"
+        ),
+        "holders": blockers,
+    }
+
+
 def classify(process: ProcessInfo) -> dict[str, Any]:
     """Name the receiver or the operator step that ends one holder."""
     record: dict[str, Any] = {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
@@ -377,6 +398,59 @@ def scrubbed_environment(environ: Mapping[str, str] | None = None) -> dict[str, 
 
 def bin_dir(home: Path) -> Path:
     return home / ".local" / "bin"
+
+
+def install_root(home: Path, app: str, side: str) -> Path:
+    """The installation root for ``app`` on ``side`` (``'legacy'`` or ``'new'``)."""
+    return suite_root(home) / "apps" / app if side == "new" else home / f".{app}"
+
+
+def _door_names(command: str) -> tuple[str, ...]:
+    if os.name == "nt":
+        return (f"{command}.ps1", f"{command}.cmd")
+    return (command, f"{command}.sh")
+
+
+def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
+    """The version-local launcher for ``app`` on ``side``, or the global fallback.
+
+    Returns ``(path, side_specific)`` where ``side_specific`` is True when a door
+    inside ``install_root(home, app, side)`` was resolved directly (bypassing the
+    generic ``~/.local/bin`` front door, which may point at the opposite footprint).
+    """
+    root = install_root(home, app, side)
+    names = _door_names(app)
+    current = root / "current-version"
+    if current.is_file():
+        try:
+            version = current.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            version = ""
+        if version:
+            for base in (root / "versions" / version, root / "versions" / version / "bin"):
+                for name in names:
+                    candidate = base / name
+                    if candidate.is_file():
+                        return candidate, True
+    for name in names:
+        candidate = root / "bin" / name
+        if candidate.is_file():
+            return candidate, True
+    return launcher(home, app), False
+
+
+def side_environment(
+    environment: Mapping[str, str], home: Path, app: str, side: str, *, pin_root: bool,
+) -> dict[str, str]:
+    """Target ``environment`` at ``app``'s ``side`` root when running its side-local door."""
+    child = dict(environment)
+    if not pin_root:
+        return child
+    root = str(install_root(home, app, side))
+    prefix = app.upper().replace("-", "_")
+    child[f"{prefix}_INSTALL_DIR"] = root
+    child[f"{prefix}_ROOT"] = root
+    return child
 
 
 def launcher(home: Path, command: str) -> Path | None:

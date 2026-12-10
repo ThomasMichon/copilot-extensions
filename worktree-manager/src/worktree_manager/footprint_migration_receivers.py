@@ -212,7 +212,7 @@ def _output_to(log: Path | None) -> Iterator[None]:
 
 
 def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
-    """Run one lifecycle verb headless, appending its output to ``log``."""
+    """Run one lifecycle verb headless, appending its output and exit code to ``log``."""
     import agent_procutil
 
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -226,10 +226,12 @@ def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log:
                 **agent_procutil.no_window_kwargs(),
             )
         except subprocess.TimeoutExpired:
+            stream.write(f"-> timeout ({timeout}s), exit {_TIMED_OUT}\n".encode())
             return _TIMED_OUT
         except OSError as error:
-            stream.write(f"{type(error).__name__}: {error}\n".encode())
+            stream.write(f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}\n".encode())
             return _UNLAUNCHABLE
+        stream.write(f"-> exit {completed.returncode}\n".encode())
     return completed.returncode
 
 
@@ -397,24 +399,38 @@ class ReceiverSteps:
 
     # -- lifecycle verbs ------------------------------------------------------
 
-    def _verb(self, context: Context, app: str, verb: tuple[str, ...]) -> int:
-        path = services.launcher(context.home, app)
+    @staticmethod
+    def _side(context: Context, *, outgoing: bool) -> str:
+        return "legacy" if (context.direction == FORWARD) == outgoing else "new"
+
+    def _verb(
+        self, context: Context, app: str, verb: tuple[str, ...], *, side: str | None = None,
+    ) -> int:
+        if side is not None:
+            path, pin_root = services.side_launcher(context.home, app, side)
+            env = services.side_environment(
+                services.scrubbed_environment(), context.home, app, side, pin_root=pin_root,
+            )
+        else:
+            path = services.launcher(context.home, app)
+            env = services.scrubbed_environment()
         if path is None:
-            raise RuntimeError(f"{app}: no global launcher for '{' '.join(verb)}'")
+            raise RuntimeError(f"{app}: no launcher for '{' '.join(verb)}'")
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         maintenance = getattr(context, "maintenance", None)
         token = maintenance.token if maintenance is not None else None
         # The token goes only into this child's environment: never argv, never the log.
         return self.runner(
             services.launcher_argv(path, verb),
-            lifecycle.admitted_environment(services.scrubbed_environment(), token),
+            lifecycle.admitted_environment(env, token),
             self.service_timeout, log,
         )
 
     def _stop(
         self, context: Context, apps: Sequence[str],
         holders: Mapping[str, Sequence[processes.ProcessInfo]],
-        attempted: list[str] | None = None,
+        attempted: list[str] | None = None, *, side: str | None = None,
+        verify_exit: bool = False,
     ) -> list[str]:
         """Stop ``apps`` in reverse start order; a failure keeps the confirmed stops in its partial.
 
@@ -436,7 +452,7 @@ class ReceiverSteps:
                     self._retire_holders(context, app, holders.get(app, ()))
                     done.append(app)
                     continue
-                code = self._verb(context, app, (*self._options(app, holders), *verb))
+                code = self._verb(context, app, (*self._options(app, holders), *verb), side=side)
             except StepFailed as error:
                 error.partial.update(partial)
                 raise
@@ -444,8 +460,26 @@ class ReceiverSteps:
                 raise StepFailed([f"{app} stop failed: {_failure(error)}"], partial) from error
             if code not in (0, _NOT_RUNNING.get(app)):
                 raise StepFailed([f"{app} stop exited {code}"], partial)
+            if verify_exit and holders.get(app):
+                survivors = self._surviving_service(context, app, outgoing=(side == self._side(context, outgoing=True)))
+                if survivors:
+                    pids = ", ".join(str(pid) for pid in survivors)
+                    raise StepFailed([f"{app} still running after stop: {pids}"], partial)
             done.append(app)
         return done
+
+    def _surviving_service(self, context: Context, app: str, *, outgoing: bool) -> list[int]:
+        """Return PIDs of ``app`` still running on ``outgoing``/incoming after its stop."""
+        incoming = not outgoing
+        deadline = time.monotonic() + min(context.drain_timeout, 2.0)
+        while True:
+            found = processes.census(
+                context.census_roots(incoming=incoming), **context.census_options(incoming=incoming),
+            )
+            still = [process.pid for process in services.services(found.holders).get(app, ())]
+            if not still or time.monotonic() >= deadline:
+                return still
+            time.sleep(min(context.drain_interval, 0.05))
 
     def _options(
         self, app: str, holders: Mapping[str, Sequence[processes.ProcessInfo]],
@@ -473,24 +507,38 @@ class ReceiverSteps:
         if running:
             raise StepFailed([f"{app} did not retire: {', '.join(running)}"], {})
 
-    def _attempt_start(self, context: Context, apps: Sequence[str]) -> tuple[list[str], list[str]]:
-        """Start every app, continuing past failures: ``(started, failures)``."""
+    def _attempt_start(
+        self, context: Context, apps: Sequence[str], *, side: str | None = None,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Start every app, continuing past failures: ``(started, failures, advice)``."""
         done: list[str] = []
         failures: list[str] = []
+        advice: list[str] = []
         order = [service.app for service in services.SERVICES]
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
-            verb = (*self.service_options.get(app, ()), *services.service(app).start)
+            options = self.service_options.get(app, ())
+            verb = (*options, *services.service(app).start)
             try:
-                code = self._verb(context, app, verb)
+                code = self._verb(context, app, verb, side=side)
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
                 continue
             if code != 0:
+                # E11: agent-vault exits 3 when repository context is missing or runtime
+                # opt-in (enabled=true) is absent. When vault was not running before this
+                # migration (no --configuration-root captured) or is not opted in, treat
+                # exit 3 as non-fatal advice instead of failing the switch/keep.
+                if app == "agent-vault" and code == 3 and (not options or app not in self.stopped):
+                    advice.append(
+                        "agent-vault start skipped (exit 3: runtime not opted in or "
+                        "configuration root unavailable); start it manually if needed"
+                    )
+                    continue
                 failures.append(f"{app} start exited {code}")
                 continue
             done.append(app)
-        return done, failures
+        return done, failures, advice
 
     def _running(
         self, context: Context, roots: list[Path],
@@ -544,12 +592,16 @@ class ReceiverSteps:
         vault = lifecycle.configuration_prefix(holders.get("agent-vault", ()))
         if vault:
             self.service_options["agent-vault"] = vault
+            context.restart_options["agent-vault"] = list(vault)
         waiting = [
             services.classify(process) for process in found.holders
             if services.service_for(process) is None
         ]
         try:
-            stopped = self._stop(context, running, holders, self.stopped)
+            stopped = self._stop(
+                context, running, holders, self.stopped,
+                side=self._side(context, outgoing=True), verify_exit=True,
+            )
         except StepFailed as error:
             done = error.partial["stopped"]
             error.partial.update({
@@ -594,6 +646,14 @@ class ReceiverSteps:
             )
             if app in known and app not in self.stopped
         ]
+        owed_opts = states.owed_start_options(
+            home, forward=context.direction == FORWARD, current=context.migration_id,
+        )
+        for app, opts in owed_opts.items():
+            if app not in self.service_options and opts:
+                self.service_options[app] = opts
+            if app not in context.restart_options and opts:
+                context.restart_options[app] = list(opts)
         context.restart = list(self.owed)
         starting = [*self.stopped, *self.owed]
         if context.direction == FORWARD:
@@ -618,16 +678,23 @@ class ReceiverSteps:
                 raise RuntimeError(f"launcher snapshot is missing: {source}")
             services.snapshot(home, record["commands"], folder)
             self.activated = True
-            result = {"launchers": services.restore(home, record, source),
-                      "manager": self._hand_off(context, home / ".worktree-manager")}
+            result = {
+                "launchers": services.restore(home, record, source),
+                "manager": self._hand_off(
+                    context, home / ".worktree-manager",
+                    side=self._side(context, outgoing=False),
+                ),
+            }
         if self.owed:
             result["restart"] = list(self.owed)
         _outgoing, incoming = self._sides(context)
         reg_result, reg_errors = self._registrations(home).align(context.migration_id, incoming)
         if any(reg_result.values()):
             result["registrations"] = reg_result
-        result["started"], failures = self._attempt_start(context, starting)
-        result["notes"] = self._notes(result["started"])
+        result["started"], failures, advice = self._attempt_start(
+            context, starting, side=self._side(context, outgoing=False),
+        )
+        result["notes"] = [*self._notes(result["started"]), *advice]
         failures = [*reg_errors, *failures]
         if failures:
             raise StepFailed(failures, result)
@@ -639,7 +706,9 @@ class ReceiverSteps:
             return context.home / ".worktree-manager"
         return states.suite_root(context.home) / "apps" / "worktree-manager"
 
-    def _hand_off(self, context: Context, manager: Path) -> dict[str, Any]:
+    def _hand_off(
+        self, context: Context, manager: Path, *, side: str | None = None,
+    ) -> dict[str, Any]:
         """Ensure ``manager``'s daemon through its launcher, then retire the other one.
 
         Needed when a Manager daemon ran before the migration, or when activating
@@ -648,7 +717,7 @@ class ReceiverSteps:
         activated = any(app.name == "worktree-manager" for app in self.apps)
         if not context.manager_daemons and not activated:
             return {"status": "no-manager-daemon"}
-        code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"))
+        code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"), side=side)
         if code != 0:
             raise RuntimeError(f"worktree-manager mux-daemon ensure exited {code}")
         retired = self.retire(manager)
@@ -675,7 +744,11 @@ class ReceiverSteps:
         # Activation may itself start services, so stop every incoming one found running.
         incoming = self._running(context, self._incoming_roots(context))
         running = set(self.started) | set(incoming)
-        result: dict[str, Any] = {"stopped": self._stop(context, sorted(running), incoming)}
+        result: dict[str, Any] = {
+            "stopped": self._stop(
+                context, sorted(running), incoming, side=self._side(context, outgoing=False),
+            ),
+        }
         if held_regs["held"]:
             result["registrations"] = held_regs
         # A stop is acknowledged before its server exits: nothing moves back to the
@@ -707,7 +780,10 @@ class ReceiverSteps:
         while the incoming side was still selected could retire the wrong daemon.
         """
         try:
-            manager = self._hand_off(context, self._manager_root(context, outgoing=True))
+            manager = self._hand_off(
+                context, self._manager_root(context, outgoing=True),
+                side=self._side(context, outgoing=True),
+            )
         except Exception as error:  # noqa: BLE001 - reported as this step's error
             raise StepFailed([f"manager hand-off failed: {_failure(error)}"], {}) from error
         return {"manager": manager}
@@ -771,6 +847,7 @@ class ReceiverSteps:
             try:
                 result["manager"] = self._hand_off(
                     context, self._manager_root(context, outgoing=False),
+                    side=self._side(context, outgoing=False),
                 )
             except Exception as error:  # noqa: BLE001 - the services still start
                 failures.append(f"manager hand-off failed: {_failure(error)}")
@@ -784,9 +861,11 @@ class ReceiverSteps:
             failures += reg_errors
         except Exception as error:  # noqa: BLE001 - the services still start on the kept side
             failures.append(f"registration alignment failed: {_failure(error)}")
-        result["started"], started_failures = self._attempt_start(
-            context, [*self.stopped, *self.owed],
+        result["started"], started_failures, advice = self._attempt_start(
+            context, [*self.stopped, *self.owed], side=self._side(context, outgoing=False),
         )
+        if advice:
+            result["notes"] = [*self._notes(result["started"]), *advice]
         failures += started_failures
         if failures:
             raise StepFailed(failures, result)
@@ -808,8 +887,12 @@ class ReceiverSteps:
             failures += reg_errors
         except Exception as error:  # noqa: BLE001 - services still restart
             failures.append(f"registration alignment failed: {_failure(error)}")
-        started, start_failures = self._attempt_start(context, self.stopped)
+        started, start_failures, advice = self._attempt_start(
+            context, self.stopped, side=self._side(context, outgoing=True),
+        )
         result["started"] = started
+        if advice:
+            result["notes"] = advice
         failures += start_failures
         if failures:
             raise StepFailed(failures, result)

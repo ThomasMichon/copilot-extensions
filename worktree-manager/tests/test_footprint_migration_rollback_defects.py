@@ -1,0 +1,202 @@
+"""Focused regression tests for E10, E11 and E12 from the live rollback drill (#15930)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _footprint_migration_fixtures import isolate_home, run, write
+from test_footprint_migration_receivers import (
+    FakeFootprints,
+    World,
+    dispatch_profile,
+    install_launcher,
+)
+
+from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_receivers as receivers
+from worktree_manager import footprint_migration_services as services
+from worktree_manager import footprint_migration_state as states
+from worktree_manager.footprint_migration_processes import ProcessInfo
+
+DISPATCH = {
+    "worktree-manager": ("0.9.16", ("worktree-manager",)),
+    "agent-dispatch": ("0.5.3", ("agent-dispatch",)),
+    "agent-vault": ("0.4.0", ("agent-vault",)),
+}
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return isolate_home(tmp_path, monkeypatch)
+
+
+def _door_name(app: str) -> str:
+    return f"{app}.ps1" if os.name == "nt" else app
+
+
+def test_e10_side_launcher_targets_side_door_logs_exit_code_and_fails_on_survivor(
+    home: Path,
+) -> None:
+    """E10: receivers use side-local door + install-dir env, log exit codes, and fail if survivor."""
+    dispatch_profile(home)
+    # Install both legacy and new version-local doors for agent-dispatch.
+    legacy_root = home / ".agent-dispatch"
+    new_root = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    write(legacy_root / "current-version", "0.5.0\n")
+    legacy_door = write(legacy_root / "versions" / "0.5.0" / _door_name("agent-dispatch"), "legacy")
+    write(new_root / "current-version", "0.5.3\n")
+    new_door = write(new_root / "versions" / "0.5.3" / _door_name("agent-dispatch"), "new")
+    write(home / ".local" / "bin" / _door_name("agent-dispatch"), "global")
+
+    resolved_new, pin_new = services.side_launcher(home, "agent-dispatch", "new")
+    assert resolved_new == new_door and pin_new is True
+    resolved_leg, pin_leg = services.side_launcher(home, "agent-dispatch", "legacy")
+    assert resolved_leg == legacy_door and pin_leg is True
+
+    env_new = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-dispatch", "new", pin_root=pin_new,
+    )
+    assert env_new["AGENT_DISPATCH_INSTALL_DIR"] == str(new_root)
+    assert env_new["AGENT_DISPATCH_ROOT"] == str(new_root)
+
+    # run_logged appends exit code to services.log for both 0 and non-zero exits.
+    log = home / "services.log"
+    rc_ok = receivers.run_logged([sys.executable, "-c", "print('hello-ok')"], os.environ, 30.0, log)
+    rc_bad = receivers.run_logged([sys.executable, "-c", "raise SystemExit(7)"], os.environ, 30.0, log)
+    assert rc_ok == 0 and rc_bad == 7
+    logged = log.read_text(encoding="utf-8")
+    assert "hello-ok" in logged
+    assert "-> exit 0" in logged
+    assert "-> exit 7" in logged
+
+    # If a stop receiver exits 0 without stopping the outgoing process, quiesce fails loudly.
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    seen_argv: list[list[str]] = []
+    seen_env: list[dict[str, str]] = []
+
+    def noop_stop(argv: Any, env: Any, _timeout: float, _log: Path) -> int:
+        seen_argv.append(list(argv))
+        seen_env.append(dict(env))
+        return 0  # pretends to succeed while leaving agent-dispatch running
+
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+    steps.runner = noop_stop
+    result = run(migration.apply, home, steps, enumerator=world.enumerate)
+    assert result["outcome"] == "failed", result
+    assert "still running after stop" in result.get("error", ""), result
+    assert any(str(legacy_door) in " ".join(argv) for argv in seen_argv)
+    assert any(env.get("AGENT_DISPATCH_INSTALL_DIR") == str(legacy_root) for env in seen_env)
+
+
+def test_e11_owed_vault_persists_configuration_prefix_and_skips_unopted_exit_3(
+    home: Path,
+) -> None:
+    """E11: restartOptions persists vault --configuration-root; unconfigured exit 3 is advice."""
+    # Part 1: journal with restart + restartOptions carries --configuration-root into switch().
+    dispatch_profile(home)
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    write(home / ".copilot-extensions" / "install-footprint", "new\n")
+    applied_id = "20261210T010000Z-aaaa1111"
+    # Snapshot legacy launchers under applied migration so rollback can restore them.
+    services.snapshot(home, ["worktree-manager", "agent-dispatch", "agent-vault"],
+                      states.migration_dir(home, applied_id) / "launchers")
+    config_root = str(home / "knowledge-repo")
+    applied_journal = {
+        "schema": states.JOURNAL_SCHEMA,
+        "version": 1,
+        "migrationId": applied_id,
+        "sequence": 1,
+        "direction": migration.FORWARD,
+        "state": "switched",
+        "createdAt": "2026-12-10T01:00:00Z",
+        "home": str(home),
+        "entries": [],
+        "restart": ["agent-vault"],
+        "restartOptions": {"agent-vault": ["--configuration-root", config_root]},
+    }
+    states.write_journal(home, applied_journal)
+    assert states.owed_start_options(home, forward=False, current="next") == {
+        "agent-vault": ("--configuration-root", config_root),
+    }
+
+    world = World(home)
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+    rolled = run(migration.rollback, home, steps, enumerator=world.enumerate)
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert ("agent-vault", ("--configuration-root", config_root)) in world.options, world.options
+
+    # Part 2: legacy journal with owed agent-vault but NO restartOptions; exit 3 is non-fatal advice.
+    write(home / ".copilot-extensions" / "install-footprint", "new\n")
+    applied_id_2 = "20261210T020000Z-bbbb2222"
+    services.snapshot(home, ["worktree-manager", "agent-dispatch", "agent-vault"],
+                      states.migration_dir(home, applied_id_2) / "launchers")
+    states.write_journal(home, {
+        "schema": states.JOURNAL_SCHEMA,
+        "version": 1,
+        "migrationId": applied_id_2,
+        "sequence": 2,
+        "direction": migration.FORWARD,
+        "state": "switched",
+        "createdAt": "2026-12-10T02:00:00Z",
+        "home": str(home),
+        "entries": [],
+        "restart": ["agent-vault"],
+    })
+    world2 = World(home)
+    world2.failures[("agent-vault", "start")] = 3  # missing repository context / not opted in
+    steps2 = world2.steps(footprints)
+    rolled2 = run(migration.rollback, home, steps2, enumerator=world2.enumerate)
+    assert rolled2["outcome"] == "rolled-back", rolled2
+    switch_step = next(step for step in rolled2["steps"] if step["step"] == "switch")
+    assert any("exit 3" in note for note in switch_step["result"].get("notes", []))
+
+
+def test_e12_plan_refuses_incoming_bridge_daemon_before_rollback(home: Path) -> None:
+    """E12: plan censuses incoming-side writers (like legacy bridge daemon) and refuses."""
+    dispatch_profile(home)
+    write(home / ".copilot-extensions" / "install-footprint", "new\n")
+    applied_id = "20261210T030000Z-cccc3333"
+    services.snapshot(home, ["worktree-manager", "agent-dispatch"],
+                      states.migration_dir(home, applied_id) / "launchers")
+    states.write_journal(home, {
+        "schema": states.JOURNAL_SCHEMA,
+        "version": 1,
+        "migrationId": applied_id,
+        "sequence": 1,
+        "direction": migration.FORWARD,
+        "state": "applied",
+        "createdAt": "2026-12-10T03:00:00Z",
+        "home": str(home),
+        "entries": [],
+    })
+    # Legacy (incoming) agent-bridge daemon is running and recorded in ~/.agent-bridge/agent-bridge.pid.
+    write(home / ".agent-bridge" / "agent-bridge.pid", "29616\n")
+    world = World(home)
+    world.running["incoming-bridge"] = ProcessInfo(
+        pid=29616, parent=1,
+        exe=r"C:\Python311\python.exe",
+        cmdline='python.exe -m agent_bridge start --port 41234',
+    )
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+
+    planned = run(migration.plan, home, steps, enumerator=world.enumerate)
+    assert planned["ready"] is False, planned
+    incoming_refusals = [r for r in planned["refusals"] if r["reason"] == "incoming-writers-running"]
+    assert len(incoming_refusals) == 1, planned["refusals"]
+    assert incoming_refusals[0]["holders"][0]["pid"] == 29616
+    assert incoming_refusals[0]["holders"][0]["class"] == "bridge-daemon"
+    assert planned["incomingReceivers"][0]["pid"] == 29616
+
+    # Once the incoming bridge daemon stops, the plan becomes ready.
+    del world.running["incoming-bridge"]
+    ready = run(migration.plan, home, steps, enumerator=world.enumerate)
+    assert ready["ready"] is True, ready
+    assert "incomingReceivers" not in ready

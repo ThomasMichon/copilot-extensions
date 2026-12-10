@@ -67,6 +67,8 @@ class Context:
     # Services an earlier kept failure left down that this migration's switch starts;
     # a failed keep owes them a start just like the services quiesce stopped.
     restart: list[str] = field(default_factory=list)
+    # Persisted per-service global options (e.g. vault --configuration-root) for restart.
+    restart_options: dict[str, list[str]] = field(default_factory=dict)
     # Set once the selector may point at the incoming footprint; cleared only after
     # a completed compensating switch. While set, the outgoing side is never resumed.
     switch_committed: bool = False
@@ -271,18 +273,6 @@ class Maintenance:
         return report
 
 
-def _staged_apps(home: Path) -> list[dict[str, Any]]:
-    apps = states.suite_root(home) / "apps"
-    result = []
-    if apps.is_dir():
-        for entry in sorted(apps.iterdir()):
-            current = entry / "current-version"
-            if current.is_file():
-                version = current.read_text(encoding="utf-8", errors="replace").strip()
-                result.append({"app": entry.name, "currentVersion": version})
-    return result
-
-
 def _process_record(process: processes.ProcessInfo) -> dict[str, Any]:
     return {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
 
@@ -339,11 +329,18 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
             "not under 'agent-worktrees run')",
             "processes": [_process_record(process) for process in found.hosting],
         })
+    incoming_found = processes.census(
+        context.census_roots(incoming=True), **context.census_options(incoming=True),
+    )
+    incoming_blockers, incoming_refusal = services.incoming_writer_blockers(incoming_found.holders)
+    if incoming_refusal is not None:
+        refusals.append(incoming_refusal)
     report = {
         "direction": context.direction, "home": str(home), "selector": selector,
-        "staged": _staged_apps(home), "stateMap": state_summary,
+        "staged": states.staged_apps(home), "stateMap": state_summary,
         "processes": found.report(),
         "receivers": [services.classify(process) for process in found.holders],
+        **({"incomingReceivers": incoming_blockers} if incoming_blockers else {}),
         "journals": [
             {key: journal.get(key) for key in ("migrationId", "direction", "state", "createdAt")}
             for journal in journals
@@ -666,7 +663,14 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
         journal["keepError"] = f"{type(error).__name__}: {error}"
-        journal["restart"] = _quiesced(context)
+        owed = _quiesced(context)
+        journal["restart"] = owed
+        opts = {
+            app: list(values) for app, values in context.restart_options.items()
+            if app in owed and values
+        }
+        if opts:
+            journal["restartOptions"] = opts
 
 
 def _switch_and_verify(

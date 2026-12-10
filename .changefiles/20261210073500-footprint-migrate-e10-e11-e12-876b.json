@@ -1,0 +1,6 @@
+{
+  "worktree-manager": {
+    "bump": "patch",
+    "reason": "Fix footprint migrate live-rollback defects E10 (side-targeted lifecycle doors, logged exit codes, loud quiesce failure on surviving service), E11 (persist vault --configuration-root in restartOptions and treat unconfigured exit 3 as non-fatal advice), and E12 (census incoming-side writers in plan)"
+  }
+}
