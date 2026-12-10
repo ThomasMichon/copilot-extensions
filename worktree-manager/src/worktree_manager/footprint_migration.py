@@ -28,11 +28,13 @@ from typing import Any, Protocol
 
 from . import application_footprints as footprints
 from . import footprint_follow as follow
+from . import footprint_migration_cli as _cli
 from . import footprint_migration_copy as copying
 from . import footprint_migration_detach as detaching
 from . import footprint_migration_forwarding as forwarding
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
+from . import footprint_migration_shims as shims
 from . import footprint_migration_state as states
 
 FORWARD = "legacy-to-new"
@@ -87,6 +89,8 @@ class Context:
     heartbeat: follow.FenceHeartbeat | None = None
     # Held maintenance: its token admits this migration's own lifecycle verbs.
     maintenance: Maintenance | None = field(default=None, repr=False)
+    # Whether to install legacy-footprint forwarding shims on forward switch (None = default/env).
+    legacy_shims: bool | None = None
 
     @property
     def suite(self) -> Path:
@@ -619,6 +623,13 @@ def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
         except Exception:  # noqa: BLE001 - name it even without its start verb
             starts.append(f"'{app}'")
     side = context.recover_to or "legacy"
+    if context.uncertain == "legacy-shims-uncertain":
+        return shims.uncertain_recovery_message(
+            side=context.recover_to or read_selector(context.home),
+            selector_file=selector_path(context.home),
+            marker=maintenance.marker, sidecar=maintenance.sidecar,
+            recovery_file=follow.recovery_path(context.home), starts=starts,
+        )
     return (
         f"the footprint selector {selector_path(context.home)} could not be read after it "
         f"was reverted to '{side}', whose launchers are installed; services stay stopped "
@@ -643,31 +654,37 @@ def _publish(context: Context) -> None:
     )
 
 
-def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
-    """The incoming side stays selected: start its services, recording any failure.
+def _record_restart_options(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+    opts = {app: list(v) for app, v in context.restart_options.items() if app in owed and v}
+    if opts:
+        journal["restartOptions"] = opts
 
-    A failed keep can leave owed services down; ``restart`` names them, so the
-    opposite migration (the rollback of a kept apply, or the re-apply after a kept
-    rollback) starts them too.
-    """
+
+def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
+    """Keep the incoming side selected; repair shims first, then start services."""
     record = follow.read_selected(context.home)
     if record is None or record.get("migrationId") != context.migration_id:
         try:
             _publish(context)
         except Exception as error:  # noqa: BLE001 - live sessions then keep their pins
             journal["followError"] = f"{type(error).__name__}: {error}"
+    if context.direction == FORWARD and shims.shims_enabled(context.legacy_shims):
+        owed = _quiesced(context)
+        held = shims.reinstate_on_failure(
+            context.home, selector=read_selector(context.home), journal=journal,
+            field="shimRestoreError", prefix="", restart=owed,
+        )
+        if held is not None:
+            _record_restart_options(context, journal, owed)
+            context.uncertain, context.recover_to = held
+            return
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
         journal["keepError"] = f"{type(error).__name__}: {error}"
         owed = _quiesced(context)
         journal["restart"] = owed
-        opts = {
-            app: list(values) for app, values in context.restart_options.items()
-            if app in owed and values
-        }
-        if opts:
-            journal["restartOptions"] = opts
+        _record_restart_options(context, journal, owed)
 
 
 def _switch_and_verify(
@@ -697,6 +714,8 @@ def _switch_and_verify(
     try:
         write_selector(home, selector)
         _run(context, "switch", lambda: steps.switch(context))
+        if incoming:
+            _run(context, "legacy-shims", lambda: shims.install(home, enabled=context.legacy_shims))
         journal["state"] = "switched"
         states.write_journal(home, journal)
         problems: list[dict[str, Any]] = []
@@ -772,6 +791,16 @@ def _switch_and_verify(
                 ) from revert
             journal["selectorObserved"] = observed
         context.switch_committed = False
+        if incoming:
+            try:
+                _run(context, "legacy-shims-remove", lambda: shims.remove(home))
+            except Exception as shim_error:
+                context.uncertain, context.recover_to = "legacy-shims-uncertain", previous
+                journal.update(state="legacy-shims-uncertain", error=f"{type(error).__name__}: {error}",
+                               shimRemoveError=f"{type(shim_error).__name__}: {shim_error}", restart=_quiesced(context))
+                states.write_journal(home, journal)
+                raise RuntimeError("legacy forwarding shims could not be restored after switch rollback; "
+                                   "services stay stopped and maintenance stays held") from shim_error
         try:
             _run(context, "handoff", lambda: steps.restored(context))
         except Exception as handoff:  # noqa: BLE001 - the outgoing services still resume
@@ -838,7 +867,27 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
         })
-        _switch_and_verify(context, steps, journal, "legacy", "new")
+        def _reinstate(field: str, prefix: str = "") -> None:
+            held = shims.reinstate_on_failure(
+                home, selector=read_selector(home), journal=journal,
+                field=field, prefix=prefix, restart=_quiesced(context),
+            )
+            if held is not None:
+                context.uncertain, context.recover_to = held
+                states.write_journal(home, journal)
+
+        try:
+            _run(context, "legacy-shims-remove", lambda: shims.remove(
+                home, forwarding_folder=states.migration_dir(home, context.migration_id),
+            ))
+        except Exception:
+            _reinstate("error", "legacy-shims-uncertain: ")
+            raise
+        try:
+            _switch_and_verify(context, steps, journal, "legacy", "new")
+        except Exception:
+            _reinstate("shimRestoreError")
+            raise
         journal["state"] = "rolled-back"
         states.write_journal(home, journal)
         receipt = _receipt(context, journal, "rolled-back")
@@ -874,59 +923,8 @@ def _exit_code(result: dict[str, Any]) -> int:
     return {"refused": _REFUSED, "stopped-before-copy": _STOPPED}.get(str(outcome), _FAILED)
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="worktree-manager footprint", allow_abbrev=False,
-        description="Move durable state between the legacy and app install footprints.",
-    )
-    commands = parser.add_subparsers(dest="command", required=True)
-    migrate = commands.add_parser("migrate", allow_abbrev=False, help=(
-        "plan, apply or roll back the legacy to app-footprint migration (JSON output)"
-    ))
-    mode = migrate.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--plan", action="store_true", help="read-only state map and refusals")
-    mode.add_argument("--apply", action="store_true", help="migrate legacy to the app footprint")
-    mode.add_argument("--rollback", action="store_true", help="return to the legacy footprint")
-    mode.add_argument("--status", action="store_true", help=(
-        "the detached runner's state, receipt and recent progress (read-only)"
-    ))
-    mode.add_argument("--settle-launch", action="store_true", help=(
-        "release an uncertain detached launch once no runner for it is running"
-    ))
-    migrate.add_argument("--owner-session", help=(
-        "session that owns the maintenance record (default: COPILOT_AGENT_SESSION_ID)"
-    ))
-    migrate.add_argument("--drain-timeout", type=float, default=120.0, help=(
-        "seconds to wait for processes holding migrated state to exit (default: 120)"
-    ))
-    migrate.add_argument("--footprint", type=Path, help=(
-        "an already prepared footprint to stage applications from"
-    ))
-    migrate.add_argument("--source", help=(
-        "repository to prepare the footprint from (default: the Manager's configured source)"
-    ))
-    migrate.add_argument("--ref", help="ref to prepare the footprint from (default: configured)")
-    migrate.add_argument("--detach", action="store_true", help=(
-        "run --apply or --rollback as a durable detached process; read it with --status"
-    ))
-    migrate.add_argument("--runner-of", type=int, help=argparse.SUPPRESS)
-    migrate.add_argument("--run-id", help=argparse.SUPPRESS)
-    return parser
-
-
-def _runner_arguments(args: argparse.Namespace, owner: str) -> list[str]:
-    """The runner's arguments, with local paths anchored here: it runs elsewhere."""
-    from .source_config import absolute_local_source
-
-    arguments = ["--apply" if args.apply else "--rollback", "--owner-session", owner,
-                 "--drain-timeout", str(args.drain_timeout)]
-    if args.footprint is not None:
-        arguments += ["--footprint", str(args.footprint.absolute())]
-    if args.source is not None:
-        arguments += ["--source", absolute_local_source(args.source)]
-    if args.ref is not None:
-        arguments += ["--ref", args.ref]
-    return arguments
+_parser = _cli.parser
+_runner_arguments = _cli.runner_arguments
 
 
 def _detach(home: Path, args: argparse.Namespace, steps: Steps,
@@ -977,6 +975,8 @@ def main(argv: list[str] | None = None) -> int:
             result = plan(home, steps, **options)
         else:
             options.update(owner_session=args.owner_session, drain_timeout=args.drain_timeout)
+            if args.no_legacy_shims:
+                options["legacy_shims"] = False
             migrate = apply if args.apply else rollback
             if args.detach:
                 result = _detach(home, args, steps, options)

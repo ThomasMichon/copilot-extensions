@@ -50,7 +50,8 @@ def selected() -> VaultInvocation:
                 raise ValueError("Installed Vault payload is unavailable")
             installation = reconcile.resolve_runtime_installation("agent-vault", payload)
             if (
-                installation.actual_mode != "legacy" or installation.desired_mode != "legacy"
+                installation.actual_mode not in {"legacy", "application"}
+                or installation.desired_mode != installation.actual_mode
                 or installation.status != "ready" or installation.context is not None
             ):
                 raise ValueError("Vault requires its selected native installation context")

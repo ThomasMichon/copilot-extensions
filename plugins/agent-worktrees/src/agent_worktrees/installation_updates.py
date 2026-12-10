@@ -185,6 +185,7 @@ def inventory() -> dict[str, Any]:
         "runtime_sources": {
             "schema": SOURCES_SCHEMA, "version": SOURCES_CONTRACT,
             "prepared_install_source": 1,
+            "application_footprint_targeting": 1,
             "target_contract": {"schema": TARGET_SCHEMA, "version": TARGET_CONTRACT},
             "application_profiles": application_profiles,
         },

@@ -118,7 +118,17 @@ def _cmd_stop_phased(client: Any, args: argparse.Namespace) -> None:
 
 
 def _cmd_end(args: argparse.Namespace) -> None:
+    from . import bridge_end_cli
     from .client import BridgeClientError
+
+    try:
+        use_bridge = bridge_end_cli.selected(args)
+    except argparse.ArgumentTypeError as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+    if use_bridge:
+        bridge_end_cli.end(args)
+        return
 
     client = _core()._get_client()
     try:
@@ -688,9 +698,11 @@ def register_session_lifecycle_commands(sub: argparse._SubParsersAction[argparse
     stop_p.set_defaults(func=_cmd_stop)
 
     end_p = sub.add_parser("end", help="End (delete) a session")
-    end_p.add_argument("session_id", help="Session ID")
+    end_p.add_argument("session_id", help="Session ID (or exact bridge handle/native ID with --bridge)")
     end_p.add_argument("--force", action="store_true", help="Tear down even with active background sub-agent tasks (kills them). Prefer waiting for them to finish.")
     end_p.add_argument("--if-idle", action="store_true", help="End only if the session is still idle or stopped and has no queued prompts")
+    from . import bridge_end_cli
+    bridge_end_cli.register(end_p)
     end_p.set_defaults(func=_cmd_end)
 
     resume_p = sub.add_parser("resume", help="Resume a stopped session, or load/take-over a worktree by handle")
