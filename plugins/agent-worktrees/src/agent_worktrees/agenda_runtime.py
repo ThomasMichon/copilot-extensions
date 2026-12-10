@@ -49,6 +49,7 @@ class AgendaRuntime:
         self.owner = owner
         self._lock = threading.RLock()
         self._rows: dict[tuple[str, str], dict] = {}
+        self._project_wids: dict[str, frozenset[str]] = {}
         self._generation = None
         self._sequence = 0
         self._activation_error = None
@@ -86,6 +87,7 @@ class AgendaRuntime:
             try:
                 if self._generation != self.owner.store.generation:
                     self._rows.clear()
+                    self._project_wids.clear()
                     self._paths = {}
                     self._qualified.clear()
                     with self._pending_lock:
@@ -208,78 +210,121 @@ class AgendaRuntime:
 
     def reconcile(self, project: str) -> None:
         """Called on roster publication; never scan agenda files or infer heads."""
-        rows = self.owner.store.read(project)["worktrees"]
-        keys = {(project, row["id"]) for row in rows}
+        wids = self.owner.store.published_ids(project)
         with self._lock:
-            with closing(sqlite3.connect(self.owner.store.db_path, timeout=0.2)) as conn, conn:
-                conn.execute("BEGIN IMMEDIATE")
-                self._fence(conn)
-                old = {key: value for key, value in self._rows.items() if key[0] == project}
-                current = {}
-                for key in keys:
-                    contract.identity(key[1], "roster worktree")
-                    cached = conn.execute(
-                        "SELECT payload FROM worktrees_agenda_cache "
-                        "WHERE project=? AND worktree_id=?",
-                        key,
-                    ).fetchone()
-                    body = (
-                        None
-                        if cached is None
-                        else contract.decode(
-                            cached[0].encode("utf-8"),
-                            contract.BODY_BYTES,
-                        )
-                    )
-                    if body is not None:
-                        contract.observation(body)
-                        if body["source"]["worktree"] != key[1]:
-                            raise contract.AgendaError(
-                                "durable agenda identity mismatch", "unavailable"
-                            )
-                        body = self._with_graph(conn, key, body)
-                    head, error = None, None
-                    if body is not None or key in self._qualified:
-                        try:
-                            head = self._head(key)
-                        except (OSError, ValueError) as exc:
-                            error = str(exc)[:1024]
-                    current[key] = {"head": head, "error": error, "body": body}
-                for (wid,) in conn.execute(
-                    "SELECT worktree_id FROM worktrees_agenda_cache WHERE project=?",
-                    (project,),
-                ).fetchall():
-                    if (project, wid) not in keys:
-                        conn.execute(
-                            "DELETE FROM worktrees_agenda_cache WHERE project=? AND worktree_id=?",
-                            (project, wid),
-                        )
-                        conn.execute(
-                            "DELETE FROM worktrees_agenda_source "
-                            "WHERE project=? AND worktree_id=?",
-                            (project, wid),
-                        )
-                        conn.execute(
-                            "DELETE FROM worktrees_agenda_graph "
-                            "WHERE project=? AND worktree_id=?",
-                            (project, wid),
-                        )
-                self._fence(conn)
-            paths = {
-                key: tracking._owning_tracking_dir(key[1], repo=key[0]) / f"{key[1]}.yaml"
-                for key in (self._rows.keys() - old.keys()) | current.keys()
-            }
-            self._fresh_fence(self._generation)
-            if current != old or project in self._project_errors:
-                self._advance()
-                for key in old:
-                    self._rows.pop(key)
-                self._rows.update(current)
-                self._qualified.intersection_update(self._rows)
-                self._qualified.update(
-                    key for key, value in current.items() if value["body"] is not None
+            old_wids = self._project_wids.get(project, frozenset())
+            cached_bodies: dict[str, dict] = {}
+            stale_wids: list[str] = []
+            with closing(
+                sqlite3.connect(
+                    self.owner.store.db_path.resolve().as_uri() + "?mode=ro",
+                    uri=True,
+                    timeout=0.2,
                 )
-                self._paths = paths
+            ) as conn:
+                conn.execute("BEGIN")
+                self._fence(conn)
+                for wid in wids:
+                    contract.identity(wid, "roster worktree")
+                cached_rows = conn.execute(
+                    "SELECT worktree_id, payload FROM worktrees_agenda_cache WHERE project=?",
+                    (project,),
+                ).fetchall()
+                v2_wids: list[str] = []
+                for wid, raw_payload in cached_rows:
+                    if wid not in wids:
+                        stale_wids.append(wid)
+                        continue
+                    body = contract.decode(raw_payload.encode("utf-8"), contract.BODY_BYTES)
+                    contract.observation(body)
+                    if body["source"]["worktree"] != wid:
+                        raise contract.AgendaError(
+                            "durable agenda identity mismatch", "unavailable"
+                        )
+                    cached_bodies[wid] = body
+                    if body["version"] == 2:
+                        v2_wids.append(wid)
+                if v2_wids:
+                    graphs = {
+                        wid: (digest, payload)
+                        for wid, digest, payload in conn.execute(
+                            "SELECT worktree_id, digest, payload FROM worktrees_agenda_graph "
+                            "WHERE project=?",
+                            (project,),
+                        ).fetchall()
+                    }
+                    for wid in v2_wids:
+                        graph_row = graphs.get(wid)
+                        if graph_row is not None:
+                            cached_bodies[wid] = self._join_graph(
+                                cached_bodies[wid], graph_row[0], graph_row[1]
+                            )
+                self._fence(conn)
+            if stale_wids:
+                with closing(sqlite3.connect(self.owner.store.db_path, timeout=0.2)) as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._fence(conn)
+                    params = [(project, wid) for wid in stale_wids]
+                    conn.executemany(
+                        "DELETE FROM worktrees_agenda_cache WHERE project=? AND worktree_id=?",
+                        params,
+                    )
+                    conn.executemany(
+                        "DELETE FROM worktrees_agenda_source WHERE project=? AND worktree_id=?",
+                        params,
+                    )
+                    conn.executemany(
+                        "DELETE FROM worktrees_agenda_graph WHERE project=? AND worktree_id=?",
+                        params,
+                    )
+                    self._fence(conn)
+            added_wids = wids - old_wids
+            removed_wids = old_wids - wids
+            active_wids = cached_bodies.keys() | {
+                wid for p, wid in self._qualified if p == project and wid in wids
+            }
+            updated_rows: dict[tuple[str, str], dict] = {}
+            for wid in active_wids:
+                key = (project, wid)
+                body = cached_bodies.get(wid)
+                head, error = None, None
+                try:
+                    head = self._head(key)
+                except (OSError, ValueError) as exc:
+                    error = str(exc)[:1024]
+                new_val = {"head": head, "error": error, "body": body}
+                if key in self._rows and self._rows[key] == new_val:
+                    continue
+                updated_rows[key] = new_val
+            for wid in added_wids:
+                if wid not in active_wids:
+                    updated_rows[(project, wid)] = {"head": None, "error": None, "body": None}
+            new_paths: dict[tuple[str, str], object] | None = None
+            if added_wids or removed_wids:
+                new_paths = dict(self._paths)
+                for wid in removed_wids:
+                    new_paths.pop((project, wid), None)
+                for wid in added_wids:
+                    new_paths[(project, wid)] = (
+                        tracking._owning_tracking_dir(wid, repo=project) / f"{wid}.yaml"
+                    )
+            changed = bool(
+                added_wids or removed_wids or updated_rows or project in self._project_errors
+            )
+            self._fresh_fence(self._generation)
+            if changed:
+                self._advance()
+                for wid in removed_wids:
+                    self._rows.pop((project, wid), None)
+                self._rows.update(updated_rows)
+                if wids:
+                    self._project_wids[project] = wids
+                else:
+                    self._project_wids.pop(project, None)
+                self._qualified.intersection_update(self._rows)
+                self._qualified.update((project, wid) for wid in cached_bodies)
+                if new_paths is not None:
+                    self._paths = new_paths
                 self._project_errors.pop(project, None)
                 self.feed.changed(project)
 
@@ -317,15 +362,11 @@ class AgendaRuntime:
         }
 
     @staticmethod
-    def _with_graph(conn, key, body) -> dict:
+    def _join_graph(body: dict, digest: str, payload: str) -> dict:
         """Rejoin the cached graph only when it belongs to exactly this cached revision."""
-        row = conn.execute(
-            "SELECT digest, payload FROM worktrees_agenda_graph WHERE project=? AND worktree_id=?",
-            key,
-        ).fetchone()
-        if row is None or body["version"] != 2 or row[0] != _identity_digest(body):
+        if body["version"] != 2 or digest != _identity_digest(body):
             return body
-        joined = {**body, "graph": contract.decode(row[1].encode("utf-8"), contract.BODY_BYTES)}
+        joined = {**body, "graph": contract.decode(payload.encode("utf-8"), contract.BODY_BYTES)}
         contract.observation(joined)
         return joined
 

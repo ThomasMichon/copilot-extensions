@@ -618,3 +618,29 @@ def test_differential_index_persist_matches_full_rebuild_across_add_move_and_rem
     assert "derivations" not in live_removed["observations"][0]
     assert "derivations" not in durable_removed["observations"][0]
     assert "computed_at" not in closure_store.read("project", worktree_id="wt-closure")["worktrees"][0]["closure"]
+
+
+def test_published_ids_returns_exact_ids_without_decoding_rows(tmp_path, monkeypatch):
+    store = projection.WorktreesProjection(tmp_path / "ids.sqlite3", wire_platform="linux")
+    store.activate()
+    with pytest.raises(projection.ProjectionUnavailable):
+        store.published_ids("project")
+
+    store.publish("project", [_row(id="wt-a"), _row(id="wt-b")], observed_at=1)
+    monkeypatch.setattr(
+        projection,
+        "_decode_row",
+        lambda *a, **kw: pytest.fail("published_ids must not JSON-decode rows"),
+    )
+    assert store.published_ids("project") == frozenset({"wt-a", "wt-b"})
+
+    prepared = store.prepare_incremental(
+        "project", changed_rows=[_row(id="wt-c")], removed_ids=["wt-a"], observed_at=2,
+    )
+    store.publish_prepared(prepared)
+    assert store.published_ids("project") == frozenset({"wt-b", "wt-c"})
+
+    store.close()
+    with pytest.raises(projection.ProjectionUnavailable):
+        store.published_ids("project")
+

@@ -1,0 +1,9 @@
+{
+  "comment": "Avoid full-roster JSON decoding, per-worktree SQLite queries, write locks, and cross-project path recomputation in AgendaRuntime.reconcile",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
