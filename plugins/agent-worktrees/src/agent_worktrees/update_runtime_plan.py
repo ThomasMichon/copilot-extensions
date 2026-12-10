@@ -365,7 +365,8 @@ def plan_registered(
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
     if (
-        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        check_footprint
+        and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
         and name not in {"agent-ssh", "agent-ssh-service"}
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
@@ -479,7 +480,8 @@ def plan_module(
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
     if (
-        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        check_footprint
+        and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
         and name not in {"agent-ssh", "agent-ssh-service"}
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
@@ -637,7 +639,8 @@ def plan_engine(
     if source is not None and source.application is not None:
         return _application_step(step, force=force or action == "repair")
     if (
-        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        check_footprint
+        and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(

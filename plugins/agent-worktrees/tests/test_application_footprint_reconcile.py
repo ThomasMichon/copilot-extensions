@@ -100,6 +100,26 @@ def test_plan_module_and_engine_block_legacy_installer_when_selector_new_without
     assert eng_step.blocked is True
     assert eng_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
 
+    # Inventory-only planning (check_footprint=False) must still report outdated
+    # runtimes as updatable so Manager includes them when preparing the app packet.
+    inv_mod = update_runtime_plan.plan_module(
+        "agent-logger", logger_dir, "windows", force=True, source=None, check_footprint=False,
+    )
+    assert inv_mod.blocked is False
+    assert inv_mod.argv
+
+    inv_reg = update_runtime_plan.plan_registered(
+        "agent-logger", "windows", force=True, source=None, check_footprint=False,
+    )
+    assert inv_reg.blocked is False
+    assert inv_reg.argv
+
+    inv_eng = update_runtime_plan.plan_engine(
+        aw_dir, "windows", force=True, source=None, check_footprint=False,
+    )
+    assert inv_eng.blocked is False
+    assert inv_eng.argv
+
 
 def test_install_footprint_rejects_malformed_selector_values(tmp_path: Path) -> None:
     from agent_worktrees.reconcile_application_footprint import install_footprint
