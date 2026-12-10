@@ -666,18 +666,50 @@ def _matches_installed(data: bytes, entry: dict[str, Any]) -> bool:
     return isinstance(installed_sha, str) and hashlib.sha256(data).hexdigest() == installed_sha
 
 
-def remove(home: Path) -> dict[str, Any]:
+def _forwarded_shim_entry(
+    forwarding_record: dict[str, Any] | None, target: Path, current_bytes: bytes, entry: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return the rollback forwarding entry if ``_forward()`` replaced our installed shim at ``target``."""
+    if forwarding_record is None:
+        return None
+    installed_sha = entry.get("installedSha256")
+    if not isinstance(installed_sha, str) or not installed_sha:
+        return None
+    current_sha = hashlib.sha256(current_bytes).hexdigest()
+    for fwd in forwarding_record.get("entries", ()):
+        if (
+            isinstance(fwd, dict)
+            and fwd.get("status") == "forwarded"
+            and fwd.get("path") == str(target)
+            and fwd.get("original") == installed_sha
+            and fwd.get("forwarded") == current_sha
+        ):
+            return fwd
+    return None
+
+
+def remove(home: Path, *, forwarding_folder: Path | None = None) -> dict[str, Any]:
     """Remove installed shims and restore pre-shim legacy files byte-for-byte."""
+    from . import footprint_migration_copy as copying
+    from . import footprint_migration_forwarding as forwarding
+
     entries = _load_ledger(home)
     if not entries:
         return {"status": "noop", "restored": 0, "removed": 0}
+    forwarding_record = forwarding.read_record(forwarding_folder) if forwarding_folder is not None else None
     ordered = list(reversed(list(entries.values())))
     validated_backups: dict[str, bytes] = {}
+    forwarded_matches: dict[str, dict[str, Any]] = {}
     for entry in ordered:
-        if not entry.get("existed"):
-            continue
         target = Path(entry["path"])
-        if target.is_file() and not target.is_symlink() and not _matches_installed(target.read_bytes(), entry):
+        if target.is_file() and not target.is_symlink():
+            current_bytes = target.read_bytes()
+            if not _matches_installed(current_bytes, entry):
+                fwd = _forwarded_shim_entry(forwarding_record, target, current_bytes, entry)
+                if fwd is None:
+                    continue
+                forwarded_matches[entry["path"]] = fwd
+        if not entry.get("existed"):
             continue
         backup_raw = entry.get("backup")
         if not isinstance(backup_raw, str) or not backup_raw:
@@ -691,8 +723,26 @@ def remove(home: Path) -> dict[str, Any]:
             raise RuntimeError(f"legacy shim backup corrupted for {target}: {backup}")
         validated_backups[entry["path"]] = data
     restored = removed = skipped = 0
+    forwarding_updated = False
     for entry in ordered:
         target = Path(entry["path"])
+        fwd = forwarded_matches.get(entry["path"])
+        if fwd is not None:
+            # Leave the canonical follow-aware resolver in place until the write fence
+            # lifts, but rewrite its forwarding backup so unforwarding restores the
+            # pre-shim legacy file (or removes it) instead of resurrecting our shim.
+            if entry.get("existed"):
+                original_data = validated_backups[entry["path"]]
+                copying.write_private(Path(str(fwd["backup"])), original_data)
+                fwd["original"] = hashlib.sha256(original_data).hexdigest()
+                if os.name != "nt" and isinstance(entry.get("mode"), int):
+                    fwd["mode"] = entry["mode"] & 0o777
+                restored += 1
+            else:
+                fwd["removeOnRestore"] = True
+                removed += 1
+            forwarding_updated = True
+            continue
         if target.is_file() and not target.is_symlink() and not _matches_installed(target.read_bytes(), entry):
             skipped += 1
             continue
@@ -712,6 +762,8 @@ def remove(home: Path) -> dict[str, Any]:
                     directory.rmdir()
                 except OSError:
                     pass
+    if forwarding_updated and forwarding_folder is not None and forwarding_record is not None:
+        copying.write_json_private(forwarding._record_path(forwarding_folder), forwarding_record)
     lpath = ledger_path(home)
     if lpath.is_file():
         lpath.unlink()

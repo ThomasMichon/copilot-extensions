@@ -877,7 +877,9 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
                 states.write_journal(home, journal)
 
         try:
-            _run(context, "legacy-shims-remove", lambda: shims.remove(home))
+            _run(context, "legacy-shims-remove", lambda: shims.remove(
+                home, forwarding_folder=states.migration_dir(home, context.migration_id),
+            ))
         except Exception:
             _reinstate("error", "legacy-shims-uncertain: ")
             raise

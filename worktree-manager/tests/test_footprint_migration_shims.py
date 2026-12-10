@@ -1167,3 +1167,62 @@ def test_malformed_version_markers_are_rejected_and_never_escape_versions_dir(tm
     assert not (home / "agent-logger.ps1").exists()
     assert (legacy_wm / "versions" / "0.9.17-dev1" / "worktree-manager.ps1").is_file()
 
+
+def test_rollback_fallback_to_canonical_forwarding_does_not_resurrect_shim(tmp_path: Path) -> None:
+    """When rollback _forward() replaces an installed fallback resolver shim with a canonical one,
+    remove() + report_unforward() must restore the pre-shim legacy file (or remove it), never resurrect the shim."""
+    from worktree_manager import footprint_follow as follow
+    from worktree_manager import footprint_migration_forwarding as forwarding
+
+    home = tmp_path / "home"
+    slot = _seed_new_app(home, "agent-worktrees", "0.9.17-dev1")
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    # Pre-shim state: resolve-runtime.ps1 existed (legacy), resolve-runtime.sh did NOT exist.
+    legacy_bin = home / ".agent-worktrees" / "bin"
+    legacy_bin.mkdir(parents=True)
+    orig_ps1 = b"# original legacy resolve-runtime.ps1\n"
+    (legacy_bin / "resolve-runtime.ps1").write_bytes(orig_ps1)
+    assert not (legacy_bin / "resolve-runtime.sh").exists()
+
+    # Step 1: shims.install() installs fallback resolvers (no canonical scripts/ in slot yet).
+    res_install = shims.install(home)
+    assert res_install["status"] == "installed"
+    fallback_ps1 = (legacy_bin / "resolve-runtime.ps1").read_bytes()
+    fallback_sh = (legacy_bin / "resolve-runtime.sh").read_bytes()
+    assert shims.is_shim_bytes(fallback_ps1)
+    assert shims.is_shim_bytes(fallback_sh)
+    assert follow.MARKER.encode("ascii") not in fallback_ps1
+
+    # Step 2: later, the new app slot has canonical follow-aware resolvers and rollback's _forward() runs.
+    scripts_dir = slot / "scripts"
+    scripts_dir.mkdir(parents=True)
+    canonical_ps1 = f"# {follow.MARKER}\n# canonical ps1\n".encode("ascii")
+    canonical_sh = f"#!/bin/sh\n# {follow.MARKER}\n# canonical sh\n".encode("ascii")
+    (scripts_dir / "resolve-runtime.ps1").write_bytes(canonical_ps1)
+    (scripts_dir / "resolve-runtime.sh").write_bytes(canonical_sh)
+
+    rollback_folder = tmp_path / "rollback-run"
+    rollback_folder.mkdir()
+    fwd_res = forwarding.forward(home, rollback_folder)
+    assert sorted(fwd_res["forwarded"]) == ["resolve-runtime.ps1", "resolve-runtime.sh"]
+    assert (legacy_bin / "resolve-runtime.ps1").read_bytes() == canonical_ps1
+    assert (legacy_bin / "resolve-runtime.sh").read_bytes() == canonical_sh
+
+    # Step 3: rollback runs shims.remove(home, forwarding_folder=rollback_folder) while fence is up.
+    rem_res = shims.remove(home, forwarding_folder=rollback_folder)
+    assert rem_res["status"] == "removed"
+    assert not shims.ledger_path(home).exists()
+    # Canonical follow-aware resolvers stay in place while the write fence is still up.
+    assert (legacy_bin / "resolve-runtime.ps1").read_bytes() == canonical_ps1
+    assert (legacy_bin / "resolve-runtime.sh").read_bytes() == canonical_sh
+
+    # Step 4: after selector switches to legacy, report_unforward() runs.
+    receipt: dict[str, Any] = {}
+    forwarding.report_unforward(receipt, [rollback_folder])
+    # Pre-shim resolve-runtime.ps1 is restored byte-for-byte; resolve-runtime.sh is removed.
+    assert (legacy_bin / "resolve-runtime.ps1").read_bytes() == orig_ps1
+    assert not shims.is_shim_bytes((legacy_bin / "resolve-runtime.ps1").read_bytes())
+    assert not (legacy_bin / "resolve-runtime.sh").exists()
+
+
