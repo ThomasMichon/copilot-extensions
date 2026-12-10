@@ -59,7 +59,6 @@ from ..live_representation import (
     progress_from_events,
     await_turn_reply,
     build_progress_snapshot,
-    derive_turn_state,
     translate_reconnect_cursor,
 )
 from ..result_tokens import retarget, ResultHistoryChangedError, ResultTokenError
@@ -214,6 +213,7 @@ def _to_info(row: dict[str, Any]) -> LiveSessionInfo:
         status=row.get("status") or "live",
         turn_state=row.get("turn_state"),
         last_activity_at=row.get("last_activity_at"),
+        last_turn_completed_at=row.get("last_turn_completed_at"),
         liveness=_live_liveness(row),
         latest_progress=_parse_progress(row.get("latest_progress")),
         cli_mode=bool(row.get("cli_mode")),
@@ -577,40 +577,40 @@ async def ingest_live_events(
     registered live session -- representation follows registration.
     """
     db = _db(request)
+    ingress_session_id = session_id
     registration = db.get_live_session(session_id)
     if registration is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    # A retired id forwards here: ingest, derive and report under the current id.
+    # A retired id forwards here: ingest, derive and report under the current id,
+    # while receipt consumption preserves the ingress id for retained custody rows.
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
+    from ..live_turn_state import (
+        apply_live_turn_state,
+        apply_replayed_turn_state,
+        snapshot_seen_ids,
+    )
+
+    already_seen = (
+        snapshot_seen_ids(store, session_id)
+        | _backfill.backfill(request.app.state).held_event_ids(session_id)
+        if not replay
+        else frozenset()
+    )
     ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
-    record_consumption(db, session_id, raw)
-    if replay:  # an older history, replayed: it never re-derives the session's current state
+    record_consumption(db, ingress_session_id, raw)
+
+    if replay:  # an older history, replayed: never overwrites live state or latest_progress
+        apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     from ..status_producers import represented
     represented(db, session_id, raw)
-    # Phase 7 Channel A: fold the raw batch into a coarse turn_state so the
-    # tracker sees running/idle/stalled -- objective and token-free.
-    prior = (db.get_live_session(session_id) or {}).get("turn_state")
-    new_state, saw_activity = derive_turn_state(raw, prior_state=prior)
-    # A represented turn-end can arrive even while the current process-lifetime
-    # tail still has an open root tool call. In that case the open tool is the
-    # strongest local evidence: status surfaces must not read idle while
-    # active_work can name a running command.
+    apply_live_turn_state(
+        db, store, session_id, raw, now=time.time(), already_seen=already_seen
+    )
     log = store.get(session_id)
-    if (
-        new_state == "idle"
-        and log is not None
-        and log.active_tool_call(include_nested=False) is not None
-    ):
-        new_state = "running"
-        saw_activity = True
-    if new_state != prior or saw_activity:
-        db.update_live_turn_state(
-            session_id, turn_state=new_state, last_activity_at=time.time()
-        )
     beat = progress_from_events(
         raw, _parse_progress(registration.get("latest_progress")), ts=time.time(),
     )
