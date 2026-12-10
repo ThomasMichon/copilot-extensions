@@ -181,6 +181,56 @@ def preflight_codename_encryption(
     return None
 
 
+def preflight_pr_encryption(
+    record: tracking.WorktreeRecord | None,
+    target_pr: tracking.PRRecord | None,
+    *,
+    live_attribution: object,
+    source_attribution_configured: bool,
+    allow_missing_codename: bool = False,
+) -> str | None:
+    """Preflight strict encrypted attribution using frozen PR policy when present."""
+    if target_pr is not None and target_pr.attribution_mode:
+        mode_map: dict[str, object] = {"codename": "codename", "true": True, "false": False}
+        effective = mode_map.get(target_pr.attribution_mode, False)
+        explicit = target_pr.attribution_explicit
+    else:
+        effective = live_attribution
+        explicit = source_attribution_configured
+    return preflight_codename_encryption(
+        record,
+        effective_attribution=effective,
+        source_attribution_configured=explicit,
+        allow_missing_codename=allow_missing_codename,
+    )
+
+
+def preflight_push_attribution(
+    worktree_id: str,
+    feature: str,
+    config: Any,
+    record: tracking.WorktreeRecord,
+    pushed_pr: tracking.PRRecord | None,
+) -> str | None:
+    """Validate branch leak policy and strict encrypted attribution before pushing."""
+    from .providers.attribution import BranchLeakError, validate_effective_head
+
+    prcfg = config.default_repo.pr
+    try:
+        validate_effective_head(
+            feature, worktree_id=worktree_id,
+            machine=(config.machine, record.machine, record.execution_machine),
+            source_attribution=prcfg.source_attribution,
+        )
+    except BranchLeakError as exc:
+        return str(exc)
+    return preflight_pr_encryption(
+        record, pushed_pr,
+        live_attribution=prcfg.source_attribution,
+        source_attribution_configured=prcfg.source_attribution_configured,
+    )
+
+
 def load_identity_keys() -> tuple[bytes, ...]:
     """Load all usable shared owner keys (active key first, then prior keys).
 

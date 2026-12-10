@@ -458,3 +458,60 @@ def test_refresh_source_attribution_strict_mode_rejects_disallowed_provenance(
     )
     err = pr_ops.refresh_source_attribution("wt-refresh-1", conf, record, target_pr, "a" * 40)
     assert "Encrypted PR attribution is required" in err
+
+
+def test_setup_recovery_preserves_strict_policy_on_corrupt_settings(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    fake.files[gh_id.DEFAULT_KEY_PATH] = (gh_id.serialize_keyring("k1", {"k1": b"\x22" * 32}), "s1")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    gh_id.settings_path().write_text("{corrupt", encoding="utf-8")
+
+    # Recovery without explicit flag preserves strict enforcement (fail closed)
+    recovered = gh_id.setup_github_identity("octo/private-keys")
+    assert recovered["require_encrypted"] is True
+
+    # Explicit require_encrypted=False disables it
+    relaxed = gh_id.setup_github_identity("octo/private-keys", require_encrypted=False)
+    assert relaxed["require_encrypted"] is False
+
+
+def test_preflight_pr_encryption_uses_frozen_policy_and_blocks_push_changes_before_push(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
+    record = tracking.WorktreeRecord(
+        worktree_id="wt-frozen-1",
+        branch="worktree/wt-frozen-1",
+        worktree_path=str(tmp_path),
+        repo="demo",
+        machine="host-a",
+        platform="linux",
+        started_at="2026-12-01T00:00:00",
+        last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0,
+        title="Frozen policy test",
+        status="active",
+        completed_at=None,
+        codename="brisk-anvil",
+        codename_source="built-in",
+    )
+    # Frozen anonymous PR is NOT blocked even when live config is codename + strict
+    anon_pr = tracking.PRRecord(
+        repo="octo/demo", number=1, url="https://github.com/octo/demo/pull/1",
+        state="open", provider="github", attribution_mode="false", attribution_explicit=True,
+    )
+    assert identity_marker.preflight_pr_encryption(
+        record, anon_pr, live_attribution="codename", source_attribution_configured=True,
+    ) is None
+
+    # Frozen codename PR IS blocked even when live config is false
+    codename_pr = tracking.PRRecord(
+        repo="octo/demo", number=2, url="https://github.com/octo/demo/pull/2",
+        state="open", provider="github", attribution_mode="codename", attribution_explicit=True,
+    )
+    err = identity_marker.preflight_pr_encryption(
+        record, codename_pr, live_attribution=False, source_attribution_configured=False,
+    )
+    assert err is not None and "Encrypted PR attribution is required" in err

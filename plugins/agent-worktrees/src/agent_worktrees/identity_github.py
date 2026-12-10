@@ -555,9 +555,11 @@ def setup_github_identity(
     if require_encrypted is None:
         try:
             existing_settings = load_settings()
+            effective_require = bool(existing_settings and existing_settings.get("require_encrypted"))
         except (OSError, ValueError):
-            existing_settings = None
-        effective_require = bool(existing_settings and existing_settings.get("require_encrypted"))
+            # Fail closed during recovery from a malformed/unreadable policy file
+            # unless the caller explicitly passed --no-require-encrypted.
+            effective_require = True
     else:
         effective_require = require_encrypted
     settings = validate_settings({

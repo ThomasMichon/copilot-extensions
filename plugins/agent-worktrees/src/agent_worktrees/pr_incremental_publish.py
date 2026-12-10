@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Callable, cast
 
 from . import activity, git_ops, hooks, output, pr_authority, publication_deadline
-from . import push_diagnostics, tracking
+from . import push_diagnostics, tracking, tracking_session_registry
 from .config import Config
 
 
@@ -38,7 +39,7 @@ def push_refspec(
     # The PR head ref to update is the active (live) PR's branch.
     pushed_pr = record.active_pr() or record.pr
     feature = pushed_pr.branch if (pushed_pr and pushed_pr.branch) else ""
-    if not feature:
+    if pushed_pr is None or not feature:
         output.err("PR mode (refspec): no tracked PR head ref to update.")
         return False
     from . import pr_publish
@@ -48,16 +49,12 @@ def push_refspec(
         return False
     push_to = push_target.remote
 
-    from .providers.attribution import BranchLeakError, validate_effective_head
-    try:
-        # Physical metadata and execution owners are independently private.
-        validate_effective_head(
-            feature, worktree_id=worktree_id,
-            machine=(config.machine, record.machine, record.execution_machine),
-            source_attribution=repo.pr.source_attribution,
-        )
-    except BranchLeakError as exc:
-        output.err(str(exc))
+    from . import identity_marker
+    preflight_err = identity_marker.preflight_push_attribution(
+        worktree_id, feature, config, record, pushed_pr,
+    )
+    if preflight_err:
+        output.err(preflight_err)
         return False
 
     if not git_ops.is_clean(cwd=worktree_path):
@@ -77,7 +74,8 @@ def push_refspec(
         return True
 
     budget = publication_deadline.lifecycle_budget(repo.pr)
-    lock = pr_authority.PublicationLock(
+    lock_factory = cast(Callable[..., Any], pr_authority.PublicationLock)
+    lock = lock_factory(
         FinalizeLock(lock_path, timeout=budget, stale_after=budget), record, pushed_pr,
         timeout=publication_deadline.lock_wait(repo.pr.push_timeout_seconds),
     )
@@ -97,7 +95,7 @@ def push_refspec(
                 output.err(f"Couldn't fetch the PR's fork remote '{push_to}': {exc}. Nothing was pushed.")
                 return False
         if record.repo:
-            tracking.record_repo_fetch_confirmed(record.repo)
+            tracking_session_registry.record_repo_fetch_confirmed(record.repo)
 
         lease_expect = pushed_pr.head_sha if pushed_pr is not None else ""
         if not lease_expect:
