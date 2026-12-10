@@ -133,6 +133,11 @@ def _validate(
     ):
         raise ValueError("Inconsistent native feedback response")
     if confirmed:
+        reconciled = body.get("reconciled")
+        if reconciled is not None and type(reconciled) is not bool:
+            raise ValueError("Invalid reconciled indicator in native feedback response")
+        if not reconciled and body.get("observed_head") != args.expected_head:
+            raise ValueError("Fresh native feedback confirmation lacks matching observed_head")
         actor = body.get("actor")
         if (
             not isinstance(actor, str)

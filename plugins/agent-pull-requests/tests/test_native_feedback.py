@@ -193,6 +193,17 @@ def test_comment_and_bodyless_review_confirm_and_preserve_owner_receipt(
     assert out_c["receipt"]["id"] == 100
     assert calls_c[1][0][1] == "pr-author-comment"
 
+    # Reconciled confirmation retains ok=True even when the PR head later moved or was unavailable.
+    reconciled_body = {**_comment_receipt(provider="github"), "reconciled": True, "observed_head": "b" * 40}
+    _stub_run(monkeypatch, _caps(provider="github"), reconciled_body)
+    assert cli.main([
+        "comment", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
+        "--operation-id", "op-c1", "--body", "Looks good.", "--worktrees-command", aw_cmd, "--json",
+    ]) == 0
+    out_rec = json.loads(capsys.readouterr().out)
+    assert out_rec["ok"] is True
+    assert out_rec["reconciled"] is True
+
     calls_r = _stub_run(monkeypatch, _caps(provider="gitea"), _review_receipt(provider="gitea"))
     assert cli.main([
         "review", "--repo", REPO, "--number", "7", "--expected-head", HEAD,
@@ -214,6 +225,9 @@ def test_comment_and_bodyless_review_confirm_and_preserve_owner_receipt(
     _comment_receipt(receipt_author="other-user"),
     {**_comment_receipt(), "number": 999},
     {**_comment_receipt(), "ok": True, "error": "contradictory"},
+    {**_comment_receipt(), "observed_head": None},
+    {**_comment_receipt(), "observed_head": "b" * 40},
+    {**_comment_receipt(), "reconciled": "true", "observed_head": None},
 ])
 def test_malformed_or_lost_postdispatch_response_stays_unknown_without_retry(
     aw_cmd: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
