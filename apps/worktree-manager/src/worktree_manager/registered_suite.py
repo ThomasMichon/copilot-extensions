@@ -109,7 +109,7 @@ def registered_plan(
     suite = resolve(selection["repository"], selection["reference"])
     wanted = required_applications(anchors, suite.marketplace, suite.commit, observe)
     apps_root = root / "apps"
-    inventory = {app.name for app in application_footprints.plan(suite.footprint, apps_root)}
+    inventory = set(application_footprints.inventory(suite.footprint))
     for app, harnesses in wanted.items():
         if app not in inventory:
             raise ValueError(f"Harness {', '.join(harnesses)} requires {app}, absent from selected commit {suite.commit}")

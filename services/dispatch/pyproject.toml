@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-dispatch-service"
-version = "0.1.10-dev1"
+version = "0.1.11-dev1"
 description = "Standalone, Copilot-independent distribution of the agent-dispatch coordinator daemon."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -38,6 +38,9 @@ dependencies = [
 
 [project.scripts]
 agent-dispatch-service = "agent_dispatch_service.__main__:main"
+
+[tool.copilot-extensions.application-sources]
+agent-dispatch = "agent-dispatch"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

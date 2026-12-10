@@ -170,6 +170,61 @@ def test_root_environment_conflict_refuses_before_copy(tmp_path: Path) -> None:
     assert not (tmp_path / "installed").exists()
 
 
+def test_shared_root_environment_apps_plan_individually_and_refuse_together(tmp_path: Path) -> None:
+    source = application_set(tmp_path, [
+        ("worktree-manager", "1.0", []),
+        ("agent-dispatch", "1.0", []),
+        ("agent-dispatch-service", "1.0", []),
+    ])
+    for name in ("agent-dispatch", "agent-dispatch-service"):
+        declaration = source / "apps" / name / "application.json"
+        record = json.loads(declaration.read_text(encoding="utf-8"))
+        record["root_environment"] = "AGENT_DISPATCH_INSTALL_DIR"
+        declaration.write_text(json.dumps(record), encoding="utf-8")
+
+    assert footprints.inventory(source) == (
+        "worktree-manager", "agent-dispatch", "agent-dispatch-service",
+    )
+    target = tmp_path / "installed"
+    only_service = footprints.plan(source, target, selected=("worktree-manager", "agent-dispatch-service"))
+    assert [app.name for app in only_service] == ["worktree-manager", "agent-dispatch-service"]
+
+    only_plugin = footprints.plan(source, target, selected=("worktree-manager", "agent-dispatch"))
+    assert [app.name for app in only_plugin] == ["worktree-manager", "agent-dispatch"]
+
+    with pytest.raises(ValueError, match="root-environment declarations conflict"):
+        footprints.plan(source, target, selected=("agent-dispatch", "agent-dispatch-service"))
+    with pytest.raises(ValueError, match="root-environment declarations conflict"):
+        footprints.plan(source, target)
+
+
+def test_shared_command_apps_with_distinct_roots_plan_individually_and_refuse_together(
+    tmp_path: Path,
+) -> None:
+    source = application_set(tmp_path, [
+        ("worktree-manager", "1.0", []),
+        ("alpha-cli", "1.0", []),
+        ("beta-cli", "1.0", []),
+    ])
+    for name in ("alpha-cli", "beta-cli"):
+        declaration = source / "apps" / name / "application.json"
+        record = json.loads(declaration.read_text(encoding="utf-8"))
+        record["commands"] = [name, "shared-cmd"]
+        declaration.write_text(json.dumps(record), encoding="utf-8")
+
+    target = tmp_path / "installed"
+    only_alpha = footprints.plan(source, target, selected=("worktree-manager", "alpha-cli"))
+    assert [app.name for app in only_alpha] == ["worktree-manager", "alpha-cli"]
+
+    only_beta = footprints.plan(source, target, selected=("worktree-manager", "beta-cli"))
+    assert [app.name for app in only_beta] == ["worktree-manager", "beta-cli"]
+
+    with pytest.raises(ValueError, match="application command has multiple owners: shared-cmd"):
+        footprints.plan(source, target, selected=("alpha-cli", "beta-cli"))
+    with pytest.raises(ValueError, match="application command has multiple owners: shared-cmd"):
+        footprints.plan(source, target)
+
+
 def _pad_declaration(source: Path, name: str, size: int) -> Path:
     declaration = source / "apps" / name / "application.json"
     record = json.loads(declaration.read_text(encoding="utf-8"))

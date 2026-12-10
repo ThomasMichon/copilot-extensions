@@ -64,8 +64,12 @@ the selected Worktrees owner without creating a second store or forge client.
   `worktree-status-bundle` first; old or rolled-back runtimes refuse cleanly
   before invoking `--pr-associations`.
 - Emits the version-1 `agent-pull-requests.pr-associations` envelope separating
-  tracked `associations` from claimed cross-repo `pr_claims` (with `held`
-  status).
+  tracked `associations` from claimed cross-repo `pr_claims` (preserving
+  `ResourceClaim` metadata including `created_at`, `claim_nonce`,
+  `handoff_bundle`, `metadata_opaque`, and `producer`; `held` uses plain claim
+  state for ordinary claims and conservatively fails closed to `true` whenever
+  `metadata_opaque` or `producer` is present because `facts.claims` does not
+  project Worktrees' authoritative producer subject-binding settlement).
 - With `--live`, enriches bound tracked associations via deduplicated on-demand
   native `pr-watch snapshot` calls through the same Worktrees runtime, verifying
   provider identity and reporting any per-entry failure honestly (`live_complete:

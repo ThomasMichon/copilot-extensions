@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-dispatch"
-version = "0.25.2-dev1"
+version = "0.25.3-dev1"
 description = "Portable agent task-queue + per-host coordinator: a single-writer SQLite work queue so agents coordinate without push latency or an account per agent."
 readme = "README.md"
 license = "MIT"
@@ -83,6 +83,9 @@ dev = [
 
 [project.scripts]
 agent-dispatch = "agent_dispatch.__main__:main"
+
+[tool.copilot-extensions.application-sources]
+agent-pull-requests = "agent-pull-requests"
 
 [tool.setuptools.packages.find]
 where = ["src"]
