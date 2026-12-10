@@ -244,18 +244,14 @@ def _read_session_cwd(entry: Path) -> str:
 _session_cwd = _read_session_cwd
 
 
-def _lock_pids(entry: Path) -> list[int]:
-    """Parse the pids from a session dir's ``inuse.<pid>.lock`` files.
-
-    One ``scandir`` pass rather than a ``glob`` (the resident monitor runs this
-    over every session-state directory each sweep); ``normcase`` keeps the
-    platform case rules ``Path.glob`` applied."""
+def _lock_pids_checked(entry: Path) -> tuple[list[int], bool]:
+    """Parse ``inuse.<pid>.lock`` PIDs and report whether ``scandir`` succeeded."""
     pids: list[int] = []
     try:
         with os.scandir(entry) as items:
             names = [item.name for item in items]
     except OSError:
-        return pids
+        return pids, False
     for name in names:
         folded = os.path.normcase(name)
         if not (folded.startswith("inuse.") and folded.endswith(".lock")):
@@ -266,7 +262,19 @@ def _lock_pids(entry: Path) -> list[int]:
                 pids.append(int(parts[1]))
             except ValueError:
                 continue
-    return pids
+    return pids, True
+
+
+def _read_lock_pids(entry: Path) -> list[int]:
+    """Parse the pids from a session dir's ``inuse.<pid>.lock`` files.
+
+    One ``scandir`` pass rather than a ``glob`` (the resident monitor runs this
+    over every session-state directory each sweep); ``normcase`` keeps the
+    platform case rules ``Path.glob`` applied."""
+    return _lock_pids_checked(entry)[0]
+
+
+_lock_pids = _read_lock_pids
 
 
 def _cwd_under(cwd: str, root: str) -> bool:
@@ -347,7 +355,7 @@ def find_bare_orphans(
     Stores no state; everything is derived at read time. Best-effort: an empty
     list when nothing is bound (or enumeration failed).
     """
-    table = build_process_table() if table is None else table
+    table = process_table_cache.cached(build_process_table) if table is None else table
     me = os.getpid() if self_pid is None else self_pid
     out: list[dict[str, Any]] = []
     for f in resolve_bound_copilots(table=table):

@@ -370,6 +370,40 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
             )
             assert not res_next.fetch_failed and len(fetch_args) == 4
 
+        # 3b. Opt-in cross-tick reuse window satisfies sibling fetches across staggered
+        # sweep scopes until expiry, while explicit force=True (outside the scope) still fetches.
+        import time as _time
+        git_classification_memo.clear()
+        clock = [1000.0]
+        monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_r1 = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_r1.fetch_failed and len(fetch_args) == 5
+        clock[0] += 30.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_r2 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_r2.fetch_failed and len(fetch_args) == 5
+        # Outside fetch_backoff_scope (force=True path), a real fetch still runs.
+        res_forced = go.classify_worktree(
+            str(wt_b), "worktree/x", fetch=True, remote="origin",
+            default_branch="dev", active_paths=set(),
+        )
+        assert not res_forced.fetch_failed and len(fetch_args) == 6
+        # Past reuse_seconds, a subsequent scope fetches again.
+        clock[0] += 61.0
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            res_r3 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_r3.fetch_failed and len(fetch_args) == 7
+
         # 4. A sibling worktree with per-worktree config.worktree retains checkout-specific
         # fetch scope so custom remote.origin.url overrides are never conflated with siblings.
         (wt_b_git / "config.worktree").write_text("[remote \"origin\"]\n\turl = https://example.invalid/custom.git\n", encoding="utf-8")
@@ -386,7 +420,7 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
                 default_branch="dev", active_paths=set(),
             )
             assert not res_a2.fetch_failed and not res_b2.fetch_failed
-            assert len(fetch_args) == 6
+            assert len(fetch_args) == 9
     finally:
         git_classification_memo.clear()
 

@@ -82,6 +82,7 @@ _lock = threading.Lock()
 _entries: collections.OrderedDict[Key, tuple[float, WorktreeStateInfo]] = collections.OrderedDict()
 _cherry_backoff: collections.OrderedDict[Key, float] = collections.OrderedDict()
 _fetch_backoff: collections.OrderedDict[FetchKey, float] = collections.OrderedDict()
+_recent_fetches: collections.OrderedDict[FetchKey, float] = collections.OrderedDict()
 
 
 @dataclasses.dataclass
@@ -101,13 +102,22 @@ _FETCH_BACKOFF_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _SWEEP_FETCHED: contextvars.ContextVar[set[FetchKey] | None] = contextvars.ContextVar(
     "sweep_fetched_keys", default=None,
 )
+_FETCH_REUSE_SECONDS: contextvars.ContextVar[float] = contextvars.ContextVar(
+    "fetch_reuse_seconds", default=0.0,
+)
 
 
 @contextlib.contextmanager
-def fetch_backoff_scope() -> Iterator[None]:
+def fetch_backoff_scope(*, reuse_seconds: float = 0.0) -> Iterator[None]:
     """Allow timed-out ``git fetch`` probes to back off and deduplicate sibling
-    linked-worktree fetches sharing a repository common dir inside background sweeps."""
+    linked-worktree fetches sharing a repository common dir inside background sweeps.
+
+    When ``reuse_seconds > 0``, a successful fetch for the same ``FetchKey``
+    recorded within that window also satisfies sibling worktrees across staggered
+    sweep ticks; explicit forced refreshes run outside this scope and always fetch.
+    """
     token = _FETCH_BACKOFF_ACTIVE.set(True)
+    reuse_token = _FETCH_REUSE_SECONDS.set(max(0.0, float(reuse_seconds)))
     fetched = _SWEEP_FETCHED.get()
     fetched_token = _SWEEP_FETCHED.set(set()) if fetched is None else None
     try:
@@ -115,6 +125,7 @@ def fetch_backoff_scope() -> Iterator[None]:
     finally:
         if fetched_token is not None:
             _SWEEP_FETCHED.reset(fetched_token)
+        _FETCH_REUSE_SECONDS.reset(reuse_token)
         _FETCH_BACKOFF_ACTIVE.reset(token)
 
 
@@ -292,6 +303,7 @@ def note_fetch_timeout(fetch_key: FetchKey | None) -> None:
     if fetch_key is None:
         return
     with _lock:
+        _recent_fetches.pop(fetch_key, None)
         _fetch_backoff[fetch_key] = time.monotonic()
         _fetch_backoff.move_to_end(fetch_key)
         while len(_fetch_backoff) > MAX_ENTRIES:
@@ -315,11 +327,24 @@ def fetch_backed_off(fetch_key: FetchKey | None) -> bool:
 
 
 def fetch_satisfied_in_scope(fetch_key: FetchKey | None) -> bool:
-    """Whether ``fetch_key`` already succeeded during the active sweep scope."""
+    """Whether ``fetch_key`` already succeeded in this sweep or its reuse window."""
     if fetch_key is None:
         return False
     fetched = _SWEEP_FETCHED.get()
-    return fetched is not None and fetch_key in fetched
+    if fetched is not None and fetch_key in fetched:
+        return True
+    reuse_seconds = _FETCH_REUSE_SECONDS.get()
+    if reuse_seconds <= 0.0:
+        return False
+    now = time.monotonic()
+    with _lock:
+        recorded = _recent_fetches.get(fetch_key)
+        if recorded is None:
+            return False
+        if not (0.0 <= now - recorded < reuse_seconds):
+            return False
+        _recent_fetches.move_to_end(fetch_key)
+        return True
 
 
 def note_fetch_succeeded(
@@ -330,9 +355,14 @@ def note_fetch_succeeded(
         fetched = _SWEEP_FETCHED.get()
         if fetched is not None:
             fetched.add(fetch_key)
+    now = time.monotonic()
     with _lock:
         if fetch_key is not None:
             _fetch_backoff.pop(fetch_key, None)
+            _recent_fetches[fetch_key] = now
+            _recent_fetches.move_to_end(fetch_key)
+            while len(_recent_fetches) > MAX_ENTRIES:
+                _recent_fetches.popitem(last=False)
         need_scan = worktree_path is not None and bool(_fetch_backoff)
     if not need_scan or worktree_path is None:
         return
@@ -376,6 +406,7 @@ def clear() -> None:
         _entries.clear()
         _cherry_backoff.clear()
         _fetch_backoff.clear()
+        _recent_fetches.clear()
     _cached_packed_refs.cache_clear()
 
 

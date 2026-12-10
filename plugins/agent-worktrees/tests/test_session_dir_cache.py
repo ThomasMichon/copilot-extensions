@@ -351,3 +351,49 @@ def test_claimant_detect_platform_memoized_only_inside_scope(
         assert claimant._record_execution_conflicts(rec, owner, object()) is False
         assert claimant._record_execution_conflicts(rec, owner, object()) is False
     assert calls == 3
+
+
+def test_empty_lock_dir_cache_reuses_settled_invalidates_on_lock_and_skips_errors(
+    tmp_path: Path,
+) -> None:
+    sdir = tmp_path / "sess-empty"
+    sdir.mkdir()
+    _settle(sdir)
+    calls = 0
+
+    def loader(entry: Path) -> tuple[list[int], bool]:
+        nonlocal calls
+        calls += 1
+        return reclaim._lock_pids_checked(entry)
+
+    assert session_dir_cache.read_lock_pids_cached(sdir, loader) == []
+    assert session_dir_cache.read_lock_pids_cached(sdir, loader) == []
+    assert calls == 1
+
+    # Creating a lock file changes the directory mtime and invalidates immediately.
+    (sdir / "inuse.4242.lock").write_text("x", encoding="utf-8")
+    assert session_dir_cache.read_lock_pids_cached(sdir, loader) == [4242]
+    assert calls == 2
+    # Non-empty lock directories are never cached.
+    assert session_dir_cache.read_lock_pids_cached(sdir, loader) == [4242]
+    assert calls == 3
+
+    # Transient loader failure is never cached and recovers without dir changes.
+    err_dir = tmp_path / "sess-err"
+    err_dir.mkdir()
+    _settle(err_dir)
+    fail_once = {"remaining": 1}
+    err_calls = 0
+
+    def flaky_loader(entry: Path) -> tuple[list[int], bool]:
+        nonlocal err_calls
+        err_calls += 1
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            return [], False
+        return [], True
+
+    assert session_dir_cache.read_lock_pids_cached(err_dir, flaky_loader) == []
+    assert session_dir_cache.read_lock_pids_cached(err_dir, flaky_loader) == []
+    assert session_dir_cache.read_lock_pids_cached(err_dir, flaky_loader) == []
+    assert err_calls == 2
