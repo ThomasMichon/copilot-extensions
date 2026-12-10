@@ -162,11 +162,13 @@ class RosterPublishCadence:
     ) -> set[str]:
         ts = self._clock() if now is None else now
         throttle = self._change_throttle(interval)
+        pending_by_id: dict[str, set[str]] | None
         if isinstance(pending_refreshes, Mapping):
-            pending_by_id: dict[str, set[str]] | None = {
+            mapped = {
                 proj: set(ids) for proj, ids in pending_refreshes.items() if ids
             }
-            pending_projects = set(pending_by_id)
+            pending_by_id = mapped
+            pending_projects = set(mapped)
         else:
             pending_by_id = None
             pending_projects = set(pending_refreshes)
