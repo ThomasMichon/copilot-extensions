@@ -213,8 +213,12 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
             if provisioned.get("status") not in ("reused", "created") or provisioned.get("cached") is not True:
                 raise ValueError("vault did not confirm protected-cache population; run the vault identity-key setup directly")
             _fresh_probe(selected)
-            settings.save_settings(selected)
-            settings.save_policy(require_encrypted=effective_require)
+            if effective_require:
+                settings.save_policy(require_encrypted=True)
+                settings.save_settings(selected)
+            else:
+                settings.save_settings(selected)
+                settings.save_policy(require_encrypted=False)
             result = {
                 "version": 1, "configured": True, "ready": True,
                 "key": provisioned["status"],

@@ -128,6 +128,18 @@ def test_require_encrypted_persists_preserves_and_fails_closed(
     settings.save_policy(require_encrypted=False)
     settings.settings_path().write_text("{corrupt", encoding="utf-8")
     assert identity_marker.is_encrypted_identity_required() is True
+    # If strict policy write fails during recovery, corrupt source must remain untouched
+    # so fail-closed enforcement is never weakened.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            settings, "save_policy",
+            lambda *, require_encrypted: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 1
+        capsys.readouterr()
+    assert settings.settings_path().read_text(encoding="utf-8") == "{corrupt"
+    assert identity_marker.is_encrypted_identity_required() is True
+
     assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 0
     recovered_src = json.loads(capsys.readouterr().out)
     assert recovered_src["ready"] is True and recovered_src["require_encrypted"] is True
