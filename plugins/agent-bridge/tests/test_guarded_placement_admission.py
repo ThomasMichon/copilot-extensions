@@ -1863,6 +1863,7 @@ def test_unnamed_acp_new_session_enforces_placement_and_anchor_guard(
     tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Unnamed ACP session/new enforces both directory assignment and worktree-capable anchor guard."""
+    from typing import cast
     from acp import RequestError
     from agent_bridge.acp_agent import BridgeAgent
 
@@ -1879,7 +1880,7 @@ def test_unnamed_acp_new_session_enforces_placement_and_anchor_guard(
     resolver = SimpleNamespace(agents={"example": cfg})
     manager = SessionManager(tmp_db)
     manager.set_resolver(resolver)
-    bridge_agent = BridgeAgent(manager, resolver=resolver)
+    bridge_agent = BridgeAgent(manager, resolver=cast(Any, resolver))
 
     async def exercise() -> None:
         # 1. First unnamed ACP new_session in assigned_dir succeeds.
@@ -1889,11 +1890,13 @@ def test_unnamed_acp_new_session_enforces_placement_and_anchor_guard(
         # 2. Second unnamed ACP new_session in the same assigned_dir is refused!
         with pytest.raises(RequestError) as dup_err:
             await bridge_agent.new_session(cwd=str(assigned_dir))
+        assert isinstance(dup_err.value.data, dict)
         assert dup_err.value.data["code"] == "placement_assigned"
 
         # 3. Unnamed ACP new_session targeting a worktree-capable anchor root requires break-glass!
         with pytest.raises(RequestError) as anc_err:
             await bridge_agent.new_session(cwd=str(anchor_dir))
+        assert isinstance(anc_err.value.data, dict)
         assert anc_err.value.data["code"] == "anchor_direct_requires_break_glass"
 
     asyncio.run(exercise())

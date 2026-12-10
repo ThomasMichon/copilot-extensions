@@ -61,8 +61,10 @@ def restore_placement_ownership_for_resume(
 
     ts = time.time() if now is None else now
     target = session.target
+    prior_val = getattr(getattr(session, "status", None), "value", None)
     if getattr(target, "type", None) != "local":
-        manager.db.update_session_status(session.session_id, "starting", ts)
+        if prior_val != "idle":
+            manager.db.update_session_status(session.session_id, "starting", ts)
         return
 
     row = manager.db.get_session(session.session_id)
@@ -148,10 +150,11 @@ def restore_placement_ownership_for_resume(
                         worktree_id=worktree_id,
                         existing_session_id=holder["session_id"],
                     )
-        conn.execute(
-            "UPDATE sessions SET status='starting', pid=NULL, updated_at=? WHERE id=?",
-            (ts, session.session_id),
-        )
+        if prior_val != "idle":
+            conn.execute(
+                "UPDATE sessions SET status='starting', pid=NULL, updated_at=? WHERE id=?",
+                (ts, session.session_id),
+            )
         if not allow_additional:
             if worktree_id:
                 conn.execute(
@@ -184,6 +187,14 @@ class _ResumePlacementGuard:
             from .session_state import publish
             from .session_status import SessionStatus
 
+            if self._prior_status == SessionStatus.IDLE and self._session.status == SessionStatus.IDLE:
+                try:
+                    self._manager.db.update_session_status(
+                        self._session.session_id, SessionStatus.IDLE.value, time.time(),
+                    )
+                except Exception:
+                    pass
+                return False
             if self._session.status not in (SessionStatus.IDLE, SessionStatus.RUNNING):
                 try:
                     self._manager.db.release_worktree_ownership(session_id=self._session.session_id)

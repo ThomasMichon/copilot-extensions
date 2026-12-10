@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from .agent_registry import _normalize_repo_basename
 from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
 from .placement_resume import (
-    prepare_live_session_canonical_cwds,
+    prepare_live_session_canonical_cwds as prepare_live_session_canonical_cwds,
     restore_placement_ownership_for_resume as restore_placement_ownership_for_resume,
     resume_placement_guard as resume_placement_guard,
 )

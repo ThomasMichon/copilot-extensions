@@ -440,6 +440,7 @@ class _SessionResumeMixin:
                 })
 
             publish(session, status=SessionStatus.STARTING)
+            self._db.update_session_status(session_id, SessionStatus.STARTING.value, time.time())
 
             def on_acp_event(event_type: str, data: dict[str, Any]) -> None:
                 self._route_acp_event(session, event_type, data)
