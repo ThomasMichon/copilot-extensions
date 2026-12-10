@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import copy
+import threading
 import time
+from typing import TYPE_CHECKING, Any
 
 from .watch_contract import ALL_TRANSITIONS, Baseline
 from .watch_notification import (
-    ACKNOWLEDGED_NOTIFICATIONS, positive_seconds, validate_notify, validate_pending,
+    ACKNOWLEDGED_NOTIFICATIONS, LEGACY_CALLBACK_CWD, positive_seconds, validate_notify,
+    validate_pending,
 )
+from .watch_storage import VersionedSubscriptions
+
+if TYPE_CHECKING:
+    from .watch_registry import Subscriber, WatchKey
 
 
 class RegistryState:
-    def snapshot_state(self) -> list[dict]:
+    _lock: threading.Lock
+    _subscribers: dict[WatchKey, dict[str, Subscriber]]
+
+    def snapshot_state(self) -> list[dict[str, Any]]:
         with self._lock:
             now = time.monotonic()
             out = []
@@ -37,6 +47,8 @@ class RegistryState:
                             registration_id=sub.registration_id, pending=sub.pending,
                             deadline_at=sub.deadline_at,
                         )
+                    elif sub.callback_context:
+                        entry["notification_protocol"] = LEGACY_CALLBACK_CWD
                     if sub.delivery_mode == "pull":
                         entry["delivery_mode"] = "pull"
                         if not key.worktrees_command:
@@ -68,20 +80,43 @@ class RegistryState:
                     out.append(entry)
             return copy.deepcopy(out)
 
-    def restore_state(self, entries: list[dict], *, strict: bool = False) -> int:
+    def restore_state(
+        self, entries: list[dict[str, Any]], *, strict: bool = False,
+        allow_callback_cwd: bool = False,
+    ) -> int:
         from .watch_registry import Subscriber, WatchKey
+
+        storage_ids: tuple[str, ...] | None = None
+        allow_cwd = allow_callback_cwd
+        if isinstance(entries, VersionedSubscriptions):
+            storage_ids = entries.storage_ids
+            allow_cwd = allow_cwd or entries.allow_callback_cwd
+        seen_storage_ids: set[str] = set()
+        if storage_ids is not None:
+            for sid in storage_ids:
+                if not isinstance(sid, str) or not sid.strip() or "\0" in sid:
+                    raise ValueError("invalid persisted watch subscription storage identity")
+                if sid in seen_storage_ids:
+                    raise ValueError("duplicate persisted watch subscription storage identity")
+                seen_storage_ids.add(sid)
 
         restored = 0
         identities = set()
         with self._lock:
-            for entry in entries:
+            for idx, entry in enumerate(entries):
                 durable_collision = False
+                protocol = entry.get("notification_protocol") if isinstance(entry, dict) else None
+                legacy_cwd = protocol == LEGACY_CALLBACK_CWD
+                has_ack_fields = isinstance(entry, dict) and any(
+                    field in entry for field in (
+                        "pending", "registration_id", "deadline_at", "continuous", "queued",
+                        "native_baseline", "worktrees_command", "delivery_mode", "pull_baseline",
+                    )
+                )
                 opted_in = isinstance(entry, dict) and (
-                    "notification_protocol" in entry or "pending" in entry
-                    or "registration_id" in entry or "deadline_at" in entry
-                    or "continuous" in entry or "queued" in entry
-                    or "native_baseline" in entry or "worktrees_command" in entry
-                    or "delivery_mode" in entry or "pull_baseline" in entry
+                    protocol == ACKNOWLEDGED_NOTIFICATIONS
+                    or has_ack_fields
+                    or ("notification_protocol" in entry and not legacy_cwd)
                 )
                 try:
                     if not isinstance(entry, dict):
@@ -98,7 +133,12 @@ class RegistryState:
                         or not isinstance(entry.get("notify", {}), dict)
                     ):
                         raise ValueError("invalid registration")
-                    if opted_in and entry.get("notification_protocol") != ACKNOWLEDGED_NOTIFICATIONS:
+                    if legacy_cwd:
+                        if not allow_cwd:
+                            raise ValueError("legacy callback cwd requires isolated v2 state")
+                        if has_ack_fields:
+                            raise ValueError("legacy callback cwd cannot carry acknowledged state")
+                    if opted_in and protocol != ACKNOWLEDGED_NOTIFICATIONS:
                         raise ValueError("unsupported notification protocol")
                     if opted_in and any(
                         not isinstance(entry.get(field), str) or not entry[field].strip()
@@ -120,7 +160,7 @@ class RegistryState:
                         worktrees_command=command,
                     )
                     baseline = entry.get("baseline")
-                    if (opted_in or strict) and baseline is not None:
+                    if (opted_in or strict or legacy_cwd) and baseline is not None:
                         if (
                             not isinstance(baseline, dict)
                             or set(baseline) != {
@@ -138,7 +178,10 @@ class RegistryState:
                         notify=dict(entry.get("notify") or {}),
                         baseline=Baseline(**baseline) if baseline is not None else None,
                         acknowledged=opted_in,
+                        callback_context=legacy_cwd,
                     )
+                    if storage_ids is not None:
+                        sub.storage_id = storage_ids[idx]
                     mode = entry.get("delivery_mode", "callback")
                     if mode not in ("callback", "pull") or (
                         mode == "pull" and (not opted_in or sub.notify)
@@ -149,6 +192,7 @@ class RegistryState:
                         head = entry["baseline_head_sha"]
                         if (
                             command or mode == "pull" or sub.baseline is None
+                            or baseline is None
                             or head is not None and not isinstance(head, str)
                         ):
                             raise ValueError("invalid persisted baseline head")
@@ -168,6 +212,7 @@ class RegistryState:
                     if extended is not None:
                         if (
                             sub.baseline is None
+                            or baseline is None
                             or not isinstance(extended, dict)
                             or set(extended) != {"head_sha", "fingerprints"}
                             or extended["head_sha"] is not None
@@ -194,8 +239,15 @@ class RegistryState:
                             raise ValueError("invalid terminal observation")
                         sub.terminal_observed = entry["terminal_observed"]
                         sub.queued = copy.deepcopy(entry.get("queued"))
-                    if strict and mode == "callback":
-                        sub.notify = validate_notify(sub.notify, opted_in)
+                    if legacy_cwd:
+                        sub.notify = validate_notify(
+                            sub.notify, False, callback_cwd=True, require_existing_cwd=False,
+                        )
+                        sub.callback_context = True
+                    elif strict and mode == "callback" and not opted_in:
+                        sub.notify = validate_notify(sub.notify, False, callback_cwd=False)
+                    elif not opted_in and isinstance(sub.notify, dict) and "cwd" in sub.notify:
+                        raise ValueError("notify cwd requires explicit callback context protocol")
                     if opted_in:
                         if "deadline_at" not in entry:
                             raise ValueError("missing acknowledged deadline")
@@ -211,7 +263,14 @@ class RegistryState:
                             raise ValueError("duplicate registration identity")
                         identities.add(sub.registration_id)
                         if mode == "callback":
-                            sub.notify = validate_notify(sub.notify, True)
+                            has_cwd = isinstance(sub.notify, dict) and "cwd" in sub.notify
+                            if has_cwd and not allow_cwd:
+                                raise ValueError("notify cwd requires isolated v2 state")
+                            sub.notify = validate_notify(
+                                sub.notify, True, callback_cwd=allow_cwd,
+                                require_existing_cwd=False,
+                            )
+                            sub.callback_context = has_cwd
                         sub.pending = copy.deepcopy(entry.get("pending"))
                         if sub.pending is not None:
                             validate_pending(sub.pending, key, sub)
@@ -236,14 +295,14 @@ class RegistryState:
                         sub.deadline_at = positive_seconds(entry["deadline_at"])
                         remaining = max(0.0, sub.deadline_at - time.time())
                     if remaining is not None:
-                        if (opted_in or strict) and remaining != 0:
+                        if (opted_in or strict or legacy_cwd) and remaining != 0:
                             positive_seconds(remaining)
-                        elif (opted_in or strict) and (type(remaining) not in (int, float)):
+                        elif (opted_in or strict or legacy_cwd) and (type(remaining) not in (int, float)):
                             raise ValueError("invalid timeout")
                         sub.deadline = time.monotonic() + float(remaining)
                     bucket = self._subscribers.setdefault(key, {})
                     if sub.subscriber_id in bucket and (
-                        opted_in or strict or bucket[sub.subscriber_id].acknowledged
+                        opted_in or strict or legacy_cwd or bucket[sub.subscriber_id].acknowledged
                     ):
                         durable_collision = True
                         raise ValueError("duplicate registration")
@@ -252,6 +311,6 @@ class RegistryState:
                 except (KeyError, TypeError, ValueError, OverflowError):
                     if strict:
                         raise ValueError("invalid persisted watch subscription") from None
-                    if opted_in or durable_collision:
+                    if opted_in or legacy_cwd or durable_collision:
                         raise ValueError("invalid persisted acknowledged subscription") from None
             return restored

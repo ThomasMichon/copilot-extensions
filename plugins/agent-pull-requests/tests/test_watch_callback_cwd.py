@@ -1,0 +1,561 @@
+"""Provider-side subscriber_cwd/v1 callback context and stateByVersion[2] map tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_pull_requests import (
+    watch_private,
+    watch_storage,
+    watch_transition_active,
+    watch_transition_import,
+    watch_windows_sealing,
+)
+from agent_pull_requests.watch_contract import MERGED, PRSnapshot
+from agent_pull_requests.watch_daemon import WatchDaemon
+from agent_pull_requests.watch_notification import (
+    ACKNOWLEDGED_NOTIFICATIONS,
+    LEGACY_CALLBACK_CWD,
+    SUBSCRIBER_CWD,
+)
+from agent_pull_requests.watch_private import write_private
+from agent_pull_requests.watch_registry import WatchRegistry
+from agent_pull_requests.watch_storage import VersionedSubscriptions, watch_state_paths
+from agent_pull_requests.watch_writer import WatchWriter
+
+pytestmark = pytest.mark.contract("agent_pull_requests.watch.callback_context")
+Document = dict[str, Any]
+
+
+def _patch_windows_primitives(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(watch_transition_import, "_require_windows_import", lambda: None)
+    monkeypatch.setattr(watch_transition_active, "_require_windows_active", lambda: None)
+    monkeypatch.setattr(watch_transition_import, "_windows_private", lambda *_a, **_k: None)
+    monkeypatch.setattr(watch_transition_active, "_windows_private", lambda *_a, **_k: None)
+    monkeypatch.setattr(watch_windows_sealing, "_windows_private", lambda *_a, **_k: None)
+    monkeypatch.setattr(watch_private, "_windows_private", lambda *_a, **_k: None)
+
+
+def _commit_active_root(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, legacy_doc: object = None,
+) -> None:
+    paths = watch_state_paths(root)
+    if legacy_doc is not None:
+        paths.legacy_subscriptions.write_bytes((json.dumps(legacy_doc) + "\n").encode("utf-8"))
+    paths.historical_lock.mkdir(mode=0o700)
+    paths.retained_lock.write_bytes(b"original-lease")
+    os.link(paths.retained_lock, paths.preparation_pin)
+    orig_stat = paths.retained_lock.lstat()
+    bar_stat = paths.historical_lock.lstat()
+    binding: Document = {"kind": "legacy", "stateRoot": str(root)}
+    v1_sealed: Document = {
+        "schema": "agent-pull-requests.watch-state-transition",
+        "version": 1,
+        "phase": "sealed-legacy",
+        "binding": binding,
+        "lease": {"device": orig_stat.st_dev, "inode": orig_stat.st_ino},
+        "seal": {
+            "backend": "windows-move-no-replace",
+            "barrier": {"device": bar_stat.st_dev, "inode": bar_stat.st_ino},
+            "boot": None,
+        },
+    }
+    write_private(
+        paths.journal,
+        {**v1_sealed, "version": 2, "origin": v1_sealed, "controller": binding},
+        create_parent=False,
+    )
+    _patch_windows_primitives(monkeypatch)
+    importer = WatchWriter(
+        root=root, authorize=lambda _: None,
+        fetch=lambda *_: PRSnapshot(pr_state="open"),
+    )
+    try:
+        importer.import_sealed_state_transition(timeout=3)
+    finally:
+        importer.close(timeout=3)
+
+
+def _active_writer(
+    root: Path, *, fetch: Any = None, notify: Any = None, poll_interval: float = 0.05,
+) -> WatchWriter:
+    kwargs: dict[str, Any] = {
+        "root": root,
+        "authorize": lambda _: None,
+        "fetch": fetch or (lambda *_: PRSnapshot(pr_state="open")),
+        "poll_interval": poll_interval,
+    }
+    if notify is not None:
+        kwargs["notify"] = notify
+    return WatchWriter(**kwargs)
+
+
+def _wait_until(predicate: Any, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for expected watch condition")
+
+
+def test_legacy_owner_gates_off_subscriber_cwd_capability_and_refuses_cwd_registrations(
+    tmp_path: Path,
+) -> None:
+    sub_dir = tmp_path / "caller-dir"
+    sub_dir.mkdir()
+    with pytest.raises(ValueError, match="isolated v2 storage"):
+        WatchDaemon(
+            fetch=lambda *_: PRSnapshot(pr_state="open"),
+            state_root=tmp_path,
+            persist=True,
+            supports_callback_cwd=True,
+        )
+
+    owner = _active_writer(tmp_path)
+    try:
+        owner.adopt(timeout=3)
+        owner.activate(timeout=3)
+        health = owner.compute("health", {})
+        assert SUBSCRIBER_CWD not in health["capabilities"]
+        for payload in (
+            {
+                "repo": "owner/repo",
+                "number": 1,
+                "subscriber_id": "s1",
+                "until": [MERGED],
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                "notify": {"argv": [sys.executable, "-c", "pass"], "cwd": str(sub_dir)},
+            },
+            {
+                "repo": "owner/repo",
+                "number": 1,
+                "subscriber_id": "s2",
+                "until": [MERGED],
+                "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+                "notify": {"argv": [sys.executable, "-c", "pass"], "cwd": str(sub_dir)},
+            },
+            {
+                "repo": "owner/repo",
+                "number": 1,
+                "subscriber_id": "s3",
+                "until": [MERGED],
+                "notify": {"argv": [sys.executable, "-c", "pass"], "cwd": str(sub_dir)},
+            },
+        ):
+            reply = owner.compute("register", payload)
+            assert "error" in reply and not reply.get("registered")
+        assert owner.compute("status", {})["subscribers"] == {}
+        assert not watch_state_paths(tmp_path).legacy_subscriptions.exists()
+    finally:
+        owner.close(timeout=3)
+
+
+def test_active_isolated_owner_advertises_and_validates_both_cwd_wire_protocols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "state"
+    root.mkdir()
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+    dir_a = tmp_path / "caller-a"
+    dir_b = tmp_path / "caller-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    not_a_dir = tmp_path / "plain-file.txt"
+    not_a_dir.write_text("hi", encoding="utf-8")
+
+    owner = _active_writer(root)
+    try:
+        assert SUBSCRIBER_CWD not in owner.compute("health", {})["capabilities"]
+        owner.adopt_active_state_transition(timeout=3)
+        assert SUBSCRIBER_CWD in owner.compute("health", {})["capabilities"]
+        owner.activate(timeout=3)
+
+        # Invalid cwd combinations refuse before mutation or persistence.
+        for bad in (
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-no-proto",
+                "notify": {"argv": [sys.executable], "cwd": str(dir_a)},
+            },
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-legacy-no-cwd",
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                "notify": {"argv": [sys.executable]},
+            },
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-legacy-timeout",
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                "notify": {"argv": [sys.executable], "cwd": str(dir_a), "timeout": 5},
+            },
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-relative",
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                "notify": {"argv": [sys.executable], "cwd": "relative/path"},
+            },
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-missing-dir",
+                "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+                "notify": {"argv": [sys.executable], "cwd": str(tmp_path / "does-not-exist")},
+            },
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-file-path",
+                "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+                "notify": {"argv": [sys.executable], "cwd": str(not_a_dir)},
+            },
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-nul",
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                "notify": {"argv": [sys.executable], "cwd": f"{dir_a}\0x"},
+            },
+            {
+                "repo": "owner/repo", "number": 1, "subscriber_id": "bad-proto",
+                "notification_protocol": "unknown_protocol/v9",
+                "notify": {"argv": [sys.executable], "cwd": str(dir_a)},
+            },
+        ):
+            reply = owner.compute("register", bad)
+            assert "error" in reply and not reply.get("registered")
+        assert owner.compute("status", {})["subscribers"] == {}
+
+        # Legacy one-attempt cwd echoes legacy protocol + subscriber_cwd/v1, no registration_id.
+        leg = owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 10,
+            "subscriber_id": "shared-label",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(dir_a)},
+        })
+        assert leg == {
+            "registered": True,
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "callback_context_protocol": SUBSCRIBER_CWD,
+            "callback_cwd": str(dir_a),
+        }
+        assert "registration_id" not in leg
+
+        # Acknowledged cwd echoes registration_id + acknowledged protocol + subscriber_cwd/v1.
+        ack = owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 20,
+            "subscriber_id": "shared-label",
+            "until": [MERGED],
+            "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(dir_b), "timeout": 15},
+        })
+        assert ack["registered"] is True
+        assert ack["notification_protocol"] == ACKNOWLEDGED_NOTIFICATIONS
+        assert ack["callback_context_protocol"] == SUBSCRIBER_CWD
+        assert ack["callback_cwd"] == str(dir_b)
+        assert isinstance(ack["registration_id"], str) and ack["registration_id"]
+    finally:
+        owner.close(timeout=3)
+
+
+def test_v2_subscription_map_preserves_storage_ids_partitions_and_never_downgrades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "state"
+    root.mkdir()
+    paths = watch_state_paths(root)
+    initial_v1: Document = {
+        "schema": "agent-pull-requests.watch-subscriptions",
+        "version": 2,
+        "activeStateVersion": 1,
+        "engineGeneration": 1,
+        "envelopeExtension": {"retained": True},
+        "stateByVersion": {
+            "1": {
+                "subscriptions": [{
+                    "repo": "owner/repo",
+                    "number": 1,
+                    "subscriber_id": "preexisting-v1",
+                    "until": [MERGED],
+                    "notify": {},
+                    "baseline": {
+                        "merged": False,
+                        "closed": False,
+                        "review_decision": None,
+                        "mergeable": None,
+                        "checks_state": None,
+                    },
+                    "remaining_timeout": None,
+                }],
+                "v1Extension": "keep",
+            },
+            "3": {"futureOpaque": {"keep": 1}},
+        },
+    }
+    _commit_active_root(root, monkeypatch, legacy_doc=initial_v1)
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    first = _active_writer(root, poll_interval=30.0)
+    try:
+        first.adopt_active_state_transition(timeout=3)
+        first.activate(timeout=3)
+        # Same caller-facing subscriber_id on two different PRs must get distinct storage keys.
+        assert first.compute("register", {
+            "repo": "owner/repo", "number": 11, "subscriber_id": "same-label",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "run.py"], "cwd": str(dir_a)},
+        })["registered"] is True
+        assert first.compute("register", {
+            "repo": "owner/repo", "number": 12, "subscriber_id": "same-label",
+            "until": [MERGED],
+            "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+            "notify": {"argv": [sys.executable, "run.py"], "cwd": str(dir_b)},
+        })["registered"] is True
+
+        disk_v2 = json.loads(paths.isolated_subscriptions.read_bytes())
+        assert disk_v2["activeStateVersion"] == 2
+        assert disk_v2["envelopeExtension"] == {"retained": True}
+        assert disk_v2["stateByVersion"]["1"] == initial_v1["stateByVersion"]["1"]
+        assert disk_v2["stateByVersion"]["3"] == {"futureOpaque": {"keep": 1}}
+        sub_map = disk_v2["stateByVersion"]["2"]["subscriptions"]
+        assert isinstance(sub_map, dict) and len(sub_map) == 3
+        keys_before_restart = {
+            (entry["number"], entry["subscriber_id"]): sid for sid, entry in sub_map.items()
+        }
+        assert len(set(keys_before_restart.values())) == 3
+        # Legacy-cwd entry must not have ACK registration_id or pending fields.
+        legacy_entry = sub_map[keys_before_restart[(11, "same-label")]]
+        assert legacy_entry["notification_protocol"] == LEGACY_CALLBACK_CWD
+        assert legacy_entry["notify"]["cwd"] == str(dir_a)
+        assert "registration_id" not in legacy_entry and "pending" not in legacy_entry
+
+        # Older v1-only storage parser must refuse activeStateVersion == 2.
+        with pytest.raises(ValueError, match="active state version"):
+            watch_storage._subscription_entries(disk_v2)
+    finally:
+        first.close(timeout=3)
+
+    # Cold restart preserves exact storage_id keys and all three subscriptions.
+    second = _active_writer(root)
+    try:
+        second.adopt_active_state_transition(timeout=3)
+        second.activate(timeout=3)
+        assert second.compute("status", {})["subscribers"] == {
+            "owner/repo#1": ["preexisting-v1"],
+            "owner/repo#11": ["same-label"],
+            "owner/repo#12": ["same-label"],
+        }
+        # Remove one subscription and confirm surviving storage keys are unchanged.
+        assert second.compute("unregister", {
+            "repo": "owner/repo", "number": 1, "subscriber_id": "preexisting-v1",
+        })["unregistered"] is True
+        after_unreg = json.loads(paths.isolated_subscriptions.read_bytes())
+        surviving = after_unreg["stateByVersion"]["2"]["subscriptions"]
+        assert surviving[keys_before_restart[(11, "same-label")]]["notify"]["cwd"] == str(dir_a)
+        assert surviving[keys_before_restart[(12, "same-label")]]["notify"]["cwd"] == str(dir_b)
+
+        # Removing the last context-bearing subscriptions must NOT downgrade activeStateVersion.
+        assert second.compute("unregister", {
+            "repo": "owner/repo", "number": 11, "subscriber_id": "same-label",
+        })["unregistered"] is True
+        assert second.compute("unregister", {
+            "repo": "owner/repo", "number": 12, "subscriber_id": "same-label",
+        })["unregistered"] is True
+        after_empty = json.loads(paths.isolated_subscriptions.read_bytes())
+        assert after_empty["activeStateVersion"] == 2
+        assert after_empty["stateByVersion"]["2"]["subscriptions"] == {}
+        assert after_empty["stateByVersion"]["1"] == initial_v1["stateByVersion"]["1"]
+        assert after_empty["stateByVersion"]["3"] == {"futureOpaque": {"keep": 1}}
+    finally:
+        second.close(timeout=3)
+
+
+def test_real_relative_callbacks_run_in_each_subscriber_cwd_without_changing_daemon_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "state"
+    dir_a = tmp_path / "workspace-a"
+    dir_b = tmp_path / "workspace-b"
+    daemon_dir = tmp_path / "daemon-home"
+    for d in (root, dir_a, dir_b, daemon_dir):
+        d.mkdir()
+
+    callback_source = (
+        "import json, os, pathlib, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "pathlib.Path('result.json').write_text("
+        "json.dumps({'cwd': os.getcwd(), 'payload': payload}), encoding='utf-8')\n"
+    )
+    (dir_a / "rel_hook.py").write_text(callback_source, encoding="utf-8")
+    (dir_b / "rel_hook.py").write_text(callback_source, encoding="utf-8")
+
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+    monkeypatch.chdir(daemon_dir)
+    initial_daemon_cwd = os.getcwd()
+
+    snapshots: dict[int, PRSnapshot] = {
+        1: PRSnapshot(pr_state="open", merged=False, head_sha="a" * 40),
+        2: PRSnapshot(pr_state="open", merged=False, head_sha="b" * 40),
+    }
+
+    owner = _active_writer(root, fetch=lambda _repo, number: snapshots[number], poll_interval=0.02)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.activate(timeout=3)
+        # Subscriber A uses legacy_callback_cwd/v1 with relative script path.
+        assert owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 1,
+            "subscriber_id": "sub-a",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "rel_hook.py"], "cwd": str(dir_a)},
+        })["registered"] is True
+        # Subscriber B uses acknowledged_notifications/v1 with relative script path.
+        assert owner.compute("register", {
+            "repo": "owner/repo",
+            "number": 2,
+            "subscriber_id": "sub-b",
+            "until": [MERGED],
+            "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+            "notify": {"argv": [sys.executable, "rel_hook.py"], "cwd": str(dir_b)},
+        })["registered"] is True
+
+        # Trigger both transitions.
+        snapshots[1] = PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40)
+        snapshots[2] = PRSnapshot(pr_state="closed", merged=True, head_sha="b" * 40)
+
+        out_a = dir_a / "result.json"
+        out_b = dir_b / "result.json"
+        _wait_until(lambda: out_a.is_file() and out_b.is_file(), timeout=8.0)
+
+        rec_a = json.loads(out_a.read_text(encoding="utf-8"))
+        rec_b = json.loads(out_b.read_text(encoding="utf-8"))
+        assert Path(rec_a["cwd"]).resolve() == dir_a.resolve()
+        assert Path(rec_b["cwd"]).resolve() == dir_b.resolve()
+        # Cwd must never leak into the immutable event payload.
+        assert "cwd" not in rec_a["payload"] and "callback_cwd" not in rec_a["payload"]
+        assert "cwd" not in rec_b["payload"] and "callback_cwd" not in rec_b["payload"]
+        assert rec_a["payload"]["subscriber_id"] == "sub-a"
+        assert rec_b["payload"]["subscriber_id"] == "sub-b"
+        assert os.getcwd() == initial_daemon_cwd
+    finally:
+        owner.close(timeout=3)
+
+
+def test_missing_cwd_at_execution_refuses_launch_without_creating_dir_or_falling_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "state"
+    vanished_legacy = tmp_path / "vanished-legacy"
+    vanished_ack = tmp_path / "vanished-ack"
+    for d in (root, vanished_legacy, vanished_ack):
+        d.mkdir()
+    _commit_active_root(root, monkeypatch, legacy_doc=[])
+
+    # Place a trap script in daemon cwd to prove no fallback occurs.
+    trap_dir = tmp_path / "daemon-cwd"
+    trap_dir.mkdir()
+    trap_marker = trap_dir / "fallback-ran.txt"
+    (trap_dir / "hook.py").write_text(
+        f"import pathlib; pathlib.Path({str(trap_marker)!r}).write_text('bad')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(trap_dir)
+
+    snapshots: dict[int, PRSnapshot] = {
+        1: PRSnapshot(pr_state="open", merged=False, head_sha="a" * 40),
+        2: PRSnapshot(pr_state="open", merged=False, head_sha="b" * 40),
+    }
+
+    owner = _active_writer(root, fetch=lambda _repo, number: snapshots[number], poll_interval=0.02)
+    try:
+        owner.adopt_active_state_transition(timeout=3)
+        owner.activate(timeout=3)
+        assert owner.compute("register", {
+            "repo": "owner/repo", "number": 1, "subscriber_id": "leg-missing",
+            "until": [MERGED],
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(vanished_legacy)},
+        })["registered"] is True
+        assert owner.compute("register", {
+            "repo": "owner/repo", "number": 2, "subscriber_id": "ack-missing",
+            "until": [MERGED],
+            "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+            "notify": {"argv": [sys.executable, "hook.py"], "cwd": str(vanished_ack)},
+        })["registered"] is True
+    finally:
+        owner.close(timeout=3)
+
+    # Delete both directories before restart; cold restore must still succeed.
+    vanished_legacy.rmdir()
+    vanished_ack.rmdir()
+
+    restarted = _active_writer(
+        root, fetch=lambda _repo, number: snapshots[number], poll_interval=0.02,
+    )
+    try:
+        restarted.adopt_active_state_transition(timeout=3)
+        restarted.activate(timeout=3)
+        snapshots[1] = PRSnapshot(pr_state="closed", merged=True, head_sha="a" * 40)
+        snapshots[2] = PRSnapshot(pr_state="closed", merged=True, head_sha="b" * 40)
+
+        def both_recorded() -> bool:
+            st = restarted.compute("status", {})
+            leg_outcomes = st["legacy_callback_history"]["outcomes"]
+            pending = st["pending_deliveries"]
+            return (
+                len(leg_outcomes) == 1
+                and len(pending) == 1
+                and pending[0]["attempts"] >= 1
+            )
+
+        _wait_until(both_recorded, timeout=8.0)
+        status = restarted.compute("status", {})
+        leg_out = status["legacy_callback_history"]["outcomes"][0]
+        assert leg_out["outcome"] == "unknown"
+        assert leg_out["error"] == "callback_error"
+        assert str(vanished_legacy) not in json.dumps(status)
+        assert str(vanished_ack) not in json.dumps(status)
+
+        ack_pending = status["pending_deliveries"][0]
+        assert ack_pending["last_error"] == "callback_error"
+        assert ack_pending["attempts"] >= 1
+        assert not vanished_legacy.exists()
+        assert not vanished_ack.exists()
+        assert not trap_marker.exists()
+    finally:
+        restarted.close(timeout=3)
+
+
+@pytest.mark.parametrize("kind", ["legacy-with-reg-id", "relative-cwd", "legacy-with-timeout"])
+def test_v2_restore_refuses_malformed_or_contradictory_cwd_entries_strictly(
+    tmp_path: Path, kind: str,
+) -> None:
+    entry: dict[str, Any] = {
+        "repo": "owner/repo",
+        "number": 1,
+        "subscriber_id": "s1",
+        "until": [MERGED],
+        "notification_protocol": LEGACY_CALLBACK_CWD,
+        "notify": {"argv": [sys.executable], "cwd": str(tmp_path)},
+    }
+    if kind == "legacy-with-reg-id":
+        entry["registration_id"] = "should-not-exist"
+    elif kind == "relative-cwd":
+        entry["notify"]["cwd"] = "relative/path"
+    elif kind == "legacy-with-timeout":
+        entry["notify"]["timeout"] = 5
+
+    registry = WatchRegistry()
+    with pytest.raises(ValueError):
+        registry.restore_state(
+            VersionedSubscriptions([entry], storage_ids=("sid-1",), allow_callback_cwd=True),
+            strict=True,
+        )
+    assert registry.status() == {}

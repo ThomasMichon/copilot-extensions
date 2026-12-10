@@ -12,8 +12,14 @@ restart refusal and per-version overwrite isolation under that reviewed
 contract. The receiver-only expansion landed in #13320; physical historical
 isolation and recoverable migration design is reviewed in #13493. Its
 effect-free marker/path observation and legacy-absence receiver landed in
-#13508; guarded migration/recovery and qualification remain open. The preserved
-provider prototype is not delivered and map writes are not enabled.
+#13508; guarded final-source import (#15979) and active isolated-authority
+adoption (#15992) are merged. Provider-side `subscriber_cwd/v1` capability
+advertisement, `legacy_callback_cwd/v1` and `acknowledged_notifications/v1`
+callback-cwd validation/execution, and `stateByVersion["2"]` subscription-ID
+map persistence are implemented on active isolated authority (gated off for
+ordinary legacy `watch-subscriptions.json` writers); CLI `--notify-context`
+migration, native Windows/POSIX-boot qualification, and ordinary startup
+integration remain open.
 **Scope:** P5947-3/4, V5947-3/4 and G5947-3/4. This does not complete those
 items, expiry acceptance, M1, or the parent effort.
 **Vision reconciliation:** Closes the existing

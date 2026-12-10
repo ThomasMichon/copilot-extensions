@@ -23,6 +23,7 @@ from zdd.cutover_lock import CutoverLock
 from zdd.routing_persistence import PublicationCommitUncertain
 
 from .watch_installation import WatchInstallation
+from .watch_notification import LEGACY_CALLBACK_CWD
 from .watch_private import (
     _windows_private as _windows_private,
 )
@@ -40,6 +41,8 @@ from .watch_sealing import _record_identity
 from .watch_storage import (
     _ATOMIC_REPLACE_LOCK,
     _REPARSE_POINT,
+    _SUBSCRIPTIONS_SCHEMA,
+    WATCH_ENGINE_GENERATION,
     StateCommitUncertain,
     StateWriteRefused,
     VersionedSubscriptions,
@@ -127,9 +130,15 @@ def _inspect_active_isolated_dir(
     return raw
 
 
+def _entry_uses_callback_cwd(entry: dict[str, Any]) -> bool:
+    return entry.get("notification_protocol") == LEGACY_CALLBACK_CWD or (
+        isinstance(entry.get("notify"), dict) and "cwd" in entry["notify"]
+    )
+
+
 def _parse_isolated_envelope(
     isolated_raw: bytes, *, min_engine_generation: int,
-) -> tuple[Document, list[dict[str, Any]]]:
+) -> tuple[Document, VersionedSubscriptions]:
     try:
         data = json.loads(
             isolated_raw.decode("utf-8"),
@@ -142,13 +151,54 @@ def _parse_isolated_envelope(
     if not isinstance(data, dict):
         raise PermissionError("watch isolated subscriptions must be a versioned envelope")
     try:
-        selected = _subscription_entries(data)
-        if data["engineGeneration"] < min_engine_generation:
+        if data.get("schema") != _SUBSCRIPTIONS_SCHEMA:
+            raise ValueError("unsupported persisted watch subscriptions schema")
+        if type(data.get("version")) is not int or data["version"] != 2:
+            raise ValueError("unsupported persisted watch subscriptions contract version")
+        if not {"activeStateVersion", "engineGeneration", "stateByVersion"} <= data.keys():
+            raise ValueError("unsupported persisted watch subscriptions contract version")
+        generation = data["engineGeneration"]
+        if type(generation) is not int or generation <= 0:
+            raise ValueError("invalid persisted watch subscriptions engine generation")
+        if generation > WATCH_ENGINE_GENERATION:
+            raise ValueError("persisted watch subscriptions require a newer engine generation")
+        if generation < min_engine_generation:
             raise ValueError("watch isolated subscriptions lowered engine generation")
-        WatchRegistry().restore_state(selected, strict=True)
+        versions = data["stateByVersion"]
+        if not isinstance(versions, dict) or any(
+            not key.isascii() or not key.isdecimal() or key.startswith("0")
+            for key in versions
+        ):
+            raise ValueError("invalid persisted watch subscriptions version partitions")
+        active = data["activeStateVersion"]
+        if type(active) is not int or active not in (1, 2):
+            raise ValueError("unsupported persisted watch subscriptions active state version")
+        if active == 1:
+            selected_list = _subscription_entries(data)
+            versioned = VersionedSubscriptions(selected_list)
+        else:
+            partition = versions.get("2")
+            if not isinstance(partition, dict) or not isinstance(
+                partition.get("subscriptions"), dict,
+            ):
+                raise ValueError("invalid persisted watch subscriptions selected partition")
+            sub_map = partition["subscriptions"]
+            keys: list[str] = []
+            values: list[dict[str, Any]] = []
+            for key, value in sub_map.items():
+                if not isinstance(key, str) or not key.strip() or "\0" in key:
+                    raise ValueError("invalid persisted watch subscription storage key")
+                if not isinstance(value, dict):
+                    raise ValueError("invalid persisted watch subscription entry")
+                keys.append(key)
+                values.append(value)
+            versioned = VersionedSubscriptions(
+                values, storage_ids=tuple(keys), allow_callback_cwd=True,
+            )
+        WatchRegistry().restore_state(versioned, strict=True)
     except ValueError as error:
         raise PermissionError(str(error)) from None
-    return cast(Document, data), list(selected)
+    return cast(Document, data), versioned
 
 
 def _validate_active_root(
@@ -321,13 +371,14 @@ def read_active_subscriptions(
         except Exception:
             authority.invalidate()
             raise
-        return VersionedSubscriptions(entries)
+        return entries
 
 
 def write_active_subscriptions(
     root: Path, lease: SingleInstance, entries: list[dict[str, Any]],
     authority: ActiveAuthority, *,
     before_replace: Callable[[], None] | None = None,
+    storage_id_for_entry: Callable[[dict[str, Any]], str | None] | None = None,
 ) -> None:
     """Atomically replace only the active partition using adopted topology evidence."""
     paths = watch_state_paths(root)
@@ -348,13 +399,57 @@ def write_active_subscriptions(
 
     with _ATOMIC_REPLACE_LOCK:
         original_raw, envelope = read_checked()
-        try:
-            WatchRegistry().restore_state(entries, strict=True)
-        except ValueError as exc:
-            authority.invalidate()
-            raise StateWriteRefused(str(exc)) from None
-        # Mutate only the admitted partition; retain unknown versions and extensions.
-        envelope["stateByVersion"]["1"]["subscriptions"] = entries
+        needs_v2 = envelope["activeStateVersion"] == 2 or any(
+            _entry_uses_callback_cwd(entry) for entry in entries
+        )
+        if not needs_v2:
+            try:
+                WatchRegistry().restore_state(entries, strict=True, allow_callback_cwd=False)
+            except ValueError as exc:
+                authority.invalidate()
+                raise StateWriteRefused(str(exc)) from None
+            # Mutate only the admitted partition; retain unknown versions and extensions.
+            envelope["stateByVersion"]["1"]["subscriptions"] = entries
+        else:
+            if storage_id_for_entry is None:
+                authority.invalidate()
+                raise StateWriteRefused("watch v2 map persistence requires storage identities")
+            entries_map: dict[str, dict[str, Any]] = {}
+            for entry in entries:
+                storage_id = storage_id_for_entry(entry)
+                if (
+                    not isinstance(storage_id, str)
+                    or not storage_id.strip()
+                    or "\0" in storage_id
+                    or storage_id in entries_map
+                ):
+                    authority.invalidate()
+                    raise StateWriteRefused(
+                        "watch v2 map persistence requires unique storage identities",
+                    )
+                entries_map[storage_id] = entry
+            try:
+                candidate = VersionedSubscriptions(
+                    entries, storage_ids=tuple(entries_map), allow_callback_cwd=True,
+                )
+                WatchRegistry().restore_state(candidate, strict=True)
+            except ValueError as exc:
+                authority.invalidate()
+                raise StateWriteRefused(str(exc)) from None
+            v2_partition = envelope["stateByVersion"].get("2")
+            if v2_partition is None:
+                envelope["stateByVersion"]["2"] = {"subscriptions": entries_map}
+            elif isinstance(v2_partition, dict) and (
+                "subscriptions" not in v2_partition
+                or isinstance(v2_partition["subscriptions"], dict)
+            ):
+                v2_partition["subscriptions"] = entries_map
+            else:
+                authority.invalidate()
+                raise StateWriteRefused(
+                    "persisted watch subscriptions version 2 partition is incompatible",
+                )
+            envelope["activeStateVersion"] = 2
 
         def check_before_publish() -> None:
             current_raw, _ = read_checked()

@@ -8,7 +8,7 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -53,7 +53,20 @@ def watch_state_paths(root: Path | None = None) -> WatchStatePaths:
 
 
 class VersionedSubscriptions(list[dict[str, Any]]):
-    """Selected legacy entries that require complete, strict restoration."""
+    """Selected versioned entries that require complete, strict restoration."""
+
+    def __init__(
+        self,
+        entries: Iterable[dict[str, Any]] = (),
+        *,
+        storage_ids: tuple[str, ...] | None = None,
+        allow_callback_cwd: bool = False,
+    ) -> None:
+        super().__init__(entries)
+        if storage_ids is not None and len(storage_ids) != len(self):
+            raise ValueError("versioned subscription storage identities must match entries")
+        self.storage_ids = storage_ids
+        self.allow_callback_cwd = allow_callback_cwd
 
 
 class StateWriteRefused(OSError):
