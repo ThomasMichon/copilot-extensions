@@ -1,0 +1,9 @@
+{
+  "comment": "Cut warm status-monitor sweep CPU and I/O via no-copy ledger loads, single-scandir stat-validated session caches, and sweep-scoped platform memoization",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -138,119 +138,21 @@ def _normalize_path(p: str) -> str:
     return p.rstrip("/\\")
 
 
-def _read_context_pct(entry: Path) -> int | None:
-    """Read context-window utilization % from a session's ``context.json``.
-
-    The context-handoff extension writes this sidecar after each model
-    interaction (the ``session.usage_info`` event carries the exact token
-    counts, which are not present in ``events.jsonl``).  Returns the
-    rounded percentage, or None when the sidecar is absent/unreadable.
-    Never raises.
-    """
-    f = entry / "context.json"
-    try:
-        if not f.exists():
-            return None
-        data = json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    pct = data.get("utilizationPct")
-    if isinstance(pct, bool):
-        return None
-    if isinstance(pct, (int, float)):
-        return max(0, min(100, int(round(pct))))
-    return None
-
-
-def _read_substatus(entry: Path) -> tuple[str, str, bool, str | None, str] | None:
-    """Read the live agent-intent + rest pulse from a session's ``substatus.json``.
-
-    The agent-worktrees live-pulse extension writes this sidecar from native
-    session events (root agent only) -- the ``assistant.intent`` stream is
-    ephemeral and never lands in ``events.jsonl``, so this file is the sole
-    on-disk source. Returns
-    ``(intent, updated_at_iso, idle, rest, rest_at_iso)`` or None when
-    absent/unreadable, where ``rest`` is the graded rest state
-    (``"busy"``/``"idle"``/``"awaiting-operator"``, copilot-extensions#228) or
-    None on a legacy sidecar (then derived from ``idle``). Never raises. This is
-    the derived pulse register; it is deliberately independent of the
-    agent-asserted ``follow_up`` disposition.
-    """
-    f = entry / "substatus.json"
-    try:
-        if not f.exists():
-            return None
-        data = json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    intent = data.get("intent")
-    if not isinstance(intent, str) or not intent.strip():
-        return None
-    updated_at = data.get("updatedAt")
-    updated_at = updated_at if isinstance(updated_at, str) else ""
-    idle = bool(data.get("idle"))
-    rest = data.get("rest")
-    rest = rest if isinstance(rest, str) and rest.strip() else None
-    if rest is None:
-        # Legacy sidecar (no graded rest): derive the coarse state from ``idle``.
-        rest = "idle" if idle else None
-    rest_at = data.get("restAt")
-    rest_at = rest_at if isinstance(rest_at, str) else ""
-    return intent.strip(), updated_at, idle, rest, rest_at
-
-
-# Bounded tail window (bytes) for the extension-free rest inference below. Sized
-# to comfortably contain a recent turn boundary without ever reading the whole
-# (append-only, unbounded) event log.
-_REST_TAIL_WINDOW = 65536
-
-
-def _infer_rest_from_events(entry: Path) -> str | None:
-    """Coarse, extension-free at-rest inference from a BOUNDED events.jsonl tail.
-
-    The live-pulse extension is the crisp rest source (``session.idle`` /
-    ``awaiting-operator``), but it is **non-load-bearing** (copilot-extensions#228):
-    when it is not loaded the backbone must still report a coarse rest. The
-    ephemeral rest events (``session.idle`` and the ``*.requested`` prompts) never
-    land on disk, but the **turn boundaries do** (``assistant.turn_start`` /
-    ``assistant.turn_end``), so the session's own event log yields a coarse
-    busy/idle -- and only that (``awaiting-operator`` stays extension-only).
-
-    **Bounded by design** (the no-unbounded-sweep invariant): reads only the last
-    :data:`_REST_TAIL_WINDOW` bytes via a random-access seek to the tail, never the
-    whole file, and scans raw bytes (no JSON parse). Returns ``"idle"`` when the
-    most recent turn boundary in the window is a ``turn_end`` (the turn finished ->
-    at rest), ``"busy"`` when it is a ``turn_start`` (a turn is in flight), or None
-    when the window carries no turn boundary (unknown -- never guessed, never
-    swept). Never raises.
-    """
-    events = entry / "events.jsonl"
-    try:
-        size = events.stat().st_size
-        if size <= 0:
-            return None
-        with open(events, "rb") as f:
-            f.seek(max(0, size - _REST_TAIL_WINDOW))
-            tail = f.read()
-    except OSError:
-        return None
-    last: str | None = None
-    for line in tail.split(b"\n"):
-        # Trailing hook/usage events are not turn boundaries -- only the turn
-        # markers move the coarse state, so scan for the LAST of those two.
-        if b'"assistant.turn_end"' in line:
-            last = "idle"
-        elif b'"assistant.turn_start"' in line:
-            last = "busy"
-    return last
+from .session_dir_cache import (  # noqa: E402
+    _REST_TAIL_WINDOW as _REST_TAIL_WINDOW,
+    _infer_rest_from_events,
+    _read_context_pct,
+    _read_substatus,
+)
 
 
 def _update_activity(
-    ctx: SessionContext, norm_path: str, entry: Path, updated_at: str
+    ctx: SessionContext,
+    norm_path: str,
+    entry: Path,
+    updated_at: str,
+    *,
+    listing: Any = None,
 ) -> None:
     """Track the most-recent session's activity timestamp + context %.
 
@@ -266,7 +168,12 @@ def _update_activity(
     # session still wins over a newer stale stub -- mirroring
     # ``find_latest_session_id`` (which skips stubs lacking session.db /
     # events.jsonl). Detached sessions are already skipped by every caller.
-    if (entry / "session.db").exists() or (entry / "events.jsonl").exists():
+    has_conversation = (
+        (listing.has_session_db or listing.has_events)
+        if listing is not None
+        else ((entry / "session.db").exists() or (entry / "events.jsonl").exists())
+    )
+    if has_conversation:
         sid_prev = ctx._last_sid_ts.get(norm_path, "")
         if not sid_prev or updated_at > sid_prev:
             ctx._last_sid_ts[norm_path] = updated_at
@@ -276,7 +183,10 @@ def _update_activity(
         return
     ctx._activity_ts[norm_path] = updated_at
     ctx.last_activity[norm_path] = updated_at
-    pct = _read_context_pct(entry)
+    pct = (
+        None if listing is not None and not listing.has_context
+        else _read_context_pct(entry)
+    )
     if pct is not None:
         ctx.context_pct[norm_path] = pct
     elif norm_path in ctx.context_pct:
@@ -285,7 +195,10 @@ def _update_activity(
         del ctx.context_pct[norm_path]
     # The live pulse follows the same newest-session-wins rule as context %: a
     # newer session without a sidecar clears any stale intent from an older one.
-    sub = _read_substatus(entry)
+    sub = (
+        None if listing is not None and not listing.has_substatus
+        else _read_substatus(entry)
+    )
     rest: str | None = None
     rest_at = ""
     if sub is not None:
@@ -302,7 +215,7 @@ def _update_activity(
     # sidecar without a graded rest) fall back to a COARSE busy/idle inferred from
     # a BOUNDED events.jsonl tail -- the non-load-bearing backbone. ``restAt`` is
     # only a real ISO timestamp from the sidecar; the coarse backbone carries none.
-    if rest is None:
+    if rest is None and (listing is None or listing.has_events):
         rest = _infer_rest_from_events(entry)
         rest_at = ""
     if rest is not None:
@@ -351,6 +264,9 @@ def _is_detached_session(entry: Path) -> bool:
         return (entry / _DETACHED_MARKER).exists()
     except OSError:
         return False
+
+
+_default_is_detached_session = _is_detached_session
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -528,6 +444,9 @@ def _session_entry_lock_state(
     return None, stale_pids
 
 
+_default_session_entry_lock_state = _session_entry_lock_state
+
+
 def worktree_session_lock_state(rec: tracking.WorktreeRecord, *, strict: bool = False) -> tuple[bool, list[int]]:
     """Read registered PID locks and CWDs without conversation/process sweeps.
     Only live matching-CWD Copilots count; other PIDs are stale lock residue.
@@ -595,70 +514,78 @@ def _enrich_session_dir(
     Shared helper for fast-path scanning -- reads workspace.yaml for
     summary, events.jsonl for turn count, and lock files for liveness.
     """
+    from . import reclaim, session_dir_cache, sessions_messages
+    from .push_timeout import ObservationUnavailable
+    from .session_projection import _valid_session_id
+
     entry = session_dir / session_id
-    if not entry.is_dir():
+    norm_path = _normalize_path(worktree_path)
+    try:
+        listing = session_dir_cache.scan_session_dir(entry)
+    except OSError:
+        ctx.unavailable_paths.add(norm_path)
+        return
+    if listing is None:
         return
 
     # Skip detached parent-continuation sessions (e.g. headless rem-agent /
     # subconscious runs); they reuse the parent's cwd and must not be
     # attributed to this worktree.
-    if _is_detached_session(entry):
+    detached = (
+        listing.detached
+        if _is_detached_session is _default_is_detached_session
+        else _is_detached_session(entry)
+    )
+    if detached:
         return
-    from . import reclaim
-    from .push_timeout import ObservationUnavailable
 
-    cwd_matches = reclaim._cwd_under(reclaim._session_cwd(entry), worktree_path)
-
-    norm_path = _normalize_path(worktree_path)
-
-    from . import sessions_messages
+    ws = (
+        session_dir_cache.read_workspace_metadata(
+            entry / "workspace.yaml", stat_result=listing.workspace_stat,
+        )
+        if listing.has_workspace
+        else None
+    )
 
     # Turn count and message activity share the same incremental metadata read.
-    events_file = entry / "events.jsonl"
-    if events_file.exists() or (entry / "substatus.json").exists():
-        turns, message_at = sessions_messages.read(entry)
+    if listing.has_events or listing.has_substatus:
+        turns, message_at = session_dir_cache.read_messages_cached(
+            entry,
+            sessions_messages.read,
+            events_stat=listing.events_stat,
+            substatus_stat=listing.substatus_stat,
+            sidecar_stat=listing.sidecar_stat,
+            stats_known=True,
+        )
         if turns > 0:
-            ctx.turn_count[norm_path] = (
-                ctx.turn_count.get(norm_path, 0) + turns
-            )
+            ctx.turn_count[norm_path] = ctx.turn_count.get(norm_path, 0) + turns
         latest = sessions_messages.newest(ctx.last_message_at.get(norm_path), message_at)
         if latest:
             ctx.last_message_at[norm_path] = latest
 
-    # Summary from workspace.yaml
-    ws_file = entry / "workspace.yaml"
-    if ws_file.exists():
-        try:
-            with open(ws_file, encoding="utf-8") as f:
-                ws_data = yaml.load(f, Loader=_YamlSafeLoader)
-        except Exception:
-            ws_data = None
-
-        if ws_data and isinstance(ws_data, dict):
-            updated_at = str(ws_data.get("updated_at", ""))
-            _update_activity(ctx, norm_path, entry, updated_at)
-
-            _placeholder = ("", "|-", "|", ">-", ">", "null", "Untitled")
-            display_text = ""
-            summary = ws_data.get("summary", "")
-            if isinstance(summary, str) and summary.strip() and summary not in _placeholder:
-                display_text = summary.strip()
-            if not display_text:
-                name = ws_data.get("name", "")
-                if isinstance(name, str) and name.strip() and name not in _placeholder:
-                    display_text = name.strip()
-
-            if display_text:
-                prev_ts = ctx._latest_ts.get(norm_path, "")
-                if not prev_ts or updated_at > prev_ts:
-                    ctx._latest_ts[norm_path] = updated_at
-                    if len(display_text) > 60:
-                        display_text = display_text[:57] + "..."
-                    ctx.latest_summary[norm_path] = display_text
+    # Summary and activity from workspace.yaml
+    if ws is not None and ws.has_mapping:
+        _update_activity(ctx, norm_path, entry, ws.updated_at, listing=listing)
+        if ws.display_text:
+            prev_ts = ctx._latest_ts.get(norm_path, "")
+            if not prev_ts or ws.updated_at > prev_ts:
+                ctx._latest_ts[norm_path] = ws.updated_at
+                ctx.latest_summary[norm_path] = ws.display_text
 
     # Session count
     ctx.session_count[norm_path] = ctx.session_count.get(norm_path, 0) + 1
 
+    if not listing.lock_files and _session_entry_lock_state is _default_session_entry_lock_state:
+        if not _valid_session_id(session_id):
+            ctx.unavailable_paths.add(norm_path)
+        return
+
+    cwd = (
+        (ws.cwd if ws is not None else "")
+        if reclaim._session_cwd is reclaim._read_session_cwd
+        else reclaim._session_cwd(entry)
+    )
+    cwd_matches = reclaim._cwd_under(cwd, worktree_path)
     try:
         pid, stale = _session_entry_lock_state(session_dir, session_id, worktree_path, strict_cwd=True)
     except ObservationUnavailable:
