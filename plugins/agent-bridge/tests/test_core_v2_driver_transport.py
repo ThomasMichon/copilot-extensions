@@ -18,6 +18,7 @@ import pytest
 
 from agent_bridge.core_v2.actor import SessionEngine, SessionState
 from agent_bridge.core_v2.driver_transport import (
+    _FILTER_LIVE_PIDS_SCRIPT,
     DriverRemoteVenueTransport,
     ForwardTunnel,
     _build_verified_local_bundle,
@@ -26,6 +27,7 @@ from agent_bridge.core_v2.driver_transport import (
 from agent_bridge.core_v2.local_driver_transport import (
     LocalDriverVenueTransport,
     _filter_live_local_registrations,
+    _probe_proc_start_ticks,
     _ProcTicksState,
     _read_local_boot_id,
     _read_proc_start_ticks,
@@ -689,6 +691,193 @@ async def test_shared_credential_relay_survives_closing_first_of_two_attachment_
     # Explicit venue teardown stops the shared credential relay.
     await venue.aclose()
     assert relay.stops == 1
+
+
+@pytest.mark.asyncio
+async def test_retired_relay_supervisor_restarts_on_codespace_resume_preserving_healthy() -> None:
+    @dataclass
+    class _ResumeRelay:
+        spec: str
+        retired: bool = False
+        start_error: Exception | None = None
+        starts: int = 0
+        stops: int = 0
+
+        async def start(self) -> None:
+            self.starts += 1
+            if self.start_error is not None:
+                raise self.start_error
+
+        async def stop(self) -> None:
+            self.stops += 1
+
+    created: list[_ResumeRelay] = []
+    fail_once = [True]
+
+    def relay_factory(_cfg: Any, specs: list[str]) -> list[_ResumeRelay]:
+        out: list[_ResumeRelay] = []
+        for spec in specs:
+            err: Exception | None = None
+            if len(created) >= 2 and fail_once[0]:
+                fail_once[0] = False
+                err = ConnectionError("transient resume glitch")
+            item = _ResumeRelay(spec=spec, start_error=err)
+            created.append(item)
+            out.append(item)
+        return out
+
+    remote = _FakeRemoteTransport(
+        boundary="codespace",
+        reverse_specs=["51001:127.0.0.1:51001", "51002:127.0.0.1:51002"],
+    )
+    venue = DriverRemoteVenueTransport(
+        remote,
+        venue_id="codespace:cs-resume",
+        child_argv=["copilot", "--acp", "--stdio"],
+        forward_factory=lambda _c, _p: _FakeForward(local_port=48100),
+        relay_factory=relay_factory,
+    )
+    reg = HostRegistration("sess-1", _LAUNCH_ID, 51001, 4001, 100, _BOOT_ID, _PIDNS)
+
+    t1 = await venue.open_tunnel(reg)
+    await t1.close()
+    assert len(created) == 2
+    r1, r2 = created[0], created[1]
+    assert r1.starts == 1 and r2.starts == 1
+
+    # Simulate CodeSpace stop/resume without explicit teardown: r1 retired, r2 stayed healthy.
+    r1.retired = True
+
+    # First reattach attempt fails starting replacement relay -> retryable, r2 stays healthy.
+    with pytest.raises(TransportUnavailableError):
+        await venue.open_tunnel(reg)
+    assert r1.stops == 1
+    assert r2.stops == 0
+    assert created[2].stops == 1  # failed replacement rolled back
+
+    # Second reattach succeeds and restores relay for spec 1 without disturbing healthy r2.
+    t2 = await venue.open_tunnel(reg)
+    await t2.close()
+    assert len(created) == 4
+    assert created[3].spec == "51001:127.0.0.1:51001"
+    assert created[3].starts == 1
+    assert r2.stops == 0
+
+    await venue.aclose()
+    assert r2.stops == 1
+    assert created[3].stops == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_relay_startup_retains_unclosed_relays_for_retry_and_aclose() -> None:
+    @dataclass
+    class _FlakyRelay:
+        spec: str
+        start_error: Exception | None = None
+        stop_errors: list[Exception] = field(default_factory=list)
+        starts: int = 0
+        stops: int = 0
+
+        async def start(self) -> None:
+            self.starts += 1
+            if self.start_error is not None:
+                raise self.start_error
+
+        async def stop(self) -> None:
+            self.stops += 1
+            if self.stop_errors:
+                raise self.stop_errors.pop(0)
+
+    r1 = _FlakyRelay(
+        "51001:127.0.0.1:51001",
+        stop_errors=[RuntimeError("stop-1"), RuntimeError("stop-2")],
+    )
+    r2 = _FlakyRelay(
+        "51002:127.0.0.1:51002",
+        start_error=ConnectionError("bind failed"),
+        stop_errors=[RuntimeError("stop-r2")],
+    )
+    factory_calls = 0
+
+    def relay_factory(_cfg: Any, _specs: list[str]) -> list[_FlakyRelay]:
+        nonlocal factory_calls
+        factory_calls += 1
+        return [r1, r2]
+
+    remote = _FakeRemoteTransport(
+        boundary="codespace",
+        reverse_specs=["51001:127.0.0.1:51001", "51002:127.0.0.1:51002"],
+    )
+    venue = DriverRemoteVenueTransport(
+        remote,
+        venue_id="codespace:cs-flaky",
+        child_argv=["copilot", "--acp", "--stdio"],
+        relay_factory=relay_factory,
+    )
+
+    # Partial start fails -> both r1 and failing r2 are rolled back and retained on stop error.
+    with pytest.raises(TransportUnavailableError, match="credential relay start failed"):
+        await venue.ensure_relays()
+    assert factory_calls == 1
+    assert r1.stops == 1 and r2.stops == 1
+
+    # Retry while r1 cleanup still fails -> raises pending-relay-cleanup without duplicating.
+    with pytest.raises(TransportUnavailableError, match="pending-relay-cleanup"):
+        await venue.ensure_relays()
+    assert factory_calls == 1
+    assert r1.stops == 2 and r2.stops == 2
+
+    # Teardown via aclose() settles the remaining retained relay cleanly.
+    await venue.aclose()
+    assert r1.stops == 3 and r2.stops == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc/<pid>/stat zombie check")
+async def test_zombie_process_classified_dead_in_remote_script_and_local_probe() -> None:
+    """An exited unreaped child (state Z) is classified dead locally and by remote probe script."""
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        # Wait until kernel marks the exited, unreaped child as zombie ('Z').
+        stat_path = Path(f"/proc/{proc.pid}/stat")
+        ticks = 0
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            raw = stat_path.read_bytes()
+            fields = raw.rpartition(b")")[2].split()
+            if fields and fields[0] == b"Z":
+                ticks = int(fields[19].decode("ascii"))
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("child process did not enter zombie state within timeout")
+
+        # 1. Local probe treats zombie as ABSENT; filter excludes it; stop confirms exit.
+        assert _probe_proc_start_ticks(proc.pid) == (_ProcTicksState.ABSENT, None)
+        zombie_reg = HostRegistration(
+            session_id="sess-z",
+            launch_id=_LAUNCH_ID,
+            remote_port=51234,
+            host_pid=proc.pid,
+            host_start_ticks=ticks,
+            boot_id=_read_local_boot_id(),
+        )
+        assert _filter_live_local_registrations([zombie_reg]) == []
+        assert await _stop_local_pid_verified(zombie_reg, wait_s=0.1) is True
+
+        # 2. Remote _FILTER_LIVE_PIDS_SCRIPT classifies the real zombie PID as DEAD.
+        res = subprocess.run(  # noqa: S603 -- constant inline probe script
+            [sys.executable, "-I", "-S", "-c", _FILTER_LIVE_PIDS_SCRIPT, f"{proc.pid}:{ticks}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert res.stdout.strip() == "DEAD"
+    finally:
+        proc.wait(timeout=5)
 
 
 @pytest.mark.asyncio

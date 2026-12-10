@@ -191,6 +191,8 @@ _FILTER_LIVE_PIDS_SCRIPT = (
     " fields=raw.rpartition(b')')[2].split()\n"
     " if len(fields)<20:\n"
     "  print('UNKNOWN');continue\n"
+    " if fields[0] in (b'Z',b'X',b'x'):\n"
+    "  print('DEAD');continue\n"
     " try:\n"
     "  actual=int(fields[19].decode('ascii'))\n"
     " except (UnicodeDecodeError,ValueError):\n"
@@ -411,7 +413,8 @@ class DriverRemoteVenueTransport:
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._cleanup_locks: dict[str, list[Any]] = {}
         self._relay_lock = asyncio.Lock()
-        self._relays: list[Any] = []
+        self._relays: dict[str, Any] = {}
+        self._unclosed_relays: list[Any] = []
 
     @property
     def venue_id(self) -> str:
@@ -496,29 +499,72 @@ class DriverRemoteVenueTransport:
         for session_id in list(self._unclosed_tunnels):
             await self._settle_unclosed_tunnels(session_id)
 
+    def _retain_relay(self, relay: Any) -> None:
+        if relay not in self._unclosed_relays:
+            self._unclosed_relays.append(relay)
+
+    async def _stop_or_retain_relay(self, relay: Any) -> bool:
+        try:
+            await relay.stop()
+            return True
+        except Exception:
+            self._retain_relay(relay)
+            return False
+        except BaseException:
+            self._retain_relay(relay)
+            raise
+
+    async def _settle_unclosed_relays_locked(self) -> bool:
+        all_closed = True
+        for relay in list(self._unclosed_relays):
+            try:
+                await relay.stop()
+            except Exception:
+                all_closed = False
+            else:
+                if relay in self._unclosed_relays:
+                    self._unclosed_relays.remove(relay)
+        return all_closed and not self._unclosed_relays
+
     async def ensure_relays(self) -> None:
-        """Start venue-level shared credential relays independent of attachment tunnels."""
+        """Start or restart retired venue-level credential relays independently of tunnels."""
         async with self._relay_lock:
-            if self._relays:
-                return
+            if not await self._settle_unclosed_relays_locked():
+                raise TransportUnavailableError("pending-relay-cleanup")
             reverse_fn = getattr(self._transport, "reverse_forwards", None)
-            reverse = list(reverse_fn() or []) if callable(reverse_fn) else []
+            reverse = list(dict.fromkeys(reverse_fn() or [])) if callable(reverse_fn) else []
             if not reverse:
+                return
+
+            # Retire any supervisors that stopped (e.g. after a CodeSpace stop/resume).
+            retired_specs = [
+                spec
+                for spec, relay in list(self._relays.items())
+                if bool(getattr(relay, "retired", False))
+            ]
+            for spec in retired_specs:
+                old = self._relays.pop(spec)
+                await self._stop_or_retain_relay(old)
+            if self._unclosed_relays:
+                raise TransportUnavailableError("pending-relay-cleanup")
+
+            missing_specs = [spec for spec in reverse if spec not in self._relays]
+            if not missing_specs:
                 return
             try:
                 config = self._transport.ssh_config()
                 if self._relay_factory is not None:
-                    relays = list(self._relay_factory(config, reverse))
+                    new_relays = list(self._relay_factory(config, missing_specs))
                 else:
                     from agent_bridge.session_host.endpoints import (
                         relay_forwards_from_ssh_config,
                     )
 
                     gate = getattr(self._transport, "reconnect_allowed", None)
-                    relays = list(
+                    new_relays = list(
                         relay_forwards_from_ssh_config(
                             config,
-                            reverse,
+                            missing_specs,
                             reconnect_gate=gate if callable(gate) else None,
                             redact_diagnostics=self._boundary == "ssh",
                         )
@@ -527,37 +573,47 @@ class DriverRemoteVenueTransport:
                 raise TransportUnavailableError(
                     f"credential relay setup failed ({type(exc).__name__})"
                 ) from None
-            started: list[Any] = []
-            try:
-                for relay in relays:
+            if len(new_relays) != len(missing_specs):
+                raise TransportUnavailableError("credential relay factory count mismatch")
+
+            started: list[tuple[str, Any]] = []
+            for spec, relay in zip(missing_specs, new_relays, strict=True):
+                try:
                     await relay.start()
-                    started.append(relay)
-            except BaseException as exc:
-                for relay in started:
-                    try:
-                        await relay.stop()
-                    except Exception:
-                        log.debug("relay rollback stop failed", exc_info=True)
-                if isinstance(exc, Exception):
-                    raise TransportUnavailableError(
-                        f"credential relay start failed ({type(exc).__name__})"
-                    ) from None
-                raise
-            self._relays = started
+                    started.append((spec, relay))
+                except BaseException as exc:
+                    # Roll back every newly started relay plus the failing relay itself.
+                    rollback = [r for _s, r in started] + [relay]
+                    for idx, item in enumerate(rollback):
+                        try:
+                            await self._stop_or_retain_relay(item)
+                        except BaseException:
+                            for rest in rollback[idx + 1:]:
+                                self._retain_relay(rest)
+                            raise
+                    if isinstance(exc, Exception):
+                        raise TransportUnavailableError(
+                            f"credential relay start failed ({type(exc).__name__})"
+                        ) from None
+                    raise
+            for spec, relay in started:
+                self._relays[spec] = relay
 
     async def close_relays(self) -> None:
-        """Stop venue-level shared credential relays."""
+        """Stop all active and retained venue-level shared credential relays."""
         async with self._relay_lock:
-            remaining: list[Any] = []
+            for spec in list(self._relays):
+                self._retain_relay(self._relays.pop(spec))
             first_error: BaseException | None = None
-            for relay in list(self._relays):
+            for relay in list(self._unclosed_relays):
                 try:
                     await relay.stop()
                 except Exception as exc:
-                    remaining.append(relay)
                     if first_error is None:
                         first_error = exc
-            self._relays = remaining
+                else:
+                    if relay in self._unclosed_relays:
+                        self._unclosed_relays.remove(relay)
             if first_error is not None:
                 raise first_error
 

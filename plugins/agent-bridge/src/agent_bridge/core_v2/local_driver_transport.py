@@ -85,6 +85,9 @@ def _probe_proc_start_ticks(pid: int) -> tuple[_ProcTicksState, int | None]:
     fields = raw.rpartition(b")")[2].split()
     if len(fields) < 20:
         return _ProcTicksState.UNREADABLE, None
+    # Exited/zombie processes retain /proc/<pid>/stat with original start ticks until reaped.
+    if fields[0] in (b"Z", b"X", b"x"):
+        return _ProcTicksState.ABSENT, None
     try:
         return _ProcTicksState.PRESENT, int(fields[19].decode("ascii"))
     except (UnicodeDecodeError, ValueError):
