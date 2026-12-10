@@ -354,7 +354,7 @@ def test_promote_local_rebuilds_when_wheel_or_payload_damaged_or_missing(
     assert (gen_root / "source" / "plugins" / "demo-app" / "src" / "demo_app" / "__init__.py").is_file()
 
 
-def test_promote_local_advancing_commit_atomically_replaces_selector_and_prunes_old_generation(
+def test_promote_local_retains_retired_generation_for_interleaved_reader_and_prunes_after_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, dev1 = _make_repo(tmp_path)
@@ -365,6 +365,11 @@ def test_promote_local_advancing_commit_atomically_replaces_selector_and_prunes_
     assert first["action"] == "promoted"
     assert first["manifest"]["source_commit"] == dev1
     first_gen = first["manifest"]["generation_dir"]
+    first_gen_name = Path(first_gen).name
+
+    # Interleaved reader reads root manifest BEFORE dev2 is published.
+    reader_manifest = json.loads((output / "promoted-footprint.json").read_text(encoding="utf-8"))
+    assert reader_manifest["generation_dir"] == first_gen
 
     _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 3\n")
     dev2 = _commit(repo, "Advance dev commit")
@@ -373,11 +378,53 @@ def test_promote_local_advancing_commit_atomically_replaces_selector_and_prunes_
     assert second["action"] == "promoted"
     assert second["manifest"]["source_commit"] == dev2
     second_gen = second["manifest"]["generation_dir"]
+    second_gen_name = Path(second_gen).name
     assert second_gen != first_gen
+
+    # Active root points to dev2, while interleaved reader's dev1 generation remains intact during grace period.
     validated = promoted_footprint.validate_promoted_directory(output)
     assert validated["manifest"]["source_commit"] == dev2
+    reader_gen_root = output / reader_manifest["generation_dir"]
+    assert promoted_footprint.validate_promoted_directory(reader_gen_root)["manifest"]["source_commit"] == dev1
+    assert (output / reader_manifest["wheels_dir"] / "demo-app" / "demo_app-0.1.0-py3-none-any.whl").is_file()
+    retired_marker = output / "generations" / f".{first_gen_name}.retired"
+    assert retired_marker.is_file()
+
+    # Once first_gen's retirement grace period expires, a subsequent promotion prunes first_gen
+    # while still retaining newly-retired second_gen.
+    retired_marker.write_text(f"{time.time() - 7200.0:.6f}\n", encoding="utf-8")
+    _write_app(repo, "demo-app", "0.1.0-dev1", code="VALUE = 30\n")
+    dev3 = _commit(repo, "Third dev commit")
+    third = producer.promote_local(repo, output, commit=dev3, apps=("demo-app",), uv="/fake/uv")
+    third_gen_name = Path(third["manifest"]["generation_dir"]).name
     assert not (output / first_gen).exists()
-    assert [p.name for p in (output / "generations").iterdir()] == [Path(second_gen).name]
+    assert not retired_marker.exists()
+    assert (output / second_gen).is_dir()
+    assert {p.name for p in (output / "generations").iterdir() if not p.name.startswith(".")} == {
+        second_gen_name, third_gen_name,
+    }
+
+
+def test_promote_local_preexisting_empty_output_remains_retryable_after_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, dev_commit = _make_repo(tmp_path)
+    output = tmp_path / "preexisting-empty"
+    output.mkdir()
+
+    _install_fake_pipeline(monkeypatch, corrupt_wheel_digest=True)
+    with pytest.raises(producer.LocalPromotionError, match="digest mismatch"):
+        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+
+    # Caller's directory is preserved and left empty (no leftover generations/ container).
+    assert output.is_dir()
+    assert list(output.iterdir()) == []
+
+    # Subsequent retry succeeds without --force.
+    _install_fake_pipeline(monkeypatch, corrupt_wheel_digest=False)
+    retried = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert retried["action"] == "promoted"
+    assert promoted_footprint.validate_promoted_directory(output)["manifest"]["source_commit"] == dev_commit
 
 
 def test_promote_local_preserves_live_output_when_selector_replace_fails(

@@ -58,6 +58,7 @@ _INSTALL_SOURCE_NAME = "install-source.json"
 _WHEELS_DIR = "wheels"
 _SOURCE_DIR = "source"
 _GENERATIONS_DIR = "generations"
+_DEFAULT_RETAIN_SECONDS = 3600.0
 _WIN_LOCK_OFFSET = 1 << 30
 
 
@@ -570,31 +571,68 @@ def _replace_selector(source: Path, destination: Path) -> None:
     runtime_publication.replace_selector(source, destination)
 
 
-def _prune_inactive_entries(output: Path, *, active_generation: str) -> None:
-    """Best-effort cleanup of retired generations and legacy flat files after selector flip."""
+def _retired_timestamp(marker: Path, *, now: float) -> float:
+    if marker.is_file() and not marker.is_symlink():
+        try:
+            value = float(marker.read_text(encoding="utf-8").strip())
+            if math.isfinite(value):
+                return value
+        except (OSError, ValueError):
+            pass
+    try:
+        marker.write_text(f"{now:.6f}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return now
+
+
+def _remove_entry(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _prune_inactive_entries(
+    output: Path, *, active_generation: str,
+    retain_retired_seconds: float = _DEFAULT_RETAIN_SECONDS, now: float | None = None,
+) -> None:
+    """Retain retired generations for a reader grace window; prune only expired ones."""
+    current_time = time.time() if now is None else now
     generations_root = output / _GENERATIONS_DIR
     if generations_root.is_dir() and not generations_root.is_symlink():
-        for entry in list(generations_root.iterdir()):
+        entries = list(generations_root.iterdir())
+        live_names = {entry.name for entry in entries if not entry.name.startswith(".")}
+        for entry in entries:
             if entry.name == active_generation:
                 continue
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                try:
-                    entry.unlink()
-                except OSError:
-                    pass
-    for legacy_name in ("apps", _WHEELS_DIR, _SOURCE_DIR, _INSTALL_SOURCE_NAME):
-        legacy = output / legacy_name
-        if not os.path.lexists(legacy):
-            continue
-        if legacy.is_dir() and not legacy.is_symlink():
-            shutil.rmtree(legacy, ignore_errors=True)
-        else:
-            try:
-                legacy.unlink()
-            except OSError:
-                pass
+            if entry.name.startswith("."):
+                if entry.name.endswith(".retired") and entry.name != ".legacy-flat.retired":
+                    if entry.name[1:-len(".retired")] not in live_names:
+                        entry.unlink(missing_ok=True)
+                continue
+            marker = generations_root / f".{entry.name}.retired"
+            if current_time - _retired_timestamp(marker, now=current_time) < retain_retired_seconds:
+                continue
+            _remove_entry(entry)
+            if not os.path.lexists(entry):
+                marker.unlink(missing_ok=True)
+    legacy_paths = [
+        output / name for name in ("apps", _WHEELS_DIR, _SOURCE_DIR, _INSTALL_SOURCE_NAME)
+        if os.path.lexists(output / name)
+    ]
+    legacy_marker = generations_root / ".legacy-flat.retired"
+    if legacy_paths:
+        if current_time - _retired_timestamp(legacy_marker, now=current_time) >= retain_retired_seconds:
+            for legacy in legacy_paths:
+                _remove_entry(legacy)
+            if not any(os.path.lexists(p) for p in legacy_paths):
+                legacy_marker.unlink(missing_ok=True)
+    elif os.path.lexists(legacy_marker):
+        legacy_marker.unlink(missing_ok=True)
 
 
 def _copy_published_apps(
@@ -652,10 +690,18 @@ def promote_local(
     uv: str | Path | None = None,
     deadline: float | None = None,
     force: bool = False,
+    retain_retired_seconds: float = _DEFAULT_RETAIN_SECONDS,
 ) -> dict[str, Any]:
     """Promote ``commit`` from ``source_checkout`` into a validated local footprint folder."""
     effective_deadline = time.monotonic() + 1800.0 if deadline is None else deadline
     preparation._remaining(effective_deadline)
+    if (
+        isinstance(retain_retired_seconds, bool)
+        or not isinstance(retain_retired_seconds, (int, float))
+        or not math.isfinite(retain_retired_seconds)
+        or retain_retired_seconds < 0
+    ):
+        raise LocalPromotionError("retain_retired_seconds must be a finite non-negative number")
     if source_policy not in {"governed", "seasoned-public"}:
         raise LocalPromotionError(f"Unsupported source_policy: {source_policy!r}")
     if source_policy == "governed" and min_age_days is not None:
@@ -729,7 +775,8 @@ def promote_local(
             preparation._private_output_directory(target)
         generations_root = target / _GENERATIONS_DIR
         _ordinary(generations_root)
-        if not os.path.lexists(generations_root):
+        created_generations = not os.path.lexists(generations_root)
+        if created_generations:
             generations_root.mkdir(mode=0o700)
         elif not generations_root.is_dir():
             raise LocalPromotionError(f"Generations path is not a directory: {generations_root}")
@@ -746,41 +793,26 @@ def promote_local(
         published = False
         try:
             record = local_install_source.compose(
-                repository,
-                resolved_commit,
-                resolved_main_seed,
-                staged,
-                finalized_main=False,
-                deadline=effective_deadline,
-                projects=projects,
-                published_applications=True,
+                repository, resolved_commit, resolved_main_seed, staged,
+                finalized_main=False, deadline=effective_deadline,
+                projects=projects, published_applications=True,
             )
             composition = record.get("composition")
-            composition_tree = (
-                composition.get("tree") if isinstance(composition, dict) else None
-            )
+            composition_tree = composition.get("tree") if isinstance(composition, dict) else None
             if not isinstance(composition_tree, str) or _SHA40.fullmatch(composition_tree) is None:
                 raise LocalPromotionError("Composition did not record a valid composition_tree")
 
             built_record = local_install_source.build_projects(
-                staged,
-                record,
-                projects=projects,
-                source_policy=source_policy,
-                min_age_days=min_age_days,
-                uv=resolved_uv,
-                deadline=effective_deadline,
+                staged, record, projects=projects, source_policy=source_policy,
+                min_age_days=min_age_days, uv=resolved_uv, deadline=effective_deadline,
             )
             build_tools = staged / "build-tools"
             if os.path.lexists(build_tools):
                 shutil.rmtree(build_tools)
 
             _copy_published_apps(
-                staged,
-                selected_apps,
-                source_commit=resolved_commit,
-                source_tree=source_tree,
-                deadline=effective_deadline,
+                staged, selected_apps, source_commit=resolved_commit,
+                source_tree=source_tree, deadline=effective_deadline,
             )
 
             gen_applications: dict[str, dict[str, str]] = {}
@@ -794,41 +826,29 @@ def promote_local(
                         f"Built install-source.json is missing project {project_key!r} for app {app!r}"
                     )
                 gen_applications[app] = {
-                    "component": component,
-                    "project_key": project_key,
-                    "app_dir": f"apps/{app}",
-                    "wheels_dir": f"{_WHEELS_DIR}/{component}",
+                    "component": component, "project_key": project_key,
+                    "app_dir": f"apps/{app}", "wheels_dir": f"{_WHEELS_DIR}/{component}",
                 }
                 root_applications[app] = {
-                    "component": component,
-                    "project_key": project_key,
+                    "component": component, "project_key": project_key,
                     "app_dir": f"{generation_rel}/apps/{app}",
                     "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}/{component}",
                 }
 
-            promoted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             common_fields: dict[str, Any] = {
-                "schema": _MANIFEST_SCHEMA,
-                "version": _MANIFEST_VERSION,
-                "kind": _LOCAL_KIND,
-                "source_commit": resolved_commit,
-                "source_tree": source_tree,
-                "main_seed": resolved_main_seed,
-                "composition_tree": composition_tree,
-                "promoted_at": promoted_at,
-                "source_policy": source_policy,
-                "apps": list(selected_apps),
+                "schema": _MANIFEST_SCHEMA, "version": _MANIFEST_VERSION, "kind": _LOCAL_KIND,
+                "source_commit": resolved_commit, "source_tree": source_tree,
+                "main_seed": resolved_main_seed, "composition_tree": composition_tree,
+                "promoted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "source_policy": source_policy, "apps": list(selected_apps),
                 "components": list(closure_components),
             }
             if min_age_days is not None:
                 common_fields["min_age_days"] = min_age_days
 
             gen_manifest: dict[str, Any] = {
-                **common_fields,
-                "wheels_dir": _WHEELS_DIR,
-                "install_source": _INSTALL_SOURCE_NAME,
-                "source_dir": _SOURCE_DIR,
-                "applications": gen_applications,
+                **common_fields, "wheels_dir": _WHEELS_DIR, "install_source": _INSTALL_SOURCE_NAME,
+                "source_dir": _SOURCE_DIR, "applications": gen_applications,
             }
             (staged / _MANIFEST_NAME).write_text(
                 json.dumps(gen_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8",
@@ -836,18 +856,14 @@ def promote_local(
             validator = _promoted_footprint()
             validator.validate_promoted_directory(staged, deadline=effective_deadline)
             _verify_generation_contents(
-                staged,
-                selected_apps=selected_apps,
-                source_commit=resolved_commit,
-                source_tree=source_tree,
-                deadline=effective_deadline,
+                staged, selected_apps=selected_apps, source_commit=resolved_commit,
+                source_tree=source_tree, deadline=effective_deadline,
             )
 
             _rename_directory(staged, generation_path, deadline=effective_deadline)
 
             root_manifest: dict[str, Any] = {
-                **common_fields,
-                "generation_dir": generation_rel,
+                **common_fields, "generation_dir": generation_rel,
                 "wheels_dir": f"{generation_rel}/{_WHEELS_DIR}",
                 "install_source": f"{generation_rel}/{_INSTALL_SOURCE_NAME}",
                 "source_dir": f"{generation_rel}/{_SOURCE_DIR}",
@@ -860,12 +876,10 @@ def promote_local(
             published = True
 
             validator.validate_promoted_directory(target, deadline=effective_deadline)
-            _prune_inactive_entries(target, active_generation=gen_id)
-            return {
-                "action": "promoted",
-                "output": str(target),
-                "manifest": root_manifest,
-            }
+            _prune_inactive_entries(
+                target, active_generation=gen_id, retain_retired_seconds=retain_retired_seconds,
+            )
+            return {"action": "promoted", "output": str(target), "manifest": root_manifest}
         finally:
             if temp_manifest is not None:
                 temp_manifest.unlink(missing_ok=True)
@@ -873,6 +887,11 @@ def promote_local(
                 shutil.rmtree(staged, ignore_errors=True)
             if not published and os.path.lexists(generation_path):
                 shutil.rmtree(generation_path, ignore_errors=True)
+            if not published and created_generations and os.path.lexists(generations_root):
+                try:
+                    generations_root.rmdir()
+                except OSError:
+                    pass
             if not published and created_target and os.path.lexists(target):
                 shutil.rmtree(target, ignore_errors=True)
 
@@ -882,31 +901,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-checkout", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--commit", default="HEAD", help="Git commit or ref to promote (default: HEAD)")
-    parser.add_argument(
-        "--main-seed",
-        help="Main commit/ref for version-preserving seeding (default: origin/main or main)",
-    )
+    parser.add_argument("--main-seed", help="Main commit/ref for version seeding (default: origin/main or main)")
     parser.add_argument(
         "--app", action="append", dest="apps", default=[], metavar="NAME",
         help="Application to promote (repeatable; default: all declared roster apps at --commit)",
     )
-    parser.add_argument(
-        "--source-policy", choices=("governed", "seasoned-public"), default="governed",
-        help="Build toolchain source policy (default: governed)",
-    )
-    parser.add_argument(
-        "--min-age-days", type=int,
-        help="Minimum release age for --source-policy seasoned-public",
-    )
+    parser.add_argument("--source-policy", choices=("governed", "seasoned-public"), default="governed")
+    parser.add_argument("--min-age-days", type=int, help="Minimum release age for seasoned-public")
     parser.add_argument("--uv", type=Path, help="Explicit path to uv executable")
-    parser.add_argument(
-        "--timeout", type=float, default=1800.0,
-        help="Finite wall-time budget in seconds (default: 1800)",
-    )
-    parser.add_argument(
-        "--force", action="store_true",
-        help="Rebuild and replace --output even when it already matches the selected commit",
-    )
+    parser.add_argument("--timeout", type=float, default=1800.0, help="Wall-time budget in seconds (default: 1800)")
+    parser.add_argument("--force", action="store_true", help="Rebuild even when --output already matches")
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
         parser.error("--timeout must be finite seconds in (0, 7200]")
@@ -917,16 +921,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with redirect_stdout(sys.stderr):
             result = promote_local(
-                args.source_checkout,
-                args.output,
-                commit=args.commit,
-                main_seed=args.main_seed,
-                apps=tuple(args.apps) if args.apps else None,
-                source_policy=args.source_policy,
-                min_age_days=args.min_age_days,
-                uv=args.uv,
-                deadline=deadline,
-                force=args.force,
+                args.source_checkout, args.output, commit=args.commit, main_seed=args.main_seed,
+                apps=tuple(args.apps) if args.apps else None, source_policy=args.source_policy,
+                min_age_days=args.min_age_days, uv=args.uv, deadline=deadline, force=args.force,
             )
     except Exception as error:
         print(f"local_promoted_footprint: {error}", file=sys.stderr)
