@@ -1508,3 +1508,116 @@ def test_sweep_liveness_scope_resolves_neutral_cwd_bare_orphan_per_project(
     assert state_scandirs == 1
     assert wts_a == set() and sids_a == {}
     assert wts_b == {"wt-b"} and sids_b == {"wt-b": frozenset({sid})}
+
+
+def test_sweep_liveness_scan_failure_recovers_on_later_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import reclaim, reclaim_binding, worktrees_incremental_liveness as liveness
+
+    proj_a_dir = tmp_path / "projects" / "proj-a" / "worktrees"
+    proj_b_dir = tmp_path / "projects" / "proj-b" / "worktrees"
+    proj_a_dir.mkdir(parents=True)
+    proj_b_dir.mkdir(parents=True)
+    wt_root = tmp_path / "checkouts"
+    neutral_cwd = tmp_path / "neutral-home"
+    neutral_cwd.mkdir()
+
+    sid = "22222222-2222-2222-2222-222222222222"
+    _make_record(wt_root, proj_a_dir, "wt-a", project="proj-a")
+    _make_record(
+        wt_root, proj_b_dir, "wt-b", project="proj-b",
+        sessions_list=[tracking.SessionEntry(session_id=sid, started_at="2026-12-10T00:00:00+00:00")],
+    )
+
+    state_dir = tmp_path / "session-state"
+    sdir = state_dir / sid
+    sdir.mkdir(parents=True)
+    (sdir / "inuse.77778.lock").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(
+        cfg, "tracking_dir",
+        lambda name=None: tmp_path / "projects" / (name or cfg.active_project() or "proj-a") / "worktrees",
+    )
+    monkeypatch.setattr(
+        reclaim, "build_process_table",
+        lambda: {77778: {"pid": 77778, "ppid": 1, "name": "copilot", "cmdline": "copilot", "cwd": str(neutral_cwd)}},
+    )
+    monkeypatch.setattr(reclaim, "descendants_of", lambda pid, table: set())
+
+    # First lock scan fails transiently on sdir (returns [], False); second succeeds.
+    orig_checked = reclaim._lock_pids_checked
+    attempts = 0
+
+    def flaky_checked(entry: Path) -> tuple[list[int], bool]:
+        nonlocal attempts
+        if entry == sdir:
+            attempts += 1
+            if attempts == 1:
+                return [], False
+        return orig_checked(entry)
+
+    monkeypatch.setattr(reclaim, "_lock_pids_checked", flaky_checked)
+
+    def stub_resolve(*, session_ids: Any = None, table: Any = None, **kw: Any) -> list[dict[str, Any]]:
+        if session_ids is None:
+            return []
+        assert sid in set(session_ids)
+        _cwd_entries, session_map = reclaim_binding._build_record_lookup()
+        return [{
+            "session_id": sid, "pid": 77778, "homing": "bare",
+            "worktree_id": session_map.get(sid), "cwd": str(neutral_cwd),
+        }]
+
+    monkeypatch.setattr(reclaim_binding, "resolve_bound_copilots", stub_resolve)
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", stub_resolve)
+
+    with liveness.sweep_liveness_scope():
+        with cfg.project_scope("proj-a"):
+            wts_a, _ = liveness.collect_bare_orphan_observations()
+        with cfg.project_scope("proj-b"):
+            wts_b, sids_b = liveness.collect_bare_orphan_observations()
+
+    assert attempts >= 2
+    assert wts_a == set()
+    assert wts_b == {"wt-b"} and sids_b == {"wt-b": frozenset({sid})}
+
+
+def test_sweep_liveness_falls_back_on_observation_unavailable_from_stale_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import push_timeout, reclaim, reclaim_binding, worktrees_incremental_liveness as liveness
+
+    state_dir = tmp_path / "session-state"
+    sid_bad = "33333333-3333-3333-3333-333333333333"
+    bad_dir = state_dir / sid_bad
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "inuse.99999.lock").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(reclaim, "build_process_table", lambda: {88888: {"pid": 88888, "ppid": 1}})
+    monkeypatch.setattr(reclaim, "descendants_of", lambda pid, table: set())
+
+    fallback_calls = 0
+
+    def stub_resolve(*, session_ids: Any = None, table: Any = None, **kw: Any) -> list[dict[str, Any]]:
+        nonlocal fallback_calls
+        if session_ids is not None:
+            raise push_timeout.ObservationUnavailable("stale unobservable lock owner")
+        fallback_calls += 1
+        return [{
+            "session_id": "44444444-4444-4444-4444-444444444444",
+            "pid": 88888, "homing": "bare", "worktree_id": "wt-live", "cwd": "/tmp",
+        }]
+
+    monkeypatch.setattr(reclaim_binding, "resolve_bound_copilots", stub_resolve)
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", stub_resolve)
+
+    with liveness.sweep_liveness_scope():
+        with cfg.project_scope("proj-a"):
+            wts, sids = liveness.collect_bare_orphan_observations()
+
+    assert fallback_calls == 1
+    assert wts == {"wt-live"}
+    assert sids == {"wt-live": frozenset({"44444444-4444-4444-4444-444444444444"})}

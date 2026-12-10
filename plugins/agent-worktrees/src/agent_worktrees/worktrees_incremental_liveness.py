@@ -151,11 +151,14 @@ def _scan_locked_session_ids(cache: _SweepLivenessCache) -> tuple[str, ...] | No
                 if not entry.is_dir():
                     continue
                 sdir = Path(entry.path)
-                pids = (
-                    session_dir_cache.read_lock_pids_cached(sdir, reclaim._lock_pids_checked)
-                    if reclaim._lock_pids is reclaim._read_lock_pids
-                    else reclaim._lock_pids(sdir)
-                )
+                if reclaim._lock_pids is reclaim._read_lock_pids:
+                    pids, ok = session_dir_cache.read_lock_pids_cached_checked(
+                        sdir, reclaim._lock_pids_checked,
+                    )
+                    if not ok:
+                        return None
+                else:
+                    pids = reclaim._lock_pids(sdir)
                 if not pids:
                     continue
                 if not _valid_session_id(entry.name):
@@ -171,7 +174,7 @@ def _scan_locked_session_ids(cache: _SweepLivenessCache) -> tuple[str, ...] | No
 
 def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[str]]]:
     """Run bare-orphan discovery per active project, sharing raw lock scans per sweep."""
-    from . import config as cfg, process_table_cache, reclaim, reclaim_binding
+    from . import config as cfg, process_table_cache, push_timeout, reclaim, reclaim_binding
 
     project_key = cfg.active_project() or ""
     cache = _SWEEP_LIVENESS.get()
@@ -192,16 +195,21 @@ def collect_bare_orphan_observations() -> tuple[set[str], dict[str, frozenset[st
             else:
                 table = process_table_cache.cached(reclaim.build_process_table)
                 me = os.getpid()
-                findings = []
-                for item in reclaim_binding.resolve_bound_copilots(
-                    session_ids=locked_sids, table=table,
-                ):
-                    if item.get("homing") != "bare":
-                        continue
-                    subtree = {item["pid"]} | reclaim.descendants_of(item["pid"], table)
-                    if me in subtree:
-                        continue
-                    findings.append(item)
+                try:
+                    resolved = reclaim_binding.resolve_bound_copilots(
+                        session_ids=locked_sids, table=table,
+                    )
+                except push_timeout.ObservationUnavailable:
+                    findings = None
+                else:
+                    findings = []
+                    for item in resolved:
+                        if item.get("homing") != "bare":
+                            continue
+                        subtree = {item["pid"]} | reclaim.descendants_of(item["pid"], table)
+                        if me in subtree:
+                            continue
+                        findings.append(item)
 
     raw_items = findings if findings is not None else reclaim.find_bare_orphans()
     wts: set[str] = set()
