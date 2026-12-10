@@ -198,6 +198,33 @@ def test_shared_root_environment_apps_plan_individually_and_refuse_together(tmp_
         footprints.plan(source, target)
 
 
+def test_shared_command_apps_with_distinct_roots_plan_individually_and_refuse_together(
+    tmp_path: Path,
+) -> None:
+    source = application_set(tmp_path, [
+        ("worktree-manager", "1.0", []),
+        ("alpha-cli", "1.0", []),
+        ("beta-cli", "1.0", []),
+    ])
+    for name in ("alpha-cli", "beta-cli"):
+        declaration = source / "apps" / name / "application.json"
+        record = json.loads(declaration.read_text(encoding="utf-8"))
+        record["commands"] = ["shared-cmd"]
+        declaration.write_text(json.dumps(record), encoding="utf-8")
+
+    target = tmp_path / "installed"
+    only_alpha = footprints.plan(source, target, selected=("worktree-manager", "alpha-cli"))
+    assert [app.name for app in only_alpha] == ["worktree-manager", "alpha-cli"]
+
+    only_beta = footprints.plan(source, target, selected=("worktree-manager", "beta-cli"))
+    assert [app.name for app in only_beta] == ["worktree-manager", "beta-cli"]
+
+    with pytest.raises(ValueError, match="application command has multiple owners: shared-cmd"):
+        footprints.plan(source, target, selected=("alpha-cli", "beta-cli"))
+    with pytest.raises(ValueError, match="application command has multiple owners: shared-cmd"):
+        footprints.plan(source, target)
+
+
 def _pad_declaration(source: Path, name: str, size: int) -> Path:
     declaration = source / "apps" / name / "application.json"
     record = json.loads(declaration.read_text(encoding="utf-8"))
