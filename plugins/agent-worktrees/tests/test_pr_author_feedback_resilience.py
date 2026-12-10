@@ -375,3 +375,30 @@ def test_github_app_installation_token_and_operation_id_sharded_ledgers(tmp_path
     ledger_files = sorted(p.name for p in tmp_path.glob("feedback-op-*.json"))
     assert len(ledger_files) == 2
     assert not (tmp_path / "feedback-operations.json").exists()
+
+
+def test_readback_author_mismatch_reports_unknown_retaining_receipt(tmp_path: Path) -> None:
+    # Account switches between preflight (alice) and POST/readback (bob) for both comment and review.
+    gh_backend = _GitHubBackend(actor_login="alice")
+    gh_backend.readback_author_override = "bob"
+    gh_prov = github_mod.GitHubProvider()
+
+    c_res = github_feedback.post_comment(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="acct-switch-c", body="Comment under switched auth",
+        token=None, state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert c_res["ok"] is False
+    assert c_res["actions"]["comment"]["status"] == "unknown"
+    assert c_res["receipt"]["id"] == 100
+    assert "bound actor" in c_res["error"]
+
+    r_res = github_feedback.submit_review(
+        gh_prov, GH_REPO, 7,
+        expected_head=HEAD_SHA, operation_id="acct-switch-r", event="APPROVED", body="",
+        token=None, state_dir=tmp_path, runner=gh_backend.runner,
+    )
+    assert r_res["ok"] is False
+    assert r_res["actions"]["review"]["status"] == "unknown"
+    assert r_res["receipt"]["id"] == 101
+    assert "bound actor" in r_res["error"]

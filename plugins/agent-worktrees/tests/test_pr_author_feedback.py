@@ -49,6 +49,7 @@ class _GitHubBackend:
         self.write_status: int | None = None
         self.write_error: str = "Forbidden"
         self.readback_corrupt: bool = False
+        self.readback_author_override: str | None = None
         self.readback_fail_once: bool = False
         self.drop_write_response: bool = False
 
@@ -108,7 +109,7 @@ class _GitHubBackend:
                 "html_url": f"https://github.com/{GH_REPO}/pull/{pr_num}#issuecomment-{cid}",
                 "issue_url": f"https://api.github.com/repos/{GH_REPO}/issues/{pr_num}",
                 "body": payload["body"],
-                "user": {"login": "reviewer-bot"},
+                "user": {"login": self.actor_login},
                 "created_at": "2026-12-10T20:00:00Z",
             }
             self.comments[cid] = row
@@ -121,6 +122,8 @@ class _GitHubBackend:
             row = dict(self.comments[cid])
             if self.readback_corrupt:
                 row["body"] = "tampered"
+            if self.readback_author_override is not None:
+                row["user"] = {"login": self.readback_author_override}
             return subprocess.CompletedProcess(args, 0, _http(200, row), "")
         if method == "POST" and path == f"repos/{GH_REPO}/pulls/7/reviews":
             self.writes.append((method, path, payload))
@@ -145,7 +148,7 @@ class _GitHubBackend:
                 "commit_id": payload["commit_id"],
                 "state": state_map[payload["event"]],
                 "body": payload.get("body", ""),
-                "user": {"login": "reviewer-bot"},
+                "user": {"login": self.actor_login},
                 "submitted_at": "2026-12-10T20:01:00Z",
             }
             self.reviews[rid] = row
@@ -155,6 +158,8 @@ class _GitHubBackend:
             row = dict(self.reviews[rid])
             if self.readback_corrupt:
                 row["commit_id"] = MOVED_SHA
+            if self.readback_author_override is not None:
+                row["user"] = {"login": self.readback_author_override}
             return subprocess.CompletedProcess(args, 0, _http(200, row), "")
         raise AssertionError(f"unexpected GitHub REST call: {method} {path}")
 

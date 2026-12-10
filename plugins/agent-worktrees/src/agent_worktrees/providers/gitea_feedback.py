@@ -253,18 +253,20 @@ class _GiteaFeedbackExecutor:
             raise RemediationError(f"Gitea comment readback failed (HTTP {rb_status}): {rb_detail}")
         issue_url = str(readback.get("issue_url") or "")
         expected_suffix = f"/{self.repo}/issues/{self.number}".casefold()
+        rb_user = readback.get("user")
+        author = (
+            str(rb_user.get("login") or rb_user.get("username") or "").strip()
+            if isinstance(rb_user, dict)
+            else ""
+        )
         if (
             _positive_int(readback.get("id")) != comment_id
             or readback.get("body") != self.body
             or (issue_url and not issue_url.casefold().endswith(expected_suffix))
+            or not author
+            or (self.actor and author.casefold() != self.actor.casefold())
         ):
-            raise RemediationError("Gitea comment readback does not match the submitted comment")
-        user = readback.get("user")
-        author = (
-            str(user.get("login") or user.get("username") or "")
-            if isinstance(user, dict)
-            else str(post_receipt.get("author") or "")
-        )
+            raise RemediationError("Gitea comment readback does not match the submitted comment or bound actor")
         return {
             "id": comment_id,
             "url": str(readback.get("html_url") or post_receipt.get("url") or ""),
@@ -313,19 +315,21 @@ class _GiteaFeedbackExecutor:
             raise RemediationError(f"Gitea review readback failed (HTTP {rb_status}): {rb_detail}")
         rb_commit = str(readback.get("commit_id") or "").strip().lower()
         rb_state = str(readback.get("state") or "").strip().upper()
+        rb_user = readback.get("user")
+        author = (
+            str(rb_user.get("login") or rb_user.get("username") or "").strip()
+            if isinstance(rb_user, dict)
+            else ""
+        )
         if (
             _positive_int(readback.get("id")) != review_id
             or rb_commit != self.expected_head
             or rb_state != gitea_event
             or (self.body and readback.get("body") != self.body)
+            or not author
+            or (self.actor and author.casefold() != self.actor.casefold())
         ):
-            raise RemediationError("Gitea review readback does not match the submitted review")
-        user = readback.get("user")
-        author = (
-            str(user.get("login") or user.get("username") or "")
-            if isinstance(user, dict)
-            else str(post_receipt.get("author") or "")
-        )
+            raise RemediationError("Gitea review readback does not match the submitted review or bound actor")
         return {
             "id": review_id,
             "url": str(readback.get("html_url") or post_receipt.get("url") or ""),
