@@ -576,9 +576,12 @@ def test_registration_transport_fallback_reports_ambiguous_mutation(
 def test_watch_fetch_has_finite_subprocess_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_pull_requests import __main__ as cli
 
-    monkeypatch.setattr(cli, "_agent_worktrees_command", lambda: "owner-command")
+    monkeypatch.setattr(cli, "_github_gh_prefix", lambda: ["owner-command"])
 
     def run(*args: object, **kwargs: object) -> NoReturn:
+        command = args[0]
+        assert isinstance(command, list)
+        assert command[:5] == ["owner-command", "repos", "gh", "--require-account", "example/project"]
         assert kwargs["timeout"] == 20
         raise subprocess.TimeoutExpired("owner-command", 20)
 

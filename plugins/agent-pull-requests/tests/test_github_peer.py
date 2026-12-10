@@ -1,0 +1,387 @@
+"""Fail-closed GitHub identity enforcement and arbitrary-CWD claimant custody."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_pull_requests import __main__ as cli
+from agent_pull_requests import github_peer
+
+_VALID_DESCRIPTOR = {
+    "contract": "agent-worktrees.repos-gh",
+    "version": 1,
+    "capabilities": ["require-account"],
+    "legacy_default": "unchanged",
+}
+
+
+def _site_packages(slot: Path) -> Path:
+    if os.name == "nt":
+        return slot / "Lib" / "site-packages"
+    return slot / "lib" / "python3.12" / "site-packages"
+
+
+def _make_venv_slot(
+    slot: Path, *, descriptor: dict[str, Any] | str | None = _VALID_DESCRIPTOR,
+) -> tuple[Path, Path]:
+    scripts = slot / ("Scripts" if os.name == "nt" else "bin")
+    scripts.mkdir(parents=True, exist_ok=True)
+    (slot / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    python = scripts / ("python.exe" if os.name == "nt" else "python")
+    python.write_text("", encoding="utf-8")
+    command = scripts / ("agent-worktrees.exe" if os.name == "nt" else "agent-worktrees")
+    command.write_text("", encoding="utf-8")
+    if descriptor is not None:
+        pkg = _site_packages(slot) / "agent_worktrees"
+        pkg.mkdir(parents=True, exist_ok=True)
+        payload = descriptor if isinstance(descriptor, str) else json.dumps(descriptor)
+        (pkg / "repos-gh-v1.json").write_text(payload, encoding="utf-8")
+    return command, python
+
+
+def test_descriptor_accepts_valid_slot(tmp_path: Path) -> None:
+    slot = tmp_path / "slot"
+    _make_venv_slot(slot)
+    assert github_peer.has_require_account_descriptor(slot) is True
+
+
+@pytest.mark.parametrize(
+    "bad_descriptor",
+    [
+        None,
+        "{not-json",
+        {"contract": "wrong.contract", "version": 1, "capabilities": ["require-account"]},
+        {"contract": "agent-worktrees.repos-gh", "version": 2, "capabilities": ["require-account"]},
+        {"contract": "agent-worktrees.repos-gh", "version": True, "capabilities": ["require-account"]},
+        {"contract": "agent-worktrees.repos-gh", "version": 1, "capabilities": []},
+        {"contract": "agent-worktrees.repos-gh", "version": 1, "capabilities": "require-account"},
+    ],
+)
+def test_descriptor_refuses_missing_or_invalid_metadata(
+    tmp_path: Path, bad_descriptor: dict[str, Any] | str | None,
+) -> None:
+    slot = tmp_path / "slot"
+    _make_venv_slot(slot, descriptor=bad_descriptor)
+    assert github_peer.has_require_account_descriptor(slot) is False
+
+
+def test_descriptor_refuses_oversized_file(tmp_path: Path) -> None:
+    slot = tmp_path / "slot"
+    _make_venv_slot(slot, descriptor=" " * 70_000)
+    assert github_peer.has_require_account_descriptor(slot) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_descriptor_refuses_symlink(tmp_path: Path) -> None:
+    slot = tmp_path / "slot"
+    _make_venv_slot(slot, descriptor=None)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(_VALID_DESCRIPTOR), encoding="utf-8")
+    pkg = _site_packages(slot) / "agent_worktrees"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "repos-gh-v1.json").symlink_to(outside)
+    assert github_peer.has_require_account_descriptor(slot) is False
+
+
+def test_standalone_venv_passes_require_account_and_parses_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    command, _ = _make_venv_slot(tmp_path / "venv")
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setattr(cli, "_agent_worktrees_command", lambda: str(command))
+    observed: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        observed.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "number": 17,
+                            "title": "Demo",
+                            "url": "https://github.com/octo/example/pull/17",
+                            "state": "OPEN",
+                            "isDraft": False,
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": "APPROVED",
+                        },
+                    },
+                },
+            }),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = cli.main(["status", "--repo", "octo/example", "--number", "17", "--json"])
+    assert rc == 0
+    assert len(observed) == 1
+    assert observed[0][:6] == [
+        str(command), "repos", "gh", "--require-account", "octo/example", "--",
+    ]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["number"] == 17
+
+
+def test_standalone_legacy_venv_refuses_before_spawning_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    command, _ = _make_venv_slot(tmp_path / "legacy-venv", descriptor=None)
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setattr(cli, "_agent_worktrees_command", lambda: str(command))
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_k: pytest.fail("legacy runtime must not be invoked"),
+    )
+    rc = cli.main(["status", "--repo", "octo/example", "--number", "17", "--json"])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert "repos-gh-v1" in payload["error"]
+    assert "ambient" in payload["error"]
+
+
+def test_standalone_binstub_resolves_legacy_root_slot_and_refuses_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binstub = tmp_path / "local-bin" / "agent-worktrees"
+    binstub.parent.mkdir(parents=True)
+    binstub.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    home = tmp_path / "home"
+    aw_root = home / ".agent-worktrees"
+    slot = aw_root / "versions" / "1.2.3"
+    _, slot_python = _make_venv_slot(slot)
+    (aw_root / "current-version").write_text("1.2.3\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_HOME", str(home))
+
+    prefix = github_peer.resolve_strict_github_prefix(
+        invocation=None, command_resolver=lambda: str(binstub),
+    )
+    assert prefix == [str(slot_python), "-I", "-B", "-X", "utf8", "-m", "agent_worktrees"]
+
+    (aw_root / "current-version").write_text("../escape\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="repos-gh-v1"):
+        github_peer.resolve_strict_github_prefix(
+            invocation=None, command_resolver=lambda: str(binstub),
+        )
+
+
+def test_governed_peer_uses_pinned_prefix_when_descriptor_present_and_refuses_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot = tmp_path / "peer-slot"
+    _, peer_python = _make_venv_slot(slot)
+
+    class _FakePeerLaunch:
+        def pinned_launch_prefix(
+            self, owner: str, own_root: Path, raw_context: str, peer: str,
+        ) -> tuple[list[str], Path]:
+            assert owner == "agent-pull-requests" and peer == "agent-worktrees"
+            return [
+                sys.executable, "-I", "-B", "-X", "utf8", "launcher.py",
+                "--pinned-runtime", str(peer_python), "--runtime-identity", "id-1",
+                owner, str(own_root), raw_context, peer,
+            ], peer_python
+
+    invocation: Any = SimpleNamespace(
+        installation=SimpleNamespace(plugin_root=tmp_path / "own", receipt=tmp_path / "install.json"),
+        require_current=lambda: None,
+        peer_prefix=lambda _launcher: [sys.executable, "-B", "fallback.py"],
+    )
+    monkeypatch.setattr(github_peer, "_load_snapshot_peer_launcher", lambda _inv: _FakePeerLaunch())
+
+    prefix = github_peer.resolve_strict_github_prefix(
+        invocation=invocation,
+        command_resolver=lambda: pytest.fail("governed mode must not consult PATH"),
+    )
+    assert "--pinned-runtime" in prefix and str(peer_python) in prefix
+
+    # Remove descriptor -> governed mode must refuse before launching peer.
+    (_site_packages(slot) / "agent_worktrees" / "repos-gh-v1.json").unlink()
+    with pytest.raises(RuntimeError, match="repos-gh-v1"):
+        github_peer.resolve_strict_github_prefix(
+            invocation=invocation,
+            command_resolver=lambda: pytest.fail("governed mode must not consult PATH"),
+        )
+
+
+def test_governed_peer_falls_back_to_unpinned_resolution_when_retention_bootstrap_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot = tmp_path / "peer-slot"
+    _, peer_python = _make_venv_slot(slot)
+
+    class _UnpinnedPeerLaunch:
+        def pinned_launch_prefix(self, *_args: Any) -> tuple[list[str], Path]:
+            raise ValueError("agent-worktrees: selected runtime has no immutable retention bootstrap")
+
+        def _resolve_peer(
+            self, *_args: Any, allow_native: bool = False,
+        ) -> tuple[dict[str, Any], dict[str, str], Path]:
+            assert allow_native is True
+            return {}, {}, peer_python
+
+    invocation: Any = SimpleNamespace(
+        installation=SimpleNamespace(plugin_root=tmp_path / "own", receipt=tmp_path / "install.json"),
+        require_current=lambda: None,
+        peer_prefix=lambda _launcher: [sys.executable, "-B", "peer_launch.py", "agent-worktrees"],
+    )
+    monkeypatch.setattr(
+        github_peer, "_load_snapshot_peer_launcher", lambda _inv: _UnpinnedPeerLaunch(),
+    )
+
+    prefix = github_peer.resolve_strict_github_prefix(
+        invocation=invocation,
+        command_resolver=lambda: pytest.fail("governed mode must not consult PATH"),
+    )
+    assert prefix == [sys.executable, "-B", "peer_launch.py", "agent-worktrees"]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_ambient_auth_diagnostic_refused_on_status_create_and_merge(
+    monkeypatch: pytest.MonkeyPatch, stream: str,
+) -> None:
+    monkeypatch.setattr(cli, "_github_gh_prefix", lambda: ["verified-aw"])
+    warning = "warning: could not mint a gh token for 'acct'; using ambient auth\n"
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd[:5] == ["verified-aw", "repos", "gh", "--require-account", "octo/example"]
+        stdout = (warning + "https://github.com/octo/example/pull/9\n") if stream == "stdout" else "https://github.com/octo/example/pull/9\n"
+        stderr = warning if stream == "stderr" else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="ambient"):
+        cli._github_status("octo/example", 9)
+    with pytest.raises(RuntimeError, match="ambient"):
+        cli._github_create("octo/example", "feature", None, "Title", "Body", False)
+    with pytest.raises(RuntimeError, match="ambient"):
+        cli._github_merge("octo/example", 9, "squash", False, False)
+
+
+def test_create_with_claimant_dir_operates_from_arbitrary_cwd_and_journals_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    claimant = tmp_path / "tracked-worktree"
+    claimant.mkdir()
+    outside = tmp_path / "unrelated-cwd"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setattr(cli, "_agent_worktrees_prefix", lambda: ["aw-prefix"])
+    monkeypatch.setattr(cli, "_github_gh_prefix", lambda: ["aw-gh-prefix"])
+    calls: list[tuple[list[str], str | None]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs.get("cwd")))
+        if cmd[1:3] == ["get", "worktree-id"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="wt-arbitrary-1\n", stderr="")
+        if cmd[1:4] == ["repos", "gh", "--require-account"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="https://github.com/octo/example/pull/55\n", stderr="",
+            )
+        if cmd[1:4] == ["claims", "add", "pr"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}\n', stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = cli.main([
+        "create",
+        "--repo", "octo/example",
+        "--head", "feature/a",
+        "--title", "Add A",
+        "--claimant-dir", str(claimant),
+        "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["number"] == 55
+    assert payload["claimed_by"] == "wt-arbitrary-1"
+    assert calls[0] == (["aw-prefix", "get", "worktree-id"], str(claimant))
+    assert calls[1][0][:5] == ["aw-gh-prefix", "repos", "gh", "--require-account", "octo/example"]
+    assert calls[1][1] is None
+    assert calls[2][0][:6] == [
+        "aw-prefix", "claims", "add", "pr", "https://github.com/octo/example/pull/55", "--worktree",
+    ]
+    assert calls[2][1] == str(claimant)
+
+
+@pytest.mark.parametrize("bad_mode", ["relative", "missing", "file"])
+def test_create_refuses_invalid_claimant_dir_before_creating_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    bad_mode: str,
+) -> None:
+    if bad_mode == "relative":
+        bad_value = "relative/worktree"
+    elif bad_mode == "missing":
+        bad_value = str(tmp_path / "does-not-exist")
+    else:
+        file_path = tmp_path / "not-a-dir.txt"
+        file_path.write_text("x", encoding="utf-8")
+        bad_value = str(file_path)
+
+    monkeypatch.setattr(
+        cli, "_github_create", lambda *_a, **_k: pytest.fail("must not create PR with invalid claimant-dir"),
+    )
+    rc = cli.main([
+        "create",
+        "--repo", "octo/example",
+        "--head", "feature/a",
+        "--title", "Add A",
+        "--claimant-dir", bad_value,
+        "--json",
+    ])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert "--claimant-dir" in payload["error"]
+
+
+def test_create_refuses_claimant_dir_with_worktrees_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    claimant = tmp_path / "tracked"
+    claimant.mkdir()
+    monkeypatch.setattr(
+        cli, "_cmd_native", lambda *_a, **_k: pytest.fail("must refuse before native dispatch"),
+    )
+    rc = cli.main([
+        "create",
+        "--repo", "octo/example",
+        "--head", "feature/a",
+        "--title", "Add A",
+        "--worktrees-command", str(tmp_path / "aw"),
+        "--claimant-dir", str(claimant),
+        "--json",
+    ])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert "--claimant-dir" in payload["error"]
+
+
+def test_governed_claim_resolution_uses_same_cell_prefix_not_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli, "_agent_worktrees_command", lambda: pytest.fail("governed claim must not consult PATH"),
+    )
+    monkeypatch.setattr(
+        cli, "_WATCH_INVOCATION", SimpleNamespace(snapshot_peer_prefix=lambda: ["same-cell-peer"]),
+    )
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="wt-governed\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert cli._resolve_claimant_worktree_id() == "wt-governed"
+    assert seen == [["same-cell-peer", "get", "worktree-id"]]
