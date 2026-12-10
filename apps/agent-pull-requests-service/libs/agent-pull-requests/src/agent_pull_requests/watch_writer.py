@@ -334,12 +334,22 @@ class WatchWriter:
             timeout=timeout, installation=installation, guard=guard, sealed=True, sealing=True,
         )
 
+    def import_sealed_state_transition(
+        self, *, timeout: float, installation: WatchInstallation | None = None,
+        guard: CutoverLock | None = None,
+    ) -> dict[str, Any]:
+        """Import final legacy state into isolated v2 storage and commit active; no effects."""
+        return self._recover_state_transition(
+            timeout=timeout, installation=installation, guard=guard, sealed=True, importing=True,
+        )
+
     def _recover_state_transition(
         self, *, timeout: float, installation: WatchInstallation | None,
-        guard: CutoverLock | None, sealed: bool, sealing: bool = False,
+        guard: CutoverLock | None, sealed: bool, sealing: bool = False, importing: bool = False,
     ) -> dict[str, Any]:
         from zdd.cutover_lock import lock_path
 
+        from .watch_transition_import import import_sealed
         from .watch_transition_recovery import (
             _controller_environment, recover_prepared, recover_sealed, seal_recovered,
         )
@@ -347,6 +357,7 @@ class WatchWriter:
         with self._operation(timeout) as deadline:
             def validate() -> None:
                 self._validate(
+                    "import-sealed-state-transition" if importing else
                     "seal-recovered-state-transition" if sealing else
                     "recover-sealed-state-transition" if sealed else "recover-prepared-state-transition",
                     deadline,
@@ -381,7 +392,11 @@ class WatchWriter:
             self._strict_custody = True
             self._read_ready = False
             try:
-                recover = seal_recovered if sealing else recover_sealed if sealed else recover_prepared
+                recover = (
+                    import_sealed if importing else
+                    seal_recovered if sealing else
+                    recover_sealed if sealed else recover_prepared
+                )
                 return recover(
                     self.root, self._lease, installation=installation, guard=guard,
                     validate=validate, check_deadline=check_deadline,

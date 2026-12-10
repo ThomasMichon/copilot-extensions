@@ -159,6 +159,27 @@ service fails the read instead of being started. A reader run without the
 switch is not read-only. If no no-wake path is available, use already
 available source snapshots or report that reader unavailable.
 
+## Dynamic PR policy discovery
+
+Do not hardcode per-repository pull-request contribution rules (merge strategy,
+self-merge vs reviewer-merge vs human-merge profile, required review bot, or
+consent labels) in supervisor adapters when the owning workspace tooling already
+declares them. Discover each repository's active PR policy dynamically from:
+
+1. **Repo configuration:** `.agent-worktrees/config.yaml` in the target repo
+   (`pr.strategy`, `pr.provider`, `pr.base`, consent labels, and maintainer
+   self-merge guidance).
+2. **Live PR tool reminders:** `<worktrees-argv> pr-status <pr> --json` and
+   `<worktrees-argv> pr-watch` output (`merge.operation`, `merge.consent_label`,
+   `merge.ready_for_direct_merge`, and `reminder.profile` / `reminder.cautions`).
+3. **Cross-repo narratives:** `<worktrees-argv> related resolve <repo>` and
+   `related doc <repo>` when a worker operates across repositories.
+
+Optionally cache a concise, dated summary of a repo's discovered policy in a
+ledger thread/note for quick reference, and re-verify against the live config or
+`pr-status` whenever a reminder or review gate changes. Never override or bypass
+a repository's declared merge/review policy from stale prose notes.
+
 A live-session registry can be per host: one host's roster may omit sessions
 on another host or in a guest environment on the same machine. Read each host
 in the roster rather than inferring fleet coverage from one registry. A
