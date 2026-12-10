@@ -531,6 +531,10 @@ def _layout(
     if dirs is None:
         return None
     git_dir, common = dirs
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip(_refs._WS)
+    except (OSError, UnicodeDecodeError):
+        return None
     if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
         return None
     if packed_reads is None:
@@ -542,10 +546,6 @@ def _layout(
         if read is None or read[1]:
             return None
         packed = read[0]
-    try:
-        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip(_refs._WS)
-    except (OSError, UnicodeDecodeError):
-        return None
     return git_dir, common, packed, head
 
 
