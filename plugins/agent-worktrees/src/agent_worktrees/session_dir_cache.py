@@ -36,6 +36,8 @@ class WorkspaceMetadata:
     cwd: str
     updated_at: str
     display_text: str
+    started_at_raw: str = ""
+    raw_summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -225,9 +227,23 @@ def _parse_workspace_yaml(ws_path: Path) -> tuple[WorkspaceMetadata, bool]:
             display_text = name.strip()
     if len(display_text) > 60:
         display_text = display_text[:57] + "..."
+    started_val = ws_data.get("created_at") or ws_data.get("updated_at")
+    if started_val is None:
+        started_at_raw = ""
+    elif hasattr(started_val, "isoformat"):
+        started_at_raw = str(started_val.isoformat())
+    else:
+        started_at_raw = str(started_val)
+    raw_sum = ws_data.get("summary") or ws_data.get("name") or ""
+    raw_summary = raw_sum.strip() if isinstance(raw_sum, str) else ""
     return (
         WorkspaceMetadata(
-            has_mapping=True, cwd=cwd, updated_at=updated_at, display_text=display_text,
+            has_mapping=True,
+            cwd=cwd,
+            updated_at=updated_at,
+            display_text=display_text,
+            started_at_raw=started_at_raw,
+            raw_summary=raw_summary,
         ),
         True,
     )
