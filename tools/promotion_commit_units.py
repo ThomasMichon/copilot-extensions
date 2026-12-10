@@ -431,7 +431,7 @@ def verify_packet(
             source_root, manifest, coverage, development_root=development_root, controllers=controllers,
         )
     if development_root is not None:
-        from promotion_development_map import project_coverage, verify_mapping
+        from promotion_development_map import project_coverage, validate_projection, verify_mapping
 
         composition = manifest["composition"]
         if composition["dev_sha"] != source_sha_value or composition["candidate_tree"] != candidate_tree:
@@ -448,10 +448,14 @@ def verify_packet(
             )
             raw = {key: value for key, value in coverage.items()
                    if key not in ("development_mapping", "development_projection")}
-            projection = project_coverage(raw, mapping)
+            if "development_projection" in coverage:
+                projection = project_coverage(raw, mapping)
+            else:
+                validate_projection(raw, mapping)
+                projection = None
         except ValueError as error:
             raise UnitEvidenceError(f"development coverage mapping is invalid: {error}") from error
-        if "development_projection" in coverage and coverage["development_projection"] != projection:
+        if projection is not None and coverage["development_projection"] != projection:
             raise UnitEvidenceError("development coverage projection differs from verified raw hits")
     raw_digests = {
         "manifest_file_sha256": hashlib.sha256(manifest_raw).hexdigest(),

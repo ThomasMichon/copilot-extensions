@@ -584,3 +584,24 @@ def test_hosted_archive_bound_follows_the_evidence_mode(
     else:
         with pytest.raises(ValueError, match="unexpected member inventory"):
             qualification.qualify_units(**unit_case["args"])
+
+
+def test_derived_verify_packet_validates_mapping_without_deepcopy_when_projection_is_absent(
+    unit_case: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    _derived_packet(unit_case)
+    monkeypatch.setattr(
+        copy, "deepcopy",
+        lambda *_a, **_k: pytest.fail("verify_packet must not deepcopy coverage when development_projection is absent"),
+    )
+    verified = derived.verify_packet(
+        unit_case["args"]["unit_packet_dir"],
+        source_sha_value=qualified_case.DEV,
+        source_root=unit_case["args"]["candidate_root"],
+        development_root=unit_case["args"]["dev_root"],
+        candidate_tree=qualified_case.TREE,
+    )
+    assert verified["profile"] == derived.CANDIDATE_PROFILE
+
