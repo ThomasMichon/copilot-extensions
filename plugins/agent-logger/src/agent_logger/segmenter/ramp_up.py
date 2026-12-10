@@ -77,7 +77,7 @@ from agent_logger.segmenter.digest import (
 from agent_logger.segmenter.live_ramp_up import (
     DEFAULT_LIVE_MAX_CHARS,
     build_live_digest,
-    render_live_digest_md,
+    format_live_output,
 )
 from agent_logger.segmenter.platform import detect_machine
 
@@ -573,13 +573,11 @@ def main() -> None:
                 since=args.since,
                 max_chars=args.max_chars,
             )
+            rendered = format_live_output(live_digest, as_json=args.json)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(2)
-        if args.json:
-            print(json.dumps(live_digest, indent=2))
-        else:
-            print(render_live_digest_md(live_digest))
+        print(rendered)
         return
 
     # ── Collate (the shared digest engine) into an ephemeral digest ──
