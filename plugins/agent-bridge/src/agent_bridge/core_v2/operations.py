@@ -398,6 +398,8 @@ class AsyncOperationCoordinator:
         self._in_flight: dict[tuple[str, str], asyncio.Task[OperationRecord]] = {}
         self._register_locks: dict[tuple[str, str], list[Any]] = {}
         self._registrations: set[asyncio.Task[Any]] = set()
+        self._store_futures: set[asyncio.Future[Any]] = set()
+        self._closing = False
 
     def _borrow_register_lock(self, key: tuple[str, str]) -> asyncio.Lock:
         entry = self._register_locks.get(key)
@@ -419,6 +421,13 @@ class AsyncOperationCoordinator:
         else:
             entry[1] = remaining
 
+    async def _run_store(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run one SQLite store call on a worker thread and track its future for shutdown drain."""
+        fut: asyncio.Future[Any] = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+        self._store_futures.add(fut)
+        fut.add_done_callback(self._store_futures.discard)
+        return await asyncio.shield(fut)
+
     async def run(
         self,
         *,
@@ -430,13 +439,18 @@ class AsyncOperationCoordinator:
         retry_failed: bool = False,
     ) -> ExecuteResult:
         """Acquire or converge on ``(scope, dedup_key)`` and run ``fn`` if won."""
+        if self._closing:
+            raise RuntimeError("AsyncOperationCoordinator is shutting down")
         key = (scope, dedup_key)
 
         async def _acquire_and_register() -> tuple[bool, asyncio.Task[OperationRecord] | None, OperationRecord]:
             lock = self._borrow_register_lock(key)
             try:
                 async with lock:
-                    acq = await asyncio.to_thread(
+                    if self._closing:
+                        raise RuntimeError("AsyncOperationCoordinator is shutting down")
+                    prior_task = self._in_flight.get(key)
+                    acq: AcquireResult = await self._run_store(
                         self._store.acquire,
                         scope=scope,
                         dedup_key=dedup_key,
@@ -445,22 +459,26 @@ class AsyncOperationCoordinator:
                         retry_failed=retry_failed,
                     )
                     if not acq.acquired:
-                        existing_task = self._in_flight.get(key)
-                        if existing_task is not None and acq.record.status is OperationStatus.PENDING:
-                            return False, existing_task, acq.record
+                        if acq.record.status is OperationStatus.PENDING:
+                            existing_task = self._in_flight.get(key) or prior_task
+                            if existing_task is not None:
+                                return False, existing_task, acq.record
                         return False, None, acq.record
+
+                    if self._closing:
+                        raise RuntimeError("AsyncOperationCoordinator is shutting down")
 
                     async def _execute() -> OperationRecord:
                         try:
                             result = await fn()
                         except Exception as exc:
-                            return await asyncio.to_thread(
+                            return await self._run_store(
                                 self._store.fail,
                                 scope=scope,
                                 dedup_key=dedup_key,
                                 error=f"{type(exc).__name__}: {exc}",
                             )
-                        return await asyncio.to_thread(
+                        return await self._run_store(
                             self._store.complete,
                             scope=scope,
                             dedup_key=dedup_key,
@@ -493,18 +511,16 @@ class AsyncOperationCoordinator:
         return ExecuteResult(executed=executed, record=record)
 
     async def shutdown(self) -> None:
-        """Cancel and await any still-running internal tasks during daemon shutdown."""
-        pending = list(self._registrations) + list(self._in_flight.values())
-        for task in pending:
-            task.cancel()
-        if pending:
+        """Close admission, cancel in-flight tasks, and drain all SQLite worker futures."""
+        self._closing = True
+        while self._registrations or self._in_flight:
+            pending: list[asyncio.Task[Any]] = list(self._registrations) + list(self._in_flight.values())
+            for task in pending:
+                task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-        # Cancel any execution task spawned right as a registration task finished.
-        stragglers = list(self._in_flight.values())
-        for task in stragglers:
-            task.cancel()
-        if stragglers:
-            await asyncio.gather(*stragglers, return_exceptions=True)
+        while self._store_futures:
+            futures = list(self._store_futures)
+            await asyncio.gather(*futures, return_exceptions=True)
         self._registrations.clear()
         self._in_flight.clear()
         self._register_locks.clear()

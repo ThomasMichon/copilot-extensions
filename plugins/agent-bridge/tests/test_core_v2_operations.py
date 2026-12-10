@@ -404,3 +404,154 @@ def test_async_coordinator_reclaims_register_locks_on_all_exit_paths(tmp_path: P
             await coord.shutdown()
 
     asyncio.run(_run())
+
+
+def test_async_coordinator_shutdown_drains_blocked_store_workers_before_close(tmp_path: Path) -> None:
+    import threading
+
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        entered_complete = threading.Event()
+        release_complete = threading.Event()
+
+        store = OperationStore(db_path)
+        original_complete = store.complete
+
+        def slow_complete(**kwargs: Any) -> Any:
+            entered_complete.set()
+            release_complete.wait(timeout=5.0)
+            return original_complete(**kwargs)
+
+        store.complete = slow_complete  # type: ignore[method-assign]
+        coord = AsyncOperationCoordinator(store)
+
+        async def work() -> dict[str, Any]:
+            return {"persisted": True}
+
+        caller = asyncio.create_task(
+            coord.run(scope="s", dedup_key="drain-me", kind="submit", payload={"p": 1}, fn=work)
+        )
+        await asyncio.to_thread(entered_complete.wait, 5.0)
+
+        shutdown_task = asyncio.create_task(coord.shutdown())
+        await asyncio.sleep(0.02)
+        # Shutdown must wait for the in-flight storage worker before returning.
+        assert not shutdown_task.done()
+
+        release_complete.set()
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        store.complete = original_complete  # type: ignore[method-assign]
+        store.close()
+
+        # Re-open DB to verify the completed result was persisted cleanly without closed-DB errors.
+        with OperationStore(db_path) as check_store:
+            rec = check_store.get(scope="s", dedup_key="drain-me")
+            assert rec is not None
+            assert rec.status is OperationStatus.SUCCEEDED
+            assert rec.result == {"persisted": True}
+
+    asyncio.run(_run())
+
+
+def test_async_coordinator_rejects_new_run_once_shutdown_begins(tmp_path: Path) -> None:
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        started = asyncio.Event()
+        release = asyncio.Event()
+        late_calls = 0
+
+        async def slow_work() -> dict[str, Any]:
+            started.set()
+            await release.wait()
+            return {"ok": True}
+
+        async def late_work() -> dict[str, Any]:
+            nonlocal late_calls
+            late_calls += 1
+            return {"late": True}
+
+        with OperationStore(db_path) as store:
+            coord = AsyncOperationCoordinator(store)
+            first = asyncio.create_task(
+                coord.run(scope="s", dedup_key="first", kind="submit", payload=1, fn=slow_work)
+            )
+            await started.wait()
+
+            shutdown_task = asyncio.create_task(coord.shutdown())
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="shutting down"):
+                await coord.run(scope="s", dedup_key="late", kind="submit", payload=2, fn=late_work)
+
+            await shutdown_task
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert late_calls == 0
+
+    asyncio.run(_run())
+
+
+def test_async_coordinator_duplicate_receives_completed_record_when_task_finishes_mid_acquire(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    async def _run() -> None:
+        db_path = tmp_path / "ops.db"
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        dup_read_pending = threading.Event()
+        release_dup_acquire = threading.Event()
+
+        async def work() -> dict[str, Any]:
+            first_started.set()
+            await release_first.wait()
+            return {"turn_id": "t-99"}
+
+        with OperationStore(db_path) as store:
+            original_acquire = store.acquire
+            acquire_count = 0
+
+            def staged_acquire(**kwargs: Any) -> Any:
+                nonlocal acquire_count
+                res = original_acquire(**kwargs)
+                acquire_count += 1
+                if acquire_count == 2:
+                    assert res.acquired is False
+                    assert res.record.status is OperationStatus.PENDING
+                    dup_read_pending.set()
+                    release_dup_acquire.wait(timeout=5.0)
+                return res
+
+            store.acquire = staged_acquire  # type: ignore[method-assign]
+            coord = AsyncOperationCoordinator(store)
+
+            first = asyncio.create_task(
+                coord.run(scope="s", dedup_key="race-done", kind="submit", payload={"x": 1}, fn=work)
+            )
+            await first_started.wait()
+
+            dup = asyncio.create_task(
+                coord.run(scope="s", dedup_key="race-done", kind="submit", payload={"x": 1}, fn=work)
+            )
+            await asyncio.to_thread(dup_read_pending.wait, 5.0)
+
+            # Complete the first task and let its cleanup callback run BEFORE dup's acquire returns.
+            release_first.set()
+            r1 = await first
+            assert r1.record.status is OperationStatus.SUCCEEDED
+            await asyncio.sleep(0)
+            assert ("s", "race-done") not in coord._in_flight
+
+            release_dup_acquire.set()
+            r2 = await dup
+            assert r2.executed is False
+            assert r2.record.status is OperationStatus.SUCCEEDED
+            assert r2.record.result == {"turn_id": "t-99"}
+
+            store.acquire = original_acquire  # type: ignore[method-assign]
+            await coord.shutdown()
+
+    asyncio.run(_run())
