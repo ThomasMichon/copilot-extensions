@@ -624,20 +624,11 @@ def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
             starts.append(f"'{app}'")
     side = context.recover_to or "legacy"
     if context.uncertain == "legacy-shims-uncertain":
-        side = context.recover_to or read_selector(context.home)
-        repair = (
-            "repair the new-footprint forwarding shims (for example via 'worktree-manager update')"
-            if side == "new"
-            else "restore the legacy launchers from the migration snapshot (or re-run legacy installers)"
-        )
-        return (
-            f"legacy forwarding shims were left incomplete while '{side}' remains selected "
-            f"in {selector_path(context.home)}; services stay stopped and maintenance stays held. "
-            f"To recover: keep '{side}' in {selector_path(context.home)}, {repair}, "
-            f"then remove {maintenance.marker}, {maintenance.sidecar} and "
-            f"{follow.recovery_path(context.home)}, run 'worktree-manager mux-daemon "
-            "ensure', then start "
-            + (", ".join(starts) if starts else "nothing: no service was stopped")
+        return shims.uncertain_recovery_message(
+            side=context.recover_to or read_selector(context.home),
+            selector_file=selector_path(context.home),
+            marker=maintenance.marker, sidecar=maintenance.sidecar,
+            recovery_file=follow.recovery_path(context.home), starts=starts,
         )
     return (
         f"the footprint selector {selector_path(context.home)} could not be read after it "
@@ -876,35 +867,29 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
         })
+        def _reinstate_shims_on_failure(field: str, prefix: str = "") -> None:
+            if read_selector(home) != "new":
+                return
+            try:
+                shims.install(home)
+            except Exception as reinstate:  # noqa: BLE001 - hold maintenance on partial restore
+                context.uncertain, context.recover_to = "legacy-shims-uncertain", "new"
+                journal.update(
+                    state="legacy-shims-uncertain",
+                    restart=_quiesced(context),
+                    **{field: f"{prefix}{type(reinstate).__name__}: {reinstate}"},
+                )
+                states.write_journal(home, journal)
+
         try:
             _run(context, "legacy-shims-remove", lambda: shims.remove(home))
         except Exception:
-            if read_selector(home) == "new":
-                try:
-                    shims.install(home)
-                except Exception as reinstate:  # noqa: BLE001 - hold maintenance on partial restore
-                    context.uncertain, context.recover_to = "legacy-shims-uncertain", "new"
-                    journal.update(
-                        state="legacy-shims-uncertain",
-                        error=f"legacy-shims-uncertain: {type(reinstate).__name__}: {reinstate}",
-                        restart=_quiesced(context),
-                    )
-                    states.write_journal(home, journal)
+            _reinstate_shims_on_failure("error", "legacy-shims-uncertain: ")
             raise
         try:
             _switch_and_verify(context, steps, journal, "legacy", "new")
         except Exception:
-            if read_selector(home) == "new":
-                try:
-                    shims.install(home)
-                except Exception as reinstate:  # noqa: BLE001 - hold maintenance on partial restore
-                    context.uncertain, context.recover_to = "legacy-shims-uncertain", "new"
-                    journal.update(
-                        state="legacy-shims-uncertain",
-                        shimRestoreError=f"{type(reinstate).__name__}: {reinstate}",
-                        restart=_quiesced(context),
-                    )
-                    states.write_journal(home, journal)
+            _reinstate_shims_on_failure("shimRestoreError")
             raise
         journal["state"] = "rolled-back"
         states.write_journal(home, journal)

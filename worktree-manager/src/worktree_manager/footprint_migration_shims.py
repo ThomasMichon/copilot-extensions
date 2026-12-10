@@ -671,3 +671,23 @@ def remove(home: Path) -> dict[str, Any]:
         except OSError:
             pass
     return {"status": "removed", "restored": restored, "removed": removed, "skipped": skipped}
+
+
+def uncertain_recovery_message(
+    *, side: str, selector_file: Path, marker: Path, sidecar: Path,
+    recovery_file: Path, starts: list[str],
+) -> str:
+    """Operator guidance when legacy-shim installation/restoration failed mid-rollback."""
+    repair = (
+        "repair the new-footprint forwarding shims (for example via 'worktree-manager update')"
+        if side == "new"
+        else "restore the legacy launchers from the migration snapshot (or re-run legacy installers)"
+    )
+    return (
+        f"legacy forwarding shims were left incomplete while '{side}' remains selected "
+        f"in {selector_file}; services stay stopped and maintenance stays held. "
+        f"To recover: keep '{side}' in {selector_file}, {repair}, "
+        f"then remove {marker}, {sidecar} and {recovery_file}, run 'worktree-manager mux-daemon "
+        "ensure', then start "
+        + (", ".join(starts) if starts else "nothing: no service was stopped")
+    )
