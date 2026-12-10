@@ -5,7 +5,7 @@
   lightweight Copilot plugins reach them.
 - **Scope:** branch (links cross-cutting and per-plugin child visions)
 - **Status:** Active
-- **Last revised:** 2026-12-04
+- **Last revised:** 2026-12-09
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/install-contract.md`](../../docs/install-contract.md) · each plugin's
   `docs/architecture.md`
@@ -851,8 +851,9 @@ Other host and trust-boundary crossings retain their secured transport.
 Ownership, incarnation and revision checks should prevent wrong-target effects
 and stale replay. Hashing and durable receipts should primarily protect data
 integrity, recovery and reconciliation after interruption, not duplicate the
-boundary's access controls. Disconnects and timeouts must not silently lose
-accepted work or manufacture permission to repeat an uncertain effect.
+boundary's access controls. Disconnects and timeouts preserve durable state and
+rely on caller-supplied deduplication keys, idempotent convergence, and live
+rediscovery rather than distributed positive-proof fences.
 
 ### collision-free-endpoints
 Two plugin services — and the *same* service running on both sides of a shared
@@ -1020,9 +1021,11 @@ transition is best effort, not a prerequisite for explicit new installation.
 Consumers tolerate momentary unavailability, dropped replies and truncated
 streams as network failures: re-resolve the current endpoint, reconnect and
 resume or retry through the service's contract. A missing reply is not proof
-that a side effect did not happen. Retriable flows use durable operation
-identity, deduplication or outcome reconciliation; genuinely unrecoverable
-in-memory work is reported as interrupted, not silently declared successful.
+that a side effect did not happen. Retriable flows use caller-supplied
+deduplication / idempotency keys and receiver tolerance for parallel or
+duplicate requests, rather than blocking recovery until a distributed positive
+proof settles every uncertain outcome; genuinely unrecoverable in-memory work
+is reported as interrupted, not silently declared successful.
 
 Daemons and their sub-daemons tolerate abrupt shutdown like a power outage.
 Reasonably durable state, checkpoints and recoverable ownership let a cold
@@ -1539,3 +1542,9 @@ an incomplete change, the same way an undocumented behavior change is.
   or corrupt switch; no automatic expiry. Realized by the
   `libs/bootstrap-killswitch/` mechanism (vendored per-plugin guard +
   `agent-machines bootstrap-killswitch` CLI).
+
+- **2026-12-09** — Aligned `user-owned-coordination-boundary` and
+  `crash-tolerant-service-recovery` on caller-supplied deduplication /
+  idempotency keys, tolerance for parallel and duplicate requests, and live
+  rediscovery instead of distributed positive-proof fences across networked
+  boundaries.

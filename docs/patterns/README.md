@@ -109,10 +109,13 @@ published files and fire-and-forget Python only.
    Reject excessive per-call guards, defensive uncached refreshes without
    failure backoff, multi-hop shell wrapper chains on hot or polling paths,
    unbatched N-per-item spawns, and coarse locks held across slow I/O, Git, or
-   subprocesses. Keep useful freshness, ownership and integrity checks; do not
-   turn routine authorized IPC into a redundant attestation chain. This
-   principle does not waive any binding invariant or authorize removal of an
-   existing safeguard.
+   subprocesses. Reject distributed positive-proof chains, remote
+   proof-of-death censuses, and cross-network atomicity fences where
+   caller-supplied deduplication keys, duplicate-request tolerance, and live
+   rediscovery achieve reliable convergence. Keep useful freshness, ownership
+   and integrity checks; do not turn routine authorized IPC into a redundant
+   attestation chain. This principle does not waive any binding invariant or
+   authorize removal of an existing safeguard.
 
 ## Design invariants (binding contracts)
 
@@ -194,6 +197,20 @@ core of the principles above; a reviewer checks a change against these.
   See [service-contract-evolution](service-contract-evolution.md). (Serves
   *Vision plugin-services* `version-skew-tolerant-contracts` and
   `interoperate-across-version-skew`.)
+
+- **Distributed operations rely on deduplication keys and duplicate tolerance,
+  not cross-network atomicity.** Across multi-part networked boundaries (local
+  daemons, SSH transports, remote Session Hosts, containers, CodeSpaces, and
+  peer bridges), perfect cross-boundary atomicity and distributed positive
+  proofs of remote absence or death are non-starters. Anti-retry safety uses
+  caller-supplied deduplication / idempotency keys together with receiver
+  tolerance for parallel and duplicate requests (converging concurrent
+  create/ensure calls, queueing or deduplicating repeated submissions, and
+  keeping stop and reattach idempotent), backed by live rediscovery from
+  durable target registrations rather than indefinite fail-closed locks.
+  (Serves *Vision agent-fabric* `trusted-cooperation-with-economical-evidence`,
+  *Vision plugin-services* `crash-tolerant-service-recovery`, *Vision
+  session-hosting*, and *Vision agent-bridge*.)
 
 - **Communication silence and process lifetime are separate clocks.** Services,
   CLIs and tools use a short communication deadline renewed by every received
