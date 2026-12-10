@@ -354,6 +354,16 @@ def plan_registered(
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
+    if (
+        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and name in {"agent-ssh", "agent-ssh-service"}
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
+        return dataclasses.replace(
+            step,
+            status="SKIPPED (protected carrier stays on legacy footprint)",
+            eligible=False,
+        )
     try:
         dver = _deployed_version(step)
     except (OSError, ValueError) as error:
@@ -367,7 +377,6 @@ def plan_registered(
     if (
         check_footprint
         and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
-        and name not in {"agent-ssh", "agent-ssh-service"}
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(
@@ -470,6 +479,16 @@ def plan_module(
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
+    if (
+        environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
+        and name in {"agent-ssh", "agent-ssh-service"}
+        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
+    ):
+        return dataclasses.replace(
+            step,
+            status="SKIPPED (protected carrier stays on legacy footprint)",
+            eligible=False,
+        )
     try:
         dver = _deployed_version(step)
     except (OSError, ValueError) as error:
@@ -482,7 +501,6 @@ def plan_module(
     if (
         check_footprint
         and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
-        and name not in {"agent-ssh", "agent-ssh-service"}
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(

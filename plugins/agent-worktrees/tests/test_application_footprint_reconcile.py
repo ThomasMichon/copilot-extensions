@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -119,6 +120,60 @@ def test_plan_module_and_engine_block_legacy_installer_when_selector_new_without
     )
     assert inv_eng.blocked is False
     assert inv_eng.argv
+
+
+def test_ssh_carriers_excluded_from_new_footprint_portfolio_and_source_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With selector=new, enabled SSH carriers (current or outdated) must not fail check_source_coverage."""
+    from agent_worktrees import update_runtime_source
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    ssh_dir = _fake_plugin(tmp_path, "agent-ssh", version="0.4.12-dev1")
+    logger_dir = _fake_plugin(tmp_path, "agent-logger", version="0.8.0-dev1")
+    # Simulate an already-current legacy SSH runtime on disk too.
+    (tmp_path / ".agent-ssh" / "versions" / "0.4.12-dev1").mkdir(parents=True)
+    (tmp_path / ".agent-ssh" / "current-version").write_text("0.4.12-dev1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        reconcile,
+        "core_installed_payload_dir",
+        lambda name: {"agent-ssh": ssh_dir, "agent-logger": logger_dir}.get(name),
+    )
+
+    ssh_reg = update_runtime_plan.plan_registered("agent-ssh", "windows", force=False, source=None)
+    ssh_mod = update_runtime_plan.plan_module("agent-ssh", ssh_dir, "windows", force=True, source=None)
+    for step in (ssh_reg, ssh_mod):
+        assert step.eligible is False
+        assert step.blocked is False
+        assert step.argv == ()
+        assert "protected carrier" in step.status
+
+    app_source = update_runtime_source.PreparedRuntimeSource(
+        payload=logger_dir,
+        identity=json.dumps({
+            "runtime_source": {
+                "plugin": "agent-logger",
+                "package_version": "0.8.0-dev1",
+                "commit": "a" * 40,
+                "tree": "b" * 40,
+            },
+            "runtime_version": "0.8.0-dev1",
+        }),
+    )
+    logger_step = update_runtime_plan.plan_module(
+        "agent-logger", logger_dir, "windows", force=True, source=app_source, check_footprint=False,
+    )
+    assert logger_step.eligible is True
+    # Only agent-logger is prepared (SSH was excluded by runtime_source_update);
+    # check_source_coverage must accept the portfolio without "missing: agent-ssh".
+    update_runtime_source.check_source_coverage(
+        {"agent-logger": app_source},
+        (ssh_reg, ssh_mod, logger_step),
+    )
 
 
 def test_install_footprint_rejects_malformed_selector_values(tmp_path: Path) -> None:
