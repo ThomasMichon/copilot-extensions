@@ -7,10 +7,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 from ..pr_ado_remediation import Ledger, RemediationError, digest
 from ..pr_author_feedback import outcome
+from . import github_observation
 from .base import ProviderError, reject_copilot_mention, run_cli
 from .github_thread_resolution import _graphql_env, normalize_github_host
 
@@ -107,7 +108,7 @@ def _positive_int(value: object) -> int | None:
 
 def _extract_pull_info(
     repo: str, number: int, pull: Any,
-) -> tuple[int, str, bool, str]:
+) -> tuple[int, str, bool, str, str, str]:
     if not isinstance(pull, dict):
         raise RemediationError("GitHub pull request response is invalid")
     if _positive_int(pull.get("number")) != number:
@@ -126,7 +127,10 @@ def _extract_pull_info(
     head_sha = str(head.get("sha") or "").strip() if isinstance(head, dict) else ""
     if _FULL_SHA_RE.fullmatch(head_sha) is None:
         raise RemediationError("Native PR head commit SHA is unavailable")
-    return repo_id, state, merged, head_sha.lower()
+    head_repo_obj = head.get("repo") if isinstance(head, dict) else None
+    head_repo = str(head_repo_obj.get("full_name") or "").strip() if isinstance(head_repo_obj, dict) else ""
+    head_ref = str(head.get("ref") or "").strip() if isinstance(head, dict) else ""
+    return repo_id, state, merged, head_sha.lower(), head_repo, head_ref
 
 
 class _GitHubFeedbackExecutor:
@@ -155,6 +159,7 @@ class _GitHubFeedbackExecutor:
         self.operation_id = operation_id
         self.body = body
         self.event = event
+        self.api_base = api_base
         self.host = normalize_github_host(provider, api_base)
         self.token = token
         self.token_error = token_error
@@ -183,7 +188,7 @@ class _GitHubFeedbackExecutor:
             raise RemediationError("GitHub authenticated principal login is unavailable")
         return login
 
-    def _read_pull(self) -> tuple[int, str, bool, str]:
+    def _read_pull(self) -> tuple[int, str, bool, str, str, str]:
         status, parsed, detail = _rest_json(
             self.provider, host=self.host, token=self.token,
             method="GET", path=f"repos/{self.repo}/pulls/{self.number}", runner=self.runner,
@@ -191,6 +196,20 @@ class _GitHubFeedbackExecutor:
         if status != 200:
             raise RemediationError(f"GitHub PR read failed (HTTP {status}): {detail}")
         return _extract_pull_info(self.repo, self.number, parsed)
+
+    def _observe_source_ref(self, head_repo: str, head_ref: str) -> str:
+        if not head_repo or not head_ref:
+            raise RemediationError("Native PR source repository/ref is unavailable to verify head freshness")
+        invoke = run_cli if self.runner is None else self.runner
+        obs_fn = cast(Callable[..., dict[str, str]], github_observation.observe_branch)
+        observed = obs_fn(
+            self.provider, head_repo, head_ref,
+            api_base=self.api_base, token=self.token, run=invoke,
+        )
+        live_sha = str(observed.get("head_sha") or "").strip().lower()
+        if _FULL_SHA_RE.fullmatch(live_sha) is None:
+            raise RemediationError("GitHub source ref observation lacked a valid head commit SHA")
+        return live_sha
 
     def _consumed(
         self, ledger_target: str, key: str, prior: dict[str, Any], request_hash: str,
@@ -242,7 +261,7 @@ class _GitHubFeedbackExecutor:
             res["receipt"] = deepcopy(post_receipt)
         res["reconciled"] = True
         try:
-            _, pr_state, merged, head_sha = self._read_pull()
+            _, pr_state, merged, head_sha, _, _ = self._read_pull()
             res["reconciliation_observation"] = {
                 "head_sha": head_sha,
                 "state": "merged" if merged else pr_state,
@@ -415,7 +434,7 @@ class _GitHubFeedbackExecutor:
             try:
                 actor = self._read_actor()
                 self.actor = actor
-                repo_id, _, _, head_sha = self._read_pull()
+                repo_id, _, _, head_sha, _, _ = self._read_pull()
                 self.observed_head = head_sha
             except (
                 ValueError, TypeError, KeyError, AttributeError,
@@ -432,7 +451,7 @@ class _GitHubFeedbackExecutor:
             raise RemediationError(self.token_error)
         actor = self._read_actor()
         self.actor = actor
-        repo_id, pr_state, merged, head_sha = self._read_pull()
+        repo_id, pr_state, merged, head_sha, head_repo, head_ref = self._read_pull()
         self.observed_head = head_sha
         target = "github-" + digest([self.host, repo_id, self.number])
         request_hash = digest([
@@ -448,6 +467,16 @@ class _GitHubFeedbackExecutor:
             return self.result(
                 reason="candidate-changed",
                 error=f"PR head moved before dispatch (expected {self.expected_head}, observed {head_sha})",
+            )
+        live_ref_sha = self._observe_source_ref(head_repo, head_ref)
+        if live_ref_sha != self.expected_head:
+            self.observed_head = live_ref_sha
+            return self.result(
+                reason="candidate-changed",
+                error=(
+                    f"PR source ref {head_repo}:{head_ref} moved before dispatch "
+                    f"(expected {self.expected_head}, observed {live_ref_sha})"
+                ),
             )
 
         pending = self.result(
