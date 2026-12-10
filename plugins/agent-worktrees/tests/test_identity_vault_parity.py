@@ -108,10 +108,20 @@ def test_require_encrypted_persists_preserves_and_fails_closed(
     assert not settings.policy_path().exists()
 
     # Ordinary setup without strict flags preserves exact legacy response keys
-    assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 0
-    assert json.loads(capsys.readouterr().out) == {
-        "version": 1, "configured": True, "ready": True, "key": "reused",
-    }
+    # AND must never unlink a strict policy enabled concurrently during setup!
+    def enable_concurrent_strict(selected: dict[str, Any]) -> dict[str, Any]:
+        settings.save_policy(require_encrypted=True)
+        return {"version": 1, "ready": True, "cache_only": True, "roundtrip": True}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "_fresh_probe", enable_concurrent_strict)
+        assert cli.cmd_identity_vault(_vault_args("setup", require_encrypted=None)) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "version": 1, "configured": True, "ready": True, "key": "reused",
+        }
+    assert settings.policy_path().is_file()
+    assert identity_marker.is_encrypted_identity_required() is True
+    settings.save_policy(require_encrypted=False)
 
     # Non-boolean require_encrypted is rejected by policy validation
     with pytest.raises(ValueError, match="boolean"):

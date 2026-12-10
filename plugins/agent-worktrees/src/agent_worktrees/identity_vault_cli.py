@@ -218,7 +218,8 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
                 settings.save_settings(selected)
             else:
                 settings.save_settings(selected)
-                settings.save_policy(require_encrypted=False)
+                if req_opt is False:
+                    settings.save_policy(require_encrypted=False)
             result = {
                 "version": 1, "configured": True, "ready": True,
                 "key": provisioned["status"],
