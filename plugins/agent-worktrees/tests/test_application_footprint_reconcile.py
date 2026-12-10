@@ -64,7 +64,7 @@ def test_ssh_carriers_stay_on_legacy_footprint_when_selector_new(
     assert resolution.runtime_root == tmp_path / ".agent-ssh"
 
 
-def test_plan_module_and_engine_skip_legacy_installer_when_selector_new_without_app_packet(
+def test_plan_module_and_engine_block_legacy_installer_when_selector_new_without_app_packet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
@@ -73,21 +73,31 @@ def test_plan_module_and_engine_skip_legacy_installer_when_selector_new_without_
 
     logger_dir = _fake_plugin(tmp_path, "agent-logger")
     aw_dir = _fake_plugin(tmp_path, "agent-worktrees")
+    expected_status = "application footprint requires prepared application packet (run worktree-manager update)"
 
     mod_step = update_runtime_plan.plan_module(
         "agent-logger", logger_dir, "windows", force=True, source=None,
     )
     assert mod_step.argv == ()
-    assert mod_step.status == "SKIPPED (application footprint; run worktree-manager update)"
-    assert mod_step.blocked is False
+    assert mod_step.status == expected_status
+    assert mod_step.blocked is True
     assert mod_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-logger"
+
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda name: logger_dir if name == "agent-logger" else None)
+    reg_step = update_runtime_plan.plan_registered(
+        "agent-logger", "windows", force=True, source=None,
+    )
+    assert reg_step.argv == ()
+    assert reg_step.status == expected_status
+    assert reg_step.blocked is True
+    assert reg_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-logger"
 
     eng_step = update_runtime_plan.plan_engine(
         aw_dir, "windows", force=True, source=None,
     )
     assert eng_step.argv == ()
-    assert eng_step.status == "SKIPPED (application footprint; run worktree-manager update)"
-    assert eng_step.blocked is False
+    assert eng_step.status == expected_status
+    assert eng_step.blocked is True
     assert eng_step.runtime_root == tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
 
 

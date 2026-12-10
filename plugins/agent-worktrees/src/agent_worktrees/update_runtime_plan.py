@@ -370,7 +370,7 @@ def plan_registered(
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(
-            step, status="SKIPPED (application footprint; run worktree-manager update)",
+            step, status="application footprint requires prepared application packet (run worktree-manager update)",
         )
     context = environment.get("COPILOT_EXTENSIONS_CONTEXT")
     if context is not None:
@@ -484,7 +484,7 @@ def plan_module(
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(
-            step, status="SKIPPED (application footprint; run worktree-manager update)",
+            step, status="application footprint requires prepared application packet (run worktree-manager update)",
         )
     # Modules historically use install/update even in a selected cell. Never
     # replace that contract with the registered-runtime init/cell-provision path.
@@ -641,7 +641,7 @@ def plan_engine(
         and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
     ):
         return dataclasses.replace(
-            step, status="SKIPPED (application footprint; run worktree-manager update)",
+            step, status="application footprint requires prepared application packet (run worktree-manager update)",
         )
     prefix = _shell_prefix(
         plugin_dir, platform_name,

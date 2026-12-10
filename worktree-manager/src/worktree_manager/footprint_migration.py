@@ -679,6 +679,13 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
         }
         if opts:
             journal["restartOptions"] = opts
+    if context.direction == FORWARD and shims.shims_enabled(context.legacy_shims):
+        held = shims.reinstate_on_failure(
+            context.home, selector=read_selector(context.home), journal=journal,
+            field="shimRestoreError", prefix="", restart=_quiesced(context),
+        )
+        if held is not None:
+            context.uncertain, context.recover_to = held
 
 
 def _switch_and_verify(
@@ -790,17 +797,11 @@ def _switch_and_verify(
                 _run(context, "legacy-shims-remove", lambda: shims.remove(home))
             except Exception as shim_error:
                 context.uncertain, context.recover_to = "legacy-shims-uncertain", previous
-                journal.update(
-                    state="legacy-shims-uncertain",
-                    error=f"{type(error).__name__}: {error}",
-                    shimRemoveError=f"{type(shim_error).__name__}: {shim_error}",
-                    restart=_quiesced(context),
-                )
+                journal.update(state="legacy-shims-uncertain", error=f"{type(error).__name__}: {error}",
+                               shimRemoveError=f"{type(shim_error).__name__}: {shim_error}", restart=_quiesced(context))
                 states.write_journal(home, journal)
-                raise RuntimeError(
-                    "legacy forwarding shims could not be restored after switch rollback; "
-                    "services stay stopped and maintenance stays held"
-                ) from shim_error
+                raise RuntimeError("legacy forwarding shims could not be restored after switch rollback; "
+                                   "services stay stopped and maintenance stays held") from shim_error
         try:
             _run(context, "handoff", lambda: steps.restored(context))
         except Exception as handoff:  # noqa: BLE001 - the outgoing services still resume

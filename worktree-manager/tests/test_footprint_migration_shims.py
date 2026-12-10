@@ -823,3 +823,34 @@ def test_remove_raises_and_retains_ledger_when_backup_missing_or_corrupted(tmp_p
     assert not ledger_file.is_file()
     assert legacy_wm.read_text(encoding="utf-8") == "# original legacy wm\n"
 
+
+def test_keep_new_after_shim_failure_with_incoming_writes_holds_or_completes_shims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When shim install fails after incoming services wrote state, _keep() completes shims or holds maintenance."""
+    from _footprint_migration_fixtures import FakeSteps, isolate_home, legacy_profile, run
+
+    from worktree_manager import footprint_migration as migration
+
+    home = isolate_home(tmp_path, monkeypatch)
+    legacy_profile(home)
+
+    class IncomingWriteSteps(FakeSteps):
+        def switch(self, context: Any) -> dict[str, Any]:
+            result = super().switch(context)
+            # Simulate incoming service writing new state during switch before shim install fails.
+            written = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml"
+            written.write_text("mode: mutated-by-incoming\n", encoding="utf-8")
+            return result
+
+    steps = IncomingWriteSteps(home)
+    monkeypatch.setattr(shims, "install", lambda _h, **_kw: (_ for _ in ()).throw(OSError("shim write failed")))
+
+    result = run(migration.apply, home, steps)
+    assert result["outcome"] == "failed", result
+    assert result["uncertain"] == "legacy-shims-uncertain"
+    assert "keep 'new'" in result["recovery"]
+    assert "repair the new-footprint forwarding shims" in result["recovery"]
+    assert "resume" not in steps.calls, steps.calls
+    assert (home / ".copilot-extensions" / "maintenance").is_file()
+
