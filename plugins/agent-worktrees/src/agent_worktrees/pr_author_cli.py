@@ -100,7 +100,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
             "source-push": supported, "remote-evidence": False,
             "worker-policy-config": pr.enabled and pr.provider in ("azure-devops", "github"),
             "worker-policy-export": True,
-            "draft-ready": supported,
+            "draft-ready": thread_supported,
             "reviewer-request": pr.enabled and pr.provider == "github",
             "thread-resolve": thread_supported,
             "thread-reopen": thread_supported,
