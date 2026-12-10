@@ -473,6 +473,9 @@ class LiveSessionInfo(BaseModel):
     #: Coarse turn-state from the represented event tail: "running" | "idle" | None.
     turn_state: str | None = None
     last_activity_at: float | None = None
+    #: Timestamp of the most recent observed root ``assistant.turn_end``,
+    #: tracked separately from inbound-message ``last_activity_at``.
+    last_turn_completed_at: float | None = None
     #: Friendly liveness label computed on read: active / stalled / idle / None.
     liveness: str | None = None
     #: Operator-driven session's latest progress beat (parsed object) or None

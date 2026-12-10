@@ -5,14 +5,59 @@ from __future__ import annotations
 import argparse
 from typing import Any, cast
 
-from . import config as cfg
-from . import git_ops, output, profile_assignment, python_cache_diagnostics, sessions, tracking
+from . import charter_metadata, config as cfg
+from . import git_ops, output, profile_assignment, python_cache_diagnostics, sessions, tracking, worktree_identity
 
 
 def _core() -> Any:
     from . import __main__ as core
 
     return core
+
+
+def _write_charter_sidecar(
+    args: argparse.Namespace,
+    *,
+    charter_kind: str | None,
+    root_goal: str | None,
+    effort_ref: str | None,
+    delivery_bar: str | None,
+    emit_output: bool,
+) -> int:
+    config = cfg.load_config()
+    wid = worktree_identity._infer_worktree_id(getattr(args, "worktree_id", None), config)
+    if not wid:
+        output.err("Could not determine worktree ID. Run from inside a worktree or pass --worktree-id.")
+        return 1
+    wid = worktree_identity._resolve_worktree_id(wid)
+    tracking_dir = cfg.tracking_dir()
+    if not (tracking_dir / f"{wid}.yaml").exists():
+        output.err(f"Tracking file not found for {wid}. Cannot update charter metadata.")
+        return 1
+    try:
+        updated = charter_metadata.update_charter(
+            tracking_dir,
+            wid,
+            charter_kind=charter_kind,
+            root_goal=root_goal,
+            effort_ref=effort_ref,
+            delivery_bar=delivery_bar,
+        )
+    except ValueError as exc:
+        output.err(str(exc))
+        return 1
+    if emit_output:
+        if getattr(args, "json", False):
+            output._json_output(
+                {
+                    "ok": True,
+                    "worktree_id": wid,
+                    "charter": updated.to_dict() if updated is not None else None,
+                }
+            )
+        else:
+            output.ok(f"Updated charter metadata for {wid}")
+    return 0
 
 
 def add_parsers(sub: Any) -> None:
@@ -81,6 +126,27 @@ def add_parsers(sub: Any) -> None:
         help="Clear the paused flag (write mode)",
     )
     p.add_argument(
+        "--charter-kind",
+        default=None,
+        choices=(*charter_metadata.VALID_CHARTER_KINDS, ""),
+        help="Set owner-authored charter kind: completion, standing, exploratory, or '' to clear",
+    )
+    p.add_argument(
+        "--root-goal",
+        default=None,
+        help="Set owner-authored outcome-shaped root goal in the worktree charter sidecar",
+    )
+    p.add_argument(
+        "--effort-ref",
+        default=None,
+        help="Set owner-authored effort path/ref in the worktree charter sidecar",
+    )
+    p.add_argument(
+        "--delivery-bar",
+        default=None,
+        help="Set owner-authored delivery bar (e.g. merged, live-verified) in the worktree charter sidecar",
+    )
+    p.add_argument(
         "--worktree-id",
         default=None,
         help="Target worktree id for write mode (default: inferred from CWD)",
@@ -118,14 +184,34 @@ def cmd_status(args: argparse.Namespace) -> int:
         output.err("Pass only one of --paused / --unpaused.")
         return 1
     _paused = True if _pa else (False if _unpa else None)
-    if (
+    _charter_kind = getattr(args, "charter_kind", None)
+    _root_goal = getattr(args, "root_goal", None)
+    _effort_ref = getattr(args, "effort_ref", None)
+    _delivery_bar = getattr(args, "delivery_bar", None)
+    has_charter = any(
+        val is not None
+        for val in (_charter_kind, _root_goal, _effort_ref, _delivery_bar)
+    )
+    has_disp = (
         _summary is not None or _title is not None or _activity is not None
         or _follow is not None or _paused is not None
-    ):
-        return cast(int, _core()._cmd_status_write(
-            args, summary=_summary, title=_title, activity=_activity,
-            follow_up=_follow, paused=_paused,
-        ))
+    )
+    if has_disp or has_charter:
+        if has_disp:
+            rc = cast(int, _core()._cmd_status_write(
+                args, summary=_summary, title=_title, activity=_activity,
+                follow_up=_follow, paused=_paused,
+            ))
+            if rc != 0 or not has_charter:
+                return rc
+        return _write_charter_sidecar(
+            args,
+            charter_kind=_charter_kind,
+            root_goal=_root_goal,
+            effort_ref=_effort_ref,
+            delivery_bar=_delivery_bar,
+            emit_output=not has_disp,
+        )
 
     # worktree-status-core: history read mode (per-worktree), orthogonal to the
     # fleet read below.

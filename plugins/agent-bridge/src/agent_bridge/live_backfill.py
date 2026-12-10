@@ -58,7 +58,10 @@ class HistoryBackfill:
         if reason is not None:
             with self._lock:  # nothing to wait for: never hold its events
                 self._pending.pop(sid, None)
-                self._done.add(sid)
+                # Transient staleness/busy refusal should retry on the next live
+                # heartbeat rather than permanently blacklisting backfill.
+                if reason not in ("stale", "session_stale", "session_busy"):
+                    self._done.add(sid)
             return False
         return True
 
@@ -72,6 +75,19 @@ class HistoryBackfill:
         for sid, p in expired:
             for batch in p["held"]:
                 store.ingest(sid, batch, worktree_id=worktree_of(sid))
+
+    def held_event_ids(self, session_id: str) -> frozenset[str]:
+        """Return SDK event IDs currently held while *session_id*'s replay is pending."""
+        with self._lock:
+            pending = self._pending.get(session_id)
+            if pending is None:
+                return frozenset()
+            return frozenset(
+                str(ev["id"])
+                for batch in pending["held"]
+                for ev in batch
+                if isinstance(ev, dict) and isinstance(ev.get("id"), str) and ev["id"]
+            )
 
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                worktree_id: str | None) -> int:

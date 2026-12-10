@@ -436,7 +436,7 @@ def _classify_git_state(
         in_backoff_scope = git_classification_memo.fetch_backoff_active()
         if in_backoff_scope and git_classification_memo.fetch_backed_off(fetch_key):
             fetch_failed = True
-        elif not (in_backoff_scope and git_classification_memo.fetch_satisfied_in_scope(fetch_key)):
+        elif not (in_backoff_scope and git_classification_memo.fetch_satisfied_in_scope(fetch_key, worktree_path=str(path))):
             try:
                 fetch_r = _g("fetch", "--no-tags", remote, default_branch, "--quiet")
             except subprocess.TimeoutExpired:

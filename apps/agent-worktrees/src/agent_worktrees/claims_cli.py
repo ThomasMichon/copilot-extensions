@@ -24,6 +24,7 @@ from . import (
     obligations,
     output,
     producer_views_cli,
+    terminal_claim_reconcile,
     tracking,
     tracking_claims,
     worktree_identity,
@@ -618,6 +619,12 @@ def _claims_sweep(args: argparse.Namespace) -> int:
                     safe_of=_safe,
                     save=False,
                 )
+                cached_pr_refs = terminal_claim_reconcile.release_cached_terminal_pr_claims(rec)
+                if cached_pr_refs:
+                    seen_refs = {c.ref for c in flipped}
+                    for claim in rec.resources:
+                        if claim.ref in cached_pr_refs and claim.ref not in seen_refs:
+                            flipped.append(claim)
                 if flipped:
                     tracking.save_record(rec, rec_path)
                     # Append immediately, still inside this record's own
@@ -649,6 +656,12 @@ def _claims_sweep(args: argparse.Namespace) -> int:
                 safe_of=_safe,
                 save=False,
             )
+            cached_pr_refs = terminal_claim_reconcile.release_cached_terminal_pr_claims(rec)
+            if cached_pr_refs:
+                seen_refs = {c.ref for c in flipped}
+                for claim in rec.resources:
+                    if claim.ref in cached_pr_refs and claim.ref not in seen_refs:
+                        flipped.append(claim)
         for c in flipped:
             reclaimed.append({"owner": rec.worktree_id, "kind": c.kind, "ref": c.ref})
         if flipped and not apply:

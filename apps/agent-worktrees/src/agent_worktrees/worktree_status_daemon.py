@@ -174,7 +174,7 @@ def build_cached_compute(
         else:
             from . import git_classification_memo
 
-            with git_classification_memo.fetch_backoff_scope():
+            with git_classification_memo.fetch_backoff_scope(reuse_seconds=FETCH_REUSE_SECONDS):
                 bundle = cache.get_or_refresh(
                     project,
                     worktree_id,
@@ -240,6 +240,11 @@ def rendezvous_fields(server: CoalescingServer) -> dict[str, Any]:
 #: refresh rate -- and its Git process spawns -- to a third of a 10s cadence.
 SWEEP_INTERVAL_SECONDS = 30.0
 
+#: Reuse a recent successful repository-wide ``git fetch`` across staggered
+#: background sweep ticks and non-forced cache misses (1/3 of the 180s bundle
+#: TTL). Explicit ``force=True`` requests bypass this scope and always fetch.
+FETCH_REUSE_SECONDS = 60.0
+
 
 def start_sweep_thread(
     cache: WorktreeStatusCache,
@@ -273,7 +278,9 @@ def start_sweep_thread(
                 if activity_event is not None:
                     activity_event.set()
                 try:
-                    with git_classification_memo.fetch_backoff_scope():
+                    with git_classification_memo.fetch_backoff_scope(
+                        reuse_seconds=FETCH_REUSE_SECONDS,
+                    ):
                         cache.sweep_due(refresh=refresh)
                 except Exception:
                     continue

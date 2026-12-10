@@ -970,3 +970,16 @@ class _SchemaMixin:
                 validate_managed_messages(conn)
                 conn.execute("UPDATE schema_version SET version=?", (51,))
             log.info("Schema migrated to version 51: original managed message queue receipts")
+
+        if from_version < 52:
+            live_cols = {
+                r[1]
+                for r in conn.execute("PRAGMA table_info(live_sessions)").fetchall()
+            }
+            if "last_turn_completed_at" not in live_cols:
+                conn.execute(
+                    "ALTER TABLE live_sessions ADD COLUMN last_turn_completed_at REAL"
+                )
+            conn.execute("UPDATE schema_version SET version=?", (52,))
+            conn.commit()
+            log.info("Schema migrated to version 52: live_sessions.last_turn_completed_at")

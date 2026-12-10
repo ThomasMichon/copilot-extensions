@@ -72,6 +72,7 @@ _UNSAFE = ("@{", "..", "^", "~", ":", "?", "*", "[", "\\", " ", "\t")
 #: Git trims only ASCII whitespace; ref names may contain Unicode whitespace.
 _WS = " \t\r\n"
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_INCLUDE_SECTION = re.compile(r"\[\s*include(?:if\b|[^\]\n]*\])", re.IGNORECASE)
 _PACKED_REFS_MAX_CHARS = 2_000_000
 _CONFIG_ENV = frozenset({
     "GIT_ATTR_NOSYSTEM", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
@@ -82,6 +83,8 @@ _lock = threading.Lock()
 _entries: collections.OrderedDict[Key, tuple[float, WorktreeStateInfo]] = collections.OrderedDict()
 _cherry_backoff: collections.OrderedDict[Key, float] = collections.OrderedDict()
 _fetch_backoff: collections.OrderedDict[FetchKey, float] = collections.OrderedDict()
+# FetchKey -> (recorded_monotonic, normalized_common_dir, ref_and_config_fingerprint)
+_recent_fetches: collections.OrderedDict[FetchKey, tuple[float, str, Key]] = collections.OrderedDict()
 
 
 @dataclasses.dataclass
@@ -98,23 +101,33 @@ _VERDICT: contextvars.ContextVar[Verdict | None] = contextvars.ContextVar(
 _FETCH_BACKOFF_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fetch_backoff_active", default=False,
 )
-_SWEEP_FETCHED: contextvars.ContextVar[set[FetchKey] | None] = contextvars.ContextVar(
+_SWEEP_FETCHED: contextvars.ContextVar[dict[FetchKey, str | None] | None] = contextvars.ContextVar(
     "sweep_fetched_keys", default=None,
+)
+_FETCH_REUSE_SECONDS: contextvars.ContextVar[float] = contextvars.ContextVar(
+    "fetch_reuse_seconds", default=0.0,
 )
 
 
 @contextlib.contextmanager
-def fetch_backoff_scope() -> Iterator[None]:
+def fetch_backoff_scope(*, reuse_seconds: float = 0.0) -> Iterator[None]:
     """Allow timed-out ``git fetch`` probes to back off and deduplicate sibling
-    linked-worktree fetches sharing a repository common dir inside background sweeps."""
+    linked-worktree fetches sharing a repository common dir inside background sweeps.
+
+    When ``reuse_seconds > 0``, a successful fetch for the same ``FetchKey``
+    recorded within that window also satisfies sibling worktrees across staggered
+    sweep ticks; explicit forced refreshes run outside this scope and always fetch.
+    """
     token = _FETCH_BACKOFF_ACTIVE.set(True)
+    reuse_token = _FETCH_REUSE_SECONDS.set(max(0.0, float(reuse_seconds)))
     fetched = _SWEEP_FETCHED.get()
-    fetched_token = _SWEEP_FETCHED.set(set()) if fetched is None else None
+    fetched_token = _SWEEP_FETCHED.set({}) if fetched is None else None
     try:
         yield
     finally:
         if fetched_token is not None:
             _SWEEP_FETCHED.reset(fetched_token)
+        _FETCH_REUSE_SECONDS.reset(reuse_token)
         _FETCH_BACKOFF_ACTIVE.reset(token)
 
 
@@ -292,6 +305,7 @@ def note_fetch_timeout(fetch_key: FetchKey | None) -> None:
     if fetch_key is None:
         return
     with _lock:
+        _recent_fetches.pop(fetch_key, None)
         _fetch_backoff[fetch_key] = time.monotonic()
         _fetch_backoff.move_to_end(fetch_key)
         while len(_fetch_backoff) > MAX_ENTRIES:
@@ -314,25 +328,152 @@ def fetch_backed_off(fetch_key: FetchKey | None) -> bool:
         return True
 
 
-def fetch_satisfied_in_scope(fetch_key: FetchKey | None) -> bool:
-    """Whether ``fetch_key`` already succeeded during the active sweep scope."""
+def _config_has_untracked_include(path: Path, stamp: Any) -> bool:
+    """True when an existing Git config file contains ``include``/``includeIf`` or cannot be read."""
+    if stamp is None:
+        return False
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return any(
+        _INCLUDE_SECTION.search(line) is not None
+        for line in text.splitlines()
+        if not line.lstrip().startswith(("#", ";"))
+    )
+
+
+def _inherited_has_include(inherited: tuple[tuple[str, str], ...]) -> bool:
+    for name, value in inherited:
+        lower = value.lower()
+        if name == "GIT_CONFIG_PARAMETERS" and "include" in lower:
+            return True
+        if name.startswith("GIT_CONFIG_KEY_") and lower.startswith(("include.", "includeif.")):
+            return True
+    return False
+
+
+def _fetch_context(
+    worktree_path: str | None, remote: str, default_branch: str,
+) -> tuple[str, Key] | None:
+    """Return ``(normalized_common_dir, fingerprint)`` for the shared remote ref and config."""
+    if not worktree_path:
+        return None
+    inherited = _inherited_config()
+    if inherited is None or _inherited_has_include(inherited):
+        return None
+    dirs = _git_dirs(Path(worktree_path))
+    if dirs is None:
+        return None
+    git_dir, common = dirs
+    if (common / "reftable").exists():
+        return None
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return None
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
+    config_files = (
+        common / "config",
+        git_dir / "config.worktree",
+        xdg / "config",
+        Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
+    )
+    config_stamps = tuple(_stamp(target) for target in config_files)
+    if any(
+        _config_has_untracked_include(target, stamp)
+        for target, stamp in zip(config_files, config_stamps, strict=True)
+    ):
+        return None
+    packed = _packed_refs(common)
+    if packed is None:
+        return None
+    upstream_ref = _resolve(f"{remote}/{default_branch}", git_dir, common, packed)
+    if upstream_ref is None:
+        return None
+    common_key = os.path.normcase(os.path.normpath(str(common)))
+    return common_key, (inherited, config_stamps, upstream_ref)
+
+
+def fetch_satisfied_in_scope(
+    fetch_key: FetchKey | None, *, worktree_path: str | None = None,
+) -> bool:
+    """Whether ``fetch_key`` already succeeded in this sweep or its reuse window."""
     if fetch_key is None:
         return False
     fetched = _SWEEP_FETCHED.get()
-    return fetched is not None and fetch_key in fetched
+    if fetched is not None and fetch_key in fetched:
+        return True
+    reuse_seconds = _FETCH_REUSE_SECONDS.get()
+    if reuse_seconds <= 0.0:
+        return False
+    current = _fetch_context(worktree_path, fetch_key[1], fetch_key[2])
+    if current is None:
+        return False
+    current_common, current_fp = current
+    now = time.monotonic()
+    with _lock:
+        entry = _recent_fetches.get(fetch_key)
+        if entry is None:
+            return False
+        recorded, stored_common, stored_fp = entry
+        if (
+            not (0.0 <= now - recorded < reuse_seconds)
+            or stored_common != current_common
+            or stored_fp != current_fp
+        ):
+            _recent_fetches.pop(fetch_key, None)
+            return False
+        _recent_fetches.move_to_end(fetch_key)
+        return True
 
 
 def note_fetch_succeeded(
     fetch_key: FetchKey | None, *, worktree_path: str | None = None,
 ) -> None:
     """Record a successful fetch for this sweep and clear any prior backoff."""
+    ctx = (
+        _fetch_context(worktree_path, fetch_key[1], fetch_key[2])
+        if fetch_key is not None
+        else None
+    )
+    common_key_opt: str | None = ctx[0] if ctx is not None else None
+    if common_key_opt is None and worktree_path:
+        dirs = _git_dirs(Path(worktree_path))
+        if dirs is not None:
+            common_key_opt = os.path.normcase(os.path.normpath(str(dirs[1])))
     if fetch_key is not None:
         fetched = _SWEEP_FETCHED.get()
         if fetched is not None:
-            fetched.add(fetch_key)
+            if common_key_opt is not None:
+                # A conflicting sibling (e.g. different config.worktree remote) shares
+                # the repository's refs/remotes/* namespace; evict other keys for it.
+                for other in [
+                    k for k, v in fetched.items()
+                    if k != fetch_key and k[1] == fetch_key[1] and k[2] == fetch_key[2]
+                    and v == common_key_opt
+                ]:
+                    fetched.pop(other, None)
+            fetched[fetch_key] = common_key_opt
+    now = time.monotonic()
     with _lock:
         if fetch_key is not None:
             _fetch_backoff.pop(fetch_key, None)
+            if common_key_opt is not None:
+                for other in [
+                    k for k, v in _recent_fetches.items()
+                    if k != fetch_key and k[1] == fetch_key[1] and k[2] == fetch_key[2]
+                    and v[1] == common_key_opt
+                ]:
+                    _recent_fetches.pop(other, None)
+            if ctx is not None:
+                common_key, fp = ctx
+                _recent_fetches[fetch_key] = (now, common_key, fp)
+                _recent_fetches.move_to_end(fetch_key)
+                while len(_recent_fetches) > MAX_ENTRIES:
+                    _recent_fetches.popitem(last=False)
+            else:
+                _recent_fetches.pop(fetch_key, None)
         need_scan = worktree_path is not None and bool(_fetch_backoff)
     if not need_scan or worktree_path is None:
         return
@@ -376,6 +517,7 @@ def clear() -> None:
         _entries.clear()
         _cherry_backoff.clear()
         _fetch_backoff.clear()
+        _recent_fetches.clear()
     _cached_packed_refs.cache_clear()
 
 

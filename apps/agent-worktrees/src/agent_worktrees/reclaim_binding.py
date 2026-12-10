@@ -10,7 +10,7 @@ import platform
 import os
 import re
 
-from . import locks, process_table_cache, sessions, tracking
+from . import locks, process_table_cache, session_dir_cache, sessions, tracking
 
 
 def resolve_bound_copilots(
@@ -92,8 +92,13 @@ def resolve_bound_copilots(
                 if state is True:
                     live_pids.append(pid)
         else:
+            raw_pids = (
+                session_dir_cache.read_lock_pids_cached(entry, reclaim._lock_pids_checked)
+                if reclaim._lock_pids is reclaim._read_lock_pids
+                else reclaim._lock_pids(entry)
+            )
             live_pids = [
-                pid for pid in reclaim._lock_pids(entry)
+                pid for pid in raw_pids
                 if sessions._is_process_alive(pid)
                 and sessions._is_copilot_process(pid)
             ]
