@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from agent_procutil.owned_budget import OwnedExecutionBudget
 
 from .filtered_state import Checkpoint, Document
+from .native_command import NativeCommandNotStarted
 from .repository_native import RepositoryNativeUnavailable, RepositoryNativeUnsupported, _invoke
 from .repository_projection import validate_identity
 from .snapshot_batch_state import PROTOCOL, _instant
@@ -55,9 +56,9 @@ def _text(value: object, maximum: int = 128) -> bool:
     return isinstance(value, str) and len(value) <= maximum and all(ord(c) >= 32 for c in value)
 
 
-def decode(
+def _decode_detail(
     raw: str, binding: NativeObservationBinding, numbers: tuple[int, ...],
-) -> tuple[dict[int, PRSnapshot | None], Document | None, bool]:
+) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool]:
     if len(raw.encode()) > 1_048_576:
         raise ValueError("native batch exceeds its capture bound")
     value = json_object(raw.encode())
@@ -132,17 +133,24 @@ def decode(
     ):
         raise ValueError("prefix refusal contradicts a started query")
     resolved = prefix_refused or backoff is not None or not value["stop_reason"] and quota is not None
+    return result, backoff, resolved, prefix_refused
+
+
+def decode(
+    raw: str, binding: NativeObservationBinding, numbers: tuple[int, ...],
+) -> tuple[dict[int, PRSnapshot | None], Document | None, bool]:
+    result, backoff, resolved, _ = _decode_detail(raw, binding, numbers)
     return result, backoff, resolved
 
 
-def acquire(
+def acquire_outcome(
     binding: NativeObservationBinding, numbers: tuple[int, ...], *, checkpoint: Checkpoint,
     deadline: float, on_admitted: Callable[[float], None],
-) -> tuple[dict[int, PRSnapshot | None], Document | None, bool]:
+) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool]:
     budget = OwnedExecutionBudget(deadline - 1, 2)
     remaining = min(60, math.floor(budget.execution_deadline - time.monotonic()))
     if remaining < MINIMUM_QUERY_SECONDS:
-        raise RepositoryNativeUnavailable(qualified=True)
+        raise NativeCommandNotStarted("snapshot batch below minimum launch budget")
     if binding.snapshot_batch != PROTOCOL or not 1 <= len(numbers) <= 10 or (
         len(set(numbers)) != len(numbers)
         or any(type(number) is not int or not 1 <= number <= 2_147_483_647 for number in numbers)
@@ -159,4 +167,14 @@ def acquire(
         on_admitted=lambda: on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS))
     if result.returncode:
         raise RepositoryNativeUnavailable(qualified=True)
-    return decode(result.stdout, binding, numbers)
+    return _decode_detail(result.stdout, binding, numbers)
+
+
+def acquire(
+    binding: NativeObservationBinding, numbers: tuple[int, ...], *, checkpoint: Checkpoint,
+    deadline: float, on_admitted: Callable[[float], None],
+) -> tuple[dict[int, PRSnapshot | None], Document | None, bool]:
+    result, backoff, resolved, _ = acquire_outcome(
+        binding, numbers, checkpoint=checkpoint, deadline=deadline, on_admitted=on_admitted,
+    )
+    return result, backoff, resolved

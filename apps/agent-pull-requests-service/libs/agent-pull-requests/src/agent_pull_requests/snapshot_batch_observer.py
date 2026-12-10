@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from functools import partial
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -22,6 +23,10 @@ Read = tuple[ObservationTarget, PRSnapshot | None]
 Group = tuple[ObservationTarget, ...]
 
 
+class _AdmissionWithheld(Exception):
+    """Local admission withheld a batch before any native launch."""
+
+
 def allowed(
     owner: ReplayObserver, binding: NativeObservationBinding, *, expires_at: int,
     checkpoint: Checkpoint | None,
@@ -35,24 +40,27 @@ def allowed(
     )
 
 
-def _read(
+def _read_outcome(
     owner: ReplayObserver, group: Group, binding: NativeObservationBinding, *,
     stopped: threading.Event, expires_at: int, checkpoint: Checkpoint | None, deadline: float,
-) -> list[Read]:
+    on_deferred: Callable[[Group], None] | None = None,
+) -> tuple[list[Read], bool]:
     empty: list[Read] = [(target, None) for target in group]
     if stopped.is_set():
-        return empty
+        if on_deferred is not None:
+            on_deferred(group)
+        return empty, True
     if binding.snapshot_batch is None:
         target = group[0]
         return [(target, owner._read(
             target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
-        ))]
+        ))], False
     identity = binding.repository_identity
     assert identity is not None
     admission, key = BatchAdmission(owner.store), scope(identity)
     numbers = tuple(target.number for target in group if 1 <= target.number <= 2_147_483_647)
     if not numbers:
-        return empty
+        return empty, False
     operation: str | None = None
 
     def admitted(native_deadline: float) -> None:
@@ -61,33 +69,54 @@ def _read(
             key, expires_at=expires_at, checkpoint=checkpoint, native_deadline=native_deadline,
         )
         if operation is None:
-            raise ValueError("provider query admission withheld")
+            raise _AdmissionWithheld("provider query admission withheld")
 
     def check() -> None:
         owner.store.check_current(expires_at, checkpoint)
         if stopped.is_set():
             raise ValueError("snapshot batch cycle stopped")
 
+    deferred = False
     try:
-        from .snapshot_batch_native import acquire
-        snapshots, backoff, resolved = acquire(
+        from . import snapshot_batch_native
+        snapshots, backoff, resolved, deferred = snapshot_batch_native.acquire_outcome(
             binding, numbers, checkpoint=check, deadline=deadline, on_admitted=admitted,
         )
+    except _AdmissionWithheld:
+        if on_deferred is not None:
+            on_deferred(group)
+        check()
+        return empty, True
     except NativeCommandNotStarted:
+        if on_deferred is not None:
+            on_deferred(group)
         if operation is not None:
             admission.cancel_prelaunch(key, operation, expires_at=expires_at, checkpoint=checkpoint)
         check()
-        return empty
+        return empty, True
     except ValueError:
         # No trustworthy result means no proof of the provider's throttle state.
         # Keep the durable pending marker; time, restart and another PR cannot clear it.
         check()
-        return empty
+        return empty, False
+    if deferred and on_deferred is not None:
+        on_deferred(group)
     if operation is None:
         raise ValueError("native query omitted its durable admission")
     if resolved:
         admission.finish(key, operation, backoff, expires_at=expires_at, checkpoint=checkpoint)
-    return [(target, snapshots.get(target.number)) for target in group]
+    return [(target, snapshots.get(target.number)) for target in group], deferred
+
+
+def _read(
+    owner: ReplayObserver, group: Group, binding: NativeObservationBinding, *,
+    stopped: threading.Event, expires_at: int, checkpoint: Checkpoint | None, deadline: float,
+) -> list[Read]:
+    reads, _ = _read_outcome(
+        owner, group, binding, stopped=stopped, expires_at=expires_at,
+        checkpoint=checkpoint, deadline=deadline,
+    )
+    return reads
 
 
 def consume(
@@ -95,11 +124,15 @@ def consume(
     checkpoint: Checkpoint | None, cache_keys: Collection[TargetKey],
     on_read: Callable[[ObservationTarget, PRSnapshot | None], None] | None,
     member_keys: Collection[TargetKey] = frozenset(),
+    deferred_scopes: set[str] | None = None,
+    deferred_keys: set[TargetKey] | None = None,
 ) -> Document:
     authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
     deadline = time.monotonic() + max(0, expires_at - owner.store.clock())
     groups: list[tuple[NativeObservationBinding, list[ObservationTarget]]] = []
     unbound = observed = unavailable = 0
+    if deferred_keys is None:
+        deferred_keys = set()
     for target in targets:
         binding = owner.bindings.get((target.account, target.repo))
         if binding is None:
@@ -113,8 +146,19 @@ def consume(
     if member_keys:
         from .snapshot_batch_groups import pack_members
         groups = pack_members(groups, member_keys=member_keys, cache_keys=cache_keys)
-    pending: dict[Future[list[Read]], str | None] = {}
+    pending: dict[Future[tuple[list[Read], bool]], str | None] = {}
+    if deferred_scopes is None:
+        deferred_scopes = set()
+    deferred_lock = threading.Lock()
     stopped = threading.Event()
+
+    def record_deferred(group_targets: Group, scope_key: str | None) -> None:
+        with deferred_lock:
+            if scope_key is not None:
+                deferred_scopes.add(scope_key)
+            for target in group_targets:
+                deferred_keys.add((target.account, target.repo, target.number))
+
     concurrency = owner.native_read_concurrency or 4
     readers = ThreadPoolExecutor(max_workers=concurrency)
     try:
@@ -126,6 +170,14 @@ def consume(
                 binding, selected = groups[index]
                 identity: RepositoryIdentity | None = binding.repository_identity
                 key = scope(identity) if identity is not None and identity.provider == "github" else None
+                with deferred_lock:
+                    skip_deferred = binding.snapshot_batch is not None and key is not None and key in deferred_scopes
+                    if skip_deferred:
+                        for target in selected:
+                            deferred_keys.add((target.account, target.repo, target.number))
+                if skip_deferred:
+                    groups.pop(index)
+                    continue
                 if key is not None and key in busy:
                     index += 1
                     continue
@@ -142,8 +194,10 @@ def consume(
                         current.append(refreshed)
                 if current:
                     future = readers.submit(
-                        _read, owner, tuple(current), binding, stopped=stopped,
-                        deadline=deadline, **authority,
+                        _read_outcome, owner, tuple(current), binding, stopped=stopped,
+                        deadline=deadline,
+                        on_deferred=partial(record_deferred, scope_key=key),
+                        **authority,
                     )
                     pending[future] = key
                     if key is not None:
@@ -151,8 +205,12 @@ def consume(
             if pending:
                 done, _ = wait(pending, timeout=.1, return_when=FIRST_COMPLETED)
                 for future in done:
-                    pending.pop(future)
-                    for target, snapshot in future.result():
+                    scope_key = pending.pop(future)
+                    reads, deferred = future.result()
+                    if deferred:
+                        record_deferred(tuple(target for target, _snapshot in reads), scope_key)
+                        continue
+                    for target, snapshot in reads:
                         owner.store.check_current(expires_at, checkpoint)
                         if snapshot is None:
                             unavailable += 1
@@ -178,4 +236,7 @@ def consume(
         stopped.set()
         readers.shutdown(wait=True, cancel_futures=True)
     owner.store.check_current(expires_at, checkpoint)
-    return {"status": "observed", "observed": observed, "unavailable": unavailable, "unbound": unbound}
+    return {
+        "status": "observed", "observed": observed, "unavailable": unavailable,
+        "unbound": unbound, "deferred_keys": deferred_keys,
+    }
