@@ -1,0 +1,89 @@
+"""Default launch environment values for non-project local bridge sessions."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+EVENT_LOG_ROTATION_ENV = "COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"
+DEFAULT_EVENT_LOG_ROTATION_BYTES = str(100 * 1024 * 1024)
+USE_TGREP_ENV = "USE_TGREP"
+DEFAULT_USE_TGREP = "false"
+
+
+def _copilot_home_from_env(env: dict[str, str]) -> Path:
+    override = env.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        return Path(override)
+    return Path.home() / ".copilot"
+
+
+def _path_trusted(copilot_home: Path, target: Path) -> bool:
+    """Return True when ``target`` is covered by ``trustedFolders`` in ``config.json``."""
+    from plugin_activation import PluginStateError, read_json_object
+
+    config_path = copilot_home / "config.json"
+    if not config_path.is_file():
+        return False
+    try:
+        _, data = read_json_object(config_path)
+    except (OSError, PluginStateError):
+        return False
+    folders = data.get("trustedFolders")
+    if not isinstance(folders, list):
+        return False
+    try:
+        norm_target = os.path.normcase(str(target.expanduser().resolve()))
+    except OSError:
+        return False
+    for folder in folders:
+        if not isinstance(folder, str) or not folder.strip():
+            continue
+        try:
+            norm_folder = os.path.normcase(str(Path(folder).expanduser().resolve()))
+        except OSError:
+            continue
+        if norm_target == norm_folder or norm_target.startswith(
+            norm_folder.rstrip(os.sep) + os.sep
+        ):
+            return True
+    return False
+
+
+def _agent_index_enabled(work_dir: str | None, env: dict[str, str]) -> bool:
+    """Return True when ``agent-index`` is active for this local launch.
+
+    Non-project ACP launches cannot prompt for folder trust, so repository
+    settings are only consulted when ``work_dir`` is already covered by the
+    selected Copilot home's ``trustedFolders``; untrusted checkouts fall back
+    to global activation only.
+    """
+    from plugin_activation import resolve_active_plugins
+
+    copilot_home = _copilot_home_from_env(env)
+    project_root: Path | None = None
+    if work_dir:
+        candidate = Path(work_dir).expanduser()
+        if candidate.is_dir() and _path_trusted(copilot_home, candidate):
+            project_root = candidate
+            for parent in (candidate, *candidate.parents):
+                if (parent / ".git").exists():
+                    project_root = parent
+                    break
+    try:
+        report = resolve_active_plugins(
+            copilot_home=copilot_home,
+            include_projects=False,
+            plugin_names=("agent-index",),
+            project_root=project_root,
+        )
+    except Exception:
+        return False
+    return bool(report.active)
+
+
+def apply_local_launch_env_defaults(env: dict[str, str], work_dir: str | None) -> None:
+    """Apply event-log rotation and agent-index-gated tgrep defaults in place."""
+    env.setdefault(EVENT_LOG_ROTATION_ENV, DEFAULT_EVENT_LOG_ROTATION_BYTES)
+    if USE_TGREP_ENV not in env and _agent_index_enabled(work_dir, env):
+        env[USE_TGREP_ENV] = DEFAULT_USE_TGREP

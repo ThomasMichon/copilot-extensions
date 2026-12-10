@@ -1523,6 +1523,9 @@ class TestLocalResolveBridgeFallback:
         )
         repo = tmp_path / "repo"
         (repo / ".git").mkdir(parents=True)
+        (copilot_home / "config.json").write_text(
+            json.dumps({"trustedFolders": [str(repo.resolve())]}), encoding="utf-8",
+        )
         subdir = repo / "nested"
         subdir.mkdir()
         settings = repo / ".github" / "copilot" / "settings.json"
@@ -1545,6 +1548,51 @@ class TestLocalResolveBridgeFallback:
         _args, _cwd, env = await resolve_local_launch(target)
 
         assert env["USE_TGREP"] == expected
+
+    @pytest.mark.asyncio
+    async def test_local_launch_ignores_untrusted_repo_agent_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        copilot_home = tmp_path / "copilot"
+        plugin_dir = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-index"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text(
+            json.dumps({"name": "agent-index", "version": "0.1.0"}), encoding="utf-8",
+        )
+        (copilot_home / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": False}}),
+            encoding="utf-8",
+        )
+        (copilot_home / "config.json").write_text(
+            json.dumps({"trustedFolders": []}), encoding="utf-8",
+        )
+        repo = tmp_path / "untrusted-repo"
+        (repo / ".git").mkdir(parents=True)
+        settings = repo / ".github" / "copilot" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": True}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+        monkeypatch.delenv("USE_TGREP", raising=False)
+        executable = tmp_path / "copilot.exe"
+        executable.touch()
+        target = SpawnTarget(
+            type="local", cwd=str(repo), explicit_cwd=True, copilot_path=str(executable),
+        )
+
+        _args, _cwd, env = await resolve_local_launch(target)
+
+        assert "USE_TGREP" not in env
+
+        # Untrusted checkouts still honor global activation in the selected Copilot home.
+        (copilot_home / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"agent-index@copilot-extensions": True}}),
+            encoding="utf-8",
+        )
+        _args, _cwd, env = await resolve_local_launch(target)
+        assert env["USE_TGREP"] == "false"
 
     @pytest.mark.asyncio
     async def test_local_launch_leaves_tgrep_unset_when_agent_index_inactive(
