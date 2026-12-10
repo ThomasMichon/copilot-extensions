@@ -97,7 +97,14 @@ def _is_git_repo_dir(path: Path) -> bool:
     return (path / "HEAD").is_file() and (path / "objects").is_dir()
 
 
-def _batch_existing_commits(anchor_str: str, shas: set[str]) -> set[str]:
+def _git_dir_args(anchor: Path) -> tuple[str, ...]:
+    """Explicit ``--git-dir`` for direct bare anchors (required under safe.bareRepository=explicit)."""
+    if not (anchor / ".git").exists() and (anchor / "HEAD").is_file():
+        return ("--git-dir", str(anchor))
+    return ()
+
+
+def _batch_existing_commits(anchor: Path, shas: set[str]) -> set[str]:
     """Check existence of all candidate commit SHAs in ONE git cat-file call."""
     if not shas:
         return set()
@@ -105,9 +112,9 @@ def _batch_existing_commits(anchor_str: str, shas: set[str]) -> set[str]:
     import subprocess
 
     proc = subprocess.run(
-        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        ["git", *_git_dir_args(anchor), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
         input="\n".join(sorted(shas)) + "\n",
-        cwd=anchor_str,
+        cwd=str(anchor),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -125,13 +132,40 @@ def _batch_existing_commits(anchor_str: str, shas: set[str]) -> set[str]:
     return present
 
 
-def _resolve_base_ref(anchor_str: str, branch_name: str) -> str:
+def _resolve_base_ref(anchor: Path, branch_name: str) -> str:
     """Resolve ``origin/<branch_name>`` or local ``<branch_name>`` (or ``""``)."""
+    gd = _git_dir_args(anchor)
     for candidate in (f"origin/{branch_name}", branch_name):
-        chk = git_ops.git("rev-parse", "--verify", candidate, cwd=anchor_str, check=False, timeout=5)
+        chk = git_ops.git(*gd, "rev-parse", "--verify", candidate, cwd=str(anchor), check=False, timeout=5)
         if chk.returncode == 0:
             return candidate
     return ""
+
+
+def _patch_id_for_anchor(anchor: Path, base: str, head: str) -> str:
+    gd = _git_dir_args(anchor)
+    if not gd:
+        return pr_patch_ids._patch_id(base, head, cwd=str(anchor))
+    from agent_procutil import no_window_kwargs
+    import subprocess
+
+    diff = git_ops.git(*gd, "diff", f"{base}..{head}", cwd=str(anchor), check=False, timeout=30)
+    if diff.returncode != 0 or not diff.stdout:
+        return ""
+    pid = subprocess.run(
+        ["git", "patch-id", "--stable"],
+        input=diff.stdout,
+        cwd=str(anchor),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        **no_window_kwargs(),
+    )
+    if pid.returncode != 0 or not pid.stdout.strip():
+        return ""
+    return str(pid.stdout.strip().split()[0])
 
 
 def enrich_pr_rows_from_local_git(
@@ -155,6 +189,7 @@ def enrich_pr_rows_from_local_git(
         return list(rows)
     anchor, default_branch = resolved
     anchor_str = str(anchor)
+    gd = _git_dir_args(anchor)
 
     candidate_shas: set[str] = set()
     for row in rows:
@@ -173,7 +208,7 @@ def enrich_pr_rows_from_local_git(
     if not candidate_shas:
         return list(rows)
 
-    existing_commits = _batch_existing_commits(anchor_str, candidate_shas)
+    existing_commits = _batch_existing_commits(anchor, candidate_shas)
     if not existing_commits:
         return list(rows)
 
@@ -181,7 +216,7 @@ def enrich_pr_rows_from_local_git(
 
     def _base_ref_for(name: str) -> str:
         if name not in resolved_base_refs:
-            resolved_base_refs[name] = _resolve_base_ref(anchor_str, name)
+            resolved_base_refs[name] = _resolve_base_ref(anchor, name)
         return resolved_base_refs[name]
 
     enriched: list[dict[str, Any]] = []
@@ -199,14 +234,14 @@ def enrich_pr_rows_from_local_git(
         base_commit = ""
         base_sha = str(row.get("base_sha") or "")
         if base_sha and base_sha in existing_commits:
-            mb = git_ops.git("merge-base", base_sha, head_sha, cwd=anchor_str, check=False, timeout=10)
+            mb = git_ops.git(*gd, "merge-base", base_sha, head_sha, cwd=anchor_str, check=False, timeout=10)
             if mb.returncode == 0 and mb.stdout.strip():
                 base_commit = mb.stdout.strip()
         if not base_commit:
             target_base_name = str(row.get("base_ref") or default_branch)
             ref_target = _base_ref_for(target_base_name) or _base_ref_for(default_branch)
             if ref_target:
-                mb = git_ops.git("merge-base", ref_target, head_sha, cwd=anchor_str, check=False, timeout=10)
+                mb = git_ops.git(*gd, "merge-base", ref_target, head_sha, cwd=anchor_str, check=False, timeout=10)
                 if mb.returncode == 0 and mb.stdout.strip():
                     base_commit = mb.stdout.strip()
 
@@ -218,7 +253,7 @@ def enrich_pr_rows_from_local_git(
         updates: dict[str, Any] = {}
         if need_sessions:
             log_proc = git_ops.git(
-                "log", "-n", "50", "--format=%B", f"{base_commit}..{head_sha}",
+                *gd, "log", "-n", "50", "--format=%B", f"{base_commit}..{head_sha}",
                 cwd=anchor_str, check=False, timeout=10,
             )
             if log_proc.returncode == 0 and log_proc.stdout:
@@ -226,7 +261,7 @@ def enrich_pr_rows_from_local_git(
                 if found_sessions:
                     updates["commit_sessions"] = found_sessions
         if need_patch:
-            pid = pr_patch_ids._patch_id(base_commit, head_sha, cwd=anchor_str)
+            pid = _patch_id_for_anchor(anchor, base_commit, head_sha)
             if pid:
                 updates["patch_id"] = pid
         enriched.append({**row, **updates} if updates else row)
@@ -273,9 +308,10 @@ def collect_local_git_signals(
         return None
     anchor, default_branch = resolved
     anchor_str = str(anchor)
+    gd = _git_dir_args(anchor)
 
     wt_proc = git_ops.git(
-        "worktree", "list", "--porcelain", cwd=anchor_str, check=False, timeout=15,
+        *gd, "worktree", "list", "--porcelain", cwd=anchor_str, check=False, timeout=15,
     )
     worktrees: list[dict[str, Any]] = []
     if wt_proc.returncode == 0 and wt_proc.stdout:
@@ -296,7 +332,7 @@ def collect_local_git_signals(
         if match_patch_id:
             requested = tuple(dict.fromkeys([default_branch, *(r for r in base_refs if r)]))
             for bname in requested:
-                ref_target = _resolve_base_ref(anchor_str, bname)
+                ref_target = _resolve_base_ref(anchor, bname)
                 if ref_target:
                     target_bases.append((bname, ref_target))
 
@@ -314,10 +350,10 @@ def collect_local_git_signals(
                 if not is_anchor:
                     patch_by_base: dict[str, str] = {}
                     for bname, ref_target in target_bases:
-                        mb = git_ops.git("merge-base", ref_target, head, cwd=anchor_str, check=False, timeout=10)
+                        mb = git_ops.git(*gd, "merge-base", ref_target, head, cwd=anchor_str, check=False, timeout=10)
                         base_sha = mb.stdout.strip() if mb.returncode == 0 else ""
                         if base_sha and base_sha != head:
-                            pid = pr_patch_ids._patch_id(base_sha, head, cwd=anchor_str)
+                            pid = _patch_id_for_anchor(anchor, base_sha, head)
                             if pid:
                                 patch_by_base[bname] = pid
                     if default_branch in patch_by_base:
@@ -329,7 +365,7 @@ def collect_local_git_signals(
             worktrees.append(entry)
 
     ref_proc = git_ops.git(
-        "for-each-ref", "--format=%(objectname) %(refname)",
+        *gd, "for-each-ref", "--format=%(objectname) %(refname)",
         "refs/heads", "refs/agent-worktrees",
         cwd=anchor_str, check=False, timeout=15,
     )

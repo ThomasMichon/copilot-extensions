@@ -384,7 +384,7 @@ def test_full_sweep_matches_identical_patch_id_and_commit_session_across_differe
     monkeypatch.setattr(cfg, "load_config", lambda: conf)
     git_sig = pr_sweep_signals.collect_local_git_signals(REPO, conf, match_patch_id=True)
     assert git_sig is not None
-    monkeypatch.setattr(pr_sweep, "collect_local", lambda repo, c, match_patch_id=False: {
+    monkeypatch.setattr(pr_sweep, "collect_local", lambda repo, c, match_patch_id=False, base_refs=(): {
         "schema": pr_sweep.SCHEMA, "version": 1, "repo": repo,
         "cell": "host-a/linux", "checked_utc": "2026-12-01T00:00:00Z",
         "roots": [{
@@ -444,12 +444,9 @@ def test_remote_match_patch_id_forwarding_and_unsupported_peer_handling(
 def test_bare_anchor_and_non_default_base_patch_id_and_empty_merge_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bare = tmp_path / "widgets.git"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
-
-    # Seed main + a release branch ahead of main using a temporary worktree
     seed = tmp_path / "seed"
-    subprocess.run(["git", "-C", str(bare), "worktree", "add", "-b", "main", str(seed)], check=True, capture_output=True)
+    seed.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
     for args in (
         ("config", "user.email", "t@example.invalid"),
         ("config", "user.name", "Tester"),
@@ -470,16 +467,6 @@ def test_bare_anchor_and_non_default_base_patch_id_and_empty_merge_base(
         ["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
     ).stdout.strip()
 
-    # Linked worktree off `release`
-    wt = tmp_path / "wt-rel"
-    subprocess.run(
-        ["git", "-C", str(bare), "worktree", "add", "-b", "worktree/rel-wt", str(wt), "release"],
-        check=True, capture_output=True,
-    )
-    (wt / "feat.txt").write_text("feature on release\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(wt), "add", "feat.txt"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat"], check=True, capture_output=True)
-
     # Identical patch on a different commit off `release`
     subprocess.run(["git", "-C", str(seed), "checkout", "-b", "pr/rel-copy", rel_base_sha], check=True, capture_output=True)
     (seed / "feat.txt").write_text("feature on release\n", encoding="utf-8")
@@ -489,6 +476,24 @@ def test_bare_anchor_and_non_default_base_patch_id_and_empty_merge_base(
         ["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
     ).stdout.strip()
     subprocess.run(["git", "-C", str(seed), "checkout", "main"], check=True, capture_output=True)
+
+    # Create direct bare anchor from seed, then add linked worktree off `release`
+    bare = tmp_path / "widgets.git"
+    subprocess.run(["git", "clone", "--bare", str(seed), str(bare)], check=True, capture_output=True)
+
+    wt = tmp_path / "wt-rel"
+    subprocess.run(
+        ["git", "--git-dir", str(bare), "worktree", "add", "-b", "worktree/rel-wt", str(wt), "release"],
+        check=True, capture_output=True,
+    )
+    for args in (
+        ("config", "user.email", "t@example.invalid"),
+        ("config", "user.name", "Tester"),
+    ):
+        subprocess.run(["git", "-C", str(wt), *args], check=True, capture_output=True)
+    (wt / "feat.txt").write_text("feature on release\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt), "add", "feat.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat"], check=True, capture_output=True)
 
     fake_entry = SimpleNamespace(name="widgets", remote=f"https://github.com/{REPO}.git", default_branch="main")
     monkeypatch.setattr(repos, "list_repos", lambda: [fake_entry])
@@ -587,7 +592,7 @@ def test_codename_reverse_lookup_parallel_workers_never_reload_config(
             argv, 0, json.dumps({"found": bool(wid), "worktree_id": wid}), "",
         )
 
-    monkeypatch.setattr(crl.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     matches = crl.resolve_codename_cross_machine("brisk-anvil", project="demo")
     assert len(matches) == 1 and matches[0].machine == "host-b"
     assert load_calls == 1
