@@ -441,7 +441,11 @@ makes those legacy entry points follow it instead:
 - **Front doors.** Plan, apply and rollback refuse
   (`front-door-not-fence-aware`) while an installed `~/.local/bin`
   agent-worktrees front door predates the fence, since it would take a held
-  resolver for a missing install; update agent-worktrees first.
+  resolver for a missing install; update agent-worktrees first. Forward, every
+  installed variant counts: an `agent-worktrees.sh` (which only an app-footprint
+  activation writes) must carry the fence marker, and the `.cmd` must hand off
+  to the `.ps1` beside it; remove a stray `.sh`. A rollback checks the apply's
+  recorded legacy doors instead.
 
 Because quiesce restarts services the invoking session may be using, run
 `--apply` and `--rollback` with `--detach`: the plan's checks run in the

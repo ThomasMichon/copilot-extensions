@@ -121,6 +121,28 @@ specifically when reviewing a pull request, not a replacement for them.
   wrong-owner, corruption/race and test-correctness defects. This lens does not
   waive existing safeguards, binding invariants, or review/release/CI gates,
   and does not require public execution artifacts.
+- **No distributed positive-proof or cross-network atomicity demands.**
+  Multi-part networked boundaries (local daemons, SSH transports, remote
+  Session Hosts, containers, CodeSpaces, peer bridges) cannot guarantee
+  zero-window cross-boundary atomicity, and demanding distributed
+  "positive-proof" protocols, remote proof-of-death censuses, or multi-step
+  cross-machine fences trades working reliability for fragility and permanent
+  lockouts. Anti-retry safety belongs to **caller-supplied deduplication /
+  idempotency keys** plus **receiver tolerance for parallel and duplicate
+  requests** (converging concurrent creates/ensures on the existing target,
+  deduplicating matching keys while queueing distinct concurrent submissions,
+  and keeping stop/reattach idempotent), paired with **live rediscovery from
+  target registration state**
+  rather than fail-closed "pending forever" locks when a peer is unreachable.
+  Do **not** block a PR for theoretical cross-network race windows, absence of
+  distributed proof-of-death or negative-absence chains, or non-atomic
+  multi-hop teardown when dedup keys, duplicate tolerance, and rediscovery
+  handle retries safely. Continue to flag missing dedup-key handling on
+  retriable mutating APIs, local state corruption, broken PID-identity checks
+  on local kill paths, and real authorization or secret-exposure defects.
+  Distinguish a normative guidance or vision amendment from runtime adoption,
+  and evaluate follow-up simplification PRs against the updated vision rather
+  than re-enforcing retired positive-proof custody mechanisms.
 - **Lead with the highest-signal miss: the changefile requirement.** For any
   changed plugin *payload* in a PR targeting `dev`, verify a pending
   changefile names it (`python tools/changefile.py add --plugin <name>

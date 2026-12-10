@@ -6,7 +6,7 @@
   machines, and venue providers.
 - **Scope:** leaf (a per-plugin vision under the [agent-fabric](../../agent-fabric/README.md) branch)
 - **Status:** Draft
-- **Last revised:** 2026-11-30
+- **Last revised:** 2026-12-09
 - **Reality docs:** [`plugins/agent-bridge/README.md`](../../../plugins/agent-bridge/README.md) ·
   [`plugins/agent-bridge/docs/architecture.md`](../../../plugins/agent-bridge/docs/architecture.md)
 
@@ -582,14 +582,14 @@ identity so agent-to-agent traffic never masquerades as operator input.
 
 ### single-stream-message-admission
 
-Every accepted prompt is admitted exactly once to the authoritative controller
-for its session lineage and enters one serialized conversation stream. A busy
-authoritative target durably queues the prompt in order until it can admit the
-next turn. Message delivery may be retried, routed through an adapter, or follow
-a deliberate session handoff, but those transitions cannot fork persistent
-model streams or append competing responses to the same conversation. This is
-the coordination layer's concretization of the parent fabric's ordered,
-exactly-once message-delivery promise.
+Prompts for a session enter one serialized conversation stream managed by the
+session's controller. A busy target durably queues incoming prompts in order
+until it can admit the next turn. Anti-retry protection relies on
+caller-supplied deduplication keys and receiver tolerance for parallel or
+retried submissions (returning the existing acceptance for a matching key and
+queueing concurrent distinct prompts), rather than cross-network exactly-once
+proofs. This is the coordination layer's concretization of the parent fabric's
+ordered, deduplicated message-delivery contract.
 
 ### three-control-patterns
 
@@ -838,7 +838,10 @@ A grace deadline expiring does not establish acknowledgement, and a provider
 accepting a stop does not establish the final session state. Unacknowledged,
 blocked, or unconfirmed outcomes remain visible. Confirming the session is
 stopped does not claim every retained host or background resource was reclaimed;
-their lifetime remains governed by their owning contract.
+their lifetime remains governed by their owning contract. Honest reporting of
+unconfirmed state does not require blocking future work indefinitely until a
+distributed positive proof arrives when live rediscovery and idempotent retries
+can safely converge.
 
 ### the next generation earns the handoff, never assumes it
 
@@ -880,9 +883,9 @@ generation change from one whose owner is still carrying it out.
 A hosted session has one controller for turn submission, while many consumers may
 read or request work through that controller. The bridge serializes competing
 turns into one transcript so callers converge on shared state instead of staging
-a custody fight. One accepted prompt produces at most one model turn across the
-session's succession chain; no adapter may create a second hidden controller
-behind the same session identity.
+a custody fight. Caller-supplied deduplication keys keep retries from creating
+duplicate turns, while concurrent distinct requests queue cleanly in order
+instead of demanding cross-network atomicity before admission.
 
 ### attention-requires-a-live-relationship
 
@@ -920,15 +923,18 @@ simpler path or refuses clearly.
 
 ### uncertain-effects-are-not-blindly-replayed
 
-Unavailable capability and an operation failing after admission are different
-outcomes. An alternate route may be selected when absence or an explicit
-pre-admission incompatibility is established. Neither a same-route retry nor a
-second channel blindly repeats potentially admitted work: recovery establishes
-the authoritative outcome or proves safe idempotency or deduplication before
-reissuing it. Safe retries and replayable observation remain available.
-Compatibility is assessed
-for the semantics actually requested, without needlessly requiring newer
-semantics for an otherwise supported operation.
+Anti-retry safety across networked boundaries belongs to **caller-supplied
+deduplication / idempotency keys** and **receiver tolerance for parallel and
+duplicate requests**, not distributed positive proofs of absence. Callers retry
+mutating operations (create, start, submit, stop) with the same deduplication
+key, and the receiver returns the existing session, turn, or outcome when the
+key matches or converges safely on concurrent requests. Where no key is
+supplied, transport or timeout uncertainty is reported honestly and reconciled
+via live rediscovery rather than locking the target indefinitely pending an
+unobtainable cross-network proof. Safe retries and replayable observation
+remain available. Compatibility is assessed for the semantics actually
+requested, without needlessly requiring newer semantics for an otherwise
+supported operation.
 
 ### negotiate-before-side-effects
 
@@ -953,12 +959,14 @@ metadata.
 
 ### prompt-injection-requires-single-stream-proof
 
-A route may inject a prompt into an existing interactive session only when it
-can prove authoritative session identity, serialized admission, and exactly-one
-turn creation. Queueing through that authoritative controller is the normal
-answer when the target is busy. If the route cannot establish those guarantees,
-it may expose presence, status, or attributed notification delivery, but must
-not present itself as a reliable prompt inbox.
+A route may inject a prompt into an existing interactive session when it can
+resolve the live controller (including by rediscovering the target's
+registration files after a disconnect), serialize admission there, and honor
+caller-supplied deduplication keys. Queueing through that controller is the
+normal answer when the target is busy, without requiring cross-network proof
+chains before admission. If a route cannot reach a live controller, it may
+expose presence, status, or attributed notification delivery, but must not
+present itself as a reliable prompt inbox.
 
 ### transparent-acp-passthrough
 
@@ -999,6 +1007,9 @@ unknown or unattributed, never a fabricated idle state, zero consumption, or
 confident assignment to another agent. Any heuristic is labelled as such.
 Inspection does not submit a prompt, resume the target, seize ownership, or
 turn a historical observation into proof that a destructive action is safe.
+This governs honest reporting and local safety; it does not require locking a
+session permanently pending an external proof-of-death when live rediscovery
+and caller-supplied deduplication keys allow safe recovery.
 
 ### inherits-runtime-service-invariants
 
@@ -1079,13 +1090,12 @@ coordination control plane, not a public prompt socket.
 ### lossless-message-recovery
 
 Accepted messages remain durably recoverable across disconnects, timeouts and
-consumer restarts. Delivery acceptance, observed consumption and semantic
-completion remain distinct. Lost replies do not acknowledge or discard a
-message, and an uncertain send does not become an automatic resend. Recovery
-reconciles the original message through its existing owner; where absence or
-safe deduplication cannot be established, it retains visible outstanding work
-rather than claiming delivery or dropping it. Integrity checks protect the
-retained input against corruption and accidental identity reuse.
+consumer restarts via cursor-stable replay and caller-supplied deduplication
+keys. Delivery acceptance, observed consumption and semantic completion remain
+distinct. Lost replies do not acknowledge or discard a message; retries carry
+the original deduplication key so the receiver returns the existing acceptance
+or converges without requiring a distributed absence proof. Integrity checks
+protect the retained input against corruption and accidental identity reuse.
 
 ### connection-loss-never-destroys-the-target
 
@@ -1096,13 +1106,16 @@ retires it.
 
 ### deliberate-creation-prefer-owned
 
-Creating a new worktree or conversation is deliberate. An active or last
-assigned bridge occupies its placement until explicitly ended; a stopped
-process, lost registration, disconnect or daemon restart does not free it for
-replacement. Concurrent creators cannot both acquire the same placement.
-Refusal identifies the incumbent and the supported resume or end operation.
-Stopping preserves assignment and conversation history; ending releases the
-assignment without erasing that history.
+Creating a new worktree or conversation is deliberate. When a live or
+rediscoverable session already occupies a placement, concurrent or repeated
+creation requests carrying the same target or deduplication key converge on
+that incumbent (or refuse clearly, naming the incumbent and the supported
+resume or end operation) rather than launching competing twins. Reconnecting
+after a disconnect or daemon restart rediscovers live Session Hosts from target
+registration files first, rather than treating an unreachable or stale record
+as a permanent lockout that blocks recovery until manual intervention. Stopping
+preserves assignment and conversation history; ending releases the assignment
+without erasing that history.
 
 An anchor-root creation normally allocates a managed worktree. Direct anchor
 creation requires explicit anchor selection and a scoped break-glass action.
@@ -1207,6 +1220,15 @@ machine may deliberately gate outbound reach until policy allows it.
   [`plugins/agent-bridge/docs/architecture.md`](../../../plugins/agent-bridge/docs/architecture.md).
 
 ## Provenance
+
+- **2026-12-09** — Reworked `single-stream-message-admission`,
+  `one-owner-many-callers`, `uncertain-effects-are-not-blindly-replayed`,
+  `prompt-injection-requires-single-stream-proof`, `lossless-message-recovery`,
+  `deliberate-creation-prefer-owned`, `acknowledgement-is-not-confirmation`,
+  and `unknown-observation-is-not-a-verdict` to replace distributed
+  positive-proof and cross-network exactly-once demands with caller-supplied
+  deduplication / idempotency keys, receiver tolerance for parallel and
+  duplicate requests, and live registration-file rediscovery.
 
 - **2026-10-09** — Folded back explicit execution-preference authority,
   compatible session reuse and preservation of confirmed launch choices.

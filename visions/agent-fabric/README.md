@@ -5,7 +5,7 @@
   spanning worktrees, machines, CodeSpaces, and containers.
 - **Scope:** branch (links per-plugin child visions as they are authored)
 - **Status:** Active
-- **Last revised:** 2026-11-05
+- **Last revised:** 2026-12-09
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/harness-runbook.md`](../../docs/harness-runbook.md) · each plugin's
   `docs/architecture.md`
@@ -104,8 +104,9 @@ another agent's status, send a message into an agent (whether one it controls or
 a peer), and get a sense of what others are doing — including answering *"is an
 agent already up and running to cover this worktree or repo?"*. **A message sent
 into a busy agent is not lost or refused: it is durably queued in the
-coordination layer's own state and delivered — in order, exactly once — when the
-target next settles**, surviving the sender's remount, a UI's death, and a
+coordination layer's own state and delivered in order when the target next
+settles**, with caller-supplied deduplication keys preventing duplicate
+execution across retries, surviving the sender's remount, a UI's death, and a
 restart of the bridge or host on either side. Delivery is a property the fabric
 owns, not one each caller (a browser, a host CLI) must reinvent on top. The live
 state it surfaces is rich enough to bring **granular, live status into the
@@ -588,10 +589,14 @@ retain the cheap revision identifiers, ownership checks and acknowledgements
 needed to avoid stale work, wrong-target actions, lost delivery and races.
 Routine already-authorized communication should not demand exact-head or
 cryptographic receipt chains without a concrete failure they prevent and a
-proportionate benefit. Evidence should make cooperation reliable and
-diagnosable, not become a parallel workflow that blocks it. This latitude
-should preserve explicit consent, privacy, destructive-action safeguards,
-single-owner responsibility and required review, test and release gates.
+proportionate benefit. Across multi-part networked boundaries, anti-retry
+protection belongs to caller-supplied deduplication / idempotency keys and
+receiver tolerance for parallel or duplicate requests, not distributed
+positive-proof chains or cross-network atomicity guarantees. Evidence should
+make cooperation reliable and diagnosable, not become a parallel workflow that
+blocks it. This latitude should preserve explicit consent, privacy,
+destructive-action safeguards, single-owner responsibility and required review,
+test and release gates.
 
 ### compose-by-awareness
 Capability scales with which layers a participant knows about. An agent aware of
@@ -916,6 +921,13 @@ opt-in, pressure changes nothing and the session behaves exactly as before.
   `docs/`.
 
 ## Provenance
+
+- **2026-12-09** — Replaced the cross-network "exactly once" delivery wording
+  under `agent-bridge` and clarified `trusted-cooperation-with-economical-evidence`
+  so multi-part networked operations rely on caller-supplied deduplication /
+  idempotency keys, receiver tolerance for parallel or duplicate requests, and
+  live rediscovery rather than distributed positive-proof chains or perfect
+  cross-network atomicity.
 
 - **2026-10-08** — Reconciled human-attended and unattended venue peers,
   provider-owned lifecycle versus shared coordination semantics, and

@@ -260,6 +260,12 @@ def problems(home: Path) -> list[dict[str, Any]]:
 # python that would write the outgoing roots while the copy runs). The .cmd
 # front door runs the .ps1 beside it.
 FRONT_DOORS = (("agent-worktrees", b"AW_FENCED"), ("agent-worktrees.ps1", b"AwFenced"))
+# Every installed variant the copy window could run must honor the fence too. A
+# legacy profile has no .sh door, so one left by an app-footprint activation runs
+# that footprint's slot directly; the .cmd must hand off to the .ps1 beside it.
+_INSTALLED_DOORS = FRONT_DOORS + (
+    ("agent-worktrees.sh", b"AW_FENCED"), ("agent-worktrees.cmd", b"%~dp0agent-worktrees.ps1"),
+)
 # A rollback also puts the recorded .cmd back: the app footprint's .cmd runs its
 # slot directly, while the legacy one runs the fence-aware .ps1 beside it.
 _PUBLISHED = {**{name: marker for name, marker in FRONT_DOORS}, "agent-worktrees.cmd": b""}
@@ -339,7 +345,7 @@ def front_door_refusals(home: Path, applied_id: str | None = None) -> list[dict[
             snapshot = True
     # With a snapshot covering agent-worktrees, even one that found no doors,
     # every installed variant is replaced or moved aside before the fence.
-    for name, marker in [] if snapshot else FRONT_DOORS:
+    for name, marker in [] if snapshot else _INSTALLED_DOORS:
         path = home / ".local" / "bin" / name
         try:
             data = path.read_bytes()
@@ -354,7 +360,8 @@ def front_door_refusals(home: Path, applied_id: str | None = None) -> list[dict[
     return [{
         "step": "plan", "reason": "front-door-not-fence-aware", "paths": stale,
         "advice": "update agent-worktrees so its installed front doors honor the "
-        "migration's write fence, then plan again",
+        "migration's write fence, remove a stray agent-worktrees.sh it does not "
+        "install, then plan again",
     }]
 
 
