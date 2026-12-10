@@ -52,7 +52,7 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     backoff; see references/hub-and-spoke-ledger.md>
   Paused venues: <explicitly operator-paused hosts tracked as G5b debt, or none>
   Healthy sweeps to relax: <consecutive healthy sweeps before leaving the
-    confidence cadence, default 2; any waste finding returns to the confidence
+    confidence cadence, default 2. Any waste finding returns to the confidence
     cadence. Under strict all-venue accounting (default), a sweep is healthy
     only when every target was read and classified with no waste disposition.
     A coverage gap or unknown target earns no healthy-sweep credit
