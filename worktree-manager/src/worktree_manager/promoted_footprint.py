@@ -308,10 +308,34 @@ def _commit_pipeline_state(
     )
 
 
+def _main_tip(checkout: Path, run_git: Callable[..., str]) -> str:
+    output = run_git(
+        checkout, "for-each-ref", "--format=%(refname) %(objectname)",
+        "refs/remotes/origin/main", "refs/heads/main",
+    )
+    refs: dict[str, str] = {}
+    for line in output.splitlines():
+        name, _, sha = line.partition(" ")
+        if name and _SHA40.fullmatch(sha):
+            refs[name] = sha
+    for preferred in ("refs/remotes/origin/main", "refs/heads/main"):
+        if preferred in refs:
+            return refs[preferred]
+    raise PromotedFootprintError(
+        "Cannot establish promoted main lineage (missing refs/remotes/origin/main and refs/heads/main)"
+    )
+
+
 def _validate_pipeline_history(
     checkout: Path, commit: str, state: dict[str, Any], run_git: Callable[..., str],
 ) -> dict[str, Any]:
-    """Verify ``commit`` is the recorded promotion commit or a control-only descendant."""
+    """Verify ``commit`` is on promoted ``main`` and matches its recorded promotion or control chain."""
+    main_tip = _main_tip(checkout, run_git)
+    if run_git(checkout, "merge-base", commit, main_tip).strip() != commit:
+        raise PromotedFootprintError(
+            f"Commit {commit[:12]} is not an ancestor of promoted main ({main_tip[:12]}); "
+            "unpromoted branch or amended commits are refused"
+        )
     parents = run_git(checkout, "show", "-s", "--format=%P", commit).split()
     if len(parents) != 1 or _SHA40.fullmatch(parents[0]) is None:
         raise PromotedFootprintError(
