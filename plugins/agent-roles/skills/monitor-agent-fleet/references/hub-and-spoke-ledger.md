@@ -95,6 +95,26 @@ persisted outside any single session window) keyed by `worktree_id`:
 | `sweeps` | `id`, `at`, `host_coverage_json`, `deltas_json`, `healthy_streak`, `coverage_gaps_count`, `waste_count`, `cadence` | G5a observed-health streak, G5b coverage debt, and delta history |
 | `charter` | `owner_worktree_id`, `mode`, `posture`, `wake_handle`, `cadences`, `charter_json`, `revision` | Consolidated canonical coordinator charter |
 
+**Shipped CLI (`scripts/fleet_steward_ledger.py`):** this skill ships a
+portable, zero-dependency Python SQLite CLI (`scripts/fleet_steward_ledger.py`,
+backed by `scripts/fleet_steward_schema.py`, `scripts/fleet_steward_store.py`,
+and `scripts/fleet_steward_reports.py`)
+storing state at `$FLEET_STEWARD_LEDGER_DB` (default
+`~/.fleet-steward/ledger.sqlite3`):
+
+- Invoke directly with Python (`python <skill-base>/scripts/fleet_steward_ledger.py ...`)
+  rather than through a Windows `.cmd` wrapper shim so JSON arguments are never
+  quote-stripped. Every JSON flag (`--active-prs`, `--host-coverage`,
+  `--deltas`, `--charter-json`) also accepts `@<file>` or `-` (stdin).
+- `thread upsert <id> --notes "..." --append-notes` appends to existing notes
+  without clobbering earlier learnings.
+- `claims plan --input -` accepts `agent-worktrees claims show --json` directly
+  (`{"outbound": [...], "inbound": [...]}`), flat lists, `{resources: [...]}`,
+  `{claims: [...]}`, or `worktree-status-bundle --json` output, classifying
+  outbound claims conservatively while reporting `inbound` counts separately.
+- `checkpoint render` (`< 2 KB` default) and `tracker render` (`< 15 KB`
+  default) enforce strict UTF-8 byte ceilings.
+
 **Compact rollover checkpoint (`< 2 KB`):** keep `checkpoint.md` strictly under
 2 KB — storing only the ledger location, charter revision, open thread IDs,
 active alerts/waste/overdue steers, and the single next action. Full state
