@@ -210,40 +210,75 @@ def _snapshot_head_stat(events_path: Path) -> tuple[bool, int, int, int, int] | 
     return (True, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _verify_predecessor_chain(session_dir: Path, first_previous: str) -> str | None:
-    """Verify every linked predecessor segment from ``first_previous`` exists and is valid."""
+def _collect_predecessor_digests(
+    session_dir: Path, first_previous: str
+) -> tuple[dict[str, str] | None, str | None]:
+    """Walk the linked predecessor chain from ``first_previous`` and hash each segment."""
+    digests: dict[str, str] = {}
     current_name: str | None = first_previous
     current_num: int | None = None
     seen = 0
     while current_name is not None and seen < 100_000:
         num = journal_chain.segment_number(current_name)
         if num is None or (current_num is not None and num >= current_num):
-            return f"invalid predecessor link {current_name!r}"
+            return None, f"invalid predecessor link {current_name!r}"
         seg_path = session_dir / current_name
         if not seg_path.exists() or not journal_chain.is_plain_segment(seg_path):
-            return f"required predecessor segment missing or invalid: {current_name}"
+            return None, f"required predecessor segment missing or invalid: {current_name}"
         prefix = journal_chain.PrefixFilter()
         next_prev: str | None = None
+        seg_sha = hashlib.sha256()
         try:
             with open(seg_path, "rb") as fh:
                 while prefix.state != "done":
                     raw = fh.readline()
                     if not raw:
                         break
+                    seg_sha.update(raw)
                     history, found = prefix.accept(raw)
                     if history:
                         break
                     next_prev = next_prev or found
+                while True:
+                    chunk = fh.read(_COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    seg_sha.update(chunk)
         except OSError as exc:
-            return f"failed reading predecessor segment {current_name}: {exc}"
+            return None, f"failed reading predecessor segment {current_name}: {exc}"
+        digests[current_name] = seg_sha.hexdigest()
         current_num = num
         current_name = next_prev
         seen += 1
+    return digests, None
+
+
+def _verify_predecessor_chain(
+    session_dir: Path,
+    first_previous: str,
+    expected_digests: dict[str, str] | None = None,
+) -> str | None:
+    """Verify every linked predecessor segment exists, is valid, and matches recorded digests."""
+    actual, err = _collect_predecessor_digests(session_dir, first_previous)
+    if err is not None or actual is None:
+        return err or "failed to verify predecessor chain"
+    if expected_digests is not None:
+        if set(actual.keys()) != set(expected_digests.keys()):
+            return "predecessor segment chain no longer matches backup manifest"
+        for name, expected_sha in expected_digests.items():
+            if actual.get(name) != expected_sha:
+                return f"predecessor segment {name} content changed since backup"
     return None
 
 
-def validate_session_backup_dir(backup_root: Path, session_dir: Path, session_id: str) -> Path:
-    """Validate and return the per-session backup directory outside ``session_dir``."""
+def validate_session_backup_dir(
+    backup_root: Path,
+    session_dir: Path,
+    session_id: str,
+    *,
+    excluded_roots: tuple[Path, ...] = (),
+) -> Path:
+    """Validate and return the per-session backup directory outside managed session stores."""
     validate_session_id(session_id)
     resolved_session = session_dir.resolve()
     resolved_root = backup_root.expanduser().resolve()
@@ -251,13 +286,21 @@ def validate_session_backup_dir(backup_root: Path, session_dir: Path, session_id
     if raw_dest.exists() and not is_plain_directory(raw_dest):
         raise BackupError("session backup directory must be a plain directory")
     resolved_dest = raw_dest.resolve()
+
+    forbidden: list[Path] = [resolved_session]
+    if resolved_session.parent.name == "session-state":
+        forbidden.append(resolved_session.parent)
+    for root in excluded_roots:
+        forbidden.append(root.expanduser().resolve())
+
     for candidate in (resolved_root, resolved_dest):
-        try:
-            candidate.relative_to(resolved_session)
-        except ValueError:
-            pass
-        else:
-            raise BackupError("backup directory must be outside session directory")
+        for store in forbidden:
+            try:
+                candidate.relative_to(store)
+            except ValueError:
+                pass
+            else:
+                raise BackupError("backup directory must be outside managed session stores")
     return resolved_dest
 
 
@@ -268,14 +311,28 @@ def create_events_backup(
     session_id: str,
     head_previous_file: str | None,
     max_chunk_bytes: int,
+    excluded_roots: tuple[Path, ...] = (),
 ) -> BackupInfo:
-    """Write and verify a lossless ZIP backup of ``events_path`` outside ``session-state``."""
+    """Write and verify a lossless owner-only ZIP backup outside managed session stores."""
     if not journal_chain.is_plain_segment(events_path) or not events_path.exists():
         raise BackupError(f"events file is missing or not a plain file: {events_path}")
 
-    session_backup_dir = validate_session_backup_dir(backup_root, events_path.parent, session_id)
+    session_backup_dir = validate_session_backup_dir(
+        backup_root,
+        events_path.parent,
+        session_id,
+        excluded_roots=excluded_roots,
+    )
+    predecessor_digests: dict[str, str] | None = None
+    if head_previous_file is not None:
+        predecessor_digests, pred_err = _collect_predecessor_digests(
+            events_path.parent.resolve(), head_previous_file
+        )
+        if pred_err is not None:
+            raise BackupError(pred_err)
+
     st_before = events_path.stat()
-    session_backup_dir.mkdir(parents=True, exist_ok=True)
+    session_backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not is_plain_directory(session_backup_dir):
         raise BackupError("session backup directory is not a plain directory")
 
@@ -290,53 +347,56 @@ def create_events_backup(
     copied_bytes = 0
 
     try:
-        with zipfile.ZipFile(
-            tmp_zip,
-            mode="w",
-            compression=zipfile.ZIP_DEFLATED,
-            compresslevel=6,
-            allowZip64=True,
-        ) as zf:
-            with (
-                open(events_path, "rb") as src,
-                zf.open(_BACKUP_EVENTS_MEMBER, "w", force_zip64=True) as dst,
-            ):
-                while True:
-                    chunk = src.read(_COPY_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    src_sha.update(chunk)
-                    dst.write(chunk)
-                    copied_bytes += len(chunk)
+        # Pre-create with owner-only permissions (0600 on POSIX) before writing content.
+        raw_fd = os.open(tmp_zip, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(raw_fd, "wb") as zip_stream:
+            with zipfile.ZipFile(
+                zip_stream,
+                mode="w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=6,
+                allowZip64=True,
+            ) as zf:
+                with (
+                    open(events_path, "rb") as src,
+                    zf.open(_BACKUP_EVENTS_MEMBER, "w", force_zip64=True) as dst,
+                ):
+                    while True:
+                        chunk = src.read(_COPY_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        src_sha.update(chunk)
+                        dst.write(chunk)
+                        copied_bytes += len(chunk)
 
-            st_after = events_path.stat()
-            if (
-                st_after.st_size != st_before.st_size
-                or st_after.st_mtime_ns != st_before.st_mtime_ns
-            ):
-                raise BackupError("events.jsonl changed while creating backup")
-            if copied_bytes != st_before.st_size:
-                raise BackupError(
-                    f"backup read {copied_bytes} bytes, expected {st_before.st_size}"
+                st_after = events_path.stat()
+                if (
+                    st_after.st_size != st_before.st_size
+                    or st_after.st_mtime_ns != st_before.st_mtime_ns
+                ):
+                    raise BackupError("events.jsonl changed while creating backup")
+                if copied_bytes != st_before.st_size:
+                    raise BackupError(
+                        f"backup read {copied_bytes} bytes, expected {st_before.st_size}"
+                    )
+
+                manifest: dict[str, Any] = {
+                    "schema_version": _BACKUP_SCHEMA_VERSION,
+                    "session_id": session_id,
+                    "created_utc": created_utc,
+                    "original_bytes": copied_bytes,
+                    "original_mtime_ns": st_before.st_mtime_ns,
+                    "original_sha256": src_sha.hexdigest(),
+                    "head_previous_file": head_previous_file,
+                    "predecessor_digests": predecessor_digests,
+                    "max_chunk_bytes": max_chunk_bytes,
+                }
+                zf.writestr(
+                    _BACKUP_MANIFEST_MEMBER,
+                    json.dumps(manifest, indent=2, sort_keys=True) + "\n",
                 )
-
-            manifest = {
-                "schema_version": _BACKUP_SCHEMA_VERSION,
-                "session_id": session_id,
-                "created_utc": created_utc,
-                "original_bytes": copied_bytes,
-                "original_mtime_ns": st_before.st_mtime_ns,
-                "original_sha256": src_sha.hexdigest(),
-                "head_previous_file": head_previous_file,
-                "max_chunk_bytes": max_chunk_bytes,
-            }
-            zf.writestr(
-                _BACKUP_MANIFEST_MEMBER,
-                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-            )
-
-        with open(tmp_zip, "r+b") as fh:
-            os.fsync(fh.fileno())
+            zip_stream.flush()
+            os.fsync(zip_stream.fileno())
 
         readback_sha = hashlib.sha256()
         readback_bytes = 0
@@ -447,7 +507,19 @@ def restore_events_backup(
                     ):
                         result.reason = f"invalid head_previous_file in manifest: {head_prev!r}"
                         return result
-                    chain_err = _verify_predecessor_chain(resolved_dir, head_prev)
+                    raw_digests = manifest.get("predecessor_digests")
+                    expected_digests: dict[str, str] | None = None
+                    if raw_digests is not None:
+                        if not isinstance(raw_digests, dict) or not all(
+                            isinstance(k, str) and isinstance(v, str)
+                            for k, v in raw_digests.items()
+                        ):
+                            result.reason = "backup manifest has malformed predecessor_digests"
+                            return result
+                        expected_digests = raw_digests
+                    chain_err = _verify_predecessor_chain(
+                        resolved_dir, head_prev, expected_digests=expected_digests
+                    )
                     if chain_err is not None:
                         result.reason = chain_err
                         return result

@@ -423,18 +423,21 @@ def test_fallback_tail_without_context_clear_and_backup_safety_guards(tmp_path: 
     original_bytes = b"".join(lines)
     sdir = _make_session(state, sid, lines)
 
-    # Refuse backup_root inside the session directory OR equal to session-state
-    # (where backup_root / session_id would land inside the live session directory).
-    for bad_root in (sdir / "nested-backups", state):
+    # Refuse backup_root inside the session directory, equal to session-state,
+    # inside a sibling session's subtree, or inside archived-sessions.
+    archived_root = tmp_path / "archived-sessions"
+    sibling_backups = state / "other-session" / "backups"
+    for bad_root in (sdir / "nested-backups", state, sibling_backups, archived_root):
         bad_backup = chunk_session(
             sdir,
             threshold_bytes=500,
             max_chunk_bytes=2000,
             min_idle_seconds=60.0,
             backup_root=bad_root,
+            excluded_backup_roots=(archived_root,),
         )
         assert bad_backup.status == "failed"
-        assert "outside session directory" in bad_backup.reason
+        assert "outside managed session stores" in bad_backup.reason
 
     # Fallback byte-tail chunking when no context_cleared / compaction exists
     res = chunk_session(
@@ -707,8 +710,8 @@ def test_sequential_packing_allows_large_seg1_record_and_commit_rechecks_idle(
     ]
     sdir = _make_session(state, sid, lines)
 
-    # Direct call to create_events_backup must reject destination inside session dir
-    with pytest.raises(events_chunk.BackupError, match="outside session directory"):
+    # Direct call to create_events_backup must reject destination inside session-state
+    with pytest.raises(events_chunk.BackupError, match="outside managed session stores"):
         events_chunk_backup.create_events_backup(
             sdir / "events.jsonl",
             state,
@@ -752,3 +755,80 @@ def test_sequential_packing_allows_large_seg1_record_and_commit_rechecks_idle(
     assert all(seg.bytes <= 2000 for seg in ok.segments)
     assert list(sdir.glob("inuse.*")) == []
     assert "".join(journal_chain.iter_session_history(sdir)).encode("utf-8") == b"".join(lines)
+
+
+def test_post_swap_interrupt_preserves_segments_and_reused_predecessor_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    state = tmp_path / "session-state"
+    backups = tmp_path / "backups"
+    sid = "sess-post-swap"
+    raw_lines, _ = _sample_history(sid, filler_count=10)
+    original_bytes = b"".join(raw_lines)
+    sdir = _make_session(state, sid, raw_lines)
+
+    # 1. Reused predecessor segment filenames with different content must be rejected
+    r1 = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r1.status == "chunked" and r1.backup is not None
+    if os.name != "nt":
+        mode = stat.S_IMODE(Path(r1.backup.path).stat().st_mode)
+        assert mode == 0o600
+    with open(sdir / "events.jsonl", "ab") as fh:
+        fh.write(_ev("user.message", {"content": "turn after pass 1"}))
+    r2 = chunk_session(
+        sdir, threshold_bytes=100, max_chunk_bytes=2500, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r2.status == "chunked" and r2.backup is not None
+
+    # Restore backup 1, then re-chunk with a DIFFERENT max_chunk_bytes so events.1..N exist
+    # with the same names (or overlapping names) but different content/digests.
+    assert restore_events_backup(Path(r1.backup.path), sdir).status == "restored"
+    r1_alt = chunk_session(
+        sdir, threshold_bytes=500, max_chunk_bytes=2200, min_idle_seconds=0.0, backup_root=backups
+    )
+    assert r1_alt.status == "chunked"
+    reused_res = restore_events_backup(Path(r2.backup.path), sdir)
+    assert reused_res.status == "failed"
+    assert "predecessor" in reused_res.reason
+
+    # 2. KeyboardInterrupt AFTER os.replace(head_tmp, events_path) must NOT delete
+    #    the newly published segments referenced by the new head.
+    sid2 = "sess-interrupt-after-swap"
+    sdir2 = _make_session(state, sid2, raw_lines)
+    orig_sha256 = hashlib.sha256
+    replace_seen = False
+    orig_replace = os.replace
+
+    def _track_replace(src: Any, dst: Any) -> None:
+        nonlocal replace_seen
+        orig_replace(src, dst)
+        if Path(dst) == sdir2 / "events.jsonl":
+            replace_seen = True
+
+    def _interrupt_after_swap(*args: Any, **kwargs: Any) -> Any:
+        if replace_seen:
+            raise KeyboardInterrupt()
+        return orig_sha256(*args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", _track_replace)
+    monkeypatch.setattr(hashlib, "sha256", _interrupt_after_swap)
+    with pytest.raises(KeyboardInterrupt):
+        chunk_session(
+            sdir2,
+            threshold_bytes=500,
+            max_chunk_bytes=2500,
+            min_idle_seconds=0.0,
+            backup_root=None,
+            verify=True,
+        )
+    monkeypatch.setattr(hashlib, "sha256", orig_sha256)
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    # New head and all referenced archived segments must remain intact and readable!
+    assert list(sdir2.glob("events.*.jsonl")) != []
+    assert "".join(journal_chain.iter_session_history(sdir2)).encode("utf-8") == original_bytes
+    assert list(sdir2.glob("inuse.*")) == []

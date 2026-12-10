@@ -194,6 +194,7 @@ def chunk_session(
     fallback_tail_bytes: int = DEFAULT_FALLBACK_TAIL_BYTES,
     drop_noise_in_head: bool = True,
     backup_root: Path | None = None,
+    excluded_backup_roots: tuple[Path, ...] = (),
     dry_run: bool = False,
     verify: bool = True,
 ) -> ChunkResult:
@@ -550,7 +551,12 @@ def chunk_session(
     # Validate backup destination before acquiring ownership or mutating anything.
     if backup_root is not None:
         try:
-            validate_session_backup_dir(backup_root, resolved_dir, session_id)
+            validate_session_backup_dir(
+                backup_root,
+                resolved_dir,
+                session_id,
+                excluded_roots=excluded_backup_roots,
+            )
         except BackupError as exc:
             result.reason = str(exc)
             return result
@@ -562,6 +568,9 @@ def chunk_session(
     tmp_files: list[Path] = []
     moved_segments: list[Path] = []
     committed_segments: list[tuple[Path, Path, SegmentInfo]] = []
+    head_published = False
+    head_bytes = 0
+    prepend_start = False
     dropped_unknown = 0
     head_replay_count = 0
     head_replay_first_type: str | None = None
@@ -655,6 +664,7 @@ def chunk_session(
                         session_id=session_id,
                         head_previous_file=prev_seg_name,
                         max_chunk_bytes=max_chunk_bytes,
+                        excluded_roots=excluded_backup_roots,
                     )
                 except (BackupError, OSError) as exc:
                     result.reason = f"backup failed: {exc}"
@@ -756,6 +766,33 @@ def chunk_session(
                 moved_segments.append(seg_final_path)
 
             os.replace(head_tmp, events_path)
+            head_published = True
+
+            result.segments = [info for _, _, info in committed_segments]
+            result.final_bytes = head_bytes
+            result.new_head_lines = 1 + head_replay_count + (1 if prepend_start else 0)
+
+            # Verify conservation while still holding exclusive session ownership.
+            if verify:
+                sha_after = hashlib.sha256()
+                count_after = 0
+                for _, seg_final_path, info in committed_segments:
+                    skip = 2 if info.previous_file is not None else 0
+                    with open(seg_final_path, "rb") as sfh:
+                        for i, raw in enumerate(sfh):
+                            if i < skip:
+                                continue
+                            sha_after.update(raw)
+                            count_after += 1
+                result.verified_conservation = (
+                    sha_after.hexdigest() == sha_before.hexdigest()
+                    and count_after == new_history_lines
+                )
+                if not result.verified_conservation:
+                    result.reason = (
+                        f"conservation mismatch: lines {count_after} vs {new_history_lines}"
+                    )
+                    return result
     except SessionOwnershipError as exc:
         result.status = "skipped"
         result.reason = str(exc)
@@ -767,9 +804,11 @@ def chunk_session(
         if head_body_fh is not None:
             with contextlib.suppress(OSError):
                 head_body_fh.close()
-        for p in moved_segments:
-            with contextlib.suppress(OSError):
-                p.unlink(missing_ok=True)
+        # Never delete published segments after the new head references them!
+        if not head_published:
+            for p in moved_segments:
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
         for p in tmp_files:
             with contextlib.suppress(OSError):
                 p.unlink(missing_ok=True)
@@ -781,31 +820,6 @@ def chunk_session(
         for p in tmp_files:
             with contextlib.suppress(OSError):
                 p.unlink(missing_ok=True)
-
-    result.segments = [info for _, _, info in committed_segments]
-    result.final_bytes = head_bytes
-    result.new_head_lines = 1 + head_replay_count + (1 if prepend_start else 0)
-
-    if verify:
-        sha_after = hashlib.sha256()
-        count_after = 0
-        for _, seg_final_path, info in committed_segments:
-            skip = 2 if info.previous_file is not None else 0
-            with open(seg_final_path, "rb") as sfh:
-                for i, raw in enumerate(sfh):
-                    if i < skip:
-                        continue
-                    sha_after.update(raw)
-                    count_after += 1
-        result.verified_conservation = (
-            sha_after.hexdigest() == sha_before.hexdigest()
-            and count_after == new_history_lines
-        )
-        if not result.verified_conservation:
-            result.reason = (
-                f"conservation mismatch: lines {count_after} vs {new_history_lines}"
-            )
-            return result
 
     result.status = "chunked"
     return result
@@ -820,6 +834,7 @@ def chunk_inactive_sessions(
     fallback_tail_bytes: int = DEFAULT_FALLBACK_TAIL_BYTES,
     drop_noise_in_head: bool = True,
     backup_root: Path | None = None,
+    excluded_backup_roots: tuple[Path, ...] = (),
     session_ids: list[str] | None = None,
     limit: int | None = None,
     dry_run: bool = False,
@@ -873,6 +888,7 @@ def chunk_inactive_sessions(
             fallback_tail_bytes=fallback_tail_bytes,
             drop_noise_in_head=drop_noise_in_head,
             backup_root=backup_root,
+            excluded_backup_roots=excluded_backup_roots,
             dry_run=dry_run,
             verify=verify,
         )

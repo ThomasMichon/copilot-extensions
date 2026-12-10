@@ -173,6 +173,7 @@ def run_chunk_command(cfg: Config, args: argparse.Namespace) -> int:
     max_chunk = int(args.max_chunk_mb * 1024 * 1024)
     fallback_tail = int(args.fallback_tail_mb * 1024 * 1024)
     backup_root = None if args.no_backup else resolve_backup_root(cfg.home, args.backup_dir)
+    excluded_backup_roots = (session_state, cfg.compact_archive_root)
     dry_run = not args.apply
 
     def _run() -> ChunkSummary:
@@ -184,6 +185,7 @@ def run_chunk_command(cfg: Config, args: argparse.Namespace) -> int:
             fallback_tail_bytes=fallback_tail,
             drop_noise_in_head=not args.keep_noise_in_head,
             backup_root=backup_root,
+            excluded_backup_roots=excluded_backup_roots,
             session_ids=args.session,
             limit=args.limit,
             dry_run=dry_run,
