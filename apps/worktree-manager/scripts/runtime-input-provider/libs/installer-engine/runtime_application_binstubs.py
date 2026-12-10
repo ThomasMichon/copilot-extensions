@@ -269,11 +269,122 @@ def _launcher_root(root: Path) -> Path:
     return root
 
 
+_SUITE_APPS = ".copilot-extensions/apps/"
+
+
+# Windows paths compare case-insensitively with either separator; POSIX paths
+# compare exactly, so a case-distinct custom root stays an explicit binding.
+# Every launch runs this, so a Windows pin spelled from a profile, or one that
+# cannot name a footprint default, is decided by shell patterns alone; only a
+# footprint-shaped pin spelled otherwise folds, once, in a single process.
+_SHELL_INHERITED_ROOT = r'''root="${@ENVIRONMENT@:-}"
+pin=$root home=${HOME:-} user=${USERPROFILE:-}
+if [ -n "$pin" ] && [ "${OS:-}" = Windows_NT ]; then
+    for profile in "$home" "$user"; do
+        [ -n "$profile" ] || continue
+        case "$profile" in *[\\/]) profile=${profile%?} ;; esac
+        case "$root" in
+        "$profile"[\\/]@ANY_DIRECTORY@|"$profile"[\\/]@ANY_DIRECTORY@[\\/]|"$profile"[\\/]@ANY_APPS@*) pin= ;;
+        esac
+    done
+    case "$pin" in
+    *[\\/]@ANY_DIRECTORY@|*[\\/]@ANY_DIRECTORY@[\\/]|*[\\/]@ANY_APPS@*)
+        nl='
+'
+        pin=$(printf '%s\n%s\n%s\n.' "$pin" "$home" "$user" | tr '\\A-Z' '/a-z')
+        home=${pin#*"$nl"}
+        user=${home#*"$nl"}
+        pin=${pin%%"$nl"*} home=${home%%"$nl"*} user=${user%%"$nl"*} ;;
+    *) home= user= ;;
+    esac
+fi
+for profile in "$home" "$user"; do
+    [ -n "$pin" ] && [ -n "$profile" ] || continue
+    profile=${profile%/}
+    case "$pin" in
+    "$profile/@DIRECTORY@"|"$profile/@DIRECTORY@/"|"$profile/@APPS@"*) pin= ;;
+    esac
+done
+[ -n "$pin" ] || root=
+[ -n "$root" ] || root=@ROOT@
+'''
+
+
+def _any_case_pattern(path: str) -> str:
+    """A shell pattern matching ``path`` in any letter case with either separator."""
+    return "".join(
+        "[\\\\/]" if character == "/" else
+        f"[{character}{character.upper()}]" if character.isalpha() else character
+        for character in path
+    )
+
+
+_POWERSHELL_INHERITED_ROOT = r'''$root = $env:@ENVIRONMENT@
+if ($root) {
+    $windowsPaths = [IO.Path]::DirectorySeparatorChar -eq [char]'\'
+    $comparison = if ($windowsPaths) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $inherited = $root
+    if ($windowsPaths) { $inherited = $inherited.Replace('\', '/') }
+    $inherited = $inherited.TrimEnd('/')
+    foreach ($profileRoot in @($env:USERPROFILE, $env:HOME)) {
+        if (-not $profileRoot) { continue }
+        if ($windowsPaths) { $profileRoot = $profileRoot.Replace('\', '/') }
+        $profileRoot = $profileRoot.TrimEnd('/')
+        if ([string]::Equals($inherited, "$profileRoot/@DIRECTORY@", $comparison) -or
+            $inherited.StartsWith("$profileRoot/@APPS@", $comparison)) { $root = $null }
+    }
+}
+if (-not $root) { $root = @ROOT@ }
+'''
+
+
+def _inherited_shell_root(root_environment: str, default_directory: str, root: Path) -> str:
+    return (
+        _SHELL_INHERITED_ROOT.replace("@ENVIRONMENT@", root_environment)
+        .replace("@ANY_DIRECTORY@", _any_case_pattern(default_directory))
+        .replace("@ANY_APPS@", _any_case_pattern(_SUITE_APPS))
+        .replace("@DIRECTORY@", default_directory).replace("@APPS@", _SUITE_APPS)
+        .replace("@ROOT@", shlex.quote(str(root)))
+    )
+
+
+def _inherited_powershell_root(root_environment: str, default_directory: str, root: Path) -> str:
+    return (
+        _POWERSHELL_INHERITED_ROOT.replace("@ENVIRONMENT@", root_environment)
+        .replace("@DIRECTORY@", default_directory).replace("@APPS@", _SUITE_APPS)
+        .replace("@ROOT@", "'" + str(root).replace("'", "''") + "'")
+    )
+
+
+def _inherited_cmd_root(root_environment: str, default_directory: str, cmd_root: str) -> str:
+    legacy = "%USERPROFILE%\\" + default_directory.replace("/", "\\")
+    apps = _SUITE_APPS.replace("/", "\\")
+    guard = f"if defined {root_environment}"
+    return (
+        f'{guard} set "INHERITED_PIN=%{root_environment}:/=\\%"\r\n'
+        f'{guard} if /I "%INHERITED_PIN%"=="{legacy}" set "{root_environment}="\r\n'
+        f'{guard} if /I "%INHERITED_PIN%"=="{legacy}\\" set "{root_environment}="\r\n'
+        f'{guard} set "INHERITED_TAIL=%INHERITED_PIN:*\\{apps}=%"\r\n'
+        f'{guard} if /I "%USERPROFILE%\\{apps}%INHERITED_TAIL%"=="%INHERITED_PIN%" '
+        f'set "{root_environment}="\r\n'
+        f'if not defined {root_environment} set "{root_environment}={cmd_root}"\r\n'
+    )
+
+
 def global_binstubs(
     name: str, root_environment: str, default_directory: str, *, root: Path | None = None,
     slot_directory: str = "",
 ) -> dict[str, str]:
-    """Globals only resolve the current marker and invoke the slot-local app."""
+    """Globals only resolve the current marker and invoke the slot-local app.
+
+    A launcher with a baked ``root`` ignores an inherited root binding that
+    names a footprint default it was not installed under: the legacy
+    ``~/<default_directory>`` or any application root under the suite's
+    ``~/.copilot-extensions/apps``. A session launched before ``footprint
+    migrate`` switched the footprint (or before a rollback) keeps that pin, and
+    honoring it would run the unselected footprint's layout. An explicit
+    binding anywhere else, such as an isolated test root, is honored.
+    """
     if (
         not _NAME.fullmatch(name) or not _ENVIRONMENT.fullmatch(root_environment)
         or not re.fullmatch(r"\.[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*", default_directory)
@@ -286,16 +397,18 @@ def global_binstubs(
         root = _launcher_root(root)
     shell_root = (
         f'root="${{{root_environment}:-$HOME/{default_directory}}}"\n' if root is None else
-        f'root="${{{root_environment}:-}}"\n'
-        f'[ -n "$root" ] || root={shlex.quote(str(root))}\n'
+        _inherited_shell_root(root_environment, default_directory, root)
     )
     ps_root = (
-        f"Join-Path $env:USERPROFILE '{default_directory}'" if root is None else
-        "'" + str(root).replace("'", "''") + "'"
+        f"$root = if ($env:{root_environment}) {{ $env:{root_environment} }} "
+        f"else {{ Join-Path $env:USERPROFILE '{default_directory}' }}\n" if root is None else
+        _inherited_powershell_root(root_environment, default_directory, root)
     )
     cmd_root = (
-        "%USERPROFILE%\\" + default_directory.replace("/", "\\")
-        if root is None else str(root).replace("%", "%%")
+        f'if not defined {root_environment} set "{root_environment}=%USERPROFILE%\\'
+        + default_directory.replace("/", "\\") + '"\r\n'
+        if root is None else
+        _inherited_cmd_root(root_environment, default_directory, str(root).replace("%", "%%"))
     )
     shell = (
         "#!/bin/sh\n"
@@ -314,8 +427,7 @@ def global_binstubs(
         name + ".sh": shell,
         name + ".ps1": (
             "$ErrorActionPreference = 'Stop'\n"
-            f"$root = if ($env:{root_environment}) {{ $env:{root_environment} }} "
-            f"else {{ {ps_root} }}\n"
+            + ps_root +
             "$version = [IO.File]::ReadAllText((Join-Path $root 'current-version')).Trim()\n"
             "if ($version -notmatch '^[0-9][0-9A-Za-z._+-]*$') { throw 'Invalid current application version' }\n"
             "$slot = Join-Path (Join-Path $root 'versions') $version\n"
@@ -334,7 +446,7 @@ def global_binstubs(
         ),
         name + ".cmd": (
             "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
-            f'if not defined {root_environment} set "{root_environment}={cmd_root}"\r\n'
+            + cmd_root +
             f'set "ROOT=%{root_environment}%"\r\n'
             'set "VERSION="\r\n'
             "for /L %%R in (1,1,4096) do (\r\n"
