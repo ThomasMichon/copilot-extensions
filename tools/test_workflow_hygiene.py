@@ -459,6 +459,60 @@ jobs:
     assert not any("enable-cache" in err for err in errors2)
     assert not any("timeout-minutes" in err for err in errors2)
 
+    recursive_catch_alls = _write(
+        tmp_path,
+        "recursive-catch-all.yml",
+        """
+name: Recursive catch all
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - "**/*"
+      - "plugins/**/*"
+      - "libs/*/**"
+      - "./services/**"
+concurrency:
+  group: r-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+""",
+    )
+    errors3 = MODULE.check_workflow(recursive_catch_alls)
+    assert any(
+        "**/*" in err and "plugins/**/*" in err and "libs/*/**" in err and "./services/**" in err
+        for err in errors3
+    )
+
+    scoped_ok = _write(
+        tmp_path,
+        "scoped-ok.yml",
+        """
+name: Scoped ok
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - "plugins/agent-vault/**"
+      - "plugins/*/hooks.json"
+      - "services/chat/**"
+      - "!**/*.md"
+concurrency:
+  group: s-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+""",
+    )
+    assert MODULE.check_workflow(scoped_ok) == []
+
 
 def test_validate_directory_skips_lock_yaml_files(tmp_path: Path) -> None:
     _write(

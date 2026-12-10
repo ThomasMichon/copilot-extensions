@@ -30,15 +30,14 @@ BROAD_PR_TRIGGER_ALLOWLIST: frozenset[str] = frozenset({
     "pr-signal.yml",
 })
 
-# Whole-tree catch-all path globs prohibited on specialized pull_request workflows.
-BROAD_PR_PATH_GLOBS: frozenset[str] = frozenset({
-    "*",
-    "**",
-    "plugins/**",
-    "libs/**",
-    "services/**",
-    "worktree-manager/**",
-    "fleet-manager/**",
+# Whole-tree top-level directories whose catch-all globs (e.g. plugins/**,
+# plugins/**/*, plugins/*/**) are prohibited on specialized pull_request workflows.
+BROAD_PR_PATH_PREFIXES: frozenset[str] = frozenset({
+    "plugins",
+    "libs",
+    "services",
+    "worktree-manager",
+    "fleet-manager",
 })
 
 # Workflows that intentionally use non-cancelling or deferred concurrency rules.
@@ -125,6 +124,28 @@ def _pull_request_paths(events: dict[str, Any]) -> list[str] | None:
     if not isinstance(paths, list):
         return None
     return [str(item).strip() for item in paths if str(item).strip()]
+
+
+def _is_broad_pr_path(pattern: str) -> bool:
+    """Return True when a pull_request paths entry matches the whole repo or a whole top-level tree."""
+    text = pattern.strip().replace("\\", "/")
+    if not text or text.startswith("!"):
+        return False
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.strip("/")
+    if not text:
+        return True
+    parts = [part for part in text.split("/") if part]
+    if not parts:
+        return True
+    if all(part in ("*", "**") for part in parts):
+        return True
+    if parts[0] in BROAD_PR_PATH_PREFIXES and (
+        len(parts) == 1 or all(part in ("*", "**") for part in parts[1:])
+    ):
+        return True
+    return False
 
 
 def _jobs_missing_uv_cache_flag(jobs: dict[str, dict[str, Any]]) -> list[str]:
@@ -414,7 +435,7 @@ def check_workflow(path: Path) -> list[str]:
                 "(only core required/signal workflows may run on every PR)"
             )
         else:
-            broad = [p for p in pr_paths if p in BROAD_PR_PATH_GLOBS]
+            broad = [p for p in pr_paths if _is_broad_pr_path(p)]
             if broad:
                 errors.append(
                     f"{path.name}: pull_request paths contains broad catch-all glob(s) "
