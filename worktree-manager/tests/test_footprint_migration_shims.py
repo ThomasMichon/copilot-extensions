@@ -1226,3 +1226,52 @@ def test_rollback_fallback_to_canonical_forwarding_does_not_resurrect_shim(tmp_p
     assert not (legacy_bin / "resolve-runtime.sh").exists()
 
 
+def test_rollback_direct_canonical_resolver_stays_until_unforward(tmp_path: Path) -> None:
+    """When apply installs canonical follow-aware resolvers directly, rollback's remove()
+    must keep them in place while the fence is up and defer removal/restoration to report_unforward()."""
+    from worktree_manager import footprint_follow as follow
+    from worktree_manager import footprint_migration_forwarding as forwarding
+
+    home = tmp_path / "home"
+    slot = _seed_new_app(home, "agent-worktrees", "0.9.17-dev1")
+    scripts_dir = slot / "scripts"
+    scripts_dir.mkdir(parents=True)
+    canonical_ps1 = f"# {follow.MARKER}\n# canonical ps1\n".encode("ascii")
+    canonical_sh = f"#!/bin/sh\n# {follow.MARKER}\n# canonical sh\n".encode("ascii")
+    (scripts_dir / "resolve-runtime.ps1").write_bytes(canonical_ps1)
+    (scripts_dir / "resolve-runtime.sh").write_bytes(canonical_sh)
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    # Pre-shim state: resolve-runtime.ps1 existed (legacy), resolve-runtime.sh did NOT exist.
+    legacy_bin = home / ".agent-worktrees" / "bin"
+    legacy_bin.mkdir(parents=True)
+    orig_ps1 = b"# original legacy resolve-runtime.ps1\n"
+    (legacy_bin / "resolve-runtime.ps1").write_bytes(orig_ps1)
+    assert not (legacy_bin / "resolve-runtime.sh").exists()
+
+    # Step 1: apply's shims.install() copies the canonical follow-aware resolvers directly.
+    assert shims.install(home)["status"] == "installed"
+    assert (legacy_bin / "resolve-runtime.ps1").read_bytes() == canonical_ps1
+    assert (legacy_bin / "resolve-runtime.sh").read_bytes() == canonical_sh
+
+    # Step 2: rollback's forward() sees both are already follow-aware and writes no forwarding.json.
+    rollback_folder = tmp_path / "rollback-run"
+    rollback_folder.mkdir()
+    fwd_res = forwarding.forward(home, rollback_folder)
+    assert fwd_res["forwarded"] == []
+    assert forwarding.read_record(rollback_folder) is None
+
+    # Step 3: rollback's shims.remove() defers both resolvers so the fence stays enforced.
+    rem_res = shims.remove(home, forwarding_folder=rollback_folder)
+    assert rem_res["status"] == "removed"
+    assert not shims.ledger_path(home).exists()
+    assert (legacy_bin / "resolve-runtime.ps1").read_bytes() == canonical_ps1
+    assert (legacy_bin / "resolve-runtime.sh").read_bytes() == canonical_sh
+
+    # Step 4: report_unforward() restores orig_ps1 and removes the created resolve-runtime.sh.
+    receipt: dict[str, Any] = {}
+    forwarding.report_unforward(receipt, [rollback_folder])
+    assert (legacy_bin / "resolve-runtime.ps1").read_bytes() == orig_ps1
+    assert not (legacy_bin / "resolve-runtime.sh").exists()
+
+

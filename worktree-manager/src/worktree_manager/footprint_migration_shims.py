@@ -688,6 +688,52 @@ def _forwarded_shim_entry(
     return None
 
 
+def _defer_canonical_resolver(
+    forwarding_folder: Path | None,
+    forwarding_record: dict[str, Any] | None,
+    home: Path,
+    target: Path,
+    current_bytes: bytes,
+    entry: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Defer restoring/removing a follow-aware legacy resolver until ``report_unforward()``."""
+    from . import footprint_migration_forwarding as forwarding
+
+    if forwarding_folder is None:
+        return forwarding_record, None
+    if target.parent != forwarding.legacy_bin(home) or target.name not in forwarding.NAMES:
+        return forwarding_record, None
+    if not forwarding._follow_aware(current_bytes):
+        return forwarding_record, None
+    fwd = _forwarded_shim_entry(forwarding_record, target, current_bytes, entry)
+    if fwd is not None:
+        return forwarding_record, fwd
+    if not _matches_installed(current_bytes, entry):
+        return forwarding_record, None
+    if forwarding_record is None:
+        forwarding_record = {
+            "schema": forwarding.SCHEMA,
+            "version": 1,
+            "bin": str(forwarding.legacy_bin(home)),
+            "entries": [],
+        }
+    entries_list = forwarding_record.setdefault("entries", [])
+    entries_list[:] = [
+        item for item in entries_list
+        if not (isinstance(item, dict) and item.get("name") == target.name)
+    ]
+    new_fwd: dict[str, Any] = {
+        "name": target.name,
+        "status": "forwarded",
+        "path": str(target),
+        "forwarded": hashlib.sha256(current_bytes).hexdigest(),
+    }
+    if entry.get("existed"):
+        new_fwd["backup"] = str(forwarding_folder / "forwarding" / target.name)
+    entries_list.append(new_fwd)
+    return forwarding_record, new_fwd
+
+
 def remove(home: Path, *, forwarding_folder: Path | None = None) -> dict[str, Any]:
     """Remove installed shims and restore pre-shim legacy files byte-for-byte."""
     from . import footprint_migration_copy as copying
@@ -704,11 +750,13 @@ def remove(home: Path, *, forwarding_folder: Path | None = None) -> dict[str, An
         target = Path(entry["path"])
         if target.is_file() and not target.is_symlink():
             current_bytes = target.read_bytes()
-            if not _matches_installed(current_bytes, entry):
-                fwd = _forwarded_shim_entry(forwarding_record, target, current_bytes, entry)
-                if fwd is None:
-                    continue
+            forwarding_record, fwd = _defer_canonical_resolver(
+                forwarding_folder, forwarding_record, home, target, current_bytes, entry,
+            )
+            if fwd is not None:
                 forwarded_matches[entry["path"]] = fwd
+            elif not _matches_installed(current_bytes, entry):
+                continue
         if not entry.get("existed"):
             continue
         backup_raw = entry.get("backup")
