@@ -135,6 +135,52 @@ def is_encrypted_identity_required() -> bool:
     return identity_github.require_encrypted_configured()
 
 
+def preflight_codename_encryption(
+    record: tracking.WorktreeRecord | None,
+    *,
+    effective_attribution: object,
+    source_attribution_configured: bool,
+    allow_missing_codename: bool = False,
+) -> str | None:
+    """Preflight strict encrypted attribution before any push/create side effects.
+
+    Returns an error string when strict encryption is enabled and codename-mode
+    publication cannot produce ``enc=``, or ``None`` when publication may proceed.
+    Explicit anonymous opt-out (``effective_attribution is False``) and raw
+    internal attribution (``True``) are unaffected.
+    """
+    if effective_attribution != "codename" or not is_encrypted_identity_required():
+        return None
+    if record is None:
+        return (
+            "Encrypted PR attribution is required, but no managed worktree record "
+            "is available."
+        )
+    from . import codename as codename_mod
+    from .providers import attribution as attr
+
+    if record.codename or not allow_missing_codename:
+        if not isinstance(record.codename, str) or not codename_mod.is_valid_handle(record.codename):
+            return (
+                "Encrypted PR attribution is required, but this worktree has no valid "
+                "publishable codename."
+            )
+        if not attr.may_publish_codename(
+            codename_source=record.codename_source,
+            source_attribution_configured=source_attribution_configured,
+        ):
+            return (
+                "Encrypted PR attribution is required, but this worktree's codename "
+                "provenance is not authorized for publication."
+            )
+    if load_identity_key() is None:
+        return (
+            "Encrypted PR attribution is required, but no shared identity key is available. "
+            "Run `agent-worktrees identity-github refresh` (or `identity-vault setup`)."
+        )
+    return None
+
+
 def load_identity_keys() -> tuple[bytes, ...]:
     """Load all usable shared owner keys (active key first, then prior keys).
 

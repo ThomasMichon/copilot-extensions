@@ -354,9 +354,11 @@ def load_cached_github_keyring(
         if (
             not isinstance(doc, dict)
             or doc.get("version") != 1
-            or doc.get("repo", "").casefold() != selected["repo"].casefold()
+            or not isinstance(doc.get("repo"), str)
+            or not isinstance(doc.get("host"), str)
+            or doc["repo"].casefold() != selected["repo"].casefold()
             or doc.get("path") != selected["path"]
-            or doc.get("host", "").casefold() != selected["host"].casefold()
+            or doc["host"].casefold() != selected["host"].casefold()
             or not isinstance(doc.get("active_kid"), str)
             or not isinstance(doc.get("keys"), dict)
             or doc["active_kid"] not in doc["keys"]
@@ -527,22 +529,43 @@ def put_repo_keyring(
         raise IdentityGitHubError("Failed to write identity keyring to private GitHub repository.")
 
 
+def _verify_candidate_key(key: bytes) -> None:
+    """Verify encrypt/decrypt roundtrip on a candidate key BEFORE activating it."""
+    from . import identity_marker
+
+    probe = identity_marker.build_identity_payload(worktree_id="identity-readiness", machine="fixture")
+    token = identity_marker.encrypt_identity_payload(probe, key=key, require_key=True)
+    if not token:
+        raise IdentityGitHubError("Candidate GitHub identity key failed encryption verification.")
+    decoded = identity_marker.decrypt_identity_payload(token, key=key)
+    if decoded != probe:
+        raise IdentityGitHubError("Candidate GitHub identity key failed roundtrip verification.")
+
+
 def setup_github_identity(
     repo: str, *, path: str = DEFAULT_KEY_PATH, host: str = DEFAULT_HOST,
-    require_encrypted: bool = False, initialize: bool = False,
+    require_encrypted: bool | None = None, initialize: bool = False,
     confirm_first_owner: bool = False,
 ) -> dict[str, Any]:
-    """Configure, fetch (or create-only initialize), cache, and verify a private-repo keyring."""
+    """Configure, fetch (or create-only initialize), verify, and cache a private-repo keyring."""
     if initialize != confirm_first_owner:
         raise IdentityGitHubError(
             "First-owner initialization requires both --initialize and --confirm-first-owner."
         )
+    if require_encrypted is None:
+        try:
+            existing_settings = load_settings()
+        except (OSError, ValueError):
+            existing_settings = None
+        effective_require = bool(existing_settings and existing_settings.get("require_encrypted"))
+    else:
+        effective_require = require_encrypted
     settings = validate_settings({
         "version": 1,
         "repo": repo,
         "path": path,
         "host": host,
-        "require_encrypted": require_encrypted,
+        "require_encrypted": effective_require,
     })
     env = _github_env(settings["repo"], settings["host"])
     fetched = fetch_repo_keyring(settings["repo"], settings["path"], settings["host"], env=env)
@@ -557,6 +580,7 @@ def setup_github_identity(
             )
         active_kid = new_key_id()
         keys = {active_kid: secrets.token_bytes(KEY_BYTES)}
+        _verify_candidate_key(keys[active_kid])
         put_repo_keyring(
             settings["repo"], settings["path"], settings["host"],
             active_kid, keys, sha=None,
@@ -564,6 +588,7 @@ def setup_github_identity(
             env=env,
         )
         action = "created"
+    _verify_candidate_key(keys[active_kid])
     write_protected_cache(settings, active_kid, keys)
     save_settings(settings)
     return {
@@ -591,6 +616,7 @@ def refresh_github_identity() -> dict[str, Any]:
             f"Configured identity keyring {settings['repo']}:{settings['path']} is missing."
         )
     active_kid, keys, _ = fetched
+    _verify_candidate_key(keys[active_kid])
     write_protected_cache(settings, active_kid, keys)
     return {
         "version": 1,
@@ -619,7 +645,9 @@ def rotate_github_identity() -> dict[str, Any]:
     kid = new_key_id()
     while kid in existing_keys:
         kid = new_key_id()
-    updated_keys = {**existing_keys, kid: secrets.token_bytes(KEY_BYTES)}
+    new_key = secrets.token_bytes(KEY_BYTES)
+    _verify_candidate_key(new_key)
+    updated_keys = {**existing_keys, kid: new_key}
     put_repo_keyring(
         settings["repo"], settings["path"], settings["host"],
         kid, updated_keys, sha=sha,

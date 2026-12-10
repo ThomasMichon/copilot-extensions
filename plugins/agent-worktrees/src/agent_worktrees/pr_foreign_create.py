@@ -164,32 +164,29 @@ def create_foreign_pr_from_branch(
         prcfg.source_attribution if attribution is None else attribution
     )
     if effective_attribution == "codename":
-        # Same provenance gate the local path's codename-mode branch
-        # applies (`attribution.may_publish_codename`): a codename from a
-        # CUSTOM wordlist only publishes when this repo has explicitly
-        # opted into source attribution (`source_attribution_configured`);
-        # the bare implicit default never does, closing exactly the
-        # custom-vocabulary-leak case that check exists to prevent. This
-        # lean no-checkout path never attempts a live codename BACKFILL on
-        # a missing/invalid codename (unlike the local path) -- it
-        # degrades to no marker rather than guessing or crashing.
+        from . import identity_marker
+
+        strict_err = identity_marker.preflight_codename_encryption(
+            pre_record,
+            effective_attribution=effective_attribution,
+            source_attribution_configured=prcfg.source_attribution_configured,
+            allow_missing_codename=False,
+        )
+        if strict_err:
+            return {"error": strict_err, "repo": target_repo}
         if pre_record is not None and is_valid_handle(codename) and attr.may_publish_codename(
             codename_source=getattr(pre_record, "codename_source", None),
             source_attribution_configured=prcfg.source_attribution_configured,
         ):
             from . import root_chain
-            marker = root_chain.build_codename_marker_with_root(
-                codename, pre_record, config,
-            )
+            try:
+                marker = root_chain.build_codename_marker_with_root(
+                    codename, pre_record, config,
+                )
+            except identity_marker.IdentityMarkerError as exc:
+                return {"error": str(exc), "repo": target_repo}
             full_body = attr.append_marker(body or "", marker)
         else:
-            from . import identity_marker
-
-            if identity_marker.is_encrypted_identity_required():
-                raise identity_marker.IdentityMarkerError(
-                    "Encrypted PR attribution is required, but codename source attribution "
-                    "could not be published for this worktree."
-                )
             full_body = attr.strip_marker(body or "")
     elif effective_attribution is True:
         # `build_marker`'s own `head=` parameter is documented as a commit

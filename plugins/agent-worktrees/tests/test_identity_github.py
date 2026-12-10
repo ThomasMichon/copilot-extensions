@@ -376,3 +376,85 @@ def test_cli_setup_refresh_rotate_reject_conflicting_key_override(
         err = json.loads(capsys.readouterr().err)
         assert "conflicting identity overrides" in err["error"]
     assert fake.calls == []
+
+
+def test_malformed_cache_null_repo_returns_none_and_does_not_bypass_strict(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True, require_encrypted=True,
+    )
+    gh_id.cache_path().write_text(
+        json.dumps({"version": 1, "repo": None, "host": 123, "path": gh_id.DEFAULT_KEY_PATH}),
+        encoding="utf-8",
+    )
+    assert gh_id.load_cached_github_keyring() is None
+    assert identity_marker.load_identity_key() is None
+
+
+def test_setup_preserves_existing_settings_on_failed_verify_and_keeps_strict_policy(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True, require_encrypted=True,
+    )
+    before_settings = gh_id.settings_path().read_text(encoding="utf-8")
+    before_cache = gh_id.cache_path().read_text(encoding="utf-8")
+
+    # Re-running setup without --require-encrypted preserves existing strict policy
+    reused = gh_id.setup_github_identity("octo/private-keys")
+    assert reused["require_encrypted"] is True
+
+    # Failed candidate verification leaves prior cache and settings untouched
+    fake2 = _FakeGitHubServer(private=True, full_name="octo/other-keys")
+    fake2.files[gh_id.DEFAULT_KEY_PATH] = (gh_id.serialize_keyring("k1", {"k1": b"\x11" * 32}), "s1")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake2)
+    monkeypatch.setattr(
+        gh_id, "_verify_candidate_key",
+        lambda key: (_ for _ in ()).throw(gh_id.IdentityGitHubError("probe failed")),
+    )
+    with pytest.raises(gh_id.IdentityGitHubError, match="probe failed"):
+        gh_id.setup_github_identity("octo/other-keys")
+    assert gh_id.settings_path().read_text(encoding="utf-8") == before_settings
+    assert gh_id.cache_path().read_text(encoding="utf-8") == before_cache
+
+
+def test_refresh_source_attribution_strict_mode_rejects_disallowed_provenance(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_worktrees import pr_ops
+
+    monkeypatch.setenv(gh_id.REQUIRE_ENCRYPTED_ENV, "1")
+    record = tracking.WorktreeRecord(
+        worktree_id="wt-refresh-1",
+        branch="worktree/wt-refresh-1",
+        worktree_path=str(tmp_path),
+        repo="demo",
+        machine="host-a",
+        platform="linux",
+        started_at="2026-12-01T00:00:00",
+        last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0,
+        title="Refresh strict test",
+        status="active",
+        completed_at=None,
+        codename="custom-handle",
+        codename_source="custom",
+    )
+    target_pr = tracking.PRRecord(
+        repo="octo/demo", number=5, url="https://github.com/octo/demo/pull/5",
+        state="open", provider="github", attribution_mode="codename", attribution_explicit=False,
+    )
+    conf = cfg.Config(
+        srcroot=str(tmp_path), machine="host-a", platform="linux", repo_name="demo",
+        repos={"demo": cfg.RepoConfig(
+            anchor=str(tmp_path), worktree_root=str(tmp_path),
+            pr=cfg.PRConfig(enabled=True, provider="github", source_attribution="codename"),
+        )},
+    )
+    err = pr_ops.refresh_source_attribution("wt-refresh-1", conf, record, target_pr, "a" * 40)
+    assert "Encrypted PR attribution is required" in err

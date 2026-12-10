@@ -26,9 +26,14 @@ def add_parsers(sub: Any) -> None:
     setup.add_argument("--repo", required=True, help="Exact private GitHub owner/repo slug")
     setup.add_argument("--path", default=gh_id.DEFAULT_KEY_PATH, help="Keyring file path inside the repo")
     setup.add_argument("--host", default=gh_id.DEFAULT_HOST, help="GitHub hostname (default: github.com)")
-    setup.add_argument(
-        "--require-encrypted", action="store_true",
+    strict_group = setup.add_mutually_exclusive_group()
+    strict_group.add_argument(
+        "--require-encrypted", dest="require_encrypted", action="store_true", default=None,
         help="Fail closed on PR publish if encrypted attribution cannot be generated",
+    )
+    strict_group.add_argument(
+        "--no-require-encrypted", dest="require_encrypted", action="store_false",
+        help="Explicitly disable strict encrypted attribution enforcement",
     )
     setup.add_argument(
         "--initialize", action="store_true",

@@ -457,31 +457,24 @@ def create_pr(
         except Exception:
             record = None
 
-    # Round-22 finding: preflight the same allocation-time policy
-    # `_open_via_provider`'s lazy backfill would otherwise only catch too
-    # late (after the squash/force-push and PR-record save, per that
-    # function's own docstring). Fail create_pr outright, before any side
-    # effect, when this record will need to lazy-backfill a codename (no
-    # codename yet) under an effective "codename" attribution -- the exact
-    # scenario the policy exists to block. A residual TOCTOU window between
-    # this preflight and the actual backfill is accepted (matching this
-    # plan's established narrowed-transactionality posture elsewhere); the
-    # already-documented re-raise inside `_open_via_provider` is the
-    # defense-in-depth backstop for that window, not a duplicate of this
-    # preflight.
-    if record is not None and not record.codename:
-        _want_attribution = (
-            prcfg.source_attribution if attribution is None else attribution
+    # Preflight codename allocation policy and strict encrypted attribution
+    # before any squash/push/state mutation.
+    _want_attribution = prcfg.source_attribution if attribution is None else attribution
+    if record is not None and not record.codename and _want_attribution == "codename":
+        from . import codename_tracking
+        codename_tracking.check_allocation_policy(
+            pr_enabled=prcfg.enabled,
+            codename_source=codename_tracking.classify_codename_source(repo.codename),
+            source_attribution_configured=prcfg.source_attribution_configured,
         )
-        if _want_attribution == "codename":
-            from . import codename_tracking
-            codename_tracking.check_allocation_policy(
-                pr_enabled=prcfg.enabled,
-                codename_source=codename_tracking.classify_codename_source(
-                    repo.codename
-                ),
-                source_attribution_configured=prcfg.source_attribution_configured,
-            )
+    from . import identity_marker as _id_marker
+    _enc_err = _id_marker.preflight_codename_encryption(
+        record, effective_attribution=_want_attribution,
+        source_attribution_configured=prcfg.source_attribution_configured,
+        allow_missing_codename=True,
+    )
+    if _enc_err:
+        return {**base, "error": _enc_err}
 
     # Gate the write on the *normalized* value -- a whitespace-only `title`
     # is truthy and must not overwrite an existing, genuinely curated
@@ -1240,10 +1233,14 @@ def _open_via_provider(
                 source_attribution_configured=target_pr.attribution_explicit,
             )
         )
-        from . import root_chain
-        full_body = root_chain.compose_codename_body(
-            body, codename, marker_published, record, config, head=head_sha,
-        )
+        from . import identity_marker as _id_marker, root_chain
+        try:
+            full_body = root_chain.compose_codename_body(
+                body, codename, marker_published, record, config, head=head_sha,
+            )
+        except _id_marker.IdentityMarkerError as exc:
+            result["pr_open_error"] = str(exc)
+            return
     elif attribution is True:
         marker = attr.build_marker(
             worktree_id, machine=machine, session=session, head=head_sha,
@@ -1382,14 +1379,14 @@ def refresh_source_attribution(
     # `prcfg.source_attribution`/`source_attribution_configured` -- the live
     # config was consulted only once, above, at the freeze moment.
     if target_pr.attribution_mode == "codename":
-        # Public-safe mode -- see `_open_via_provider`'s matching branch for
-        # the same "skip, never downgrade to the raw marker" rule, and for
-        # why the codename is validated (not just checked for presence)
-        # before being interpolated into the HTML comment.
-        from . import codename as codename_mod
-        if not isinstance(record.codename, str) or not codename_mod.is_valid_handle(
-            record.codename
-        ):
+        from . import codename as codename_mod, identity_marker as _id_marker
+        _strict_err = _id_marker.preflight_codename_encryption(
+            record, effective_attribution="codename",
+            source_attribution_configured=target_pr.attribution_explicit,
+        )
+        if _strict_err:
+            return _strict_err
+        if not isinstance(record.codename, str) or not codename_mod.is_valid_handle(record.codename):
             return ""
         if not attribution.may_publish_codename(
             codename_source=record.codename_source,
@@ -1397,7 +1394,10 @@ def refresh_source_attribution(
         ):
             return ""
         from .root_chain import build_codename_marker_with_root
-        marker = build_codename_marker_with_root(record.codename, record, config, head_sha)
+        try:
+            marker = build_codename_marker_with_root(record.codename, record, config, head_sha)
+        except _id_marker.IdentityMarkerError as exc:
+            return str(exc)
     elif target_pr.attribution_mode == "true":
         marker = attribution.build_marker(
             worktree_id,
