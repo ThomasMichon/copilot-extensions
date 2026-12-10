@@ -854,6 +854,7 @@ def test_keep_new_after_shim_failure_with_incoming_writes_holds_or_completes_shi
     assert result["uncertain"] == "legacy-shims-uncertain"
     assert "keep 'new'" in result["recovery"]
     assert "repair the new-footprint forwarding shims" in result["recovery"]
+    assert "keep" not in steps.calls, steps.calls
     assert "resume" not in steps.calls, steps.calls
     assert (home / ".copilot-extensions" / "maintenance").is_file()
 

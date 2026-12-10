@@ -654,38 +654,37 @@ def _publish(context: Context) -> None:
     )
 
 
-def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
-    """The incoming side stays selected: start its services, recording any failure.
+def _record_restart_options(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+    opts = {app: list(v) for app, v in context.restart_options.items() if app in owed and v}
+    if opts:
+        journal["restartOptions"] = opts
 
-    A failed keep can leave owed services down; ``restart`` names them, so the
-    opposite migration (the rollback of a kept apply, or the re-apply after a kept
-    rollback) starts them too.
-    """
+
+def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
+    """Keep the incoming side selected; repair shims first, then start services."""
     record = follow.read_selected(context.home)
     if record is None or record.get("migrationId") != context.migration_id:
         try:
             _publish(context)
         except Exception as error:  # noqa: BLE001 - live sessions then keep their pins
             journal["followError"] = f"{type(error).__name__}: {error}"
+    if context.direction == FORWARD and shims.shims_enabled(context.legacy_shims):
+        owed = _quiesced(context)
+        held = shims.reinstate_on_failure(
+            context.home, selector=read_selector(context.home), journal=journal,
+            field="shimRestoreError", prefix="", restart=owed,
+        )
+        if held is not None:
+            _record_restart_options(context, journal, owed)
+            context.uncertain, context.recover_to = held
+            return
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
         journal["keepError"] = f"{type(error).__name__}: {error}"
         owed = _quiesced(context)
         journal["restart"] = owed
-        opts = {
-            app: list(values) for app, values in context.restart_options.items()
-            if app in owed and values
-        }
-        if opts:
-            journal["restartOptions"] = opts
-    if context.direction == FORWARD and shims.shims_enabled(context.legacy_shims):
-        held = shims.reinstate_on_failure(
-            context.home, selector=read_selector(context.home), journal=journal,
-            field="shimRestoreError", prefix="", restart=_quiesced(context),
-        )
-        if held is not None:
-            context.uncertain, context.recover_to = held
+        _record_restart_options(context, journal, owed)
 
 
 def _switch_and_verify(
