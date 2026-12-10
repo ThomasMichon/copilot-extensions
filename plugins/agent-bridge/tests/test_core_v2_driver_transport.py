@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,11 @@ from agent_bridge.core_v2.actor import SessionEngine, SessionState
 from agent_bridge.core_v2.driver_transport import (
     DriverRemoteVenueTransport,
     ForwardTunnel,
+)
+from agent_bridge.core_v2.local_driver_transport import (
     LocalDriverVenueTransport,
+    _read_local_boot_id,
+    _read_proc_start_ticks,
     _stop_local_pid_verified,
 )
 from agent_bridge.core_v2.reconciler import (
@@ -35,6 +40,7 @@ from agent_bridge.core_v2.transports import (
 from agent_bridge.session_host import far_side_client, far_side_v2
 
 _BOOT_ID = "11111111-1111-1111-1111-111111111111"
+_OLD_BOOT_ID = "22222222-2222-2222-2222-222222222222"
 _PIDNS = "pid:[4026531836]"
 _DIR_TOKEN = "a" * 32
 _LAUNCH_ID = "0123456789abcdef0123456789abcdef"
@@ -51,9 +57,9 @@ _POLICY_CONTEXT = json.dumps(
 )
 
 
-def _sample_instance() -> dict[str, object]:
+def _sample_instance(*, boot_id: str | None = _BOOT_ID) -> dict[str, object]:
     return {
-        "boot_id": _BOOT_ID,
+        "boot_id": boot_id,
         "pidns": _PIDNS,
         "init_start": 100,
         "dir_token": _DIR_TOKEN,
@@ -68,6 +74,7 @@ def _sample_hint(
     port: int = 51234,
     host_pid: int = 4321,
     host_start_ticks: int = 9001,
+    boot_id: str = _BOOT_ID,
 ) -> dict[str, object]:
     return {
         "contract": far_side_v2.REGISTRATION,
@@ -78,7 +85,7 @@ def _sample_hint(
         "host_pid": host_pid,
         "host_start_ticks": host_start_ticks,
         "host_sid": host_pid,
-        "boot_id": _BOOT_ID,
+        "boot_id": boot_id,
     }
 
 
@@ -86,11 +93,12 @@ def _list_json(
     *,
     hints: list[dict[str, object]] | None = None,
     claims: list[dict[str, object]] | None = None,
+    instance_boot_id: str | None = _BOOT_ID,
 ) -> str:
     return json.dumps({
         "contract": far_side_v2.REGISTRATION_LIST,
         "version": 2,
-        "instance": _sample_instance(),
+        "instance": _sample_instance(boot_id=instance_boot_id),
         "hints": hints if hints is not None else [],
         "claims": claims if claims is not None else [],
     })
@@ -133,7 +141,7 @@ def _ready_line(
 class _FakeForward:
     local_port: int = 45001
     establish_error: Exception | None = None
-    cancel_errors: list[Exception] = field(default_factory=list)
+    cancel_errors: list[BaseException] = field(default_factory=list)
     establish_calls: int = 0
     cancel_calls: int = 0
 
@@ -154,11 +162,14 @@ class _FakeRemoteTransport:
     boundary: str = "codespace"
     running: bool | Exception = True
     remote_home: str = "/home/remote-user"
-    existing_paths: set[str] = field(default_factory=set)
+    verify_verdicts: list[str] = field(default_factory=list)
+    prepare_ok: bool = True
+    promote_ok: bool = True
     run_replies: list[tuple[int, str, str] | Exception] = field(default_factory=list)
     pushed: list[tuple[str, str]] = field(default_factory=list)
     commands: list[tuple[str, bytes | None]] = field(default_factory=list)
-    path_checks: list[str] = field(default_factory=list)
+    verify_calls: int = 0
+    promote_calls: int = 0
     running_checks: int = 0
 
     async def is_running(self) -> bool:
@@ -170,13 +181,11 @@ class _FakeRemoteTransport:
     async def home_dir(self) -> str:
         return self.remote_home
 
-    async def path_exists(self, remote_path: str) -> bool:
-        self.path_checks.append(remote_path)
-        return remote_path in self.existing_paths
+    async def path_exists(self, _remote_path: str) -> bool:
+        return False
 
     async def push_file(self, local_path: str, remote_path: str) -> None:
         self.pushed.append((local_path, remote_path))
-        self.existing_paths.add(remote_path)
 
     async def run(
         self,
@@ -186,6 +195,15 @@ class _FakeRemoteTransport:
         input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
         self.commands.append((command, input_bytes))
+        if "DIR_UNSAFE" in command and "MATCH" in command:
+            self.verify_calls += 1
+            verdict = self.verify_verdicts.pop(0) if self.verify_verdicts else "MISSING"
+            return 0, f"{verdict}\n", ""
+        if "os.makedirs" in command and "os.fchmod" in command:
+            return (0, "OK\n", "") if self.prepare_ok else (2, "", "unsafe dir")
+        if "os.replace" in command and "INSTALLED" in command:
+            self.promote_calls += 1
+            return (0, "INSTALLED\n", "") if self.promote_ok else (3, "", "digest mismatch")
         if not self.run_replies:
             return 0, "", ""
         reply = self.run_replies.pop(0)
@@ -227,7 +245,6 @@ async def test_stopped_codespace_is_not_woken_during_passive_reconcile(tmp_path:
     result = await reconciler.reconcile_once(target, venue, passive=True)
     assert result.outcome is ReconcileOutcome.SKIPPED_SLEEPING
     assert remote.running_checks == 1
-    assert remote.path_checks == []
     assert remote.pushed == []
     assert remote.commands == []
 
@@ -249,16 +266,36 @@ async def test_awake_check_error_maps_to_transport_unavailable(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_mesh_ssh_deploys_bundle_to_user_cache_and_invalidates_on_no_reply(
+async def test_remote_bundle_uses_private_user_cache_verifies_digest_and_replaces_corrupt(
     tmp_path: Path,
 ) -> None:
     fake_bundle = tmp_path / "session-host-abcdef0123456789.pyz"
-    fake_bundle.write_bytes(b"bundle")
+    fake_bundle.write_bytes(b"bundle-v2-bytes")
+
+    # 1. DIR_UNSAFE fails closed without pushing or running the bundle.
+    unsafe_remote = _FakeRemoteTransport(
+        boundary="container",
+        remote_home="/home/alice",
+        verify_verdicts=["DIR_UNSAFE"],
+    )
+    unsafe_venue = DriverRemoteVenueTransport(
+        unsafe_remote,
+        venue_id="container:c-unsafe",
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_builder=lambda: (fake_bundle, "abcdef01" * 8),
+    )
+    with pytest.raises(TransportUnavailableError, match="ownership/permission"):
+        await unsafe_venue.list_registrations("sess-1")
+    assert unsafe_remote.pushed == []
+
+    # 2. MISMATCH replaces corrupt bundle atomically via temp file + promote,
+    #    and no-reply clears cache so a subsequent MISMATCH re-replaces it.
     remote = _MeshOnlyTransport(
         remote_home="/home/alice",
+        verify_verdicts=["MISMATCH", "MISMATCH"],
         run_replies=[
             (0, _list_json(hints=[_sample_hint()]), ""),
-            (127, "", "No such file"),  # triggers no-reply + bundle cache invalidation
+            (127, "", "corrupted bundle"),  # triggers no-reply + cache invalidation
             (0, _list_json(hints=[]), ""),
         ],
     )
@@ -273,47 +310,187 @@ async def test_mesh_ssh_deploys_bundle_to_user_cache_and_invalidates_on_no_reply
     assert await venue.is_target_awake() is None
 
     regs = await venue.list_registrations("sess-1")
-    expected_remote = (
-        "/home/alice/.cache/agent-bridge/session-host/"
-        "session-host-abcdef0123456789.pyz"
-    )
-    assert remote.pushed == [(str(fake_bundle), expected_remote)]
     assert len(regs) == 1
     assert regs[0].launch_id == _LAUNCH_ID
-    assert regs[0].remote_port == 51234
     assert regs[0].pidns == _PIDNS
+    assert remote.verify_calls == 1
+    assert remote.promote_calls == 1
+    assert len(remote.pushed) == 1
+    assert remote.pushed[0][1].startswith(
+        "/home/alice/.cache/agent-bridge/session-host/.tmp-session-host-abcdef0123456789.pyz-"
+    )
 
-    # Simulate remote bundle vanishing: no-reply clears cached path so next call re-ships.
-    remote.existing_paths.discard(expected_remote)
     with pytest.raises(TransportUnavailableError):
         await venue.list_registrations("sess-1")
 
     regs_after = await venue.list_registrations("sess-1")
     assert regs_after == []
+    assert remote.verify_calls == 2
+    assert remote.promote_calls == 2
     assert len(remote.pushed) == 2
 
 
 @pytest.mark.asyncio
-async def test_remote_launch_passes_secret_on_stdin_only_and_classifies_errors(
-    tmp_path: Path,
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX mode/O_NOFOLLOW bundle checks")
+async def test_remote_bundle_scripts_execute_against_real_filesystem(tmp_path: Path) -> None:
+    """Run the actual verify/prepare/promote scripts against a real local directory."""
+    import shutil
+
+    src_bundle = tmp_path / "src" / "session-host-1234567890abcdef.pyz"
+    src_bundle.parent.mkdir()
+    src_bundle.write_bytes(b"real-pyz-payload-bytes")
+    remote_home = tmp_path / "remote-home"
+    remote_home.mkdir(mode=0o700)
+
+    class _RealLocalExecRemote:
+        boundary = "ssh"
+
+        def __init__(self) -> None:
+            self.pushes = 0
+
+        async def home_dir(self) -> str:
+            return str(remote_home)
+
+        async def push_file(self, local_path: str, remote_path: str) -> None:
+            self.pushes += 1
+            shutil.copyfile(local_path, remote_path)
+
+        async def run(
+            self, command: str, *, timeout: float = 30.0, input_bytes: bytes | None = None,
+        ) -> tuple[int, str, str]:
+            stdin_pipe = (
+                asyncio.subprocess.PIPE
+                if input_bytes is not None
+                else asyncio.subprocess.DEVNULL
+            )
+            proc = await asyncio.create_subprocess_exec(
+                "bash", "-c", command,
+                stdin=stdin_pipe,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(input_bytes), timeout=timeout)
+            return int(proc.returncode or 0), out.decode(), err.decode()
+
+        def ssh_config(self) -> dict[str, str]:
+            return {"host_alias": "local-test"}
+
+    remote = _RealLocalExecRemote()
+    venue = DriverRemoteVenueTransport(
+        remote,
+        venue_id="ssh:real-fs",
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_builder=lambda: (src_bundle, "1234" * 16),
+    )
+
+    # First ensure: missing -> prepares 0700 dir, uploads temp, promotes with 0600.
+    installed = Path(await venue._ensure_bundle())
+    assert installed.read_bytes() == b"real-pyz-payload-bytes"
+    assert (installed.stat().st_mode & 0o777) == 0o600
+    assert (installed.parent.stat().st_mode & 0o777) == 0o700
+    assert remote.pushes == 1
+
+    # Fresh transport against same intact file -> verified MATCH, zero pushes.
+    venue2 = DriverRemoteVenueTransport(
+        remote,
+        venue_id="ssh:real-fs",
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_builder=lambda: (src_bundle, "1234" * 16),
+    )
+    assert Path(await venue2._ensure_bundle()) == installed
+    assert remote.pushes == 1
+
+    # Corrupt the cached bundle bytes -> fresh transport detects MISMATCH and replaces atomically.
+    installed.write_bytes(b"corrupted-payload-byte")
+    venue3 = DriverRemoteVenueTransport(
+        remote,
+        venue_id="ssh:real-fs",
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_builder=lambda: (src_bundle, "1234" * 16),
+    )
+    assert Path(await venue3._ensure_bundle()) == installed
+    assert installed.read_bytes() == b"real-pyz-payload-bytes"
+    assert remote.pushes == 2
+
+    # Group-accessible cache dir -> DIR_UNSAFE fails closed without pushing.
+    os.chmod(installed.parent, 0o750)  # noqa: S103 -- intentionally testing unsafe-mode rejection
+    venue4 = DriverRemoteVenueTransport(
+        remote,
+        venue_id="ssh:real-fs",
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_builder=lambda: (src_bundle, "1234" * 16),
+    )
+    with pytest.raises(TransportUnavailableError, match="ownership/permission"):
+        await venue4._ensure_bundle()
+    assert remote.pushes == 2
+
+
+@pytest.mark.asyncio
+async def test_list_registrations_filters_previous_boot_hints_remote_and_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bundle = tmp_path / "session-host-bbbb1111cccc2222.pyz"
+    fake_bundle.write_bytes(b"bundle")
+
+    stale_hint = _sample_hint(launch_id="b" * 32, boot_id=_OLD_BOOT_ID, port=50001)
+    live_hint = _sample_hint(launch_id=_LAUNCH_ID, boot_id=_BOOT_ID, port=50002)
+    remote = _FakeRemoteTransport(
+        boundary="container",
+        verify_verdicts=["MATCH"],
+        run_replies=[
+            (0, _list_json(hints=[stale_hint], instance_boot_id=_BOOT_ID), ""),
+            (0, _list_json(hints=[stale_hint, live_hint], instance_boot_id=_BOOT_ID), ""),
+        ],
+    )
+    remote_venue = DriverRemoteVenueTransport(
+        remote,
+        venue_id="container:reboot-1",
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_builder=lambda: (fake_bundle, "bbbb" * 16),
+    )
+
+    reconciler = RegistrationReconciler()
+    target = SessionHostTarget(session_id="sess-1", secret_hex=_SECRET_HEX)
+    rec = await reconciler.reconcile_once(target, remote_venue, passive=False)
+    assert rec.outcome is ReconcileOutcome.ABSENT
+
+    regs = await remote_venue.list_registrations("sess-1")
+    assert [r.launch_id for r in regs] == [_LAUNCH_ID]
+
+    local_venue = LocalDriverVenueTransport(
+        child_argv=["copilot", "--acp", "--stdio"],
+        bundle_path=fake_bundle,
+    )
+
+    async def fake_run_bundle(*_args: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        return 0, _list_json(hints=[stale_hint, live_hint], instance_boot_id=_BOOT_ID), ""
+
+    monkeypatch.setattr(local_venue, "_run_bundle", fake_run_bundle)
+    local_regs = await local_venue.list_registrations("sess-1")
+    assert [r.launch_id for r in local_regs] == [_LAUNCH_ID]
+
+
+@pytest.mark.asyncio
+async def test_remote_launch_passes_secret_on_stdin_only_and_preserves_secret_on_lost_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_bundle = tmp_path / "session-host-0000111122223333.pyz"
     fake_bundle.write_bytes(b"bundle")
+    forwards: list[_FakeForward] = []
+
+    def factory(_config: Any, _remote_port: int) -> _FakeForward:
+        fwd = _FakeForward(local_port=46000 + len(forwards))
+        forwards.append(fwd)
+        return fwd
+
     remote = _FakeRemoteTransport(
         boundary="container",
+        verify_verdicts=["MATCH"],
         run_replies=[
             (0, _prepare_json(), ""),
             (0, _ready_line(port=55555, host_pid=7777, host_start_ticks=12345), ""),
-            # Busy launch -> TransportUnavailableError (retriable / reconcilable)
             (0, _prepare_json(), ""),
-            (
-                4,
-                json.dumps(
-                    {"contract": far_side_v2.LAUNCH_ERROR, "version": 2, "error": "busy"}
-                ),
-                "",
-            ),
-            # Policy refusal -> RuntimeError (deterministic refusal)
+            RuntimeError("ssh channel dropped after fork"),
             (0, _prepare_json(), ""),
             (
                 2,
@@ -331,6 +508,7 @@ async def test_remote_launch_passes_secret_on_stdin_only_and_classifies_errors(
         cwd="/workspaces/app",
         policy_context=_POLICY_CONTEXT,
         bundle_builder=lambda: (fake_bundle, "0000" * 16),
+        forward_factory=factory,
     )
 
     reg = await venue.launch(
@@ -345,16 +523,45 @@ async def test_remote_launch_passes_secret_on_stdin_only_and_classifies_errors(
     assert reg.boot_id == _BOOT_ID
     assert reg.pidns == _PIDNS
 
-    launch_cmd, launch_stdin = remote.commands[1]
-    assert _SECRET_HEX not in launch_cmd
-    assert "CUSTOM_FLAG=" in launch_cmd
-    assert launch_stdin == (_SECRET_HEX + "\n").encode("ascii")
+    launch_calls = [(c, s) for c, s in remote.commands if "--launch-v2" in c]
+    assert len(launch_calls) == 1
+    assert _SECRET_HEX not in launch_calls[0][0]
+    assert "CUSTOM_FLAG=" in launch_calls[0][0]
+    assert launch_calls[0][1] == (_SECRET_HEX + "\n").encode("ascii")
 
-    with pytest.raises(TransportUnavailableError, match="busy"):
-        await venue.launch(session_id="sess-1", launch_id=_LAUNCH_ID, secret_hex=_SECRET_HEX)
+    # Lost ready reply preserves the launch secret so stop_host() authenticates cleanly.
+    lost_launch_id = "c" * 32
+    lost_secret = "e" * 64
+    with pytest.raises(TransportUnavailableError):
+        await venue.launch(
+            session_id="sess-1",
+            launch_id=lost_launch_id,
+            secret_hex=lost_secret,
+        )
+
+    terminate_auths: list[str] = []
+
+    async def ok_terminate(
+        _host: str, _port: int, auth: Any, _expected: Any, **_kwargs: Any,
+    ) -> tuple[str, int]:
+        terminate_auths.append(auth.launch_id)
+        return ("complete", 0)
+
+    monkeypatch.setattr(far_side_client, "terminate", ok_terminate)
+    discovered_reg = HostRegistration(
+        session_id="sess-1",
+        launch_id=lost_launch_id,
+        remote_port=55556,
+        host_pid=7778,
+        host_start_ticks=12346,
+        boot_id=_BOOT_ID,
+        pidns=_PIDNS,
+    )
+    assert await venue.stop_host(discovered_reg) is True
+    assert terminate_auths == [lost_launch_id]
 
     with pytest.raises(RuntimeError, match="policy-refused"):
-        await venue.launch(session_id="sess-1", launch_id=_LAUNCH_ID, secret_hex=_SECRET_HEX)
+        await venue.launch(session_id="sess-1", launch_id="d" * 32, secret_hex=_SECRET_HEX)
 
     with pytest.raises(ValueError, match="invalid environment variable name"):
         await venue.launch(
@@ -366,24 +573,29 @@ async def test_remote_launch_passes_secret_on_stdin_only_and_classifies_errors(
 
 
 @pytest.mark.asyncio
-async def test_forward_tunnel_and_remote_stop_host_cleanup(
+async def test_stop_host_retains_failed_and_cancelled_tunnels_and_settles_on_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_bundle = tmp_path / "session-host-aaaa1111bbbb2222.pyz"
     fake_bundle.write_bytes(b"bundle")
     forwards: list[_FakeForward] = []
+    next_errors: list[list[BaseException]] = [
+        [RuntimeError("close-fail-1"), RuntimeError("close-fail-2")],
+        [asyncio.CancelledError()],
+        [],
+    ]
 
     def factory(_config: Any, _remote_port: int) -> _FakeForward:
-        fwd = _FakeForward(local_port=46000 + len(forwards))
+        errs = next_errors.pop(0) if next_errors else []
+        fwd = _FakeForward(local_port=46000 + len(forwards), cancel_errors=errs)
         forwards.append(fwd)
         return fwd
 
     remote = _FakeRemoteTransport(
         boundary="container",
+        verify_verdicts=["MATCH"],
         run_replies=[
-            # Fallback list_registrations when terminate reports unavailable (already gone)
             (0, _list_json(hints=[]), ""),
-            # Fallback list_registrations when terminate reports unavailable (still present)
             (0, _list_json(hints=[_sample_hint()]), ""),
         ],
     )
@@ -394,8 +606,6 @@ async def test_forward_tunnel_and_remote_stop_host_cleanup(
         bundle_builder=lambda: (fake_bundle, "aaaa" * 16),
         forward_factory=factory,
     )
-    venue.register_secret("sess-1", _LAUNCH_ID, _SECRET_HEX)
-
     reg = HostRegistration(
         session_id="sess-1",
         launch_id=_LAUNCH_ID,
@@ -406,30 +616,50 @@ async def test_forward_tunnel_and_remote_stop_host_cleanup(
         pidns=_PIDNS,
     )
 
-    # 1. Clean terminate returns True and closes tunnel.
     async def ok_terminate(*_args: Any, **_kwargs: Any) -> tuple[str, int]:
         return ("complete", 0)
 
     monkeypatch.setattr(far_side_client, "terminate", ok_terminate)
-    assert await venue.stop_host(reg) is True
+
+    # 1. Terminate succeeds, tunnel.close() fails -> handle retained, returns False.
+    venue.register_secret("sess-1", _LAUNCH_ID, _SECRET_HEX)
+    assert await venue.stop_host(reg) is False
+    assert len(forwards) == 1
     assert forwards[0].cancel_calls == 1
 
-    # 2. Unavailable terminate checks list_registrations -> absent means already stopped (True).
+    # 2. Retry while retained tunnel still fails close -> raises without opening a 2nd tunnel.
+    with pytest.raises(TransportUnavailableError, match="pending-tunnel-cleanup"):
+        await venue.stop_host(reg)
+    assert len(forwards) == 1
+    assert forwards[0].cancel_calls == 2
+
+    # 3. Next retry settles the original tunnel first, then confirms Host absent via listing.
+    assert await venue.stop_host(reg) is True
+    assert len(forwards) == 1
+    assert forwards[0].cancel_calls == 3
+
+    # 4. CancelledError during tunnel.close() retains handle and settles via close_pending_tunnels.
+    venue.register_secret("sess-1", _LAUNCH_ID, _SECRET_HEX)
+    with pytest.raises(asyncio.CancelledError):
+        await venue.stop_host(reg)
+    assert len(forwards) == 2
+    assert forwards[1].cancel_calls == 1
+
+    await venue.close_pending_tunnels()
+    assert forwards[1].cancel_calls == 2
+
+    # 5. Unavailable terminate when registration still exists -> False and tunnel closed.
     venue.register_secret("sess-1", _LAUNCH_ID, _SECRET_HEX)
 
     async def unavailable_terminate(*_args: Any, **_kwargs: Any) -> tuple[str, int]:
         raise far_side_v2.FarSideError("unavailable")
 
     monkeypatch.setattr(far_side_client, "terminate", unavailable_terminate)
-    assert await venue.stop_host(reg) is True
-    assert forwards[1].cancel_calls == 1
-
-    # 3. Unavailable terminate when registration still exists -> False (not confirmed stopped).
-    venue.register_secret("sess-1", _LAUNCH_ID, _SECRET_HEX)
     assert await venue.stop_host(reg) is False
+    assert len(forwards) == 3
     assert forwards[2].cancel_calls == 1
 
-    # 4. ForwardTunnel retries close if cancel fails once, then becomes idempotent.
+    # 6. ForwardTunnel retries close if cancel fails once, then becomes idempotent.
     flaky = _FakeForward(cancel_errors=[RuntimeError("transient close error")])
     tunnel = ForwardTunnel(_forward=flaky, local_host="127.0.0.1", local_port=47000)
     with pytest.raises(RuntimeError):
@@ -458,10 +688,36 @@ async def test_local_pid_verified_stop_guards_against_recycled_or_unverified_pid
     # Different boot_id -> already gone, never signal.
     assert await _stop_local_pid_verified(
         base_reg,
-        boot_id_reader=lambda: "22222222-2222-2222-2222-222222222222",
+        boot_id_reader=lambda: _OLD_BOOT_ID,
         ticks_reader=lambda _pid: 5000,
         kill_fn=fake_kill,
     ) is True
+    assert signals_sent == []
+
+    # Missing current boot_id while PID alive -> refuse to signal, return False.
+    assert await _stop_local_pid_verified(
+        base_reg,
+        boot_id_reader=lambda: None,
+        ticks_reader=lambda _pid: 5000,
+        kill_fn=fake_kill,
+    ) is False
+    assert signals_sent == []
+
+    # Missing recorded boot_id while PID alive -> refuse to signal, return False.
+    missing_boot_reg = HostRegistration(
+        session_id="sess-1",
+        launch_id=_LAUNCH_ID,
+        remote_port=51234,
+        host_pid=9999,
+        host_start_ticks=5000,
+        boot_id=None,
+    )
+    assert await _stop_local_pid_verified(
+        missing_boot_reg,
+        boot_id_reader=lambda: _BOOT_ID,
+        ticks_reader=lambda _pid: 5000,
+        kill_fn=fake_kill,
+    ) is False
     assert signals_sent == []
 
     # Recycled PID (different start_ticks) -> original host gone, never signal.
@@ -523,30 +779,93 @@ def real_driver_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return Path(path)
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+def _force_cleanup_registration(
+    reg: HostRegistration | None,
+    *,
+    boot_id_reader: Callable[[], str | None] = _read_local_boot_id,
+    ticks_reader: Callable[[int], int | None] = _read_proc_start_ticks,
+    kill_fn: Callable[[int, int], None] = os.kill,
+) -> bool:
+    """Signal a leaked test Host only when boot_id and start_ticks match exactly."""
+    if reg is None or reg.host_pid <= 1:
         return False
-    except PermissionError:
+    if ticks_reader is _read_proc_start_ticks and sys.platform != "linux":
+        return False
+    current_boot = boot_id_reader()
+    if current_boot is None or reg.boot_id is None or current_boot != reg.boot_id:
+        return False
+    if reg.host_start_ticks is None:
+        return False
+    actual_ticks = ticks_reader(reg.host_pid)
+    if actual_ticks is None or actual_ticks != reg.host_start_ticks:
+        return False
+    sig = int(getattr(signal, "SIGKILL", signal.SIGTERM))
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        kill_fn(reg.host_pid, sig)
         return True
-    return True
+    return False
 
 
-def _wait_pid_gone(pid: int, timeout_s: float = 5.0) -> bool:
+def test_cleanup_helper_never_signals_reused_or_unverified_pid() -> None:
+    signals_sent: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        signals_sent.append((pid, sig))
+
+    reg = HostRegistration(
+        session_id="sess-e2e",
+        launch_id=_LAUNCH_ID,
+        remote_port=51234,
+        host_pid=8888,
+        host_start_ticks=4200,
+        boot_id=_BOOT_ID,
+    )
+
+    assert _force_cleanup_registration(
+        reg,
+        boot_id_reader=lambda: _BOOT_ID,
+        ticks_reader=lambda _pid: 9999,
+        kill_fn=fake_kill,
+    ) is False
+    assert _force_cleanup_registration(
+        reg,
+        boot_id_reader=lambda: None,
+        ticks_reader=lambda _pid: 4200,
+        kill_fn=fake_kill,
+    ) is False
+    assert _force_cleanup_registration(
+        reg,
+        boot_id_reader=lambda: _OLD_BOOT_ID,
+        ticks_reader=lambda _pid: 4200,
+        kill_fn=fake_kill,
+    ) is False
+    assert signals_sent == []
+
+    assert _force_cleanup_registration(
+        reg,
+        boot_id_reader=lambda: _BOOT_ID,
+        ticks_reader=lambda _pid: 4200,
+        kill_fn=fake_kill,
+    ) is True
+    assert len(signals_sent) == 1
+    assert signals_sent[0][0] == 8888
+
+
+def _reg_alive(reg: HostRegistration) -> bool:
+    if reg.host_start_ticks is None or reg.boot_id is None:
+        return False
+    if _read_local_boot_id() != reg.boot_id:
+        return False
+    return _read_proc_start_ticks(reg.host_pid) == reg.host_start_ticks
+
+
+def _wait_reg_gone(reg: HostRegistration, timeout_s: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if not _pid_alive(pid):
+        if not _reg_alive(reg):
             return True
         time.sleep(0.05)
-    return not _pid_alive(pid)
-
-
-def _force_cleanup_pid(pid: int | None) -> None:
-    if sys.platform != "linux" or pid is None or pid <= 1:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.kill(pid, signal.SIGKILL)
+    return not _reg_alive(reg)
 
 
 @pytest.mark.asyncio
@@ -571,7 +890,7 @@ async def test_real_detached_session_host_disconnect_rediscover_reconnect_and_te
         bundle_path=real_driver_bundle,
         base_env={"HOME": str(home)},
     )
-    host_pid: int | None = None
+    launched_reg: HostRegistration | None = None
     connected1: ConnectedHost | None = None
     connected2: ConnectedHost | None = None
     try:
@@ -580,20 +899,20 @@ async def test_real_detached_session_host_disconnect_rediscover_reconnect_and_te
             launch_id=launch_id,
             secret_hex=secret_hex,
         )
-        host_pid = reg.host_pid
-        assert _pid_alive(host_pid)
+        launched_reg = reg
+        assert _reg_alive(reg)
         assert reg.host_start_ticks is not None and reg.boot_id is not None
 
         # Secret must never appear in /proc/<pid>/cmdline or /proc/<pid>/environ.
         secret_bytes = secret_hex.encode("ascii")
-        assert secret_bytes not in Path(f"/proc/{host_pid}/cmdline").read_bytes()
-        assert secret_bytes not in Path(f"/proc/{host_pid}/environ").read_bytes()
+        assert secret_bytes not in Path(f"/proc/{reg.host_pid}/cmdline").read_bytes()
+        assert secret_bytes not in Path(f"/proc/{reg.host_pid}/environ").read_bytes()
 
         # Live registration file discovery finds the launched SessionHost.
         listed = await transport1.list_registrations(session_id)
         assert len(listed) == 1
         assert listed[0].launch_id == launch_id
-        assert listed[0].host_pid == host_pid
+        assert listed[0].host_pid == reg.host_pid
         assert listed[0].remote_port == reg.remote_port
 
         # First attach via RegistrationReconciler + real attach_driver_v2.
@@ -627,7 +946,7 @@ async def test_real_detached_session_host_disconnect_rediscover_reconnect_and_te
         # Simulate hard disconnect + full bridge restart (brand-new transport & reconciler).
         await connected1.close()
         connected1 = None
-        assert _pid_alive(host_pid)
+        assert _reg_alive(reg)
 
         transport2 = LocalDriverVenueTransport(
             child_argv=[sys.executable, "-c", _ECHO],
@@ -647,7 +966,7 @@ async def test_real_detached_session_host_disconnect_rediscover_reconnect_and_te
         assert rec2.outcome is ReconcileOutcome.RECONNECTED
         assert rec2.connected is not None
         connected2 = rec2.connected
-        assert connected2.registration.host_pid == host_pid
+        assert connected2.registration.host_pid == reg.host_pid
 
         # Frame 2 must replay from last_acked=seq1 (without replaying frame 1).
         client2 = connected2.attachment.client
@@ -670,7 +989,8 @@ async def test_real_detached_session_host_disconnect_rediscover_reconnect_and_te
         # Clean authenticated terminate drains Host + child and removes registration files.
         transport2.register_secret(session_id, launch_id, secret_hex)
         assert await transport2.stop_host(reg) is True
-        assert _wait_pid_gone(host_pid)
+        assert _wait_reg_gone(reg)
+        launched_reg = None
         assert await transport2.list_registrations(session_id) == []
         # Idempotent second stop.
         assert await transport2.stop_host(reg) is True
@@ -681,7 +1001,7 @@ async def test_real_detached_session_host_disconnect_rediscover_reconnect_and_te
         if connected2 is not None:
             with contextlib.suppress(Exception):
                 await connected2.close()
-        _force_cleanup_pid(host_pid)
+        _force_cleanup_registration(launched_reg)
 
 
 class _EchoSessionDriver:
@@ -737,7 +1057,7 @@ async def test_real_session_engine_survives_disconnect_and_reattaches_live_drive
         reconciler=RegistrationReconciler(),
         driver_factory=lambda connected: _EchoSessionDriver(connected),
     )
-    host_pid: int | None = None
+    launched_reg: HostRegistration | None = None
     try:
         actor = engine.register_session(
             session_id="sess-engine-e2e",
@@ -752,32 +1072,33 @@ async def test_real_session_engine_survives_disconnect_and_reattaches_live_drive
         regs_before = await transport.list_registrations("sess-engine-e2e")
         assert len(regs_before) == 1
         assert regs_before[0].launch_id == start_snap.launch_id
-        host_pid = regs_before[0].host_pid
-        assert _pid_alive(host_pid)
+        launched_reg = regs_before[0]
+        assert _reg_alive(launched_reg)
 
         out1 = await actor.submit("hello-1", dedup_key="p-1")
         assert out1["echo"] == "hello-1"
 
         # Simulate SSH/socket disconnect without touching the detached SessionHost.
         await actor.on_disconnect("simulated-transport-drop")
-        assert _pid_alive(host_pid)
+        assert _reg_alive(launched_reg)
 
         # Next prompt transparently waits/reattaches to the SAME detached SessionHost.
         out2 = await actor.submit("hello-2", dedup_key="p-2")
         assert out2["echo"] == "hello-2"
         regs_after = await transport.list_registrations("sess-engine-e2e")
         assert len(regs_after) == 1
-        assert regs_after[0].host_pid == host_pid
+        assert regs_after[0].host_pid == launched_reg.host_pid
         assert actor.snapshot().launch_id == start_snap.launch_id
         assert actor.snapshot().state is SessionState.IDLE
 
         # Idempotent stop drains the real SessionHost and cleans up registrations.
         stop1 = await actor.stop(dedup_key="stop-1")
         assert stop1.state is SessionState.STOPPED
-        assert _wait_pid_gone(host_pid)
+        assert _wait_reg_gone(launched_reg)
+        launched_reg = None
         assert await transport.list_registrations("sess-engine-e2e") == []
         stop2 = await actor.stop(dedup_key="stop-1")
         assert stop2.state is SessionState.STOPPED
     finally:
         await engine.shutdown()
-        _force_cleanup_pid(host_pid)
+        _force_cleanup_registration(launched_reg)

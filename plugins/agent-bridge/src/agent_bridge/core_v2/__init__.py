@@ -16,9 +16,9 @@ from .driver_transport import (
     DriverRemoteVenueTransport,
     ForwardFactory,
     ForwardTunnel,
-    LocalDriverVenueTransport,
     SecretLookup,
 )
+from .local_driver_transport import LocalDriverVenueTransport
 from .operations import (
     AcquireResult,
     AsyncOperationCoordinator,

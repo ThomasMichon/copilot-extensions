@@ -1,35 +1,30 @@
-"""Concrete Copilot Driver ``VenueTransport`` adapters for local and remote venues.
+"""Concrete Copilot Driver ``VenueTransport`` adapter for remote venues.
 
-Both ``DriverRemoteVenueTransport`` (Container, CodeSpace, Mesh SSH) and
-``LocalDriverVenueTransport`` (local loopback) speak the standalone Copilot
-Driver v2 registration and launch contract (``--prepare-launch``,
-``--list-registrations``, ``--launch-v2``, and ``far_side_client.terminate``)
-without duplicating custody or positive-proof state machines.
+``DriverRemoteVenueTransport`` (Container, CodeSpace, Mesh SSH) speaks the
+standalone Copilot Driver v2 registration and launch contract
+(``--prepare-launch``, ``--list-registrations``, ``--launch-v2``, and
+``far_side_client.terminate``) with private per-user bundle verification and
+retained tunnel cleanup, without duplicating custody state machines.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import hashlib
 import logging
-import os
 import re
+import secrets
 import shlex
-import signal
-import sys
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
 from agent_bridge.session_host import far_side_client, far_side_v2
 
 from .transports import (
-    DirectTunnel,
     HostRegistration,
     TransportUnavailableError,
     TunnelHandle,
@@ -45,11 +40,6 @@ ForwardFactory = Callable[[Any, int], Any]
 SecretLookup = Callable[[str, str], str | None]
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_SCRUBBED_LOCAL_ENV = frozenset({
-    "AGENT_BRIDGE_ORIGINAL_ACQUISITION",
-    "AGENT_BRIDGE_STARTUP_CONTEXT",
-    "AGENT_BRIDGE_LAUNCH_ID",
-})
 _LAUNCH_REFUSAL_CODES = frozenset({
     "bad-arguments",
     "bad-secret",
@@ -64,8 +54,119 @@ _LAUNCH_REFUSAL_CODES = frozenset({
     "instance-mismatch",
     "fenced",
 })
-_DEFAULT_REMOTE_DIR = "/tmp/agent-bridge"  # noqa: S108 -- remote POSIX cache path
-_SSH_REMOTE_DIR_SUFFIX = ".cache/agent-bridge/session-host"
+_USER_CACHE_DIR_SUFFIX = ".cache/agent-bridge/session-host"
+
+_VERIFY_BUNDLE_SCRIPT = (
+    "import hashlib,os,stat,sys\n"
+    "d,name,sz,sha=sys.argv[1],sys.argv[2],int(sys.argv[3]),sys.argv[4]\n"
+    "uid=os.geteuid()\n"
+    "try:\n"
+    " dfd=os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+    "except FileNotFoundError:\n"
+    " print('MISSING');raise SystemExit(0)\n"
+    "except OSError:\n"
+    " print('DIR_UNSAFE');raise SystemExit(0)\n"
+    "try:\n"
+    " dst=os.fstat(dfd)\n"
+    " if dst.st_uid!=uid or (dst.st_mode&0o077):\n"
+    "  print('DIR_UNSAFE');raise SystemExit(0)\n"
+    " try:\n"
+    "  ffd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW,dir_fd=dfd)\n"
+    " except FileNotFoundError:\n"
+    "  print('MISSING');raise SystemExit(0)\n"
+    " except OSError:\n"
+    "  print('MISMATCH');raise SystemExit(0)\n"
+    " try:\n"
+    "  fst=os.fstat(ffd)\n"
+    "  bad=not stat.S_ISREG(fst.st_mode) or fst.st_uid!=uid\n"
+    "  if bad or (fst.st_mode&0o077) or fst.st_size!=sz:\n"
+    "   print('MISMATCH');raise SystemExit(0)\n"
+    "  h=hashlib.sha256()\n"
+    "  with os.fdopen(ffd,'rb') as fh:\n"
+    "   ffd=-1\n"
+    "   for chunk in iter(lambda:fh.read(65536),b''):h.update(chunk)\n"
+    "  print('MATCH' if h.hexdigest()==sha else 'MISMATCH')\n"
+    " finally:\n"
+    "  if ffd>=0:os.close(ffd)\n"
+    "finally:\n"
+    " os.close(dfd)\n"
+)
+
+_PREPARE_CACHE_DIR_SCRIPT = (
+    "import os,sys\n"
+    "d=sys.argv[1];uid=os.geteuid()\n"
+    "os.makedirs(d,mode=0o700,exist_ok=True)\n"
+    "dfd=os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+    "try:\n"
+    " st=os.fstat(dfd)\n"
+    " if st.st_uid!=uid:raise SystemExit(2)\n"
+    " if st.st_mode&0o077:os.fchmod(dfd,0o700)\n"
+    "finally:\n"
+    " os.close(dfd)\n"
+    "print('OK')\n"
+)
+
+_PROMOTE_BUNDLE_SCRIPT = (
+    "import hashlib,os,stat,sys\n"
+    "d,tmp,final,sz,sha=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[5]\n"
+    "uid=os.geteuid()\n"
+    "dfd=os.open(d,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+    "try:\n"
+    " dst=os.fstat(dfd)\n"
+    " if dst.st_uid!=uid or (dst.st_mode&0o077):raise SystemExit(2)\n"
+    " ffd=os.open(tmp,os.O_RDONLY|os.O_NOFOLLOW,dir_fd=dfd)\n"
+    " ok=False\n"
+    " try:\n"
+    "  fst=os.fstat(ffd)\n"
+    "  if stat.S_ISREG(fst.st_mode) and fst.st_uid==uid and fst.st_size==sz:\n"
+    "   os.fchmod(ffd,0o600)\n"
+    "   h=hashlib.sha256()\n"
+    "   with os.fdopen(ffd,'rb') as fh:\n"
+    "    ffd=-1\n"
+    "    for chunk in iter(lambda:fh.read(65536),b''):h.update(chunk)\n"
+    "   ok=h.hexdigest()==sha\n"
+    " finally:\n"
+    "  if ffd>=0:os.close(ffd)\n"
+    " if not ok:\n"
+    "  try:os.unlink(tmp,dir_fd=dfd)\n"
+    "  except OSError:pass\n"
+    "  raise SystemExit(3)\n"
+    " os.replace(tmp,final,src_dir_fd=dfd,dst_dir_fd=dfd)\n"
+    " print('INSTALLED')\n"
+    "finally:\n"
+    " os.close(dfd)\n"
+)
+
+
+def _file_size_and_sha256(path: Path) -> tuple[int, str]:
+    data = path.read_bytes()
+    return len(data), hashlib.sha256(data).hexdigest()
+
+
+def _python_inline_cmd(script: str, *args: str) -> str:
+    return " ".join(shlex.quote(part) for part in ("python3", "-I", "-S", "-c", script, *args))
+
+
+def _registrations_from_listing(
+    listing: far_side_v2.Listing,
+    *,
+    session_id: str,
+) -> list[HostRegistration]:
+    raw_boot = listing.instance.get("boot_id")
+    current_boot = raw_boot if isinstance(raw_boot, str) and raw_boot.strip() else None
+    registrations: list[HostRegistration] = []
+    for hint in listing.hints:
+        reg = registration_from_driver_hint(
+            hint,
+            session_id=session_id,
+            instance=listing.instance,
+        )
+        if reg is None:
+            continue
+        if current_boot is not None and reg.boot_id != current_boot:
+            continue
+        registrations.append(reg)
+    return registrations
 
 
 def _default_bundle_builder() -> tuple[Path, str]:
@@ -95,35 +196,6 @@ def _prefix_posix_env(command: str, env: Mapping[str, str] | None) -> str:
     return f"{prefix} {command}"
 
 
-def _read_local_boot_id() -> str | None:
-    if sys.platform != "linux":
-        return None
-    try:
-        text = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-    except OSError:
-        return None
-    return text or None
-
-
-def _read_proc_start_ticks(pid: int) -> int | None:
-    """Return Linux ``/proc/<pid>/stat`` field 22 (start ticks), or ``None`` if absent."""
-    if sys.platform != "linux" or pid <= 0:
-        return None
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_bytes()
-    except OSError:
-        return None
-    if b")" not in raw:
-        return None
-    fields = raw.rpartition(b")")[2].split()
-    if len(fields) < 20:
-        return None
-    try:
-        return int(fields[19].decode("ascii"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-
-
 async def _terminate_via_protocol(
     connect_host: str,
     connect_port: int,
@@ -149,46 +221,6 @@ async def _terminate_via_protocol(
         timeout=timeout,
     )
     return status == "complete" and remaining == 0
-
-
-async def _stop_local_pid_verified(
-    reg: HostRegistration,
-    *,
-    wait_s: float = 5.0,
-    boot_id_reader: Callable[[], str | None] = _read_local_boot_id,
-    ticks_reader: Callable[[int], int | None] = _read_proc_start_ticks,
-    kill_fn: Callable[[int, int], None] = os.kill,
-) -> bool:
-    """Verify boot_id and process start_ticks before issuing ``SIGTERM`` locally."""
-    if ticks_reader is _read_proc_start_ticks and sys.platform != "linux":
-        return False
-    current_boot = boot_id_reader()
-    if current_boot is not None and reg.boot_id is not None and current_boot != reg.boot_id:
-        return True
-    actual_ticks = ticks_reader(reg.host_pid)
-    if actual_ticks is None:
-        return True
-    if reg.host_start_ticks is None:
-        return False
-    if actual_ticks != reg.host_start_ticks:
-        return True
-    try:
-        kill_fn(reg.host_pid, int(signal.SIGTERM))
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-    except OSError:
-        return False
-
-    deadline = time.monotonic() + max(0.0, wait_s)
-    while True:
-        current = ticks_reader(reg.host_pid)
-        if current is None or current != reg.host_start_ticks:
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        await asyncio.sleep(0.05)
 
 
 @dataclass
@@ -256,6 +288,8 @@ class DriverRemoteVenueTransport:
         self._bundle_lock = asyncio.Lock()
         self._remote_bundle_path: str | None = None
         self._secrets: dict[tuple[str, str], str] = {}
+        self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
+        self._cleanup_locks: dict[str, list[Any]] = {}
 
     @property
     def venue_id(self) -> str:
@@ -276,23 +310,137 @@ class DriverRemoteVenueTransport:
                 return found
         return self._secrets.get((session_id, launch_id))
 
+    def _borrow_cleanup_lock(self, session_id: str) -> asyncio.Lock:
+        entry = self._cleanup_locks.get(session_id)
+        if entry is None:
+            lock = asyncio.Lock()
+            self._cleanup_locks[session_id] = [lock, 1]
+            return lock
+        entry[1] = int(entry[1]) + 1
+        lock_obj: asyncio.Lock = entry[0]
+        return lock_obj
+
+    def _release_cleanup_lock(self, session_id: str) -> None:
+        entry = self._cleanup_locks.get(session_id)
+        if entry is None:
+            return
+        remaining = int(entry[1]) - 1
+        if remaining <= 0:
+            self._cleanup_locks.pop(session_id, None)
+        else:
+            entry[1] = remaining
+
+    def _retain_tunnel(self, session_id: str, tunnel: TunnelHandle) -> None:
+        bucket = self._unclosed_tunnels.setdefault(session_id, [])
+        if tunnel not in bucket:
+            bucket.append(tunnel)
+
+    async def _close_or_retain(self, session_id: str, tunnel: TunnelHandle) -> bool:
+        try:
+            await tunnel.close()
+            return True
+        except Exception:
+            self._retain_tunnel(session_id, tunnel)
+            return False
+        except BaseException:
+            self._retain_tunnel(session_id, tunnel)
+            raise
+
+    async def _settle_unclosed_tunnels(self, session_id: str) -> bool:
+        lock = self._borrow_cleanup_lock(session_id)
+        try:
+            async with lock:
+                pending = list(self._unclosed_tunnels.get(session_id, ()))
+                if not pending:
+                    return True
+                all_closed = True
+                for tunnel in pending:
+                    try:
+                        await tunnel.close()
+                    except Exception:
+                        all_closed = False
+                    else:
+                        bucket = self._unclosed_tunnels.get(session_id)
+                        if bucket is not None and tunnel in bucket:
+                            bucket.remove(tunnel)
+                            if not bucket:
+                                self._unclosed_tunnels.pop(session_id, None)
+                return all_closed and not self._unclosed_tunnels.get(session_id)
+        finally:
+            self._release_cleanup_lock(session_id)
+
+    async def close_pending_tunnels(self) -> None:
+        """Retry cleanup for any retained unclosed tunnels from prior ``stop_host`` calls."""
+        for session_id in list(self._unclosed_tunnels):
+            await self._settle_unclosed_tunnels(session_id)
+
     async def _resolve_remote_dir(self) -> str:
         if self._remote_dir is not None:
             return self._remote_dir
-        if self._boundary == "ssh":
-            home_fn = getattr(self._transport, "home_dir", None)
-            if callable(home_fn):
-                try:
-                    home = str(await home_fn()).rstrip("/")
-                except Exception as exc:
-                    raise TransportUnavailableError(
-                        f"remote home resolution failed ({type(exc).__name__})"
-                    ) from exc
-                if home.startswith("/"):
-                    self._remote_dir = f"{home}/{_SSH_REMOTE_DIR_SUFFIX}"
-                    return self._remote_dir
-        self._remote_dir = _DEFAULT_REMOTE_DIR
+        home_fn = getattr(self._transport, "home_dir", None)
+        if not callable(home_fn):
+            raise TransportUnavailableError("remote user cache directory unavailable")
+        try:
+            home = str(await home_fn()).rstrip("/")
+        except Exception as exc:
+            raise TransportUnavailableError(
+                f"remote home resolution failed ({type(exc).__name__})"
+            ) from exc
+        if not home.startswith("/"):
+            raise TransportUnavailableError("remote home resolution returned non-absolute path")
+        self._remote_dir = f"{home}/{_USER_CACHE_DIR_SUFFIX}"
         return self._remote_dir
+
+    async def _verify_remote_bundle(
+        self,
+        remote_dir: str,
+        bundle_name: str,
+        size: int,
+        sha256: str,
+    ) -> str:
+        cmd = _python_inline_cmd(_VERIFY_BUNDLE_SCRIPT, remote_dir, bundle_name, str(size), sha256)
+        rc, out, _err = await self._run_remote(cmd, timeout=self._list_timeout_s)
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        verdict = lines[-1] if rc == 0 and lines else ""
+        if verdict in {"MATCH", "MISSING", "MISMATCH", "DIR_UNSAFE"}:
+            return verdict
+        raise TransportUnavailableError("remote bundle verification returned an unusable reply")
+
+    async def _install_remote_bundle(
+        self,
+        local_path: Path,
+        remote_dir: str,
+        size: int,
+        sha256: str,
+    ) -> str:
+        prep_cmd = _python_inline_cmd(_PREPARE_CACHE_DIR_SCRIPT, remote_dir)
+        rc, out, _err = await self._run_remote(prep_cmd, timeout=self._prepare_timeout_s)
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if rc != 0 or not lines or lines[-1] != "OK":
+            raise TransportUnavailableError(
+                "remote bundle cache directory failed ownership/permission check"
+            )
+        tmp_name = f".tmp-{local_path.name}-{secrets.token_hex(8)}"
+        tmp_remote = f"{remote_dir}/{tmp_name}"
+        try:
+            await self._transport.push_file(str(local_path), tmp_remote)
+        except Exception as exc:
+            raise TransportUnavailableError(
+                f"driver bundle deployment failed ({type(exc).__name__})"
+            ) from exc
+        promote_cmd = _python_inline_cmd(
+            _PROMOTE_BUNDLE_SCRIPT,
+            remote_dir,
+            tmp_name,
+            local_path.name,
+            str(size),
+            sha256,
+        )
+        rc, out, _err = await self._run_remote(promote_cmd, timeout=self._prepare_timeout_s)
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if rc != 0 or not lines or lines[-1] != "INSTALLED":
+            raise TransportUnavailableError("remote bundle verification failed after upload")
+        return f"{remote_dir}/{local_path.name}"
 
     async def _ensure_bundle(self) -> str:
         async with self._bundle_lock:
@@ -300,20 +448,23 @@ class DriverRemoteVenueTransport:
                 return self._remote_bundle_path
             try:
                 local_path, _sha = await asyncio.to_thread(self._bundle_builder)
+                size, digest = await asyncio.to_thread(_file_size_and_sha256, local_path)
             except Exception as exc:
                 raise TransportUnavailableError(
                     f"driver bundle build failed ({type(exc).__name__})"
                 ) from exc
             remote_dir = await self._resolve_remote_dir()
-            remote_bundle = f"{remote_dir}/{local_path.name}"
-            try:
-                exists = await self._transport.path_exists(remote_bundle)
-                if not exists:
-                    await self._transport.push_file(str(local_path), remote_bundle)
-            except Exception as exc:
+            verdict = await self._verify_remote_bundle(remote_dir, local_path.name, size, digest)
+            if verdict == "DIR_UNSAFE":
                 raise TransportUnavailableError(
-                    f"driver bundle deployment failed ({type(exc).__name__})"
-                ) from exc
+                    "remote bundle cache directory failed ownership/permission check"
+                )
+            if verdict == "MATCH":
+                remote_bundle = f"{remote_dir}/{local_path.name}"
+            else:
+                remote_bundle = await self._install_remote_bundle(
+                    local_path, remote_dir, size, digest
+                )
             self._remote_bundle_path = remote_bundle
             return remote_bundle
 
@@ -370,16 +521,7 @@ class DriverRemoteVenueTransport:
                 await self._invalidate_bundle(bundle)
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
-        registrations: list[HostRegistration] = []
-        for hint in listing.hints:
-            reg = registration_from_driver_hint(
-                hint,
-                session_id=session_id,
-                instance=listing.instance,
-            )
-            if reg is not None:
-                registrations.append(reg)
-        return registrations
+        return _registrations_from_listing(listing, session_id=session_id)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         try:
@@ -445,6 +587,8 @@ class DriverRemoteVenueTransport:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
 
         wrapped_cmd = wrap_login_shell(_prefix_posix_env(raw_launch_cmd, env))
+        # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
+        self._secrets[(session_id, launch_id)] = secret_hex
         rc, out, _err = await self._run_remote(
             wrapped_cmd,
             timeout=self._launch_timeout_s,
@@ -454,10 +598,10 @@ class DriverRemoteVenueTransport:
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
         if isinstance(outcome, far_side_v2.LaunchFailure):
             if outcome.code in _LAUNCH_REFUSAL_CODES:
+                self._secrets.pop((session_id, launch_id), None)
                 raise RuntimeError(f"driver launch refused: {outcome.code}")
             raise TransportUnavailableError(f"driver launch unsettled: {outcome.code}")
 
-        self._secrets[(session_id, launch_id)] = secret_hex
         raw_pidns = prepared.instance.get("pidns")
         pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns.strip() else None
         return HostRegistration(
@@ -473,10 +617,13 @@ class DriverRemoteVenueTransport:
         )
 
     async def stop_host(self, reg: HostRegistration) -> bool:
+        if not await self._settle_unclosed_tunnels(reg.session_id):
+            raise TransportUnavailableError("pending-tunnel-cleanup")
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
             tunnel = await self.open_tunnel(reg)
             unavailable = False
+            complete = False
             try:
                 complete = await _terminate_via_protocol(
                     tunnel.local_host,
@@ -485,16 +632,15 @@ class DriverRemoteVenueTransport:
                     secret_hex,
                     timeout=self._terminate_timeout_s,
                 )
-                if complete:
-                    self._secrets.pop((reg.session_id, reg.launch_id), None)
-                    return True
-                return False
             except far_side_v2.FarSideError as exc:
                 if exc.code != "unavailable":
                     return False
                 unavailable = True
             finally:
-                await tunnel.close()
+                closed = await self._close_or_retain(reg.session_id, tunnel)
+            if complete:
+                self._secrets.pop((reg.session_id, reg.launch_id), None)
+                return closed
             if unavailable:
                 regs = await self.list_registrations(reg.session_id)
                 if select_registration(
@@ -503,8 +649,9 @@ class DriverRemoteVenueTransport:
                     preferred_launch_id=reg.launch_id,
                 ) is None:
                     self._secrets.pop((reg.session_id, reg.launch_id), None)
-                    return True
+                    return closed
                 return False
+            return False
 
         regs = await self.list_registrations(reg.session_id)
         if select_registration(
@@ -516,293 +663,3 @@ class DriverRemoteVenueTransport:
             return True
         return False
 
-
-class LocalDriverVenueTransport:
-    """Local loopback ``VenueTransport`` driving the standalone Copilot Driver ``.pyz`` bundle."""
-
-    def __init__(
-        self,
-        *,
-        child_argv: Sequence[str],
-        venue_id: str = "local",
-        cwd: str | None = None,
-        policy_context: str | None = None,
-        bundle_path: Path | str | None = None,
-        bundle_builder: BundleBuilder | None = None,
-        python_executable: str = sys.executable,
-        base_env: Mapping[str, str] | None = None,
-        capabilities: VenueCapabilities | None = None,
-        secret_lookup: SecretLookup | None = None,
-        prepare_timeout_s: float = 30.0,
-        list_timeout_s: float = 30.0,
-        launch_timeout_s: float = 90.0,
-        terminate_timeout_s: float = far_side_client.TERMINATE_TIMEOUT_S,
-        local_stop_wait_s: float = 5.0,
-    ) -> None:
-        if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
-            raise ValueError("child_argv must be a non-empty sequence of non-empty strings")
-        self._venue_id = venue_id
-        self._child_argv = tuple(child_argv)
-        self._cwd = cwd
-        self._policy_context = policy_context
-        self._bundle_path = Path(bundle_path) if bundle_path is not None else None
-        self._bundle_builder = bundle_builder or _default_bundle_builder
-        self._python_executable = python_executable
-        self._base_env = dict(base_env) if base_env is not None else None
-        self._capabilities = capabilities or VenueCapabilities(
-            allow_passive_probe=True,
-            allow_wake_on_reconcile=True,
-        )
-        self._secret_lookup = secret_lookup
-        self._prepare_timeout_s = prepare_timeout_s
-        self._list_timeout_s = list_timeout_s
-        self._launch_timeout_s = launch_timeout_s
-        self._terminate_timeout_s = terminate_timeout_s
-        self._local_stop_wait_s = local_stop_wait_s
-        self._bundle_lock = asyncio.Lock()
-        self._secrets: dict[tuple[str, str], str] = {}
-
-    @property
-    def venue_id(self) -> str:
-        return self._venue_id
-
-    @property
-    def capabilities(self) -> VenueCapabilities:
-        return self._capabilities
-
-    def register_secret(self, session_id: str, launch_id: str, secret_hex: str) -> None:
-        """Register a launch secret so ``stop_host`` can authenticate after a restart."""
-        self._secrets[(session_id, launch_id)] = secret_hex
-
-    def _lookup_secret(self, session_id: str, launch_id: str) -> str | None:
-        if self._secret_lookup is not None:
-            found = self._secret_lookup(session_id, launch_id)
-            if found:
-                return found
-        return self._secrets.get((session_id, launch_id))
-
-    async def _ensure_bundle(self) -> Path:
-        async with self._bundle_lock:
-            if self._bundle_path is not None and self._bundle_path.exists():
-                return self._bundle_path
-            try:
-                path, _sha = await asyncio.to_thread(self._bundle_builder)
-            except Exception as exc:
-                raise TransportUnavailableError(
-                    f"local driver bundle build failed ({type(exc).__name__})"
-                ) from exc
-            self._bundle_path = Path(path)
-            return self._bundle_path
-
-    def _subprocess_env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in _SCRUBBED_LOCAL_ENV
-        }
-        if self._base_env is not None:
-            env.update(self._base_env)
-        for key, value in _validate_env_overrides(extra):
-            env[key] = value
-        return env
-
-    async def _run_bundle(
-        self,
-        args: Sequence[str],
-        *,
-        timeout: float,
-        input_bytes: bytes | None = None,
-        env: Mapping[str, str] | None = None,
-    ) -> tuple[int, str, str]:
-        bundle = await self._ensure_bundle()
-        argv = [self._python_executable, "-I", "-S", str(bundle), *args]
-        proc_env = self._subprocess_env(env)
-        stdin_pipe = (
-            asyncio.subprocess.PIPE
-            if input_bytes is not None
-            else asyncio.subprocess.DEVNULL
-        )
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=stdin_pipe,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=proc_env,
-                creationflags=no_window_flags(),
-                start_new_session=os.name != "nt",
-            )
-        except OSError as exc:
-            raise TransportUnavailableError(
-                f"local driver spawn failed ({type(exc).__name__})"
-            ) from exc
-        try:
-            out_b, err_b = await asyncio.wait_for(
-                proc.communicate(input_bytes) if input_bytes is not None else proc.communicate(),
-                timeout=timeout,
-            )
-        except (TimeoutError, asyncio.TimeoutError) as exc:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await proc.wait()
-            raise TransportUnavailableError(
-                f"local driver command timed out after {timeout:.1f}s"
-            ) from exc
-        except BaseException:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await proc.wait()
-            raise
-        return (
-            int(proc.returncode or 0),
-            out_b.decode("utf-8", errors="replace"),
-            err_b.decode("utf-8", errors="replace"),
-        )
-
-    async def is_target_awake(self) -> bool | None:
-        return True
-
-    async def list_registrations(self, session_id: str) -> list[HostRegistration]:
-        # Validate session_id grammar before spawning.
-        try:
-            far_side_v2.list_command("bundle.pyz", session_id)
-        except far_side_v2.FarSideError as exc:
-            raise ValueError(f"invalid session_id: {exc.code}") from None
-        rc, out, _err = await self._run_bundle(
-            ["--list-registrations", f"--session={session_id}"],
-            timeout=self._list_timeout_s,
-        )
-        try:
-            listing = far_side_v2.parse_list(rc, out, session_id=session_id)
-        except far_side_v2.FarSideRefusal as refusal:
-            if refusal.code == "bad-session":
-                raise ValueError("invalid session_id") from None
-            raise TransportUnavailableError(f"registration-list-{refusal.code}") from None
-        except far_side_v2.FarSideError as exc:
-            raise TransportUnavailableError(f"registration-list-{exc.code}") from None
-
-        registrations: list[HostRegistration] = []
-        for hint in listing.hints:
-            reg = registration_from_driver_hint(
-                hint,
-                session_id=session_id,
-                instance=listing.instance,
-            )
-            if reg is not None:
-                registrations.append(reg)
-        return registrations
-
-    async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
-        return DirectTunnel(local_host=reg.host or "127.0.0.1", local_port=reg.remote_port)
-
-    async def launch(
-        self,
-        *,
-        session_id: str,
-        launch_id: str,
-        secret_hex: str,
-        env: Mapping[str, str] | None = None,
-    ) -> HostRegistration:
-        try:
-            stdin = far_side_v2.launch_input(secret_hex)
-            far_side_v2.prepare_command("bundle.pyz", session_id)
-        except far_side_v2.FarSideError as exc:
-            raise ValueError(f"invalid launch arguments: {exc.code}") from None
-        _validate_env_overrides(env)
-
-        rc, out, _err = await self._run_bundle(
-            ["--prepare-launch", f"--session={session_id}"],
-            timeout=self._prepare_timeout_s,
-            env=env,
-        )
-        try:
-            prepared = far_side_v2.parse_prepare(rc, out, session_id=session_id)
-        except far_side_v2.FarSideRefusal as refusal:
-            if refusal.code in _LAUNCH_REFUSAL_CODES:
-                raise RuntimeError(f"driver prepare refused: {refusal.code}") from None
-            raise TransportUnavailableError(f"driver prepare failed: {refusal.code}") from None
-        except far_side_v2.FarSideError as exc:
-            raise TransportUnavailableError(f"driver prepare failed: {exc.code}") from None
-
-        # Validate recorded instance + launch_id arguments using far_side_v2.
-        try:
-            far_side_v2.launch_command(
-                "bundle.pyz",
-                session_id,
-                launch_id,
-                prepared.instance,
-                self._child_argv,
-                cwd=self._cwd,
-                policy_context=self._policy_context,
-            )
-        except far_side_v2.FarSideError as exc:
-            raise ValueError(f"invalid launch arguments: {exc.code}") from None
-
-        init_start = prepared.instance["init_start"]
-        args = [
-            "--launch-v2",
-            f"--session={session_id}",
-            f"--launch-id={launch_id}",
-            f"--boot-id={prepared.instance['boot_id']}",
-            f"--pidns={prepared.instance['pidns']}",
-            f"--dir-token={prepared.instance['dir_token']}",
-            f"--init-start={'none' if init_start is None else init_start}",
-        ]
-        if self._cwd is not None:
-            args.append(f"--cwd={self._cwd}")
-        if self._policy_context is not None:
-            args.append(f"--repository-policy-context={self._policy_context}")
-        args.extend(["--", *self._child_argv])
-
-        rc, out, _err = await self._run_bundle(
-            args,
-            timeout=self._launch_timeout_s,
-            input_bytes=stdin,
-            env=env,
-        )
-        boot_id = str(prepared.instance["boot_id"])
-        outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
-        if isinstance(outcome, far_side_v2.LaunchFailure):
-            if outcome.code in _LAUNCH_REFUSAL_CODES:
-                raise RuntimeError(f"driver launch refused: {outcome.code}")
-            raise TransportUnavailableError(f"driver launch unsettled: {outcome.code}")
-
-        self._secrets[(session_id, launch_id)] = secret_hex
-        raw_pidns = prepared.instance.get("pidns")
-        pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns.strip() else None
-        return HostRegistration(
-            session_id=session_id,
-            launch_id=outcome.launch_id,
-            remote_port=outcome.port,
-            host_pid=outcome.host_pid,
-            host_start_ticks=outcome.host_start_ticks,
-            boot_id=outcome.boot_id,
-            pidns=pidns,
-            host="127.0.0.1",
-            protocol_version=2,
-        )
-
-    async def stop_host(self, reg: HostRegistration) -> bool:
-        secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
-        if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
-            try:
-                complete = await _terminate_via_protocol(
-                    reg.host or "127.0.0.1",
-                    reg.remote_port,
-                    reg,
-                    secret_hex,
-                    timeout=self._terminate_timeout_s,
-                )
-            except far_side_v2.FarSideError:
-                complete = False
-            if complete:
-                self._secrets.pop((reg.session_id, reg.launch_id), None)
-                return True
-
-        stopped = await _stop_local_pid_verified(reg, wait_s=self._local_stop_wait_s)
-        if stopped:
-            self._secrets.pop((reg.session_id, reg.launch_id), None)
-        return stopped
