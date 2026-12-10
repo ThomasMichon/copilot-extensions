@@ -1,0 +1,9 @@
+{
+  "comment": "Add core_v2 caller-keyed OperationStore and AsyncOperationCoordinator",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}
