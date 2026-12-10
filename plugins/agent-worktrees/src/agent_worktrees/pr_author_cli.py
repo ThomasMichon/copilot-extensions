@@ -44,7 +44,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
     for name in ("pr-author-capabilities", "pr-update", "pr-push", "pr-author-ready",
                  "pr-author-nudge", "pr-thread-resolve", "pr-thread-reopen",
-                 "pr-author-comment", "pr-author-review"):
+                 "pr-author-comment", "pr-author-review", "pr-author-close"):
         parser = sub.add_parser(name, help={
             "pr-author-capabilities": "Report target-qualified author operations without mutation",
             "pr-update": "Repair existing PR metadata without creating or pushing",
@@ -55,11 +55,21 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             "pr-thread-reopen": "Reopen one native discussion (ADO/GitHub) with exact candidate/thread expectations",
             "pr-author-comment": "Post one candidate-fenced PR comment (GitHub/Gitea) with receipt readback",
             "pr-author-review": "Submit one candidate-fenced PR review (GitHub/Gitea) with receipt readback",
+            "pr-author-close": "Close one explicit open PR (GitHub/Gitea/ADO) with --confirm, candidate fence, and receipt readback",
         }[name], allow_abbrev=False)
         parser.add_argument("--repo", required=True)
         parser.add_argument("--config")
         parser.add_argument("--json", action="store_true")
         if name == "pr-author-capabilities":
+            continue
+        if name == "pr-author-close":
+            parser.add_argument("--number", required=True, type=int)
+            parser.add_argument("--expected-head", required=True)
+            parser.add_argument("--operation-id", required=True)
+            parser.add_argument("--confirm", action="store_true", default=False)
+            close_comment = parser.add_mutually_exclusive_group()
+            close_comment.add_argument("--comment")
+            close_comment.add_argument("--comment-file")
             continue
         if name in ("pr-author-comment", "pr-author-review"):
             parser.add_argument("--number", required=True, type=int)
@@ -120,6 +130,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
             "thread-reopen": thread_supported,
             "comment-post": feedback_supported,
             "review-submit": feedback_supported,
+            "pr-close": all_providers,
             "local-source-complete": all_providers,
         },
         "source_adapter": "reachable-workspace" if all_providers else None,
@@ -178,6 +189,14 @@ def readiness_project_unavailable(argv: list[str], message: str) -> int:
             "review" if args.command == "pr-author-review" else "comment",
             args.repo, args.number, args.expected_head, args.operation_id,
             event=str(getattr(args, "event", "")),
+            reason="project-unavailable", error=message,
+        )
+    elif args.command == "pr-author-close":
+        from . import pr_author_close
+        has_comment = getattr(args, "comment", None) is not None or getattr(args, "comment_file", None) is not None
+        result = pr_author_close.outcome(
+            args.repo, args.number, args.expected_head, args.operation_id,
+            comment_status="not-attempted" if has_comment else "skipped",
             reason="project-unavailable", error=message,
         )
     else:
@@ -283,6 +302,40 @@ def cmd_review(args: argparse.Namespace) -> int:
         result = pr_author_feedback.outcome(
             "review", args.repo, args.number, args.expected_head, args.operation_id,
             event=str(args.event), error=str(exc),
+        )
+    output._json_output(result) if args.json else print(result)
+    return 0 if result["ok"] else 1
+
+
+def _read_close_comment(args: argparse.Namespace) -> str | None:
+    if getattr(args, "comment_file", None):
+        return Path(args.comment_file).read_bytes().decode("utf-8")
+    raw = getattr(args, "comment", None)
+    return None if raw is None else str(raw)
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    """Close one explicit open PR with --confirm, candidate fence, and receipt readback."""
+    from . import pr_author_close, pr_cli
+
+    has_comment = getattr(args, "comment", None) is not None or getattr(args, "comment_file", None) is not None
+    try:
+        _, error = pr_cli.require_claimant_worktree("pr-author-close")
+        if error:
+            raise ValueError(error)
+        config = load_author_config(args.config, args.repo, claimant=True)
+        comment = _read_close_comment(args)
+        result = pr_author_close.close_pull_request(
+            config, args.repo, args.number,
+            expected_head=args.expected_head, operation_id=args.operation_id,
+            confirm=bool(getattr(args, "confirm", False)),
+            comment=comment,
+        )
+    except (ValueError, OSError, UnicodeDecodeError, ProviderError) as exc:
+        result = pr_author_close.outcome(
+            args.repo, args.number, args.expected_head, args.operation_id,
+            comment_status="not-attempted" if has_comment else "skipped",
+            error=str(exc),
         )
     output._json_output(result) if args.json else print(result)
     return 0 if result["ok"] else 1

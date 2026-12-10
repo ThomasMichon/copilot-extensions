@@ -13,6 +13,7 @@ HANDLERS = {
     "pr-thread-reopen": "cmd_thread_reopen",
     "pr-author-comment": "cmd_comment",
     "pr-author-review": "cmd_review",
+    "pr-author-close": "cmd_close",
 }
 LAZY_DISPATCH = {name: ("pr_author_cli", handler) for name, handler in HANDLERS.items()}
 
