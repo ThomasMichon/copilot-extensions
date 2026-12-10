@@ -1028,3 +1028,29 @@ def test_context_bound_update_orchestration_skips_profile_shim_reinstall(
         [], run_obj, version="0.9.17-dev1", fresh_manager=True,  # type: ignore[arg-type]
     ) == 0
 
+
+def test_malformed_version_markers_are_rejected_and_never_escape_versions_dir(tmp_path: Path) -> None:
+    """Traversal or absolute version markers in current-version must never produce writes outside versions/."""
+    home = tmp_path / "home"
+    _seed_new_app(home, "worktree-manager", "0.9.17-dev1")
+    # Malformed new-app current-version must be ignored entirely.
+    bad_app = home / ".copilot-extensions" / "apps" / "agent-logger"
+    bad_app.mkdir(parents=True)
+    (bad_app / "current-version").write_text("../..\n", encoding="utf-8")
+
+    # Malformed legacy current-version on a valid app must be ignored without escaping versions/.
+    legacy_wm = home / ".worktree-manager"
+    legacy_wm.mkdir(parents=True)
+    for bad in ("../..", "..\\..", "C:\\evil", "/abs/path", "..", "."):
+        (legacy_wm / "current-version").write_text(bad + "\n", encoding="utf-8")
+        versions = shims._discovered_versions(home, "worktree-manager", "0.9.17-dev1")
+        assert versions == ["0.9.17-dev1"], (bad, versions)
+
+    (legacy_wm / "current-version").write_text("../..\n", encoding="utf-8")
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+    result = shims.install(home)
+    assert result["status"] == "installed"
+    assert not (home / "worktree-manager.ps1").exists()
+    assert not (home / "agent-logger.ps1").exists()
+    assert (legacy_wm / "versions" / "0.9.17-dev1" / "worktree-manager.ps1").is_file()
+

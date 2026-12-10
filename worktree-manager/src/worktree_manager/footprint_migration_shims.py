@@ -436,6 +436,21 @@ def _resolve_runtime_cmd_shim() -> str:
     )
 
 
+_SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def _is_safe_version(value: str) -> bool:
+    return bool(
+        value
+        and value not in {".", ".."}
+        and "/" not in value
+        and "\\" not in value
+        and ":" not in value
+        and "\x00" not in value
+        and _SAFE_VERSION_RE.fullmatch(value)
+    )
+
+
 def _installed_apps(home: Path) -> list[tuple[str, str]]:
     apps_root = states.suite_root(home) / "apps"
     if not apps_root.is_dir():
@@ -448,23 +463,23 @@ def _installed_apps(home: Path) -> list[tuple[str, str]]:
         if not current.is_file():
             continue
         version = current.read_text(encoding="utf-8", errors="replace").strip()
-        if version:
+        if _is_safe_version(version):
             found.append((entry.name, version))
     return found
 
 
 def _discovered_versions(home: Path, app: str, new_version: str) -> list[str]:
-    versions: set[str] = {new_version}
+    versions: set[str] = {new_version} if _is_safe_version(new_version) else set()
     legacy_root = home / f".{app}"
     legacy_current = legacy_root / "current-version"
     if legacy_current.is_file():
         val = legacy_current.read_text(encoding="utf-8", errors="replace").strip()
-        if val:
+        if _is_safe_version(val):
             versions.add(val)
     versions_dir = legacy_root / "versions"
     if versions_dir.is_dir():
         for child in versions_dir.iterdir():
-            if child.is_dir():
+            if child.is_dir() and _is_safe_version(child.name):
                 versions.add(child.name)
     local_bin = home / ".local" / "bin"
     for suffix in ("", ".ps1", ".cmd", ".sh"):
@@ -472,7 +487,8 @@ def _discovered_versions(home: Path, app: str, new_version: str) -> list[str]:
         if door.is_file() and not door.is_symlink():
             text = door.read_text(encoding="utf-8", errors="replace")
             for match in _VERSION_REF_RE.finditer(text):
-                versions.add(match.group(1))
+                if _is_safe_version(match.group(1)):
+                    versions.add(match.group(1))
     return sorted(versions)
 
 
