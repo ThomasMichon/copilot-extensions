@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_migration_registration_backends as reg_backends
+from worktree_manager import footprint_migration_registrations as reg_mod
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -29,6 +30,7 @@ def isolate_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("USERPROFILE", str(root))
     monkeypatch.delenv("COPILOT_EXTENSIONS_DURABLE_HOME", raising=False)
     monkeypatch.delenv("COPILOT_AGENT_SESSION_ID", raising=False)
+    monkeypatch.setattr(reg_mod, "host_backend", lambda _home: reg_backends.NoBackend())
     return root
 
 
