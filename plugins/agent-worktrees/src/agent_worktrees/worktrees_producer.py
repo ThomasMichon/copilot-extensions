@@ -453,7 +453,7 @@ def _publish_active_project(
     managed_mux_cache: Any = None, on_progress: Callable[[], None] | None = None,
     content_paths: set[str] | None = None,
     publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
-    expected_epoch: tuple[str, int] | tuple[str, int, int] | None = None,
+    expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
     dep_epochs_snapshot: dict[str, int] | None = None,
     allow_incremental: bool | None = None,
 ) -> int:
@@ -506,7 +506,7 @@ def _publish_active_project_incremental(
     on_progress: Callable[[], None] | None = None,
     content_paths: set[str] | None = None,
     publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
-    expected_epoch: tuple[str, int] | tuple[str, int, int] | None = None,
+    expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
     dep_epochs_snapshot: dict[str, int] | None = None,
 ) -> int | None:
     from . import __main__ as core
@@ -780,7 +780,7 @@ def _publish_active_project_records(
     managed_mux_cache: Any = None, on_progress: Callable[[], None] | None = None,
     content_paths: set[str] | None = None,
     publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
-    expected_epoch: tuple[str, int] | tuple[str, int, int] | None = None,
+    expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
     dep_epochs_snapshot: dict[str, int] | None = None,
     pre_refreshed: tuple[tuple[tuple[str, dict[str, Any]], ...], set[str]] | None = None,
     pre_mux: tuple[dict[str, sessions.MuxInfo], bool, set[str]] | None = None,
@@ -820,53 +820,53 @@ def _publish_active_project_records(
         claimed_worktree_ids=runtime.active_claimed_worktrees(project),
         unobserved_mux_ids=unobserved_mux_ids,
     )
-    with progress_scope(on_progress), display_observation_memo.display_scope(reuse, fresh=refreshed):
-        state_map = core._classify_records_live(records, session_ctx, repo=repo)
-    active_claimed: set[tuple[str, str]] = set()
-    active_claims_by_id: dict[str, frozenset[tuple[str, str]]] = {}
-    claim_deps_by_id: dict[str, frozenset[str]] = {}
-    active_worktree_ids: set[str] = set()
-    content_path_by_id: dict[str, str] = {}
-    descendant_records: dict[tuple[str, str, str], tracking.WorktreeRecord] = {}
-    claim_dependencies: set[str] = set()
-    for record in records:
-        wid = record.worktree_id
-        deps = _collect_transitive_claim_projects(project, (record,), loaded_records=descendant_records)
-        if deps:
-            claim_deps_by_id[wid] = frozenset(deps)
-            claim_dependencies.update(deps)
-        is_active, claims, cpath = _record_activity_and_claims(
-            project, record, state_map.get(wid), mux_map.get(wid),
-            bridge_live_wts, bare_orphan_wts,
-        )
-        if is_active:
-            active_worktree_ids.add(wid)
-        if claims:
-            active_claims_by_id[wid] = claims
-            active_claimed.update(claims)
-        if cpath is not None:
-            content_path_by_id[wid] = cpath
-            if content_paths is not None:
-                content_paths.add(cpath)
-    observed_at = time.time()
+    with display_observation_memo.display_scope(reuse, fresh=refreshed):
+        with progress_scope(on_progress):
+            state_map = core._classify_records_live(records, session_ctx, repo=repo)
+        active_claimed: set[tuple[str, str]] = set()
+        active_claims_by_id: dict[str, frozenset[tuple[str, str]]] = {}
+        claim_deps_by_id: dict[str, frozenset[str]] = {}
+        active_worktree_ids: set[str] = set()
+        content_path_by_id: dict[str, str] = {}
+        descendant_records: dict[tuple[str, str, str], tracking.WorktreeRecord] = {}
+        claim_dependencies: set[str] = set()
+        for record in records:
+            wid = record.worktree_id
+            deps = _collect_transitive_claim_projects(project, (record,), loaded_records=descendant_records)
+            if deps:
+                claim_deps_by_id[wid] = frozenset(deps)
+                claim_dependencies.update(deps)
+            is_active, claims, cpath = _record_activity_and_claims(
+                project, record, state_map.get(wid), mux_map.get(wid),
+                bridge_live_wts, bare_orphan_wts,
+            )
+            if is_active:
+                active_worktree_ids.add(wid)
+            if claims:
+                active_claims_by_id[wid] = claims
+                active_claimed.update(claims)
+            if cpath is not None:
+                content_path_by_id[wid] = cpath
+                if content_paths is not None:
+                    content_paths.add(cpath)
+        observed_at = time.time()
 
-    seeded_descendants = False
+        seeded_descendants = False
 
-    def serialize(record: tracking.WorktreeRecord, **options: Any) -> dict[str, Any]:
-        nonlocal seeded_descendants
-        if on_progress is not None:
-            on_progress()
-        if descendant_records and not seeded_descendants:
-            existing_claims = options.get("claim_records")
-            if isinstance(existing_claims, dict):
-                for key, rec in descendant_records.items():
-                    existing_claims.setdefault(key, rec)
-                seeded_descendants = True
-        result: dict[str, Any] = core._worktree_to_dict(record, **options)
-        return result
+        def serialize(record: tracking.WorktreeRecord, **options: Any) -> dict[str, Any]:
+            nonlocal seeded_descendants
+            if on_progress is not None:
+                on_progress()
+            if descendant_records and not seeded_descendants:
+                existing_claims = options.get("claim_records")
+                if isinstance(existing_claims, dict):
+                    for key, rec in descendant_records.items():
+                        existing_claims.setdefault(key, rec)
+                    seeded_descendants = True
+            result: dict[str, Any] = core._worktree_to_dict(record, **options)
+            return result
 
-    with config_cache.cached_load_config_scope():
-        with display_observation_memo.display_scope(reuse, fresh=refreshed):
+        with config_cache.cached_load_config_scope():
             rows = materialize(
                 records,
                 serialize=serialize if (on_progress is not None or descendant_records) else core._worktree_to_dict,
@@ -877,6 +877,7 @@ def _publish_active_project_records(
                 bare_orphan_wts=bare_orphan_wts,
                 bridge_live_wts=bridge_live_wts,
             )
+    with config_cache.cached_load_config_scope():
         for row, record in zip(rows, records, strict=True):
             if not row.get("title") or row["title"] == "null":
                 row["title"] = session_ctx.latest_summary.get(

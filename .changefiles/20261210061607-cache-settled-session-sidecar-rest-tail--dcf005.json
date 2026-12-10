@@ -1,0 +1,9 @@
+{
+  "comment": "Cache settled session sidecar/rest-tail and repo-freshness reads, check HEAD before reading packed-refs, and share display_scope across classify and materialize",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
