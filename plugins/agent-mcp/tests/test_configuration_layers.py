@@ -312,6 +312,67 @@ def test_slot_retained_resolver_qualifies_legacy_owner(tmp_path: Path, monkeypat
         config.load_config(str(selected))
 
 
+@pytest.mark.parametrize("delivered", [None, "legacy-registry", "foreign"])
+def test_application_footprint_resolves_sibling_worktrees_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivered: str | None,
+) -> None:
+    import shutil
+    import sys
+
+    real_report = configuration.owner_report
+    selected, base, knowledge, local, machine, report = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(configuration, "owner_report", real_report)
+    home = tmp_path / "home"
+    apps = home / ".copilot-extensions" / "apps"
+    slot = apps / "agent-mcp" / "versions" / "1.0.0"
+    module = slot / ".venv" / "lib" / "agent_mcp" / "configuration.py"
+    module.parent.mkdir(parents=True)
+    module.touch()
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir()
+    for source in (Path(configuration.__file__).parents[2] / "scripts").glob("versioned_runtime*.py"):
+        shutil.copy2(source, bootstrap / source.name)
+    runtime = configuration._peer_launch._load_primitive(
+        bootstrap / "versioned_runtime.py", "_test_mcp_application_runtime",
+    )
+    pythons: dict[str, Path] = {}
+    for name, peer in (("app", apps / "agent-worktrees"), ("legacy", home / ".agent-worktrees")):
+        pythons[name] = peer / "versions" / "1.0.0" / "Scripts" / "python.exe"
+        pythons[name].parent.mkdir(parents=True)
+        pythons[name].touch()
+        runtime.mark_complete(peer, "1.0.0")
+        (peer / "current-version").write_text("1.0.0", encoding="utf-8")
+    report["context"]["installation_cell"] = str(home / ".copilot-extensions" / "registry")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
+    monkeypatch.setattr(configuration, "__file__", str(module))
+    monkeypatch.chdir(base)
+    for key in ("AGENT_MCP_HOME", "AGENT_RT_ROOT", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    if delivered is not None:
+        # A session that started on the legacy footprint carries the legacy registry cell.
+        inherited = json.loads(json.dumps(report))
+        inherited["context"]["installation_cell"] = str(
+            home / ".agent-worktrees" if delivered == "legacy-registry" else tmp_path / "foreign-cell"
+        )
+        monkeypatch.setenv("AGENT_CONFIGURATION_CONTEXT", json.dumps(inherited))
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert argv[0] == str(pythons["app"])
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(report).encode(), b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    write(knowledge, {"timeout": 37})
+    if delivered == "foreign":
+        with pytest.raises(ConfigurationError, match="matching qualified owner"):
+            config.load_config(str(selected))
+    else:
+        assert config.load_config(str(selected)).timeout == 37
+    assert len(calls) == 1
+
+
 def test_readonly_configuration_refuses_mutable_resolver_before_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from pathlib import Path

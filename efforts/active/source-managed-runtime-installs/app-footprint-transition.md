@@ -1182,6 +1182,16 @@ Known gaps _(agent-recommended)_:
   restart it, or clear both variables. Launch sites (terminal launch, the
   mux daemon) do not scrub inherited root pins from the sessions they
   start; the launchers' own check is the mitigation.
+- On the app footprint, configuration owners resolve the app-footprint
+  agent-worktrees peer and registry readers read `<suite>/registry`
+  (#15957). agent-mcp's data home still follows `AGENT_MCP_INSTALL_DIR`
+  (default `~/.agent-mcp`) while the migration copies its state to
+  `apps/agent-mcp`; the agent-bridge and agent-dispatch data homes and
+  registry readers are not yet checked the same way. agent-ssh keeps its
+  legacy peer (protected connectivity). The app-footprint agent-worktrees
+  slot refuses to report a configuration owner while the selector is
+  legacy, so an app-footprint caller resolves an owner only after the
+  switch commits.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.
@@ -1223,6 +1233,10 @@ Known gaps _(agent-recommended)_:
 - [ ] App launchers ignore an inherited legacy or app-footprint root pin, and
   the retained legacy Manager launchers ignore an app-footprint pin (E8, from
   the second dogfood apply). _(In review.)_
+- [ ] Configuration owners and registry readers resolve on the app footprint
+  (agent-mcp, agent-machines, agent-index, agent-logger), and an app-footprint
+  owner accepts a legacy session's delivered configuration context from the
+  same installation cell _(agent-recommended; #15957)_. _(In review.)_
 - [ ] Follow-ups: other applications' resolvers and the remaining legacy
   hook entry points follow; inherited peer pins map; a launch-attempt sweep
   reconciles late writes after a pre-migration session exits.
