@@ -2635,9 +2635,11 @@ but only with the resolved interpreter of the selected `versions\` slot and
 only when that slot's packaged contract declares the capability.
 
 `hook_runtime.request_resident_ensure` first takes this interval's single
-attempt: an exclusive `status-monitor-ensure.requested.claim` file guards the
-check and update of `~/.agent-worktrees/status-monitor-ensure.requested`, so
-overlapping hooks start at most one request per 30 seconds. Unsupported
+attempt: a non-blocking OS lock on `status-monitor-ensure.requested.lock`
+guards the check and update of
+`~/.agent-worktrees/status-monitor-ensure.requested`, so overlapping hooks
+start at most one request per 30 seconds. The OS releases the lock when its
+holder exits, so there is no stale claim to recover. Unsupported
 runtimes and failed starts spend the attempt too. When the selected runtime's
 packaged `hook-runtime-contract.json` declares `resident-ensure-v1`, it submits
 `status-monitor-ensure` fire-and-forget, as the

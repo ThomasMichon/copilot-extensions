@@ -435,30 +435,38 @@ _RESIDENT_ENSURE_INTERVAL_S = 30.0
 
 
 def _claim_resident_ensure(runtime: Path, now: Callable[[], float]) -> bool:
-    """Atomically take this interval's single attempt, supported or not."""
+    """Atomically take this interval's single attempt, supported or not.
+
+    A non-blocking OS lock serializes the marker check and update; the OS
+    releases it when the holder exits, so no stale claim needs recovery.
+    """
     marker = runtime / _RESIDENT_ENSURE_MARKER
-    claim = runtime / (_RESIDENT_ENSURE_MARKER + ".claim")
-    try:
-        if not 0 <= now() - claim.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
-            claim.unlink()  # left by an interrupted claimant
-    except FileNotFoundError:
-        pass
-    try:
-        descriptor = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except OSError:
-        return False
-    try:
+    if sys.platform == "win32":
+        import msvcrt
+    else:
+        import fcntl
+    with open(runtime / (_RESIDENT_ENSURE_MARKER + ".lock"), "a+b") as handle:
         try:
-            if 0 <= now() - marker.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
-                return False
-        except FileNotFoundError:
-            pass
-        marker.touch()
-        os.utime(marker, (now(), now()))
-        return True
-    finally:
-        os.close(descriptor)
-        claim.unlink(missing_ok=True)
+            if sys.platform == "win32":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False  # an overlapping hook holds this interval's claim
+        try:
+            try:
+                if 0 <= now() - marker.stat().st_mtime < _RESIDENT_ENSURE_INTERVAL_S:
+                    return False
+            except FileNotFoundError:
+                pass
+            marker.touch()
+            os.utime(marker, (now(), now()))
+            return True
+        finally:
+            if sys.platform == "win32":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def request_resident_ensure(runtime: Path, *, now: Callable[[], float] = time.time) -> bool:

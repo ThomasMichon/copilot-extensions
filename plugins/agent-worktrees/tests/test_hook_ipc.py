@@ -3408,7 +3408,6 @@ def test_absent_resident_tool_hook_requests_runtime_ensure_once(
     assert hook_client.decide("preToolUse", event, home=tmp_path) == {}
     # One attempt per interval, whatever the number of tool events or runtime support.
     assert (root / "status-monitor-ensure.requested").exists()
-    assert not (root / "status-monitor-ensure.requested.claim").exists()
     if capabilities and "resident-ensure-v1" in capabilities:
         assert len(launches) == 1
         argv, kwargs = launches[0]
@@ -3436,10 +3435,20 @@ def test_resident_ensure_request_rate_limit_expires(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(subprocess, "Popen", popen)
     request = hook_client._RUNTIME.request_resident_ensure
     clock = time.time()
-    claim = root / "status-monitor-ensure.requested.claim"
-    claim.touch()  # an overlapping hook holds this interval's claim
-    assert not request(root, now=lambda: clock)
-    claim.unlink()
+    lock = open(root / "status-monitor-ensure.requested.lock", "a+b")  # an overlapping hook's claim
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not request(root, now=lambda: clock)
+        assert not (root / "status-monitor-ensure.requested").exists()
+    finally:
+        lock.close()
     assert request(root, now=lambda: clock)
     assert not request(root, now=lambda: clock + 29)
     assert request(root, now=lambda: clock + 31)
