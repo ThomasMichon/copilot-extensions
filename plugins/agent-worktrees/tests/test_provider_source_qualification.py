@@ -132,3 +132,38 @@ def test_author_capabilities_advertise_qualified_create_and_source_push_for_all_
     assert caps["source_adapter"] == ("reachable-workspace" if expected else None)
     # Gitea still keeps worker-policy-config False (credentials are local-only).
     assert caps["operations"]["worker-policy-config"] is (enabled and provider in ("azure-devops", "github"))
+
+
+@pytest.mark.parametrize("api_base,expected_host", [
+    ("https://target.ghe.example", "target.ghe.example"),
+    ("https://github.com", "github.com"),
+    ("https://api.github.com", "github.com"),
+])
+def test_github_create_pull_pins_configured_host_over_ambient_gh_host(
+    monkeypatch: pytest.MonkeyPatch, api_base: str, expected_host: str,
+) -> None:
+    from agent_worktrees.providers import github
+    from agent_worktrees.providers.base import PRScope
+
+    monkeypatch.setenv("GH_HOST", "ambient.ghe.example")
+    captured: dict[str, Any] = {}
+
+    def fake_run(args: list[str], *, env: dict[str, str] | None = None, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _ = kwargs
+        captured["args"] = args
+        captured["env"] = dict(env or {})
+        return subprocess.CompletedProcess(args, 0, f"https://{expected_host}/octo/widget/pull/42\n", "")
+
+    monkeypatch.setattr(github, "run_cli", fake_run)
+    scope = PRScope(
+        repo="octo/widget",
+        head="feature/host-pin",
+        base="main",
+        title="Pin host",
+        body="Body text",
+        api_base=api_base,
+    )
+    res = github.GitHubProvider().create_pull(scope, token="tok")
+    assert res.number == 42
+    assert captured["env"]["GH_HOST"] == expected_host
+    assert captured["env"]["GH_TOKEN"] == "tok"
