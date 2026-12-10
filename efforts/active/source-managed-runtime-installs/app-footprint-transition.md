@@ -1158,10 +1158,15 @@ Known gaps _(agent-recommended)_:
   stages again before it activates.
 - Applications outside the migrated set stay legacy; copied runtime records
   (pids, sessions) are stale until their owners rewrite them.
-- Rollback does not re-register OS registrations (scheduled tasks, units)
-  that activation changed; a supervisor such as systemd may restart a
-  stopped service during the drain; CLI calls may re-ensure the dispatch
-  coordinator; a verb timeout ends only its wrapper.
+- OS autostart registrations (Windows scheduled tasks, HKCU Run values via
+  `StartupApproved\Run`, and Linux/WSL systemd user units/timers) naming
+  migrated application roots are held (disabled without deleting) during
+  quiesce, recorded in `~/.copilot-extensions/footprint-migration/registrations.json`,
+  and re-enabled only for the footprint that ends up selected on switch,
+  unswitch, keep, or resume (#15967); SSH carrier registrations are never
+  touched, and re-provisioning fresh autostart on the new footprint after a
+  hold is a follow-up. CLI calls may re-ensure the dispatch coordinator; a
+  verb timeout ends only its wrapper.
 - The service and operator-step classifications match command lines; they
   are inferred from the dogfood machine's process census.
 - The runner's interpreter lives in the Manager slot it started from.
