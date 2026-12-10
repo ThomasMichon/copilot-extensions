@@ -17,6 +17,7 @@ from fleet_steward_schema import (
     LedgerError,
     canonicalize_worktree_ref,
     derive_short_id,
+    get_active_charter_row,
     utc_now,
     validate_choice,
 )
@@ -83,10 +84,7 @@ def render_checkpoint(
 ) -> str:
     if max_bytes < 128:
         raise LedgerError("--max-bytes must be >= 128", exit_code=2)
-    charter_row = conn.execute(
-        "SELECT owner_worktree_id, mode, posture, wake_handle, revision "
-        "FROM charter ORDER BY updated_at DESC LIMIT 1"
-    ).fetchone()
+    charter_row = get_active_charter_row(conn)
     sweep = latest_sweep(conn)
     worktrees = list_worktrees(conn, include_finalized=False)
     open_threads = list_threads(conn, include_closed=False)
@@ -157,9 +155,7 @@ def render_tracker_summary(
     if max_bytes < 512:
         raise LedgerError("--max-bytes must be >= 512", exit_code=2)
     sweep = latest_sweep(conn)
-    charter_row = conn.execute(
-        "SELECT owner_worktree_id, mode, posture, revision FROM charter ORDER BY updated_at DESC LIMIT 1"
-    ).fetchone()
+    charter_row = get_active_charter_row(conn)
     worktrees = list_worktrees(conn, include_finalized=include_finalized)
     open_threads = list_threads(conn, include_closed=False)
     open_steers = list_steers(conn, status="open")
@@ -236,7 +232,17 @@ def _extract_claim_lists(payload: Any) -> tuple[list[Any], int]:
     if isinstance(payload, dict):
         if isinstance(payload.get("outbound"), list):
             inbound = payload.get("inbound")
-            return payload["outbound"], len(inbound) if isinstance(inbound, list) else 0
+            if isinstance(inbound, list):
+                inbound_count = len(inbound)
+            elif isinstance(inbound, dict):
+                assigned = inbound.get("assigned")
+                owned = inbound.get("owned")
+                inbound_count = (len(assigned) if isinstance(assigned, list) else 0) + (
+                    len(owned) if isinstance(owned, list) else 0
+                )
+            else:
+                inbound_count = 0
+            return payload["outbound"], inbound_count
         if isinstance(payload.get("resources"), list):
             return payload["resources"], 0
         if isinstance(payload.get("claims"), list):
@@ -320,11 +326,14 @@ def classify_claims(
                 or ref.lower() in finalized_set
             )
             short_match = short_ref in finalized_set
-            if exact_final or (state == "at-rest" and short_match):
+            if exact_final:
                 item["reason"] = "child worktree confirmed finalized/retired"
                 safe_to_sweep.append(item)
-            elif state == "active" and short_match:
-                item["reason"] = "active worktree matched only by 4-char short ID; verify full worktree ref"
+            elif short_match:
+                item["reason"] = (
+                    "worktree matched only by 4-char short ID; verify exact full "
+                    "host/repo/worktree ref before sweeping to avoid cross-host collision"
+                )
                 needs_verification.append(item)
             elif state == "at-rest":
                 item["reason"] = "worktree claim is at-rest; confirm finalized via `claims sweep` dry-run"

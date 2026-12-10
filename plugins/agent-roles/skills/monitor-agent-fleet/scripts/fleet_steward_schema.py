@@ -266,7 +266,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 def open_ledger(db_path: Path, create_parent: bool = True) -> sqlite3.Connection:
     if create_parent:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
         conn.row_factory = sqlite3.Row
         _ensure_schema(conn)
@@ -274,6 +274,23 @@ def open_ledger(db_path: Path, create_parent: bool = True) -> sqlite3.Connection
         conn.close()
         raise
     return conn
+
+
+def get_active_charter_row(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    """Return the deterministically ordered active charter row, or None."""
+    meta = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = 'active_charter_owner'"
+    ).fetchone()
+    if meta is not None and meta["value"]:
+        row = conn.execute(
+            "SELECT * FROM charter WHERE owner_worktree_id = ?", (meta["value"],)
+        ).fetchone()
+        if row is not None:
+            return cast(sqlite3.Row, row)
+    fallback = conn.execute(
+        "SELECT * FROM charter ORDER BY updated_at DESC, revision DESC, owner_worktree_id DESC LIMIT 1"
+    ).fetchone()
+    return cast(sqlite3.Row, fallback) if fallback is not None else None
 
 
 def row_to_worktree(row: sqlite3.Row) -> dict[str, Any]:

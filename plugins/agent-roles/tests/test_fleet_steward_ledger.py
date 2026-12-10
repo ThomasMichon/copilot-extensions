@@ -87,27 +87,138 @@ def test_ledger_crud_append_notes_and_packet(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_claims_plan_accepts_outbound_inbound_claims_show_shape() -> None:
+def test_claims_plan_accepts_producer_outbound_inbound_and_requires_full_ref() -> None:
     payload = {
         "worktree_id": "parent-1234",
         "outbound": [
             {"kind": "pr", "ref": "org/repo#10", "state": "active", "pr_state": "merged"},
             {"kind": "pr", "ref": "org/repo#11", "state": "active", "pr_state": "open"},
             {"kind": "worktree", "ref": "host/repo/child-9999", "state": "at-rest"},
+            {"kind": "worktree", "ref": "other-host/repo/other-9999", "state": "at-rest"},
             {"kind": "worktree", "ref": "host/repo/live-8888", "state": "active"},
         ],
-        "inbound": [
-            {"kind": "worktree", "ref": "host/repo/owner-0001", "state": "active"},
-        ],
+        "inbound": {
+            "available": True,
+            "assigned": [{"task_id": "t-1"}, {"task_id": "t-2"}],
+            "owned": [{"task_id": "t-3"}],
+        },
     }
-    plan = reports.classify_claims(payload, known_finalized={"9999"})
-    assert plan["counts"]["total"] == 4
-    assert plan["counts"]["inbound"] == 1
+    # Full ref confirms host/repo/child-9999 safe; suffix-only '9999' keeps other-9999 in needs_verification.
+    plan = reports.classify_claims(
+        payload, known_finalized={"host/repo/child-9999", "9999"}
+    )
+    assert plan["counts"]["total"] == 5
+    assert plan["counts"]["inbound"] == 3
     assert plan["counts"]["safe_to_sweep"] == 2
-    assert plan["counts"]["needs_verification"] == 1
+    assert plan["counts"]["needs_verification"] == 2
     assert plan["counts"]["keep_live"] == 1
     safe_refs = {item["ref"] for item in plan["safe_to_sweep"]}
     assert safe_refs == {"org/repo#10", "host/repo/child-9999"}
+    verify_refs = {item["ref"] for item in plan["needs_verification"]}
+    assert verify_refs == {"org/repo#11", "other-host/repo/other-9999"}
+
+
+def test_charter_ordering_accounting_modes_holds_and_concurrent_steers(tmp_path: Path) -> None:
+    import threading
+
+    db = tmp_path / "hardened.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        # 1) Same-second charter switching deterministically picks latest active owner.
+        store.set_charter(conn, owner_worktree_id="owner-a", mode="read-only", wake_handle="w-a")
+        store.set_charter(conn, owner_worktree_id="owner-b", mode="recurring-steering", wake_handle="w-b")
+        assert store.get_charter(conn)["owner_worktree_id"] == "owner-b"
+        store.set_charter(
+            conn,
+            owner_worktree_id="owner-a",
+            mode="recurring-observation",
+            wake_handle="w-a2",
+            charter_data={"accounting_mode": "strict", "required_healthy_sweeps": 2},
+        )
+        assert store.get_charter(conn)["owner_worktree_id"] == "owner-a"
+        assert store.get_charter(conn)["wake_handle"] == "w-a2"
+
+        # 2) Strict default accounting resets streak on any coverage gap.
+        sw_gap = store.record_sweep(
+            conn,
+            host_coverage={"h1": {"status": "read"}, "h2": {"status": "gap"}},
+            deltas=[],
+            waste_count=0,
+        )
+        assert sw_gap["healthy_streak"] == 0
+        assert sw_gap["cadence"] == "15m"
+
+        # Opt-in g5a_g5b mode with required_healthy_sweeps=3 relaxes only at streak 3.
+        store.set_charter(
+            conn,
+            owner_worktree_id="owner-a",
+            mode="recurring-observation",
+            charter_data={"accounting_mode": "g5a_g5b", "required_healthy_sweeps": 3},
+        )
+        s1 = store.record_sweep(
+            conn, host_coverage={"h1": {"status": "read"}, "h2": {"status": "gap"}}, deltas=[], waste_count=0
+        )
+        s2 = store.record_sweep(
+            conn, host_coverage={"h1": {"status": "read"}, "h2": {"status": "gap"}}, deltas=[], waste_count=0
+        )
+        s3 = store.record_sweep(
+            conn, host_coverage={"h1": {"status": "read"}, "h2": {"status": "gap"}}, deltas=[], waste_count=0
+        )
+        assert (s1["healthy_streak"], s2["healthy_streak"], s3["healthy_streak"]) == (1, 2, 3)
+        assert s2["cadence"] == "15m"
+        assert s3["cadence"] == "2h"
+
+        # 3) Pre-registration steer & hold under short ID reconcile when worktree registers,
+        #    and active holds survive later short-ID collisions.
+        store.record_steer(conn, worktree_id="ef01", issue_key="stall", msg_id="m0")
+        store.add_grant_hold(
+            conn, grant_id="h-pre", target_or_class="ef01", kind="hold",
+            verbatim_text="Hold ef01", origin_ref="op-1",
+        )
+        store.upsert_worktree(conn, "host-a-ef01", host="host-a", disposition="running")
+        # Duplicate steer now rejected under canonical ID or short ID.
+        with pytest.raises(schema.LedgerError):
+            store.record_steer(conn, worktree_id="host-a-ef01", issue_key="stall", msg_id="m1")
+        assert len(store.list_steers(conn, worktree_id="host-a-ef01")) == 1
+
+        # Add colliding second worktree with same short ID 'ef01' plus an unresolved short-ID hold.
+        store.upsert_worktree(conn, "host-b-ef01", host="host-b", disposition="running")
+        store.add_grant_hold(
+            conn, grant_id="h-ambig", target_or_class="ef01", kind="hold",
+            verbatim_text="Ambiguous hold", origin_ref="op-2",
+        )
+        pkt_a = store.build_decision_packet(conn, "host-a-ef01")
+        hold_ids_a = {g["id"] for g in pkt_a["decision_context"]["active_grants_holds"]}
+        assert {"h-pre", "h-ambig"}.issubset(hold_ids_a)
+    finally:
+        conn.close()
+
+    # 4) Two-connection concurrent record_steer serializes dedup via BEGIN IMMEDIATE.
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def _worker(msg: str) -> None:
+        c = schema.open_ledger(db)
+        try:
+            barrier.wait(timeout=5.0)
+            try:
+                store.record_steer(c, worktree_id="host-a-ef01", issue_key="race-key", msg_id=msg)
+                outcome = "ok"
+            except schema.LedgerError:
+                outcome = "dup"
+            with lock:
+                outcomes.append(outcome)
+        finally:
+            c.close()
+
+    t1 = threading.Thread(target=_worker, args=("r1",))
+    t2 = threading.Thread(target=_worker, args=("r2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert sorted(outcomes) == ["dup", "ok"]
 
 
 def test_powershell_safe_json_file_and_stdin_args(

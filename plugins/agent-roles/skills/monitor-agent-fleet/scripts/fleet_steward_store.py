@@ -23,6 +23,7 @@ from fleet_steward_schema import (
     LedgerError,
     canonicalize_worktree_ref,
     derive_short_id,
+    get_active_charter_row,
     resolve_worktree_row,
     row_to_worktree,
     utc_now,
@@ -137,6 +138,24 @@ def upsert_worktree(
         "SELECT * FROM worktrees WHERE worktree_id = ?", (worktree_id,)
     ).fetchone()
     assert row is not None
+    # Reconcile any pre-registration steers or grants stored under this worktree's
+    # short_id once it is registered unambiguously so dedup and hold lookups stay intact.
+    if existing is None:
+        sid_val = str(row["short_id"])
+        sid_matches = conn.execute(
+            "SELECT COUNT(*) FROM worktrees WHERE lower(short_id) = lower(?)", (sid_val,)
+        ).fetchone()[0]
+        if sid_matches == 1 and sid_val.lower() != worktree_id.lower():
+            conn.execute(
+                "UPDATE steers SET worktree_id = ? WHERE lower(worktree_id) = lower(?)",
+                (worktree_id, sid_val),
+            )
+            conn.execute(
+                "UPDATE grants_holds SET target_or_class = ? WHERE lower(target_or_class) = lower(?)",
+                (worktree_id, sid_val),
+            )
+            if commit:
+                conn.commit()
     return row_to_worktree(row)
 
 
@@ -190,19 +209,25 @@ def build_decision_packet(conn: sqlite3.Connection, ref: str) -> dict[str, Any]:
     ).fetchone()[0]
     match_short = sid_count == 1
 
+    # Always include holds targeting the canonical ID, 'fleet', or an unresolved
+    # matching short ID (marking short-ID hits on collision as ambiguous rather
+    # than silently dropping an active hold).
+    grants = []
+    for r in conn.execute(
+        """
+        SELECT * FROM grants_holds
+        WHERE status = 'active'
+          AND (lower(target_or_class) IN (lower(?), lower(?), 'fleet'))
+        ORDER BY kind ASC, id ASC
+        """,
+        (wid, sid),
+    ).fetchall():
+        item = dict(r)
+        if not match_short and item["target_or_class"].lower() == sid.lower() and sid.lower() != wid.lower():
+            item["ambiguous_short_id_match"] = True
+        grants.append(item)
+
     if match_short:
-        grants = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT * FROM grants_holds
-                WHERE status = 'active'
-                  AND (lower(target_or_class) IN (lower(?), lower(?), 'fleet'))
-                ORDER BY kind ASC, id ASC
-                """,
-                (wid, sid),
-            ).fetchall()
-        ]
         open_steers = [
             dict(r)
             for r in conn.execute(
@@ -216,18 +241,6 @@ def build_decision_packet(conn: sqlite3.Connection, ref: str) -> dict[str, Any]:
             ).fetchall()
         ]
     else:
-        grants = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT * FROM grants_holds
-                WHERE status = 'active'
-                  AND (lower(target_or_class) IN (lower(?), 'fleet'))
-                ORDER BY kind ASC, id ASC
-                """,
-                (wid,),
-            ).fetchall()
-        ]
         open_steers = [
             dict(r)
             for r in conn.execute(
@@ -332,6 +345,14 @@ def add_grant_hold(
 ) -> dict[str, Any]:
     validate_choice("kind", kind, VALID_GRANT_KINDS)
     validate_choice("status", status, VALID_GRANT_STATUSES)
+    # Bind resolvable worktree targets to their canonical worktree_id so later
+    # short-ID collisions cannot orphan active holds.
+    resolved_target = target_or_class
+    if target_or_class.strip().lower() != "fleet":
+        try:
+            resolved_target = canonicalize_worktree_ref(conn, target_or_class)
+        except LedgerError:
+            resolved_target = target_or_class
     now = utc_now()
     existing = conn.execute(
         "SELECT * FROM grants_holds WHERE id = ?", (grant_id,)
@@ -346,7 +367,7 @@ def add_grant_hold(
             """,
             (
                 grant_id,
-                target_or_class,
+                resolved_target,
                 kind,
                 verbatim_text,
                 origin_ref,
@@ -365,7 +386,7 @@ def add_grant_hold(
             WHERE id = ?
             """,
             (
-                target_or_class,
+                resolved_target,
                 kind,
                 verbatim_text,
                 origin_ref,
@@ -484,7 +505,8 @@ def upsert_thread(
             ),
         )
     else:
-        updates: dict[str, Any] = {"updated_at": now}
+        assignments: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now]
         for col, val in (
             ("kind", kind),
             ("origin", origin),
@@ -494,17 +516,19 @@ def upsert_thread(
             ("exit_criterion", exit_criterion),
         ):
             if val is not None:
-                updates[col] = val
+                assignments.append(f"{col} = ?")
+                params.append(val)
         if notes is not None:
-            if append_notes and existing["notes"]:
-                updates["notes"] = f"{existing['notes']}\n{notes}"
+            if append_notes:
+                assignments.append(
+                    "notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END"
+                )
+                params.extend([notes, notes])
             else:
-                updates["notes"] = notes
-        set_clause = ", ".join(f"{col} = ?" for col in updates)
-        conn.execute(
-            f"UPDATE threads SET {set_clause} WHERE id = ?",
-            [*updates.values(), thread_id],
-        )
+                assignments.append("notes = ?")
+                params.append(notes)
+        params.append(thread_id)
+        conn.execute(f"UPDATE threads SET {', '.join(assignments)} WHERE id = ?", params)
     if commit:
         conn.commit()
     row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
@@ -547,46 +571,54 @@ def record_steer(
     commit: bool = True,
 ) -> dict[str, Any]:
     validate_choice("delivery_stage", delivery_stage, VALID_DELIVERY_STAGES)
-    canonical_wid = canonicalize_worktree_ref(conn, worktree_id)
-    if not allow_duplicate:
-        existing = conn.execute(
+    manage_tx = commit and not conn.in_transaction
+    if manage_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        canonical_wid = canonicalize_worktree_ref(conn, worktree_id)
+        if not allow_duplicate:
+            existing = conn.execute(
+                """
+                SELECT id, msg_id, sent_at, delivery_stage
+                FROM steers
+                WHERE lower(worktree_id) = lower(?) AND issue_key = ? AND status = 'open'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (canonical_wid, issue_key),
+            ).fetchone()
+            if existing is not None:
+                raise LedgerError(
+                    (
+                        f"Open steer #{existing['id']} already exists for "
+                        f"({canonical_wid}, {issue_key}) [msg_id={existing['msg_id'] or 'none'}, "
+                        f"stage={existing['delivery_stage']}, sent_at={existing['sent_at']}]. "
+                        "Pass --allow-duplicate only on materially new evidence."
+                    ),
+                    exit_code=2,
+                )
+        cur = conn.execute(
             """
-            SELECT id, msg_id, sent_at, delivery_stage
-            FROM steers
-            WHERE lower(worktree_id) = lower(?) AND issue_key = ? AND status = 'open'
-            ORDER BY id DESC LIMIT 1
+            INSERT INTO steers (
+                worktree_id, issue_key, msg_id, sent_at, delivery_stage,
+                adopted_at, status, summary, revisit_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, 'open', ?, ?)
             """,
-            (canonical_wid, issue_key),
-        ).fetchone()
-        if existing is not None:
-            raise LedgerError(
-                (
-                    f"Open steer #{existing['id']} already exists for "
-                    f"({canonical_wid}, {issue_key}) [msg_id={existing['msg_id'] or 'none'}, "
-                    f"stage={existing['delivery_stage']}, sent_at={existing['sent_at']}]. "
-                    "Pass --allow-duplicate only on materially new evidence."
-                ),
-                exit_code=2,
-            )
-    cur = conn.execute(
-        """
-        INSERT INTO steers (
-            worktree_id, issue_key, msg_id, sent_at, delivery_stage,
-            adopted_at, status, summary, revisit_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, 'open', ?, ?)
-        """,
-        (
-            canonical_wid,
-            issue_key,
-            msg_id,
-            sent_at or utc_now(),
-            delivery_stage,
-            summary,
-            revisit_at,
-        ),
-    )
-    if commit:
-        conn.commit()
+            (
+                canonical_wid,
+                issue_key,
+                msg_id,
+                sent_at or utc_now(),
+                delivery_stage,
+                summary,
+                revisit_at,
+            ),
+        )
+        if manage_tx or commit:
+            conn.commit()
+    except Exception:
+        if manage_tx and conn.in_transaction:
+            conn.rollback()
+        raise
     row = conn.execute("SELECT * FROM steers WHERE id = ?", (cur.lastrowid,)).fetchone()
     assert row is not None
     return dict(row)
@@ -700,20 +732,39 @@ def record_sweep(
         elif status == "gap":
             gap_hosts += 1
 
+    charter = get_active_charter_row(conn)
+    charter_cfg: dict[str, Any] = {}
+    if charter is not None:
+        try:
+            parsed_cfg = json.loads(charter["charter_json"] or "{}")
+            if isinstance(parsed_cfg, dict):
+                charter_cfg = parsed_cfg
+        except json.JSONDecodeError:
+            charter_cfg = {}
+
+    # Default strict all-venue accounting (per assets/CHARTER.md): any coverage gap
+    # resets healthy_streak. Opt-in G5a/G5b split allows cadence relaxation across
+    # reachable hosts while tracking gaps separately.
+    accounting_mode = str(charter_cfg.get("accounting_mode", "strict")).lower()
+    g5a_g5b_enabled = accounting_mode in ("g5a_g5b", "g5a-g5b", "split") or bool(
+        charter_cfg.get("g5a_g5b") is True
+    )
+    req_raw = charter_cfg.get("required_healthy_sweeps", 2)
+    required_healthy = req_raw if isinstance(req_raw, int) and req_raw >= 1 else 2
+
     prev = conn.execute("SELECT healthy_streak FROM sweeps ORDER BY id DESC LIMIT 1").fetchone()
     prev_streak = int(prev["healthy_streak"]) if prev is not None else 0
-    healthy_streak = prev_streak + 1 if (read_hosts > 0 and waste_count == 0) else 0
+    if read_hosts > 0 and waste_count == 0 and (g5a_g5b_enabled or gap_hosts == 0):
+        healthy_streak = prev_streak + 1
+    else:
+        healthy_streak = 0
 
     effective_cadence = cadence
     if not effective_cadence:
-        charter = conn.execute(
-            "SELECT cadence_confidence, cadence_active, cadence_parked FROM charter "
-            "ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
         c_conf = charter["cadence_confidence"] if charter else "15m"
         c_act = charter["cadence_active"] if charter else "30m"
         c_park = charter["cadence_parked"] if charter else "2h"
-        if healthy_streak < 2:
+        if healthy_streak < required_healthy:
             effective_cadence = c_conf
         else:
             open_steers = conn.execute(
@@ -826,6 +877,10 @@ def set_charter(
                 owner_worktree_id,
             ),
         )
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('active_charter_owner', ?)",
+        (owner_worktree_id,),
+    )
     if commit:
         conn.commit()
     return get_charter(conn, owner_worktree_id)
@@ -839,7 +894,7 @@ def get_charter(
             "SELECT * FROM charter WHERE owner_worktree_id = ?", (owner_worktree_id,)
         ).fetchone()
     else:
-        row = conn.execute("SELECT * FROM charter ORDER BY updated_at DESC LIMIT 1").fetchone()
+        row = get_active_charter_row(conn)
     if row is None:
         raise LedgerError("No charter record stored in ledger", exit_code=1)
     data = dict(row)
