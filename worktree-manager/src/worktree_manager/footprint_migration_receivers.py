@@ -471,7 +471,7 @@ class ReceiverSteps:
     def _surviving_service(self, context: Context, app: str, *, outgoing: bool) -> list[int]:
         """Return PIDs of ``app`` still running on ``outgoing``/incoming after its stop."""
         incoming = not outgoing
-        deadline = time.monotonic() + min(context.drain_timeout, 2.0)
+        deadline = time.monotonic() + context.drain_timeout
         while True:
             found = processes.census(
                 context.census_roots(incoming=incoming), **context.census_options(incoming=incoming),
@@ -479,7 +479,7 @@ class ReceiverSteps:
             still = [process.pid for process in services.services(found.holders).get(app, ())]
             if not still or time.monotonic() >= deadline:
                 return still
-            time.sleep(min(context.drain_interval, 0.05))
+            time.sleep(context.drain_interval)
 
     def _options(
         self, app: str, holders: Mapping[str, Sequence[processes.ProcessInfo]],
@@ -507,6 +507,15 @@ class ReceiverSteps:
         if running:
             raise StepFailed([f"{app} did not retire: {', '.join(running)}"], {})
 
+    @staticmethod
+    def _log_tail(log: Path, offset: int) -> str:
+        try:
+            with log.open("rb") as handle:
+                handle.seek(offset)
+                return handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
     def _attempt_start(
         self, context: Context, apps: Sequence[str], *, side: str | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
@@ -515,26 +524,37 @@ class ReceiverSteps:
         failures: list[str] = []
         advice: list[str] = []
         order = [service.app for service in services.SERVICES]
+        log = states.migration_dir(context.home, context.migration_id) / "services.log"
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
             options = self.service_options.get(app, ())
             verb = (*options, *services.service(app).start)
+            offset = log.stat().st_size if log.is_file() else 0
             try:
                 code = self._verb(context, app, verb, side=side)
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
                 continue
             if code != 0:
-                # E11: agent-vault exits 3 when repository context is missing or runtime
-                # opt-in (enabled=true) is absent. When vault was not running before this
-                # migration (no --configuration-root captured) or is not opted in, treat
-                # exit 3 as non-fatal advice instead of failing the switch/keep.
-                if app == "agent-vault" and code == 3 and (not options or app not in self.stopped):
-                    advice.append(
-                        "agent-vault start skipped (exit 3: runtime not opted in or "
-                        "configuration root unavailable); start it manually if needed"
+                if app == "agent-vault":
+                    tail = self._log_tail(log, offset).lower()
+                    confirmed_inactive = code == 2 and "agent vault is inactive" in tail
+                    owed_missing_context = (
+                        code == 3 and app not in self.stopped and not options
                     )
-                    continue
+                    if confirmed_inactive or owed_missing_context:
+                        # Confirmed skipped attempt: remove from self.started so unswitch
+                        # does not later attempt to stop a vault that never started.
+                        self.started.pop()
+                        reason = (
+                            "exit 2: runtime not opted in"
+                            if confirmed_inactive
+                            else "exit 3: configuration root unavailable for owed vault"
+                        )
+                        advice.append(
+                            f"agent-vault start skipped ({reason}); start it manually if needed"
+                        )
+                        continue
                 failures.append(f"{app} start exited {code}")
                 continue
             done.append(app)
@@ -650,9 +670,11 @@ class ReceiverSteps:
             home, forward=context.direction == FORWARD, current=context.migration_id,
         )
         for app, opts in owed_opts.items():
-            if app not in self.service_options and opts:
+            if app not in self.owed or not opts:
+                continue
+            if app not in self.service_options:
                 self.service_options[app] = opts
-            if app not in context.restart_options and opts:
+            if app not in context.restart_options:
                 context.restart_options[app] = list(opts)
         context.restart = list(self.owed)
         starting = [*self.stopped, *self.owed]

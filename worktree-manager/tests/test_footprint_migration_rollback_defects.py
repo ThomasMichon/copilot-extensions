@@ -200,3 +200,141 @@ def test_e12_plan_refuses_incoming_bridge_daemon_before_rollback(home: Path) -> 
     ready = run(migration.plan, home, steps, enumerator=world.enumerate)
     assert ready["ready"] is True, ready
     assert "incomingReceivers" not in ready
+
+
+def test_side_environment_pins_home_for_vault_and_index(home: Path) -> None:
+    """side_environment pins AGENT_VAULT_HOME and AGENT_INDEX_HOME alongside _ROOT/_INSTALL_DIR."""
+    for app, prefix in (("agent-vault", "AGENT_VAULT"), ("agent-index", "AGENT_INDEX")):
+        expected = str(home / ".copilot-extensions" / "apps" / app)
+        env = services.side_environment(
+            services.scrubbed_environment({f"{prefix}_HOME": str(home / f".{app}")}),
+            home, app, "new", pin_root=True,
+        )
+        assert env[f"{prefix}_HOME"] == expected
+        assert env[f"{prefix}_ROOT"] == expected
+        assert env[f"{prefix}_INSTALL_DIR"] == expected
+
+
+def test_surviving_service_honors_configured_drain_timeout_for_delayed_shutdown(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delayed shutdown beyond 2s succeeds when within drain_timeout; permanent survivor fails."""
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    polls = {"count": 0}
+    clock = {"now": 100.0}
+
+    def fake_monotonic() -> float:
+        return clock["now"]
+
+    def fake_sleep(seconds: float) -> None:
+        clock["now"] += seconds
+        polls["count"] += 1
+        # Simulate a legitimate 3-second shutdown (past the old 2.0s cap).
+        if clock["now"] >= 103.0:
+            world.running.clear()
+
+    monkeypatch.setattr(receivers.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(receivers.time, "sleep", fake_sleep)
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+    steps.runner = lambda _argv, _env, _timeout, _log: 0
+    ctx = migration.Context(
+        home=home, direction=migration.FORWARD, state=states.build_map(home),
+        migration_id="m-delay", enumerator=world.enumerate,
+        drain_timeout=10.0, drain_interval=1.0,
+    )
+    assert steps._surviving_service(ctx, "agent-dispatch", outgoing=True) == []
+    assert clock["now"] >= 103.0
+
+
+def test_vault_start_preserves_stopped_failure_distinguishes_inactive_from_parser_and_untracks_skip(
+    home: Path,
+) -> None:
+    """E11 edge cases: stopped vault exit 3 fails; exit 2 parser error fails; exit 2 inactive skips & untracks."""
+    dispatch_profile(home)
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    footprints = FakeFootprints(home, DISPATCH)
+
+    # 1. Previously running native-default-owner vault (empty options) failing exit 3 must NOT be skipped.
+    world1 = World(home)
+    world1.start("agent-vault", "legacy")
+    world1.failures[("agent-vault", "start")] = 3
+    steps1 = world1.steps(footprints)
+    ctx1 = migration.Context(
+        home=home, direction=migration.FORWARD, state=states.build_map(home),
+        migration_id="m-stopped-exit3", enumerator=world1.enumerate,
+    )
+    steps1.stopped = ["agent-vault"]
+    done1, failures1, advice1 = steps1._attempt_start(ctx1, ["agent-vault"], side="new")
+    assert done1 == [] and advice1 == []
+    assert any("exited 3" in f for f in failures1)
+    assert "agent-vault" in steps1.started
+
+    # 2. Exit 2 WITHOUT inactive message (e.g., argparse error) must NOT be treated as opt-out.
+    steps2 = world1.steps(footprints)
+    steps2.runner = lambda _a, _e, _t, log: (
+        log.parent.mkdir(parents=True, exist_ok=True)
+        or log.write_text("usage: agent-vault: error: unrecognized arguments\n", encoding="utf-8")
+        and 2
+    )
+    ctx2 = migration.Context(
+        home=home, direction=migration.FORWARD, state=states.build_map(home),
+        migration_id="m-parser-exit2", enumerator=world1.enumerate,
+    )
+    done2, failures2, advice2 = steps2._attempt_start(ctx2, ["agent-vault"], side="new")
+    assert done2 == [] and advice2 == []
+    assert any("exited 2" in f for f in failures2)
+
+    # 3. Exit 2 WITH confirmed inactive message skips as advice AND removes agent-vault from self.started.
+    steps3 = world1.steps(footprints)
+
+    def inactive_runner(_a: Any, _e: Any, _t: float, log: Path) -> int:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write("Agent Vault is inactive; runtime activation requires enabled=true.\n")
+        return 2
+
+    steps3.runner = inactive_runner
+    ctx3 = migration.Context(
+        home=home, direction=migration.FORWARD, state=states.build_map(home),
+        migration_id="m-inactive-exit2", enumerator=world1.enumerate,
+    )
+    done3, failures3, advice3 = steps3._attempt_start(ctx3, ["agent-vault"], side="new")
+    assert done3 == [] and failures3 == []
+    assert any("exit 2" in note for note in advice3)
+    assert "agent-vault" not in steps3.started
+
+
+def test_historical_owed_options_do_not_override_live_native_default_owner_vault(home: Path) -> None:
+    """Historical restartOptions only apply to owed apps, never to a vault quiesce just stopped."""
+    dispatch_profile(home)
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    write(home / ".copilot-extensions" / "install-footprint", "new\n")
+    applied_id = "20261210T040000Z-dddd4444"
+    services.snapshot(home, ["worktree-manager", "agent-dispatch", "agent-vault"],
+                      states.migration_dir(home, applied_id) / "launchers")
+    states.write_journal(home, {
+        "schema": states.JOURNAL_SCHEMA,
+        "version": 1,
+        "migrationId": applied_id,
+        "sequence": 1,
+        "direction": migration.FORWARD,
+        "state": "switched",
+        "createdAt": "2026-12-10T04:00:00Z",
+        "home": str(home),
+        "entries": [],
+        "restart": ["agent-vault"],
+        "restartOptions": {"agent-vault": ["--configuration-root", str(home / "old-repo")]},
+    })
+    # A live native-default-owner vault (no --configuration-root in cmdline) is currently running.
+    world = World(home)
+    world.start("agent-vault", "new")
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+    rolled = run(migration.rollback, home, steps, enumerator=world.enumerate)
+    assert rolled["outcome"] == "rolled-back", rolled
+    # The restarted vault must NOT have inherited the stale --configuration-root from the old journal.
+    assert not any(app == "agent-vault" and opts for app, opts in world.options), world.options
+

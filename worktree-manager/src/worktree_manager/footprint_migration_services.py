@@ -450,6 +450,7 @@ def side_environment(
     prefix = app.upper().replace("-", "_")
     child[f"{prefix}_INSTALL_DIR"] = root
     child[f"{prefix}_ROOT"] = root
+    child[f"{prefix}_HOME"] = root
     return child
 
 

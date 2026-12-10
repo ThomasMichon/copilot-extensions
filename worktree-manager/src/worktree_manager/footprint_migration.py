@@ -126,7 +126,7 @@ class Context:
             "writers": services.state_writers(roots),
             "hosted": services.hosted_session,
             "waiting": self.fence_waiters,
-            "leased": self.writer_leases,
+            "leased": None if incoming else self.writer_leases,
         }
 
     def writer_leases(self) -> set[tuple[int, str]]:

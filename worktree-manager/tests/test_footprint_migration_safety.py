@@ -483,6 +483,8 @@ def test_a_leased_writer_under_a_shared_interpreter_is_a_holder(home: Path) -> N
     assert [(entry["reason"], entry["pid"]) for entry in result["processes"]["excluded"]] == [
         ("fence-waiting", 4404),
     ]
+    # Unscoped profile-wide writer leases must never trip the incoming-only refusal.
+    assert not any(r["reason"] == "incoming-writers-running" for r in result["refusals"])
     # A plan only reads.
     assert sorted(os.listdir(leases)) == names
 
