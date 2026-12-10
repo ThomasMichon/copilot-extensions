@@ -77,7 +77,8 @@ The native credential owner
 requires an explicitly configured repository, owner-map or default account,
 reads its named GitHub CLI store entry without ambient token/host overrides,
 and verifies `/user` before executing the requested operation. An unmapped
-target, missing credential or different identity refuses that operation.
+target, ambiguous conflicting account configuration, missing credential or
+different identity refuses that operation.
 The wrapper never switches the global account. The old form without the flag
 retains its existing defaults and is not retired by this change.
 

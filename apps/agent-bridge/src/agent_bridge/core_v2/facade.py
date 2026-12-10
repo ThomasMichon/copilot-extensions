@@ -1,0 +1,985 @@
+"""``SessionManager`` seam facade routing new sessions onto ``core_v2``.
+
+``CoreV2SessionFacade`` sits behind the existing ~22-method ``SessionManager``
+interface without introducing new app names, slots, CLI commands, or HTTP
+routes. It preserves full compatibility with existing v1 and process-owned
+sessions across both default-on flips and rollbacks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import logging
+import os
+import uuid
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from agent_bridge.events import EventLog
+from agent_bridge.session_host import far_side_v2
+from agent_bridge.transport import SpawnTarget
+
+from .acp_driver import AcpDriverConfig
+from .actor import SessionActor, SessionSnapshot, SessionState
+from .engine import SessionEngine
+from .facade_ops import _FacadeOpsMixin
+from .facade_prompts import _FacadePromptsMixin, _TurnHandle
+from .session_view import (
+    CoreV2SessionRecord,
+    CoreV2SessionView,
+    SessionRegistryStore,
+    build_session_view,
+    canonical_payload_hash,
+    serialize_spawn_target,
+)
+from .transport_builder import supports_core_v2_target
+from .transports import VenueTransport
+
+log = logging.getLogger("agent-bridge.core-v2.facade")
+
+CORE_V2_ENV = "AGENT_BRIDGE_CORE_V2"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+TransportFactory = Callable[[str, Mapping[str, Any]], VenueTransport]
+
+
+def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether ``AGENT_BRIDGE_CORE_V2`` opts into ``core_v2`` for new launches."""
+    env = os.environ if environ is None else environ
+    raw = env.get(CORE_V2_ENV, "")
+    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY
+
+
+class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
+    """Adapter exposing the ``SessionManager`` seam over ``SessionEngine`` + legacy fallback."""
+
+    def __init__(
+        self,
+        *,
+        legacy_manager: Any,
+        engine: SessionEngine,
+        registry: SessionRegistryStore,
+        transport_factory: TransportFactory,
+        enabled: bool = False,
+    ) -> None:
+        self._legacy = legacy_manager
+        self._engine = engine
+        self._registry = registry
+        self._transport_factory = transport_factory
+        self._enabled = bool(enabled)
+        self._transports: dict[str, VenueTransport] = {}
+        self._event_logs: dict[str, EventLog] = {}
+        self._permission_callbacks: dict[str, Any] = {}
+        self._progress: dict[str, dict[str, Any]] = {}
+        self._usage_cache: dict[str, dict[str, Any]] = {}
+        self._last_output_at: dict[str, float] = {}
+        self._pending_meta_patches: dict[str, dict[str, Any]] = {}
+        self._meta_flush_task: asyncio.Task[None] | None = None
+        self._replay_capture: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._crossed_thresholds: dict[str, set[str]] = {}
+        self._adopted_hosts: set[str] = set()
+        self._handoffs_in_progress: set[str] = set()
+        self._reserved_ws_keys: dict[tuple[str, ...], str] = {}
+        self._turn_locks: dict[str, asyncio.Lock] = {}
+        self._turn_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._turn_handles: dict[str, _TurnHandle] = {}
+        self._turn_generations: dict[str, int] = {}
+        self._drain_tasks: set[asyncio.Task[None]] = set()
+        self._active_v2_starts = 0
+        self._active_v2_admissions = 0
+        self._register_lock = asyncio.Lock()
+        self._closed = False
+        self._hook_legacy_drain_gate()
+
+    def _hook_legacy_drain_gate(self) -> None:
+        """Wake queued v2 prompts whenever the shared drain gate closes (including watchdog)."""
+        orig = getattr(self._legacy, "_change_drain_gate", None)
+        if not callable(orig):
+            return
+
+        def _wrapped(value: bool, *, reason: str | None = None, source: str | None = None) -> None:
+            orig(value, reason=reason, source=source)
+            if not value:
+                self._wake_queued_sessions()
+
+        try:
+            self._legacy._change_drain_gate = _wrapped
+        except Exception:
+            log.debug("Could not hook legacy _change_drain_gate", exc_info=True)
+
+    @property
+    def core_v2_enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def engine(self) -> SessionEngine:
+        return self._engine
+
+    @property
+    def legacy_manager(self) -> Any:
+        return self._legacy
+
+    def _is_draining(self) -> bool:
+        return bool(getattr(self._legacy, "is_draining", False))
+
+    def _resolve_v2_record(self, ref: str, *, exact: bool = False) -> CoreV2SessionRecord | None:
+        """Resolve a bridge session ID or (when ``exact=False``) native ACP session ID."""
+        record = self._registry.get(ref)
+        if record is not None or exact:
+            return record
+        return self._registry.get_by_acp_session_id(ref)
+
+    def _is_core_v2_session(self, session_id: str) -> bool:
+        if self._engine.get_actor(session_id) is not None:
+            return True
+        return self._resolve_v2_record(session_id) is not None
+
+    def _legacy_db(self) -> Any:
+        db = getattr(self._legacy, "_db", None)
+        if db is None:
+            db = getattr(self._legacy, "db", None)
+        if (
+            db is not None
+            and callable(getattr(db, "get_events", None))
+            and callable(getattr(db, "flush", None))
+            and callable(getattr(db, "append_event", None))
+        ):
+            return db
+        return None
+
+    def _ensure_db_session_row(self, db: Any, record: CoreV2SessionRecord | None, session_id: str) -> None:
+        get_sess = getattr(db, "get_session", None)
+        create_sess = getattr(db, "create_session", None)
+        if not (callable(get_sess) and callable(create_sess)):
+            return
+        if get_sess(session_id) is not None:
+            return
+        if record is None:
+            return
+        from .session_view import STATE_TO_STATUS, deserialize_spawn_target
+
+        meta = record.metadata
+        target = deserialize_spawn_target(meta.get("target"), record.cwd)
+        # Mark core_v2 ownership on the history-parent row so legacy rehydration
+        # and GC never mutate or prune v2-owned transcripts while EventLog stays durable.
+        venue = dict(target.venue) if isinstance(target.venue, dict) else {}
+        venue["_core_v2_owned"] = True
+        target.venue = venue
+        raw_name = meta.get("name")
+        name = str(raw_name) if isinstance(raw_name, str) and raw_name else session_id
+        raw_agent = meta.get("agent_name")
+        agent_name = str(raw_agent) if isinstance(raw_agent, str) and raw_agent else None
+        raw_caller = meta.get("caller_id")
+        caller_id = str(raw_caller) if isinstance(raw_caller, str) and raw_caller else None
+        raw_csid = meta.get("caller_session_id")
+        caller_session_id = str(raw_csid) if isinstance(raw_csid, str) and raw_csid else None
+        with contextlib.suppress(Exception):
+            create_sess(
+                session_id,
+                name,
+                agent_name,
+                record.cwd,
+                target.type,
+                STATE_TO_STATUS[record.state].value,
+                record.created_at,
+                target_json=target.to_json(),
+                caller_id=caller_id,
+                caller_session_id=caller_session_id,
+                acp_session_id=record.acp_session_id,
+                background_recovery_enabled=record.background_recovery_enabled,
+            )
+
+    def _event_log_for(self, session_id: str) -> EventLog:
+        existing = self._event_logs.get(session_id)
+        if existing is not None:
+            return existing
+        record = self._registry.get(session_id)
+        db = self._legacy_db()
+        if db is not None:
+            self._ensure_db_session_row(db, record, session_id)
+            worktree_id: str | None = None
+            acp_sid: str | None = None
+            if record is not None:
+                acp_sid = record.acp_session_id
+                raw_target = record.metadata.get("target")
+                if isinstance(raw_target, Mapping):
+                    wt = raw_target.get("worktree_id")
+                    if isinstance(wt, str) and wt:
+                        worktree_id = wt
+            ev_log = EventLog.from_db(
+                db,
+                session_id,
+                acp_session_id=acp_sid,
+                worktree_id=worktree_id,
+            )
+        else:
+            ev_log = EventLog()
+        self._event_logs[session_id] = ev_log
+        return ev_log
+
+    def _turn_lock_for(self, session_id: str) -> asyncio.Lock:
+        lock = self._turn_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._turn_locks[session_id] = lock
+        return lock
+
+    def _has_active_turn_task(self, session_id: str) -> bool:
+        task = self._turn_tasks.get(session_id)
+        return task is not None and not task.done()
+
+    def _acp_driver_config_for(
+        self,
+        session_id: str,
+        *,
+        initial_last_acked: int | None = None,
+        default_adopt: bool = False,
+    ) -> AcpDriverConfig:
+        record = self._registry.get(session_id)
+        cwd = record.cwd if record is not None else os.getcwd()
+        acp_sid = record.acp_session_id if record is not None else None
+        last_acked = (
+            initial_last_acked
+            if initial_last_acked is not None
+            else (record.last_acked if record is not None else 0)
+        )
+        meta = record.metadata if record is not None else {}
+        mcp_servers: tuple[dict[str, Any], ...] | None = None
+        if "mcp_servers" in meta and isinstance(meta["mcp_servers"], list):
+            mcp_servers = tuple(
+                dict(item) for item in meta["mcp_servers"] if isinstance(item, Mapping)
+            )
+        perm_cb = self._permission_callbacks.get(session_id)
+        requires_manual = bool(meta.get("requires_manual_permission", False))
+        # Preserve external authorization posture across restarts: never silently
+        # flip a session created with an external permission callback to auto-approve.
+        auto_approve = True if (perm_cb is not None or not requires_manual) else False
+        raw_model = meta.get("model")
+        model_override = str(raw_model) if isinstance(raw_model, str) and raw_model else None
+        raw_effort = meta.get("effort")
+        effort_override = str(raw_effort) if isinstance(raw_effort, str) and raw_effort else None
+        def _on_acp_event(event_type: str, data: dict[str, Any]) -> None:
+            self._reduce_acp_event(session_id, event_type, data)
+
+        def _on_acp_session_id(created_id: str) -> None:
+            self._registry.update_acp_session_id(session_id, created_id)
+
+        return AcpDriverConfig(
+            cwd=cwd,
+            acp_session_id=acp_sid,
+            mcp_servers=mcp_servers,
+            on_acp_event=_on_acp_event,
+            on_acp_session_id=_on_acp_session_id,
+            permission_callback=perm_cb,
+            auto_approve=auto_approve,
+            model_override=model_override,
+            effort_override=effort_override,
+            initial_last_acked=last_acked,
+            default_adopt=bool(default_adopt and acp_sid),
+        )
+
+    def _view_from_record(
+        self,
+        record: CoreV2SessionRecord,
+        *,
+        snapshot: SessionSnapshot | None = None,
+    ) -> CoreV2SessionView:
+        actor = self._engine.get_actor(record.session_id)
+        snap = snapshot if snapshot is not None else (actor.snapshot() if actor is not None else None)
+        driver = actor.driver if actor is not None else None
+        client = getattr(driver, "acp_client", None) if driver is not None else None
+        pid: int | None = None
+        if driver is not None:
+            connected = getattr(driver, "_connected", None)
+            hello = getattr(getattr(connected, "attachment", None), "hello", None)
+            raw_pid = getattr(hello, "child_pid", None)
+            if isinstance(raw_pid, int) and raw_pid > 0:
+                pid = raw_pid
+        view = build_session_view(
+            record,
+            snapshot=snap,
+            event_log=self._event_log_for(record.session_id),
+            client=client,
+            pid=pid,
+            pending_queue_count=self._registry.count_pending_prompts(record.session_id),
+            prompt_task=self._turn_tasks.get(record.session_id),
+            progress=self._progress.get(record.session_id),
+        )
+        cached_usage = self._usage_cache.get(record.session_id)
+        if cached_usage is not None:
+            if cached_usage.get("context_size") is not None:
+                view.context_size = cached_usage["context_size"]
+            if cached_usage.get("context_used") is not None:
+                view.context_used = cached_usage["context_used"]
+            if cached_usage.get("usage_model"):
+                view.usage_model = cached_usage["usage_model"]
+            if cached_usage.get("last_usage_at") is not None:
+                view.last_usage_at = cached_usage["last_usage_at"]
+        if record.session_id in self._last_output_at:
+            view.last_output_at = self._last_output_at[record.session_id]
+        return view
+
+    def _on_actor_reconnected(self, session_id: str) -> None:
+        self._adopted_hosts.add(session_id)
+        actor = self._engine.get_actor(session_id)
+        if actor is not None:
+            self._sync_record(actor.snapshot())
+        self._schedule_pending_drain(session_id)
+
+    async def _ensure_actor_for_record(self, record: CoreV2SessionRecord) -> SessionActor:
+        async with self._register_lock:
+            existing = self._engine.get_actor(record.session_id)
+            if existing is not None:
+                return existing
+            transport = self._transports.get(record.session_id)
+            if transport is None:
+                transport = self._transport_factory(record.session_id, dict(record.metadata))
+                register_secret = getattr(transport, "register_secret", None)
+                if callable(register_secret) and record.launch_id is not None:
+                    register_secret(record.session_id, record.launch_id, record.secret_hex)
+                self._transports[record.session_id] = transport
+            initial_state = (
+                SessionState.DISCONNECTED
+                if (
+                    record.state in (SessionState.IDLE, SessionState.RUNNING, SessionState.DISCONNECTED)
+                    or (record.state is SessionState.STOPPED and record.background_recovery_enabled)
+                )
+                else SessionState.STOPPED
+            )
+            return self._engine.register_session(
+                session_id=record.session_id,
+                transport=transport,
+                secret_hex=record.secret_hex,
+                launch_id=record.launch_id,
+                last_acked=record.last_acked,
+                initial_state=initial_state,
+                on_reconnected=self._on_actor_reconnected,
+            )
+
+    def _require_record(self, session_id: str) -> CoreV2SessionRecord:
+        record = self._registry.get(session_id)
+        if record is None:
+            raise KeyError(f"Session {session_id} not found")
+        return record
+
+    def _sync_record(
+        self,
+        snap: SessionSnapshot,
+        *,
+        acp_session_id: str | None = None,
+        background_recovery_enabled: bool | None = None,
+    ) -> None:
+        self._registry.update_runtime(
+            snap.session_id,
+            state=snap.state,
+            launch_id=snap.launch_id,
+            last_acked=snap.last_acked,
+            acp_session_id=acp_session_id,
+            background_recovery_enabled=background_recovery_enabled,
+        )
+
+    async def _connect_driver_if_supported(
+        self,
+        actor: SessionActor,
+        *,
+        adopt: bool,
+    ) -> str | None:
+        driver = actor.driver
+        connect = getattr(driver, "connect", None) if driver is not None else None
+        if not callable(connect):
+            return None
+        params = inspect.signature(connect).parameters
+        if "adopt" in params:
+            acp_sid = await connect(adopt=adopt)
+        else:
+            acp_sid = await connect()
+        if isinstance(acp_sid, str) and acp_sid:
+            self._registry.update_acp_session_id(actor.session_id, acp_sid)
+            return acp_sid
+        return None
+
+    async def start_session(
+        self,
+        target: SpawnTarget | None = None,
+        agent_name: str | None = None,
+        caller_id: str | None = None,
+        caller_session_id: str | None = None,
+        permission_callback: Any | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        copilot_args: list[str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        caller_owner_ref: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        *,
+        session_id: str | None = None,
+        cwd: str | None = None,
+        dedup_key: str | None = None,
+        creation_key: str | None = None,
+        use_core_v2: bool | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Start a new session via ``core_v2`` when enabled and supported, else legacy."""
+        route_v2 = self._enabled if use_core_v2 is None else bool(use_core_v2)
+        supported = supports_core_v2_target(target, extra_kwargs=kwargs)
+        if route_v2 and not supported:
+            if use_core_v2 is True:
+                raise ValueError("Requested target or creation options are not supported by core_v2")
+            route_v2 = False
+
+        if not route_v2:
+            from agent_bridge.session_manager import SessionConflictError, _workspace_key
+            from agent_bridge.session_status import SessionStatus
+
+            replace_session_id = kwargs.get("replace_session_id")
+            ws_key_leg = (
+                _workspace_key(agent_name, target, caller_id) if target is not None else None
+            )
+            reserved_leg_token: str | None = None
+            if ws_key_leg is not None:
+                conflict = self._find_active_ws_conflict(ws_key_leg, include_legacy=False)
+                if conflict is not None:
+                    ex_sid, ex_status, ex_acp, in_flight = conflict
+                    if (
+                        not in_flight
+                        and ex_status == SessionStatus.STOPPED
+                        and not ex_acp
+                        and ex_sid != replace_session_id
+                    ):
+                        await self.end_session(ex_sid, force=True)
+                        conflict = self._find_active_ws_conflict(ws_key_leg, include_legacy=False)
+                if conflict is not None and conflict[0] != replace_session_id:
+                    raise SessionConflictError(
+                        agent_name=agent_name or "",
+                        existing_session_id=conflict[0],
+                    )
+                reserved_leg_token = session_id or f"legacy-{uuid.uuid4().hex[:12]}"
+                self._reserved_ws_keys[ws_key_leg] = reserved_leg_token
+            try:
+                legacy_kwargs: dict[str, Any] = dict(kwargs)
+                if agent_name is not None:
+                    legacy_kwargs["agent_name"] = agent_name
+                if caller_id is not None:
+                    legacy_kwargs["caller_id"] = caller_id
+                if caller_session_id is not None:
+                    legacy_kwargs["caller_session_id"] = caller_session_id
+                if permission_callback is not None:
+                    legacy_kwargs["permission_callback"] = permission_callback
+                if mcp_servers is not None:
+                    legacy_kwargs["mcp_servers"] = mcp_servers
+                if copilot_args is not None:
+                    legacy_kwargs["copilot_args"] = copilot_args
+                if env_overrides is not None:
+                    legacy_kwargs["env_overrides"] = env_overrides
+                if caller_owner_ref is not None:
+                    legacy_kwargs["caller_owner_ref"] = caller_owner_ref
+                if model is not None:
+                    legacy_kwargs["model"] = model
+                if effort is not None:
+                    legacy_kwargs["effort"] = effort
+                if session_id is not None:
+                    legacy_kwargs["session_id"] = session_id
+                if cwd is not None:
+                    legacy_kwargs["cwd"] = cwd
+                if target is not None:
+                    return await self._legacy.start_session(target, **legacy_kwargs)
+                return await self._legacy.start_session(**legacy_kwargs)
+            finally:
+                if (
+                    ws_key_leg is not None
+                    and reserved_leg_token is not None
+                    and self._reserved_ws_keys.get(ws_key_leg) == reserved_leg_token
+                ):
+                    self._reserved_ws_keys.pop(ws_key_leg, None)
+
+        if self._is_draining():
+            from agent_bridge.session_manager import DaemonDrainingError
+
+            raise DaemonDrainingError("session")
+
+        self._active_v2_starts += 1
+        reserved_ws_key: tuple[str, ...] | None = None
+        reserved_sid: str | None = None
+        try:
+            from agent_bridge.session_manager import SessionConflictError, _workspace_key
+            from agent_bridge.session_status import SessionStatus
+
+            replace_session_id = kwargs.get("replace_session_id")
+            effective_key = dedup_key if dedup_key is not None else creation_key
+            effective_cwd = (
+                target.cwd if target is not None and target.cwd else (cwd or os.getcwd())
+            )
+            effective_target = (
+                target if target is not None else SpawnTarget(type="local", cwd=effective_cwd)
+            )
+            serialized_target = serialize_spawn_target(effective_target)
+
+            meta: dict[str, Any] = dict(metadata or {})
+            meta["target"] = serialized_target
+            meta["cwd"] = effective_cwd
+            if agent_name is not None:
+                meta["agent_name"] = agent_name
+            if caller_id is not None:
+                meta["caller_id"] = caller_id
+            if caller_session_id is not None:
+                meta["caller_session_id"] = caller_session_id
+            if caller_owner_ref is not None:
+                meta["caller_owner_ref"] = caller_owner_ref
+            if model is not None:
+                meta["model"] = model
+            if effort is not None:
+                meta["effort"] = effort
+            if permission_callback is not None:
+                meta["requires_manual_permission"] = True
+            if mcp_servers is not None:
+                # Preserve explicit empty list [] as an intentional override.
+                meta["mcp_servers"] = [dict(item) for item in mcp_servers]
+            elif effective_target.mcp_servers:
+                meta["mcp_servers"] = [dict(item) for item in effective_target.mcp_servers]
+            if copilot_args is not None:
+                meta["copilot_args"] = list(copilot_args)
+            if env_overrides is not None:
+                meta["env_overrides"] = dict(env_overrides)
+            for key, value in kwargs.items():
+                if key == "replace_session_id":
+                    continue
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    meta.setdefault(key, value)
+
+            if session_id is not None:
+                sid = session_id
+            elif effective_key is not None:
+                create_payload = {
+                    "target": serialized_target,
+                    "agent_name": agent_name,
+                    "caller_id": caller_id,
+                    "caller_session_id": caller_session_id,
+                    "caller_owner_ref": caller_owner_ref,
+                    "model": model,
+                    "effort": effort,
+                    "mcp_servers": meta.get("mcp_servers"),
+                    "copilot_args": meta.get("copilot_args"),
+                    "env_overrides": meta.get("env_overrides"),
+                }
+                sid = self._registry.resolve_create_key(
+                    effective_key,
+                    canonical_payload_hash(create_payload),
+                    f"v2-{uuid.uuid4().hex[:12]}",
+                )
+            else:
+                sid = f"v2-{uuid.uuid4().hex[:12]}"
+
+            meta.setdefault("name", sid)
+            ws_key = _workspace_key(agent_name, effective_target, caller_id)
+            record = self._registry.get(sid)
+            if record is None and ws_key is not None:
+                conflict = self._find_active_ws_conflict(ws_key, include_legacy=True)
+                if conflict is not None:
+                    ex_sid, ex_status, ex_acp, in_flight = conflict
+                    if (
+                        not in_flight
+                        and ex_sid != sid
+                        and ex_sid != replace_session_id
+                        and ex_status == SessionStatus.STOPPED
+                        and not ex_acp
+                    ):
+                        await self.end_session(ex_sid, force=True)
+                        conflict = self._find_active_ws_conflict(ws_key, include_legacy=True)
+                if conflict is not None and conflict[0] != sid and conflict[0] != replace_session_id:
+                    raise SessionConflictError(
+                        agent_name=agent_name or "",
+                        existing_session_id=conflict[0],
+                    )
+                self._reserved_ws_keys[ws_key] = sid
+                reserved_ws_key = ws_key
+                reserved_sid = sid
+
+            await self._check_hosting_policy(effective_target, operation="launch")
+            if permission_callback is not None:
+                self._permission_callbacks[sid] = permission_callback
+
+            record = self._registry.get(sid)
+            if record is None:
+                if self._registry.is_ended(sid):
+                    raise ValueError(f"Session {sid!r} has already ended")
+                if self._legacy.get_session(sid) is not None:
+                    raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
+                transport = self._transport_factory(sid, meta)
+                self._transports[sid] = transport
+                record = self._registry.upsert(
+                    session_id=sid,
+                    venue_id=transport.venue_id,
+                    secret_hex=far_side_v2.new_launch_secret(),
+                    cwd=effective_cwd,
+                    state=SessionState.DISCONNECTED,
+                    metadata=meta,
+                    background_recovery_enabled=True,
+                )
+
+            actor = await self._ensure_actor_for_record(record)
+            await actor.ensure(dedup_key=effective_key)
+            acp_sid = await self._connect_driver_if_supported(actor, adopt=False)
+            self._sync_record(
+                actor.snapshot(),
+                acp_session_id=acp_sid,
+                background_recovery_enabled=True,
+            )
+            return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
+        finally:
+            if (
+                reserved_ws_key is not None
+                and reserved_sid is not None
+                and self._reserved_ws_keys.get(reserved_ws_key) == reserved_sid
+            ):
+                self._reserved_ws_keys.pop(reserved_ws_key, None)
+            self._active_v2_starts -= 1
+
+    def get_session(self, session_id: str, *, exact: bool = False) -> Any:
+        record = self._resolve_v2_record(session_id, exact=exact)
+        if record is not None:
+            return self._view_from_record(record)
+        legacy_get = self._legacy.get_session
+        if exact:
+            params = inspect.signature(legacy_get).parameters
+            if "exact" in params:
+                return legacy_get(session_id, exact=True)
+        return legacy_get(session_id)
+
+    def list_sessions(self) -> list[Any]:
+        v2_records = self._registry.list_all()
+        v2_views = [self._view_from_record(rec) for rec in v2_records]
+        v2_ids = {view.session_id for view in v2_views}
+        legacy_sessions = [
+            sess
+            for sess in self._legacy.list_sessions()
+            if getattr(sess, "session_id", None) not in v2_ids
+        ]
+        return [*v2_views, *legacy_sessions]
+
+    async def interrupt_turn(self, session_id: str) -> Any:
+        record = self._resolve_v2_record(session_id)
+        if record is None:
+            return await self._legacy.interrupt_turn(session_id)
+        sid = record.session_id
+        # Fence admitted-but-unsent facade turn tasks AND queued actor turns immediately
+        # BEFORE acquiring the turn lock so an interrupt in any pre-send window drops them.
+        self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
+        handle = self._turn_handles.get(sid)
+        if handle is not None:
+            handle.interrupted = True
+            if not handle.dispatched:
+                self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+        async with self._turn_lock_for(sid):
+            cleared = self._registry.clear_pending_prompts(sid)
+            if cleared > 0:
+                self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
+            actor = await self._ensure_actor_for_record(record)
+            driver = actor.driver
+            client = getattr(driver, "acp_client", None) if driver is not None else None
+            force_adopted = sid in self._adopted_hosts or bool(
+                getattr(client, "adopted_hosted_turn", False)
+            )
+            await actor.interrupt(force=force_adopted)
+            snap = actor.snapshot()
+            self._sync_record(snap)
+            return self._view_from_record(self._require_record(sid), snapshot=snap)
+
+    async def resume_session(
+        self,
+        session_id: str,
+        permission_callback: Any | None = None,
+        *,
+        drain: bool = True,
+        allow_recreate: bool = False,
+        owner_native_resume: bool = False,
+        acquisition_launch: Any | None = None,
+        recovery_operation: Any | None = None,
+        worktree_writer: Any | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Resume a stopped or disconnected ``core_v2`` session, or delegate legacy IDs."""
+        record = self._resolve_v2_record(session_id)
+        if record is None:
+            legacy_kwargs: dict[str, Any] = {
+                "drain": drain,
+                "allow_recreate": allow_recreate,
+                "owner_native_resume": owner_native_resume,
+                "acquisition_launch": acquisition_launch,
+                "recovery_operation": recovery_operation,
+                **kwargs,
+            }
+            if worktree_writer is not None:
+                legacy_kwargs["worktree_writer"] = worktree_writer
+            return await self._legacy.resume_session(
+                session_id,
+                permission_callback,
+                **legacy_kwargs,
+            )
+        sid = record.session_id
+        if worktree_writer is not None:
+            raise ValueError("worktree_writer is not supported for core_v2 resume")
+        if self._is_draining():
+            from agent_bridge.session_manager import DaemonDrainingError
+
+            raise DaemonDrainingError("session")
+
+        self._active_v2_starts += 1
+        try:
+            await self._check_hosting_policy(record, operation="resume")
+            if permission_callback is not None:
+                self._permission_callbacks[sid] = permission_callback
+                self._registry.merge_metadata(sid, {"requires_manual_permission": True})
+            actor = await self._ensure_actor_for_record(record)
+            was_connected = actor.driver is not None
+            await actor.ensure()
+            newly_reattached = (not was_connected) and actor.reattached_host
+            driver = actor.driver
+            if permission_callback is not None and driver is not None:
+                rebind = getattr(driver, "set_permission_callback", None)
+                if callable(rebind):
+                    rebind(permission_callback)
+                else:
+                    client = getattr(driver, "acp_client", None)
+                    if client is not None:
+                        client._on_permission = permission_callback
+            if newly_reattached:
+                self._adopted_hosts.add(sid)
+            acp_sid = await self._connect_driver_if_supported(
+                actor,
+                adopt=bool(record.acp_session_id and newly_reattached),
+            )
+            if newly_reattached and driver is not None:
+                client = getattr(driver, "acp_client", None)
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        client.adopted_hosted_turn = True
+            self._sync_record(
+                actor.snapshot(),
+                acp_session_id=acp_sid,
+                background_recovery_enabled=True,
+            )
+            if drain:
+                self._schedule_pending_drain(sid)
+            return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
+        finally:
+            self._active_v2_starts -= 1
+
+    async def stop_session(
+        self,
+        session_id: str,
+        *,
+        force: bool = False,
+        reap_host: bool = False,
+        cancel_turn: bool = True,
+        allow_background_recovery: bool | None = None,
+        _automatic_reap: bool = False,
+        expected_native_session_id: str | None = None,
+        _pending_retry: bool = False,
+        dedup_key: str | None = None,
+    ) -> Any:
+        record = self._resolve_v2_record(session_id)
+        if record is None:
+            return await self._legacy.stop_session(
+                session_id,
+                force=force,
+                reap_host=reap_host,
+                cancel_turn=cancel_turn,
+                allow_background_recovery=allow_background_recovery,
+                _automatic_reap=_automatic_reap,
+                expected_native_session_id=expected_native_session_id,
+                _pending_retry=_pending_retry,
+            )
+        sid = record.session_id
+
+        if expected_native_session_id is not None:
+            if (
+                not expected_native_session_id
+                or record.acp_session_id != expected_native_session_id
+            ):
+                raise ValueError(
+                    "expected_native_mismatch: retained native conversation changed"
+                )
+            if (
+                force
+                or reap_host
+                or not cancel_turn
+                or allow_background_recovery
+                or _automatic_reap
+            ):
+                raise ValueError("native_stop_options_unsupported")
+            raise ValueError("native_stop_detach_unavailable")
+
+        actor = await self._ensure_actor_for_record(record)
+        if not force:
+            bg_tasks = self._active_background_tasks(actor)
+            if bg_tasks:
+                from agent_bridge.session_manager import SessionBusyError
+
+                raise SessionBusyError(sid, bg_tasks)
+
+        self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
+        handle = self._turn_handles.get(sid)
+        if handle is not None and (cancel_turn or not handle.dispatched):
+            handle.interrupted = True
+            if not handle.dispatched:
+                self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+
+        bg_recovery = (
+            (not cancel_turn)
+            if allow_background_recovery is None
+            else bool(allow_background_recovery)
+        )
+        if not reap_host:
+            if (
+                cancel_turn
+                and actor.driver is None
+                and (record.state is not SessionState.STOPPED or record.background_recovery_enabled)
+            ):
+                reattached = await actor.try_reattach(passive=True)
+                if reattached is not None:
+                    self._adopted_hosts.add(sid)
+                    await self._adopt_if_reattached(
+                        sid,
+                        actor,
+                        acp_session_id=record.acp_session_id,
+                    )
+                elif actor.snapshot().state is not SessionState.STOPPED:
+                    from .transports import TransportUnavailableError
+
+                    raise TransportUnavailableError(
+                        f"Cannot cancel active turn on {sid}: SessionHost is unreachable"
+                    )
+            driver = actor.driver
+            client = getattr(driver, "acp_client", None) if driver is not None else None
+            force_adopted = (
+                sid in self._adopted_hosts
+                or bool(getattr(client, "adopted_hosted_turn", False))
+                or actor.reattached_host
+            )
+            snap = await actor.detach(cancel_turn=cancel_turn, force_cancel=force_adopted)
+            self._adopted_hosts.discard(sid)
+            self._sync_record(snap, background_recovery_enabled=bg_recovery)
+            return self._view_from_record(self._require_record(sid), snapshot=snap)
+
+        snap = await actor.stop(dedup_key=dedup_key)
+        self._adopted_hosts.discard(sid)
+        self._sync_record(snap, background_recovery_enabled=False)
+        return self._view_from_record(self._require_record(sid), snapshot=snap)
+
+    def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
+        """Remove a confirmed-ended session from active registries and clean up state."""
+        from agent_bridge.session_status import SessionStatus
+
+        self._flush_meta_patches_sync()
+        final_view = self._view_from_record(self._require_record(sid), snapshot=snap)
+        final_view.status = SessionStatus.ENDED
+        self._registry.remove_session(sid)
+        self._engine.unregister_session(sid)
+        self._transports.pop(sid, None)
+        self._event_logs.pop(sid, None)
+        self._permission_callbacks.pop(sid, None)
+        self._progress.pop(sid, None)
+        self._usage_cache.pop(sid, None)
+        self._last_output_at.pop(sid, None)
+        self._pending_meta_patches.pop(sid, None)
+        self._crossed_thresholds.pop(sid, None)
+        self._adopted_hosts.discard(sid)
+        db = self._legacy_db()
+        if db is not None and callable(getattr(db, "delete_session", None)):
+            with contextlib.suppress(Exception):
+                db.delete_session(sid)
+        return final_view
+
+    async def end_session(
+        self,
+        session_id: str,
+        *,
+        force: bool = False,
+        dedup_key: str | None = None,
+    ) -> Any:
+        record = self._resolve_v2_record(session_id)
+        if record is None:
+            return await self._legacy.end_session(session_id, force=force)
+        sid = record.session_id
+        async with self._turn_lock_for(sid):
+            if not force:
+                actor = self._engine.get_actor(sid)
+                bg_tasks = self._active_background_tasks(actor)
+                if bg_tasks:
+                    from agent_bridge.session_manager import SessionBusyError
+
+                    raise SessionBusyError(sid, bg_tasks)
+            cleared = self._registry.clear_pending_prompts(sid)
+            if cleared > 0:
+                self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
+            await self.stop_session(
+                sid,
+                force=force,
+                reap_host=True,
+                cancel_turn=True,
+                allow_background_recovery=False,
+                dedup_key=dedup_key,
+            )
+            actor_after = self._engine.get_actor(sid)
+            snap = (
+                actor_after.snapshot()
+                if actor_after is not None
+                else SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, 0, 0, None)
+            )
+            return self._retire_ended_session(sid, snap)
+
+    async def end_session_if_idle(
+        self,
+        session_id: str,
+        *,
+        force: bool = False,
+        dedup_key: str | None = None,
+    ) -> Any:
+        record = self._resolve_v2_record(session_id)
+        if record is None:
+            return await self._legacy.end_session_if_idle(session_id, force=force)
+        sid = record.session_id
+        if force:
+            return await self.end_session(sid, force=True, dedup_key=dedup_key)
+        async with self._turn_lock_for(sid):
+            fresh = self._require_record(sid)
+            actor = await self._ensure_actor_for_record(fresh)
+            if actor.driver is None and (
+                fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
+            ):
+                reattached = await actor.try_reattach(passive=True)
+                if reattached is not None:
+                    self._adopted_hosts.add(sid)
+                elif actor.snapshot().state is not SessionState.STOPPED:
+                    from agent_bridge.session_manager import SessionBusyError
+
+                    raise SessionBusyError(sid, [])
+            bg_tasks = self._active_background_tasks(actor)
+            if bg_tasks:
+                from agent_bridge.session_manager import SessionBusyError
+
+                raise SessionBusyError(sid, bg_tasks)
+            adopted_live = await self._is_adopted_turn_live(sid, actor)
+            if adopted_live:
+                from agent_bridge.session_manager import SessionBusyError
+
+                raise SessionBusyError(sid, [])
+            snap = await actor.stop_if_idle(
+                dedup_key=dedup_key,
+                extra_busy_check=lambda: (
+                    self._has_active_turn_task(sid)
+                    or self._registry.count_pending_prompts(sid) > 0
+                    or bool(self._active_background_tasks(actor))
+                    or sid in self._adopted_hosts
+                ),
+            )
+            return self._retire_ended_session(sid, snap)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._legacy, name)
+
+
+from .wiring import create_core_v2_facade as create_core_v2_facade  # noqa: E402

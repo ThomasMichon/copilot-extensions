@@ -225,6 +225,9 @@ async def cold_drain(
     """Persist before killing; success requires actual owned execution exit."""
     if not cold_outages.available(manager.db):
         raise ValueError("legacy database has no cold-outage ledger; destructive drain refused")
+    has_v2_fn = getattr(manager, "has_v2_sessions", None)
+    if callable(has_v2_fn) and has_v2_fn():
+        raise ValueError("incompatible-contract cold drain is refused while core_v2 sessions remain active")
     manager.set_draining(True, source=source, reason=reason)
     manager._cold_drain_entered = True
     manager._cancel_drain_watchdog()
@@ -310,6 +313,7 @@ async def cold_drain(
         or busy
         or hosts
         or active_clients
+        or (callable(has_v2_fn) and has_v2_fn())
         or getattr(
             manager,
             "_active_acquisitions",

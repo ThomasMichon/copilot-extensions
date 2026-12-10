@@ -73,13 +73,22 @@ class PendingIdleSession:
             or frontend.generation <= host.frontend.generation
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
-        manager = app.state.session_manager
+        from .core_v2.facade import CoreV2SessionFacade
+
+        app_manager = app.state.session_manager
+        if type(app_manager) is CoreV2SessionFacade:
+            if app_manager.has_v2_sessions():
+                raise PrivateIPCError(Refusal.AUTHORITY)
+            manager = app_manager.legacy_manager
+        else:
+            manager = app_manager
         session = manager._sessions.get(metadata.session_id)
         if type(manager) is not SessionManager or type(session) is not Session:
             raise PrivateIPCError(Refusal.AUTHORITY)
         self.pending, self.app, self.frontend, self.original = pending, app, frontend, original
         self.source: Database = cast(Database, pending._passive_database)  # checked below
         self.database = pending._writable_database
+        self._app_manager = app_manager
         self.manager, self.session = manager, session
         self.log: EventLog = cast(EventLog, session.event_log)
         if type(self.source) is not Database or type(self.log) is not EventLog:
@@ -93,23 +102,29 @@ class PendingIdleSession:
         self._callback = self.on_event
         self._contract = (
             pending, app, frontend, original, self.source, self.database,
-            manager, session, self.log, _encode(asdict(metadata)),
+            app_manager, manager, session, self.log, _encode(asdict(metadata)),
             self._continuation, self._durability, self._loop, self._sessions, self._callback,
         )
         self.verify(deadline)
 
     def verify(self, deadline: Deadline) -> None:
         """Check the borrowed graph before any native activation task can run."""
+        from .core_v2.facade import CoreV2SessionFacade
+
         self.pending.verify_resources(self.app)
-        session, manager = self.session, self.manager
+        app_manager, session, manager = self._app_manager, self.session, self.manager
         if (
             self._closed or self._active or asyncio.get_running_loop() is not self._loop
             or (
                 self.pending, self.app, self.frontend, self.original, self.source, self.database,
-                manager, session, self.log, _encode(asdict(self._metadata)),
+                app_manager, manager, session, self.log, _encode(asdict(self._metadata)),
                 self._continuation, self._durability, self._loop, self._sessions, self._callback,
             ) != self._contract
-            or self.pending.serving or self.app.state.session_manager is not manager
+            or self.pending.serving or self.app.state.session_manager is not app_manager
+            or (
+                type(app_manager) is CoreV2SessionFacade
+                and (app_manager.legacy_manager is not manager or app_manager.has_v2_sessions())
+            )
             or tuple(manager._sessions.items()) != self._sessions
             or self.pending._passive_database is not self.source
             or self.pending._writable_database is not self.database
