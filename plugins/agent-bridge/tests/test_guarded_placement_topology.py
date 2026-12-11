@@ -366,3 +366,137 @@ def test_pre_upgrade_singleton_session_retained_by_gc_admitted_and_resumed_both_
         worktree_id=None, repo="singleton-proj", branch="main", pid=9932, role="worker", now=now,
     ) == "reserved"
 
+
+def test_core_v2_implicit_send_resume_enforces_placement_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Implicit Core V2 prompt-send resume enforces CLI exclusion and restores ownership in both orders."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    dir_a = tmp_path / "v2-send-a"
+    dir_b = tmp_path / "v2-send-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # Order A: stop -> CLI registers -> submit_prompt refuses placement_assigned!
+        ra = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-send-a", "caller_id": "k-send-a", "target_dir": str(dir_a)},
+        )
+        assert ra.status_code == 200, ra.text
+        sid_a = ra.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_a))
+        assert db.register_live_session(
+            session_id="cli-send-a", machine=host, cwd=str(dir_a),
+            worktree_id=None, repo="example", branch="main", pid=9941, role="worker", now=time.time(),
+        ) == "live"
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            asyncio.run(facade.submit_prompt(sid_a, "hello"))
+        assert blocked.value.code == "placement_assigned"
+
+        # Order B: stop -> submit_or_queue_prompt resumes & restores ownership -> CLI is refused reserved!
+        rb = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-send-b", "caller_id": "k-send-b", "target_dir": str(dir_b)},
+        )
+        assert rb.status_code == 200, rb.text
+        sid_b = rb.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_b))
+        asyncio.run(facade.submit_or_queue_prompt(sid_b, "hello-b"))
+        assert db.register_live_session(
+            session_id="cli-send-b", machine=host, cwd=str(dir_b),
+            worktree_id=None, repo="example", branch="main", pid=9942, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_core_v2_failed_resume_attachment_retains_reservation_when_host_launched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If actor.ensure() launches a Host during resume and driver attach fails, reservation stays held."""
+    import asyncio
+    from typing import Any
+    from test_core_v2_routes import _make_v2_client
+
+    dir_r = tmp_path / "v2-res-attach-fail"
+    dir_r.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        r1 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-res-fail", "caller_id": "k-res-fail", "target_dir": str(dir_r)},
+        )
+        assert r1.status_code == 200, r1.text
+        sid = r1.json()["session_id"]
+        asyncio.run(facade.stop_session(sid))
+
+        async def _fail_attach(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("resume driver attach boom")
+
+        monkeypatch.setattr(facade, "_connect_driver_if_supported", _fail_attach)
+        with pytest.raises(RuntimeError, match="resume driver attach boom"):
+            asyncio.run(facade.resume_session(sid, drain=False))
+
+        # Host was launched by actor.ensure() -> CLI registration MUST stay reserved!
+        assert db.register_live_session(
+            session_id="cli-after-res-fail", machine=host, cwd=str(dir_r),
+            worktree_id=None, repo="example", branch="main", pid=9951, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_core_v2_repeated_prelaunch_hosting_refusal_cleans_up_shadow_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated prelaunch hosting-policy refusals on an existing key leave no stranded STARTING shadow row."""
+    import asyncio
+    from typing import Any
+    from repository_policy import AgentHostingError
+    from test_core_v2_routes import _make_v2_client
+
+    dir_h = tmp_path / "v2-hosting-refused"
+    dir_h.mkdir()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        refuse_flag = True
+        orig_check = facade._check_hosting_policy
+
+        async def _maybe_refuse(target_or_rec: Any, *, operation: str) -> None:
+            if refuse_flag:
+                raise AgentHostingError("refused by test")
+            await orig_check(target_or_rec, operation=operation)
+
+        monkeypatch.setattr(facade, "_check_hosting_policy", _maybe_refuse)
+        target = SpawnTarget(type="local", cwd=str(dir_h), explicit_cwd=True)
+
+        # First refusal (new key) and second refusal (existing key, no registry record) must both clean up!
+        from agent_bridge.acquisition_contract import AcquisitionRefused
+
+        for _ in range(2):
+            with pytest.raises(AcquisitionRefused):
+                asyncio.run(facade.start_keyed_v2_session(target, creation_key="k-host-refused"))
+
+        # No stranded STARTING shadow row in DB; once hosting clears, a distinct key can create cleanly.
+        assert db.execute_read("SELECT id FROM sessions WHERE target_dir=?", (str(dir_h),)) == []
+        refuse_flag = False
+        sess, _info = asyncio.run(
+            facade.start_keyed_v2_session(target, creation_key="k-host-ok"),
+        )
+        assert sess.session_id.startswith("v2-")
+    finally:
+        client.__exit__(None, None, None)
+
+

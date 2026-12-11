@@ -864,7 +864,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 from agent_bridge.placement_resume import v2_resume_placement_guard
 
                 actor = await facade._ensure_actor_for_record(existing_rec)
-                with v2_resume_placement_guard(facade, existing_rec):
+                with v2_resume_placement_guard(facade, existing_rec, actor=actor):
                     snap = await actor.ensure(dedup_key=creation_key, retry_failed=True)
                     acp_sid = await facade._connect_driver_if_supported(
                         actor, adopt=bool(actor.reattached_host)
@@ -906,7 +906,23 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         metadata=prompt_meta,
                     )
                 except (ValueError, OperationConflictError) as exc:
+                    if (
+                        retry_sid is not None
+                        and facade._registry.get(retry_sid) is None
+                        and (db := facade._legacy_db()) is not None
+                    ):
+                        with contextlib.suppress(Exception):
+                            db.delete_session(retry_sid, release_ownership=True)
                     raise AcquisitionRefused("creation_conflict", str(exc)) from exc
+                except Exception:
+                    if (
+                        retry_sid is not None
+                        and facade._registry.get(retry_sid) is None
+                        and (db := facade._legacy_db()) is not None
+                    ):
+                        with contextlib.suppress(Exception):
+                            db.delete_session(retry_sid, release_ownership=True)
+                    raise
                 if retry_sid is not None and (db := facade._legacy_db()) is not None:
                     with contextlib.suppress(Exception):
                         db.update_session_status(retry_sid, "idle", time.time())
@@ -950,6 +966,15 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     with contextlib.suppress(Exception):
                         db.delete_session(reserved_sid, release_ownership=True)
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc
+            except Exception:
+                if (
+                    reserved_sid is not None
+                    and facade._registry.get(reserved_sid) is None
+                    and (db := facade._legacy_db()) is not None
+                ):
+                    with contextlib.suppress(Exception):
+                        db.delete_session(reserved_sid, release_ownership=True)
+                raise
             if reserved_sid is not None and (db := facade._legacy_db()) is not None:
                 with contextlib.suppress(Exception):
                     db.update_session_status(reserved_sid, "idle", time.time())

@@ -473,12 +473,40 @@ def restore_placement_ownership_for_resume(
 class _ResumePlacementGuard:
     """Restore local placement ownership before reattach/respawn; release on failure."""
 
-    def __init__(self, manager: SessionManager, session: Any) -> None:
+    def __init__(
+        self,
+        manager: SessionManager,
+        session: Any,
+        *,
+        v2_actor: Any | None = None,
+    ) -> None:
         self._manager = manager
         self._session = session
+        self._v2_actor = v2_actor
         self._prior_status = getattr(session, "status", None)
         self._had_prior_row = False
         self._prior_config_json: str | None = None
+
+    def _v2_launch_uncertain_or_active(self, exc_type: Any) -> bool:
+        """Return True if a Core V2 Host was launched/reattached or outcome is uncertain."""
+        import asyncio as _asyncio
+
+        actor = self._v2_actor
+        if actor is None:
+            return False
+        if exc_type is _asyncio.CancelledError:
+            return True
+        if getattr(actor, "driver", None) is not None or getattr(actor, "reattached_host", False):
+            return True
+        snap_fn = getattr(actor, "snapshot", None)
+        if callable(snap_fn):
+            try:
+                snap = snap_fn()
+                if getattr(snap, "launch_id", None) is not None:
+                    return True
+            except Exception:
+                return True
+        return False
 
     def __enter__(self) -> _ResumePlacementGuard:
         prior_row = self._manager.db.get_session(self._session.session_id)
@@ -493,6 +521,8 @@ class _ResumePlacementGuard:
             from .session_state import publish
             from .session_status import SessionStatus
 
+            if self._v2_launch_uncertain_or_active(exc_type):
+                return False
             if self._prior_status == SessionStatus.IDLE and self._session.status == SessionStatus.IDLE:
                 try:
                     self._manager.db.update_session_status(
@@ -703,7 +733,7 @@ def reserve_v2_local_placement(
     return sid
 
 
-def v2_resume_placement_guard(facade: Any, record: Any) -> Any:
+def v2_resume_placement_guard(facade: Any, record: Any, *, actor: Any | None = None) -> Any:
     """Context manager checking placement and restoring ownership before Core V2 resume/retry."""
     import contextlib
     from types import SimpleNamespace
@@ -724,7 +754,7 @@ def v2_resume_placement_guard(facade: Any, record: Any) -> Any:
         status=STATE_TO_STATUS[record.state],
         acp_session_id=record.acp_session_id,
     )
-    return resume_placement_guard(legacy, adapter)
+    return _ResumePlacementGuard(legacy, adapter, v2_actor=actor)
 
 
 

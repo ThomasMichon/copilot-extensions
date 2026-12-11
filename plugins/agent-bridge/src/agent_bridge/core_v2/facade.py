@@ -739,7 +739,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             actor = await self._ensure_actor_for_record(record)
             self._sync_transport_permission_posture(sid)
             was_connected = actor.driver is not None
-            with v2_resume_placement_guard(self, record):
+            with v2_resume_placement_guard(self, record, actor=actor):
                 await actor.ensure()
                 newly_reattached = (not was_connected) and actor.reattached_host
                 driver = actor.driver
