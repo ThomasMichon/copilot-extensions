@@ -192,7 +192,6 @@ class LocalDriverVenueTransport:
         terminate_timeout_s: float = far_side_client.TERMINATE_TIMEOUT_S,
         local_stop_wait_s: float = 5.0,
         prepare_target: SpawnTarget | None = None,
-        request_copilot_args: Sequence[str] = (),
     ) -> None:
         if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
             raise ValueError("child_argv must be a non-empty sequence of non-empty strings")
@@ -215,7 +214,6 @@ class LocalDriverVenueTransport:
         self._terminate_timeout_s = terminate_timeout_s
         self._local_stop_wait_s = local_stop_wait_s
         self._prepare_target = prepare_target
-        self._request_copilot_args = tuple(str(arg) for arg in request_copilot_args)
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
 
@@ -372,10 +370,9 @@ class LocalDriverVenueTransport:
             if replacement is not None
             else list(target.copilot_args)
         )
-        full_args = [*native_args, *self._request_copilot_args]
-        apply_local_launch_env_defaults(launch_env, work_dir, plugin_args=full_args)
+        apply_local_launch_env_defaults(launch_env, work_dir, plugin_args=native_args)
         copilot_cmd = _find_copilot(launch_env, cwd=work_dir, explicit_path=target.copilot_path)
-        resolved_argv = tuple([copilot_cmd, "--acp", *full_args])
+        resolved_argv = tuple([copilot_cmd, "--acp", *native_args])
         env_overrides = dict(env) if env is not None else {}
         for key, value in launch_env.items():
             if base_env.get(key) != value:

@@ -206,10 +206,6 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             ),
         )
 
-    raw_extra = metadata.get("copilot_args")
-    request_copilot_args = (
-        tuple(str(item) for item in raw_extra) if isinstance(raw_extra, list) else ()
-    )
     prepare_target: SpawnTarget | None = None
     if (
         target.type == "local"
@@ -220,11 +216,22 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
     ):
         from dataclasses import replace
 
+        from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.caller_session import normalize_caller_session_id
         from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
         from agent_bridge.venue_plugins import with_controller_origin
 
         bound = target
+        raw_extra = metadata.get("copilot_args")
+        if isinstance(raw_extra, list) and raw_extra:
+            bound = replace(
+                bound,
+                copilot_args=[*bound.copilot_args, *(str(item) for item in raw_extra)],
+            )
+        bound = preapproved_target(
+            bound,
+            manual_permissions=bool(metadata.get("requires_manual_permission")),
+        )
         existing_venue = bound.venue if isinstance(bound.venue, dict) else {}
         existing_overrides = existing_venue.get(REQUEST_OVERRIDES_KEY)
         controller_origin = (
@@ -265,5 +272,4 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         policy_context=policy_context,
         base_env=merged_env or None,
         prepare_target=prepare_target,
-        request_copilot_args=request_copilot_args,
     )

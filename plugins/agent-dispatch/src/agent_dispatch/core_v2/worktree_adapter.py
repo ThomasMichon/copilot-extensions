@@ -71,12 +71,18 @@ KeyedLookup = Callable[[str, str], str | None]
 
 
 _BRACKETED_IPV6_RE = re.compile(
-    r"^(?:[^/@]*@)?\[([^\]]+)\](?::\d+)?([:/])(.+)$"
+    r"^(?:[^/@]*@)?\[([^\]]+)\]([:/])(.+)$"
 )
 
 
 def _normalize_remote_host_and_slug(remote: str) -> tuple[str | None, str | None]:
-    """Extract normalized ``(host, full/repo/path)`` from a remote URL or host-qualified slug."""
+    """Extract normalized ``(host, full/repo/path)`` from a remote URL or host-qualified slug.
+
+    Ports are parsed only for scheme-qualified URIs (via ``urlsplit``); in
+    scheme-less SCP syntax (``git@host:123/team/repo`` or
+    ``git@[2001:db8::1]:123/team/repo``), everything after ``:`` is the
+    repository path so numeric namespaces are never mistaken for ports.
+    """
     raw = remote.strip().rstrip("/")
     if not raw:
         return None, None
@@ -103,10 +109,7 @@ def _normalize_remote_host_and_slug(remote: str) -> tuple[str | None, str | None
     if ":" in first_seg and first_seg.count(":") == 1:
         host_raw, after_colon = first_seg.split(":", 1)
         host = host_raw.rsplit("@", 1)[-1].strip().lower() or None
-        if after_colon.isdigit() and sep:
-            path_part = rest_slash
-        else:
-            path_part = f"{after_colon}/{rest_slash}" if sep else after_colon
+        path_part = f"{after_colon}/{rest_slash}" if sep else after_colon
         parts = [p for p in path_part.strip("/").split("/") if p]
         if len(parts) >= 2:
             return host, "/".join(parts).lower()

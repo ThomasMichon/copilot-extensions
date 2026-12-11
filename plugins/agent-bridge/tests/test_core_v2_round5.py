@@ -526,6 +526,36 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
             "model-a",
         )
         assert resolved_env is not None and resolved_env.get("PREPARED_PLUGIN_TEST") == "1"
+
+        # Targets without explicit --allow-all get launch-only preapproval unless manual permission is requested.
+        unapproved_target = SpawnTarget(
+            type="local",
+            cwd=str(ws),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": [], "automatic": ["--plugin-dir", "/old"]},
+            copilot_args=["--plugin-dir", "/old"],
+        )
+        auto_tr = build_venue_transport(
+            "s-prep-auto",
+            {"target": json.loads(unapproved_target.to_json()), "cwd": str(ws)},
+        )
+        assert isinstance(auto_tr, LocalDriverVenueTransport)
+        auto_argv, _ = await auto_tr._resolve_launch_inputs({"COPILOT_PATH": str(custom_copilot)})
+        assert "--allow-all" in auto_argv
+
+        manual_tr = build_venue_transport(
+            "s-prep-manual",
+            {
+                "target": json.loads(unapproved_target.to_json()),
+                "cwd": str(ws),
+                "requires_manual_permission": True,
+            },
+        )
+        assert isinstance(manual_tr, LocalDriverVenueTransport)
+        manual_argv, _ = await manual_tr._resolve_launch_inputs(
+            {"COPILOT_PATH": str(custom_copilot)}
+        )
+        assert "--allow-all" not in manual_argv
         assert supports_core_v2_target(
             SpawnTarget(
                 type="ssh",
