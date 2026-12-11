@@ -395,13 +395,13 @@ def _read_bounded_response(resp: http.client.HTTPResponse, *, deadline: float) -
     return b"".join(chunks)
 
 
-def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | None:
+def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool, bool] | None:
     if not cfg.rendezvous_app:
         return None
-    from .rendezvous import default_runtime_dir, read_endpoint
+    from .rendezvous import default_runtime_dir, is_stale, read_endpoint
 
     ep = read_endpoint(default_runtime_dir(cfg.rendezvous_app))
-    if ep is None:
+    if ep is None or is_stale(ep):
         return None
     tcp_ep = ep.usable(lambda transport: transport == "tcp")
     if tcp_ep is None:
@@ -417,15 +417,15 @@ def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | N
     if not _is_loopback_host(hostname):
         log.warning("Ignoring non-loopback unlock_broker rendezvous endpoint %r", tcp_ep.address)
         return None
-    return f"{candidate_url}{cfg.local_endpoint_path}", False
+    return f"{candidate_url}{cfg.local_endpoint_path}", False, False
 
 
-def _candidate_targets(cfg: UnlockBrokerConfig) -> list[tuple[str, bool]]:
-    """Return ordered ``(full_request_url, is_remote)`` targets: rendezvous -> url -> fallback."""
-    candidates: list[tuple[str, bool]] = []
+def _candidate_targets(cfg: UnlockBrokerConfig) -> list[tuple[str, bool, bool]]:
+    """Return ordered ``(full_request_url, is_remote, allow_token)`` targets."""
+    candidates: list[tuple[str, bool, bool]] = []
     seen: set[str] = set()
 
-    def _add(target: tuple[str, bool] | None) -> None:
+    def _add(target: tuple[str, bool, bool] | None) -> None:
         if target is None or target[0] in seen:
             return
         seen.add(target[0])
@@ -439,10 +439,10 @@ def _candidate_targets(cfg: UnlockBrokerConfig) -> list[tuple[str, bool]]:
         path = cfg.endpoint_path or (
             DEFAULT_REMOTE_PATH if is_remote else cfg.local_endpoint_path
         )
-        _add((f"{cfg.url}{path}", is_remote))
+        _add((f"{cfg.url}{path}", is_remote, True))
 
     if cfg.local_fallback_url:
-        _add((f"{cfg.local_fallback_url}{cfg.local_endpoint_path}", False))
+        _add((f"{cfg.local_fallback_url}{cfg.local_endpoint_path}", False, False))
 
     return candidates
 
@@ -481,6 +481,7 @@ def _fetch_target(
     request_url: str,
     *,
     is_remote: bool,
+    allow_token: bool,
     deadline: float,
 ) -> str | None:
     remaining = deadline - time.monotonic()
@@ -497,7 +498,7 @@ def _fetch_target(
             log.debug("Remote unlock_broker token_file unreadable or empty; skipping")
             return None
         headers.update(_build_auth_headers(token))
-    elif cfg.token_file is not None:
+    elif allow_token and cfg.token_file is not None:
         token = read_broker_token(cfg.token_file, env_key=cfg.token_env_key)
         if token:
             headers.update(_build_auth_headers(token))
@@ -638,11 +639,13 @@ def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
     """Fetch an operator-held master password from the first reachable configured broker target."""
     overall_deadline = time.monotonic() + cfg.timeout_seconds
     targets = _candidate_targets(cfg)
-    for index, (request_url, is_remote) in enumerate(targets):
+    for index, (request_url, is_remote, allow_token) in enumerate(targets):
         budget = _target_deadline(overall_deadline, len(targets) - index)
         if budget <= time.monotonic():
             break
-        password = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=budget)
+        password = _fetch_target(
+            cfg, request_url, is_remote=is_remote, allow_token=allow_token, deadline=budget,
+        )
         if password:
             return password
     return None
@@ -662,12 +665,14 @@ def provide_configured_broker_unlock(
         log.warning("Unlock provider %r configuration lookup failed: %s", PROVIDER_NAME, exc)
         return None
 
-    for index, (request_url, is_remote) in enumerate(targets):
+    for index, (request_url, is_remote, allow_token) in enumerate(targets):
         budget = _target_deadline(overall_deadline, len(targets) - index)
         if budget <= time.monotonic():
             break
         try:
-            candidate = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=budget)
+            candidate = _fetch_target(
+                cfg, request_url, is_remote=is_remote, allow_token=allow_token, deadline=budget,
+            )
         except Exception as exc:
             log.warning("Unlock provider %r lookup raised: %s", PROVIDER_NAME, exc)
             continue

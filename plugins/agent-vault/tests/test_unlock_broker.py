@@ -867,3 +867,67 @@ def test_abort_before_request_never_reconnects_over_plaintext(
     assert accepted == 1
     assert b"never-send-in-plaintext" not in received
 
+
+def test_stale_rendezvous_endpoint_rejected_and_token_not_sent_to_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_auth: list[str | None] = []
+    stale_hits = 0
+
+    class StaleHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            nonlocal stale_hits
+            stale_hits += 1
+            seen_auth.append(self.headers.get("Authorization"))
+            body = json.dumps({"password": "wrong-stale-service"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    class FallbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_auth.append(self.headers.get("Authorization"))
+            body = json.dumps({"password": "fallback-ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    token_file = tmp_path / "remote.env"
+    token_file.write_text("TOKEN=remote-secret-only\n", encoding="utf-8")
+
+    with (
+        _BrokerCaptureServer(StaleHandler) as stale_srv,
+        _BrokerCaptureServer(FallbackHandler) as fb_srv,
+    ):
+        host_port = stale_srv.base_url.removeprefix("http://")
+        stale_ep = rendezvous.Endpoint(
+            transport="pipe",
+            address=r"\\.\pipe\vault-broker",
+            source="file",
+            pid=999_999_999,
+            alt=(rendezvous.Endpoint(transport="tcp", address=host_port, source="file"),),
+        )
+        monkeypatch.setattr(rendezvous, "read_endpoint", lambda *_a, **_kw: stale_ep)
+        monkeypatch.setattr(rendezvous, "is_stale", lambda ep, **_kw: ep is stale_ep)
+        cfg = unlock_broker.validate_unlock_broker_config({
+            "rendezvous_app": "vault-broker",
+            "local_fallback_url": fb_srv.base_url,
+            "token_file": str(token_file),
+            "token_env_key": "TOKEN",
+        })
+        assert unlock_broker.fetch_broker_password(cfg) == "fallback-ok"
+
+    assert stale_hits == 0
+    assert seen_auth == [None]
+
+
