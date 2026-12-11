@@ -412,7 +412,7 @@ if TYPE_CHECKING:
             disposition: CleanupDisposition, *, held_claims: int, open_follow_ups: int,
             evidence_mode: str = "refreshed", evidence_complete: bool = True,
             turn_count: int = 0, repo_fetch_fresh: bool = False, cross_machine_claims: int = 0,
-            finalized_checkout_current: bool = False, now: str | None = None,
+            finalized_checkout_current: bool = False, settled_sessions: int | None = None, now: str | None = None,
         ) -> ClosureDescriptor: ...
 
 
@@ -1441,13 +1441,13 @@ def _worktree_to_dict(
             # the repo-scoped ledger rather than letting only this call
             # benefit from it.
             cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(rec.repo)
-        from . import finalized_checkout
+        from . import finalized_checkout, session_lease
         assemble_closure_descriptor: _AssembleClosureDescriptor = getattr(prune, "assemble_closure_descriptor")
         d["closure"] = assemble_closure_descriptor(
             rec,
             state_info,
             _disposition,
-            held_claims=sum(1 for c in rec.resources if c.is_live),
+            held_claims=session_lease.effective_held_claim_count(rec), settled_sessions=session_lease.effective_settled_session_count(rec),
             open_follow_ups=cast(Callable[[tracking.WorktreeRecord], int], getattr(tracking, "effective_open_follow_up_count"))(rec),
             evidence_mode="refreshed" if _fetch_fresh else "cached",
             turn_count=_turns, repo_fetch_fresh=cast(Callable[[str], bool], getattr(tracking, "is_repo_fetch_fresh"))(rec.repo),

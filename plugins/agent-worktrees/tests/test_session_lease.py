@@ -564,3 +564,100 @@ def test_lease_scan_normalizes_session_paths_once_and_skips_ineligible(
     # a per-record scan of the whole session map.
     assert len(calls) == len(finalized) + len(sessions_map)
     assert active == {real(str(r.worktree_path)) for r in plain}
+
+
+def test_expired_active_self_session_claim_on_finalized_record_clears_closure_and_sweep(
+    state_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``active`` self-session claim on a finalized record respects the 2h
+    active lease TTL (still held at 31m, cleared past 2h) across closure
+    descriptors, cleanup/retirement gates, and ``claims sweep`` (#16132)."""
+    from agent_worktrees import cleanup_blockers, closure_descriptor
+
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+    rec_path = tdir / "wt.yaml"
+    rec = _finalized_self(tmp_path / "wt", state="active", saved_at=rec_path)
+    info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
+
+    # Unknown activity keeps the claim held.
+    assert not session_lease.expired_finalized_self_claim(rec, rec.resources[0])
+    assert session_lease.effective_held_claim_count(rec) == 1
+    assert not prune.cleanup_disposition(rec, info).cleanable
+
+    # Past 30m finalized grace, still within 2h active lease -> still held.
+    _touch(state_dir, "sess-1", session_lease.FINALIZED_AT_REST_GRACE_S + 60)
+    assert not session_lease.expired_finalized_self_claim(rec, rec.resources[0])
+    assert session_lease.effective_held_claim_count(rec) == 1
+    disp_mid = prune.cleanup_disposition(rec, info)
+    assert not disp_mid.cleanable and disp_mid.bucket == "held-claims"
+
+    # Past 2h active lease -> cleared across effective_held_claims, closure, cleanup, retirement, and sweep.
+    _touch(state_dir, "sess-1", session_lease.ACTIVE_LEASE_TTL_S + 60)
+    assert session_lease.expired_finalized_self_claim(rec, rec.resources[0])
+    assert session_lease.effective_held_claim_count(rec) == 0
+    assert session_lease.effective_settled_session_count(rec) == 0
+    disp_exp = prune.cleanup_disposition(rec, info)
+    assert disp_exp.cleanable and disp_exp.bucket == "clean"
+    assert retirement_safety.retirement_blocker(rec) is None
+    assert cleanup_blockers._closure_blockers(rec, info, disp_exp) == []
+
+    desc = closure_descriptor.assemble_closure_descriptor(
+        rec, info, disp_exp,
+        held_claims=session_lease.effective_held_claim_count(rec),
+        open_follow_ups=0,
+        evidence_mode="refreshed",
+        finalized_checkout_current=True,
+        settled_sessions=session_lease.effective_settled_session_count(rec),
+    )
+    assert desc.final is True
+    assert desc.label == "FINAL"
+    assert desc.blockers == []
+    assert desc.display is not None and desc.display["finalized"] is True
+
+    # Sweep settles it cleanly as ``released`` with ``lease-expired`` history.
+    monkeypatch.setattr(cfg, "load_config", lambda: types.SimpleNamespace())
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tdir)
+    monkeypatch.setattr(execution_spaces, "require_record_mutation", lambda r, c: None)
+    monkeypatch.setattr(sweep, "load_claim_child_record", lambda ref, config: (rec, True))
+    monkeypatch.setattr(sessions, "session_id_is_live", lambda r, sid: False)
+    history: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        claim_history, "record_event",
+        lambda **kw: history.append((str(kw["event"]), str(kw["note"]))))
+    monkeypatch.setattr(activity, "log_event", lambda *a, **kw: None)
+    monkeypatch.setattr(output, "_json_output", lambda payload: None)
+    assert claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True)) == 0
+    assert [c.state for c in tracking.load_record(rec_path).resources] == ["released"]
+    assert history == [("released", "lease-expired")]
+
+
+def test_expired_at_rest_self_session_does_not_mask_live_non_session_claim_in_display(
+    state_dir: Path, tmp_path: Path,
+) -> None:
+    """An expired at-rest self-session claim must not match a separate live
+    worktree claim in ``finalized_display`` (``held_claims == settled_sessions``)."""
+    from agent_worktrees import closure_descriptor
+
+    rec = _finalized_self(tmp_path / "wt", state="at-rest")
+    rec.resources.append(
+        tracking_claims.ResourceClaim(kind="worktree", ref="m/p/child-wt", state="active")
+    )
+    _touch(state_dir, "sess-1", session_lease.FINALIZED_AT_REST_GRACE_S + 60)
+    info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
+    disp = prune.cleanup_disposition(rec, info)
+    assert not disp.cleanable and disp.bucket == "held-claims"
+    assert session_lease.effective_held_claim_count(rec) == 1
+    assert session_lease.effective_settled_session_count(rec) == 0
+    desc = closure_descriptor.assemble_closure_descriptor(
+        rec, info, disp,
+        held_claims=session_lease.effective_held_claim_count(rec),
+        open_follow_ups=0,
+        evidence_mode="refreshed",
+        finalized_checkout_current=True,
+        settled_sessions=session_lease.effective_settled_session_count(rec),
+    )
+    assert desc.final is False
+    assert desc.label == "MERGED"
+    assert desc.display is not None and desc.display["finalized"] is False
+

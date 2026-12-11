@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import git_ops, prune, tracking
+from . import git_ops, prune, session_lease, tracking
 from .closure_descriptor import assemble_closure_descriptor
 from .tracking_claims import effective_open_follow_up_count
 
@@ -33,13 +33,14 @@ def _closure_blockers(
     conservative placeholders: this helper only ever reads the returned
     ``blockers`` field, which does not depend on either.
     """
-    held_claims = sum(1 for c in rec.resources if c.is_live)
+    held_claims = session_lease.effective_held_claim_count(rec)
     open_follow_ups = effective_open_follow_up_count(rec)
     descriptor = assemble_closure_descriptor(
         rec, info, disp,
         held_claims=held_claims, open_follow_ups=open_follow_ups,
         evidence_mode="cached", turn_count=turn_count,
         cross_machine_claims=prune.cross_machine_claim_count(rec),
+        settled_sessions=session_lease.effective_settled_session_count(rec),
     )
     return descriptor.blockers
 

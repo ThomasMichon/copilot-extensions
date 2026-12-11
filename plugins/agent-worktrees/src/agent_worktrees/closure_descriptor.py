@@ -199,6 +199,7 @@ def assemble_closure_descriptor(
     repo_fetch_fresh: bool = False,
     cross_machine_claims: int = 0,
     finalized_checkout_current: bool = False,
+    settled_sessions: int | None = None,
     now: str | None = None,
 ) -> ClosureDescriptor:
     """Assemble the canonical closure descriptor from already-computed facts.
@@ -390,9 +391,13 @@ def assemble_closure_descriptor(
 
     # Finalize already validated this lifecycle transition. Its durable display
     # survives fetch-free polling; it never authorizes cached removal.
-    settled_sessions = sum(
-        1 for claim in rec.resources
-        if claim.kind == "session" and claim.is_live and claim.is_at_rest
+    effective_settled_sessions = (
+        settled_sessions
+        if settled_sessions is not None
+        else sum(
+            1 for claim in rec.resources
+            if claim.kind == "session" and claim.is_live and claim.is_at_rest
+        )
     )
     finalized_display = (
         rec.status == "finalized"
@@ -400,7 +405,7 @@ def assemble_closure_descriptor(
         and evidence_complete
         and info.state in (S.COMPLETED, S.ACTIVE)
         and info.dirty == 0
-        and held_claims == settled_sessions
+        and held_claims == effective_settled_sessions
         and open_follow_ups == 0
         and not rec.active_effort
         and not rec.has_live_pr()
@@ -411,7 +416,7 @@ def assemble_closure_descriptor(
         "style": "final" if finalized_display else style,
         "compact": "FINAL" if finalized_display else compact,
         "finalized": finalized_display,
-        "settled_sessions": settled_sessions if finalized_display else 0,
+        "settled_sessions": effective_settled_sessions if finalized_display else 0,
     }
 
     return ClosureDescriptor(
