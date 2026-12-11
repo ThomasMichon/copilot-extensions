@@ -600,3 +600,47 @@ def test_worktree_discovery_failure_reported_instead_of_clean(
     assert "1 failed" in rendered
     assert "cannot list linked worktrees" in rendered
     assert "clean (" not in rendered
+
+
+def test_malformed_repos_yaml_fails_closed_without_deleting_tracked_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    plat = cfg.detect_platform()
+
+    wt = _repo(tmp_path / "refproj.worktrees" / "wt-1")
+    keep = _write(wt / si.NAMESPACE / "keep.md")
+    tracking.create_new_record(
+        worktree_id="wt-1",
+        branch="worktree/wt-1",
+        worktree_path=str(wt),
+        repo="refproj",
+        machine="host",
+        platform_name=plat,
+        tracking_path=cfg.project_dir("refproj") / "worktrees",
+    )
+
+    reg_dir = tmp_path / ".agent-worktrees"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    # Present but malformed YAML document (not a mapping).
+    (reg_dir / "repos.yaml").write_text("- invalid-list\n", encoding="utf-8")
+
+    report = rpd.doctor_report(["refproj"], active_project="refproj", apply=False)
+    assert report["checked"] == 0
+    assert report["affected"] == 1
+    assert report["failure_count"] == 1
+    assert report["files_found"] == 0
+    items = cast(list[dict[str, object]], report["items"])
+    assert any("cannot read repos.yaml" in msg for msg in cast(list[str], items[0]["failures"]))
+
+    fixed = rpd.doctor_report(["refproj"], active_project="refproj", apply=True)
+    assert fixed["failure_count"] == 1
+    assert fixed["files_removed"] == 0
+    assert keep.is_file()
+
+    doctor_render.render_retired_projection_report(fixed, applied=True)
+    rendered = capfd.readouterr().out
+    assert "1 failed" in rendered
+    assert "cannot read repos.yaml" in rendered
+    assert "clean (" not in rendered

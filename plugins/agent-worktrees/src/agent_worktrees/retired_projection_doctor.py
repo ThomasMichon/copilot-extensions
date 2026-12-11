@@ -185,12 +185,13 @@ def _clone_worktree_paths(
     return paths, None
 
 
-def _read_repos_registry() -> repos.ReposRegistry | None:
+def _read_repos_registry() -> tuple[repos.ReposRegistry | None, Path | None, str | None]:
+    path: Path | None = None
     try:
         path = registry_paths.registry_path("repos.yaml", legacy_root=cfg.legacy_install_dir())
-        return repos_registry_reader.read_registry(path, strict=False)
-    except Exception:  # noqa: BLE001 -- unreadable registry degrades quietly
-        return None
+        return repos_registry_reader.read_registry(path, strict=True), path, None
+    except Exception as exc:  # noqa: BLE001 -- report failed acquisition instead of crashing doctor
+        return None, path, f"cannot read repos.yaml: {type(exc).__name__}: {exc}"
 
 
 def _has_git_marker(path: Path) -> bool:
@@ -208,13 +209,13 @@ def _safe_git_directories(path: Path) -> tuple[tuple[Path, Path] | None, str | N
         return None, f"cannot resolve Git directories: {type(exc).__name__}: {exc}"
 
 
-def discover_checkouts(
+def _discover_checkouts(
     project_names: Sequence[str] = (),
     *,
     active_project: str = "",
     deadline: float | None = None,
-) -> list[CheckoutTarget]:
-    """Return local registered anchors (non-reference) and managed worktrees."""
+) -> tuple[list[CheckoutTarget], Path | None, str | None]:
+    """Return local checkouts, or fail closed if ``repos.yaml`` could not be read."""
     targets: list[CheckoutTarget] = []
     seen_abs: set[str] = set()
     seen_real: set[str] = set()
@@ -253,7 +254,9 @@ def discover_checkouts(
         seen_real.add(real_key)
         targets.append(target)
 
-    registry = _read_repos_registry()
+    registry, registry_path, registry_error = _read_repos_registry()
+    if registry_error is not None:
+        return [], registry_path, registry_error
     if registry is not None:
         for name in sorted(registry.repos):
             entry = registry.repos[name]
@@ -354,6 +357,19 @@ def discover_checkouts(
                 )
             )
 
+    return targets, registry_path, None
+
+
+def discover_checkouts(
+    project_names: Sequence[str] = (),
+    *,
+    active_project: str = "",
+    deadline: float | None = None,
+) -> list[CheckoutTarget]:
+    """Return local registered anchors (non-reference) and managed worktrees."""
+    targets, _, _ = _discover_checkouts(
+        project_names, active_project=active_project, deadline=deadline,
+    )
     return targets
 
 
@@ -900,9 +916,39 @@ def doctor_report(
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Discover local checkouts and audit/clean retired instruction projections."""
-    targets = discover_checkouts(
+    targets, registry_path, registry_error = _discover_checkouts(
         project_names,
         active_project=active_project,
         deadline=deadline,
     )
+    if registry_error is not None:
+        failure = (
+            f"{registry_error}; skipped retired-projection scan to protect "
+            "reference repositories"
+        )
+        registry_target = CheckoutTarget(
+            repo="repos.yaml",
+            kind="registry",
+            path=registry_path or Path("repos.yaml"),
+        )
+        registry_audit = _CheckoutAudit(
+            target=registry_target,
+            root=registry_target.path,
+            common_dir=None,
+            failures=[failure],
+        )
+        return {
+            "mode": "fix" if apply else "report",
+            "checked": 0,
+            "affected": 1,
+            "files_found": 0,
+            "files_removed": 0,
+            "dirs_found": 0,
+            "dirs_removed": 0,
+            "exclude_rules_found": 0,
+            "exclude_rules_removed": 0,
+            "skipped_count": 0,
+            "failure_count": 1,
+            "items": [registry_audit.to_dict()],
+        }
     return audit_targets(targets, apply=apply, deadline=deadline)
