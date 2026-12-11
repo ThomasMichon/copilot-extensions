@@ -1,0 +1,9 @@
+{
+  "comment": "Add read-only bottom-up closeout-plan command traversing full cross-project obligation graphs (#16129)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
