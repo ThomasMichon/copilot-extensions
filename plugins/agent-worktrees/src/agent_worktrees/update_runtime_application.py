@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -132,6 +133,7 @@ _APP_CMD_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _APP_ENV_RE = re.compile(r"[A-Z][A-Z0-9_]*")
 _APP_DIR_RE = re.compile(r"\.[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*")
 _MAX_GLOBAL_COMMAND_BYTES = 256 << 10
+GLOBAL_COMMAND_BASELINE_ENV = "COPILOT_EXTENSIONS_GLOBAL_COMMAND_BASELINE"
 _TRUSTED_BINSTUBS_CACHE: ModuleType | None = None
 
 
@@ -157,6 +159,13 @@ def _require_ordinary_dir(directory: Path) -> None:
         )
 
 
+def _same_dir(left: Path, right: Path) -> bool:
+    try:
+        return left.is_dir() and right.is_dir() and os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
 def _load_trusted_binstubs_module() -> ModuleType:
     """Load this installation's own trusted ``runtime_application_binstubs.py``."""
     global _TRUSTED_BINSTUBS_CACHE
@@ -169,14 +178,15 @@ def _load_trusted_binstubs_module() -> ModuleType:
     app = app_footprint.current()
     if app is not None:
         prefix = Path(sys.prefix).resolve()
-        if prefix.name == ".venv" and prefix.parent.parent == app.root / "versions":
+        if prefix.name == ".venv" and _same_dir(prefix.parent.parent, app.root / "versions"):
             candidates.append(prefix.parent / "runtime_application_binstubs.py")
+    # In a source checkout, prefer the canonical repository renderer over any bundled snapshot.
+    if len(here.parents) >= 5 and here.parents[2].name == "agent-worktrees" and here.parents[3].name == "plugins":
+        candidates.append(here.parents[4] / "libs" / "installer-engine" / "runtime_application_binstubs.py")
     rel = Path("_runtime_admission") / "libs" / "installer-engine" / "runtime_application_binstubs.py"
     candidates.append(here.parent / "_runtime_assets" / "scripts" / rel)
     if len(here.parents) >= 3:
         candidates.append(here.parents[2] / "scripts" / rel)
-    if len(here.parents) >= 5:
-        candidates.append(here.parents[4] / "libs" / "installer-engine" / "runtime_application_binstubs.py")
     for path in candidates:
         if not path.is_file() or _is_indirect(path):
             continue
@@ -645,8 +655,13 @@ class PreparedApplication:
 
     def verify_global_commands(
         self, root: Path, environment: Mapping[str, str], *, home: Path | None = None,
-    ) -> None:
-        """Fail closed if any existing ``~/.local/bin/<cmd>*`` is not an authentic app front door."""
+    ) -> dict[str, str | None]:
+        """Fail closed if any existing ``~/.local/bin/<cmd>*`` is not an authentic app front door.
+
+        Returns the verified per-filename SHA-256 baseline (``None`` when absent) for the
+        child installer's target ``~/.local/bin`` so publication can re-verify under its
+        target leases without a TOCTOU window.
+        """
         from . import reconcile
 
         declaration = json.loads(self.declaration)
@@ -665,21 +680,29 @@ class PreparedApplication:
             *_incumbent_binding_specs(root, self.component),
         ]))
         allowed = _allowed_application_global_commands(root, self.component, commands, bindings)
-        homes: list[Path] = [home if home is not None else reconcile._home()]
+        primary_home = home if home is not None else reconcile._home()
+        homes: list[Path] = [primary_home]
         raw_env_home = (
             environment.get("USERPROFILE") or environment.get("HOME")
             if os.name == "nt"
             else environment.get("HOME")
         )
+        child_home = primary_home
         if raw_env_home:
             env_home = Path(raw_env_home)
-            if env_home.is_absolute() and not any(reconcile._same_path(env_home, h) for h in homes):
-                homes.append(env_home)
+            if env_home.is_absolute():
+                child_home = env_home
+                if not any(reconcile._same_path(env_home, h) for h in homes):
+                    homes.append(env_home)
+        child_baseline: dict[str, str | None] = {filename: None for filename in allowed}
         for candidate_home in homes:
             directory = candidate_home / ".local" / "bin"
+            # Always validate ancestry even when ``bin`` does not exist yet so a linked
+            # ``~/.local`` parent cannot redirect first-time publication.
+            _require_ordinary_dir(directory)
+            is_child_target = reconcile._same_path(candidate_home, child_home)
             if not os.path.lexists(directory):
                 continue
-            _require_ordinary_dir(directory)
             unrecognized: list[str] = []
             for filename, expected_forms in allowed.items():
                 path = directory / filename
@@ -694,15 +717,18 @@ class PreparedApplication:
                     raise ValueError(
                         f"Command ownership conflict: global command is not a bounded regular file: {path}"
                     )
-                actual = path.read_bytes().replace(b"\r\n", b"\n")
-                if actual not in expected_forms:
+                raw = path.read_bytes()
+                if raw.replace(b"\r\n", b"\n") not in expected_forms:
                     unrecognized.append(filename)
+                elif is_child_target:
+                    child_baseline[filename] = hashlib.sha256(raw).hexdigest()
             if unrecognized:
                 names = ", ".join(sorted(unrecognized))
                 raise ValueError(
                     "Command ownership conflict: Unrecognized global commands cannot be "
                     f"replaced without incumbent ownership ({names})."
                 )
+        return child_baseline
 
     def argv(self, root: Path, *, repair: bool) -> tuple[str, ...]:
         uv = shutil.which("uv")

@@ -671,6 +671,9 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
             )
 
     def execute(argv: tuple[str, ...]) -> str:
+        from .update_runtime_application import GLOBAL_COMMAND_BASELINE_ENV
+
+        child_env = dict(step.environment)
         try:
             command = list(argv)
             if step.source is not None:
@@ -680,8 +683,11 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
                 if step.source.application is not None:
                     step.source.application.validate(step.payload, step.runtime_root, step.environment)
                     if _is_application_footprint_step(step):
-                        step.source.application.verify_global_commands(
+                        baseline = step.source.application.verify_global_commands(
                             step.runtime_root, step.environment,
+                        )
+                        child_env[GLOBAL_COMMAND_BASELINE_ENV] = json.dumps(
+                            baseline, sort_keys=True,
                         )
                         command = list(argv)
                     else:
@@ -702,7 +708,7 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
         except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
             return f"prepared source execution refused: {error}"
         try:
-            result = run(command)
+            result = run(command, env=child_env)
             if step.name == "agent-worktrees":
                 update_events.installer_diagnostics(
                     "agent-worktrees@copilot-extensions", result.diagnostics,

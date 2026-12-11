@@ -6,6 +6,7 @@ import ast as ast
 import base64
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace as replace
+import hashlib
 import importlib.util
 import json
 import math
@@ -23,6 +24,25 @@ from typing import Any, Callable, Iterator, NamedTuple, cast
 _QUALIFICATION_TIMEOUT = 600
 _PUBLICATION_ALLOWANCE = 60
 APPLICATION_INSTALL_CAPABILITIES = ("global-bin/v1",)
+_GLOBAL_COMMAND_BASELINE_ENV = "COPILOT_EXTENSIONS_GLOBAL_COMMAND_BASELINE"
+
+
+def _expected_global_baseline(replacements: dict[Path, bytes]) -> dict[str, str | None] | None:
+    raw = os.environ.get(_GLOBAL_COMMAND_BASELINE_ENV)
+    if raw is None:
+        return None
+    if len(raw.encode("utf-8")) > 65536:
+        raise ValueError("global command ownership baseline exceeds its size bound")
+    parsed = json.loads(raw)
+    expected_names = {path.name for path in replacements}
+    if not isinstance(parsed, dict) or set(parsed) != expected_names:
+        raise ValueError("global command ownership baseline differs from published commands")
+    validated: dict[str, str | None] = {}
+    for name, digest in parsed.items():
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError(f"global command ownership baseline digest is invalid: {name}")
+        validated[str(name)] = digest
+    return validated
 
 
 def publication_directory(directory: Path, *, root: Path | None = None) -> Path:
@@ -761,7 +781,9 @@ def install(
         _run(record, ["self-install", "--apply"], root, slot, timeout=budgets["start"])
         return {"state": "installed", "slot": str(slot)}
     global_bin = global_bin or Path.home() / ".local" / "bin"
+    publication_directory(global_bin, root=root)
     replacements = _global_replacements(slot, record, global_bin)
+    baseline = _expected_global_baseline(replacements)
     previous = {path: _read(path) for path in replacements}
     selectors = (root / "current-version", root / "last-known-good")
     if arguments and not (record["setup"] or record["start"]):
@@ -793,8 +815,15 @@ def install(
             publishing = False
             try:
                 for path, content in replacements.items():
-                    if _read(path) != previous[path]:
+                    current = _read(path)
+                    if current != previous[path]:
                         raise RuntimeError(f"application launcher changed before publication: {path}")
+                    if baseline is not None:
+                        actual_digest = None if current is None else hashlib.sha256(current).hexdigest()
+                        if actual_digest != baseline[path.name]:
+                            raise RuntimeError(
+                                f"application launcher changed since ownership verification: {path}"
+                            )
                     if previous[path] != content:
                         _write(path, content)
                         written[path] = content
