@@ -1016,3 +1016,123 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
             (external_mp / "plugins" / "efforts").resolve()
         )
 
+    # 5. Missing plugin in explicit external local checkout must stay unavailable (never
+    #    silently substitute the promoted payload).
+    partial_ext_mp = tmp_path / "partial-external-mp"
+    _write_json(
+        partial_ext_mp / ".github" / "plugin" / "marketplace.json",
+        {"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "plugins/efforts"}]},
+    )
+    _write_json(partial_ext_mp / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "5.0.0"})
+    ext_anchor = tmp_path / "ext-anchor-missing-plugin"
+    _write_json(
+        ext_anchor / ".github" / "copilot" / "settings.json",
+        {
+            "enabledPlugins": {
+                "efforts@copilot-extensions": True,
+                "agent-worktrees@copilot-extensions": True,
+            }
+        },
+    )
+    _write_json(
+        ext_anchor / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(partial_ext_mp)}}
+            }
+        },
+    )
+    monkeypatch.setenv(OVERRIDE_ENV, str(footprint))
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", tmp_path / "empty-installed")
+    assert repo_plugin_dir_args(ext_anchor) == [
+        "--plugin-dir", str((partial_ext_mp / "plugins" / "efforts").resolve()),
+    ]
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+
+    # 6. Stale deleted gen-1 controller + valid external target checkout -> rebinds planning
+    #    owner/declaration to target's external source without aborting on deleted gen-1.
+    stale_fp = tmp_path / "stale-ctrl-fp"
+    deleted_gen1 = _make_promoted_footprint(stale_fp, gen_id="gen-1", commit="1" * 40, plugins=("efforts",))
+    _make_promoted_footprint(stale_fp, gen_id="gen-2", commit="2" * 40, plugins=("efforts",))
+    import shutil
+
+    shutil.rmtree(stale_fp / "generations" / "gen-1")
+    stale_ctrl = _init_checkout(tmp_path / "stale-local-ctrl")
+    _write_json(
+        stale_ctrl / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(deleted_gen1)}}
+            }
+        },
+    )
+    monkeypatch.setattr(related_plugins, "control_plane_anchors", lambda: [stale_ctrl])
+    req_stale = asyncio.run(
+        venue_plugins.local_plugin_request(
+            target,
+            str(ext_target),
+            {OVERRIDE_ENV: str(stale_fp)},
+        )
+    )
+    assert req_stale is not None
+    prepared_stale = pr_prep.prepare(req_stale, environment={OVERRIDE_ENV: str(stale_fp)})
+    assert prepared_stale["efforts@copilot-extensions"] == str(
+        (external_mp / "plugins" / "efforts").resolve()
+    )
+
+    # 7. Repeated preparation: checkout starts with unowned gen-1 (containing `efforts`),
+    #    Run 1 registers promoted gen-2 (also containing `efforts`), then active generation
+    #    advances to gen-3 omitting `efforts` -> Run 2 with allow_missing=True persists gen-3
+    #    on disk, omits `efforts` without origin-mismatch error, and preserves authored gen-1 recovery.
+    repeat_fp = tmp_path / "repeat-omitted-fp"
+    rep_gen1 = _make_promoted_footprint(repeat_fp, gen_id="gen-1", commit="1" * 40, plugins=("efforts", "agent-worktrees"))
+    _make_promoted_footprint(repeat_fp, gen_id="gen-2", commit="2" * 40, plugins=("efforts", "agent-worktrees"))
+    rep_checkout = _init_checkout(tmp_path / "repeat-omitted-checkout")
+    _write_json(
+        rep_checkout / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(rep_gen1)}}
+            }
+        },
+    )
+    rep_ctrl = _init_checkout(tmp_path / "repeat-omitted-ctrl")
+    plan1 = pr_refl.build_plan(
+        [{"source": "efforts@copilot-extensions", "enable": True, "allow_missing": True}],
+        [rep_ctrl],
+        allow_external=True,
+        local_mode="reference",
+        target_checkout=rep_checkout,
+        environment={OVERRIDE_ENV: str(repeat_fp)},
+    )
+    res_run1 = pr_prep.prepare(
+        {**plan1, "repo": str(rep_checkout), "local_mode": "reference"},
+        environment={OVERRIDE_ENV: str(repeat_fp)},
+    )
+    assert "efforts@copilot-extensions" in res_run1
+
+    rep_gen3 = _make_promoted_footprint(repeat_fp, gen_id="gen-3", commit="3" * 40, plugins=("agent-worktrees",))
+    plan2 = pr_refl.build_plan(
+        [{"source": "efforts@copilot-extensions", "enable": True, "allow_missing": True}],
+        [rep_ctrl],
+        allow_external=True,
+        local_mode="reference",
+        target_checkout=rep_checkout,
+        environment={OVERRIDE_ENV: str(repeat_fp)},
+    )
+    res_run2 = pr_prep.prepare(
+        {**plan2, "repo": str(rep_checkout), "local_mode": "reference"},
+        environment={OVERRIDE_ENV: str(repeat_fp)},
+    )
+    assert "efforts@copilot-extensions" not in res_run2
+    disk_mp_after = local_marketplace_path(
+        "copilot-extensions", read_repo_settings(rep_checkout), repo_dir=rep_checkout,
+    )
+    assert disk_mp_after is not None and disk_mp_after.resolve() == rep_gen3.resolve()
+    rep_receipt = pr_reg.strict_json(
+        rep_checkout / ".git" / "copilot-venue-plugins" / "ownership.json"
+    )
+    rep_authored = pr_reg._operator_settings(rep_checkout, rep_receipt)
+    assert rep_authored.marketplaces["copilot-extensions"]["source"]["path"] == str(rep_gen1)
+
+

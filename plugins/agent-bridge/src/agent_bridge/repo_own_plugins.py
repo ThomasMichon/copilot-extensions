@@ -261,9 +261,20 @@ def repo_plugin_dir_args(anchor: str | Path | None) -> list[str]:
             staged_local.append(source)
 
         installed_fallbacks: list[str] = []
+        declared_promoted_local = local_marketplace_path(
+            PROMOTED_MARKETPLACE_NAME, settings, repo_dir=anchor,
+        )
+        external_local_checkout = (
+            declared_promoted_local is not None
+            and promoted.configured_root is not None
+            and not _is_within_footprint(declared_promoted_local, promoted.configured_root)
+        )
         for source in res.unresolved:
             name, marketplace = split_source(source)
             if marketplace == PROMOTED_MARKETPLACE_NAME and promoted.configured:
+                if external_local_checkout:
+                    unavailable.append(source)
+                    continue
                 promoted_dir = _resolve_promoted_plugin(name, promoted)
                 if promoted_dir is None:
                     unavailable.append(source)

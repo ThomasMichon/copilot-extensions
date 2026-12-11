@@ -338,6 +338,10 @@ def build_plan(
                     )
                 except OSError:
                     external_owner = False
+            if external_owner:
+                owners[_PROMOTED_MP] = (target_root, target_settings)
+                if _PROMOTED_MP in target_settings.marketplaces:
+                    declarations[_PROMOTED_MP] = target_settings.marketplaces[_PROMOTED_MP]
         if not external_owner:
             override = resolve_promoted_marketplace_override(env=environment)
             if override is not None:

@@ -464,6 +464,7 @@ def register_prepared(
                 marketplace in owned_marketplaces
                 and marketplace in authored_operator.marketplaces
                 and marketplace not in reconciled_marketplaces
+                and marketplace not in promoted_marketplaces
             ):
                 marketplaces.pop(marketplace, None)
                 owned_marketplaces.pop(marketplace, None)
@@ -471,6 +472,27 @@ def register_prepared(
                 origins.pop(marketplace, None)
                 origin_active.pop(marketplace, None)
             inventory_sources.pop(source, None)
+        for marketplace, promoted_def in promoted_marketplaces.items():
+            if marketplace in reconciled_marketplaces:
+                continue
+            current = operator_marketplaces.get(marketplace)
+            promoted_root = local_marketplace_path(
+                marketplace, RepoPluginSettings(marketplaces={marketplace: promoted_def}), repo_dir=repo,
+            )
+            authored_local = local_marketplace_path(marketplace, authored_operator, repo_dir=repo)
+            native_reference = (
+                promoted_root is not None
+                and authored_operator.marketplaces.get(marketplace) is not None
+                and authored_local is not None
+                and authored_local.resolve() == promoted_root.resolve()
+            )
+            if not native_reference:
+                if current is not None and marketplace not in owned_marketplaces:
+                    origins[marketplace] = current
+                    origin_active[marketplace] = True
+                marketplaces[marketplace] = promoted_def
+                owned_marketplaces[marketplace] = promoted_def
+                reference_marketplaces[marketplace] = promoted_def
         effective = RepoPluginSettings(
             enabled={**authored_operator.enabled, **plugins},
             marketplaces={**authored_operator.marketplaces, **marketplaces},
