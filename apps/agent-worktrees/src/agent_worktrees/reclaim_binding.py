@@ -17,15 +17,18 @@ _DEFAULT_FIND_BY_CWD = tracking.find_worktree_id_by_cwd
 _DEFAULT_FIND_BY_SESSION = tracking.find_worktree_id_by_session
 
 
-def _build_record_lookup() -> tuple[list[tuple[str, str]], dict[str, str | None]]:
-    """Load the active project's tracked records once for cwd/session resolution."""
-    try:
-        tracking_path = cfg.tracking_dir()
-        if not tracking_path.exists():
+def _build_record_lookup(
+    records: Iterable[tracking.WorktreeRecord] | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, str | None]]:
+    """Load (or reuse) the active project's tracked records for cwd/session resolution."""
+    if records is None:
+        try:
+            tracking_path = cfg.tracking_dir()
+            if not tracking_path.exists():
+                return [], {}
+            records = tracking.list_records(tracking_path, copy_records=False)
+        except Exception:
             return [], {}
-        records = tracking.list_records(tracking_path, copy_records=False)
-    except Exception:
-        return [], {}
     cwd_entries: list[tuple[str, str]] = []
     session_matches: dict[str, set[str]] = {}
     for rec in records:
@@ -63,6 +66,7 @@ def resolve_bound_copilots(
     table: dict[int, dict[str, Any]] | None = None,
     session_ids: Iterable[str] | None = None,
     strict: bool = False,
+    records: Iterable[tracking.WorktreeRecord] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve lock-backed live Copilots and their mux/bare/unknown homing.
 
@@ -172,7 +176,7 @@ def resolve_bound_copilots(
             wt_id = worktree_id
         elif use_batch_lookup:
             if batch_lookup is None:
-                batch_lookup = _build_record_lookup()
+                batch_lookup = _build_record_lookup(records)
             cwd_entries, session_map = batch_lookup
             wt_id = _lookup_cwd(cwd, cwd_entries) if cwd else None
             if wt_id is None and cwd:

@@ -33,7 +33,13 @@ def list_sessions(mux_bin: str) -> dict[str, tuple[int, str]] | None:
 
     if is_psmux(mux_bin):
         from agent_remote_driver.mux_observation import list_psmux
+        from . import psmux_observation
 
+        if (
+            list_psmux is psmux_observation._DEFAULT_LIST_PSMUX
+            and psmux_observation.in_sweep_display_scope()
+        ):
+            return psmux_observation.list_session_memberships_for_sweep()
         observed = list_psmux()
         if observed is None or any(o.status not in {"present", "absent"} for o in observed.values()):
             return None

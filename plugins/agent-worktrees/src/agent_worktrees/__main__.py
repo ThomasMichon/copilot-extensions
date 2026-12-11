@@ -3228,7 +3228,7 @@ def _monitor_sweep(
     roster_failure: Callable[[Exception], object] | None = None,
 ) -> int:
     """One coalescing pass over the Step 4 served-session union."""
-    from . import config_cache as _config_cache, list_cli as _list_cli, mux_status_link as _mux_status_link, resident_push as _resident_push, status_bar_cli as _status_bar_cli, status_monitor_runtime as _smr, status_updater_cli as _status_updater_cli
+    from . import config_cache as _config_cache, list_cli as _list_cli, mux_status_link as _mux_status_link, psmux_observation as _psmux_obs, resident_push as _resident_push, status_bar_cli as _status_bar_cli, status_monitor_runtime as _smr, status_updater_cli as _status_updater_cli
     from .worktrees_producer import publish_project_rosters
 
     _monitor_list_sessions = _self_override("_monitor_list_sessions", _smr._monitor_list_sessions)
@@ -3260,15 +3260,16 @@ def _monitor_sweep(
     live: dict[str, tuple[int, str]] = {}
     stale_sessions: list[str] = []
     if mux_bin:
-        observed_live = _monitor_list_sessions(mux_bin)
-        observed = publish_mux_observation(
-            mux_bin, observed_live, catalog_observer, lambda: publish_project_rosters(
-                picker_projects or set(), interval=interval, project_lock=project_lock,
-                lifecycle_priority=lifecycle_priority, governance=governance,
-                segment_cache=segment_cache, config_cache_for_project=config_cache_for_project,
-                roster_publisher=roster_publisher, warm_list_cache=_warm_list_cache_for_active_project,
-            ) if roster_publisher is not None else None, roster_failure,
-        )
+        with _psmux_obs.sweep_display_scope():
+            observed_live = _monitor_list_sessions(mux_bin)
+            observed = publish_mux_observation(
+                mux_bin, observed_live, catalog_observer, lambda: publish_project_rosters(
+                    picker_projects or set(), interval=interval, project_lock=project_lock,
+                    lifecycle_priority=lifecycle_priority, governance=governance,
+                    segment_cache=segment_cache, config_cache_for_project=config_cache_for_project,
+                    roster_publisher=roster_publisher, warm_list_cache=_warm_list_cache_for_active_project,
+                ) if roster_publisher is not None else None, roster_failure,
+            )
         if observed is not None:
             return observed
         live = cast(dict[str, tuple[int, str]], observed_live)
