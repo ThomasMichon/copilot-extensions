@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,6 @@ from . import (
     session_lease,
     tracking,
     tracking_claims,
-    worktree_identity,
 )
 
 _AGENT_BOUND_STATES = frozenset({"bound-here", "handed-off"})
@@ -113,12 +113,32 @@ def _collect_node_blockers_and_steps(
     dirty_count: int,
     *,
     child_steps_present: bool,
+    unsettled_finalized_children: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Classify local (non-child-worktree) blockers and emit ordered steps for one node."""
     blockers: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
     wid = rec.worktree_id
     proj_prefix = f"agent-worktrees --project {project}"
+
+    # 0. Active outbound worktree claims targeting children that are already finalized
+    # (settlement of the parent's claim failed or lagged — finalize's obligation gate still blocks).
+    for child_ref in unsettled_finalized_children or ():
+        blockers.append({
+            "code": "unsettled-finalized-child-claim",
+            "ref": child_ref,
+            "detail": f"parent still holds unsettled worktree claim on already-finalized child {child_ref}",
+            "safe_automatic": True,
+        })
+        steps.append(_step_dict(
+            project=project,
+            worktree_id=wid,
+            role=role,
+            category="settle-finalized-child-claim",
+            safe_automatic=True,
+            summary=f"Settle parent {wid}'s lingering active claim on finalized child {child_ref}",
+            command=f"{proj_prefix} claims sweep --apply",
+        ))
 
     # 1. Active effort binding
     if rec.active_effort is not None:
@@ -137,7 +157,7 @@ def _collect_node_blockers_and_steps(
                 f"Verify active effort {rec.active_effort.path} "
                 f"(slice: {rec.active_effort.slice}) reaches Done before finalizing {wid}"
             ),
-            command=f"{proj_prefix} effort-focus show --json",
+            command=f"{proj_prefix} effort-focus show --worktree-id {wid} --json",
         ))
 
     # 2. Local git content state
@@ -169,7 +189,22 @@ def _collect_node_blockers_and_steps(
             category="review-unlanded-wip",
             safe_automatic=False,
             summary=f"Review unlanded commits on {wid} ({git_state}): publish/merge or obtain approval before discarding",
-            command=f"{proj_prefix} finalize --explain-landing",
+            command=f"{proj_prefix} finalize --worktree-id {wid} --explain-landing",
+        ))
+    elif git_state == "unknown":
+        blockers.append({
+            "code": "git-state-unknown",
+            "detail": "local Git state could not be classified",
+            "safe_automatic": False,
+        })
+        steps.append(_step_dict(
+            project=project,
+            worktree_id=wid,
+            role=role,
+            category="inspect-unknown-git-state",
+            safe_automatic=False,
+            summary=f"Inspect Git state of {wid} manually because local classification was unavailable",
+            command=f"git -C \"{rec.worktree_path}\" status --short",
         ))
 
     # 3. Tracked PRs
@@ -188,7 +223,7 @@ def _collect_node_blockers_and_steps(
             category="reconcile-open-pr",
             safe_automatic=False,
             summary=f"Reconcile or land open PR(s) {nums} on {wid}",
-            command=f"{proj_prefix} status --json",
+            command=f"{proj_prefix} list --worktree-id {wid} --json",
         ))
     elif rec.prs and not any(pr.state == "merged" for pr in rec.prs) and git_state not in ("completed", "missing") and rec.status != "finalized":
         nums = ", ".join(f"#{pr.number}" if pr.number is not None else "?" for pr in rec.prs)
@@ -204,7 +239,7 @@ def _collect_node_blockers_and_steps(
             category="review-closed-unmerged-pr",
             safe_automatic=False,
             summary=f"Confirm disposition of closed-unmerged PR(s) {nums} on {wid}",
-            command=f"{proj_prefix} finalize --explain-landing",
+            command=f"{proj_prefix} finalize --worktree-id {wid} --explain-landing",
         ))
 
     # 4. Outbound claims (non-worktree + at-rest worktree claims)
@@ -263,22 +298,32 @@ def _collect_node_blockers_and_steps(
             command=f"{proj_prefix} claims sweep --apply",
         ))
 
-    if live_session_claims and rec.status == "finalized":
+    # Session claims are advisory for finalize on non-finalized nodes, but still
+    # hold cleanup until the session exits or its lease expires.
+    if live_session_claims:
+        is_finalized = rec.status == "finalized"
         blockers.append({
-            "code": "live-session-claims",
+            "code": "live-session-claims" if is_finalized else "active-session-claims",
             "count": len(live_session_claims),
-            "detail": f"{len(live_session_claims)} non-expired session claim(s) still held on finalized record",
+            "detail": (
+                f"{len(live_session_claims)} non-expired session claim(s) still held on finalized record"
+                if is_finalized
+                else f"{len(live_session_claims)} active/unexpired session claim(s) hold checkout cleanup (advisory for finalize)"
+            ),
+            "blocks_finalize": is_finalized,
+            "blocks_cleanup": True,
             "safe_automatic": False,
         })
-        steps.append(_step_dict(
-            project=project,
-            worktree_id=wid,
-            role=role,
-            category="inspect-session-claims",
-            safe_automatic=False,
-            summary=f"Confirm session(s) on finalized {wid} have exited or wait for lease expiry",
-            command=f"{proj_prefix} claims show --worktree-id {wid} --json",
-        ))
+        if is_finalized:
+            steps.append(_step_dict(
+                project=project,
+                worktree_id=wid,
+                role=role,
+                category="inspect-session-claims",
+                safe_automatic=False,
+                summary=f"Confirm session(s) on finalized {wid} have exited or wait for lease expiry",
+                command=f"{proj_prefix} claims show --worktree-id {wid} --json",
+            ))
 
     for claim in other_unsettled:
         if claim.kind == "pr":
@@ -366,21 +411,31 @@ def _collect_node_blockers_and_steps(
             command=f"{proj_prefix} follow-ups {wid} --json",
         ))
 
-    # 6. Finalize step when not yet finalized
-    has_manual_blocker = any(not b.get("safe_automatic", False) for b in blockers)
+    # 6. Finalize step when not yet finalized (session claims are advisory for finalize)
+    has_manual_finalize_blocker = any(
+        not b.get("safe_automatic", False) and b.get("blocks_finalize", True)
+        for b in blockers
+    )
+    has_manual_cleanup_blocker = any(
+        not b.get("safe_automatic", False) and b.get("blocks_cleanup", True)
+        for b in blockers
+    )
     if rec.status != "finalized":
         steps.append(_step_dict(
             project=project,
             worktree_id=wid,
             role=role,
             category="finalize-worktree",
-            safe_automatic=(not has_manual_blocker and not child_steps_present),
+            safe_automatic=(not has_manual_finalize_blocker and not child_steps_present),
             summary=f"Finalize {role} worktree {wid} in {project}",
-            command=f"{proj_prefix} finalize",
+            command=f"{proj_prefix} finalize --worktree-id {wid}",
         ))
 
-    # 7. Cleanup step (joint --paired for harness pairs; ordinary cleanup for unpaired children/roots;
-    # companions are removed jointly with their harness parent, not independently).
+    # 7. Cleanup step:
+    # - worktree-paired harness -> joint --paired cleanup
+    # - anchor-paired harness (pair_kind == "anchor") or unpaired -> ordinary cleanup
+    #   (leaves a shared knowledge anchor untouched)
+    # - worktree companion -> removed jointly with its harness parent, never independently
     if role != "companion":
         if rec.is_paired and rec.pair_role == "harness" and rec.pair_kind == "worktree":
             steps.append(_step_dict(
@@ -388,17 +443,17 @@ def _collect_node_blockers_and_steps(
                 worktree_id=wid,
                 role=role,
                 category="joint-paired-cleanup",
-                safe_automatic=(not has_manual_blocker and not child_steps_present),
+                safe_automatic=(not has_manual_cleanup_blocker and not child_steps_present),
                 summary=f"Remove finalized harness/knowledge pair together for {wid}",
                 command=f"{proj_prefix} cleanup --worktree-id {wid} --paired --json",
             ))
-        elif not rec.is_paired:
+        elif not rec.is_paired or (rec.pair_role == "harness" and rec.pair_kind == "anchor"):
             steps.append(_step_dict(
                 project=project,
                 worktree_id=wid,
                 role=role,
                 category="cleanup-worktree",
-                safe_automatic=(not has_manual_blocker and not child_steps_present),
+                safe_automatic=(not has_manual_cleanup_blocker and not child_steps_present),
                 summary=f"Remove finalized checkout for {wid}",
                 command=f"{proj_prefix} cleanup --worktree-id {wid} --json",
             ))
@@ -465,10 +520,17 @@ def build_closeout_plan(
         child_refs: list[tuple[str, str, str]] = []  # (child_proj, child_wid, child_role)
         seen_edges: set[tuple[str, str]] = set()
 
-        # Traverse active outbound worktree claims first (excluding paired companion,
-        # which is handled right after ordinary children so the pair settles cleanly).
+        # Traverse active outbound worktree claims first (excluding worktree-kind
+        # paired companion, which is handled right after ordinary children so the
+        # pair settles cleanly). Anchor-kind pairs reference a shared anchor, not
+        # a tracked companion worktree.
         pair_edge: tuple[str, str] | None = None
-        if rec.is_paired and rec.pair_role == "harness" and rec.pair_ref:
+        if (
+            rec.is_paired
+            and rec.pair_role == "harness"
+            and rec.pair_kind == "worktree"
+            and rec.pair_ref
+        ):
             parsed_pair = tracking_claims.parse_claim_ref(rec.pair_ref)
             if (
                 parsed_pair is not None
@@ -478,6 +540,8 @@ def build_closeout_plan(
             ):
                 pair_edge = (parsed_pair.project, parsed_pair.worktree_id)
 
+        unsettled_finalized_children: list[str] = []
+        active_child_claim_refs: dict[tuple[str, str], str] = {}
         for claim in rec.resources:
             if claim.kind != "worktree" or not claim.is_unsettled:
                 continue
@@ -510,6 +574,7 @@ def build_closeout_plan(
                 child_had_steps = True
                 continue
             edge = (parsed.project, parsed.worktree_id)
+            active_child_claim_refs[edge] = claim.ref
             if pair_edge is not None and edge == pair_edge:
                 continue
             if edge not in seen_edges:
@@ -522,6 +587,14 @@ def build_closeout_plan(
 
         for c_proj, c_wid, c_role in child_refs:
             before_count = len(ordered_steps)
+            c_rec, _c_err = _load_local(c_proj, c_wid)
+            c_edge = (c_proj, c_wid)
+            # If the child is already finalized but the parent still holds an active
+            # claim on it, settle the parent's claim BEFORE child cleanup removes
+            # the child's record (so sweep can still prove the child finalized).
+            if c_rec is not None and c_rec.status == "finalized" and c_edge in active_child_claim_refs:
+                unsettled_finalized_children.append(active_child_claim_refs[c_edge])
+                child_had_steps = True
             sub_blocked = _visit(c_proj, c_wid, role=c_role, chain=here)
             if sub_blocked or len(ordered_steps) > before_count:
                 child_had_steps = True
@@ -535,8 +608,19 @@ def build_closeout_plan(
             git_state,
             dirty_count,
             child_steps_present=child_had_steps,
+            unsettled_finalized_children=unsettled_finalized_children,
         )
-        ordered_steps.extend(node_steps)
+        # Ensure unsettled-finalized-child settlement steps run BEFORE any child cleanup
+        # step that removes the finalized child record.
+        settle_steps = [s for s in node_steps if s["category"] == "settle-finalized-child-claim"]
+        other_steps = [s for s in node_steps if s["category"] != "settle-finalized-child-claim"]
+        if settle_steps:
+            first_cleanup = next(
+                (i for i, s in enumerate(ordered_steps) if s["category"] in ("cleanup-worktree", "joint-paired-cleanup")),
+                len(ordered_steps),
+            )
+            ordered_steps[first_cleanup:first_cleanup] = settle_steps
+        ordered_steps.extend(other_steps)
         nodes.append({
             "project": proj,
             "worktree_id": wid,
@@ -566,8 +650,17 @@ def build_closeout_plan(
         step["order"] = idx
 
     total_blockers = sum(len(node["blockers"]) for node in nodes) + len(unresolved)
+    finalize_blockers = (
+        sum(
+            1
+            for node in nodes
+            for b in node["blockers"]
+            if b.get("blocks_finalize", True)
+        )
+        + len(unresolved)
+    )
     ready_to_finalize = (
-        total_blockers == 0
+        finalize_blockers == 0
         and root_rec.status != "finalized"
         and all(node["status"] == "finalized" for node in nodes if node["role"] != "root")
     )
@@ -583,13 +676,33 @@ def build_closeout_plan(
     }
 
 
+def _resolve_worktree_id_read_only(raw_wid: str | None) -> str | None:
+    """Resolve explicit or CWD worktree ID strictly read-only (never adopts)."""
+    if raw_wid is not None:
+        return raw_wid.strip() or None
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    return tracking.find_worktree_id_by_cwd(cwd)
+
+
 def cmd_closeout_plan(args: argparse.Namespace) -> int:
     """``agent-worktrees closeout-plan [--worktree-id ID] [--json]``."""
     config = cfg.load_config()
     raw_wid = getattr(args, "worktree_id", None)
-    wt_id = worktree_identity._infer_worktree_id(raw_wid, config)
-    if not wt_id or not _safe_id(wt_id):
-        msg = f"closeout-plan: invalid or unresolved worktree id: {raw_wid or wt_id!r}"
+    wt_id = _resolve_worktree_id_read_only(raw_wid)
+    if not wt_id:
+        msg = (
+            "closeout-plan: current directory is not a tracked worktree "
+            "(pass --worktree-id <id> to inspect a specific worktree)"
+        )
+        if getattr(args, "json", False):
+            return output._json_error(msg, 1)
+        output.err(msg)
+        return 1
+    if not _safe_id(wt_id):
+        msg = f"closeout-plan: invalid worktree id: {wt_id!r}"
         if getattr(args, "json", False):
             return output._json_error(msg, 2)
         output.err(msg)

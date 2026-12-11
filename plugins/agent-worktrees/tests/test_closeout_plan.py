@@ -20,7 +20,6 @@ from agent_worktrees import (
     sessions,
     tracking,
     tracking_claims,
-    worktree_identity,
 )
 
 
@@ -164,7 +163,6 @@ def test_closeout_plan_topological_bottom_up_order_across_child_companion_and_bl
         lambda *a, **k: types.SimpleNamespace(machine="test-host", repo_name="harness"),
     )
     monkeypatch.setattr(cfg, "active_project", lambda: "harness")
-    monkeypatch.setattr(worktree_identity, "_infer_worktree_id", lambda wid, _c: wid or "root-wt")
 
     rc = closeout_plan_cli.cmd_closeout_plan(
         m.build_parser().parse_args(["closeout-plan", "--worktree-id", "root-wt", "--json"])
@@ -232,3 +230,78 @@ def test_closeout_plan_handles_cycles_and_missing_records_safely(
     assert "cycle-detected" in cats
     assert "missing-or-unreadable-record" in cats
     assert plan["ready_to_finalize"] is False
+
+
+def test_closeout_plan_covers_unsettled_finalized_child_unknown_git_active_session_anchor_pair_and_readonly_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cfg, "project_dir", lambda project=None: tmp_path / (project or "p"))
+
+    # 1. Parent with active claim on an already-finalized child -> NOT ready_to_finalize,
+    #    settlement step emitted BEFORE child cleanup and parent finalize, with --worktree-id on finalize.
+    _write_record(tmp_path, "lib", "done-child", status="finalized")
+    _write_record(
+        tmp_path, "p", "parent-wt", status="active",
+        resources=[
+            tracking_claims.ResourceClaim(kind="worktree", ref="test-host/lib/done-child", state="active"),
+        ],
+    )
+    monkeypatch.setattr(closeout_plan_cli, "_classify_git_read_only", lambda rec, proj: ("completed", 0))
+    plan1 = closeout_plan_cli.build_closeout_plan("parent-wt", "p", machine="test-host")
+    assert plan1["ready_to_finalize"] is False
+    steps1 = plan1["steps"]
+    idx_settle = next(i for i, s in enumerate(steps1) if s["category"] == "settle-finalized-child-claim")
+    idx_child_clean = next(i for i, s in enumerate(steps1) if s["worktree_id"] == "done-child" and s["category"] == "cleanup-worktree")
+    idx_parent_fin = next(i for i, s in enumerate(steps1) if s["worktree_id"] == "parent-wt" and s["category"] == "finalize-worktree")
+    assert idx_settle < idx_child_clean < idx_parent_fin
+    assert "--worktree-id parent-wt" in steps1[idx_parent_fin]["command"]
+
+    # 2. Unknown Git state adds manual blocker and prevents ready_to_finalize.
+    _write_record(tmp_path, "p", "wt-unknown", status="active")
+    monkeypatch.setattr(closeout_plan_cli, "_classify_git_read_only", lambda rec, proj: ("unknown", 0))
+    plan2 = closeout_plan_cli.build_closeout_plan("wt-unknown", "p", machine="test-host")
+    assert plan2["ready_to_finalize"] is False
+    assert any(b["code"] == "git-state-unknown" for b in plan2["nodes"][0]["blockers"])
+    fin2 = next(s for s in plan2["steps"] if s["category"] == "finalize-worktree")
+    assert fin2["safe_automatic"] is False
+
+    # 3. Non-finalized node with live session claim: advisory for finalize (ready_to_finalize=True),
+    #    but holds cleanup (cleanup step safe_automatic=False).
+    _write_record(
+        tmp_path, "p", "wt-live-sess", status="active", session_id="s-live",
+        resources=[
+            tracking_claims.ResourceClaim(kind="session", ref="test-host/p/wt-live-sess#s-live", state="active"),
+        ],
+    )
+    monkeypatch.setattr(closeout_plan_cli, "_classify_git_read_only", lambda rec, proj: ("completed", 0))
+    plan3 = closeout_plan_cli.build_closeout_plan("wt-live-sess", "p", machine="test-host")
+    assert plan3["ready_to_finalize"] is True
+    assert any(b["code"] == "active-session-claims" for b in plan3["nodes"][0]["blockers"])
+    clean3 = next(s for s in plan3["steps"] if s["category"] == "cleanup-worktree")
+    assert clean3["safe_automatic"] is False
+
+    # 4. Anchor-kind pair (pair_kind == "anchor") does NOT invent a missing companion record
+    #    and emits ordinary cleanup for the harness checkout.
+    anchor_rec = _write_record(tmp_path, "p", "wt-anchor-pair", status="finalized")
+    anchor_path = tmp_path / "p" / "worktrees" / "wt-anchor-pair.yaml"
+    anchor_rec = tracking.load_record(anchor_path)
+    anchor_rec.pair_id = "pair-anchor"
+    anchor_rec.pair_role = "harness"
+    anchor_rec.pair_kind = "anchor"
+    anchor_rec.pair_ref = "test-host/knowledge/@anchor"
+    tracking.save_record(anchor_rec, anchor_path)
+    plan4 = closeout_plan_cli.build_closeout_plan("wt-anchor-pair", "p", machine="test-host")
+    assert plan4["unresolved"] == []
+    assert [s["category"] for s in plan4["steps"]] == ["cleanup-worktree"]
+
+    # 5. Omitted --worktree-id uses read-only lookup and refuses unregistered CWD without adopting.
+    monkeypatch.setattr(
+        cfg, "load_config",
+        lambda *a, **k: types.SimpleNamespace(machine="test-host", repo_name="p"),
+    )
+    monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda _cwd: None)
+    rc_unreg = closeout_plan_cli.cmd_closeout_plan(
+        m.build_parser().parse_args(["closeout-plan", "--json"])
+    )
+    assert rc_unreg == 1
+    assert "not a tracked worktree" in json.loads(capfd.readouterr().out)["error"]
