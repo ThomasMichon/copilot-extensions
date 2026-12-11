@@ -237,6 +237,9 @@ def run(
         elif args.command in ("comment", "review"):
             from .native_feedback import run as feedback_run
             code, payload = feedback_run(args, launch)
+        elif args.command == "close":
+            from .native_close import run as close_run
+            code, payload = close_run(args, launch)
         elif args.command == "nudge":
             from .native_reviewer_request import run as nudge_run
             code, payload = nudge_run(args, launch)
@@ -264,6 +267,9 @@ def run(
         elif args.command in ("comment", "review"):
             from .native_feedback import failure as feedback_failure
             payload = feedback_failure(args, str(exc))
+        elif args.command == "close":
+            from .native_close import failure as close_failure
+            payload = close_failure(args, str(exc))
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     elif payload.get("error"):
