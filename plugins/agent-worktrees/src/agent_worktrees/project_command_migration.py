@@ -6,12 +6,15 @@ import json
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from types import MappingProxyType
+from typing import Any
 
 from packaging.version import InvalidVersion, Version
 
+from . import config as cfg
 from . import project_command_templates as templates
+from . import registry_paths
 
 
 @dataclass(frozen=True)
@@ -50,7 +53,7 @@ def admit_transfer(project: str) -> CommandAdmission:
     return CommandAdmission(False, _capture_admission_bytes(project))
 
 
-def _json(path: Path) -> dict:
+def _json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else {}
@@ -58,18 +61,41 @@ def _json(path: Path) -> dict:
         return {}
 
 
+def _strip_extended_prefix(value: str) -> str:
+    if value.startswith(("\\\\?\\", "//?/")):
+        rest = value[4:]
+        if rest[:4].casefold() in ("unc\\", "unc/"):
+            return ("\\\\" if value.startswith("\\\\") else "//") + rest[4:]
+        if len(rest) >= 2 and rest[1] == ":":
+            return rest
+    return value
+
+
 def _path_equal(left: str, right: str) -> bool:
-    return bool(left and right) and Path(left).resolve() == Path(right).resolve()
+    if not (left and right):
+        return False
+    return Path(_strip_extended_prefix(left)).resolve() == Path(_strip_extended_prefix(right)).resolve()
 
 
-def _forward(old: dict, current: dict) -> bool:
+def _same_owner(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    from . import installer as inst
+
+    if inst._same_identity(left, right, inst._OWNER_IDENTITY_FIELDS):
+        return True
+    non_path = tuple(f for f in inst._OWNER_IDENTITY_FIELDS if f != "payload_root")
+    return inst._same_identity(left, right, non_path) and _path_equal(
+        str(left.get("payload_root") or ""), str(right.get("payload_root") or ""),
+    )
+
+
+def _forward(old: dict[str, Any], current: dict[str, Any]) -> bool:
     try:
         return Version(old["plugin_version"]) <= Version(current["plugin_version"])
     except (KeyError, InvalidVersion, TypeError):
         return False
 
 
-def snapshot_lineage(payload: Path, owner: dict, runtime: Path) -> bool:
+def snapshot_lineage(payload: Path, owner: dict[str, Any], runtime: Path) -> bool:
     """A legacy snapshot must belong to this runtime's exact recorded source."""
     from . import installer as inst
 
@@ -82,8 +108,8 @@ def snapshot_lineage(payload: Path, owner: dict, runtime: Path) -> bool:
     if not isinstance(source, dict):
         return False
     old = {"plugin_version": manifest.get("version")}
-    return (
-        _path_equal(str(source.get("path") or ""), owner.get("payload_root", ""))
+    return bool(
+        _path_equal(str(source.get("path") or ""), str(owner.get("payload_root") or ""))
         and source.get("plugin") == owner.get("plugin") == manifest.get("name")
         and bool(owner.get("repository"))
         and manifest.get("repository") == owner["repository"]
@@ -93,12 +119,12 @@ def snapshot_lineage(payload: Path, owner: dict, runtime: Path) -> bool:
     )
 
 
-def same_lineage(receipt: dict, owner: dict) -> bool:
+def same_lineage(receipt: dict[str, Any], owner: dict[str, Any]) -> bool:
     """Preserve physical equality; admit only proven forward relocations."""
     from . import installer as inst
 
     previous = receipt.get("owner", {})
-    if inst._same_identity(previous, owner, inst._OWNER_IDENTITY_FIELDS):
+    if _same_owner(previous, owner):
         return True
     runtime = receipt.get("runtime", {})
     if not isinstance(runtime, dict) or not _path_equal(
@@ -110,7 +136,7 @@ def same_lineage(receipt: dict, owner: dict) -> bool:
     if not owner.get("repository") or not _forward(previous, owner):
         return False
     if owner.get("marketplace_id") and owner.get("install_receipt"):
-        return previous.get("marketplace") == owner.get("marketplace")
+        return bool(previous.get("marketplace") == owner.get("marketplace"))
     old = Path(previous.get("payload_root", ""))
     if previous.get("marketplace") != "local":
         return False
@@ -122,18 +148,45 @@ def same_lineage(receipt: dict, owner: dict) -> bool:
     # A recorded legacy runtime may have moved from checkout to marketplace.
     # Its deploy manifest, not a matching repository URL alone, selects the owner.
     source = _json(inst.install_dir() / "deploy-manifest.json").get("source", {})
-    return (
+    return bool(
         isinstance(source, dict)
         and not owner.get("marketplace_id") and not owner.get("install_receipt")
         and owner.get("marketplace") not in ("", "local")
         and source.get("kind") == "marketplace"
         and source.get("plugin") == previous.get("plugin") == owner.get("plugin")
-        and _path_equal(str(source.get("path") or ""), owner.get("payload_root", ""))
+        and _path_equal(str(source.get("path") or ""), str(owner.get("payload_root") or ""))
         and source.get("version") == owner.get("plugin_version")
     )
 
 
-def _candidate_payload(project: str, contents: dict[str, bytes], owner: dict) -> Path | None:
+def _historical_user_bins(user_bin: PurePath | None, *, windows: bool) -> tuple[PurePath | None, ...]:
+    """Return ``user_bin`` plus its pre-E15 Windows ``\\\\?\\`` extended-length variant."""
+    if user_bin is None:
+        return (None,)
+    if not windows:
+        return (user_bin,)
+    raw = str(user_bin)
+    candidates: list[PurePath] = [user_bin]
+    if raw.startswith("\\\\?\\"):
+        if raw[:8].casefold() == "\\\\?\\unc\\":
+            candidates.append(PureWindowsPath("\\\\" + raw[8:]))
+        elif len(raw) >= 6 and raw[5] == ":":
+            candidates.append(PureWindowsPath(raw[4:]))
+    elif raw.startswith("\\\\"):
+        candidates.append(PureWindowsPath("\\\\?\\UNC\\" + raw[2:]))
+    elif len(raw) >= 3 and raw[1] == ":" and raw[2] in ("\\", "/"):
+        candidates.append(PureWindowsPath("\\\\?\\" + raw.replace("/", "\\")))
+    return tuple(candidates)
+
+
+def _is_windows() -> bool:
+    from . import installer as inst
+
+    platform_mod = getattr(inst, "platform")
+    return bool(platform_mod.system() == "Windows")
+
+
+def _candidate_payload(project: str, contents: dict[str, bytes], owner: dict[str, Any]) -> Path | None:
     """Use only this owner or its recorded legacy runtime snapshots."""
     from . import installer as inst
 
@@ -142,6 +195,8 @@ def _candidate_payload(project: str, contents: dict[str, bytes], owner: dict) ->
     snapshots = inst.install_dir() / "snapshots"
     if snapshots.is_dir():
         candidates += [p for p in snapshots.iterdir() if p.is_dir() and snapshot_lineage(p, owner, inst.install_dir())]
+    windows = _is_windows()
+    user_bin = inst.local_bin() if registry_paths.installation_context() is None else None
     for payload in candidates:
         # User-side shortcuts contain no owner identity; only a receipt can
         # attribute them. Receipt-free admission needs a payload-bearing family.
@@ -149,8 +204,7 @@ def _candidate_payload(project: str, contents: dict[str, bytes], owner: dict) ->
             expected = {
                 inst._stub_key(name): text
                 for name, text in templates.render(
-                    project, payload, windows=inst.platform.system() == "Windows", family=family,
-                    user_bin=inst.local_bin() if inst.registry_paths.installation_context() is None else None,
+                    project, payload, windows=windows, family=family, user_bin=user_bin,
                 ).items()
             }
             if contents and all(
@@ -160,7 +214,9 @@ def _candidate_payload(project: str, contents: dict[str, bytes], owner: dict) ->
     return None
 
 
-def validate(project: str, receipt: dict | None, owner: dict, identity: dict | None) -> CommandAdmission:
+def validate(
+    project: str, receipt: dict[str, Any] | None, owner: dict[str, Any], identity: dict[str, Any] | None,
+) -> CommandAdmission:
     """Validate one captured command and return its immutable admitted bytes."""
     from . import installer as inst
 
@@ -182,7 +238,7 @@ def validate(project: str, receipt: dict | None, owner: dict, identity: dict | N
     if not same_lineage(receipt, owner):
         raise inst.BinstubOwnershipError(f"refusing project command ownership transfer for {project}; source/cell lineage is not proven")
     previous_identity = receipt["project"]
-    relocating = not inst._same_identity(receipt["owner"], owner, inst._OWNER_IDENTITY_FIELDS)
+    relocating = not _same_owner(receipt["owner"], owner)
     fields = ("name", "path", "remote") if relocating else ("name",)
     if relocating and identity is not None and not identity.get("path"):
         raise inst.BinstubOwnershipError(f"registered project identity is unavailable for {project}")
@@ -196,17 +252,42 @@ def validate(project: str, receipt: dict | None, owner: dict, identity: dict | N
         for p in existing
     ):
         raise inst.BinstubContentError(f"refusing modified project command for {project}; all sibling files are protected")
+    windows = _is_windows()
+    base_user_bin = inst.local_bin() if registry_paths.installation_context() is None else None
+    historical_bins = _historical_user_bins(base_user_bin, windows=windows)
     if relocating:
         old = Path(receipt["owner"]["payload_root"])
-        if not any(all(templates.matches(contents[inst._stub_key(p.name)], templates.render(
-            project, old, windows=inst.platform.system() == "Windows", family=family,
-            user_bin=inst.local_bin() if inst.registry_paths.installation_context() is None else None,
-        )[p.name]) for p in existing) for family in ("current", "payload", "traced", "ambient")):
+        if not any(
+            all(
+                templates.matches(
+                    contents[inst._stub_key(p.name)],
+                    templates.render(
+                        project, old, windows=windows, family=family, user_bin=candidate_bin,
+                    )[p.name],
+                )
+                for p in existing
+            )
+            for family in ("current", "payload", "traced", "ambient")
+            for candidate_bin in (historical_bins if family == "current" else (base_user_bin,))
+        ):
             raise inst.BinstubContentError(f"refusing unknown historical generated bytes for {project}")
     if not relocating and existing:
         desired = dict(inst._project_binstub_specs(project))
         if any(not templates.matches(contents[inst._stub_key(p.name)], desired[p]) for p in existing):
-            if _candidate_payload(project, contents, owner) is None:
+            historical_current = any(
+                all(
+                    templates.matches(
+                        contents[inst._stub_key(p.name)],
+                        templates.render(
+                            project, Path(owner["payload_root"]), windows=windows,
+                            family="current", user_bin=candidate_bin,
+                        )[p.name],
+                    )
+                    for p in existing
+                )
+                for candidate_bin in historical_bins[1:]
+            )
+            if not historical_current and _candidate_payload(project, contents, owner) is None:
                 raise inst.BinstubContentError(f"refusing unknown generated bytes for {project}")
             return CommandAdmission(True, captured)
     return CommandAdmission(relocating, captured)
@@ -219,4 +300,4 @@ def inventory() -> set[str]:
     root = inst._command_arbitration_dir()
     if not root.is_dir():
         return set()
-    return {p.stem for p in root.glob("*.json") if inst.cfg._PROJECT_NAME_RE.fullmatch(p.stem)}
+    return {p.stem for p in root.glob("*.json") if cfg._PROJECT_NAME_RE.fullmatch(p.stem)}

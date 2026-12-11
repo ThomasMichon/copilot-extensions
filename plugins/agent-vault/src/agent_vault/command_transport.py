@@ -288,8 +288,25 @@ def send_command(
         result = native(
             lambda raw, wait: boundary.pipe_send(discovered_pipe, raw, wait), "discovered-pipe",
         )
-        if result is not None or strict_endpoint:
+        if result is not None:
             return result
+        if discovered is not None:
+            alt_tcp = discovered.usable(lambda t: t == "tcp")
+            if alt_tcp is not None:
+                try:
+                    alt_host, alt_port = alt_tcp.tcp_host_port
+                except ValueError:
+                    if strict_endpoint:
+                        raise
+                else:
+                    result = native(
+                        lambda raw, wait: boundary.tcp_send(raw, alt_host, alt_port, wait),
+                        "discovered-tcp",
+                    )
+                    if result is not None or strict_endpoint:
+                        return result
+        if strict_endpoint:
+            return None
     if discovered_unix is not None and not boundary.is_windows:
         result = native(
             lambda raw, wait: boundary.socket_send(raw, wait, path=discovered_unix), "discovered-unix",

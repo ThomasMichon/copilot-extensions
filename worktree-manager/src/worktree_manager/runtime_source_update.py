@@ -22,6 +22,17 @@ from .self_install import default_root
 
 SCHEMA = "copilot-extensions.prepared-runtime-sources"
 CONTRACT = 2
+SUITE_PREPARATION_FLOOR_S = 1800.0
+SUITE_PREPARATION_PER_APP_S = 300.0
+SUITE_PREPARATION_MAX_S = 5400.0
+
+
+def _preparation_budget_seconds(count: int) -> float:
+    """Scale suite preparation budget with portfolio size inside the 7200s runner ceiling."""
+    return min(
+        SUITE_PREPARATION_MAX_S,
+        max(SUITE_PREPARATION_FLOOR_S, SUITE_PREPARATION_PER_APP_S * max(1, count)),
+    )
 
 
 @dataclass(frozen=True)
@@ -197,7 +208,7 @@ def prepare_suite(
     profiles = _application_profiles(inventory, names)
     tool = _preparer()
     output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + _preparation_budget_seconds(len(names))
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
