@@ -68,7 +68,7 @@ _messages_cache: collections.OrderedDict[
 _empty_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
 _empty_bridge_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
 _bridge_lock_cache: collections.OrderedDict[
-    str, tuple[_FileId, Callable[[Path], dict[str, Any] | None], dict[str, Any] | None]
+    str, tuple[_FileId, Callable[[Path], dict[str, Any] | None], dict[str, Any]]
 ] = collections.OrderedDict()
 _context_cache: collections.OrderedDict[str, tuple[_FileId, int | None]] = (
     collections.OrderedDict()
@@ -443,15 +443,15 @@ def read_bridge_lock_cached(
             hit = _bridge_lock_cache.get(cache_key)
             if hit is not None and hit[0] == lock_id and hit[1] is reader:
                 _bridge_lock_cache.move_to_end(cache_key)
-                return dict(hit[2]) if hit[2] is not None else None
+                return dict(hit[2])
     else:
         with _lock:
             _empty_bridge_lock_dirs.pop(cache_key, None)
     data = reader(Path(lock_str))
     after_lock = _stat_or_none(lock_str)
     after_lock_id = _file_id(after_lock)
-    if after_lock_id == lock_id and _is_settled(after_lock, time.time_ns()):
-        stored = dict(data) if data is not None else None
+    if data is not None and after_lock_id == lock_id and _is_settled(after_lock, time.time_ns()):
+        stored = dict(data)
         with _lock:
             _bridge_lock_cache[cache_key] = (lock_id, reader, stored)
             _bridge_lock_cache.move_to_end(cache_key)

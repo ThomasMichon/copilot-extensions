@@ -391,6 +391,63 @@ def test_charter_batch_scope_skips_missing_sidecars_and_loads_present(
     assert loaded is not None and loaded.root_goal == "Stay fast"
     assert path_calls == ["wt-present"]
 
+    # Case-insensitive filesystem matching: normcase on both scanned names and lookup IDs.
+    import os
+
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    (tmp_path / "WT-CASE.CHARTER").write_text("charter_kind: standing\nroot_goal: Case match\n", encoding="utf-8")
+    orig_resolve = charter_metadata.charter_path
+    monkeypatch.setattr(
+        charter_metadata, "charter_path",
+        lambda d, wid: tmp_path / "WT-CASE.CHARTER" if wid == "wt-case" else orig_resolve(d, wid),
+    )
+    with charter_metadata.charter_batch_scope():
+        case_loaded = charter_metadata.load_charter(tmp_path, "wt-case")
+    assert case_loaded is not None and case_loaded.root_goal == "Case match"
+
+
+def test_materialize_small_batch_skips_charter_dir_scandir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from agent_worktrees import worktrees_current_rows
+
+    rec = _make_record(tmp_path, "wt-single")
+    rec._loaded_from = tmp_path / "wt-single.yaml"
+    tracking_root = tmp_path.resolve()
+    scandir_calls = 0
+    orig_scandir = os.scandir
+
+    def counting_scandir(path: Any = ".") -> Any:
+        nonlocal scandir_calls
+        if Path(path).resolve() == tracking_root:
+            scandir_calls += 1
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    def serialize(record: Any, **_kwargs: Any) -> dict[str, Any]:
+        row: dict[str, Any] = {"id": record.worktree_id}
+        charter_metadata.attach_charter(row, record)
+        return row
+
+    # Single-record incremental batch stays O(1) without enumerating tracking_dir.
+    worktrees_current_rows.materialize(
+        [rec], serialize=serialize, observed_at=1.0, state_map={}, mux_map={},
+        session_ctx=None, bare_orphan_wts=frozenset(), bridge_live_wts=frozenset(),
+    )
+    assert scandir_calls == 0
+
+    # Large batch (>= threshold) scans tracking_dir once across all records.
+    many = [_make_record(tmp_path, f"wt-many-{i}") for i in range(worktrees_current_rows._CHARTER_BATCH_THRESHOLD)]
+    for item in many:
+        item._loaded_from = tmp_path / f"{item.worktree_id}.yaml"
+    worktrees_current_rows.materialize(
+        many, serialize=serialize, observed_at=2.0, state_map={}, mux_map={},
+        session_ctx=None, bare_orphan_wts=frozenset(), bridge_live_wts=frozenset(),
+    )
+    assert scandir_calls == 1
+
 
 def test_active_pr_uses_index_order_without_quadratic_scan(tmp_path: Path) -> None:
     rec = _make_record(tmp_path, "wt-prs")

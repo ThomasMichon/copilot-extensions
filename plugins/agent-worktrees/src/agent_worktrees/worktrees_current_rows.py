@@ -16,6 +16,7 @@ from . import claim_kinds_registry as _claim_kinds_registry
 from .worktrees_projection import MAX_TEXT_BYTES
 
 MAX_CURRENT_CLAIM_LINKS = 8
+_CHARTER_BATCH_THRESHOLD = 16
 
 _ORIGINAL_PECKING_ORDER = _claim_kinds_registry.effective_pecking_order
 _ORIGINAL_LABEL_OVERRIDES = _claim_kinds_registry.effective_label_overrides
@@ -180,11 +181,16 @@ def materialize(
         }
     from . import charter_metadata, controller_lineage, tracking_session_registry
 
+    charter_scope = (
+        charter_metadata.charter_batch_scope()
+        if len(records) >= _CHARTER_BATCH_THRESHOLD
+        else contextlib.nullcontext()
+    )
     with (
         controller_lineage.record_lookup_scope(claim_records),
         _claim_display_scope(),
         tracking_session_registry.repo_freshness_scope(),
-        charter_metadata.charter_batch_scope(),
+        charter_scope,
     ):
         for record in records:
             wid = record.worktree_id

@@ -447,6 +447,30 @@ def test_read_bridge_lock_cached_caches_settled_absence_and_invalidates_on_creat
     lock_file.unlink()
     assert session_dir_cache.read_bridge_lock_cached(str(sdir), reader) is None
 
+    # Transient read failure (None) on a settled bridge.lock must never be cached.
+    flaky_dir = tmp_path / "sess-bridge-flaky"
+    flaky_dir.mkdir()
+    flaky_lock = flaky_dir / "bridge.lock"
+    flaky_lock.write_text('{"worktree_id": "wt-live"}', encoding="utf-8")
+    _settle(flaky_dir)
+    _settle(flaky_lock)
+    flaky_calls = 0
+
+    def fail_once_reader(_lock_path: Path) -> dict[str, object] | None:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        return None if flaky_calls == 1 else {"worktree_id": "wt-live"}
+
+    assert session_dir_cache.read_bridge_lock_cached(str(flaky_dir), fail_once_reader) is None
+    recovered = session_dir_cache.read_bridge_lock_cached(str(flaky_dir), fail_once_reader)
+    assert recovered == {"worktree_id": "wt-live"}
+    assert flaky_calls == 2
+    # Subsequent settled read reuses the successful payload.
+    assert session_dir_cache.read_bridge_lock_cached(str(flaky_dir), fail_once_reader) == {
+        "worktree_id": "wt-live"
+    }
+    assert flaky_calls == 2
+
 
 def test_repo_freshness_scope_reads_once_per_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
