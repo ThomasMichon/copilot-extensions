@@ -29,7 +29,7 @@ import os
 import re
 import stat
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
@@ -151,7 +151,7 @@ _UNSET: Any = object()
 
 
 @contextmanager
-def _pointer_transaction(base: Path | None = None):
+def _pointer_transaction(base: Path | None = None) -> Iterator[None]:
     from .single_instance import SingleInstance
 
     lock = SingleInstance(pointers_file(base).with_suffix(".lock"))
@@ -330,7 +330,7 @@ def remove_pointer(name: str, base: Path | None = None) -> bool:
 
 # -- reading declaration documents -------------------------------------------
 
-def _decode(text: str, suffix: str, *, where: str) -> Mapping:
+def _decode(text: str, suffix: str, *, where: str) -> Mapping[str, Any]:
     """Decode one declaration document by suffix (YAML-primary, JSON accepted)."""
     if suffix == ".json":
         try:
@@ -338,20 +338,18 @@ def _decode(text: str, suffix: str, *, where: str) -> Mapping:
         except json.JSONDecodeError as exc:
             raise RegistrarError(f"{where}: invalid JSON: {exc}") from exc
     else:  # .yaml / .yml
+        from . import registrar_doc_cache
+
         try:
             import yaml  # lazy: only YAML documents need it
         except ModuleNotFoundError as exc:  # pragma: no cover - environment-dependent
-            raise RegistrarError(
-                f"{where}: reading a YAML declaration requires PyYAML; install it or use JSON"
-            ) from exc
+            raise RegistrarError(f"{where}: reading a YAML declaration requires PyYAML; install it or use JSON") from exc
         try:
-            data = yaml.safe_load(text)
+            data = registrar_doc_cache.yaml_safe_load(text)
         except yaml.YAMLError as exc:
             raise RegistrarError(f"{where}: invalid YAML: {exc}") from exc
     if not isinstance(data, Mapping):
-        raise RegistrarError(
-            f"{where}: a declaration document must be a mapping, got {type(data).__name__}"
-        )
+        raise RegistrarError(f"{where}: a declaration document must be a mapping, got {type(data).__name__}")
     return data
 
 
@@ -384,8 +382,8 @@ def _field_defining_hop_is_cross_repo(
     _chain: tuple[str, ...] = (),
     snapshot: RepositoryResourceSnapshot | None = None,
     _base_resource: str | None = None,
-    activation=None,
-    expected_context: Mapping | None = None,
+    activation: Any = None,
+    expected_context: Mapping[str, Any] | None = None,
 ) -> bool:
     """Walk an ``extends:`` chain to find the *nearest* hop that actually
     defines ``field`` in its own raw ``forge`` mapping, and report whether
@@ -479,16 +477,15 @@ def read_declaration_file_set(
             f"{p}: unrecognized declaration suffix {p.suffix!r}; "
             f"expected one of {list(_DECL_SUFFIXES)}"
         )
+    from . import registrar_doc_cache
+
     try:
-        text = p.read_text(encoding="utf-8")
+        text, data = registrar_doc_cache.read_and_decode_document(p, p.suffix, lambda raw, suf: _decode(raw, suf, where=str(p)))
     except UnicodeError as exc:
         raise RegistrarError(f"{p}: invalid declaration encoding: {exc}") from exc
     except OSError as exc:
-        raise RegistrarIndeterminateError(
-            f"{p}: declaration could not be read: {exc}"
-        ) from exc
+        raise RegistrarIndeterminateError(f"{p}: declaration could not be read: {exc}") from exc
     record_document_read(document_reads, p, text)
-    data = dict(_decode(text, p.suffix, where=str(p)))
     if document_reads is not None and "extends" in data:
         # Recipe dependencies are not part of this directory's revision proof.
         document_reads[p.resolve()] = None
@@ -632,9 +629,9 @@ def read_repo_location_layers(
 
     report = configuration_report(Path(repo_root))
     if report is not None:
-        return read_registrar_layers(
+        return list(read_registrar_layers(  # type: ignore[no-untyped-call]
             report, owner=owner, directory_reads=directory_reads, document_reads=document_reads,
-        )
+        ))
     merged: dict[str, ProfileDeclaration] = {}
     locations = (
         observed_repo_directories(Path(repo_root).expanduser())
@@ -678,7 +675,7 @@ def discover(
     base: Path | None = None,
 ) -> list[ProfileDeclaration]:
     """Compatibility wrapper returning trusted declarations only."""
-    return discover_trusted(pointers, base=base)[1]
+    return list(discover_trusted(pointers, base=base)[1])
 
 
 def discover_repo(repo_root: str | Path, *, owner: str | None = None) -> list[ProfileDeclaration]:
@@ -885,7 +882,7 @@ class RegistrarSources:
         )
 
     @staticmethod
-    def _emit_batch(batch, *, doctor: str) -> None:
+    def _emit_batch(batch: Any, *, doctor: str) -> None:
         for finding in batch.emitted:
             target = f" -> {finding.target}" if finding.target else ""
             detail = f": {finding.detail}" if finding.detail else ""

@@ -1,0 +1,9 @@
+{
+  "comment": "Index standing-charter recovery scans on tasks(id) and stat-cache registrar YAML/JSON documents",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
