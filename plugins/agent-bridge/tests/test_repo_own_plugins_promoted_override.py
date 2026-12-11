@@ -1135,4 +1135,59 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
     rep_authored = pr_reg._operator_settings(rep_checkout, rep_receipt)
     assert rep_authored.marketplaces["copilot-extensions"]["source"]["path"] == str(rep_gen1)
 
+    # 8. Rollback to authored gen-1 root (omitting an authored-enabled plugin requested with
+    #    allow_missing=True) while an owned gen-2 declaration remains in settings.local.json
+    #    refreshes the owned declaration back to gen-1 and omits the plugin cleanly.
+    rb_fp = tmp_path / "rollback-omitted-fp"
+    rb_gen1 = _make_promoted_footprint(rb_fp, gen_id="gen-1", commit="1" * 40, plugins=("agent-worktrees",))
+    _make_promoted_footprint(rb_fp, gen_id="gen-2", commit="2" * 40, plugins=("efforts", "agent-worktrees"))
+    rb_checkout = _init_checkout(tmp_path / "rollback-omitted-checkout")
+    _write_json(
+        rb_checkout / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+    _write_json(
+        rb_checkout / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(rb_gen1)}}
+            }
+        },
+    )
+    rb_ctrl = _init_checkout(tmp_path / "rollback-omitted-ctrl")
+    rb_plan_gen2 = pr_refl.build_plan(
+        [{"source": "efforts@copilot-extensions", "enable": True, "allow_missing": True}],
+        [rb_ctrl],
+        allow_external=True,
+        local_mode="reference",
+        target_checkout=rb_checkout,
+        environment={OVERRIDE_ENV: str(rb_fp)},
+    )
+    rb_res1 = pr_prep.prepare(
+        {**rb_plan_gen2, "repo": str(rb_checkout), "local_mode": "reference"},
+        environment={OVERRIDE_ENV: str(rb_fp)},
+    )
+    assert "efforts@copilot-extensions" in rb_res1
+
+    # Roll active footprint manifest back to gen-1 (which omits `efforts`).
+    _make_promoted_footprint(rb_fp, gen_id="gen-1", commit="1" * 40, plugins=("agent-worktrees",))
+    rb_plan_gen1 = pr_refl.build_plan(
+        [{"source": "efforts@copilot-extensions", "enable": True, "allow_missing": True}],
+        [rb_ctrl],
+        allow_external=True,
+        local_mode="reference",
+        target_checkout=rb_checkout,
+        environment={OVERRIDE_ENV: str(rb_fp)},
+    )
+    rb_res2 = pr_prep.prepare(
+        {**rb_plan_gen1, "repo": str(rb_checkout), "local_mode": "reference"},
+        environment={OVERRIDE_ENV: str(rb_fp)},
+    )
+    assert "efforts@copilot-extensions" not in rb_res2
+    rb_disk_mp = local_marketplace_path(
+        "copilot-extensions", read_repo_settings(rb_checkout), repo_dir=rb_checkout,
+    )
+    assert rb_disk_mp is not None and rb_disk_mp.resolve() == rb_gen1.resolve()
+
+
 

@@ -486,7 +486,7 @@ def register_prepared(
                 and authored_local is not None
                 and authored_local.resolve() == promoted_root.resolve()
             )
-            if not native_reference:
+            if not native_reference or marketplace in owned_marketplaces:
                 if current is not None and marketplace not in owned_marketplaces:
                     origins[marketplace] = current
                     origin_active[marketplace] = True
