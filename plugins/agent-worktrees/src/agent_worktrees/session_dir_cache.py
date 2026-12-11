@@ -67,6 +67,9 @@ _messages_cache: collections.OrderedDict[
 ] = collections.OrderedDict()
 _empty_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
 _empty_bridge_lock_dirs: collections.OrderedDict[str, _FileId] = collections.OrderedDict()
+_bridge_lock_cache: collections.OrderedDict[
+    str, tuple[_FileId, Callable[[Path], dict[str, Any] | None], dict[str, Any] | None]
+] = collections.OrderedDict()
 _context_cache: collections.OrderedDict[str, tuple[_FileId, int | None]] = (
     collections.OrderedDict()
 )
@@ -85,6 +88,7 @@ def clear() -> None:
         _messages_cache.clear()
         _empty_lock_dirs.clear()
         _empty_bridge_lock_dirs.clear()
+        _bridge_lock_cache.clear()
         _context_cache.clear()
         _substatus_cache.clear()
         _rest_cache.clear()
@@ -101,7 +105,7 @@ def _file_id(st: os.stat_result | None) -> _FileId | None:
     return (st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _stat_or_none(path: Path) -> os.stat_result | None:
+def _stat_or_none(path: str | os.PathLike[str]) -> os.stat_result | None:
     try:
         return os.stat(path)
     except OSError:
@@ -339,7 +343,7 @@ def read_messages_cached(
 
 
 def read_lock_pids_cached_checked(
-    entry: Path,
+    entry: str | Path,
     loader: Callable[[Path], tuple[list[int], bool]],
     *,
     dir_stat: os.stat_result | None = None,
@@ -351,8 +355,9 @@ def read_lock_pids_cached_checked(
     file create/unlink while leaving the parent's cached ``WIN32_FIND_DATA`` entry
     unchanged. Directories that hold any lock file or fail to scan are never cached.
     """
-    cache_key = os.path.normcase(str(entry))
-    st = dir_stat if dir_stat is not None else _stat_or_none(entry)
+    entry_str = entry if isinstance(entry, str) else os.fspath(entry)
+    cache_key = os.path.normcase(entry_str)
+    st = dir_stat if dir_stat is not None else _stat_or_none(entry_str)
     if st is None:
         with _lock:
             _empty_lock_dirs.pop(cache_key, None)
@@ -364,8 +369,9 @@ def read_lock_pids_cached_checked(
             if _empty_lock_dirs.get(cache_key) == identity:
                 _empty_lock_dirs.move_to_end(cache_key)
                 return [], True
-    pids, ok = loader(entry)
-    after = _stat_or_none(entry)
+    entry_path = entry if isinstance(entry, Path) else Path(entry_str)
+    pids, ok = loader(entry_path)
+    after = _stat_or_none(entry_str)
     after_id = _file_id(after)
     if ok and not pids and after_id == identity and _is_settled(after, time.time_ns()):
         with _lock:
@@ -380,52 +386,81 @@ def read_lock_pids_cached_checked(
 
 
 def read_bridge_lock_cached(
-    entry: Path,
+    entry: str | Path,
     reader: Callable[[Path], dict[str, Any] | None],
     *,
     dir_stat: os.stat_result | None = None,
 ) -> dict[str, Any] | None:
-    """Read ``entry / 'bridge.lock'`` via ``reader``, caching settled dirs with no file.
+    """Read ``entry / 'bridge.lock'`` via ``reader``, caching settled absence and payloads.
 
     Uses direct ``os.stat(entry)`` (never parent ``DirEntry.stat()``) for the
-    same NTFS timestamp reason as :func:`read_lock_pids_cached_checked`. Any
-    directory where ``bridge.lock`` exists (or fails to stat with a non-ENOENT
-    error) is never cached as absent.
+    same NTFS timestamp reason as :func:`read_lock_pids_cached_checked`. Settled
+    existing ``bridge.lock`` payloads are cached by file identity while callers
+    always evaluate PID liveness fresh.
     """
-    cache_key = os.path.normcase(str(entry))
-    st = dir_stat if dir_stat is not None else _stat_or_none(entry)
+    entry_str = entry if isinstance(entry, str) else os.fspath(entry)
+    cache_key = os.path.normcase(entry_str)
+    st = dir_stat if dir_stat is not None else _stat_or_none(entry_str)
     if st is None:
         with _lock:
             _empty_bridge_lock_dirs.pop(cache_key, None)
+            _bridge_lock_cache.pop(cache_key, None)
         return None
     identity = _file_id(st)
     assert identity is not None
-    if _is_settled(st, time.time_ns()):
+    now_ns = time.time_ns()
+    if _is_settled(st, now_ns):
         with _lock:
             if _empty_bridge_lock_dirs.get(cache_key) == identity:
                 _empty_bridge_lock_dirs.move_to_end(cache_key)
                 return None
-    lock_path = entry / "bridge.lock"
+    lock_str = os.path.join(entry_str, "bridge.lock")
     try:
-        os.stat(lock_path)
+        lock_st = os.stat(lock_str)
     except (FileNotFoundError, NotADirectoryError):
-        after = _stat_or_none(entry)
+        after = _stat_or_none(entry_str)
         after_id = _file_id(after)
-        if after_id == identity and _is_settled(after, time.time_ns()):
-            with _lock:
+        with _lock:
+            _bridge_lock_cache.pop(cache_key, None)
+            if after_id == identity and _is_settled(after, time.time_ns()):
                 _empty_bridge_lock_dirs[cache_key] = identity
                 _empty_bridge_lock_dirs.move_to_end(cache_key)
                 while len(_empty_bridge_lock_dirs) > MAX_EMPTY_LOCK_DIRS:
                     _empty_bridge_lock_dirs.popitem(last=False)
-        else:
-            with _lock:
+            else:
                 _empty_bridge_lock_dirs.pop(cache_key, None)
         return None
     except OSError:
-        pass
-    with _lock:
-        _empty_bridge_lock_dirs.pop(cache_key, None)
-    return reader(lock_path)
+        with _lock:
+            _empty_bridge_lock_dirs.pop(cache_key, None)
+            _bridge_lock_cache.pop(cache_key, None)
+        return reader(Path(lock_str))
+    lock_id = _file_id(lock_st)
+    assert lock_id is not None
+    if _is_settled(lock_st, now_ns):
+        with _lock:
+            _empty_bridge_lock_dirs.pop(cache_key, None)
+            hit = _bridge_lock_cache.get(cache_key)
+            if hit is not None and hit[0] == lock_id and hit[1] is reader:
+                _bridge_lock_cache.move_to_end(cache_key)
+                return dict(hit[2]) if hit[2] is not None else None
+    else:
+        with _lock:
+            _empty_bridge_lock_dirs.pop(cache_key, None)
+    data = reader(Path(lock_str))
+    after_lock = _stat_or_none(lock_str)
+    after_lock_id = _file_id(after_lock)
+    if after_lock_id == lock_id and _is_settled(after_lock, time.time_ns()):
+        stored = dict(data) if data is not None else None
+        with _lock:
+            _bridge_lock_cache[cache_key] = (lock_id, reader, stored)
+            _bridge_lock_cache.move_to_end(cache_key)
+            while len(_bridge_lock_cache) > MAX_ENTRIES:
+                _bridge_lock_cache.popitem(last=False)
+    else:
+        with _lock:
+            _bridge_lock_cache.pop(cache_key, None)
+    return data
 
 
 def read_lock_pids_cached(

@@ -365,3 +365,50 @@ def test_cross_provider_colliding_pr_numbers_do_not_release_other_host_claim(
     assert states["https://gitea.example/org/repo/pulls/101"] == obligations.RELEASED
     assert states["org/repo#101"] == obligations.ACTIVE
     assert states["#101"] == obligations.ACTIVE
+
+
+def test_charter_batch_scope_skips_missing_sidecars_and_loads_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    charter_metadata.update_charter(
+        tmp_path,
+        "wt-present",
+        charter_kind="standing",
+        root_goal="Stay fast",
+    )
+    orig_charter_path = charter_metadata.charter_path
+    path_calls: list[str] = []
+
+    def tracking_charter_path(tracking_dir: Path, worktree_id: str) -> Path:
+        path_calls.append(worktree_id)
+        return orig_charter_path(tracking_dir, worktree_id)
+
+    monkeypatch.setattr(charter_metadata, "charter_path", tracking_charter_path)
+    with charter_metadata.charter_batch_scope():
+        for i in range(5):
+            assert charter_metadata.load_charter(tmp_path, f"wt-missing-{i}") is None
+        loaded = charter_metadata.load_charter(tmp_path, "wt-present")
+    assert loaded is not None and loaded.root_goal == "Stay fast"
+    assert path_calls == ["wt-present"]
+
+
+def test_active_pr_uses_index_order_without_quadratic_scan(tmp_path: Path) -> None:
+    rec = _make_record(tmp_path, "wt-prs")
+    # Equal timestamps and duplicate values resolve deterministically to the last entry,
+    # preferring non-terminal over terminal.
+    rec.prs = [
+        tracking.PRRecord(number=1, branch="b1", state="merged", opened_at="2026-01-01T00:00:00"),
+        tracking.PRRecord(number=2, branch="b2", state="open", opened_at=""),
+        tracking.PRRecord(number=3, branch="b3", state="open", opened_at=""),
+        tracking.PRRecord(number=4, branch="b4", state="merged", opened_at="2026-12-31T00:00:00"),
+    ]
+    chosen = rec.active_pr()
+    assert chosen is not None and chosen.number == 3
+
+    rec.prs = [
+        tracking.PRRecord(number=10, branch="m1", state="merged", opened_at="2026-05-01T00:00:00"),
+        tracking.PRRecord(number=11, branch="m2", state="closed", opened_at="2026-05-01T00:00:00"),
+    ]
+    chosen_term = rec.active_pr()
+    assert chosen_term is not None and chosen_term.number == 11
+

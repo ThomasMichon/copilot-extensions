@@ -178,9 +178,14 @@ def materialize(
             for record in records
             if hasattr(record, "machine") and hasattr(record, "repo")
         }
-    from . import controller_lineage
+    from . import charter_metadata, controller_lineage, tracking_session_registry
 
-    with controller_lineage.record_lookup_scope(claim_records), _claim_display_scope():
+    with (
+        controller_lineage.record_lookup_scope(claim_records),
+        _claim_display_scope(),
+        tracking_session_registry.repo_freshness_scope(),
+        charter_metadata.charter_batch_scope(),
+    ):
         for record in records:
             wid = record.worktree_id
             row = serialize(

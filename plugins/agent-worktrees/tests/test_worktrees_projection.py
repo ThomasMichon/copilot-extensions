@@ -646,3 +646,58 @@ def test_published_ids_returns_exact_ids_without_decoding_rows(
     with pytest.raises(ProjectionUnavailable):
         store.published_ids("project")
 
+
+def test_prepare_single_encode_with_wire_platform_and_reused_iterator_dict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = projection.WorktreesProjection(tmp_path / "wire.sqlite3", wire_platform="wsl")
+    store.activate()
+    orig_encode = projection._encode_row
+    encode_calls = 0
+
+    def counting_encode(row: dict[str, object]) -> tuple[str, str]:
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode(row)
+
+    monkeypatch.setattr(projection, "_encode_row", counting_encode)
+
+    # Iterator mutates and reuses the same dict instance across yields;
+    # rows omit 'platform' so wire_platform adds it via _validate_wire.
+    def reusing_rows(observed_at: float) -> Any:
+        buf: dict[str, object] = {}
+        for wid in ("wt-1", "wt-2"):
+            buf.clear()
+            buf.update(_row(id=wid, fact_provenance={
+                "record": {"quality": "current", "observed_at": observed_at},
+            }))
+            buf.pop("platform", None)
+            yield buf
+
+    store.publish("project", reusing_rows(1.0), observed_at=1.0)
+    assert encode_calls == 2  # once per row, never a redundant second _encode_row(wire_row)
+
+    encode_calls = 0
+    store.publish("project", reusing_rows(2.0), observed_at=2.0)
+    assert encode_calls == 2
+    res = store.read("project", contract_version=2)
+    assert {r["id"] for r in res["worktrees"]} == {"wt-1", "wt-2"}
+    assert all(r["platform"] == "wsl" for r in res["worktrees"])
+
+    # Iterative _bounded still rejects multi-byte UTF-8 overflow, nesting > MAX_DEPTH,
+    # non-finite floats, int64 overflow, and history keys.
+    with pytest.raises(ProjectionError, match="text bound"):
+        projection._bounded({"k": "\u2603" * 1500})  # 4500 UTF-8 bytes > 4096
+    with pytest.raises(ProjectionError, match="nesting bound"):
+        nested: dict[str, object] = {"leaf": 1}
+        for _ in range(projection.MAX_DEPTH):
+            nested = {"n": nested}
+        projection._bounded(nested)
+    with pytest.raises(ProjectionError, match="non-finite"):
+        projection._bounded({"x": float("nan")})
+    with pytest.raises(ProjectionError, match="integer bound"):
+        projection._bounded({"x": 2**63})
+    with pytest.raises(ProjectionError, match="historical"):
+        projection._bounded({"history": []})
+
+

@@ -26,7 +26,7 @@ class _SweepLivenessCache:
     locked_session_ids: tuple[str, ...] | None = None
     locked_scan_valid: bool = False
     bridge_live: tuple[set[str], dict[str, frozenset[Path]], int | None, frozenset[str]] | None = None
-    session_dir_scan: tuple[bool, int | None, tuple[tuple[str, Path, os.stat_result | None], ...]] | None = None
+    session_dir_scan: tuple[bool, int | None, tuple[tuple[str, str, os.stat_result | None], ...]] | None = None
 
 
 _SWEEP_LIVENESS: contextvars.ContextVar[_SweepLivenessCache | None] = contextvars.ContextVar(
@@ -50,10 +50,10 @@ def sweep_liveness_scope() -> Iterator[None]:
 
 def _scan_session_state_dirs(
     cache: _SweepLivenessCache | None,
-) -> tuple[bool, int | None, tuple[tuple[str, Path, os.stat_result | None], ...]] | None:
+) -> tuple[bool, int | None, tuple[tuple[str, str, os.stat_result | None], ...]] | None:
     """Scan ``<session-state>`` once per sweep with direct ``os.stat`` per subdir.
 
-    Returns ``(exists, state_dir_mtime_ns, ((name, path, stat_or_none), ...))``
+    Returns ``(exists, state_dir_mtime_ns, ((name, path_str, stat_or_none), ...))``
     or ``None`` when ``state_dir`` cannot be scanned.
     """
     if cache is not None and cache.session_dir_scan is not None:
@@ -64,21 +64,21 @@ def _scan_session_state_dirs(
     state_dir = sessions._session_state_dir()
     try:
         if not state_dir.exists():
-            empty: tuple[bool, int | None, tuple[tuple[str, Path, os.stat_result | None], ...]] = (
+            empty: tuple[bool, int | None, tuple[tuple[str, str, os.stat_result | None], ...]] = (
                 False, None, (),
             )
             if cache is not None:
                 cache.session_dir_scan = empty
             return empty
         mtime_ns = state_dir.stat().st_mtime_ns
-        subdirs: list[tuple[str, Path, os.stat_result | None]] = []
+        subdirs: list[tuple[str, str, os.stat_result | None]] = []
         with os.scandir(state_dir) as entries:
             for entry in entries:
                 if not entry.is_dir():
                     continue
-                sdir = Path(entry.path)
-                # Direct os.stat(sdir) (never parent DirEntry.stat()) for NTFS accuracy.
-                subdirs.append((entry.name, sdir, session_dir_cache._stat_or_none(sdir)))
+                spath = entry.path
+                # Direct os.stat(spath) (never parent DirEntry.stat()) for NTFS accuracy.
+                subdirs.append((entry.name, spath, session_dir_cache._stat_or_none(spath)))
     except OSError:
         return None
     scanned = (True, mtime_ns, tuple(subdirs))
@@ -114,20 +114,19 @@ def collect_bridge_live_observations() -> tuple[
                 cache.bridge_live = result
             return set(), {}, None, frozenset()
         use_cached_bridge = locks.read_lock is _DEFAULT_READ_LOCK
-        for name, sdir, dir_stat in subdirs:
+        for name, spath, dir_stat in subdirs:
             known_dirs.add(name)
-            lock_path = sdir / "bridge.lock"
             data = (
-                session_dir_cache.read_bridge_lock_cached(sdir, locks.read_lock, dir_stat=dir_stat)
+                session_dir_cache.read_bridge_lock_cached(spath, locks.read_lock, dir_stat=dir_stat)
                 if use_cached_bridge
-                else locks.read_lock(lock_path)
+                else locks.read_lock(Path(spath) / "bridge.lock")
             )
             if data and locks.lock_is_live(data):
                 wt = data.get("worktree_id")
                 if wt:
                     wt_str = str(wt)
                     live_wts.add(wt_str)
-                    found.setdefault(wt_str, set()).add(lock_path)
+                    found.setdefault(wt_str, set()).add(Path(spath) / "bridge.lock")
         scan_ok = True
     frozen_locks = {wid: frozenset(paths) for wid, paths in found.items()}
     frozen_dirs = frozenset(known_dirs)
@@ -190,15 +189,15 @@ def _scan_locked_session_ids(cache: _SweepLivenessCache) -> tuple[str, ...] | No
     locked: list[str] = []
     use_cached_pids = reclaim._lock_pids is reclaim._read_lock_pids
     try:
-        for name, sdir, dir_stat in subdirs:
+        for name, spath, dir_stat in subdirs:
             if use_cached_pids:
                 pids, ok = session_dir_cache.read_lock_pids_cached_checked(
-                    sdir, reclaim._lock_pids_checked, dir_stat=dir_stat,
+                    spath, reclaim._lock_pids_checked, dir_stat=dir_stat,
                 )
                 if not ok:
                     return None
             else:
-                pids = reclaim._lock_pids(sdir)
+                pids = reclaim._lock_pids(Path(spath))
             if not pids:
                 continue
             if not _valid_session_id(name):
