@@ -607,7 +607,8 @@ def _fetch_target(
             watchdog.cancel()
         return None if timed_out.is_set() else result[0]
 
-    if not _WORKER_SEMAPHORE.acquire(blocking=False):
+    sem = _WORKER_SEMAPHORE
+    if not sem.acquire(blocking=False):
         log.warning("Unlock broker worker pool saturated; skipping %r", hostname)
         return None
 
@@ -615,7 +616,7 @@ def _fetch_target(
         try:
             _execute_http((hostname,))
         finally:
-            _WORKER_SEMAPHORE.release()
+            sem.release()
 
     worker = threading.Thread(target=_run_bounded_worker, daemon=True)
     worker.start()
