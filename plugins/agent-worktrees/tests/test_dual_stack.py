@@ -1,14 +1,17 @@
-"""Tests for RFC 8305 dual-stack Happy Eyeballs connect fallback."""
+"""Tests for dual-stack Happy Eyeballs connect and live ADO compatibility fixes."""
 
 from __future__ import annotations
 
 import errno
+import select as stdlib_select
 import socket
 import threading
+import time as stdlib_time
+from typing import Any
 
 import pytest
 
-from agent_worktrees.providers import dual_stack
+from agent_worktrees.providers import azure_review_permissions, azure_thread_resolution, dual_stack
 from agent_worktrees.providers.azure_observation_reads import (
     _DeadlineHTTPSConnection,
     _ReadDeadlineExpired,
@@ -55,30 +58,36 @@ def test_connect_dual_stack_falls_back_when_ipv6_hangs(monkeypatch: pytest.Monke
 
     real_socket_cls = socket.socket
 
-    def fake_socket(af: int, socktype: int, proto: int = 0, fileno: int | None = None):
+    def fake_socket(
+        af: int, socktype: int, proto: int = 0, fileno: int | None = None,
+    ) -> Any:
         if fileno is None and af == socket.AF_INET6:
             return _BlackholeSocket()
         return real_socket_cls(af, socktype, proto, fileno=fileno)
 
-    def fake_getaddrinfo(_host: str, _port: int, _af: int, _st: int):
+    def fake_getaddrinfo(
+        _host: str, _port: int, _af: int, _st: int,
+    ) -> list[tuple[Any, ...]]:
         return [
             (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", port, 0, 0)),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
         ]
 
-    real_select = dual_stack.select.select
+    real_select = stdlib_select.select
 
-    def fake_select(rlist, wlist, xlist, timeout):
+    def fake_select(
+        rlist: list[Any], wlist: list[Any], xlist: list[Any], timeout: float | None,
+    ) -> tuple[list[Any], list[Any], list[Any]]:
         real_w = [s for s in wlist if isinstance(s, real_socket_cls)]
         if not real_w:
             if timeout:
-                dual_stack.time.sleep(min(timeout, 0.02))
+                stdlib_time.sleep(min(timeout, 0.02))
             return [], [], []
         return real_select(rlist, real_w, real_w, timeout)
 
-    monkeypatch.setattr(dual_stack.socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(dual_stack.socket, "socket", fake_socket)
-    monkeypatch.setattr(dual_stack.select, "select", fake_select)
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", fake_socket)
+    monkeypatch.setattr(stdlib_select, "select", fake_select)
 
     try:
         sock = dual_stack.connect_dual_stack(
@@ -101,17 +110,20 @@ def test_connect_dual_stack_single_family_delegates_to_create_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[object, object, object]] = []
-    sentinel = object()
+    sentinel: Any = object()
+
+    def fake_create(
+        addr: object, timeout: object = None, src: object = None,
+    ) -> Any:
+        calls.append((addr, timeout, src))
+        return sentinel
+
     monkeypatch.setattr(
-        dual_stack.socket,
+        socket,
         "getaddrinfo",
         lambda *_args: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
     )
-    monkeypatch.setattr(
-        dual_stack.socket,
-        "create_connection",
-        lambda addr, timeout=None, src=None: (calls.append((addr, timeout, src)), sentinel)[1],
-    )
+    monkeypatch.setattr(socket, "create_connection", fake_create)
     assert dual_stack.connect_dual_stack(("example.test", 443), timeout=3.5) is sentinel
     assert calls == [(("example.test", 443), 3.5, None)]
 
@@ -120,3 +132,78 @@ def test_deadline_https_connection_rejects_expired_budget_before_dial() -> None:
     conn = _DeadlineHTTPSConnection("dev.azure.com", deadline=10.0, clock=lambda: 10.5)
     with pytest.raises(_ReadDeadlineExpired):
         conn._create_connection(("dev.azure.com", 443), 20.0, None)
+
+
+def test_review_permissions_accepts_ado_empty_guid_action_namespace() -> None:
+    ns_id = "2e9eb7ed-3c0a-47d4-87c1-0ffdd275fd87"
+    empty_guid = "00000000-0000-0000-0000-000000000000"
+    project_id = "903f643a-235e-4677-a255-0493a789e68e"
+    repo_id = "46da01e8-af8b-4857-a822-3489c6025943"
+    calls: list[str] = []
+
+    def read_json(url: str) -> dict[str, Any]:
+        calls.append(url)
+        if "/securitynamespaces" in url:
+            return {
+                "count": 1,
+                "value": [{
+                    "name": "Git Repositories",
+                    "namespaceId": ns_id,
+                    "separatorValue": "/",
+                    "structureValue": 1,
+                    "useTokenTranslator": True,
+                    "readPermission": 2,
+                    "actions": [
+                        {"name": "GenericRead", "bit": 2, "namespaceId": empty_guid},
+                        {"name": "PullRequestContribute", "bit": 16384, "namespaceId": empty_guid},
+                    ],
+                }],
+            }
+        return {"count": 2, "value": [True, True]}
+
+    azure_review_permissions.require_review_permissions(
+        read_json,
+        scope={
+            "endpoint": "https://dev.azure.com/example",
+            "project_id": project_id,
+            "repository_id": repo_id,
+            "number": 1,
+        },
+        pr={
+            "pullRequestId": 1,
+            "targetRefName": "refs/heads/main",
+            "repository": {"id": repo_id, "project": {"id": project_id}},
+        },
+    )
+    assert len(calls) == 3
+
+
+def test_thread_resolution_content_normalizes_patch_users_liked_omission() -> None:
+    get_row: dict[str, Any] = {
+        "id": 3,
+        "status": "active",
+        "lastUpdatedDate": "2026-12-11T07:00:00Z",
+        "comments": [{"id": 1, "content": "note", "usersLiked": []}],
+    }
+    patch_omitted: dict[str, Any] = {
+        "id": 3,
+        "status": "closed",
+        "lastUpdatedDate": "2026-12-11T07:01:00Z",
+        "comments": [{"id": 1, "content": "note"}],
+    }
+    patch_null: dict[str, Any] = {
+        "id": 3,
+        "status": "closed",
+        "lastUpdatedDate": "2026-12-11T07:01:00Z",
+        "comments": [{"id": 1, "content": "note", "usersLiked": None}],
+    }
+    patch_edited: dict[str, Any] = {
+        "id": 3,
+        "status": "closed",
+        "lastUpdatedDate": "2026-12-11T07:01:00Z",
+        "comments": [{"id": 1, "content": "edited"}],
+    }
+    assert azure_thread_resolution._content(get_row) == azure_thread_resolution._content(patch_omitted)
+    assert azure_thread_resolution._content(get_row) == azure_thread_resolution._content(patch_null)
+    assert azure_thread_resolution._content(get_row) != azure_thread_resolution._content(patch_edited)
+

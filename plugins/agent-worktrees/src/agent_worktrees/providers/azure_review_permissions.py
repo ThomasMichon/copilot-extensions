@@ -41,15 +41,24 @@ def _namespace(body: dict[str, Any]) -> tuple[str, tuple[int, int]]:
         or not isinstance(selected.get("actions"), list)
     ):
         raise ValueError("native Git security namespace is unsupported")
+    empty_guid = str(UUID(int=0))
     actions, bits = {}, set()
     for action in selected["actions"]:
         if not isinstance(action, dict):
             raise ValueError("native Git security action is malformed")
         name, bit = action.get("name"), action.get("bit")
+        action_ns = action.get("namespaceId")
+        # Azure DevOps returns Guid.Empty on child ActionDefinitions (inheriting
+        # the parent SecurityNamespaceDescription.namespaceId); still reject
+        # missing, malformed, or mismatched non-zero namespace IDs.
+        action_ns_ok = (
+            isinstance(action_ns, str)
+            and (action_ns.lower() == empty_guid or _uuid(action_ns) == namespace)
+        )
         if (
             not isinstance(name, str) or not name or name in actions
             or type(bit) is not int or not 0 < bit < 2**31 or bit & (bit - 1) or bit in bits
-            or _uuid(action.get("namespaceId")) != namespace
+            or not action_ns_ok
         ):
             raise ValueError("native Git security actions are ambiguous")
         actions[name] = bit
