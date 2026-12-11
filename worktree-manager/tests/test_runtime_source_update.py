@@ -6,10 +6,13 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+import agent_procutil
 import pytest
 
 from worktree_manager import engine_client as ec
@@ -20,7 +23,7 @@ from worktree_manager import self_install, update_orchestration
 from worktree_manager.runtime_source import ResolvedSource
 
 
-def inventory(*names: str) -> dict:
+def inventory(*names: str) -> dict[str, Any]:
     return {
         "contract": 1,
         "runtime_sources": {
@@ -50,7 +53,7 @@ def enable() -> None:
 ])
 @pytest.mark.parametrize("extras", [None, {"agent-bridge": ("fixture-extra",)}])
 def test_complete_application_handoff_uses_one_owned_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, extras,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, extras: dict[str, tuple[str, ...]] | None,
 ) -> None:
     directory = tmp_path / "trusted" / "tools"
     directory.mkdir(parents=True)
@@ -69,10 +72,10 @@ def test_complete_application_handoff_uses_one_owned_child(
     deadline = time.monotonic() + 30
     clock = time.monotonic
     late = [False]
-    monkeypatch.setattr(preparation.time, "monotonic", lambda: deadline + 1 if late[0] else clock())
-    calls = []
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.time.monotonic", lambda: deadline + 1 if late[0] else clock())
+    calls: list[list[str]] = []
 
-    def run(command, **options):
+    def run(command: list[str], **options: Any) -> SimpleNamespace:
         calls.append(command)
         assert command == [
             sys.executable, "-I", "-B", "-X", "utf8", str(provider),
@@ -86,7 +89,7 @@ def test_complete_application_handoff_uses_one_owned_child(
         assert options["cwd"] == (Path(provider.anchor) if os.name == "nt" else provider.parent)
         assert options["env"] == {"FEED_SETTING": "retained", "PYTHONUTF8": "1", "PYTHONSAFEPATH": "1"}
         assert options["deadline"] == deadline and 0 < options["timeout"] <= 30
-        assert options["procutil"] is preparation.agent_procutil
+        assert options["procutil"] is agent_procutil
         assert options["construction_fd"] is None
         if phase == "timeout":
             raise subprocess.TimeoutExpired(command, options["timeout"])
@@ -102,12 +105,12 @@ def test_complete_application_handoff_uses_one_owned_child(
             receipt["agent-bridge"] = str(tmp_path / "previous" / "profiles" / "agent-bridge" / "snapshot")
         return SimpleNamespace(stdout=json.dumps(receipt))
 
-    monkeypatch.setattr(preparation.shutil, "which", lambda name: "located-uv" if name == "uv" else None)
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.shutil.which", lambda name: "located-uv" if name == "uv" else None)
     monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
         _select_uv_executable=lambda value: "selected-uv",
         _native_retained_path=lambda path: str(path), run_owned=run,
     )))
-    options = dict(
+    options: dict[str, Any] = dict(
         deadline=deadline, environment={"FEED_SETTING": "retained", "PYTHONPATH": "discard"}, extras=extras,
     )
     if phase in {"complete", "reuse"}:
@@ -132,10 +135,10 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
     from pathlib import PureWindowsPath
 
     # Verify anchor stripping helper for both plain, \\?\ drive, and \\?\UNC\ paths.
-    monkeypatch.setattr(preparation.os, "name", "nt")
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.os.name", "nt")
     assert preparation._windows_safe_cwd(PureWindowsPath(r"\\?\C:\very\long\path\local_install_source.py")) == Path("C:\\")  # type: ignore[arg-type]
     assert preparation._windows_safe_cwd(PureWindowsPath(r"\\?\UNC\server\share\tools\local_install_source.py")) == Path("\\\\server\\share\\")  # type: ignore[arg-type]
-    monkeypatch.setattr(preparation.os, "name", os.name)
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.os.name", os.name)
 
     deep = tmp_path / ("segment_" + "a" * 50) / ("segment_" + "b" * 50) / ("segment_" + "c" * 50) / ("segment_" + "d" * 50) / "tools"
     if os.name == "nt":
@@ -156,7 +159,8 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
     )
     output = tmp_path / "prepared"
     deadline = time.monotonic() + 30
-    captured: dict[str, object] = {}
+    captured_command: list[str] = []
+    captured_cwd: list[Path] = []
 
     def fake_native(path: Path) -> str:
         text = str(path)
@@ -164,14 +168,14 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
             return "\\\\?\\" + text
         return text
 
-    def run(command, **options):
-        captured["command"] = command
-        captured["cwd"] = options["cwd"]
+    def run(command: list[str], **options: Any) -> SimpleNamespace:
+        captured_command[:] = command
+        captured_cwd.append(options["cwd"])
         return SimpleNamespace(stdout=json.dumps({
             "agent-worktrees": str(output / "profiles" / "agent-worktrees" / "snapshot"),
         }))
 
-    monkeypatch.setattr(preparation.shutil, "which", lambda name: "located-uv" if name == "uv" else None)
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.shutil.which", lambda name: "located-uv" if name == "uv" else None)
     monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
         _select_uv_executable=lambda value: "selected-uv",
         _native_retained_path=fake_native, run_owned=run,
@@ -181,14 +185,15 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         tool, resolved, ("agent-worktrees",), output, deadline=deadline,
     )
     assert "agent-worktrees" in result
-    cwd = captured["cwd"]
+    assert len(captured_cwd) == 1
+    cwd = captured_cwd[0]
     assert isinstance(cwd, Path)
     if os.name == "nt":
         assert not str(cwd).startswith("\\\\?\\")
         assert len(str(cwd)) < 258
-        assert captured["command"][0] == fake_native(Path(sys.executable))
-        assert captured["command"][5] == fake_native(provider)
-        assert captured["command"][captured["command"].index("--output") + 1] == fake_native(output)
+        assert captured_command[0] == fake_native(Path(sys.executable))
+        assert captured_command[5] == fake_native(provider)
+        assert captured_command[captured_command.index("--output") + 1] == fake_native(output)
     else:
         assert cwd == provider.parent
 
@@ -204,7 +209,7 @@ def test_complete_application_handoff_refuses_before_launch(
         config.RuntimeSource("dev", allow_dev=True), tmp_path / "checkout",
         "a" * 40, "b" * 40, "c" * 40, None if case == "main" else "d" * 40,
     )
-    monkeypatch.setattr(preparation.shutil, "which", lambda _: None)
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.shutil.which", lambda _: None)
     monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace())
     with pytest.raises(ValueError, match={
         "deadline": "live finite deadline", "names": "bounded portfolio", "main": "Main seed",
@@ -275,7 +280,7 @@ def test_refuses_second_packet_and_missing_engine() -> None:
     {"schema": "copilot-extensions.runtime-application-profile", "version": 1},
 ])
 def test_required_profile_target_uses_actual_engine_capability(
-    tmp_path: Path, capability: dict | None,
+    tmp_path: Path, capability: dict[str, Any] | None,
 ) -> None:
     actual = inventory("agent-worktrees")
     value = None if capability is None else {
@@ -311,7 +316,7 @@ def test_required_target_refusal_precedes_both_update_stages(
     monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
 
     @contextmanager
-    def acquire(selection: config.RuntimeSource):
+    def acquire(selection: config.RuntimeSource) -> Iterator[ResolvedSource]:
         yield ResolvedSource(selection, tmp_path, "a" * 40, "b" * 40, "a" * 40, "e" * 40)
 
     monkeypatch.setattr(update, "acquire", acquire)
@@ -330,7 +335,7 @@ def test_required_target_refusal_precedes_both_update_stages(
     {"error": "owned profile query unavailable"},
 ])
 def test_invalid_source_target_declaration_is_not_an_ignored_optional_field(
-    tmp_path: Path, value: dict,
+    tmp_path: Path, value: dict[str, Any],
 ) -> None:
     document = inventory("agent-worktrees")
     document["runtime_sources"]["application_profiles"] = {"agent-containers": {"selection": value}}
@@ -355,7 +360,7 @@ def test_one_selection_frozen_provider_and_persistent_packet(
     monkeypatch.setattr(ec, "engine_base_command", lambda: command if not scoped else pytest.fail("stale handle"))
     monkeypatch.setattr(ec, "installed_engine_command", lambda env: command if env is environment else None)
 
-    def read(project: str | None, arguments: list[str], **kwargs: object) -> dict:
+    def read(project: str | None, arguments: list[str], **kwargs: object) -> dict[str, Any]:
         assert project == "example"
         assert arguments == ["update", "--inventory", "--json"]
         assert kwargs == {"engine_command": command, **({"environment": environment} if scoped else {})}
@@ -368,14 +373,14 @@ def test_one_selection_frozen_provider_and_persistent_packet(
         return document
 
     @contextmanager
-    def acquire(selection: config.RuntimeSource, **kwargs):
+    def acquire(selection: config.RuntimeSource, **kwargs: Any) -> Iterator[ResolvedSource]:
         assert kwargs["environment"] is environment
         assert kwargs["deadline"] > time.monotonic()
         calls.append("acquire")
         yield ResolvedSource(selection, tmp_path, "a" * 40, "b" * 40, "a" * 40, "e" * 40)
         calls.append("released")
 
-    def prepare(tool: Path, resolved: ResolvedSource, names: tuple[str, ...], output: Path, **kwargs) -> dict:
+    def prepare(tool: Path, resolved: ResolvedSource, names: tuple[str, ...], output: Path, **kwargs: Any) -> dict[str, Path]:
         assert calls[0:2] == ["capability", "acquire"]
         calls.append("portfolio")
         assert resolved.commit == "a" * 40
@@ -477,7 +482,7 @@ def test_preparer_process_is_own_isolated_code_and_receipt_checked(
     )
     tool = tmp_path / "trusted/preparer.py"
 
-    def execute(command: list[str], **kwargs: object) -> SimpleNamespace:
+    def execute(command: list[str], **kwargs: Any) -> SimpleNamespace:
         assert command == [
             sys.executable, "-I", "-B", "-X", "utf8", str(tool),
             "--source", str(resolved.checkout), "--commit", "a" * 40,
@@ -494,7 +499,7 @@ def test_preparer_process_is_own_isolated_code_and_receipt_checked(
         }))
 
     monkeypatch.setenv("PYTHONPATH", str(tmp_path / "hostile"))
-    monkeypatch.setattr(preparation.subprocess, "run", execute)
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.subprocess.run", execute)
     monkeypatch.setattr(source, "read_source_identity", lambda *a, **kw: None if fault == "bytes" else identity)
     if fault:
         with pytest.raises(ValueError):
@@ -506,7 +511,9 @@ def test_preparer_process_is_own_isolated_code_and_receipt_checked(
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows extended-length paths")
 @pytest.mark.parametrize("location", ["inside", "outside", "traversal"])
-def test_preparer_accepts_only_the_same_native_output_parent(monkeypatch, tmp_path, location):
+def test_preparer_accepts_only_the_same_native_output_parent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, location: str,
+) -> None:
     installer = self_install._runtime_installer()
     source = installer.runtime_source
     output = tmp_path / "prepared"
@@ -525,7 +532,7 @@ def test_preparer_accepts_only_the_same_native_output_parent(monkeypatch, tmp_pa
         "a" * 40, "b" * 40, "a" * 40,
     )
     monkeypatch.setattr(
-        preparation.subprocess, "run",
+        "worktree_manager.runtime_source_prepare.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(
             returncode=0, stderr="", stdout=json.dumps({
                 "payload": str(payload), "identity": identity.document(),
@@ -541,11 +548,11 @@ def test_preparer_accepts_only_the_same_native_output_parent(monkeypatch, tmp_pa
             preparation.prepare(tmp_path / "tool", resolved, "agent-worktrees", output)
 
 
-def test_preparer_real_process_returns_a_usable_selected_payload(tmp_path):
+def test_preparer_real_process_returns_a_usable_selected_payload(tmp_path: Path) -> None:
     checkout = tmp_path / "checkout"
     checkout.mkdir()
 
-    def git(*args):
+    def git(*args: str) -> str:
         return subprocess.run(
             ["git", "-C", str(checkout), *args], check=True, capture_output=True, text=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=20,
@@ -575,8 +582,8 @@ def test_preparer_real_process_returns_a_usable_selected_payload(tmp_path):
 
 @pytest.mark.parametrize("relative", ["prepare_runtime_source.py", "tools/prepare_runtime_source.py"])
 def test_installed_preparer_does_not_treat_wheel_assets_as_a_source_payload(
-    tmp_path, monkeypatch, relative,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str,
+) -> None:
     scripts = tmp_path / "_runtime_assets" / "scripts"
     tool = scripts / "runtime-source-tools" / relative
     tool.parent.mkdir(parents=True)
@@ -594,7 +601,7 @@ def test_json_and_passthrough_share_exact_scoped_command_and_environment(
 ) -> None:
     command = ["selected", "engine"]
     environment = {"SELECTED": "1", "PYTHONPATH": "parent-must-not-leak"}
-    calls = []
+    calls: list[list[str]] = []
     monkeypatch.setattr(ec, "engine_base_command", lambda: pytest.fail("no stale engine handle"))
     monkeypatch.setattr(ec, "installed_engine_command", lambda env: command)
     monkeypatch.setattr("worktree_manager.update_driver_cli.handoff_environment", lambda args: {})
@@ -605,7 +612,7 @@ def test_json_and_passthrough_share_exact_scoped_command_and_environment(
         calls.append(argv)
         return SimpleNamespace(returncode=0, stdout='{"contract": 1}')
 
-    monkeypatch.setattr(ec.subprocess, "run", execute)
+    monkeypatch.setattr("worktree_manager.engine_client.subprocess.run", execute)
     assert ec.run_json(None, ["update", "--inventory", "--json"], environment=environment) == {"contract": 1}
     assert ec.run_engine_passthrough(None, ["update", "--no-manager"], environment=environment, engine_command=command) == 0
     assert len(calls) == 2

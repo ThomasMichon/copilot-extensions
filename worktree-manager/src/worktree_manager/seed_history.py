@@ -13,7 +13,8 @@ from pathlib import Path
 
 from .launch_attempts import RETENTION_SECONDS
 from .self_install import default_root
-from .private_state import protect, reject_links, sqlite_file_uri
+from ._windows_paths import sqlite_file_uri
+from .private_state import protect, reject_links
 
 _APPLICATION_ID = 0x57534831
 _INDEX = "CREATE INDEX seeds_expiry ON seeds(submitted_at)"

@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from .private_state import protect, reject_links, sqlite_file_uri
+from ._windows_paths import sqlite_file_uri
+from .private_state import protect, reject_links
 
 
 class RecoveryEvidenceError(RuntimeError):
