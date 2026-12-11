@@ -335,3 +335,69 @@ def test_related_plugin_dir_args_validates_promoted_override_once_per_batch(
         "--plugin-dir", str(gen1_market / "plugins" / "visions"),
         "--plugin-dir", str(gen1_market / "plugins" / "ai-attribution"),
     ]
+
+
+def test_promoted_lookup_validates_marketplace_and_plugin_manifest_identities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installed = tmp_path / "installed-plugins"
+    _write_json(installed / "copilot-extensions" / "efforts" / "plugin.json", {"name": "efforts"})
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", installed)
+
+    anchor = tmp_path / "repo"
+    _write_json(
+        anchor / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+
+    # Case 1: Catalog entry named "efforts" whose plugin.json declares "different-plugin" -> rejected.
+    bad_plugin_fp = tmp_path / "bad-plugin-fp"
+    market1 = _make_promoted_footprint(bad_plugin_fp, gen_id="gen-1", commit="1" * 40, plugins=("efforts",))
+    _write_json(market1 / "plugins" / "efforts" / "plugin.json", {"name": "different-plugin"})
+    monkeypatch.setenv(OVERRIDE_ENV, str(bad_plugin_fp))
+    assert repo_plugin_dir_args(anchor) == []
+    assert _resolve_ref_dir("efforts@copilot-extensions", [anchor]) is None
+
+    # Case 2: Promoted marketplace.json declares wrong marketplace name -> whole marketplace rejected.
+    bad_mp_fp = tmp_path / "bad-mp-fp"
+    market2 = _make_promoted_footprint(bad_mp_fp, gen_id="gen-1", commit="2" * 40, plugins=("efforts",))
+    _write_json(
+        market2 / ".github" / "plugin" / "marketplace.json",
+        {"name": "wrong-marketplace", "plugins": [{"name": "efforts", "source": "plugins/efforts"}]},
+    )
+    monkeypatch.setenv(OVERRIDE_ENV, str(bad_mp_fp))
+    assert repo_plugin_dir_args(anchor) == []
+    assert _resolve_ref_dir("efforts@copilot-extensions", [anchor]) is None
+
+
+def test_repo_plugin_dir_args_skips_promoted_lookup_when_marketplace_unused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def forbid_lookup() -> Any:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("promoted override must not be queried when copilot-extensions is unused")
+
+    monkeypatch.setattr(repo_own_plugins, "resolve_promoted_marketplace_override", forbid_lookup)
+
+    installed = tmp_path / "installed-plugins"
+    _write_json(installed / "other-mp" / "custom" / "plugin.json", {"name": "custom"})
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", installed)
+
+    # Repo with unrelated marketplace only.
+    other_anchor = tmp_path / "other-repo"
+    _write_json(
+        other_anchor / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"custom@other-mp": True}},
+    )
+    assert repo_plugin_dir_args(other_anchor) == [
+        "--plugin-dir", str(installed / "other-mp" / "custom"),
+    ]
+
+    # Repo with no enabled plugins.
+    empty_anchor = tmp_path / "empty-repo"
+    empty_anchor.mkdir()
+    assert repo_plugin_dir_args(empty_anchor) == []
+    assert calls == 0
