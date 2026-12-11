@@ -305,3 +305,90 @@ def test_closeout_plan_covers_unsettled_finalized_child_unknown_git_active_sessi
     )
     assert rc_unreg == 1
     assert "not a tracked worktree" in json.loads(capfd.readouterr().out)["error"]
+
+
+def test_closeout_plan_handles_missing_dehydrated_diamond_unresolved_pair_producer_and_knowledge_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import checkout_hydration_catalog
+
+    monkeypatch.setattr(cfg, "project_dir", lambda project=None: tmp_path / (project or "p"))
+
+    # 1. Missing non-finalized checkout and dehydrated checkout both produce manual blockers.
+    _write_record(tmp_path, "p", "wt-missing-dir", status="active")
+    monkeypatch.setattr(closeout_plan_cli, "_classify_git_read_only", lambda rec, proj: ("missing", 0))
+    plan_miss = closeout_plan_cli.build_closeout_plan("wt-missing-dir", "p", machine="test-host")
+    assert plan_miss["ready_to_finalize"] is False
+    assert any(b["code"] == "missing-checkout" for b in plan_miss["nodes"][0]["blockers"])
+
+    monkeypatch.setattr(checkout_hydration_catalog, "is_dehydrated", lambda rec: rec.worktree_id == "wt-missing-dir")
+    plan_dehyd = closeout_plan_cli.build_closeout_plan("wt-missing-dir", "p", machine="test-host")
+    assert plan_dehyd["ready_to_finalize"] is False
+    assert any(b["code"] == "dehydrated-checkout" for b in plan_dehyd["nodes"][0]["blockers"])
+    monkeypatch.setattr(checkout_hydration_catalog, "is_dehydrated", lambda _rec: False)
+
+    # 2. Diamond DAG: root -> A and B, both claiming dirty C; B must NOT get safe_automatic finalize.
+    _write_record(tmp_path, "p", "shared-c", status="active")
+    _write_record(tmp_path, "p", "mid-a", status="active", resources=[
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/shared-c", state="active"),
+    ])
+    _write_record(tmp_path, "p", "mid-b", status="active", resources=[
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/shared-c", state="active"),
+    ])
+    _write_record(tmp_path, "p", "top-root", status="active", resources=[
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/mid-a", state="active"),
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/mid-b", state="active"),
+    ])
+    monkeypatch.setattr(
+        closeout_plan_cli,
+        "_classify_git_read_only",
+        lambda rec, proj: ("dirty", 1) if rec.worktree_id == "shared-c" else ("completed", 0),
+    )
+    plan_diamond = closeout_plan_cli.build_closeout_plan("top-root", "p", machine="test-host")
+    fin_b = next(s for s in plan_diamond["steps"] if s["worktree_id"] == "mid-b" and s["category"] == "finalize-worktree")
+    assert fin_b["safe_automatic"] is False
+
+    # 3. Unresolved cross-machine pair_ref is surfaced even when companion claim is absent.
+    _write_record(
+        tmp_path, "p", "wt-bad-pair", status="active",
+        pair_role="harness", pair_ref="remote-host/knowledge/wt-bad-pair-k",
+    )
+    plan_bad_pair = closeout_plan_cli.build_closeout_plan("wt-bad-pair", "p", machine="test-host")
+    assert any(u["category"] == "unresolved-pair-ref" for u in plan_bad_pair["unresolved"])
+    assert plan_bad_pair["ready_to_finalize"] is False
+
+    # 4. Protected producer claim on finalized child does NOT suggest `claims sweep --apply`.
+    import yaml
+
+    _write_record(tmp_path, "p", "prod-child", status="finalized")
+    _write_record(tmp_path, "p", "prod-parent", status="active")
+    prod_path = tmp_path / "p" / "worktrees" / "prod-parent.yaml"
+    raw_doc = yaml.safe_load(prod_path.read_text(encoding="utf-8"))
+    raw_doc["resources"] = [{
+        "kind": "worktree",
+        "ref": "test-host/p/prod-child",
+        "state": "active",
+        "producer": {
+            "version": 1,
+            "kind": "owned-worktree",
+            "lifetime": "owned-worktree",
+            "phase": "active",
+            "token": "tok-123",
+        },
+    }]
+    prod_path.write_text(yaml.safe_dump(raw_doc, sort_keys=False), encoding="utf-8")
+    plan_prod = closeout_plan_cli.build_closeout_plan("prod-parent", "p", machine="test-host")
+    assert plan_prod["ready_to_finalize"] is False
+    prod_step = next(s for s in plan_prod["steps"] if s["category"] == "reconcile-producer-child-claim")
+    assert prod_step["safe_automatic"] is False
+    assert "claims sweep" not in (prod_step["command"] or "")
+
+    # 5. Knowledge-role paired root emits harness-targeted joint cleanup step instead of empty plan.
+    _write_record(tmp_path, "harness", "pair-h", status="finalized", pair_role="harness", pair_ref="test-host/knowledge/pair-h-k")
+    _write_record(tmp_path, "knowledge", "pair-h-k", status="finalized", pair_role="knowledge", pair_ref="test-host/harness/pair-h")
+    plan_k = closeout_plan_cli.build_closeout_plan("pair-h-k", "knowledge", machine="test-host")
+    assert any(
+        s["category"] == "joint-paired-cleanup"
+        and "--project harness cleanup --worktree-id pair-h --paired --json" in (s["command"] or "")
+        for s in plan_k["steps"]
+    )
