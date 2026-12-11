@@ -49,11 +49,15 @@ The ``agent-worktrees`` prefix is stripped for SSH compatibility
 from __future__ import annotations
 
 import sys as sys
-from . import pr_author_commands, terminal_launch as _terminal_launch
 
 if __name__ == "__main__":
-    _terminal_launch.exit_for_query()
-    _terminal_launch.validate_or_exit()
+    import os as _os
+
+    if _os.environ.get("CE_TERMINAL_CAPABILITY_QUERY") == "1" or _os.environ.get("CE_TERMINAL_LAUNCH"):
+        from . import terminal_launch as _terminal_launch
+
+        _terminal_launch.exit_for_query()
+        _terminal_launch.validate_or_exit()
     from .current_roster_entry import run_module_if_selected
     run_module_if_selected()
     if len(sys.argv) == 3 and sys.argv[1] == "--project":
@@ -62,6 +66,8 @@ if __name__ == "__main__":
         _resident_picker_result = _dispatch_resident_picker(sys.argv[1:])
         if _resident_picker_result is not None:
             raise SystemExit(_resident_picker_result)
+
+from . import pr_author_commands, terminal_launch as _terminal_launch
 
 import argparse
 import contextlib
