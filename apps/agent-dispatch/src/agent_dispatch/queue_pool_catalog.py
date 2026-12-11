@@ -18,6 +18,8 @@ from .queue_pool_placement import PoolAssignment
 
 POOL_CATALOG_VERSION = 1
 POOL_PUBLICATION_TTL_SECONDS = 30.0
+POOL_PUBLICATION_HISTORY_RETENTION = 256
+_POOL_HISTORY_PRUNE_BATCH = 1000
 
 
 def _identity(value: object, field: str) -> str:
@@ -318,10 +320,30 @@ class QueuePoolCatalogMixin(QueuePoolCohortMixin):
                     reason, request, machine, env,
                 ),
             )
-            conn.execute(
-                "INSERT INTO pool_publication_history VALUES (?, ?, ?, ?, ?, ?)",
-                (machine, env, generation, expected_revision + 1, request, ts),
-            )
+            if row["revision"] == 0 or row["request"] != request:
+                conn.execute(
+                    "INSERT INTO pool_publication_history VALUES (?, ?, ?, ?, ?, ?)",
+                    (machine, env, generation, expected_revision + 1, request, ts),
+                )
+            cutoff = conn.execute(
+                "SELECT generation, revision FROM pool_publication_history "
+                "WHERE machine = ? AND env = ? "
+                "ORDER BY generation DESC, revision DESC LIMIT 1 OFFSET ?",
+                (machine, env, POOL_PUBLICATION_HISTORY_RETENTION),
+            ).fetchone()
+            if cutoff is not None:
+                conn.execute(
+                    "DELETE FROM pool_publication_history WHERE rowid IN ("
+                    "SELECT rowid FROM pool_publication_history "
+                    "WHERE machine = ? AND env = ? "
+                    "AND (generation < ? OR (generation = ? AND revision <= ?)) "
+                    "LIMIT ?)",
+                    (
+                        machine, env,
+                        cutoff["generation"], cutoff["generation"], cutoff["revision"],
+                        _POOL_HISTORY_PRUNE_BATCH,
+                    ),
+                )
             conn.execute("UPDATE pool_catalog_clock SET revision = revision + 1 WHERE singleton = 1")
             row = conn.execute(
                 "SELECT * FROM pool_publication_scopes WHERE machine = ? AND env = ?",
