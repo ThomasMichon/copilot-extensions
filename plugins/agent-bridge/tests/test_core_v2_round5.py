@@ -580,6 +580,125 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
             assert prep_facade.live_host_count == 0
         finally:
             await prep_facade.shutdown_core_v2()
+
+        # Interleaved concurrent starts for the same session_id do not overwrite first transport/metadata,
+        # and stop(reap_host=True) -> resume(permission_callback=...) recomputes posture to drop --allow-all.
+        monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _fake_prepare)
+        gate_started = asyncio.Event()
+        release_second = asyncio.Event()
+        created_transports: list[LocalDriverVenueTransport] = []
+        launched_argvs: list[tuple[str, ...]] = []
+
+        class _TrackingLocalTransport(LocalDriverVenueTransport):
+            def __init__(self, inner: LocalDriverVenueTransport, tag: str) -> None:
+                super().__init__(
+                    child_argv=inner._child_argv,
+                    venue_id=inner.venue_id,
+                    cwd=inner._cwd,
+                    policy_context=inner._policy_context,
+                    base_env=inner._base_env,
+                    prepare_target=inner._prepare_target,
+                    manual_permissions=inner._manual_permissions,
+                )
+                self.tag = tag
+                self._regs: list[HostRegistration] = []
+
+            async def prepare_launch(self) -> None:
+                if self.tag == "second":
+                    gate_started.set()
+                    await release_second.wait()
+                await super().prepare_launch()
+
+            async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+                return list(self._regs)
+
+            async def launch(
+                self,
+                *,
+                session_id: str,
+                launch_id: str,
+                secret_hex: str,
+                env: Mapping[str, str] | None = None,
+            ) -> HostRegistration:
+                cached = self._prepared_once
+                self._prepared_once = None
+                if cached is not None and env is None:
+                    argv, _ = cached
+                else:
+                    argv, _ = await self._resolve_launch_inputs({"COPILOT_PATH": str(custom_copilot)})
+                launched_argvs.append(argv)
+                reg = HostRegistration(
+                    session_id=session_id,
+                    launch_id=launch_id,
+                    remote_port=41000 + len(launched_argvs),
+                    host_pid=9000 + len(launched_argvs),
+                    host_start_ticks=1234,
+                    boot_id="boot-local",
+                )
+                self._regs = [reg]
+                return reg
+
+            async def stop_host(self, reg: HostRegistration) -> bool:
+                self._regs = []
+                return True
+
+        call_no = 0
+
+        def _tracking_factory(sid: str, meta: Mapping[str, Any]) -> Any:
+            nonlocal call_no
+            call_no += 1
+            base_tr = build_venue_transport(sid, meta)
+            assert isinstance(base_tr, LocalDriverVenueTransport)
+            tr_wrapped = _TrackingLocalTransport(base_tr, "first" if call_no == 1 else "second")
+            created_transports.append(tr_wrapped)
+            return tr_wrapped
+
+        ws2 = tmp_path / "ws-alt"
+        ws2.mkdir()
+        alt_target = SpawnTarget(
+            type="local",
+            cwd=str(ws2),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": [], "automatic": ["--plugin-dir", "/old"]},
+            copilot_args=["--plugin-dir", "/old"],
+        )
+        race_reg = SessionRegistryStore(tmp_path / "race_reg.db")
+        race_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "race_ops.db",
+                reconciler=facade.engine._reconciler,
+                driver_factory=_drv_factory,
+            ),
+            registry=race_reg,
+            transport_factory=_tracking_factory,
+            enabled=True,
+        )
+        try:
+            monkeypatch.setenv("COPILOT_PATH", str(custom_copilot))
+            # Start second first so it blocks inside prepare_launch(), then let first register, then release second.
+            call_no = 1  # next factory call gets tag="second"
+            t_second = asyncio.create_task(
+                race_facade.start_session(alt_target, session_id="s-race")
+            )
+            await gate_started.wait()
+            call_no = 0  # next factory call gets tag="first"
+            await race_facade.start_session(unapproved_target, session_id="s-race")
+            release_second.set()
+            await t_second
+            stored = race_reg.get("s-race")
+            assert stored is not None and stored.cwd == str(ws)
+            active_tr = race_facade._transports["s-race"]
+            assert isinstance(active_tr, _TrackingLocalTransport) and active_tr.tag == "first"
+            assert launched_argvs and "--allow-all" in launched_argvs[0]
+
+            # Stop with reap_host=True, then resume with manual permission_callback -> drops --allow-all!
+            await race_facade.stop_session("s-race", reap_host=True)
+            await race_facade.resume_session("s-race", permission_callback=lambda *_a: True)
+            assert len(launched_argvs) >= 2
+            assert "--allow-all" not in launched_argvs[-1]
+        finally:
+            await race_facade.shutdown_core_v2()
         assert supports_core_v2_target(
             SpawnTarget(
                 type="ssh",

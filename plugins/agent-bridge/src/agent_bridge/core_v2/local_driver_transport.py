@@ -192,6 +192,7 @@ class LocalDriverVenueTransport:
         terminate_timeout_s: float = far_side_client.TERMINATE_TIMEOUT_S,
         local_stop_wait_s: float = 5.0,
         prepare_target: SpawnTarget | None = None,
+        manual_permissions: bool = False,
     ) -> None:
         if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
             raise ValueError("child_argv must be a non-empty sequence of non-empty strings")
@@ -214,9 +215,17 @@ class LocalDriverVenueTransport:
         self._terminate_timeout_s = terminate_timeout_s
         self._local_stop_wait_s = local_stop_wait_s
         self._prepare_target = prepare_target
+        self._manual_permissions = bool(manual_permissions)
         self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None] | None = None
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
+
+    def set_manual_permissions(self, manual_permissions: bool) -> None:
+        """Update launch-only permission posture and invalidate cached pre-launch args on change."""
+        flag = bool(manual_permissions)
+        if flag != self._manual_permissions:
+            self._manual_permissions = flag
+            self._prepared_once = None
 
     @property
     def venue_id(self) -> str:
@@ -352,12 +361,16 @@ class LocalDriverVenueTransport:
         """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
         if self._prepare_target is None:
             return self._child_argv, (dict(env) if env is not None else None)
+        from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.hosting_policy import require_path_hosting
         from agent_bridge.local_launch_env import apply_local_launch_env_defaults
         from agent_bridge.transport import _find_copilot, _prepared_plugin_args
         from agent_bridge.venue_plugins import prepare_local_plugins
 
-        target = replace(self._prepare_target, prepared_plugins=None)
+        target = preapproved_target(
+            replace(self._prepare_target, prepared_plugins=None),
+            manual_permissions=self._manual_permissions,
+        )
         work_dir = self._cwd or target.cwd or os.getcwd()
         require_path_hosting(work_dir)
         base_env = self._subprocess_env(None)

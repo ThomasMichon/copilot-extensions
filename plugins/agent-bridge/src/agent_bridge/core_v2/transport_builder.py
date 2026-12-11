@@ -216,7 +216,6 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
     ):
         from dataclasses import replace
 
-        from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.caller_session import normalize_caller_session_id
         from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
         from agent_bridge.venue_plugins import with_controller_origin
@@ -228,10 +227,6 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
                 bound,
                 copilot_args=[*bound.copilot_args, *(str(item) for item in raw_extra)],
             )
-        bound = preapproved_target(
-            bound,
-            manual_permissions=bool(metadata.get("requires_manual_permission")),
-        )
         existing_venue = bound.venue if isinstance(bound.venue, dict) else {}
         existing_overrides = existing_venue.get(REQUEST_OVERRIDES_KEY)
         controller_origin = (
@@ -272,4 +267,5 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         policy_context=policy_context,
         base_env=merged_env or None,
         prepare_target=prepare_target,
+        manual_permissions=bool(metadata.get("requires_manual_permission")),
     )
