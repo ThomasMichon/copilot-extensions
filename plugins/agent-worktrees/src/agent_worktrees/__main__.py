@@ -52,10 +52,8 @@ import sys as sys
 
 if __name__ == "__main__":
     import os as _os
-
     if _os.environ.get("CE_TERMINAL_CAPABILITY_QUERY") == "1" or _os.environ.get("CE_TERMINAL_LAUNCH"):
         from . import terminal_launch as _terminal_launch
-
         _terminal_launch.exit_for_query()
         _terminal_launch.validate_or_exit()
     from .current_roster_entry import run_module_if_selected
@@ -6436,28 +6434,9 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
         return run_pr_sweep(args_list[1:])
     # --version / -V → print version + build info + boot provenance
     if args_list[0] in ("--version", "-V"):
-        try:
-            from ._build_info import BUILD_INFO
-        except ImportError:
-            BUILD_INFO = {"version": "?.?.?", "commit": "unknown", "build_timestamp": "unknown"}
-        v = BUILD_INFO.get("runtime_version", BUILD_INFO.get("version", "?.?.?"))
-        c = BUILD_INFO.get("commit", "unknown")[:10]
-        ts = BUILD_INFO.get("build_timestamp", "unknown")
-        br = BUILD_INFO.get("branch", "unknown")
-        print(f"agent-worktrees {v}  commit {c}  branch {br}  built {ts}")
-        # Also show deploy manifest if available
-        manifest_path = cfg.install_dir() / "deploy-manifest.json"
-        if manifest_path.exists():
-            try:
-                m = json.loads(manifest_path.read_text())
-                dep_at = m.get("deployed_at", "?")
-                dirty = " (DIRTY)" if m.get("dirty") else ""
-                src = m.get("plugin_source", "?")
-                print(f"deployed {dep_at}{dirty}  source {src}")
-            except Exception:
-                pass
+        from .identity_read_entry import _run_version
 
-        # --version --source: extended boot provenance checks
+        _run_version()
         if len(args_list) > 1 and args_list[1] in ("--source", "--check"):
             _print_boot_provenance()
 
