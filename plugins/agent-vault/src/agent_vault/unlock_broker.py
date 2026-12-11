@@ -17,12 +17,14 @@ Security boundaries:
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
 import os
 import re
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -330,36 +332,77 @@ def _open_broker_request(request: urllib.request.Request, *, timeout: float) -> 
     return opener.open(request, timeout=timeout)
 
 
-def _legacy_tcp_spec(local_fallback_url: str | None) -> str | None:
-    if not local_fallback_url:
-        return None
-    parsed = urllib.parse.urlsplit(local_fallback_url)
-    if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
-        return None
-    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-    return f"tcp:{host}:{parsed.port}"
+def _read_bounded_response(resp: Any, *, deadline: float) -> bytes | None:
+    """Read up to ``MAX_RESPONSE_BYTES`` enforcing an overall monotonic deadline."""
+    chunks: list[bytes] = []
+    total = 0
+    read_once = getattr(resp, "read1", resp.read)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        if getattr(resp, "isclosed", lambda: False)():
+            break
+        raw_fp = getattr(resp, "fp", None)
+        raw_sock = getattr(raw_fp, "raw", None)
+        sock = getattr(raw_sock, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(remaining)
+            except OSError:
+                break
+        chunk = read_once(min(4096, MAX_RESPONSE_BYTES + 1 - total))
+        if time.monotonic() > deadline:
+            return None
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
-def _resolve_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | None:
-    """Return ``(full_request_url, is_remote)`` for the active broker target."""
-    if cfg.rendezvous_app:
-        from .rendezvous import (
-            EndpointUnavailable,
-            connect_probe,
-            default_runtime_dir,
-            resolve,
+def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | None:
+    if not cfg.rendezvous_app:
+        return None
+    from .rendezvous import (
+        EndpointUnavailable,
+        connect_probe,
+        default_runtime_dir,
+        resolve,
+    )
+
+    try:
+        ep = resolve(
+            default_runtime_dir(cfg.rendezvous_app),
+            legacy=None,
+            probe=connect_probe,
         )
+    except EndpointUnavailable:
+        return None
+    if ep.transport != "tcp":
+        return None
+    candidate_url = f"http://{ep.address}"
+    parsed = urllib.parse.urlsplit(candidate_url)
+    if not _is_loopback_host(parsed.hostname or ""):
+        log.warning("Ignoring non-loopback unlock_broker rendezvous endpoint %r", ep.address)
+        return None
+    return f"{candidate_url}{cfg.local_endpoint_path}", False
 
-        try:
-            ep = resolve(
-                default_runtime_dir(cfg.rendezvous_app),
-                legacy=_legacy_tcp_spec(cfg.local_fallback_url),
-                probe=connect_probe,
-            )
-            if ep.transport == "tcp" and (ep.source != "legacy" or connect_probe(ep)):
-                return f"http://{ep.address}{cfg.local_endpoint_path}", False
-        except EndpointUnavailable:
-            pass
+
+def _candidate_targets(cfg: UnlockBrokerConfig) -> list[tuple[str, bool]]:
+    """Return ordered ``(full_request_url, is_remote)`` targets: rendezvous -> url -> fallback."""
+    candidates: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+
+    def _add(target: tuple[str, bool] | None) -> None:
+        if target is None or target[0] in seen:
+            return
+        seen.add(target[0])
+        candidates.append(target)
+
+    _add(_rendezvous_loopback_target(cfg))
 
     if cfg.url:
         parsed = urllib.parse.urlsplit(cfg.url)
@@ -367,20 +410,24 @@ def _resolve_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | None:
         path = cfg.endpoint_path or (
             DEFAULT_REMOTE_PATH if is_remote else cfg.local_endpoint_path
         )
-        return f"{cfg.url}{path}", is_remote
+        _add((f"{cfg.url}{path}", is_remote))
 
     if cfg.local_fallback_url:
-        return f"{cfg.local_fallback_url}{cfg.local_endpoint_path}", False
+        _add((f"{cfg.local_fallback_url}{cfg.local_endpoint_path}", False))
 
-    return None
+    return candidates
 
 
-def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
-    """Fetch an operator-held master password from the configured broker."""
-    target = _resolve_target(cfg)
-    if target is None:
+def _fetch_target(
+    cfg: UnlockBrokerConfig,
+    request_url: str,
+    *,
+    is_remote: bool,
+    deadline: float,
+) -> str | None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         return None
-    request_url, is_remote = target
 
     headers: dict[str, str] = {}
     if is_remote:
@@ -399,9 +446,10 @@ def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
 
     request = urllib.request.Request(request_url, headers=headers)  # noqa: S310 -- scheme validated
     try:
-        with _open_broker_request(request, timeout=cfg.timeout_seconds) as resp:
-            raw = resp.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
+        with _open_broker_request(request, timeout=remaining) as resp:
+            raw = _read_bounded_response(resp, deadline=deadline)
+        if raw is None:
+            log.debug("Unlock broker response exceeded deadline or size bound")
             return None
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
@@ -415,6 +463,7 @@ def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
             log.warning("Unlock broker returned HTTP %d", exc.code)
         return None
     except (
+        http.client.HTTPException,
         urllib.error.URLError,
         TimeoutError,
         OSError,
@@ -425,23 +474,60 @@ def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
         return None
 
 
+def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
+    """Fetch an operator-held master password from the first reachable configured broker target."""
+    deadline = time.monotonic() + cfg.timeout_seconds
+    for request_url, is_remote in _candidate_targets(cfg):
+        password = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=deadline)
+        if password:
+            return password
+    return None
+
+
 def provide_configured_broker_unlock(
     verify: Callable[[str], bool],
 ) -> tuple[str, str] | None:
-    """Consult the native configured unlock broker and verify any returned candidate."""
-    cfg = load_unlock_broker_config(strict=False)
-    if cfg is None:
-        return None
-    candidate = fetch_broker_password(cfg)
-    if not candidate:
-        return None
+    """Consult configured unlock broker targets in order and verify each candidate."""
     try:
-        ok = verify(candidate)
+        cfg = load_unlock_broker_config(strict=False)
+        if cfg is None:
+            return None
+        deadline = time.monotonic() + cfg.timeout_seconds
+        targets = _candidate_targets(cfg)
     except Exception as exc:
-        log.warning("Verifying %r password raised: %s", PROVIDER_NAME, exc)
+        log.warning("Unlock provider %r configuration lookup failed: %s", PROVIDER_NAME, exc)
         return None
-    if ok:
-        log.info("Unlock provider %r supplied a valid password", PROVIDER_NAME)
-        return candidate, PROVIDER_NAME
-    log.warning("Unlock provider %r supplied an invalid password", PROVIDER_NAME)
+
+    for request_url, is_remote in targets:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            candidate = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=deadline)
+        except Exception as exc:
+            log.warning("Unlock provider %r lookup raised: %s", PROVIDER_NAME, exc)
+            continue
+        if not candidate:
+            continue
+        try:
+            ok = verify(candidate)
+        except Exception as exc:
+            log.warning("Verifying %r password raised: %s", PROVIDER_NAME, exc)
+            continue
+        if ok:
+            log.info("Unlock provider %r supplied a valid password", PROVIDER_NAME)
+            return candidate, PROVIDER_NAME
+        log.warning("Unlock provider %r supplied an invalid password", PROVIDER_NAME)
     return None
+
+
+def provide_unlock_with_broker(
+    context: Any,
+    verify: Callable[[str], bool],
+) -> tuple[str, str] | None:
+    """Consult registered extension unlock providers, then the native configured broker."""
+    from .extensions import get_registry
+
+    provided = get_registry().provide_unlock(context, verify)
+    if provided is not None:
+        return provided
+    return provide_configured_broker_unlock(verify)

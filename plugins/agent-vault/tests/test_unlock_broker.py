@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -11,7 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent_vault import config as vault_config
-from agent_vault import invocation, unlock_broker
+from agent_vault import invocation, rendezvous, unlock_broker
 from agent_vault.service import VaultService
 
 
@@ -255,3 +257,135 @@ def test_invocation_contract_advertises_native_unlock_broker_capability() -> Non
     caps = invocation.invocation_contract()["capabilities"]
     assert "native-unlock-broker-v1" in caps
     assert caps[-1] == "native-default-owner-v1"
+
+
+def test_rendezvous_rejects_non_loopback_and_falls_back_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_paths: list[str] = []
+
+    class FallbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_paths.append(self.path)
+            if self.path == "/primary/api/master-password/value":
+                body = json.dumps({"password": "wrong-password"}).encode("utf-8")
+            elif self.path == "/fallback/api/master-password/value":
+                body = json.dumps({"password": "right-password"}).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    # Non-loopback rendezvous target must be rejected before url / local_fallback_url.
+    monkeypatch.setattr(
+        rendezvous,
+        "resolve",
+        lambda *_a, **_kw: rendezvous.Endpoint("tcp", "192.0.2.10:20010", "file"),
+    )
+    monkeypatch.delenv(unlock_broker.DISABLE_ENV, raising=False)
+
+    with _BrokerCaptureServer(FallbackHandler) as srv:
+        native_cfg = tmp_path / "config.json"
+        native_cfg.write_text(
+            json.dumps({
+                "unlock_broker": {
+                    "rendezvous_app": "vault-broker",
+                    "url": f"{srv.base_url}/primary",
+                    "local_fallback_url": f"{srv.base_url}/fallback",
+                    "timeout_seconds": 3,
+                },
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native_cfg))
+
+        result = unlock_broker.provide_configured_broker_unlock(
+            lambda pw: pw == "right-password",
+        )
+        assert result == ("right-password", unlock_broker.PROVIDER_NAME)
+        assert seen_paths == [
+            "/primary/api/master-password/value",
+            "/fallback/api/master-password/value",
+        ]
+
+
+def test_fetch_enforces_overall_monotonic_deadline_on_trickle() -> None:
+    class TrickleHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            for _ in range(10):
+                try:
+                    self.wfile.write(b" " * 10)
+                    self.wfile.flush()
+                    time.sleep(0.15)
+                except OSError:
+                    break
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    with _BrokerCaptureServer(TrickleHandler) as srv:
+        cfg = unlock_broker.validate_unlock_broker_config({
+            "url": srv.base_url,
+            "timeout_seconds": 0.5,
+        })
+        start = time.monotonic()
+        assert unlock_broker.fetch_broker_password(cfg) is None
+        assert time.monotonic() - start < 1.2
+
+
+def test_malformed_http_response_is_isolated_in_ensure_unlocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kpdb = tmp_path / "test.kdbx"
+    kpdb.write_bytes(b"placeholder-kdbx")
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(2)
+    port = sock.getsockname()[1]
+
+    def _serve_garbage() -> None:
+        try:
+            conn, _ = sock.accept()
+            with conn:
+                conn.recv(1024)
+                conn.sendall(b"NOT-HTTP-STATUS-LINE\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=_serve_garbage, daemon=True)
+    thread.start()
+
+    monkeypatch.delenv(unlock_broker.DISABLE_ENV, raising=False)
+    native_cfg = tmp_path / "config.json"
+    native_cfg.write_text(
+        json.dumps({
+            "kpdb": str(kpdb),
+            "unlock_broker": {
+                "url": f"http://127.0.0.1:{port}",
+                "timeout_seconds": 2,
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native_cfg))
+
+    svc = VaultService()
+    svc.cli = MagicMock()
+    svc.cli.has_password.return_value = False
+    assert svc.ensure_unlocked(str(kpdb), reason="malformed-http", allow_prompt=False) is False
+    thread.join(timeout=3)
