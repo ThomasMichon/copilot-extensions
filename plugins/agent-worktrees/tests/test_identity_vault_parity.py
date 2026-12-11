@@ -374,7 +374,46 @@ def test_setup_auto_discovers_installed_vault_peer_without_vault_argv(
     err = json.loads(capsys.readouterr().err)
     assert "installed agent-vault peer" in err["message"]
 
-    # 4. Windows rejects .ps1 launcher directly with actionable error
+    # 4. Corrupt identity-vault.json recovery through the real _candidate() discovery
+    #    path (no --vault-argv): failures preserve the corrupt source, and success
+    #    preserves fail-closed strict encryption.
+    settings.save_policy(require_encrypted=False)
+    settings.settings_path().write_text("{corrupt", encoding="utf-8")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    # 4a. Discovery failure leaves corrupt source untouched
+    monkeypatch.setattr(cli, "_discover_installed_vault", lambda: None)
+    assert cli.cmd_identity_vault(_vault_args("setup", vault_argv=None)) == 1
+    capsys.readouterr()
+    assert settings.settings_path().read_text(encoding="utf-8") == "{corrupt"
+    assert identity_marker.is_encrypted_identity_required() is True
+    # 4b. Probe failure after discovery leaves corrupt source untouched
+    monkeypatch.setattr(
+        cli, "_discover_installed_vault",
+        lambda: ([str(expected_bin.resolve())], None, str(app_root)),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "_fresh_probe", lambda selected: (_ for _ in ()).throw(ValueError("probe failed")))
+        assert cli.cmd_identity_vault(_vault_args("setup", vault_argv=None)) == 1
+        capsys.readouterr()
+    assert settings.settings_path().read_text(encoding="utf-8") == "{corrupt"
+    # 4c. Provisioning failure after discovery leaves corrupt source untouched
+    with monkeypatch.context() as mp:
+        def fail_prov(argv: list[str], args_list: list[str], **kwargs: Any) -> dict[str, Any]:
+            if args_list[:2] == ["identity-key", "context"]:
+                return {"version": 1, "env": vault_source["env"]}
+            raise cli.VaultActionRequired("needs_unlock")
+        mp.setattr(cli, "_vault_json", fail_prov)
+        assert cli.cmd_identity_vault(_vault_args("setup", vault_argv=None)) == 1
+        capsys.readouterr()
+    assert settings.settings_path().read_text(encoding="utf-8") == "{corrupt"
+    # 4d. Successful recovery via discovery repairs source and preserves strict mode
+    assert cli.cmd_identity_vault(_vault_args("setup", vault_argv=None)) == 0
+    rec_out = json.loads(capsys.readouterr().out)
+    assert rec_out["ready"] is True and rec_out["require_encrypted"] is True
+    assert settings.load_settings() is not None
+    assert identity_marker.is_encrypted_identity_required() is True
+
+    # 5. Windows rejects .ps1 launcher directly with actionable error
     ps1_path = str((tmp_path / "agent-vault.ps1").resolve())
     with monkeypatch.context() as mp:
         mp.setattr(os, "name", "nt")
