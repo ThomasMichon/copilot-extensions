@@ -311,17 +311,12 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             pending_queue_count=self._registry.count_pending_prompts(record.session_id),
             prompt_task=self._turn_tasks.get(record.session_id),
             progress=self._progress.get(record.session_id),
+            subscriber_state=self._subscriber_state_for(record.session_id),
         )
-        cached_usage = self._usage_cache.get(record.session_id)
-        if cached_usage is not None:
-            if cached_usage.get("context_size") is not None:
-                view.context_size = cached_usage["context_size"]
-            if cached_usage.get("context_used") is not None:
-                view.context_used = cached_usage["context_used"]
-            if cached_usage.get("usage_model"):
-                view.usage_model = cached_usage["usage_model"]
-            if cached_usage.get("last_usage_at") is not None:
-                view.last_usage_at = cached_usage["last_usage_at"]
+        if (cached := self._usage_cache.get(record.session_id)) is not None:
+            for key in ("context_size", "context_used", "usage_model", "last_usage_at"):
+                if cached.get(key) is not None and (key != "usage_model" or cached[key]):
+                    setattr(view, key, cached[key])
         if record.session_id in self._last_output_at:
             view.last_output_at = self._last_output_at[record.session_id]
         return view
@@ -889,6 +884,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         self._engine.unregister_session(sid)
         self._transports.pop(sid, None)
         self._event_logs.pop(sid, None)
+        self._pop_subscriber_state(sid)
         self._permission_callbacks.pop(sid, None)
         self._progress.pop(sid, None)
         self._usage_cache.pop(sid, None)

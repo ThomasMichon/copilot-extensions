@@ -674,8 +674,39 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
                     )
             finally:
                 facade2._handoffs_in_progress.discard(sid)
-            # 7. Idle reaper stops idle unwatched local v2 sessions past TTL, and dormant stopped session keeps heartbeat idle.
+            # 7. Idle reaper respects active readers across freshly constructed views and resets TTL on last disconnect.
             legacy._idle_reap_ttl_seconds = 60.0
+            with reg2._lock:
+                reg2._conn.execute(
+                    "UPDATE v2_sessions SET updated_at = ? WHERE session_id = ?",
+                    (time.time() - 120.0, sid),
+                )
+                reg2._conn.commit()
+            reader_view = facade2.get_session(sid)
+            assert reader_view is not None
+            reader_view.subscriber_count += 1
+            other_view = facade2.get_session(sid)
+            assert other_view is not None and other_view.subscriber_count == 1
+            # Active reader keeps session alive past idle TTL (outer guard).
+            assert await facade2.sweep_idle_sessions(now=time.time() + 10.0) == 0
+            rec_watched = reg2.get(sid)
+            assert rec_watched is not None and rec_watched.state.value == "idle"
+            # Disconnect resets idle TTL clock via touch(), so immediate post-disconnect sweep skips reaping.
+            reader_view.subscriber_count -= 1
+            assert reader_view.subscriber_count == 0
+            reader_view.touch()
+            assert await facade2.sweep_idle_sessions(now=time.time() + 10.0) == 0
+            # Reader attaching while reaper waits on turn lock is caught by the inner guard too.
+            lock2 = facade2._turn_lock_for(sid)
+            await lock2.acquire()
+            sweep_task = asyncio.create_task(facade2.sweep_idle_sessions(now=time.time() + 120.0))
+            await asyncio.sleep(0.02)
+            facade2.add_subscriber(sid)
+            lock2.release()
+            assert await sweep_task == 0
+            facade2.remove_subscriber(sid)
+            assert await facade2.sweep_idle_sessions(now=time.time() + 10.0) == 0
+            # Once TTL elapses after last disconnect with zero readers, session is reaped and heartbeat goes idle.
             reaped = await facade2.sweep_idle_sessions(now=time.time() + 120.0)
             assert reaped == 1
             rec_reaped = reg2.get(sid)

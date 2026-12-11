@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 from agent_bridge.transport import SpawnTarget
 
 from .actor import SessionState
+from .actor_types import SessionSubscriberState
 from .facade_native_compat import _FacadeNativeCompatMixin
 
 if TYPE_CHECKING:
@@ -170,6 +171,53 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     completed_at=time.time(),
                 )
 
+    def _subscriber_state_for(self, session_id: str) -> SessionSubscriberState:
+        facade = cast("CoreV2SessionFacade", self)
+        states: dict[str, SessionSubscriberState] = facade.__dict__.setdefault(
+            "_subscriber_states", {}
+        )
+        state = states.get(session_id)
+        if state is None:
+            state = SessionSubscriberState()
+            states[session_id] = state
+        return state
+
+    def _peek_subscriber_state(self, session_id: str) -> SessionSubscriberState | None:
+        facade = cast("CoreV2SessionFacade", self)
+        states = facade.__dict__.get("_subscriber_states")
+        return states.get(session_id) if isinstance(states, dict) else None
+
+    def _pop_subscriber_state(self, session_id: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        states = facade.__dict__.get("_subscriber_states")
+        if isinstance(states, dict):
+            states.pop(session_id, None)
+
+    def add_subscriber(self, session_id: str) -> None:
+        """Register an active subscriber on either a ``core_v2`` or legacy session."""
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._resolve_v2_record(session_id)
+        if record is not None:
+            facade._subscriber_state_for(record.session_id).subscriber_count += 1
+            return
+        add_fn = getattr(facade._legacy, "add_subscriber", None)
+        if callable(add_fn):
+            add_fn(session_id)
+
+    def remove_subscriber(self, session_id: str) -> None:
+        """Deregister a subscriber and refresh last-disconnect activity when zero remain."""
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._resolve_v2_record(session_id)
+        if record is not None:
+            state = facade._subscriber_state_for(record.session_id)
+            state.subscriber_count = max(0, state.subscriber_count - 1)
+            if state.subscriber_count == 0:
+                state.touch()
+            return
+        rem_fn = getattr(facade._legacy, "remove_subscriber", None)
+        if callable(rem_fn):
+            rem_fn(session_id)
+
     async def sweep_idle_sessions(self, now: float | None = None) -> int:
         """Idle-reap unwatched, resumable local ``core_v2`` sessions alongside legacy sessions."""
         from agent_bridge.session_manager import SessionBusyError
@@ -183,16 +231,16 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         eff_now = time.time() if now is None else float(now)
         for rec in facade._registry.list_all():
             sid = rec.session_id
+            sub_state = facade._peek_subscriber_state(sid)
+            eff_updated_at = max(rec.updated_at, sub_state.last_activity_at if sub_state else 0.0)
             if (
                 rec.state is not SessionState.IDLE
                 or not rec.venue_id.startswith("local")
                 or rec.turn_count <= 0
                 or not rec.acp_session_id
-                or eff_now - rec.updated_at < ttl
+                or eff_now - eff_updated_at < ttl
+                or (sub_state is not None and sub_state.subscriber_count > 0)
             ):
-                continue
-            ev_log = facade._event_logs.get(sid)
-            if ev_log is not None and getattr(ev_log, "subscriber_count", 0) > 0:
                 continue
             if (
                 facade._has_active_turn_task(sid)
@@ -209,12 +257,17 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             try:
                 async with facade._turn_lock_for(sid):
                     fresh = facade._registry.get(sid)
-                    ev_cur = facade._event_logs.get(sid)
+                    cur_sub = facade._peek_subscriber_state(sid)
+                    cur_updated = (
+                        max(fresh.updated_at, cur_sub.last_activity_at if cur_sub else 0.0)
+                        if fresh is not None
+                        else 0.0
+                    )
                     if (
                         fresh is None
                         or fresh.state is not SessionState.IDLE
-                        or eff_now - fresh.updated_at < ttl
-                        or (ev_cur is not None and getattr(ev_cur, "subscriber_count", 0) > 0)
+                        or eff_now - cur_updated < ttl
+                        or (cur_sub is not None and cur_sub.subscriber_count > 0)
                         or facade._has_active_turn_task(sid)
                         or facade._registry.count_pending_prompts(sid) > 0
                         or facade._oldest_legacy_managed_created_at(sid) is not None
