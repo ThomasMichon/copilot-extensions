@@ -27,6 +27,11 @@ from .footprint_migration_copy import (
     SQLITE_SIDECARS, classify, copy_file, first_indirect, indirect, move_aside, narrow_to,
     sha256, write_json_private,
 )
+from .footprint_migration_receipt import (
+    SUITE_FOOTPRINT_RECEIPT,
+    ensure_suite_footprint_receipt,
+    restore_suite_footprint_receipt as restore_suite_footprint_receipt,
+)
 
 SUITE_NAME = ".copilot-extensions"
 JOURNAL_SCHEMA = "copilot-extensions.footprint-migration-journal"
@@ -340,7 +345,10 @@ def build_map(home: Path) -> StateMap:
         claimed.add(os.path.normcase(str(legacy)))
         if app == "agent-worktrees":
             state.roots += [
-                StateRoot(app, "registry", legacy, suite / "registry", only=WORKTREES_REGISTRY),
+                StateRoot(
+                    app, "registry", legacy, suite / "registry",
+                    only=WORKTREES_REGISTRY, skip=frozenset({SUITE_FOOTPRINT_RECEIPT}),
+                ),
                 StateRoot(app, "state", legacy, apps / app / "state", only=WORKTREES_STATE),
                 StateRoot(app, "app", legacy, apps / app, skip=(
                     WORKTREES_REGISTRY | WORKTREES_STATE | WORKTREES_IN_PLACE | {"state"}
@@ -651,6 +659,7 @@ def copy_forward(
             aside=folder / "displaced" / str(index),
         ))
         _record_copied(folder, index, entry)
+    ensure_suite_footprint_receipt(home, suite_root(home), folder, journal)
     journal["state"] = "copied"
     write_journal(home, journal)
     return journal

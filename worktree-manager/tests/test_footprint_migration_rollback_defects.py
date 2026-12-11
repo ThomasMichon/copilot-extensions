@@ -735,5 +735,68 @@ def test_unswitch_compensation_drain_retains_writer_leases(
     assert str(leased_pid) in str(exc_info.value)
 
 
+def test_e20_apply_writes_suite_footprint_receipt_for_registered_suite_and_rollback_cleans_it(
+    home: Path, tmp_path: Path,
+) -> None:
+    """E20: legacy->new writes registry/footprint.json usable by registered_suite; rollback removes it."""
+    import json
+    from worktree_manager import harness_state, registered_suite
+
+    dispatch_profile(home)
+    srcroot = tmp_path / "src"
+    harness_anchor = srcroot / "sample-harness"
+    knowledge_anchor = srcroot / "dotfiles"
+    harness_anchor.mkdir(parents=True)
+    knowledge_anchor.mkdir(parents=True)
+    platform_key = harness_state._platform_key()
+
+    write(
+        home / ".agent-worktrees" / "projects.yaml",
+        "projects:\n  dotfiles: {}\n  sample-harness: {}\n",
+    )
+    write(
+        home / ".agent-worktrees" / "repos.yaml",
+        f"repos:\n"
+        f"  dotfiles:\n    class: knowledge\n    {platform_key}: {json.dumps(str(knowledge_anchor))}\n"
+        f"  sample-harness:\n    class: worktree\n    {platform_key}: {json.dumps(str(harness_anchor))}\n",
+    )
+    write(
+        home / ".agent-worktrees" / "config.yaml",
+        f"srcroot: {json.dumps(str(srcroot))}\n",
+    )
+
+    world = World(home)
+    footprints = FakeFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+    applied = run(migration.apply, home, steps, enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+
+    suite = states.suite_root(home)
+    receipt_path = suite / "registry" / "footprint.json"
+    assert receipt_path.is_file()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt == {
+        "schema": "copilot-extensions.suite-footprint",
+        "version": 1,
+        "root": str(suite),
+        "default_project": "sample-harness",
+        "srcroot": str(srcroot),
+    }
+
+    # registered_suite.registrations(suite) (called by bootstrap.ps1 / onboard.py) succeeds.
+    default, anchors = registered_suite.registrations(suite)
+    assert default == "sample-harness"
+    assert anchors == {"dotfiles": knowledge_anchor, "sample-harness": harness_anchor}
+    # Never reported as foreign state on the new side.
+    assert states.foreign_state(home, states.build_map(home)) == []
+
+    # Rollback removes the synthesized receipt and never copies footprint.json to legacy.
+    rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert not receipt_path.exists()
+    assert not (home / ".agent-worktrees" / "footprint.json").exists()
+
+
+
 
 
