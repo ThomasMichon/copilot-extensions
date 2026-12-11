@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from . import config as cfg
+from . import app_footprint, config as cfg
 from . import worktrees_observation_contract as observations
 from .worktrees_projection import _identity
 from .worktrees_projection_index import ProjectionError, ProjectionUnavailable, Selection
@@ -85,7 +85,7 @@ def owner_generation(db_path: Path) -> str | None:
     try:
         with closing(
             sqlite3.connect(
-                db_path.resolve().as_uri() + "?mode=ro",
+                app_footprint.sqlite_file_uri(db_path, "mode=ro"),
                 uri=True,
                 timeout=0.1,
             )

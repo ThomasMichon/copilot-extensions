@@ -233,7 +233,9 @@ def copy_file(
         if kind == "sqlite":
             owned = False
             os.close(descriptor)
-            reader = sqlite3.connect(source.absolute().as_uri() + "?mode=ro", uri=True)
+            from ._windows_paths import sqlite_file_uri
+
+            reader = sqlite3.connect(sqlite_file_uri(source, "mode=ro"), uri=True)
             try:
                 writer = sqlite3.connect(staged)
                 try:

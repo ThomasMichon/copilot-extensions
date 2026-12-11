@@ -283,10 +283,13 @@ def _interpreted(argv0: str, tokens: Iterable[str]) -> _Launch:
     for token in rest:
         if token == "-m":
             return _Launch(argv0, bootstrap, next(rest, ""), tuple(rest))
-        if token in ("-X", "-W"):
-            next(rest, "")
+        if token.startswith(("-X", "-W")):
+            if len(token) == 2:
+                next(rest, "")
             continue
-        if token == "-c":
+        if token == "-c" or (
+            token.startswith("-") and not token.startswith("--") and "c" in token[1:]
+        ):
             return _Launch(argv0, bootstrap, inline=True)
         if token.startswith("-"):
             continue
@@ -398,6 +401,99 @@ def _unwrap_shell_script(launch: _Launch) -> tuple[str | None, tuple[str, ...]]:
     return None, ()
 
 
+_UV_GLOBAL_FLAGS = frozenset({
+    "-q", "--quiet", "-v", "--verbose", "-n", "--no-cache", "--offline", "--no-offline",
+    "--no-config", "--no-progress", "--native-tls", "--system-certs",
+    "--no-python-downloads", "--allow-python-downloads", "--managed-python", "--no-managed-python",
+})
+_UV_GLOBAL_VALUED = frozenset({
+    "--color", "--cache-dir", "--directory", "--project", "--config-file",
+    "--allow-insecure-host", "--python-preference", "--python-fetch",
+})
+_UV_RUN_FLAGS = _UV_GLOBAL_FLAGS | frozenset({
+    "--locked", "--frozen", "--no-dev", "--dev", "--only-dev", "--no-editable",
+    "--exact", "--isolated", "--active", "--no-active", "--no-sync", "--no-project",
+    "--no-env-file", "--all-extras", "--all-groups", "--no-default-groups",
+    "--no-all-groups", "--all-packages", "--no-index", "--no-sources",
+    "--no-build-isolation", "--no-build", "--no-binary",
+})
+_UV_RUN_VALUED = _UV_GLOBAL_VALUED | frozenset({
+    "--link-mode", "-p", "--python", "--package", "--extra", "--no-extra",
+    "--group", "--no-group", "--only-group", "--no-editable-package", "--env-file",
+    "--python-platform", "--index", "--default-index", "-i", "--index-url",
+    "--extra-index-url", "-f", "--find-links", "--index-strategy", "--keyring-provider",
+})
+
+
+def _unwrap_uv_run(launch: _Launch) -> _Launch | None:
+    """Return the inner launch for a non-syncing ``uv run`` wrapper, else ``None``."""
+    if _stem(launch.argv0) != "uv" or launch.module is not None or launch.script is not None:
+        return None
+    args = launch.args
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "run":
+            index += 1
+            break
+        if not token.startswith("-"):
+            return None
+        name, has_eq, _ = token.partition("=")
+        if has_eq:
+            if name not in _UV_GLOBAL_VALUED:
+                return None
+            index += 1
+        elif token in _UV_GLOBAL_FLAGS:
+            index += 1
+        elif token in _UV_GLOBAL_VALUED:
+            if index + 1 >= len(args):
+                return None
+            index += 2
+        else:
+            return None
+    else:
+        return None
+    no_sync = False
+    no_project = False
+    module_mode = False
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            index += 1
+            break
+        if token in ("-m", "--module"):
+            module_mode = True
+            index += 1
+            continue
+        if not token.startswith("-"):
+            break
+        name, has_eq, _ = token.partition("=")
+        if has_eq:
+            if name not in _UV_RUN_VALUED:
+                return None
+            index += 1
+        elif token in _UV_RUN_FLAGS:
+            if token == "--no-sync":
+                no_sync = True
+            elif token == "--no-project":
+                no_project = True
+            index += 1
+        elif token in _UV_RUN_VALUED:
+            if index + 1 >= len(args):
+                return None
+            index += 2
+        else:
+            return None
+    if not (no_sync or no_project) or index >= len(args):
+        return None
+    inner_tokens = args[index:]
+    if module_mode:
+        return _Launch(launch.argv0, module=inner_tokens[0], args=tuple(inner_tokens[1:]))
+    if _INTERPRETER.fullmatch(_stem(inner_tokens[0])):
+        return _interpreted(inner_tokens[0], inner_tokens[1:])
+    return _Launch(inner_tokens[0], args=tuple(inner_tokens[1:]))
+
+
 def _script_stem(token: str) -> str:
     name = _stem(token)
     for suffix in (".ps1", ".cmd", ".bat", ".sh"):
@@ -411,6 +507,11 @@ def read_only_migration(process: ProcessInfo, launch: _Launch | None = None) -> 
     parsed = _launch(process) if launch is None else launch
     if parsed is None or parsed.inline:
         return False
+    unwrapped_uv = _unwrap_uv_run(parsed)
+    if unwrapped_uv is not None:
+        parsed = unwrapped_uv
+        if parsed.inline:
+            return False
     rest: tuple[str, ...]
     if parsed.module == _MIGRATION_MODULE or (
         parsed.module is None and parsed.script is not None
@@ -445,6 +546,11 @@ def launches_migration(process: ProcessInfo) -> bool:
     launch = _launch(process)
     if launch is None or launch.inline:
         return False
+    unwrapped_uv = _unwrap_uv_run(launch)
+    if unwrapped_uv is not None:
+        launch = unwrapped_uv
+        if launch.inline:
+            return False
     if launch.module is not None:
         if launch.module == _MIGRATION_MODULE:
             return True
