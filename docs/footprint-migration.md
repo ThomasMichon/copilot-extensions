@@ -54,6 +54,11 @@ autostart registration holds, and legacy forwarding shims:
   worktree-manager update --detach --json
   worktree-manager update --request-status <request-id> --json
   ```
+  `--request-status` inspects the request once and exits `0` even while the
+  update is still running or after a failure. Poll until the JSON reports
+  `"state": "completed"` and `"exit_code": 0`; if it reports a non-zero
+  `exit_code` or `"state": "interrupted"`, inspect `log_path` and resolve the
+  update failure before proceeding to Step 2.
 - If the installed `worktree-manager` predates the current update driver, refresh
   Manager first through `worktree-manager/bootstrap.ps1` (Windows) or
   `worktree-manager/bootstrap.sh` (POSIX), then run `worktree-manager update`.
