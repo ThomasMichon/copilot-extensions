@@ -79,29 +79,38 @@ Common refusals and how to resolve them before proceeding:
 
 `footprint migrate` automatically stops and restarts declared service receivers
 (`agent-worktrees`, `agent-dispatch` coordinator, `agent-index`, `agent-vault`)
-and holds user-modifiable legacy autostart registrations. Two writer classes
-are deliberately **not** stopped automatically and must be stopped before
-`--apply`:
+and holds user-modifiable legacy autostart registrations. Three writer classes
+are deliberately **not** stopped automatically and must exit before `--apply`
+so the drain does not time out:
 
-1. **Agent Bridge daemon** (terminates hosted Bridge sessions):
+1. **Worktree Picker windows** (`picker` / `picker-streamer` entries in
+   `--plan` `receivers` / `operatorSteps`):
+   Close any open Picker TUI windows on the target host.
+2. **Agent Bridge daemon** (terminates hosted Bridge sessions):
    Check `agent-bridge status --json` and confirm `"live_host_count": 0` (end
    or migrate any hosted sessions first), then run:
    ```bash
    agent-bridge service stop
    ```
-2. **Agent Dispatch autonomous supervisors** (if present in `--plan`
+3. **Agent Dispatch autonomous supervisors** (if present in `--plan`
    `receivers` as `dispatch-supervisor`):
-   ```bash
-   agent-dispatch _retire-supervisors --install-dir "$HOME/.agent-dispatch"
-   ```
+   - **Windows** (`_retire-supervisors` is Windows-only):
+     ```powershell
+     agent-dispatch _retire-supervisors --install-dir "$HOME\.agent-dispatch"
+     ```
+   - **POSIX (Linux / macOS / WSL)**: stop each running supervisor through its
+     owning service (for example `systemctl --user stop agent-dispatch-supervisor.service`
+     or any per-profile supervisor unit) or foreground launcher.
 
 ## Step 4 — Run detached migration and monitor to completion
 
-Always pass `--detach` (and `--owner-session <session-id>` when running over
-SSH without `COPILOT_AGENT_SESSION_ID`):
+Always pass `--detach`. Pass `--owner-session <session-id>` whenever
+`COPILOT_AGENT_SESSION_ID` is unset in the environment (including in a fresh
+local terminal or over SSH); otherwise detached launch refuses with
+`owner-session-required`:
 
 ```bash
-worktree-manager footprint migrate --apply --detach --drain-timeout 600
+worktree-manager footprint migrate --apply --detach --drain-timeout 600 --owner-session <session-id>
 ```
 
 Poll read-only status until `state.status` is `"finished"` (do not interrupt a
@@ -111,7 +120,7 @@ running migration or kill its runner PID):
 worktree-manager footprint migrate --status
 ```
 
-Check `"outcome": "succeeded"` and inspect `receipt.summary`:
+Check `"outcome": "applied"` and inspect `receipt.summary`:
 - `notes` reminds you to unlock Vault if the Vault service was running
   (`agent-vault unlock`; it restarts locked).
 - If the switch failed and kept the incoming footprint (`selector=new`), follow
@@ -155,18 +164,23 @@ machines.
 
 If a migrated machine must return to the legacy footprint:
 
-1. Verify `"live_host_count": 0` on `agent-bridge`, stop `agent-bridge`
-   (`agent-bridge service stop`), and retire any running Dispatch supervisors
-   (`agent-dispatch _retire-supervisors --install-dir "$HOME/.copilot-extensions/apps/agent-dispatch"`).
+1. Close any open Picker windows, verify `"live_host_count": 0` on
+   `agent-bridge`, stop `agent-bridge` (`agent-bridge service stop`), and stop
+   any running Dispatch supervisors:
+   - **Windows:** `agent-dispatch _retire-supervisors --install-dir "$HOME\.copilot-extensions\apps\agent-dispatch"`
+   - **POSIX:** stop each supervisor through its owning user service or
+     foreground launcher.
 2. Confirm readiness:
    ```bash
    worktree-manager footprint migrate --plan
    ```
-3. Run detached rollback and watch to completion:
+3. Run detached rollback (passing `--owner-session <session-id>` whenever
+   `COPILOT_AGENT_SESSION_ID` is unset) and watch to completion:
    ```bash
-   worktree-manager footprint migrate --rollback --detach --drain-timeout 600
+   worktree-manager footprint migrate --rollback --detach --drain-timeout 600 --owner-session <session-id>
    worktree-manager footprint migrate --status
    ```
+   Confirm `"outcome": "rolled-back"`.
 4. Verify `~/.copilot-extensions/install-footprint` contains `legacy`, held
    autostart registrations were restored (any elevated Windows tasks disabled
    by hand in Step 2 must be re-enabled from an elevated prompt), legacy
