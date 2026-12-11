@@ -114,37 +114,48 @@ def _identity(value: object, *, name: str) -> str:
     return value
 
 
+_SAFE_STR_LEN = MAX_TEXT_BYTES // 4
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63
+
+
 def _bounded(value: object, depth: int = 0) -> None:
     if depth > MAX_DEPTH:
         raise ProjectionError("current row exceeds nesting bound")
-    if value is None or type(value) is bool:
-        return
-    if type(value) is int:
-        if not -(2**63) <= value < 2**63:
-            raise ProjectionError("current row exceeds integer bound")
-        return
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ProjectionError("current row contains a non-finite number")
-        return
-    if isinstance(value, str):
-        if len(value.encode("utf-8")) > MAX_TEXT_BYTES:
-            raise ProjectionError("current row exceeds text bound")
-        return
-    if isinstance(value, (list, dict)):
-        if len(value) > MAX_COLLECTION_ITEMS:
-            raise ProjectionError("current row exceeds collection bound")
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if not isinstance(key, str) or key in _HISTORY_FIELDS:
-                    raise ProjectionError("current row contains historical or invalid fields")
-                _bounded(key, depth + 1)
-                _bounded(child, depth + 1)
-        else:
-            for child in value:
-                _bounded(child, depth + 1)
-        return
-    raise ProjectionError("current row contains a non-JSON value")
+    pending: list[tuple[Iterable[object], int]] = [((value,), depth)]
+    while pending:
+        children, item_depth = pending.pop()
+        for child in children:
+            if child is None or type(child) is bool:
+                continue
+            if isinstance(child, str):
+                if len(child) > _SAFE_STR_LEN and len(child.encode("utf-8")) > MAX_TEXT_BYTES:
+                    raise ProjectionError("current row exceeds text bound")
+            elif type(child) is int:
+                if not _INT64_MIN <= child < _INT64_MAX:
+                    raise ProjectionError("current row exceeds integer bound")
+            elif isinstance(child, float):
+                if not math.isfinite(child):
+                    raise ProjectionError("current row contains a non-finite number")
+            elif isinstance(child, (dict, list)):
+                if len(child) > MAX_COLLECTION_ITEMS:
+                    raise ProjectionError("current row exceeds collection bound")
+                next_depth = item_depth + 1
+                if isinstance(child, dict):
+                    for key in child:
+                        if not isinstance(key, str) or key in _HISTORY_FIELDS:
+                            raise ProjectionError("current row contains historical or invalid fields")
+                        if next_depth > MAX_DEPTH:
+                            raise ProjectionError("current row exceeds nesting bound")
+                        if len(key) > _SAFE_STR_LEN and len(key.encode("utf-8")) > MAX_TEXT_BYTES:
+                            raise ProjectionError("current row exceeds text bound")
+                    if child:
+                        pending.append((child.values(), next_depth))
+                elif child:
+                    if next_depth > MAX_DEPTH:
+                        raise ProjectionError("current row exceeds nesting bound")
+                    pending.append((child, next_depth))
+            else:
+                raise ProjectionError("current row contains a non-JSON value")
 
 
 def _encode_row(row: dict[str, Any]) -> tuple[str, str]:
@@ -448,6 +459,27 @@ class WorktreesProjection:
         with publication_guard() if publication_guard is not None else nullcontext():
             self.publish_prepared(prepared, authority_check=authority_check)
 
+    def _validate_wire(
+        self, row: dict[str, Any], payload: str, sem_row: dict[str, Any],
+        version: int, *, validate_v2: bool,
+    ) -> None:
+        adds_platform = self.wire_platform is not None and "platform" not in row
+        if adds_platform:
+            assert self.wire_platform is not None
+            wire_row = {"platform": self.wire_platform, **row}
+            if len(row) >= MAX_COLLECTION_ITEMS or len(payload.encode("utf-8")) + 24 > MAX_ROW_BYTES:
+                _encode_row(wire_row)
+            else:
+                from .worktree_machine_identity import WorktreeMachineIdentityError, parse_machine_identity
+
+                try:
+                    parse_machine_identity(wire_row)
+                except WorktreeMachineIdentityError as exc:
+                    raise ProjectionError(str(exc)) from exc
+        if validate_v2:
+            wire_sem = {"platform": self.wire_platform, **sem_row} if adds_platform else sem_row
+            observations.validate_wire_row({**wire_sem, "semantic_revision": version})
+
     def prepare(
         self, project: str, rows: Iterable[dict[str, Any]], *, observed_at: float,
     ) -> _PreparedPublication:
@@ -464,10 +496,13 @@ class WorktreesProjection:
             previous = self._projects.get(project)
         encoded: dict[str, str] = {}
         latest_inputs: dict[str, str] = {}
-        raw_rows: dict[str, dict[str, Any]] = {}
         semantic_rows: dict[str, str] = {}
         identities: list[dict[str, Any]] = []
-        unchanged_ids: set[str] = set()
+        facts: dict[str, dict[str, Any]] = {}
+        versions: dict[str, int] = {}
+        changed: dict[str, str] = {}
+        observation_rows: list[tuple[str, str, str]] = []
+        revision = previous.revision + 1 if previous is not None else 1
         same_platform = previous is not None and self.wire_platform == previous.wire_platform
         can_reuse_previous = (
             same_platform
@@ -481,34 +516,70 @@ class WorktreesProjection:
             wid, payload = _encode_row(row)
             if wid in encoded:
                 raise ProjectionError("duplicate current worktree identity")
+            identities.append({field: row.get(field) for field in (
+                "id", "status", "platform", "codename", "checkout_present",
+            )})
             if (
                 can_reuse_previous
                 and previous is not None
                 and previous.latest_inputs is not None
                 and previous.latest_inputs.get(wid) == payload
             ):
-                assert previous.semantic_rows is not None
+                assert (
+                    previous.semantic_rows is not None
+                    and previous.semantic_revisions is not None
+                    and previous.observations is not None
+                )
                 encoded[wid] = previous.rows[wid]
                 latest_inputs[wid] = previous.latest_inputs[wid]
                 semantic_rows[wid] = previous.semantic_rows[wid]
-                unchanged_ids.add(wid)
-                # All five identity fields were validated by _encode_row as immutable scalars.
-                identities.append({field: row.get(field) for field in (
-                    "id", "status", "platform", "codename", "checkout_present",
-                )})
+                versions[wid] = previous.semantic_revisions[wid]
+                facts[wid] = previous.observations[wid]
                 continue
-            encoded[wid] = payload
             latest_inputs[wid] = payload
-            # Iterators may reuse the row dictionary and its nested fact values.
-            row = json.loads(payload)
-            raw_rows[wid] = row
-            semantic_rows[wid] = json.dumps(
-                observations.semantic_row(row), sort_keys=True, ensure_ascii=False,
+            sem_row = observations.semantic_row(row)
+            sem_payload = json.dumps(
+                sem_row, sort_keys=True, ensure_ascii=False,
                 allow_nan=False, separators=(",", ":"),
             )
-            identities.append({field: row.get(field) for field in (
-                "id", "status", "platform", "codename", "checkout_present",
-            )})
+            semantic_rows[wid] = sem_payload
+            old_payload = None if previous is None else previous.rows.get(wid)
+            same = (
+                old_payload is not None and previous is not None
+                and previous.semantic_rows is not None
+                and previous.semantic_rows[wid] == sem_payload
+            )
+            if same:
+                assert previous is not None and previous.semantic_revisions is not None
+                versions[wid] = previous.semantic_revisions[wid]
+            else:
+                versions[wid] = revision
+            if not (same and same_platform and payload == old_payload):
+                self._validate_wire(
+                    row, payload, sem_row, versions[wid], validate_v2=not (same and same_platform),
+                )
+            prev_obs = (
+                None if previous is None or previous.observations is None
+                else previous.observations.get(wid)
+            )
+            new_obs = observations.observation(row, revision, prev_obs)
+            facts[wid] = new_obs
+            if same:
+                assert old_payload is not None
+                encoded[wid] = old_payload
+            else:
+                encoded[wid] = payload
+                changed[wid] = payload
+            if (
+                previous is None
+                or previous.observations is None
+                or previous.semantic_revisions is None
+                or new_obs != prev_obs
+                or versions[wid] != previous.semantic_revisions.get(wid)
+            ):
+                observation_rows.append((project, wid, json.dumps({
+                    "semantic_revision": versions[wid], **new_obs,
+                }, separators=(",", ":"))))
         index_key = tuple(tuple(row.get(field) for field in (
             "id", "status", "platform", "codename", "checkout_present",
         )) for row in identities)
@@ -524,70 +595,11 @@ class WorktreesProjection:
                 index_diff = index.diff(prev_index)
             else:
                 index = SelectionIndex(identities)
-        revision = previous.revision + 1 if previous is not None else 1
-        facts: dict[str, dict[str, Any]] = {}
-        versions: dict[str, int] = {}
-        changed = {}
-        for wid, payload in encoded.items():
-            if wid in unchanged_ids:
-                assert (
-                    previous is not None
-                    and previous.semantic_revisions is not None
-                    and previous.observations is not None
-                )
-                versions[wid] = previous.semantic_revisions[wid]
-                facts[wid] = previous.observations[wid]
-                continue
-            row = raw_rows[wid]
-            old_payload = None if previous is None else previous.rows.get(wid)
-            same = (
-                old_payload is not None and previous is not None
-                and previous.semantic_rows is not None
-                and previous.semantic_rows[wid] == semantic_rows[wid]
-            )
-            if same:
-                assert previous is not None and previous.semantic_revisions is not None
-                versions[wid] = previous.semantic_revisions[wid]
-            else:
-                versions[wid] = revision
-            if not (same and same_platform and payload == old_payload):
-                wire_row = (
-                    {"platform": self.wire_platform, **row}
-                    if self.wire_platform is not None else row
-                )
-                _encode_row(wire_row)
-                if not (same and same_platform):
-                    observations.validate_wire_row({
-                        **observations.semantic_row(wire_row), "semantic_revision": versions[wid],
-                    })
-            prev_obs = (
-                None if previous is None or previous.observations is None
-                else previous.observations.get(wid)
-            )
-            facts[wid] = observations.observation(row, revision, prev_obs)
-            if same:
-                assert old_payload is not None
-                encoded[wid] = old_payload
-            else:
-                changed[wid] = payload
         row_identities = {str(ident["id"]): ident for ident in identities}
         publication = _Publication(
             self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
             facts, versions, semantic_rows, self.wire_platform, latest_inputs, row_identities,
         )
-        observation_rows = [
-            (project, wid, json.dumps({
-                "semantic_revision": versions[wid], **facts[wid],
-            }, separators=(",", ":")))
-            for wid in encoded
-            if wid not in unchanged_ids and (
-                previous is None
-                or previous.observations is None
-                or previous.semantic_revisions is None
-                or facts[wid] != previous.observations.get(wid)
-                or versions[wid] != previous.semantic_revisions.get(wid)
-            )
-        ]
         return _PreparedPublication(
             self._writer_id, project, previous, publication, changed,
             observation_rows, reuse_index, index_diff,
@@ -659,9 +671,9 @@ class WorktreesProjection:
             if previous.latest_inputs.get(wid) == payload and wid in encoded:
                 continue
             latest_inputs[wid] = payload
-            decoded = json.loads(payload)
+            sem_row = observations.semantic_row(row)
             sem_payload = json.dumps(
-                observations.semantic_row(decoded), sort_keys=True, ensure_ascii=False,
+                sem_row, sort_keys=True, ensure_ascii=False,
                 allow_nan=False, separators=(",", ":"),
             )
             old_payload = previous.rows.get(wid)
@@ -672,17 +684,9 @@ class WorktreesProjection:
             semantic_rows[wid] = sem_payload
             versions[wid] = previous.semantic_revisions[wid] if same else revision
             if not (same and payload == old_payload):
-                wire_row = (
-                    {"platform": self.wire_platform, **decoded}
-                    if self.wire_platform is not None else decoded
-                )
-                _encode_row(wire_row)
-                if not same:
-                    observations.validate_wire_row({
-                        **observations.semantic_row(wire_row), "semantic_revision": versions[wid],
-                    })
+                self._validate_wire(row, payload, sem_row, versions[wid], validate_v2=not same)
             prev_obs = previous.observations.get(wid)
-            new_obs = observations.observation(decoded, revision, prev_obs)
+            new_obs = observations.observation(row, revision, prev_obs)
             facts[wid] = new_obs
             if same:
                 assert old_payload is not None

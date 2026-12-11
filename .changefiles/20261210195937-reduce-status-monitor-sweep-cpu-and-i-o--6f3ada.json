@@ -1,0 +1,9 @@
+{
+  "comment": "Reduce status-monitor sweep CPU and I/O via single-pass projection preparation, iterative row-bound validation, O(N) active_pr lookup, string-path session-state scans, settled bridge.lock payload caching, and batch-scoped charter/freshness checks",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

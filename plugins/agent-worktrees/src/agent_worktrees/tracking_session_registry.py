@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
@@ -310,11 +313,33 @@ _repo_freshness_lock = threading.Lock()
 _repo_freshness_cache: dict[
     str, tuple[tuple[int, int, int, int, int], dict[str, Any]]
 ] = {}
+_REPO_FRESHNESS_SCOPE: contextvars.ContextVar[
+    tuple[str, dict[str, Any], datetime, dict[tuple[str, float], bool]] | None
+] = contextvars.ContextVar("worktrees_repo_freshness_scope", default=None)
 
 
 def _clear_repo_freshness_cache() -> None:
     with _repo_freshness_lock:
         _repo_freshness_cache.clear()
+
+
+@contextlib.contextmanager
+def repo_freshness_scope() -> Iterator[None]:
+    """Snapshot repo-freshness data once per materialization batch."""
+    if _REPO_FRESHNESS_SCOPE.get() is not None:
+        yield
+        return
+    try:
+        path = _tracking()._repo_freshness_path()
+        data = _read_repo_freshness_cached(path)
+    except Exception:
+        yield
+        return
+    token = _REPO_FRESHNESS_SCOPE.set((os.path.normcase(str(path)), data, datetime.now(), {}))
+    try:
+        yield
+    finally:
+        _REPO_FRESHNESS_SCOPE.reset(token)
 
 
 def _repo_freshness_file_id(st: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -393,7 +418,13 @@ def repo_fetch_confirmed_at(repo: str) -> str | None:
     if not repo:
         return None
     try:
-        entry = _read_repo_freshness_cached(tracking._repo_freshness_path()).get(repo)
+        path = tracking._repo_freshness_path()
+        scoped = _REPO_FRESHNESS_SCOPE.get()
+        if scoped is not None and scoped[0] == os.path.normcase(str(path)):
+            data = scoped[1]
+        else:
+            data = _read_repo_freshness_cached(path)
+        entry = data.get(repo)
     except Exception:
         return None
     if not isinstance(entry, dict):
@@ -408,15 +439,32 @@ def is_repo_fetch_fresh(
     max_age_seconds: float = REPO_FRESHNESS_MAX_AGE_S,
     now: str | None = None,
 ) -> bool:
+    if not repo:
+        return False
+    scoped = _REPO_FRESHNESS_SCOPE.get() if now is None else None
+    if scoped is not None:
+        cache_key = (repo, max_age_seconds)
+        cached = scoped[3].get(cache_key)
+        if cached is not None:
+            return cached
     confirmed_at = repo_fetch_confirmed_at(repo)
     if not confirmed_at:
+        if scoped is not None:
+            scoped[3][(repo, max_age_seconds)] = False
         return False
     try:
         confirmed_dt = datetime.strptime(confirmed_at, "%Y-%m-%dT%H:%M:%S")
-        now_dt = datetime.strptime(now, "%Y-%m-%dT%H:%M:%S") if now else datetime.now()
+        now_dt = (
+            datetime.strptime(now, "%Y-%m-%dT%H:%M:%S")
+            if now
+            else (scoped[2] if scoped is not None else datetime.now())
+        )
     except ValueError:
         return False
-    return (now_dt - confirmed_dt).total_seconds() <= max_age_seconds
+    fresh = (now_dt - confirmed_dt).total_seconds() <= max_age_seconds
+    if scoped is not None:
+        scoped[3][(repo, max_age_seconds)] = fresh
+    return fresh
 
 
 def deregister_session(

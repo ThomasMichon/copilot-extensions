@@ -424,8 +424,82 @@ def test_read_bridge_lock_cached_caches_settled_absence_and_invalidates_on_creat
     hit = session_dir_cache.read_bridge_lock_cached(sdir, reader)
     assert hit is not None and hit["worktree_id"] == "wt-1"
     assert reader_calls == 1
-    # Present bridge.lock is never cached as absent.
+    # Unsettled bridge.lock is not yet cached; once settled, payload is reused and copied.
     hit2 = session_dir_cache.read_bridge_lock_cached(sdir, reader)
     assert hit2 is not None and hit2["worktree_id"] == "wt-1"
     assert reader_calls == 2
+
+    lock_file = sdir / "bridge.lock"
+    _settle(lock_file)
+    hit3 = session_dir_cache.read_bridge_lock_cached(str(sdir), reader)
+    assert hit3 is not None and hit3["worktree_id"] == "wt-1"
+    assert reader_calls == 3
+    hit3["worktree_id"] = "mutated-by-caller"
+    hit4 = session_dir_cache.read_bridge_lock_cached(str(sdir), reader)
+    assert hit4 is not None and hit4["worktree_id"] == "wt-1"
+    assert reader_calls == 3  # cache hit on settled bridge.lock via str path
+
+    # Updating or unlinking bridge.lock invalidates the payload cache immediately.
+    lock_file.write_text('{"worktree_id": "wt-2", "extra": true}', encoding="utf-8")
+    hit5 = session_dir_cache.read_bridge_lock_cached(str(sdir), reader)
+    assert hit5 is not None
+    assert reader_calls == 4
+    lock_file.unlink()
+    assert session_dir_cache.read_bridge_lock_cached(str(sdir), reader) is None
+
+    # Transient read failure (None) on a settled bridge.lock must never be cached.
+    flaky_dir = tmp_path / "sess-bridge-flaky"
+    flaky_dir.mkdir()
+    flaky_lock = flaky_dir / "bridge.lock"
+    flaky_lock.write_text('{"worktree_id": "wt-live"}', encoding="utf-8")
+    _settle(flaky_dir)
+    _settle(flaky_lock)
+    flaky_calls = 0
+
+    def fail_once_reader(_lock_path: Path) -> dict[str, object] | None:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        return None if flaky_calls == 1 else {"worktree_id": "wt-live"}
+
+    assert session_dir_cache.read_bridge_lock_cached(str(flaky_dir), fail_once_reader) is None
+    recovered = session_dir_cache.read_bridge_lock_cached(str(flaky_dir), fail_once_reader)
+    assert recovered == {"worktree_id": "wt-live"}
+    assert flaky_calls == 2
+    # Subsequent settled read reuses the successful payload.
+    assert session_dir_cache.read_bridge_lock_cached(str(flaky_dir), fail_once_reader) == {
+        "worktree_id": "wt-live"
+    }
+    assert flaky_calls == 2
+
+
+def test_repo_freshness_scope_reads_once_per_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+    from agent_worktrees import tracking, tracking_session_registry as reg
+
+    ledger = tmp_path / "repo-freshness.json"
+    monkeypatch.setattr(tracking, "_repo_freshness_path", lambda: ledger)
+    now_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    reg.record_repo_fetch_confirmed("owner/repo", at=now_str)
+
+    orig_read = reg._read_repo_freshness_cached
+    read_calls = 0
+
+    def counting_read(p: Path) -> dict[str, object]:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(p)
+
+    monkeypatch.setattr(reg, "_read_repo_freshness_cached", counting_read)
+    with reg.repo_freshness_scope():
+        for _ in range(10):
+            assert reg.is_repo_fetch_fresh("owner/repo") is True
+            assert reg.is_repo_fetch_fresh("owner/other") is False
+        assert reg.is_repo_fetch_fresh(
+            "owner/repo", max_age_seconds=1, now="2099-01-01T00:00:00",
+        ) is False
+    assert read_calls == 1
+
+
 

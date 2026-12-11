@@ -365,3 +365,107 @@ def test_cross_provider_colliding_pr_numbers_do_not_release_other_host_claim(
     assert states["https://gitea.example/org/repo/pulls/101"] == obligations.RELEASED
     assert states["org/repo#101"] == obligations.ACTIVE
     assert states["#101"] == obligations.ACTIVE
+
+
+def test_charter_batch_scope_skips_missing_sidecars_and_loads_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    charter_metadata.update_charter(
+        tmp_path,
+        "wt-present",
+        charter_kind="standing",
+        root_goal="Stay fast",
+    )
+    orig_charter_path = charter_metadata.charter_path
+    path_calls: list[str] = []
+
+    def tracking_charter_path(tracking_dir: Path, worktree_id: str) -> Path:
+        path_calls.append(worktree_id)
+        return orig_charter_path(tracking_dir, worktree_id)
+
+    monkeypatch.setattr(charter_metadata, "charter_path", tracking_charter_path)
+    with charter_metadata.charter_batch_scope():
+        for i in range(5):
+            assert charter_metadata.load_charter(tmp_path, f"wt-missing-{i}") is None
+        loaded = charter_metadata.load_charter(tmp_path, "wt-present")
+    assert loaded is not None and loaded.root_goal == "Stay fast"
+    assert path_calls == ["wt-present"]
+
+    # Case-insensitive filesystem matching even under POSIX identity normcase (e.g. macOS APFS).
+    import os
+
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    (tmp_path / "WT-CASE.CHARTER").write_text("charter_kind: standing\nroot_goal: Case match\n", encoding="utf-8")
+    orig_resolve = charter_metadata.charter_path
+    monkeypatch.setattr(
+        charter_metadata, "charter_path",
+        lambda d, wid: tmp_path / "WT-CASE.CHARTER" if wid == "wt-case" else orig_resolve(d, wid),
+    )
+    with charter_metadata.charter_batch_scope():
+        case_loaded = charter_metadata.load_charter(tmp_path, "wt-case")
+    assert case_loaded is not None and case_loaded.root_goal == "Case match"
+
+
+def test_materialize_small_batch_skips_charter_dir_scandir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from agent_worktrees import worktrees_current_rows
+
+    rec = _make_record(tmp_path, "wt-single")
+    rec._loaded_from = tmp_path / "wt-single.yaml"
+    tracking_root = tmp_path.resolve()
+    scandir_calls = 0
+    orig_scandir = os.scandir
+
+    def counting_scandir(path: Any = ".") -> Any:
+        nonlocal scandir_calls
+        if Path(path).resolve() == tracking_root:
+            scandir_calls += 1
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    def serialize(record: Any, **_kwargs: Any) -> dict[str, Any]:
+        row: dict[str, Any] = {"id": record.worktree_id}
+        charter_metadata.attach_charter(row, record)
+        return row
+
+    # Single-record incremental batch stays O(1) without enumerating tracking_dir.
+    worktrees_current_rows.materialize(
+        [rec], serialize=serialize, observed_at=1.0, state_map={}, mux_map={},
+        session_ctx=None, bare_orphan_wts=frozenset(), bridge_live_wts=frozenset(),
+    )
+    assert scandir_calls == 0
+
+    # Large batch (>= threshold) scans tracking_dir once across all records.
+    many = [_make_record(tmp_path, f"wt-many-{i}") for i in range(worktrees_current_rows._CHARTER_BATCH_THRESHOLD)]
+    for item in many:
+        item._loaded_from = tmp_path / f"{item.worktree_id}.yaml"
+    worktrees_current_rows.materialize(
+        many, serialize=serialize, observed_at=2.0, state_map={}, mux_map={},
+        session_ctx=None, bare_orphan_wts=frozenset(), bridge_live_wts=frozenset(),
+    )
+    assert scandir_calls == 1
+
+
+def test_active_pr_uses_index_order_without_quadratic_scan(tmp_path: Path) -> None:
+    rec = _make_record(tmp_path, "wt-prs")
+    # Equal timestamps and duplicate values resolve deterministically to the last entry,
+    # preferring non-terminal over terminal.
+    rec.prs = [
+        tracking.PRRecord(number=1, branch="b1", state="merged", opened_at="2026-01-01T00:00:00"),
+        tracking.PRRecord(number=2, branch="b2", state="open", opened_at=""),
+        tracking.PRRecord(number=3, branch="b3", state="open", opened_at=""),
+        tracking.PRRecord(number=4, branch="b4", state="merged", opened_at="2026-12-31T00:00:00"),
+    ]
+    chosen = rec.active_pr()
+    assert chosen is not None and chosen.number == 3
+
+    rec.prs = [
+        tracking.PRRecord(number=10, branch="m1", state="merged", opened_at="2026-05-01T00:00:00"),
+        tracking.PRRecord(number=11, branch="m2", state="closed", opened_at="2026-05-01T00:00:00"),
+    ]
+    chosen_term = rec.active_pr()
+    assert chosen_term is not None and chosen_term.number == 11
+
