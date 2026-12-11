@@ -18,7 +18,7 @@
     {
       "name": "agent-pull-requests",
       "description": "Cross-repository pull-request CLI for API-driven status/create/merge/wait flows, addressed directly by owner/repo with no local checkout required. Deployed as a self-contained versioned runtime via the shared vendored installer engine, with a real agent-pull-requests binstub; initially mediated through agent-worktrees account resolution.",
-      "version": "0.9.11-dev1",
+      "version": "0.9.11-dev2",
       "source": "plugins/agent-pull-requests",
       "defaultEnabled": false
     },
@@ -98,7 +98,7 @@
     {
       "name": "agent-vault",
       "description": "Local KeePassXC-backed secret store for Copilot CLI agents. A machine-local service caches the KeePass master password with a TTL and auto-prompts on lock; a CLI fetches API keys, SSH keys, and account credentials on demand and manages entries (get/has/search/list/show/add/set-password/set-username/remove/move/copy/import-key/export-key) without hardcoding, committing, or exporting them. Destructive edits are scoped to the configured vault group unless forced. Includes a SUDO_ASKPASS helper for sudo -A, a git-credential helper that delegates allowlisted HTTPS hosts to Git Credential Manager, an envelope-KEK seal/unseal facility (DPAPI-wrapped on Windows) for encrypting a consumer's own token cache at rest, and an opt-in encrypted persistent cache that serves reads across restarts and while the vault is locked.",
-      "version": "0.4.0-dev1",
+      "version": "0.4.1-dev1",
       "source": "plugins/agent-vault"
     },
     {
@@ -129,7 +129,7 @@
     {
       "name": "agent-machines",
       "description": "Portable machine setup and restore for Copilot CLI. Derives setup from declared topology, enabled capabilities, and in-repo requirement packages, then converges the current machine through Copilot settings, resources, and repo-local modules. Organization policy and per-machine values remain downstream while the engine and conductor stay generic.",
-      "version": "0.5.23-dev1",
+      "version": "0.5.24-dev1",
       "source": "plugins/agent-machines"
     },
     {

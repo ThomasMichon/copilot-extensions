@@ -28,6 +28,9 @@ def handle_unlock(
         return {"ok": False, "error": error_msg, "needs_unlock": True}
     if not kpdb:
         return {"ok": False, "error": "KeePass database path is not configured; set KPDB"}
+    from .keepassxc import canonical_kpdb
+
+    kpdb = canonical_kpdb(kpdb)
     if service.cli.verify_password(kpdb, password):
         service.cli.set_password(kpdb, password)
         service._password_set_at[kpdb] = time.time()

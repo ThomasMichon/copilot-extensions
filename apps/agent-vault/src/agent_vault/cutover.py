@@ -97,11 +97,14 @@ def apply_auth_state(service: VaultService, payload: object) -> int:
                 ))
             ):
                 continue
-            service.cli.set_password(kpdb, password)
-            service._password_set_at[kpdb] = stamp
-            service._password_handoff_deadlines.pop(kpdb, None)
+            from .keepassxc import canonical_kpdb
+
+            canon = canonical_kpdb(kpdb)
+            service.cli.set_password(canon, password)
+            service._password_set_at[canon] = stamp
+            service._password_handoff_deadlines.pop(canon, None)
             if deadline is not None:
-                service._password_handoff_deadlines[kpdb] = deadline
+                service._password_handoff_deadlines[canon] = deadline
             warmed += 1
     return warmed
 

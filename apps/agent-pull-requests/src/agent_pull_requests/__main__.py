@@ -443,9 +443,11 @@ def _watch_boot() -> None:
 
     from .watch_daemon import state_dir
     from .watch_transition_active import preflight_watch_state
+    from .watch_transition_fresh import has_pending_fresh_bootstrap
 
     root = state_dir().resolve()
-    preflight_watch_state(root)
+    if not has_pending_fresh_bootstrap(root):
+        preflight_watch_state(root)
     root.mkdir(parents=True, exist_ok=True)
     # The child runs from ``root``: a relative override would resolve again there.
     home = "AGENT_PULL_REQUESTS_HOME"
@@ -577,9 +579,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         return 0
     if getattr(args, "passive_instance", None) or getattr(args, "port", 0):
         raise PermissionError("watch passive entry requires an explicit installation context")
+    from .watch_daemon import state_dir
     from .watch_transition_active import preflight_watch_state
+    from .watch_transition_fresh import has_pending_fresh_bootstrap
 
-    preflight_watch_state()
+    if not has_pending_fresh_bootstrap(state_dir()):
+        preflight_watch_state()
     return cast(Callable[[argparse.Namespace], int], _serve_legacy)(args)
 
 
@@ -592,9 +597,12 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     from .watch_daemon import WatchDaemon, rendezvous_fields, state_dir, write_lock_data
     from .watch_retirement import WatchRetirement
     from .watch_transition_active import preflight_watch_state, serve_active_isolated
+    from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
-    if preflight_watch_state(root) == "active":
+    bootstrap_fresh_isolated_root(root)
+    mode = preflight_watch_state(root)
+    if mode == "active":
         return serve_active_isolated(
             root, fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
             poll_interval=args.poll_interval, drain_timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S,
@@ -684,8 +692,10 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     from .watch_daemon import state_dir
     from .watch_storage import WATCH_ENGINE_GENERATION, WATCH_MAP_ENGINE_GENERATION
     from .watch_transition_active import active_lease_probe, preflight_watch_state
+    from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
+    bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     expected_identity: tuple[int, int] | None = None
     lease: SingleInstance | None
