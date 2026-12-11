@@ -217,6 +217,7 @@ class Registrations:
             elif (
                 registration.key in held
                 and held[registration.key].get("restoreOn") == incoming
+                and held[registration.key].get("command") == registration.command
                 and not _already_restored(
                     registration, held[registration.key].get("restore") or {},
                 )
@@ -224,15 +225,17 @@ class Registrations:
                 action = "enable"
             else:
                 continue
-            blocked.append({
+            item: dict[str, Any] = {
                 "kind": registration.kind,
                 "name": registration.name,
                 "side": match.side,
                 "apps": list(match.apps),
                 "action": action,
                 "reason": registration.unmodifiable_reason or "access-denied",
-                "command": _manual_command(registration, action=action),
-            })
+            }
+            if action == "disable":
+                item["command"] = _manual_command(registration, action="disable")
+            blocked.append(item)
         blocked.sort(key=lambda item: (item["action"], item["name"]))
         return blocked
 
@@ -269,16 +272,15 @@ class Registrations:
                 ),
             })
         if enable_items:
-            cmds = [item["command"] for item in enable_items]
+            names = [item["name"] for item in enable_items]
             refusals.append({
                 "step": "switch",
                 "reason": "registration-access-denied",
-                "registrations": [item["name"] for item in enable_items],
-                "commands": cmds,
+                "registrations": names,
                 "detail": (
                     "held OS autostart registration(s) cannot be re-enabled by the current "
-                    "session token; re-enable them from an elevated prompt or retry elevated: "
-                    + "; ".join(cmds)
+                    "session token during switch; retry this migration from an elevated prompt "
+                    "so restoration runs at switch time: " + ", ".join(names)
                 ),
             })
         return refusals

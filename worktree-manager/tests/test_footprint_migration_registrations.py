@@ -782,6 +782,30 @@ def test_e25_plan_refuses_unmodifiable_enabled_windows_tasks_upfront(
     planned_after = run(migration.plan, home, steps, enumerator=world.enumerate)
     assert planned_after["ready"] is True, planned_after
 
+    # Rollback preflight: a held unmodifiable task with unchanged command refuses switch with
+    # elevated-retry guidance (no /ENABLE command); a reconfigured task is skipped like align().
+    held_ledger = {
+        f"{TASK}:\\Agent Bridge": {
+            "kind": TASK, "name": r"\Agent Bridge", "command": bridge_cmd,
+            "apps": ["agent-bridge"], "side": "legacy", "restoreOn": "legacy",
+            "restore": {}, "heldBy": "m-prev",
+        },
+        f"{TASK}:\\Agent Dispatch": {
+            "kind": TASK, "name": r"\Agent Dispatch", "command": dispatch_cmd + " --old-arg",
+            "apps": ["agent-dispatch"], "side": "legacy", "restoreOn": "legacy",
+            "restore": {}, "heldBy": "m-prev",
+        },
+    }
+    regs._write_ledger(home, held_ledger)
+    rb_refusals = regs.Registrations(home, backend, windows=True).preflight_refusals("legacy")
+    assert len(rb_refusals) == 1
+    assert rb_refusals[0]["step"] == "switch"
+    assert rb_refusals[0]["reason"] == "registration-access-denied"
+    assert rb_refusals[0]["registrations"] == [r"\Agent Bridge"]
+    assert "commands" not in rb_refusals[0]
+    assert "/ENABLE" not in rb_refusals[0]["detail"]
+    assert "elevated prompt" in rb_refusals[0]["detail"]
+
 
 def test_e25_windows_backend_parses_modifiable_fields_from_task_json(home: Path) -> None:
     """WindowsBackend._tasks() propagates modifiable/unmodifiableReason while staying compatible with minimal JSON."""

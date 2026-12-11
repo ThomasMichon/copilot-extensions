@@ -438,6 +438,13 @@ def side_launcher(home: Path, app: str, side: str) -> tuple[Path | None, bool]:
         if candidate.is_file():
             return candidate, True
     gate = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    # Prefer the resolved active payload's scripts/runtime-gate.* over root/bin/runtime-gate.*
+    # so a stale root/payload-dir snapshot never overrides the migration-selected payload.
+    payload = resolve_payload_root(home, app, side)
+    if payload is not None:
+        payload_gate = payload / "scripts" / gate
+        if payload_gate.is_file():
+            return payload_gate, True
     candidate = root / "bin" / gate
     if candidate.is_file():
         return candidate, True

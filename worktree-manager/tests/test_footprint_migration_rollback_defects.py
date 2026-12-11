@@ -530,6 +530,84 @@ def test_e26_installed_gaps_ignores_stale_payload_dir_when_live_source_is_curren
     assert list(gaps) == ["agent-dispatch"]
     assert str(current_dispatch) in gaps["agent-dispatch"][0]
 
+    # Actual gate selection: when legacy bin/runtime-gate.* coexists with a stale payload-dir
+    # containing snapshot-provenance.json, side_launcher selects <live_payload>/scripts/runtime-gate.*
+    # so the invoked gate uses the live payload (never the stale payload-dir snapshot).
+    gate_name = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
+    write(stale_dispatch / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-dispatch" / "bin" / gate_name, "# legacy bin gate\n")
+    live_gate = write(current_dispatch / "scripts" / gate_name, "# live payload gate\n")
+    selected_gate, pin = services.side_launcher(home, "agent-dispatch", "legacy")
+    assert selected_gate == live_gate and pin is True
+    env = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=pin,
+    )
+    assert env["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(current_dispatch)
+    assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(home / ".agent-dispatch")
+    if os.name == "nt":
+        # Execute the real agent-dispatch runtime-gate.ps1 from <live_payload>/scripts/ and
+        # confirm it rejects stale payload-dir and binds strictly to AGENT_DISPATCH_PAYLOAD_ROOT.
+        import shutil
+
+        real_gate = (
+            Path(__file__).resolve().parents[2]
+            / "plugins" / "agent-dispatch" / "scripts" / "runtime-gate.ps1"
+        )
+        if real_gate.is_file():
+            shutil.copyfile(real_gate, live_gate)
+            pwsh = shutil.which("pwsh") or shutil.which("powershell.exe")
+            assert pwsh is not None
+            # Put a marker-lacking resolver ONLY in stale_dispatch and a valid marker ONLY in current_dispatch.
+            write(stale_dispatch / "scripts" / "resolve-runtime.ps1", "# ancient stale resolver\n")
+            write(
+                current_dispatch / "scripts" / "resolve-runtime.ps1",
+                "# Trace contract: normal/read-only/ready-v1\n",
+            )
+            write(
+                current_dispatch / "scripts" / "installation-context" / "installation-context.ps1",
+                'Write-Output \'{"status":"blocked","reason":"live-payload-gate-reached"}\'\nexit 0\n',
+            )
+            completed = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(live_gate), "_stop-coordinator"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, **env}, timeout=30, check=False,
+            )
+            assert "live-payload-gate-reached" in (completed.stdout + completed.stderr), (
+                completed.stdout + completed.stderr
+            )
+    else:
+        import shutil
+
+        real_gate = (
+            Path(__file__).resolve().parents[2]
+            / "plugins" / "agent-dispatch" / "scripts" / "runtime-gate.sh"
+        )
+        bash = shutil.which("bash")
+        if real_gate.is_file() and bash is not None:
+            shutil.copyfile(real_gate, live_gate)
+            write(stale_dispatch / "scripts" / "resolve-runtime.sh", "# ancient stale resolver\n")
+            write(
+                current_dispatch / "scripts" / "resolve-runtime.sh",
+                "# Trace contract: normal/read-only/ready-v1\n",
+            )
+            write(
+                current_dispatch / "scripts" / "installation-context" / "json-query.awk",
+                'BEGIN { print "live-payload-gate-reached" }\n',
+            )
+            helper = write(
+                current_dispatch / "scripts" / "installation-context" / "installation-context.sh",
+                "#!/bin/sh\necho 'live-payload-gate-reached' >&2\nexit 1\n",
+            )
+            helper.chmod(0o755)
+            completed = subprocess.run(
+                [bash, str(live_gate), "_stop-coordinator"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, **env}, timeout=30, check=False,
+            )
+            assert "live-payload-gate-reached" in (completed.stdout + completed.stderr), (
+                completed.stdout + completed.stderr
+            )
+
 
 def test_e13_dispatch_runtime_gate_ps1_handles_empty_payload_root(tmp_path: Path) -> None:
     """E13: invoking legacy bin/runtime-gate.ps1 with empty PAYLOAD_ROOT does not crash Join-Path."""
@@ -568,7 +646,10 @@ exit 0
     )
     write(
         bin_dir / "_bootstrap_python" / "bootstrap-uv.ps1",
-        """function Resolve-UvRuntimePython {
+        """function Get-UvRuntimeAdmissionBudget {
+    return [pscustomobject]@{ TimeoutMilliseconds = 30000; CleanupMilliseconds = 1000 }
+}
+function Resolve-UvRuntimePython {
     param([string]$ExpectedPython, [scriptblock]$InvokeCaptured)
     return [pscustomobject]@{ Status = 'selected'; Python = $ExpectedPython }
 }
