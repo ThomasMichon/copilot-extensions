@@ -1,7 +1,10 @@
 # New-footprint machine onboarding (in development)
 
-This entry is separate from the legacy Worktree Manager bootstrap. Use a
-bootstrap revision that supports the footprint opt-in described below.
+This entry is separate from the legacy Worktree Manager bootstrap and targets
+**fresh** machines. To migrate an **existing** legacy machine or fleet without
+stopping active Copilot sessions or SSH, follow
+[Migrating an existing machine to the new application footprint](footprint-migration.md).
+Use a bootstrap revision that supports the footprint opt-in described below.
 
 ```bash
 url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh

@@ -10,6 +10,9 @@ mechanics. Plugin-local guides and skills own their current commands.
   [install contract](install-contract.md).
 - [Installation footprint and repair boundaries](installation-footprint.md):
   artifact ownership/variants and failed-installer subtask verification.
+- [New-footprint machine onboarding](new-footprint-bootstrap.md) and
+  [migrating an existing machine to the new application footprint](footprint-migration.md):
+  opt-in cold bootstrap and repeatable single-machine / fleet migration runbook.
 - [Harness and knowledge repositories](harness-and-knowledge.md): private-state
   binding, configuration tiers and source ownership.
 - [Harness runbook](harness-runbook.md) and [architecture patterns](patterns/README.md).
