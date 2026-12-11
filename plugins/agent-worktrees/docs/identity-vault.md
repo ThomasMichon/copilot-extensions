@@ -12,11 +12,20 @@ The [setting-up-pr-identity skill](../skills/setting-up-pr-identity/SKILL.md)
 drives these commands using the exact worktrees/vault session-catalog argv:
 
 ```text
-<worktrees argv> identity-vault status --vault-argv '<vault argv JSON>' --json
-<worktrees argv> identity-vault setup --vault-argv '<vault argv JSON>' [--require-encrypted|--no-require-encrypted] --json
+<worktrees argv> identity-vault setup [--require-encrypted|--no-require-encrypted] --json
+<worktrees argv> identity-vault status --json
 <worktrees argv> identity-vault verify --json
 <worktrees argv> identity-vault decode <token-or-marker> [--json]
 ```
+
+When `--vault-argv` is omitted, `identity-vault setup` automatically discovers
+the installed `agent-vault` peer from the current installation cell (via its
+validated `COPILOT_EXTENSIONS_CONTEXT` receipt in managed mode, or the
+canonical installed plugin payload in legacy mode — never via `PATH` lookup
+or implicit activation) and selects the OS-appropriate launcher (`agent-vault`
+on POSIX, `agent-vault.cmd` on Windows). Pass `--vault-argv '<vault argv JSON>'`
+(and optional `--vault-context <receipt>`) only when explicitly overriding the
+vault runtime.
 
 The vault entry may store either a single base64-encoded 32-byte key (the
 original format) or a multi-key version-1 keyring JSON document

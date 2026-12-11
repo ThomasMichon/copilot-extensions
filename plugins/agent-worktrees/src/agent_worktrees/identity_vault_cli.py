@@ -82,12 +82,70 @@ def _vault_json(
     return result
 
 
+def _discover_installed_vault() -> tuple[list[str], str | None] | None:
+    """Resolve the installed agent-vault peer launcher without PATH lookup or activation."""
+    from pathlib import Path
+    from . import _peer_launch, peer_launch_adapter, reconcile
+
+    bin_name = "agent-vault.cmd" if os.name == "nt" else "agent-vault"
+    try:
+        if "COPILOT_EXTENSIONS_CONTEXT" in os.environ:
+            own = peer_launch_adapter.validate_context()
+            if own is None:
+                return None
+            peer, _, _ = _peer_launch._resolve_peer(
+                "agent-worktrees", Path(own["pluginRoot"]), own["installReceipt"], "agent-vault",
+                allow_native=False,
+            )
+            payload_root = Path(peer["payloadRoot"])
+            vault_context = str(peer.get("installReceipt") or "") or None
+        else:
+            payload_root_opt = reconcile.core_installed_payload_dir("agent-vault")
+            if payload_root_opt is None:
+                return None
+            installation = reconcile.resolve_runtime_installation("agent-vault", payload_root_opt)
+            if (
+                installation.actual_mode != "legacy" or installation.desired_mode != "legacy"
+                or installation.status != "ready" or installation.context is not None
+            ):
+                return None
+            payload_root = payload_root_opt
+            vault_context = None
+        launcher = (payload_root / "bin" / bin_name).resolve()
+        if not launcher.is_file():
+            return None
+        return [str(launcher)], vault_context
+    except (OSError, ValueError, RuntimeError, ImportError):
+        return None
+
+
 def _candidate(args: argparse.Namespace) -> dict[str, Any] | None:
     if args.vault_argv is None:
-        selected = settings.load_settings()
-        if args.entry is not None or args.vault_context is not None:
-            raise ValueError("--entry/--vault-context requires --vault-argv; source changes must be explicit")
-        return selected
+        if args.vault_context is not None:
+            raise ValueError("--vault-context requires --vault-argv; source changes must be explicit")
+        if args.identity_vault_command != "setup":
+            if args.entry is not None:
+                raise ValueError("--entry/--vault-context requires --vault-argv; source changes must be explicit")
+            return settings.load_settings()
+        try:
+            persisted = settings.load_settings()
+        except (OSError, ValueError):
+            persisted = None
+        if persisted is not None and (args.entry is None or args.entry == persisted["entry"]):
+            return persisted
+        discovered = _discover_installed_vault()
+        if discovered is None:
+            return None
+        argv, discovered_context = discovered
+        argv = settings.validate_argv(argv)
+        entry = settings.validate_entry(args.entry or identity_vault.DEFAULT_ENTRY)
+        context = _vault_json(
+            argv, ["identity-key", "context", "--json"],
+            env=settings.discovery_environment(discovered_context),
+        )
+        return settings.validate_settings({
+            "version": 1, "argv": argv, "entry": entry, "env": context.get("env"),
+        })
     argv = settings.validate_argv(json.loads(args.vault_argv))
     entry = settings.validate_entry(args.entry or identity_vault.DEFAULT_ENTRY)
     context = _vault_json(
@@ -190,7 +248,9 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
             result = _fresh_probe()
         else:
             if selected is None:
-                raise ValueError("setup requires --vault-argv from the agent-vault session command catalog")
+                raise ValueError(
+                    "setup requires an installed agent-vault peer or --vault-argv from the agent-vault session command catalog"
+                )
             if conflicts:
                 raise ValueError("conflicting identity overrides: " + ", ".join(conflicts))
             if args.initialize_owner != args.confirm_first_owner:
@@ -235,8 +295,10 @@ def cmd_identity_vault(args: argparse.Namespace) -> int:
         # reflected: an adapter may have emitted credential-bearing output.
         known = (
             "conflicting identity overrides:", "first-owner initialization requires",
-            "setup requires --vault-argv", "run identity-vault setup",
+            "setup requires ", "run identity-vault setup",
             "--entry/--vault-context requires --vault-argv",
+            "--vault-context requires --vault-argv",
+            "Windows vault argv cannot execute .ps1 directly",
         )
         is_safe = (
             isinstance(exc, (VaultActionRequired, identity_marker.IdentityMarkerError))

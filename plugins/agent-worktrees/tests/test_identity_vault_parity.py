@@ -278,3 +278,85 @@ def test_agent_vault_validate_key_accepts_v1_keyring_and_rejects_malformed(
     with pytest.raises(identity_key.IdentityKeyError) as exc_info:
         identity_key.validate_key('{"version":1,"active_kid":"missing","keys":{}}')
     assert exc_info.value.code == "malformed_key"
+
+
+def test_setup_auto_discovers_installed_vault_peer_without_vault_argv(
+    vault_source: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    from types import SimpleNamespace
+    from agent_worktrees import _peer_launch, peer_launch_adapter, reconcile
+
+    # 1. Legacy installed payload auto-discovery selects OS-appropriate launcher
+    payload = tmp_path / "installed-agent-vault"
+    bin_dir = payload / "bin"
+    bin_dir.mkdir(parents=True)
+    expected_bin = bin_dir / ("agent-vault.cmd" if os.name == "nt" else "agent-vault")
+    expected_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda name: payload if name == "agent-vault" else None)
+    monkeypatch.setattr(
+        reconcile, "resolve_runtime_installation",
+        lambda name, p: SimpleNamespace(actual_mode="legacy", desired_mode="legacy", status="ready", context=None),
+    )
+
+    seen_calls: list[tuple[list[str], list[str], dict[str, str] | None]] = []
+
+    def fake_vault_json(
+        argv: list[str], args_list: list[str], *, env: dict[str, str] | None = None, **kwargs: Any,
+    ) -> dict[str, Any]:
+        seen_calls.append((list(argv), list(args_list), env))
+        if args_list[:2] == ["identity-key", "context"]:
+            return {"version": 1, "env": vault_source["env"]}
+        return {"version": 1, "status": "reused", "cached": True}
+
+    monkeypatch.setattr(cli, "_vault_json", fake_vault_json)
+    monkeypatch.setattr(
+        cli, "_fresh_probe",
+        lambda selected: {"version": 1, "ready": True, "cache_only": True, "roundtrip": True},
+    )
+
+    assert cli.cmd_identity_vault(_vault_args("setup", vault_argv=None, require_encrypted=True)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ready"] is True and out["require_encrypted"] is True
+    saved = settings.load_settings()
+    assert saved is not None and saved["argv"] == [str(expected_bin.resolve())]
+    assert seen_calls[0][0] == [str(expected_bin.resolve())]
+
+    # 2. Managed COPILOT_EXTENSIONS_CONTEXT discovery passes the peer's installReceipt
+    managed_payload = tmp_path / "managed-agent-vault"
+    managed_bin_dir = managed_payload / "bin"
+    managed_bin_dir.mkdir(parents=True)
+    managed_bin = managed_bin_dir / ("agent-vault.cmd" if os.name == "nt" else "agent-vault")
+    managed_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    peer_receipt = str((tmp_path / "peer-install.json").resolve())
+
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str((tmp_path / "own-install.json").resolve()))
+    monkeypatch.setattr(
+        peer_launch_adapter, "validate_context",
+        lambda: {"pluginRoot": str(tmp_path / "own"), "installReceipt": str((tmp_path / "own-install.json").resolve())},
+    )
+    monkeypatch.setattr(
+        _peer_launch, "_resolve_peer",
+        lambda *a, **k: ({"payloadRoot": str(managed_payload), "installReceipt": peer_receipt}, {}, None),
+    )
+    discovered = cli._discover_installed_vault()
+    assert discovered == ([str(managed_bin.resolve())], peer_receipt)
+
+    # 3. Missing installed peer gives actionable error when --vault-argv is omitted
+    settings.settings_path().unlink(missing_ok=True)
+    monkeypatch.setattr(cli, "_discover_installed_vault", lambda: None)
+    assert cli.cmd_identity_vault(_vault_args("setup", vault_argv=None)) == 1
+    err = json.loads(capsys.readouterr().err)
+    assert "installed agent-vault peer" in err["message"]
+
+    # 4. Windows rejects .ps1 launcher directly with actionable error
+    ps1_path = str((tmp_path / "agent-vault.ps1").resolve())
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        with pytest.raises(ValueError, match="omit --vault-argv"):
+            settings.validate_argv([ps1_path])
