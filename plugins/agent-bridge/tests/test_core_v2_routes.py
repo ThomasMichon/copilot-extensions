@@ -613,11 +613,21 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
             assert facade2.remove_pending_prompt(sid, m_qid) is True
             assert facade2.list_pending_queue(sid) == []
 
-            # 4b. Acquisition accounting forwards through facade to legacy manager for drain()!
+            # 4b. Acquisition, _db rebinding, and _cold_drain_entered forward to legacy manager!
             facade2._active_acquisitions += 1
             assert legacy._active_acquisitions == 1
             facade2._active_acquisitions -= 1
             assert legacy._active_acquisitions == 0
+            orig_db = legacy._db
+            sentinel_db = Database(tmp_path / "rebound.db")
+            facade2._db = sentinel_db
+            assert legacy._db is sentinel_db and facade2._legacy_db() is sentinel_db
+            facade2._db = orig_db
+            sentinel_db.close()
+            facade2._cold_drain_entered = True
+            assert legacy._cold_drain_entered is True
+            facade2._cold_drain_entered = False
+            assert legacy._cold_drain_entered is False
 
             # 5. Heartbeat backstop reports v2 work pending and drains queued managed messages via refresh_host_reapable.
             await facade2.resume_session(sid, drain=False)

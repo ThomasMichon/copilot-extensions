@@ -23,6 +23,26 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     """Bridges managed-message, keyed-creation, exact stop/end, and native-send routes to ``core_v2``."""
 
     @property
+    def _db(self) -> Any:
+        facade = cast("CoreV2SessionFacade", self)
+        return getattr(facade._legacy, "_db", None)
+
+    @_db.setter
+    def _db(self, value: Any) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        facade._legacy._db = value
+
+    @property
+    def _cold_drain_entered(self) -> bool:
+        facade = cast("CoreV2SessionFacade", self)
+        return bool(getattr(facade._legacy, "_cold_drain_entered", False))
+
+    @_cold_drain_entered.setter
+    def _cold_drain_entered(self, value: bool) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        facade._legacy._cold_drain_entered = bool(value)
+
+    @property
     def _active_acquisitions(self) -> int:
         facade = cast("CoreV2SessionFacade", self)
         return int(getattr(facade._legacy, "_active_acquisitions", 0))
@@ -605,6 +625,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         turn_index = int(raw_idx) if isinstance(raw_idx, int) else None
                         if prompt_queued or turn_index is None:
                             creation_status = "pending"
+                    else:
+                        # Session stopped before its creation prompt was ever admitted.
+                        creation_status = "pending"
                 refreshed = facade.get_session(sid) or facade._view_from_record(existing_rec)
                 return refreshed, {
                     "version": 1,

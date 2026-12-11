@@ -391,10 +391,13 @@ class SupervisorV2:
                     check_dir = getattr(self._bridge, "require_directory_creation_support", None)
                     if callable(check_dir):
                         check_params = inspect.signature(check_dir).parameters
+                        check_kw: dict[str, Any] = {}
                         if "replay_only" in check_params:
-                            check_dir(replay_only=launch_attempted)
-                        else:
-                            check_dir()
+                            check_kw["replay_only"] = launch_attempted
+                        if "remote_target" in check_params:
+                            eff_target = claimed.target or self._target
+                            check_kw["remote_target"] = bool(eff_target and eff_target != "local")
+                        check_dir(**check_kw)
                     if launch_attempted and "replay_only" in ensure_params:
                         ensure_kwargs["replay_only"] = True
                 self._store.record_pending_launch_attempted(

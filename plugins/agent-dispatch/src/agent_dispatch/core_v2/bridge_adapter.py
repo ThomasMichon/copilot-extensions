@@ -72,6 +72,7 @@ class _CachedConnection:
     expires_at: float
     creation_supported: bool = False
     directory_creation_supported: bool = False
+    remote_directory_creation_supported: bool = False
     directory_replay_supported: bool = False
 
 
@@ -352,13 +353,17 @@ class HttpKeyedBridgeClient:
         self,
         *,
         require_directory_creation: bool = False,
+        remote_target: bool = False,
         replay_only: bool = False,
     ) -> None:
         """Verify the running Bridge daemon advertises protocol >= 34 (and directory creation/replay if needed)."""
         conn = self._connection()
-        dir_cap_cached = (
-            conn.directory_replay_supported if replay_only else conn.directory_creation_supported
-        )
+        if replay_only:
+            dir_cap_cached = conn.directory_replay_supported
+        elif remote_target:
+            dir_cap_cached = conn.remote_directory_creation_supported
+        else:
+            dir_cap_cached = conn.directory_creation_supported
         if conn.creation_supported and (not require_directory_creation or dir_cap_cached):
             return
         _code, health = self._request_json("GET", "/health")
@@ -380,7 +385,10 @@ class HttpKeyedBridgeClient:
             )
         caps = health.get("capabilities")
         dir_ok = isinstance(caps, dict) and caps.get("directory_keyed_creation") == 1
-        replay_ok = dir_ok or (
+        remote_dir_ok = dir_ok or (
+            isinstance(caps, dict) and caps.get("remote_directory_keyed_creation") == 1
+        )
+        replay_ok = dir_ok or remote_dir_ok or (
             isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
         )
         with self._conn_lock:
@@ -394,21 +402,40 @@ class HttpKeyedBridgeClient:
                     expires_at=conn.expires_at,
                     creation_supported=True,
                     directory_creation_supported=dir_ok,
+                    remote_directory_creation_supported=remote_dir_ok,
                     directory_replay_supported=replay_ok,
                 )
-        if require_directory_creation and not (replay_ok if replay_only else dir_ok):
-            cap_name = (
-                "directory_keyed_creation_replay" if replay_only else "directory_keyed_creation"
+        if require_directory_creation:
+            satisfied = (
+                replay_ok
+                if replay_only
+                else (remote_dir_ok if remote_target else dir_ok)
             )
-            raise BridgeAdapterError(
-                f"agent-bridge daemon does not advertise {cap_name} capability; "
-                "refusing directory-only keyed creation"
-            )
+            if not satisfied:
+                cap_name = (
+                    "directory_keyed_creation_replay"
+                    if replay_only
+                    else (
+                        "remote_directory_keyed_creation"
+                        if remote_target
+                        else "directory_keyed_creation"
+                    )
+                )
+                raise BridgeAdapterError(
+                    f"agent-bridge daemon does not advertise {cap_name} capability; "
+                    "refusing directory-only keyed creation"
+                )
 
-    def require_directory_creation_support(self, *, replay_only: bool = False) -> None:
+    def require_directory_creation_support(
+        self,
+        *,
+        remote_target: bool = False,
+        replay_only: bool = False,
+    ) -> None:
         """Fail before launch admission if the running Bridge lacks directory creation/replay."""
         self._require_workspace_creation_protocol(
             require_directory_creation=True,
+            remote_target=remote_target,
             replay_only=replay_only,
         )
 
@@ -431,8 +458,10 @@ class HttpKeyedBridgeClient:
                 f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
             )
         effective_dir = target_dir if (target_dir and not worktree_id) else None
+        is_remote = bool(target and target != "local")
         self._require_workspace_creation_protocol(
             require_directory_creation=bool(effective_dir),
+            remote_target=is_remote,
             replay_only=replay_only,
         )
         payload: dict[str, Any] = {

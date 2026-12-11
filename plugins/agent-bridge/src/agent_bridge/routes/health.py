@@ -147,6 +147,11 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
                 else {}
             ),
             **(
+                {"remote_directory_keyed_creation": 1}
+                if getattr(mgr, "core_v2_enabled", False)
+                else {}
+            ),
+            **(
                 {"directory_keyed_creation_replay": 1}
                 if callable(getattr(mgr, "has_core_v2_create_key", None))
                 else {}
