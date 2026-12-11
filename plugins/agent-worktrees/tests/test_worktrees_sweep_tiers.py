@@ -640,4 +640,62 @@ def test_recently_resumed_worktree_stays_in_active_tier_for_60s_bound(
     assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 8
     assert rt.last_publish_was_incremental("demo") is True
     assert calls["classified"] == ["wt-recent"]
+
+    # Long-running session exits on an old checkout whose last_message_at is recent:
+    # successive active ticks must keep observing it for the full RECENT_SECONDS window.
+    old_iso = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    _make_record(wt_root, track_dir, "wt-old-session", started_at=old_iso)
+    assert producer.publish_active_project(rt, allow_incremental=False) == 9
+    snap = rt.incremental.get("demo")
+    assert snap is not None
+    snap.rows["wt-old-session"]["message_activity"] = {"version": 1, "last_message_at": just_now}
+    for _ in range(2):
+        calls["classified"].clear()
+        assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 9
+        assert rt.last_publish_was_incremental("demo") is True
+        assert "wt-old-session" in calls["classified"]
+        # Re-preserve recent message_activity in the updated snapshot row (mock scan_sessions has no events.jsonl).
+        snap2 = rt.incremental.get("demo")
+        assert snap2 is not None
+        snap2.rows["wt-old-session"]["message_activity"] = {"version": 1, "last_message_at": just_now}
+    rt.shutdown()
+
+
+def test_incremental_publish_does_not_traverse_clean_records_for_claim_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import worktrees_sweep_tiers
+
+    roots, rt, _calls = _setup_env(tmp_path, monkeypatch, projects=("parent", "child"))
+    p_root, p_track = roots["parent"]
+    c_root, c_track = roots["child"]
+    c0 = _make_record(c_root, c_track, "c0", project="child")
+    p_recs = [
+        _make_record(
+            p_root, p_track, f"p{i}", project="parent",
+            resources=[ResourceClaim(kind="worktree", ref=f"{c0.execution_machine}/child/c0", state="active")] if i == 0 else [],
+        )
+        for i in range(10)
+    ]
+    resolver = lambda p: "parent" if str(p).startswith(str(p_root)) else ("child" if str(p).startswith(str(c_root)) else None)
+    rt.set_project_resolver(resolver)
+    rt._test_active_proj[0] = "child"  # type: ignore[attr-defined]
+    assert producer.publish_active_project(rt, allow_incremental=False) == 1
+    rt._test_active_proj[0] = "parent"  # type: ignore[attr-defined]
+    assert producer.publish_active_project(rt, allow_incremental=False) == 10
+
+    seen_edge_ids: list[str] = []
+    orig_edges = worktrees_sweep_tiers.cross_project_claim_edges
+
+    def spy_edges(project: str, recs: Any, **kw: Any) -> Any:
+        rec_list = list(recs)
+        seen_edge_ids.extend(r.worktree_id for r in rec_list)
+        return orig_edges(project, rec_list, **kw)
+
+    monkeypatch.setattr(worktrees_sweep_tiers, "cross_project_claim_edges", spy_edges)
+    rt.note_changed(p_recs[5].worktree_path)
+    assert rt.take_changed_projects(resolver) == {"parent"}
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert seen_edge_ids == ["p5"]
+    assert ("p0", "child", "c0") in rt._project_claim_edges["parent"]
     rt.shutdown()

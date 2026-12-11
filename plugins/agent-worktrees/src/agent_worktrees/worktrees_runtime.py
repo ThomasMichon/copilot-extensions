@@ -756,6 +756,7 @@ class WorktreesRuntime:
         active_claimed: Iterable[tuple[str, str]] | None = None,
         claim_dependencies: Iterable[str] | None = None,
         claim_edges: Iterable[tuple[str, str, str]] | None = None,
+        claim_edges_replaced_owners: Iterable[str] | None = None,
         dependency_epochs: dict[str, int] | None = None,
         incremental: tuple[Iterable[str], int] | None = None,
     ) -> None:
@@ -784,7 +785,13 @@ class WorktreesRuntime:
             prior_deps = set(self._project_dependencies.get(project, ()))
             prior_edges = set(self._project_claim_edges.get(project, ()))
         new_deps = ({d for d in claim_dependencies if d and d != project} - prior_deps) if claim_dependencies is not None else set()
-        cur_edges = set(claim_edges) if claim_edges is not None else None
+        if claim_edges is None:
+            cur_edges = None
+        elif claim_edges_replaced_owners is not None:
+            replaced = set(claim_edges_replaced_owners)
+            cur_edges = {e for e in prior_edges if e[0] not in replaced} | set(claim_edges)
+        else:
+            cur_edges = set(claim_edges)
         if cur_edges is not None:
             new_deps |= {tp for _w, tp, _tw in (cur_edges - prior_edges) if tp and tp != project}
         mid_sweep_changed = False

@@ -434,9 +434,15 @@ def _is_potentially_active_record(
             return False
     from . import sessions_messages
 
+    snap_row = snapshot.rows.get(rec.worktree_id)
+    msg_act = snap_row.get("message_activity") if isinstance(snap_row, Mapping) else None
+    last_msg = msg_act.get("last_message_at") if isinstance(msg_act, Mapping) else None
     instants = [
         sessions_messages.timestamp(value)
         for value in (
+            last_msg,
+            snap_row.get("live_intent_at") if isinstance(snap_row, Mapping) else None,
+            snap_row.get("live_rest_at") if isinstance(snap_row, Mapping) else None,
             getattr(rec, "activity_at", None),
             getattr(rec, "status_note_at", None),
             rec.last_resumed_at,
