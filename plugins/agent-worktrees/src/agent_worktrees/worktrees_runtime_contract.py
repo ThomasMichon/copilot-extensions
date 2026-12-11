@@ -182,6 +182,8 @@ def epoch_changed(
     project_epochs: dict[str, int],
     project: str | None = None,
     dependency_epochs: dict[str, int] | None = None,
+    project_untargeted_epochs: dict[str, int] | None = None,
+    new_dependencies: Iterable[str] | None = None,
 ) -> bool:
     """True if state changed since *epoch* was captured (while still admitted)."""
     if publication_writers or (project is not None and project_writers.get(project, 0)):
@@ -201,8 +203,14 @@ def epoch_changed(
     if epoch != current:
         return True
     if dependency_epochs:
+        new_deps = set(new_dependencies or ())
         for dep, dep_epoch in dependency_epochs.items():
-            if project_writers.get(dep, 0) or project_epochs.get(dep, 0) != dep_epoch:
+            if project_writers.get(dep, 0):
+                return True
+            if project_untargeted_epochs is None or dep in new_deps:
+                if project_epochs.get(dep, 0) != dep_epoch:
+                    return True
+            elif project_untargeted_epochs.get(dep, 0) > dep_epoch:
                 return True
     return False
 
@@ -217,6 +225,7 @@ def untargeted_mid_sweep_changed(
     project_epochs: dict[str, int],
     project_untargeted_epochs: dict[str, int],
     dependency_epochs: dict[str, int] | None,
+    new_dependencies: Iterable[str] | None = None,
 ) -> bool:
     """True when an untargeted invalidation or active writer overlapped ``epoch``."""
     if publication_writers or project_writers.get(project, 0):
@@ -226,8 +235,14 @@ def untargeted_mid_sweep_changed(
     if len(epoch) >= 3 and project_untargeted_epochs.get(project, 0) > epoch[2]:
         return True
     if dependency_epochs:
+        new_deps = set(new_dependencies or ())
         for dep, dep_ep in dependency_epochs.items():
-            if project_writers.get(dep, 0) or project_untargeted_epochs.get(dep, 0) > dep_ep:
+            if project_writers.get(dep, 0):
+                return True
+            if dep in new_deps:
+                if project_epochs.get(dep, 0) != dep_ep:
+                    return True
+            elif project_untargeted_epochs.get(dep, 0) > dep_ep:
                 return True
     return False
 

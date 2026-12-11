@@ -432,20 +432,23 @@ def _record_activity_and_claims(
     mux: sessions.MuxInfo | None,
     bridge_live_wts: set[str],
     bare_orphan_wts: set[str],
+    *,
+    loaded_records: dict[tuple[str, str, str], tracking.WorktreeRecord] | None = None,
 ) -> tuple[bool, frozenset[tuple[str, str]], str | None]:
+    from . import worktrees_sweep_tiers
+
     is_active = (
         (info is not None and info.state == git_ops.WorktreeState.ACTIVE)
         or (mux is not None and mux.exists and mux.clients != 0)
         or record.worktree_id in bridge_live_wts
         or record.worktree_id in bare_orphan_wts
     )
-    claims: set[tuple[str, str]] = set()
-    if is_active:
-        local_machine = getattr(record, "execution_machine", "") or ""
-        for claim in getattr(record, "resources", ()) or ():
-            target = _safe_local_claim_target(claim, project, local_machine)
-            if target is not None:
-                claims.add(target)
+    claims = (
+        worktrees_sweep_tiers.collect_transitive_active_claimed_targets(
+            project, record, loaded_records=loaded_records,
+        )
+        if is_active else frozenset()
+    )
     content_path = (
         record.worktree_path
         if (
@@ -454,7 +457,7 @@ def _record_activity_and_claims(
         )
         else None
     )
-    return is_active, frozenset(claims), content_path
+    return is_active, claims, content_path
 
 
 def _publish_active_project(
@@ -672,7 +675,7 @@ def _publish_active_project_incremental(
             dirty_claim_deps[wid] = frozenset(deps)
         is_active, claims, cpath = _record_activity_and_claims(
             project, record, dirty_state_map.get(wid), mux_map.get(wid),
-            bridge_live_wts, bare_orphan_wts,
+            bridge_live_wts, bare_orphan_wts, loaded_records=descendant_records,
         )
         if is_active:
             dirty_active_ids.add(wid)
@@ -883,7 +886,7 @@ def _publish_active_project_records(
                 claim_dependencies.update(deps)
             is_active, claims, cpath = _record_activity_and_claims(
                 project, record, state_map.get(wid), mux_map.get(wid),
-                bridge_live_wts, bare_orphan_wts,
+                bridge_live_wts, bare_orphan_wts, loaded_records=descendant_records,
             )
             if is_active:
                 active_worktree_ids.add(wid)

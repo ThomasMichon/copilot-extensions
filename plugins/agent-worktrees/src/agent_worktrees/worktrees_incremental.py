@@ -787,10 +787,10 @@ def plan_incremental_dirty_set(
         if wid in snapshot.records and not _record_equal(rec, snapshot.records[wid])
     }
 
-    seed_ids: set[str] = set(added_ids) | set(modified_ids) | (set(extra_seed_ids) & records_by_id.keys())
+    mutation_seeds: set[str] = set(added_ids) | set(modified_ids)
     for wid in point_refresh_ids:
         if wid in records_by_id:
-            seed_ids.add(wid)
+            mutation_seeds.add(wid)
 
     # Map notified paths against both current and previous records.
     if targeted_paths:
@@ -816,32 +816,29 @@ def plan_incremental_dirty_set(
             if not matched:
                 return None
             if resolved_wid is not None and resolved_wid in records_by_id:
-                seed_ids.add(resolved_wid)
+                mutation_seeds.add(resolved_wid)
 
     # Mux state transitions are cheap to diff across all records (one batch query).
     mux_changed: set[str] = set()
     for wid in unobserved_mux_ids ^ set(snapshot.unobserved_mux_ids):
         if wid in records_by_id:
-            seed_ids.add(wid)
+            mutation_seeds.add(wid)
             mux_changed.add(wid)
     for wid in records_by_id:
         if mux_map.get(wid) != snapshot.mux_map.get(wid):
-            seed_ids.add(wid)
+            mutation_seeds.add(wid)
             mux_changed.add(wid)
 
+    tier_seeds = set(extra_seed_ids) & records_by_id.keys()
     dirty_ids = expand_dependents(
-        project, seed_ids, set(removed_ids), records_by_id, snapshot,
+        project, mutation_seeds | tier_seeds, set(removed_ids), records_by_id, snapshot,
         mux_changed_ids=frozenset(mux_changed),
     )
-    # Fall back to full publication when a large fraction of the project changed.
-    if len(dirty_ids) >= max(32, len(records_by_id) // 2) and len(records_by_id) >= 4:
+    threshold = max(32, len(records_by_id) // 2)
+    too_large = (len(mutation_seeds) >= threshold or len(dirty_ids) >= len(records_by_id)) if tier_seeds else len(dirty_ids) >= threshold
+    if len(records_by_id) >= 4 and too_large:
         return None
-    return IncrementalPlan(
-        dirty_ids=frozenset(dirty_ids),
-        added_ids=frozenset(added_ids),
-        removed_ids=frozenset(removed_ids),
-        records_by_id=records_by_id,
-    )
+    return IncrementalPlan(frozenset(dirty_ids), frozenset(added_ids), frozenset(removed_ids), records_by_id)
 
 
 def active_in_project_claimed_targets(

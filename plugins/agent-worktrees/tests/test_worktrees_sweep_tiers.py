@@ -273,29 +273,64 @@ def test_background_sweep_includes_warm_unfinalized_and_skips_passive_tier3(
 def test_live_process_discovery_promotes_newly_started_bare_copilot_into_active_tier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import platform as platform_mod
+    from agent_worktrees import procs, windows_process_census, worktrees_sweep_tiers
+
     roots, rt, calls = _setup_env(tmp_path, monkeypatch)
     wt_root, track_dir = roots["demo"]
     recs = [
-        _make_record(wt_root, track_dir, f"wt-{i:02d}", started_at="2026-10-01T00:00:00+00:00")
+        _make_record(
+            wt_root, track_dir, f"wt-{i:02d}",
+            started_at="2026-10-01T00:00:00+00:00",
+            sessions_list=[tracking.SessionEntry(session_id=f"sess-{i:02d}", started_at="2026-10-01T00:00:00+00:00")],
+        )
         for i in range(12)
     ]
     assert producer.publish_active_project(rt, allow_incremental=False) == 12
 
-    # A bare Copilot process starts inside wt-07 without a mux session or YAML update.
+    # 1. Real reclaim.build_process_table() schema ({ppid, name, start_time}) on Linux:
+    #    session-host wrapper detected via /proc/<pid>/cmdline + /proc/<pid>/cwd.
     rt._test_proc_table[0] = {  # type: ignore[attr-defined]
-        99999: {
-            "pid": 99999,
-            "ppid": 1,
-            "name": "copilot",
-            "cmd": f"copilot -C {recs[7].worktree_path} --allow-all",
-        },
+        99991: {"ppid": 1, "name": "python3.12", "start_time": "100"},
     }
+    monkeypatch.setattr(platform_mod, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        worktrees_sweep_tiers, "_inspect_linux_proc",
+        lambda pid, _name: (True, [recs[7].worktree_path], []) if pid == 99991 else (False, [], []),
+    )
     calls["classified"].clear()
     calls["scandir_session_state"].clear()
     assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 12
     assert rt.last_publish_was_incremental("demo") is True
     assert calls["classified"] == ["wt-07"]
     assert calls["scandir_session_state"] == []
+
+    # 2. Windows real process-table schema via native PEB command_line + _win_read_cwd.
+    rt._test_proc_table[0] = {  # type: ignore[attr-defined]
+        99992: {"ppid": 1, "name": "copilot.exe", "start_time": "200"},
+    }
+    monkeypatch.setattr(platform_mod, "system", lambda: "Windows")
+    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
+    monkeypatch.setattr(windows_process_census, "command_line", lambda pid: "copilot.exe --resume=sess-03" if pid == 99992 else None)
+    monkeypatch.setattr(procs, "_win_read_cwd", lambda _k32, pid: (recs[3].worktree_path, "copilot.exe") if pid == 99992 else (None, None))
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 12
+    assert rt.last_publish_was_incremental("demo") is True
+    assert set(calls["classified"]) == {"wt-03"}
+
+    # 3. macOS / fallback: no /proc and no Win32 -> inuse.<pid>.lock on registered session
+    #    and newly-created <session-state> dir promotes the worktree without sweeping old dirs.
+    state_dir = sessions._session_state_dir()
+    (state_dir / "sess-05").mkdir(parents=True, exist_ok=True)
+    (state_dir / "sess-05" / "inuse.99993.lock").write_text("", encoding="utf-8")
+    rt._test_proc_table[0] = {  # type: ignore[attr-defined]
+        99993: {"ppid": 1, "name": "copilot", "start_time": "300"},
+    }
+    monkeypatch.setattr(platform_mod, "system", lambda: "Darwin")
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 12
+    assert rt.last_publish_was_incremental("demo") is True
+    assert set(calls["classified"]) == {"wt-05"}
     rt.shutdown()
 
 
@@ -376,9 +411,188 @@ def test_mid_sweep_shell_mutation_stays_incremental_and_targets_cross_project_cl
     # Editing the CLAIMED child worktree targets ONLY p-00 in parent (1-of-10 incremental).
     rt.note_changed(c_recs[1].worktree_path)
     assert rt.take_changed_projects(resolver) == {"child", "parent"}
+    rt._test_active_proj[0] = "child"  # type: ignore[attr-defined]
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
     rt._test_active_proj[0] = "parent"  # type: ignore[attr-defined]
     calls["classified"].clear()
     assert producer.publish_active_project(rt, allow_incremental=True) == 10
     assert calls["classified"] == ["p-00"]
     assert rt.last_publish_was_incremental("parent") is True
+
+    # Mixed hook batch (known worktree file + /tmp scratch file) must NOT escalate to untargeted full resweep.
+    rt._test_active_proj[0] = "parent"  # type: ignore[attr-defined]
+    rt.invalidate_targets(
+        [str(Path(p_recs[3].worktree_path) / "src.py"), "/tmp/mixed-batch-output.json"],
+        fallback_cwd=p_recs[3].worktree_path,
+    )
+    assert rt.take_changed_projects(resolver) == {"parent"}
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 10
+    assert calls["classified"] == ["p-03"]
+    assert rt.last_publish_was_incremental("parent") is True
+    rt.shutdown()
+
+
+def test_three_project_transitive_claim_chain_schedules_and_notifies_all_hops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A/a1 (live) -> B/b1 (inactive) -> C/c1 (inactive): forward scheduling & reverse invalidation."""
+    roots, rt, calls = _setup_env(
+        tmp_path, monkeypatch, projects=("proj-a", "proj-b", "proj-c"), mux_live_ids={"a1"},
+    )
+    a_root, a_track = roots["proj-a"]
+    b_root, b_track = roots["proj-b"]
+    c_root, c_track = roots["proj-c"]
+
+    c_recs = [_make_record(c_root, c_track, f"c{i}", project="proj-c") for i in range(1, 7)]
+    em = c_recs[0].execution_machine
+    b_recs = [
+        _make_record(
+            b_root, b_track, "b1", project="proj-b",
+            resources=[ResourceClaim(kind="worktree", ref=f"{em}/proj-c/c1", state="active")],
+        ),
+        *[_make_record(b_root, b_track, f"b{i}", project="proj-b") for i in range(2, 7)],
+    ]
+    a_recs = [
+        _make_record(
+            a_root, a_track, "a1", project="proj-a",
+            resources=[ResourceClaim(kind="worktree", ref=f"{em}/proj-b/b1", state="active")],
+        ),
+        *[_make_record(a_root, a_track, f"a{i}", project="proj-a") for i in range(2, 7)],
+    ]
+
+    def resolver(path: str) -> str | None:
+        s = str(path)
+        for proj, (wr, td) in roots.items():
+            if s.startswith(str(wr)) or s.startswith(str(td)):
+                return proj
+        return None
+
+    rt.set_project_resolver(resolver)
+    for proj in ("proj-c", "proj-b", "proj-a"):
+        rt._test_active_proj[0] = proj  # type: ignore[attr-defined]
+        assert producer.publish_active_project(rt, allow_incremental=False) == 6
+
+    # 1. Forward transitive scheduling: proj-c/c1 is claimed even though proj-b/b1 is inactive.
+    assert rt.active_claimed_projects() == {"proj-a", "proj-b", "proj-c"}
+    assert rt.active_claimed_worktrees("proj-c") == {"c1"}
+    rt._test_active_proj[0] = "proj-c"  # type: ignore[attr-defined]
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 6
+    assert rt.last_publish_was_incremental("proj-c") is True
+    assert calls["classified"] == ["c1"]
+
+    # 2. Reverse transitive invalidation: editing C/c1 targets B/b1 AND A/a1 incrementally.
+    a_epoch_before = rt.publication_epoch("proj-a")
+    rt.note_changed(c_recs[0].worktree_path)
+    assert rt.publication_epoch("proj-a") != a_epoch_before
+    assert rt.take_changed_projects(resolver) == {"proj-a", "proj-b", "proj-c"}
+
+    for proj, expected in (("proj-b", ["b1"]), ("proj-a", ["a1"])):
+        rt._test_active_proj[0] = proj  # type: ignore[attr-defined]
+        calls["classified"].clear()
+        assert producer.publish_active_project(rt, allow_incremental=True) == 6
+        assert rt.last_publish_was_incremental(proj) is True
+        assert calls["classified"] == expected
+
+    # 3. Unpublished intermediate (discard proj-b snapshot) falls back safely to untargeted proj-a.
+    rt.incremental.discard("proj-b")
+    rt.note_changed(c_recs[0].worktree_path)
+    assert {"proj-a", "proj-c"} <= rt.take_changed_projects(resolver)
+    rt._test_active_proj[0] = "proj-a"  # type: ignore[attr-defined]
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 6
+    assert len(calls["classified"]) == 6
+    assert rt.last_publish_was_incremental("proj-a") is False
+    _ = (a_recs, b_recs)
+    rt.shutdown()
+
+
+def test_large_active_roster_above_half_threshold_still_skips_passive_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """40 live + 30 archived rows (> max(32, 70//2)) must stay incremental on active ticks."""
+    live_ids = {f"wt-live-{i:02d}" for i in range(40)}
+    roots, rt, calls = _setup_env(tmp_path, monkeypatch, mux_live_ids=live_ids)
+    wt_root, track_dir = roots["demo"]
+    for i in range(40):
+        _make_record(wt_root, track_dir, f"wt-live-{i:02d}")
+    for i in range(30):
+        _make_record(wt_root, track_dir, f"wt-arch-{i:02d}", status="archived", checkout=False)
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 70
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 70
+    assert rt.last_publish_was_incremental("demo") is True
+    assert set(calls["classified"]) == live_ids
+    rt.shutdown()
+
+
+def test_mid_sweep_unclaimed_child_edit_does_not_force_parent_resweep_and_new_claim_is_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roots, rt, calls = _setup_env(
+        tmp_path, monkeypatch, projects=("parent", "child"), mux_live_ids={"p1"},
+    )
+    p_root, p_track = roots["parent"]
+    c_root, c_track = roots["child"]
+
+    c_recs = [_make_record(c_root, c_track, f"c{i}", project="child") for i in range(1, 7)]
+    em = c_recs[0].execution_machine
+    p_recs = [
+        _make_record(
+            p_root, p_track, "p1", project="parent",
+            resources=[ResourceClaim(kind="worktree", ref=f"{em}/child/c1", state="active")],
+        ),
+        *[_make_record(p_root, p_track, f"p{i}", project="parent") for i in range(2, 7)],
+    ]
+
+    def resolver(path: str) -> str | None:
+        s = str(path)
+        for proj, (wr, td) in roots.items():
+            if s.startswith(str(wr)) or s.startswith(str(td)):
+                return proj
+        return None
+
+    rt.set_project_resolver(resolver)
+    for proj in ("child", "parent"):
+        rt._test_active_proj[0] = proj  # type: ignore[attr-defined]
+        assert producer.publish_active_project(rt, allow_incremental=False) == 6
+
+    # 1. Editing UNCLAIMED child/c5 mid-sweep of parent must NOT queue parent for a full resweep.
+    rt._test_active_proj[0] = "parent"  # type: ignore[attr-defined]
+    fired = False
+
+    def edit_unclaimed_child(_project: str, _records: list[tracking.WorktreeRecord]) -> None:
+        nonlocal fired
+        if not fired:
+            fired = True
+            rt.note_changed(c_recs[4].worktree_path)
+
+    assert producer.publish_active_project(
+        rt, allow_incremental=True, sweep_mode="active", observe_records=edit_unclaimed_child,
+    ) == 6
+    assert rt.take_changed_projects(resolver) == {"child"}
+
+    # 2. Brand-new claim discovered mid-sweep (p2 -> new child2) while child2 & p3 change
+    #    must queue a safe follow-up for parent instead of dropping p2.
+    rt.incremental.discard("parent")
+    rt._project_dependencies.pop("parent", None)
+    rt._dependent_projects.pop("child", None)
+    fired2 = False
+
+    def edit_new_dep_and_other_parent(_project: str, _records: list[tracking.WorktreeRecord]) -> None:
+        nonlocal fired2
+        if not fired2:
+            fired2 = True
+            rt.note_changed(c_recs[0].worktree_path)
+            rt.note_changed(p_recs[2].worktree_path)
+
+    assert producer.publish_active_project(
+        rt, allow_incremental=False, observe_records=edit_new_dep_and_other_parent,
+    ) == 6
+    assert "parent" in rt.take_changed_projects(resolver)
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 6
+    assert len(calls["classified"]) == 6
     rt.shutdown()

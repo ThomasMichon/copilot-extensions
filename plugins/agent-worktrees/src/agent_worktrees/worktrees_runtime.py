@@ -714,35 +714,31 @@ class WorktreesRuntime:
 
     def _epoch_changed_locked(
         self, epoch: tuple[Any, ...], *, project: str | None = None,
-        dependency_epochs: dict[str, int] | None = None,
+        dependency_epochs: dict[str, int] | None = None, new_dependencies: Iterable[str] | None = None,
     ) -> bool:
         return epoch_changed(
             epoch, generation=self.store.generation, publication_epoch=self._publication_epoch,
             activation_epoch=self._activation_epoch, publication_writers=self._publication_writers,
-            project_writers=self._project_writers, project_epochs=self._project_epochs,
-            project=project, dependency_epochs=dependency_epochs,
+            project_writers=self._project_writers, project_epochs=self._project_epochs, project=project,
+            dependency_epochs=dependency_epochs, project_untargeted_epochs=self._project_untargeted_epochs,
+            new_dependencies=new_dependencies,
         )
 
-    def _activation_changed_locked(
-        self, epoch: tuple[Any, ...], *, project: str | None = None,
-    ) -> bool:
+    def _activation_changed_locked(self, epoch: tuple[Any, ...], *, project: str | None = None) -> bool:
         if not self._admitting or epoch[0] != self.store.generation:
             return True
-        expected_len = 4 if project is not None else 3
-        return len(epoch) == expected_len and epoch[-1] != self._activation_epoch
+        return len(epoch) == (4 if project is not None else 3) and epoch[-1] != self._activation_epoch
 
     @contextmanager
     def publication_current(
         self, epoch: tuple[Any, ...], *, project: str | None = None,
-        dependency_epochs: dict[str, int] | None = None,
+        dependency_epochs: dict[str, int] | None = None, new_dependencies: Iterable[str] | None = None,
     ) -> Iterator[bool]:
         """Fence closed/reactivated owners; report mid-sweep changes instead of aborting."""
         with self._lock:
             if self._activation_changed_locked(epoch, project=project):
                 raise ProjectionUnavailable("current-roster observation changed before publication")
-            yield self._epoch_changed_locked(
-                epoch, project=project, dependency_epochs=dependency_epochs,
-            )
+            yield self._epoch_changed_locked(epoch, project=project, dependency_epochs=dependency_epochs, new_dependencies=new_dependencies)
 
     def _set_claim_dependencies_locked(self, project: str, claim_dependencies: Iterable[str]) -> None:
         set_claim_dependencies(
@@ -782,6 +778,9 @@ class WorktreesRuntime:
         prepared = worktrees_incremental.prepare_for_publish(
             store, project, rows, observed_at=observed_at, incremental=incremental,
         )
+        with self._lock:
+            prior_deps = set(self._project_dependencies.get(project, ()))
+        new_deps = ({d for d in claim_dependencies if d and d != project} - prior_deps) if claim_dependencies is not None else set()
         mid_sweep_changed = False
         with ExitStack() as publication:
             try:
@@ -792,6 +791,7 @@ class WorktreesRuntime:
                     publication.enter_context(self.observations.publication(project))
                     with self.publication_current(
                         epoch, project=project, dependency_epochs=dependency_epochs,
+                        new_dependencies=new_deps,
                     ) as changed_during_sweep:
                         mid_sweep_changed = changed_during_sweep
                         if self.store is not store:
@@ -836,6 +836,7 @@ class WorktreesRuntime:
                         and epoch[0] == self.store.generation
                         and self._epoch_changed_locked(
                             epoch, project=project, dependency_epochs=dependency_epochs,
+                            new_dependencies=new_deps,
                         )
                     )
                 ):
@@ -851,6 +852,7 @@ class WorktreesRuntime:
                             project_epochs=self._project_epochs,
                             project_untargeted_epochs=self._project_untargeted_epochs,
                             dependency_epochs=dependency_epochs,
+                            new_dependencies=new_deps,
                         )
                         or project not in self._targeted_projects
                     ):
@@ -914,20 +916,16 @@ class WorktreesRuntime:
                 scope.own_save = False
                 scope.changed = True
             else:
-                affected = self._bump_epochs_locked(
-                    resolved_project, targeted=is_targeted,
-                    targeted_parents=parent_targets if is_targeted else None,
-                )
+                affected = self._bump_epochs_locked(resolved_project, targeted=is_targeted, targeted_parents=parent_targets if is_targeted else None)
                 for parent_proj in affected - {resolved_project}:
-                    if is_targeted and parent_proj in parent_targets:
-                        for parent_wt in parent_targets[parent_proj]:
-                            if not self._changed_all and (parent_wt in self._changed_paths or len(self._changed_paths) < _CHANGED_PATH_LIMIT):
-                                self._changed_paths.add(parent_wt)
-                                self._targeted_projects.add(parent_proj)
-                            else:
-                                self._changed_projects.add(parent_proj)
-                    else:
+                    if not (is_targeted and parent_proj in parent_targets):
                         self._changed_projects.add(parent_proj)
+                        continue
+                    for parent_wt in parent_targets[parent_proj]:
+                        if not self._changed_all and (parent_wt in self._changed_paths or len(self._changed_paths) < _CHANGED_PATH_LIMIT):
+                            self._changed_paths.add(parent_wt); self._targeted_projects.add(parent_proj)
+                        else:
+                            self._changed_projects.add(parent_proj)
         if self._wake is not None:
             self._wake.set()
 
