@@ -315,7 +315,26 @@ def _usable_worktree_manager() -> tuple[str, ...] | None:
 
 def _worktree_manager_root() -> Path:
     configured = os.environ.get(_WORKTREE_MANAGER_ROOT_ENV, "").strip()
-    return Path(configured).expanduser() if configured else Path.home() / ".worktree-manager"
+    if configured:
+        return Path(configured).expanduser()
+    from . import app_footprint
+
+    try:
+        app = app_footprint.current()
+    except ValueError:
+        app = None
+    if app is not None:
+        manifest, _ = _control_plane_provider_selection()
+        if (
+            manifest is not None
+            and manifest.provider == _WORKTREE_MANAGER_BIN
+            and manifest.provider_root
+        ):
+            candidate = Path(manifest.provider_root)
+            if candidate.is_absolute() and candidate != Path(candidate.anchor):
+                return candidate
+        return app.suite / "apps" / _WORKTREE_MANAGER_BIN
+    return Path.home() / ".worktree-manager"
 
 
 def _current_version_slot(root: Path) -> Path | None:

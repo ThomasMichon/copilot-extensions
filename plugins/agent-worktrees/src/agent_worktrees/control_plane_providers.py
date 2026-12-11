@@ -52,7 +52,16 @@ def _control_plane_providers_dir() -> Path:
     configured = os.environ.get(_CONTROL_PLANE_PROVIDERS_DIR_ENV, "").strip()
     if configured:
         return Path(configured).expanduser()
-    return cfg.install_dir() / _CONTROL_PLANE_PROVIDERS_SUBDIR
+    from . import app_footprint
+
+    install = cfg.install_dir()
+    try:
+        app = app_footprint.current()
+    except ValueError:
+        app = None
+    if app is not None and install == app.root:
+        return _machine_control_plane_providers_dir()
+    return install / _CONTROL_PLANE_PROVIDERS_SUBDIR
 
 
 def _machine_control_plane_providers_dir() -> Path:

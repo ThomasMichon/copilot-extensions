@@ -251,3 +251,97 @@ def test_e15_app_footprint_normalizes_extended_prefix_and_promote_propagates_err
     monkeypatch.setattr(status_monitor_cutover, "ControlClient", _RefusingClient)
     with pytest.raises(RuntimeError, match="New application monitor refused publication: current-roster authority unavailable"):
         status_monitor_cutover.start_application(health_timeout=5.0)
+
+
+def test_e18_app_footprint_discovers_machine_control_plane_provider_and_manager_root(
+    copied_slot: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """E18: app-footprint agent-worktrees reads machine-global control-plane-providers.d and Manager root."""
+    from agent_worktrees import control_plane_providers, manager_launch_cli
+
+    suite, slot, selector = copied_slot
+    selector.write_bytes(b"new\n")
+    profile = selector.parent.parent
+    monkeypatch.delenv(control_plane_providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, raising=False)
+    monkeypatch.delenv(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, raising=False)
+    monkeypatch.delenv(manager_launch_cli._WORKTREE_MANAGER_ROOT_ENV, raising=False)
+
+    machine_dir = profile / ".agent-worktrees" / "control-plane-providers.d"
+    machine_dir.mkdir(parents=True)
+    manager_root = suite / "apps" / "worktree-manager"
+    manager_cmd = str(profile / ".local" / "bin" / "worktree-manager.cmd")
+    (machine_dir / "worktree-manager.json").write_text(json.dumps({
+        "schema_version": 1,
+        "provider": "worktree-manager",
+        "command": [manager_cmd],
+        "minimum_version": "0.1.0",
+        "provider_root": str(manager_root),
+        "resident_picker": {"version": 1, "command": [manager_cmd, "--resident-picker"]},
+    }), encoding="utf-8")
+
+    # Machine-global registry is used without any copy under apps/agent-worktrees/.
+    assert not (slot.parent.parent / "control-plane-providers.d").exists()
+    assert control_plane_providers._control_plane_providers_dir() == machine_dir
+    manifest, diagnostic = manager_launch_cli._control_plane_provider_selection()
+    assert diagnostic == ""
+    assert manifest is not None
+    assert manifest.provider == "worktree-manager"
+    assert manifest.command == (manager_cmd,)
+    assert manager_launch_cli._worktree_manager_root() == manager_root
+
+    # Without a manifest, app-footprint _worktree_manager_root still resolves to suite/apps/worktree-manager.
+    (machine_dir / "worktree-manager.json").unlink()
+    assert manager_launch_cli._worktree_manager_root() == manager_root
+
+    # Explicit env overrides stay authoritative.
+    custom_dir = tmp_path / "custom-providers"
+    monkeypatch.setenv(control_plane_providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(custom_dir))
+    assert control_plane_providers._control_plane_providers_dir() == custom_dir
+    monkeypatch.delenv(control_plane_providers._CONTROL_PLANE_PROVIDERS_DIR_ENV)
+
+    # Monkeypatching config.install_dir (cell/test isolation) still uses install_dir/control-plane-providers.d.
+    cell = tmp_path / "cell"
+    monkeypatch.setattr(config, "install_dir", lambda: cell)
+    assert control_plane_providers._control_plane_providers_dir() == cell / "control-plane-providers.d"
+
+
+def test_e18_picker_bootstrap_build_discovers_machine_provider_on_app_footprint(
+    copied_slot: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """E18: resident picker-bootstrap discovers Worktree Manager from machine-global registry on selector=new."""
+    from agent_worktrees import control_plane_providers, picker_bootstrap_runtime
+
+    suite, _slot, selector = copied_slot
+    selector.write_bytes(b"new\n")
+    profile = selector.parent.parent
+    monkeypatch.delenv(control_plane_providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+
+    anchor = tmp_path / "sample-repo"
+    anchor.mkdir()
+    project_cfg_dir = suite / "repos" / "sample"
+    project_cfg_dir.mkdir(parents=True)
+    (project_cfg_dir / "config.yaml").write_text(
+        f"machine: test-host\nplatform: windows\nrepos:\n  sample:\n    anchor: {json.dumps(str(anchor))}\n",
+        encoding="utf-8",
+    )
+    machine_dir = profile / ".agent-worktrees" / "control-plane-providers.d"
+    machine_dir.mkdir(parents=True)
+    manager_cmd = str(profile / ".local" / "bin" / "worktree-manager.cmd")
+    (machine_dir / "worktree-manager.json").write_text(json.dumps({
+        "schema_version": 1,
+        "provider": "worktree-manager",
+        "command": [manager_cmd],
+        "minimum_version": "0.1.0",
+        "provider_root": str(suite / "apps" / "worktree-manager"),
+        "resident_picker": {"version": 1, "command": [manager_cmd, "--resident-picker"]},
+    }), encoding="utf-8")
+
+    monkeypatch.setattr(picker_bootstrap_runtime, "require_current_execution_space", lambda _cfg: None)
+    built = picker_bootstrap_runtime.build({
+        "contract_version": 1,
+        "project": "sample",
+        "cwd": str(anchor),
+    })
+    assert built["bootstrap"]["project"] == "sample"
+    assert built["manager_command"] == [manager_cmd, "--resident-picker"]
