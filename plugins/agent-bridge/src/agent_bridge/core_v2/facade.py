@@ -955,6 +955,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             return await self.end_session(sid, force=True, dedup_key=dedup_key)
         with self._exact_end_fence_scope(sid):
             async with self._turn_lock_for(sid):
+                self._reconcile_pending_receipt_turns(sid)
                 fresh = self._require_record(sid)
                 actor = await self._ensure_actor_for_record(fresh)
                 if actor.driver is None and (
@@ -965,20 +966,18 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                         self._adopted_hosts.add(sid)
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         from agent_bridge.session_manager import SessionBusyError
-
                         raise SessionBusyError(sid, [])
                 bg_tasks = self._active_background_tasks(actor)
                 if bg_tasks:
                     from agent_bridge.session_manager import SessionBusyError
-
                     raise SessionBusyError(sid, bg_tasks)
                 if (
                     await self._is_adopted_turn_live(sid, actor)
                     or self._oldest_legacy_managed_created_at(sid) is not None
                     or self._registry.peek_next_admitted_turn(sid) is not None
+                    or bool(self._registry.list_pending_receipt_turns(sid))
                 ):
                     from agent_bridge.session_manager import SessionBusyError
-
                     raise SessionBusyError(sid, [])
                 snap = await actor.stop_if_idle(
                     dedup_key=dedup_key,
@@ -987,6 +986,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                         or self._registry.count_pending_prompts(sid) > 0
                         or self._oldest_legacy_managed_created_at(sid) is not None
                         or self._registry.peek_next_admitted_turn(sid) is not None
+                        or bool(self._registry.list_pending_receipt_turns(sid))
                         or bool(self._active_background_tasks(actor))
                         or sid in self._adopted_hosts
                     ),

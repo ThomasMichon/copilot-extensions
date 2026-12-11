@@ -72,6 +72,7 @@ class _CachedConnection:
     expires_at: float
     creation_supported: bool = False
     directory_creation_supported: bool = False
+    directory_replay_supported: bool = False
 
 
 def resolve_bridge_config_dir(
@@ -347,12 +348,18 @@ class HttpKeyedBridgeClient:
         self._clear_settled_absent(path)
         return status, _decode_json_optional(raw)
 
-    def _require_workspace_creation_protocol(self, *, require_directory_creation: bool = False) -> None:
-        """Verify the running Bridge daemon advertises protocol >= 34 (and directory creation if needed)."""
+    def _require_workspace_creation_protocol(
+        self,
+        *,
+        require_directory_creation: bool = False,
+        replay_only: bool = False,
+    ) -> None:
+        """Verify the running Bridge daemon advertises protocol >= 34 (and directory creation/replay if needed)."""
         conn = self._connection()
-        if conn.creation_supported and (
-            not require_directory_creation or conn.directory_creation_supported
-        ):
+        dir_cap_cached = (
+            conn.directory_replay_supported if replay_only else conn.directory_creation_supported
+        )
+        if conn.creation_supported and (not require_directory_creation or dir_cap_cached):
             return
         _code, health = self._request_json("GET", "/health")
         if not isinstance(health, dict):
@@ -373,6 +380,9 @@ class HttpKeyedBridgeClient:
             )
         caps = health.get("capabilities")
         dir_ok = isinstance(caps, dict) and caps.get("directory_keyed_creation") == 1
+        replay_ok = dir_ok or (
+            isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
+        )
         with self._conn_lock:
             if self._cached_conn is conn:
                 self._cached_conn = _CachedConnection(
@@ -384,16 +394,23 @@ class HttpKeyedBridgeClient:
                     expires_at=conn.expires_at,
                     creation_supported=True,
                     directory_creation_supported=dir_ok,
+                    directory_replay_supported=replay_ok,
                 )
-        if require_directory_creation and not dir_ok:
+        if require_directory_creation and not (replay_ok if replay_only else dir_ok):
+            cap_name = (
+                "directory_keyed_creation_replay" if replay_only else "directory_keyed_creation"
+            )
             raise BridgeAdapterError(
-                "agent-bridge daemon does not advertise directory_keyed_creation capability; "
+                f"agent-bridge daemon does not advertise {cap_name} capability; "
                 "refusing directory-only keyed creation"
             )
 
-    def require_directory_creation_support(self) -> None:
-        """Fail before launch admission if the running Bridge lacks directory_keyed_creation."""
-        self._require_workspace_creation_protocol(require_directory_creation=True)
+    def require_directory_creation_support(self, *, replay_only: bool = False) -> None:
+        """Fail before launch admission if the running Bridge lacks directory creation/replay."""
+        self._require_workspace_creation_protocol(
+            require_directory_creation=True,
+            replay_only=replay_only,
+        )
 
     def ensure_session(
         self,
@@ -405,6 +422,7 @@ class HttpKeyedBridgeClient:
         task_id: str,
         project: str | None = None,
         target_dir: str | None = None,
+        replay_only: bool = False,
     ) -> BridgeSessionRef:
         """Atomically create/reuse one bridge session via ``/api/v1/sessions/workspace-creations``."""
         if not target and worktree_id:
@@ -415,6 +433,7 @@ class HttpKeyedBridgeClient:
         effective_dir = target_dir if (target_dir and not worktree_id) else None
         self._require_workspace_creation_protocol(
             require_directory_creation=bool(effective_dir),
+            replay_only=replay_only,
         )
         payload: dict[str, Any] = {
             "caller_id": dedup_key,

@@ -44,6 +44,7 @@ class _MiniBridgeState:
         self.protocol_version: int | None = WORKSPACE_CREATION_PROTOCOL_VERSION
         self.min_protocol_version: int = 1
         self.directory_creation_supported: bool = True
+        self.directory_replay_supported: bool = False
         self.create_delay_s = 0.0
         self._seq = 0
 
@@ -124,8 +125,13 @@ def _start_mini_bridge(state: _MiniBridgeState) -> tuple[http.server.ThreadingHT
                 if state.protocol_version is not None:
                     payload["protocol_version"] = state.protocol_version
                     payload["min_protocol_version"] = state.min_protocol_version
+                caps: dict[str, int] = {}
                 if state.directory_creation_supported:
-                    payload["capabilities"] = {"directory_keyed_creation": 1}
+                    caps["directory_keyed_creation"] = 1
+                if state.directory_replay_supported:
+                    caps["directory_keyed_creation_replay"] = 1
+                if caps:
+                    payload["capabilities"] = caps
                 self._send_json(200, payload)
                 return
             if self.path == "/api/v1/sessions":
@@ -715,7 +721,8 @@ def test_supervisor_v2_forwards_target_dir_and_omits_local_agent_alias(tmp_path:
         )
         assert state.sessions[ref_wt.session_id]["target_dir"] is None
 
-        # Unsupported Bridge lacking directory_keyed_creation refuses before POST.
+        # Unsupported Bridge lacking directory_keyed_creation refuses new launches before POST,
+        # while replay_only=True succeeds during rollback when directory_keyed_creation_replay is advertised.
         state.directory_creation_supported = False
         direct_old = HttpKeyedBridgeClient(base_url=base_url, token=tok, timeout_s=5.0)
         with pytest.raises(BridgeAdapterError, match="directory_keyed_creation"):
@@ -727,6 +734,18 @@ def test_supervisor_v2_forwards_target_dir_and_omits_local_agent_alias(tmp_path:
                 task_id="t-nocap",
                 target_dir=str(tmp_path),
             )
+        state.directory_replay_supported = True
+        direct_rb = HttpKeyedBridgeClient(base_url=base_url, token=tok, timeout_s=5.0)
+        ref_rb = direct_rb.ensure_session(
+            dedup_key="dispatch:rb-replay:1",
+            target="local",
+            worktree_id=None,
+            prompt="rollback replay ok",
+            task_id="t-rb",
+            target_dir=str(tmp_path),
+            replay_only=True,
+        )
+        assert ref_rb.session_id in state.sessions
     finally:
         store.close()
         server.shutdown()

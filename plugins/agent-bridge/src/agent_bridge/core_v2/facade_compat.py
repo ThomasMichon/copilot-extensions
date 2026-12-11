@@ -581,6 +581,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 # Completed creation replay: never reattach a stopped session or overwrite adoption.
                 sid = existing_rec.session_id
                 turn_index: int | None = None
+                creation_status = "complete"
+                prompt_queued = False
                 if prompt_present and creation_prompt is not None:
                     p_key = f"creation-prompt:{creation_key}"
                     existing_turn = facade._peek_existing_turn_key(
@@ -599,13 +601,17 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         except (ValueError, OperationConflictError) as exc:
                             raise AcquisitionRefused("creation_conflict", str(exc)) from exc
                         raw_idx = res.get("turn_index")
-                        turn_index = int(raw_idx) if isinstance(raw_idx, int) else 0
+                        prompt_queued = bool(res.get("queued"))
+                        turn_index = int(raw_idx) if isinstance(raw_idx, int) else None
+                        if prompt_queued or turn_index is None:
+                            creation_status = "pending"
                 refreshed = facade.get_session(sid) or facade._view_from_record(existing_rec)
                 return refreshed, {
                     "version": 1,
-                    "status": "complete",
+                    "status": creation_status,
                     "key": creation_key,
                     "replayed": True,
+                    "queued": prompt_queued,
                     "session_id": sid,
                     "native_session_id": refreshed.acp_session_id,
                     "turn_index": turn_index,
@@ -662,6 +668,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
 
         sid = session.session_id
         turn_index = None
+        creation_status = "complete"
+        prompt_queued = False
         if prompt_present and creation_prompt is not None:
             try:
                 res = await facade.submit_or_queue_prompt(
@@ -673,14 +681,18 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             except (ValueError, OperationConflictError) as exc:
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc
             raw_idx = res.get("turn_index")
-            turn_index = int(raw_idx) if isinstance(raw_idx, int) else 0
+            prompt_queued = bool(res.get("queued"))
+            turn_index = int(raw_idx) if isinstance(raw_idx, int) else None
+            if prompt_queued or turn_index is None:
+                creation_status = "pending"
 
         refreshed = facade.get_session(sid) or session
         receipt: dict[str, Any] = {
             "version": 1,
-            "status": "complete",
+            "status": creation_status,
             "key": creation_key,
             "replayed": replayed,
+            "queued": prompt_queued,
             "session_id": sid,
             "native_session_id": refreshed.acp_session_id,
             "turn_index": turn_index,

@@ -348,7 +348,7 @@ class SupervisorV2:
             dedup_key = claimed.pending_dedup_key or session_dedup_key_for(claimed)
             freshly_allocated_wt: str | None = None
             workspace_attempted = False
-            launch_attempted = False
+            launch_attempted = bool(claimed.pending_launch_attempted)
             try:
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
@@ -386,10 +386,17 @@ class SupervisorV2:
                         ensure_kwargs["target_dir"] = target_dir_override
                 # Negotiate directory-keyed creation capability BEFORE recording a potentially
                 # accepted launch so unsupported peers do not retain a concurrency slot.
+                # On retry of a previously attempted launch, rollback replay capability suffices.
                 if target_dir_override is not None:
                     check_dir = getattr(self._bridge, "require_directory_creation_support", None)
                     if callable(check_dir):
-                        check_dir()
+                        check_params = inspect.signature(check_dir).parameters
+                        if "replay_only" in check_params:
+                            check_dir(replay_only=launch_attempted)
+                        else:
+                            check_dir()
+                    if launch_attempted and "replay_only" in ensure_params:
+                        ensure_kwargs["replay_only"] = True
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
