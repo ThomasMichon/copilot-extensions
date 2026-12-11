@@ -50,7 +50,7 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
 
     for name in (
         "author-capabilities", "update", "push", "ready", "nudge",
-        "resolve-thread", "reopen-thread", "comment", "review",
+        "resolve-thread", "reopen-thread", "comment", "review", "close",
     ):
         author = subparsers.add_parser(name, help={
             "author-capabilities": "read target-qualified native author capabilities",
@@ -62,6 +62,7 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             "reopen-thread": "reopen one exact native discussion (ADO/GitHub) through the selected Worktrees owner",
             "comment": "post one candidate-fenced PR comment (GitHub/Gitea) with receipt readback",
             "review": "submit one candidate-fenced PR review (GitHub/Gitea) with receipt readback",
+            "close": "close one explicit open PR (GitHub/Gitea/ADO) with --confirm, candidate fence, and receipt readback",
         }[name], allow_abbrev=False)
         author.add_argument("--repo", required=True, type=repo_type)
         author.add_argument("--worktrees-command", required=True, type=validate_selector)
@@ -74,6 +75,15 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
         author.add_argument("--json", action="store_true")
         author.set_defaults(handler=handler)
         if name == "author-capabilities":
+            continue
+        if name == "close":
+            author.add_argument("--number", required=True, type=int)
+            author.add_argument("--expected-head", required=True)
+            author.add_argument("--operation-id", required=True)
+            author.add_argument("--confirm", action="store_true", default=False)
+            close_comment = author.add_mutually_exclusive_group()
+            close_comment.add_argument("--comment")
+            close_comment.add_argument("--comment-file")
             continue
         if name in ("comment", "review"):
             author.add_argument("--number", required=True, type=int)
