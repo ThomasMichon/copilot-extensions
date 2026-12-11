@@ -594,7 +594,13 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     from .watch_transition_active import preflight_watch_state, serve_active_isolated
 
     root = state_dir()
-    if preflight_watch_state(root) == "active":
+    mode = preflight_watch_state(root)
+    if mode == "legacy":
+        from .watch_transition_fresh import bootstrap_fresh_isolated_root
+
+        if bootstrap_fresh_isolated_root(root):
+            mode = preflight_watch_state(root)
+    if mode == "active":
         return serve_active_isolated(
             root, fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
             poll_interval=args.poll_interval, drain_timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S,

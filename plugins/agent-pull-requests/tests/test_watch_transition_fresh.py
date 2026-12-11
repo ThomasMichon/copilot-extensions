@@ -1,0 +1,290 @@
+"""Cross-platform fresh-root isolated watch bootstrap and historical-engine fencing."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from single_instance_lease import SingleInstance
+from work_coalescing_singleton.client import request as tcp_request
+
+from agent_pull_requests import _installation_context as guest_env
+from agent_pull_requests.watch_contract import MERGED, PRSnapshot
+from agent_pull_requests.watch_daemon import endpoint_from_rendezvous, read_lock_data
+from agent_pull_requests.watch_installation import WatchInstallation
+from agent_pull_requests.watch_notification import (
+    ACKNOWLEDGED_NOTIFICATIONS,
+    LEGACY_CALLBACK_CWD,
+    SUBSCRIBER_CWD,
+)
+from agent_pull_requests.watch_private import write_private
+from agent_pull_requests.watch_storage import (
+    WATCH_MAP_ENGINE_GENERATION,
+    read_transition_phase,
+    watch_state_paths,
+)
+from agent_pull_requests.watch_transition_active import (
+    preflight_watch_state,
+    serve_active_isolated,
+)
+from agent_pull_requests.watch_transition_fresh import (
+    FRESH_BARRIER_BACKEND,
+    bootstrap_fresh_isolated_root,
+)
+from agent_pull_requests.watch_writer import WatchWriter
+
+pytestmark = pytest.mark.contract("agent_pull_requests.watch.active_startup")
+Document = dict[str, Any]
+
+
+def _wait_until(predicate: Callable[[], object], *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for fresh isolated watch condition")
+
+
+def test_fresh_root_bootstraps_and_serves_subscriber_cwd_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "fresh-state"
+    dir_a = tmp_path / "caller-a"
+    dir_b = tmp_path / "caller-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    marker_a = dir_a / "cwd.txt"
+    marker_b = dir_b / "cwd.txt"
+    script = (
+        "import os, pathlib\n"
+        "pathlib.Path('cwd.txt').write_text(os.getcwd(), encoding='utf-8')\n"
+    )
+    (dir_a / "record.py").write_text(script, encoding="utf-8")
+    (dir_b / "record.py").write_text(script, encoding="utf-8")
+
+    # Fresh bootstrap succeeds on both POSIX and Windows with no Windows mocks.
+    assert bootstrap_fresh_isolated_root(state_root) is True
+    assert read_transition_phase(state_root) == "active"
+    assert preflight_watch_state(state_root) == "active"
+    paths = watch_state_paths(state_root)
+    assert paths.historical_lock.is_dir()
+    assert paths.isolated_subscriptions.is_file()
+    assert not paths.legacy_subscriptions.exists()
+    journal = json.loads(paths.journal.read_text(encoding="utf-8"))
+    assert journal["seal"]["backend"] == FRESH_BARRIER_BACKEND
+    assert journal["import"]["sourceBytes"] == 0
+
+    # Un-updated historical engines attempting to acquire the legacy lock path fail closed.
+    with pytest.raises((IsADirectoryError, PermissionError, OSError)):
+        SingleInstance(state_root, service="agent-pull-requests-watch").acquire()
+
+    # Run a real standalone active server, register two distinct caller cwds, restart, and fire.
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
+    pr_merged = False
+
+    def fetch(repo: str, number: int) -> PRSnapshot:
+        return PRSnapshot(
+            pr_state="closed" if pr_merged else "open",
+            merged=pr_merged,
+            head_sha="a" * 40,
+            checks_state="success",
+        )
+
+    last_endpoint: list[tuple[str, int, str] | None] = [None]
+
+    def run_instance(
+        action: Callable[[tuple[str, int, str]], None],
+    ) -> None:
+        errors: list[BaseException] = []
+        prior = last_endpoint[0]
+        thread = threading.Thread(
+            target=lambda: _capture(
+                errors,
+                lambda: serve_active_isolated(
+                    state_root,
+                    fetch=fetch,
+                    native_fetch=None,
+                    poll_interval=0.05,
+                    drain_timeout=3.0,
+                ),
+            ),
+            daemon=True,
+        )
+        thread.start()
+        endpoint: tuple[str, int, str] | None = None
+        try:
+            _wait_until(
+                lambda: (
+                    (ep := endpoint_from_rendezvous(read_lock_data())) is not None
+                    and ep != prior
+                ),
+            )
+            endpoint = endpoint_from_rendezvous(read_lock_data())
+            assert endpoint is not None
+            last_endpoint[0] = endpoint
+            action(endpoint)
+        finally:
+            if endpoint is not None:
+                with suppress(Exception):
+                    tcp_request(
+                        *endpoint, kind="shutdown", key="stop", payload={},
+                        request_deadline_s=5.0,
+                    )
+            thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert not errors
+
+    def _capture(errors: list[BaseException], fn: Callable[[], int]) -> None:
+        try:
+            assert fn() == 0
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion
+            errors.append(exc)
+
+    def register_two(endpoint: tuple[str, int, str]) -> None:
+        health = tcp_request(
+            *endpoint, kind="health", key="h1", payload={}, request_deadline_s=5.0,
+        )
+        assert SUBSCRIBER_CWD in health["capabilities"]
+        reg_a = tcp_request(
+            *endpoint, kind="register", key="ra", request_deadline_s=5.0,
+            payload={
+                "repo": "owner/repo",
+                "number": 11,
+                "subscriber_id": "sub-a",
+                "until": [MERGED],
+                "notification_protocol": LEGACY_CALLBACK_CWD,
+                "notify": {"argv": [sys.executable, "record.py"], "cwd": str(dir_a)},
+            },
+        )
+        assert reg_a["registered"] is True
+        assert reg_a["callback_context_protocol"] == SUBSCRIBER_CWD
+        assert reg_a["callback_cwd"] == str(dir_a)
+
+        reg_b = tcp_request(
+            *endpoint, kind="register", key="rb", request_deadline_s=5.0,
+            payload={
+                "repo": "owner/repo",
+                "number": 11,
+                "subscriber_id": "sub-b",
+                "until": [MERGED],
+                "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
+                "notify": {
+                    "argv": [sys.executable, "record.py"],
+                    "cwd": str(dir_b),
+                    "timeout": 10,
+                },
+            },
+        )
+        assert reg_b["registered"] is True
+        assert reg_b["callback_context_protocol"] == SUBSCRIBER_CWD
+        assert reg_b["callback_cwd"] == str(dir_b)
+
+    run_instance(register_two)
+
+    # Verify v2 map persistence with updated engine generation and zero legacy file writes.
+    persisted = json.loads(paths.isolated_subscriptions.read_text(encoding="utf-8"))
+    assert persisted["activeStateVersion"] == 2
+    assert persisted["engineGeneration"] == WATCH_MAP_ENGINE_GENERATION
+    assert len(persisted["stateByVersion"]["2"]["subscriptions"]) == 2
+    assert not paths.legacy_subscriptions.exists()
+
+    # Restart on the same root, transition the PR to merged, and prove both relative scripts
+    # execute in their own subscriber cwd without altering the daemon's cwd.
+    pr_merged = True
+
+    def verify_delivery(_endpoint: tuple[str, int, str]) -> None:
+        _wait_until(lambda: marker_a.is_file() and marker_b.is_file(), timeout=5.0)
+        assert Path(marker_a.read_text(encoding="utf-8")).resolve() == dir_a.resolve()
+        assert Path(marker_b.read_text(encoding="utf-8")).resolve() == dir_b.resolve()
+
+    run_instance(verify_delivery)
+
+
+@pytest.mark.parametrize("artifact", ["legacy_lock", "legacy_subscriptions"])
+def test_fresh_bootstrap_never_touches_preexisting_legacy_root(
+    tmp_path: Path, artifact: str,
+) -> None:
+    paths = watch_state_paths(tmp_path)
+    if artifact == "legacy_lock":
+        paths.historical_lock.write_bytes(b"historical-lock")
+    else:
+        paths.legacy_subscriptions.write_bytes(b"[]\n")
+
+    assert bootstrap_fresh_isolated_root(tmp_path) is False
+    assert read_transition_phase(tmp_path) == "absent"
+    assert preflight_watch_state(tmp_path) == "legacy"
+    assert not paths.journal.exists()
+    assert not paths.isolated_subscriptions.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["legacy_file", "retained_lock", "source_bytes", "unexpected_entry", "wrong_barrier"],
+)
+def test_tampered_fresh_barrier_refuses_before_acquiring_writer_lock(
+    tmp_path: Path, tamper: str,
+) -> None:
+    assert bootstrap_fresh_isolated_root(tmp_path) is True
+    paths = watch_state_paths(tmp_path)
+    journal = json.loads(paths.journal.read_text(encoding="utf-8"))
+
+    if tamper == "legacy_file":
+        paths.legacy_subscriptions.write_bytes(b"[]\n")
+    elif tamper == "retained_lock":
+        paths.retained_lock.write_bytes(b"stray")
+    elif tamper == "source_bytes":
+        journal["import"]["sourceBytes"] = 2
+        write_private(paths.journal, journal, create_parent=False)
+    elif tamper == "unexpected_entry":
+        (paths.historical_lock / "stray.txt").write_bytes(b"x")
+    elif tamper == "wrong_barrier":
+        journal["seal"]["barrier"]["inode"] += 1
+        write_private(paths.journal, journal, create_parent=False)
+
+    with pytest.raises(ValueError, match="guarded recovery"):
+        preflight_watch_state(tmp_path)
+
+    owner = WatchWriter(
+        root=tmp_path, authorize=lambda _: None, fetch=lambda *_: PRSnapshot(pr_state="open"),
+    )
+    try:
+        with pytest.raises(PermissionError):
+            owner.adopt_active_state_transition(timeout=2)
+        assert not owner.writer_held
+        assert not owner.read_ready
+        assert not owner.daemon.effects_enabled
+    finally:
+        owner.close(timeout=2)
+
+
+def test_governed_fresh_root_bootstraps_and_survives_generation_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_watch_installation import _installation
+    from test_watch_runtime import _advance_installation
+
+    monkeypatch.setattr(guest_env, "_is_wsl_guest", lambda: False)
+    gen1 = _installation(tmp_path)
+    with gen1.transaction(timeout=3, environment={}) as guard:
+        assert bootstrap_fresh_isolated_root(
+            gen1.state_root, installation=gen1, guard=guard,
+        ) is True
+        assert preflight_watch_state(
+            gen1.state_root, installation=gen1, guard=guard,
+        ) == "active"
+
+    advance = cast(Callable[[WatchInstallation, Path], WatchInstallation], _advance_installation)
+    gen2 = advance(gen1, tmp_path)
+    assert preflight_watch_state(gen2.state_root, installation=gen2) == "active"
+    with gen2.transaction(timeout=3, environment={}) as guard:
+        assert preflight_watch_state(
+            gen2.state_root, installation=gen2, guard=guard,
+        ) == "active"

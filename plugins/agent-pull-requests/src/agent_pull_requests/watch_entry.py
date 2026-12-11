@@ -201,7 +201,17 @@ def ensure(
     preflight_watch_state(installation.state_root, installation=installation)
     with installation.transaction(timeout=timeout, environment={}) as guard:
         invocation.require_current()
-        preflight_watch_state(installation.state_root, installation=installation, guard=guard)
+        mode = preflight_watch_state(
+            installation.state_root, installation=installation, guard=guard,
+        )
+        if mode == "legacy" and not os.path.lexists(
+            installation.run_root / "watch-owner-transaction.json"
+        ):
+            from .watch_transition_fresh import bootstrap_fresh_isolated_root
+
+            bootstrap_fresh_isolated_root(
+                installation.state_root, installation=installation, guard=guard,
+            )
         owner = incumbent(invocation, guard, timeout=timeout)
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
             return True
