@@ -692,3 +692,148 @@ def test_strict_status_keeps_confirmed_absence_without_repeating_inventory(
     if unknown:
         assert result["pending"].exists
         assert result["pending"].clients == 1
+
+
+def test_sweep_display_scope_shares_single_membership_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver import mux_observation
+    from agent_worktrees import psmux_observation as adapter, status_monitor_discovery
+
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+
+    membership_calls = 0
+
+    def fake_memberships(*, timeout: float = 1, data_dir: Path | None = None) -> dict[str, tuple[str, int, str]]:
+        nonlocal membership_calls
+        membership_calls += 1
+        return {
+            "wt-live": ("wt-live", 2, "$1:100"),
+            "otherns__wt-foreign": ("wt-foreign", 1, "$2:200"),
+        }
+
+    many_calls: list[list[str]] = []
+
+    def fake_many(names: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+        many_calls.append(list(names))
+        return {name: Observation("present", clients=9, incarnation="$9:900") for name in names}
+
+    monkeypatch.setattr(reader, "observe_memberships", fake_memberships)
+    # Keep _DEFAULT_OBSERVE_PSMUX_MANY untouched while ensuring observe_psmux_many is not called.
+    orig_many = mux_observation.observe_psmux_many
+
+    with adapter.sweep_display_scope():
+        live = status_monitor_discovery.list_sessions("psmux")
+        assert live == {"wt-live": (2, "$1:100")}
+        first = adapter.display_status(["live", "absent", "foreign", "x" * 201])
+        second = adapter.display_status(["live", "absent"])
+        assert membership_calls == 1
+        assert first["live"].observed and first["live"].exists and first["live"].clients == 2
+        assert first["absent"].observed and not first["absent"].exists and first["absent"].clients == 0
+        # Session present only in another namespace stays unobserved (matches observe_psmux_many).
+        assert not first["foreign"].observed
+        # Overlong invalid session name stays unobserved.
+        assert not first["x" * 201].observed
+        assert second["live"].exists and second["live"].clients == 2
+        assert second["absent"].observed and not second["absent"].exists
+
+        # Point-refresh bypass forces a fresh observe_psmux_many call.
+        monkeypatch.setattr(mux_observation, "observe_psmux_many", fake_many)
+        with adapter.bypass_sweep_display_scope():
+            refreshed = adapter.display_status(["live"])
+        assert refreshed["live"].clients == 9
+        assert len(many_calls) == 1
+
+    # Authoritative session_status() (e.g. pending point refresh before display read)
+    # bypasses the sweep cache even when membership changes after sweep enumeration.
+    monkeypatch.setattr(mux_observation, "observe_psmux_many", orig_many)
+    current_membership: dict[str, tuple[str, int, str]] = {
+        "wt-live": ("wt-live", 1, "$1:100"),
+    }
+    monkeypatch.setattr(reader, "observe_memberships", lambda **kw: dict(current_membership))
+    authoritative_calls: list[list[str]] = []
+
+    def live_many(names: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+        authoritative_calls.append(list(names))
+        return {
+            name: (
+                Observation("present", clients=current_membership[name][1], incarnation=current_membership[name][2])
+                if name in current_membership
+                else Observation("absent")
+            )
+            for name in names
+        }
+
+    with adapter.sweep_display_scope():
+        assert status_monitor_discovery.list_sessions("psmux") == {"wt-live": (1, "$1:100")}
+        # Membership changes after enumeration: wt-live exits before point refresh.
+        current_membership.clear()
+        monkeypatch.setattr(mux_observation, "observe_psmux_many", live_many)
+        monkeypatch.setattr(adapter, "_DEFAULT_OBSERVE_PSMUX_MANY", live_many)
+        # Display read still sees sweep cache; authoritative session_status() bypasses it.
+        cached_disp = adapter.display_status(["live"])
+        assert cached_disp["live"].exists and cached_disp["live"].clients == 1
+        assert authoritative_calls == []
+        auth = adapter.session_status(["live"], strict=True)
+        assert auth["live"].observed and not auth["live"].exists and auth["live"].clients == 0
+        assert authoritative_calls == [["wt-live"]]
+
+    # Delayed second-project publication: within max-age carries original collection
+    # age into last_display_snapshot_age(); past max-age expires and reobserves fresh.
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    delayed_membership: dict[str, tuple[str, int, str]] = {
+        "wt-live": ("wt-live", 1, "$1:100"),
+    }
+    monkeypatch.setattr(reader, "observe_memberships", lambda **kw: dict(delayed_membership))
+    reobserve_calls: list[list[str]] = []
+
+    def delayed_many(names: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+        reobserve_calls.append(list(names))
+        return {
+            name: (
+                Observation("present", clients=delayed_membership[name][1], incarnation=delayed_membership[name][2])
+                if name in delayed_membership
+                else Observation("absent")
+            )
+            for name in names
+        }
+
+    monkeypatch.setattr(mux_observation, "observe_psmux_many", delayed_many)
+    monkeypatch.setattr(adapter, "_DEFAULT_OBSERVE_PSMUX_MANY", delayed_many)
+    with adapter.sweep_display_scope():
+        assert status_monitor_discovery.list_sessions("psmux") == {"wt-live": (1, "$1:100")}
+        # Project 2 runs 2.5s later (still within max age): reuses snapshot and exposes 2.5s age.
+        now[0] = 1002.5
+        proj2_fresh = adapter.display_status(["live"])
+        assert proj2_fresh["live"].exists and proj2_fresh["live"].clients == 1
+        assert adapter.last_display_snapshot_age() == pytest.approx(2.5)
+        assert reobserve_calls == []
+        # After a stall exceeding SWEEP_SNAPSHOT_MAX_AGE_SECONDS, snapshot expires and reobserves.
+        delayed_membership.clear()
+        now[0] = 1000.0 + adapter.SWEEP_SNAPSHOT_MAX_AGE_SECONDS + 0.5
+        proj2_stale = adapter.display_status(["live"])
+        assert proj2_stale["live"].observed and not proj2_stale["live"].exists
+        assert adapter.last_display_snapshot_age() is None
+        assert reobserve_calls == [["wt-live"]]
+
+    # Failed membership observation never seeds a stale cache; display_status falls back.
+    monkeypatch.setattr(mux_observation, "observe_psmux_many", orig_many)
+    monkeypatch.setattr(
+        reader, "observe_memberships",
+        lambda **kw: (_ for _ in ()).throw(MuxObservationUnavailable("boom")),
+    )
+    fallback_calls: list[list[str]] = []
+
+    def fallback_many(names: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+        fallback_calls.append(list(names))
+        return {name: Observation("unknown", "native-query-unavailable") for name in names}
+
+    monkeypatch.setattr(mux_observation, "observe_psmux_many", fallback_many)
+    with adapter.sweep_display_scope():
+        assert status_monitor_discovery.list_sessions("psmux") is None
+        out = adapter.display_status(["live"])
+        assert not out["live"].observed
+        assert len(fallback_calls) == 1
+
