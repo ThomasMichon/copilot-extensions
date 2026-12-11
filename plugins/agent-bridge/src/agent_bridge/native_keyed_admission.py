@@ -149,8 +149,8 @@ def validate_holder(
 async def submit(
     manager: Any, session_id: str, request: KeyedNativePrompt, *, read_only: bool = False,
 ) -> dict[str, Any] | None:
-    owns_v2 = getattr(manager, "owns_core_v2_session", None)
-    if callable(owns_v2) and owns_v2(session_id):
+    resolves_v2 = getattr(manager, "resolves_core_v2_session", None)
+    if callable(resolves_v2) and resolves_v2(session_id):
         if read_only:
             return cast("dict[str, Any] | None", manager.read_native_bound_receipt_v2(session_id, request))
         raise ValueError("native_workspace_history_unproven")

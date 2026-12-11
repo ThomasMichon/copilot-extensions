@@ -131,6 +131,15 @@ async def _fake_attach(
     )
 
 
+def _stub_v2_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force ``supports_core_v2_target`` true for fake-transport tests on Windows/macOS."""
+    from agent_bridge.core_v2 import facade as facade_mod
+    from agent_bridge.core_v2 import transport_builder as tb_mod
+
+    monkeypatch.setattr(tb_mod, "supports_core_v2_target", lambda *_a, **_kw: True)
+    monkeypatch.setattr(facade_mod, "supports_core_v2_target", lambda *_a, **_kw: True)
+
+
 def _make_v2_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -140,6 +149,7 @@ def _make_v2_client(
     monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "1")
     monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
     monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    _stub_v2_platform(monkeypatch)
 
     cfg = ServiceConfig(
         port=0,
@@ -347,6 +357,12 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
 
         r_rcpt = client.post(f"/api/v1/sessions/{sid}/turns/native-bound/send/receipt", json=send_req)
         assert r_rcpt.status_code == 200 and r_rcpt.json() == r_send.json()
+        # Native ACP alias resolves through core_v2 cleanly instead of falling through to legacy 500.
+        r_alias_rcpt = client.post(
+            f"/api/v1/sessions/{native_id}/turns/native-bound/send/receipt",
+            json=send_req,
+        )
+        assert r_alias_rcpt.status_code == 200 and r_alias_rcpt.json() == r_send.json()
 
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not any(d.prompts for d in drivers):
@@ -477,6 +493,7 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
 
     monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
     monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    _stub_v2_platform(monkeypatch)
     db = Database(tmp_path / "r2.db")
     legacy = SessionManager(db, defer_rehydrate=True)
     reg = SessionRegistryStore(tmp_path / "reg.db")

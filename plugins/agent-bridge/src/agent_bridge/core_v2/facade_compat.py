@@ -27,6 +27,11 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         facade = cast("CoreV2SessionFacade", self)
         return facade._registry.get(session_id) is not None
 
+    def resolves_core_v2_session(self, session_id: str) -> bool:
+        """Return whether ``session_id`` (canonical ID or native ACP alias) resolves to a ``core_v2`` session."""
+        facade = cast("CoreV2SessionFacade", self)
+        return facade._resolve_v2_record(session_id) is not None
+
     def has_core_v2_create_key(self, creation_key: str) -> bool:
         """Return whether ``creation_key`` is already persisted in ``core_v2``."""
         facade = cast("CoreV2SessionFacade", self)
@@ -202,7 +207,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if db is not None:
             with contextlib.suppress(Exception):
                 rows = db.execute_read(
-                    "SELECT session_id FROM managed_message_receipts WHERE state = 'queued' LIMIT 16"
+                    "SELECT DISTINCT session_id FROM managed_message_receipts WHERE state = 'queued'"
                 )
                 for r in rows:
                     rec = facade._registry.get(str(r["session_id"]))
@@ -276,7 +281,11 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             "_managed_drain_tasks", {}
         )
         existing = active_drains.get(session_id)
-        if existing is not None and not existing.done():
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        if existing is not None and not existing.done() and existing is not current_task:
             return
 
         async def _run() -> None:
@@ -351,6 +360,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         log.debug("Failed reading managed pending_prompts for %s", sid, exc_info=True)
                         return
                     if not rows:
+                        # Wake v2 pending queue in case we just cleared stale managed messages blocking FIFO.
+                        facade._schedule_pending_drain(sid)
                         return
                     row = rows[0]
                     queue_id = int(row["id"])

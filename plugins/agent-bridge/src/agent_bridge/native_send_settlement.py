@@ -81,8 +81,8 @@ async def settle(manager: Any, session_id: str, request: NativeSendPrompt) -> di
     """Settle the exact current native holder without starting or interrupting it."""
     from .native_keyed_admission import validate_holder
 
-    owns_v2 = getattr(manager, "owns_core_v2_session", None)
-    if callable(owns_v2) and owns_v2(session_id):
+    resolves_v2 = getattr(manager, "resolves_core_v2_session", None)
+    if callable(resolves_v2) and resolves_v2(session_id):
         return cast("dict[str, Any]", await manager.settle_native_send_v2(session_id, request))
 
     session = manager.get_session(session_id)
