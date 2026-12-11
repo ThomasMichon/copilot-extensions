@@ -259,12 +259,13 @@ class Task:
 
     @property
     def steering_revision(self) -> str:
-        """Card/owner CAS basis; routine heartbeat and draft writes do not change it."""
+        """Card/owner/hold CAS basis; routine heartbeat and draft writes do not change it."""
         basis = {
             "task_id": self.id, "card": self.card, "owner": self.owner,
             "owner_session_id": self.owner_session_id, "generation": self.generation,
             "attempts": self.attempts, "claimed_at": self.claimed_at,
             "status": self.status, "awaiting_steer": self.awaiting_steer,
+            "hold_reason": self.hold_reason,
         }
         return hashlib.sha256(
             json.dumps(basis, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
