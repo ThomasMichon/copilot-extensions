@@ -1247,3 +1247,27 @@ def test_dehydrate_predeletes_readonly_ignored_artifacts_before_git_remove(env: 
     assert result["state"] == catalog.STATE_DEHYDRATED
     assert not env.checkout.exists()
     assert not _registered(env)
+
+
+def test_is_dehydrated_empty_catalog_fast_path_and_entry_detection(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = tracking.load_record(env.ledger)
+    resolved_paths: list[str] = []
+    orig_key = catalog._key
+
+    def counting_key(path: str | os.PathLike[str]) -> str:
+        resolved_paths.append(str(path))
+        return orig_key(path)
+
+    # Empty/absent .dehydrated catalog returns False without resolving checkout keys.
+    monkeypatch.setattr(catalog, "_key", counting_key)
+    assert catalog.is_dehydrated(record) is False
+    assert catalog.is_dehydrated_checkout(record.worktree_path) is False
+    assert all(p.endswith(".dehydrated") for p in resolved_paths)
+
+    # Unreadable catalog directory still conservatively returns True.
+    monkeypatch.setattr(catalog, "catalog_index", lambda *_a, **_k: catalog.CatalogIndex(directory_unreadable=True))
+    assert catalog.is_dehydrated(record) is True
+    assert catalog.is_dehydrated_checkout(record.worktree_path) is True
+

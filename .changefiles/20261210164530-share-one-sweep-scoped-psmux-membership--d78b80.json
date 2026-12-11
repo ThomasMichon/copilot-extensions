@@ -1,0 +1,9 @@
+{
+  "comment": "Share one sweep-scoped PSMux membership snapshot and session-state scan across roster publication, cache settled absent bridge.lock directories, and trim roster materialization overhead",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -398,3 +398,34 @@ def test_empty_lock_dir_cache_reuses_settled_invalidates_on_lock_and_skips_error
     assert session_dir_cache.read_lock_pids_cached(err_dir, flaky_loader) == []
     assert session_dir_cache.read_lock_pids_cached(err_dir, flaky_loader) == []
     assert err_calls == 2
+
+
+def test_read_bridge_lock_cached_caches_settled_absence_and_invalidates_on_create(
+    tmp_path: Path,
+) -> None:
+    sdir = tmp_path / "sess-bridge"
+    sdir.mkdir()
+    _settle(sdir)
+    reader_calls = 0
+
+    def reader(lock_path: Path) -> dict[str, object] | None:
+        nonlocal reader_calls
+        reader_calls += 1
+        return {"worktree_id": "wt-1", "path": str(lock_path)}
+
+    # Absent bridge.lock in settled dir: cached after first miss, 0 reader calls.
+    assert session_dir_cache.read_bridge_lock_cached(sdir, reader) is None
+    assert reader_calls == 0
+    # Cached hit skips even statting bridge.lock; creating bridge.lock updates dir mtime.
+    assert session_dir_cache.read_bridge_lock_cached(sdir, reader) is None
+    assert reader_calls == 0
+
+    (sdir / "bridge.lock").write_text('{"worktree_id": "wt-1"}', encoding="utf-8")
+    hit = session_dir_cache.read_bridge_lock_cached(sdir, reader)
+    assert hit is not None and hit["worktree_id"] == "wt-1"
+    assert reader_calls == 1
+    # Present bridge.lock is never cached as absent.
+    hit2 = session_dir_cache.read_bridge_lock_cached(sdir, reader)
+    assert hit2 is not None and hit2["worktree_id"] == "wt-1"
+    assert reader_calls == 2
+

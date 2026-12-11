@@ -268,8 +268,16 @@ def _observe_mux_state(
 ) -> tuple[dict[str, sessions.MuxInfo], bool, set[str]]:
     unobserved_mux_ids: set[str] = set()
     try:
+        from . import psmux_observation
+
         mux_ids = [rec.worktree_id for rec in records]
-        raw_mux_map = sessions.mux_status_for_display(mux_ids)
+        mux_ctx = (
+            psmux_observation.bypass_sweep_display_scope()
+            if refreshed
+            else contextlib.nullcontext()
+        )
+        with mux_ctx:
+            raw_mux_map = sessions.mux_status_for_display(mux_ids)
         if records and not any(getattr(info, "observed", True) for info in raw_mux_map.values()):
             mux_map: dict[str, sessions.MuxInfo] = {}
             mux_observed = False
@@ -809,7 +817,7 @@ def _publish_active_project_records(
     refresh_requests = _filter_refresh_requests_for_mux(runtime, refresh_requests, mux_observed, mux_map)
     if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
         bare_orphan_wts, bare_orphan_sessions = (
-            worktrees_incremental_liveness.collect_bare_orphan_observations()
+            worktrees_incremental_liveness.collect_bare_orphan_observations(records=records)
         )
     else:
         bare_orphan_wts = reclaim.bare_orphan_worktree_ids()

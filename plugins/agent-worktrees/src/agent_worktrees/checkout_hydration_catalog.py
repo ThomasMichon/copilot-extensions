@@ -396,7 +396,11 @@ def is_dehydrated_checkout(checkout_path: str | os.PathLike[str]) -> bool:
     """
     path = Path(checkout_path)
     index = catalog_index(path.parent)
-    if index.directory_unreadable or _key(path) in index.claims:
+    if index.directory_unreadable:
+        return True
+    if not index.claims and not index.unreadable:
+        return False
+    if _key(path) in index.claims:
         return True
     named = _key(entry_for_checkout(path))
     return any(_key(entry) == named for entry in index.unreadable)
@@ -426,10 +430,17 @@ def is_dehydrated(record: Any) -> bool:
     """Whether a tracking record's missing checkout is held rather than gone."""
     if record is None:
         return False
+    path = getattr(record, "worktree_path", "")
+    worktree_id = getattr(record, "worktree_id", "")
+    if isinstance(path, str) and path and not (isinstance(worktree_id, str) and worktree_id.startswith(".")):
+        index = catalog_index(Path(path).parent)
+        if index.directory_unreadable:
+            return True
+        if not index.claims and not index.unreadable:
+            return False
     entry = record_entry_path(record)
     if entry is not None and entry.exists():
         return True
-    path = getattr(record, "worktree_path", "")
     return bool(isinstance(path, str) and path and is_dehydrated_checkout(path))
 
 

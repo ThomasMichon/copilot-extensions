@@ -1621,3 +1621,71 @@ def test_sweep_liveness_falls_back_on_observation_unavailable_from_stale_lock(
     assert fallback_calls == 1
     assert wts == {"wt-live"}
     assert sids == {"wt-live": frozenset({"44444444-4444-4444-4444-444444444444"})}
+
+
+def test_sweep_liveness_scope_shares_scandir_uses_bridge_cache_and_preloaded_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from agent_worktrees import (
+        locks, process_table_cache, reclaim, session_dir_cache,
+        worktrees_incremental_liveness as liveness,
+    )
+
+    session_dir_cache.clear()
+    monkeypatch.setattr(process_table_cache, "cached", lambda fn: fn())
+    state_dir = tmp_path / "session-state"
+    empty_dir = state_dir / "55555555-5555-5555-5555-555555555555"
+    empty_dir.mkdir(parents=True)
+    old_ts = time.time() - 10
+    os.utime(empty_dir, (old_ts, old_ts))
+
+    live_sid = "66666666-6666-6666-6666-666666666666"
+    live_dir = state_dir / live_sid
+    live_dir.mkdir(parents=True)
+    (live_dir / "inuse.77779.lock").write_text("", encoding="utf-8")
+
+    proj_dir = tmp_path / "projects" / "proj-a" / "worktrees"
+    proj_dir.mkdir(parents=True)
+    wt_root = tmp_path / "checkouts"
+    rec = _make_record(
+        wt_root, proj_dir, "wt-preloaded", project="proj-a",
+        sessions_list=[tracking.SessionEntry(session_id=live_sid, started_at="2026-12-10T00:00:00+00:00")],
+    )
+
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(
+        reclaim, "build_process_table",
+        lambda: {77779: {"pid": 77779, "ppid": 1, "name": "copilot", "cmdline": "copilot", "cwd": str(tmp_path)}},
+    )
+    monkeypatch.setattr(reclaim, "descendants_of", lambda pid, table: set())
+    monkeypatch.setattr(sessions, "_is_process_alive", lambda pid: pid == 77779)
+    monkeypatch.setattr(sessions, "_is_copilot_process", lambda pid: pid == 77779)
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "start-77779")
+    monkeypatch.setattr(
+        tracking, "list_records",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should reuse preloaded records")),
+    )
+
+    orig_scandir = os.scandir
+    state_scandirs = 0
+
+    def counting_scandir(path: Any = ".") -> Any:
+        nonlocal state_scandirs
+        if os.path.normpath(str(path)) == os.path.normpath(str(state_dir)):
+            state_scandirs += 1
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    with liveness.sweep_liveness_scope():
+        with cfg.project_scope("proj-a"):
+            bare_wts, _ = liveness.collect_bare_orphan_observations(records=[rec])
+            bridge_wts, _, _, known = liveness.collect_bridge_live_observations()
+
+    assert state_scandirs == 1
+    assert bare_wts == {"wt-preloaded"}
+    assert bridge_wts == set()
+    assert known == {empty_dir.name, live_sid}
+    assert os.path.normcase(str(empty_dir)) in session_dir_cache._empty_bridge_lock_dirs
+
