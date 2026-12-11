@@ -94,7 +94,7 @@ The principal paths are:
 | Interactive process log | `~/.copilot/logs/process-<start>-<pid>.log` |
 | Extension child log | `~/.copilot/logs/extensions/*-<child-pid>.log` |
 
-Read bounded tails first. Preserve timestamps and look for:
+Read bounded tails first. Also check the file size of `events.jsonl` (`>= 100 MiB` commonly adds tens of seconds to minutes of startup/resume parse latency and raises memory use). Preserve timestamps and look for:
 
 - `session.start`, `session.resume`, and `session.shutdown`;
 - model warmup completion and `session.info`;
@@ -117,6 +117,7 @@ incomplete-extension-participant race.
 | Extensions are ready and reconciliation drains, but the UI remains on `Loading` or `Resuming` | Post-reconciliation readiness or foreground-session handoff stall |
 | A later retry reaches the prompt with the same state and configuration | Transient startup recurrence; preserve both traces |
 | Last lifecycle is `session.resume` with no clean shutdown and state parsing fails | Persisted-session recovery problem |
+| `events.jsonl` is `>= 100 MiB` and startup or resume spends tens of seconds or minutes parsing before becoming interactive | Oversized session event log; once stopped/idle and operator-authorized, offer offline chunking via `agent-logger`'s `session-sync chunk-events` (dry-run, then `--apply` with default verified ZIP backups; improves startup/resume latency and memory, not total disk usage today — see `agent-logger:session-sync-setup`) |
 | The process is busy extracting or replacing an update package | Update work is extending startup; distinguish delay from deadlock |
 | Pane is gone but the mux server or wrapper remains | Pane/process lifecycle problem, not a loading barrier |
 

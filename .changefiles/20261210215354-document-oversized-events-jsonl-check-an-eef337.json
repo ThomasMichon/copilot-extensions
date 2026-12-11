@@ -1,0 +1,9 @@
+{
+  "comment": "Document oversized events.jsonl check and session-sync chunk-events remediation in agent-bridge-troubleshooting",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
