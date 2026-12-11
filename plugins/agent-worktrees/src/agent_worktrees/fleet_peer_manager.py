@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,7 +25,8 @@ from .fleet_peer_transport import (
 DEFAULT_INITIAL_BACKOFF_S = 1.0
 DEFAULT_MAX_BACKOFF_S = 30.0
 DEFAULT_CUTOVER_DELAY_S = 0.25
-MAX_TX_FRAMES = MAX_ROWS_PER_PEER + 32
+# Full-roster replacement can emit MAX_ROWS_PER_PEER deletes + MAX_ROWS_PER_PEER upserts + order/header/tail.
+MAX_TX_FRAMES = (2 * MAX_ROWS_PER_PEER) + 32
 
 
 @dataclass
@@ -39,6 +40,17 @@ class _PeerState:
     resyncs: int = 0
     last_error: str | None = None
     last_commit_at: float | None = None
+
+
+def _availability_status(value: object) -> tuple[str | None, str | None]:
+    """Extract ``(status, reason)`` from an availability frame or header field."""
+    if isinstance(value, Mapping):
+        raw_status = value.get("status")
+        raw_reason = value.get("reason")
+        status = raw_status if isinstance(raw_status, str) else None
+        reason = raw_reason if isinstance(raw_reason, str) else None
+        return status, reason
+    return None, None
 
 
 class PeerSubscriptionManager:
@@ -63,12 +75,13 @@ class PeerSubscriptionManager:
         self._started = False
         self._peers: dict[tuple[str, str], _PeerState] = {}
 
-    def start(self, peers: Iterable[PeerSpec] = ()) -> None:
-        """Start supervising the supplied peers."""
+    def start(self, peers: Iterable[PeerSpec] | None = None) -> None:
+        """Start supervising ``peers`` (or previously reconciled peers when ``None``)."""
         with self._lock:
             self._global_stop.clear()
             self._started = True
-        self.reconcile_peers(peers)
+            target_peers = [st.spec for st in self._peers.values()] if peers is None else list(peers)
+        self.reconcile_peers(target_peers)
 
     def reconcile_peers(
         self,
@@ -76,7 +89,7 @@ class PeerSubscriptionManager:
         *,
         prune_removed: bool = False,
     ) -> None:
-        """Add, update, or stop peer subscriber threads to match ``peers``."""
+        """Add, update, restart inactive, or stop peer subscriber threads to match ``peers``."""
         desired: dict[tuple[str, str], PeerSpec] = {}
         for spec in peers:
             key = (spec.origin_env_id, spec.project)
@@ -84,15 +97,24 @@ class PeerSubscriptionManager:
                 raise FleetMirrorError("peer subscription count exceeds MAX_PEERS", code="capacity-exceeded")
             desired[key] = spec
 
-        to_stop: list[tuple[tuple[str, str], _PeerState]] = []
+        to_stop: list[tuple[tuple[str, str], _PeerState, bool]] = []
         to_start: list[tuple[tuple[str, str], _PeerState]] = []
         with self._lock:
             running = self._started and not self._global_stop.is_set()
             for key in list(self._peers):
                 current = self._peers[key]
                 target = desired.get(key)
-                if target is None or target != current.spec:
-                    to_stop.append((key, self._peers.pop(key)))
+                inactive = (
+                    running
+                    and (
+                        current.thread is None
+                        or not current.thread.is_alive()
+                        or current.stop_event.is_set()
+                    )
+                )
+                if target is None or target != current.spec or inactive:
+                    replaced = target is not None
+                    to_stop.append((key, self._peers.pop(key), replaced))
                     current.stop_event.set()
             for key, spec in desired.items():
                 if key not in self._peers:
@@ -101,31 +123,56 @@ class PeerSubscriptionManager:
                     if running:
                         to_start.append((key, st))
 
-        for (origin_env_id, project), st in to_stop:
+        # Join stopped workers BEFORE launching replacements or updating teardown state so an
+        # exiting worker can never race and overwrite a replacement's or teardown's state.
+        for (origin_env_id, project), st, replaced in to_stop:
             if st.thread is not None:
                 st.thread.join(timeout=3.0)
-            if prune_removed and (origin_env_id, project) not in desired:
-                try:
-                    self._store.remove_peer(origin_env_id, project)
-                except MirrorOwnershipSuperseded:
-                    pass
+            if not replaced:
+                if prune_removed:
+                    try:
+                        self._store.remove_peer(origin_env_id, project)
+                    except MirrorOwnershipSuperseded:
+                        pass
+                else:
+                    try:
+                        self._store.set_connection_state(
+                            origin_env_id,
+                            project,
+                            "disconnected",
+                            error="peer subscription removed",
+                        )
+                    except (MirrorOwnershipSuperseded, FleetMirrorError):
+                        pass
 
         for _key, st in to_start:
             self._launch_worker(st)
 
     def stop(self, *, timeout: float = 5.0) -> None:
-        """Stop all peer subscriber threads cleanly."""
+        """Stop all peer subscriber threads cleanly and mark retained peers disconnected."""
         with self._lock:
             self._global_stop.set()
             self._started = False
-            states = list(self._peers.values())
-            for st in states:
+            items = list(self._peers.items())
+            for _key, st in items:
                 st.stop_event.set()
         deadline = time.monotonic() + max(0.1, float(timeout))
-        for st in states:
+        for (origin_env_id, project), st in items:
             if st.thread is not None:
                 remaining = max(0.0, deadline - time.monotonic())
                 st.thread.join(timeout=remaining)
+            with self._lock:
+                st.state = "stopped"
+            try:
+                if self._store.cursor(origin_env_id, project) is not None:
+                    self._store.set_connection_state(
+                        origin_env_id,
+                        project,
+                        "disconnected",
+                        error="peer subscription manager stopped",
+                    )
+            except (MirrorOwnershipSuperseded, FleetMirrorError):
+                pass
 
     def status(self) -> list[dict[str, Any]]:
         """Return bounded diagnostics for every supervised peer."""
@@ -194,21 +241,46 @@ class PeerSubscriptionManager:
         except FleetMirrorError:
             return True
 
+    def _apply_availability(self, st: _PeerState, availability: object) -> bool:
+        """Propagate remote availability degradation/recovery into mirror and diagnostics."""
+        avail_status, avail_reason = _availability_status(availability)
+        if avail_status is None:
+            return True
+        if avail_status in {"stale", "degraded", "unavailable"}:
+            reason = avail_reason or f"peer availability {avail_status}"
+            with self._lock:
+                st.state = "stale"
+                st.last_error = reason
+            return self._safe_set_state(st, "stale", error=reason)
+        if avail_status in {"current", "live", "ok", "ready"}:
+            with self._lock:
+                st.state = "live"
+                st.last_error = None
+            return self._safe_set_state(st, "live", error=None)
+        return True
+
     def _run_peer(self, st: _PeerState) -> None:
         backoff = self._initial_backoff_s
         first_attempt = True
+        force_snapshot = False
+        consecutive_soft_retries = 0
         while not self._is_stopped(st):
             if not first_attempt:
                 with self._lock:
                     st.reconnects += 1
             first_attempt = False
-            cursor = self._store.cursor(st.spec.origin_env_id, st.spec.project)
-            if cursor is not None and cursor["origin_generation"]:
-                after_gen: str | None = str(cursor["origin_generation"])
-                after_rev: int | None = int(cursor["origin_revision"])
+
+            if force_snapshot:
+                after_gen: str | None = None
+                after_rev: int | None = None
             else:
-                after_gen = None
-                after_rev = None
+                cursor = self._store.cursor(st.spec.origin_env_id, st.spec.project)
+                if cursor is not None and cursor["origin_generation"]:
+                    after_gen = str(cursor["origin_generation"])
+                    after_rev = int(cursor["origin_revision"])
+                else:
+                    after_gen = None
+                    after_rev = None
 
             with self._lock:
                 st.state = "connecting"
@@ -230,7 +302,12 @@ class PeerSubscriptionManager:
                     if self._is_stopped(st):
                         return
                     kind = frame.get("type")
-                    if kind in {"heartbeat", "availability", "pending"}:
+                    if kind in {"heartbeat", "pending"}:
+                        continue
+                    if kind == "availability":
+                        avail_obj = frame.get("availability") if "availability" in frame else frame
+                        if not self._apply_availability(st, avail_obj):
+                            return
                         continue
                     if kind == "going-away":
                         cutover_reconnect = True
@@ -256,20 +333,27 @@ class PeerSubscriptionManager:
                     if len(tx_frames) > MAX_TX_FRAMES:
                         raise PeerTransportError("feed transaction exceeded frame bound")
                     if kind == expected_end:
+                        tx_head = tx_frames[0]
                         self._store.apply_feed_transaction(
                             st.spec.origin_env_id,
                             st.spec.project,
                             tx_frames,
                         )
+                        if tx_head.get("type") == "begin":
+                            force_snapshot = False
                         tx_frames = None
                         expected_end = None
                         committed_any = True
+                        consecutive_soft_retries = 0
                         backoff = self._initial_backoff_s
                         with self._lock:
                             st.state = "live"
                             st.transactions_applied += 1
                             st.last_error = None
                             st.last_commit_at = time.time()
+                        if "availability" in tx_head:
+                            if not self._apply_availability(st, tx_head.get("availability")):
+                                return
                 if tx_frames is not None and not self._is_stopped(st):
                     raise PeerTransportError("peer stream closed mid-transaction")
                 if not cutover_reconnect and not self._is_stopped(st):
@@ -281,6 +365,7 @@ class PeerSubscriptionManager:
                 return
             except MirrorResyncRequired as exc:
                 resync_reconnect = True
+                force_snapshot = True
                 failure_reason = str(exc)
                 with self._lock:
                     st.resyncs += 1
@@ -290,19 +375,25 @@ class PeerSubscriptionManager:
             if self._is_stopped(st):
                 return
 
-            conn_state = "stale" if (cutover_reconnect or resync_reconnect) else "disconnected"
+            soft_retry = cutover_reconnect or resync_reconnect
+            conn_state = "stale" if soft_retry else "disconnected"
             with self._lock:
                 st.state = conn_state
                 st.last_error = failure_reason
             if not self._safe_set_state(st, conn_state, error=failure_reason):
                 return
 
-            delay = (
-                self._cutover_delay_s
-                if (cutover_reconnect or resync_reconnect)
-                else (self._initial_backoff_s if committed_any else backoff)
-            )
-            if not (cutover_reconnect or resync_reconnect):
+            if soft_retry:
+                consecutive_soft_retries += 1
+                if consecutive_soft_retries == 1:
+                    delay = self._cutover_delay_s
+                else:
+                    delay = backoff
+                    backoff = min(self._max_backoff_s, backoff * 2.0)
+            else:
+                consecutive_soft_retries = 0
+                delay = self._initial_backoff_s if committed_any else backoff
                 backoff = min(self._max_backoff_s, backoff * 2.0)
+
             if self._wait_delay(st, delay):
                 return

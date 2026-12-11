@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from agent_procutil import no_window_kwargs
-from machine_transport import MachineEntry
+from machine_transport import MachineEntry, default_shell_for_env_name, wrap_remote_command
 
 from .fleet_mirror import (
     FleetMirrorError,
@@ -20,6 +20,7 @@ from .fleet_mirror import (
 )
 
 MAX_LINE_BYTES = 256 * 1024
+MAX_STDERR_BYTES = 4096
 MAX_SSH_ALIAS_BYTES = 128
 DEFAULT_SERVER_ALIVE_INTERVAL = 15
 DEFAULT_SERVER_ALIVE_COUNT_MAX = 3
@@ -46,6 +47,7 @@ class PeerSpec:
     project: str
     ssh_alias: str
     platform: str = "linux"
+    shell: str = ""
     remote_command: tuple[str, ...] = ()
     forward_port: int | None = None
 
@@ -53,6 +55,8 @@ class PeerSpec:
         validate_origin_env_id(self.origin_env_id)
         validate_project(self.project)
         validate_ssh_alias(self.ssh_alias)
+        if not isinstance(self.shell, str) or "\x00" in self.shell:
+            raise FleetMirrorError("invalid peer shell")
         if self.forward_port is not None and (
             type(self.forward_port) is not int or not 1 <= self.forward_port <= 65535
         ):
@@ -110,33 +114,45 @@ def peers_from_machines(
             if dedup in seen:
                 continue
             seen.add(dedup)
+            resolved_shell = default_shell_for_env_name(env_name, env.shell)
             result.append(
                 PeerSpec(
                     origin_env_id=origin_env_id,
                     project=clean_project,
                     ssh_alias=env.alias,
                     platform="windows" if env_name == "windows" else "linux",
+                    shell=resolved_shell,
                 )
             )
     return result
 
 
 def build_remote_follow_command(peer: PeerSpec) -> str:
-    """Build the remote current-roster follow CLI command run over SSH."""
+    """Build the remote current-roster follow CLI command run over SSH.
+
+    Omits ``--cache-only`` so the remote subscriber waits for a current resident
+    publication instead of emitting a stale advisory snapshot as live. Applies
+    ``machine_transport.wrap_remote_command`` for POSIX targets while leaving
+    Windows targets unwrapped.
+    """
     if peer.remote_command:
-        return " ".join(shlex.quote(part) for part in peer.remote_command)
-    parts = [
-        peer.project,
-        "list",
-        "--json",
-        "--current",
-        "--stream",
-        "--follow",
-        "--cache-only",
-        "--classify",
-        "--mux-details",
-    ]
-    return " ".join(shlex.quote(part) for part in parts)
+        raw = " ".join(shlex.quote(part) for part in peer.remote_command)
+    else:
+        parts = [
+            peer.project,
+            "list",
+            "--json",
+            "--current",
+            "--stream",
+            "--follow",
+            "--classify",
+            "--mux-details",
+        ]
+        raw = " ".join(shlex.quote(part) for part in parts)
+    if peer.platform == "windows":
+        return raw
+    shell = peer.shell or default_shell_for_env_name(peer.platform, "")
+    return wrap_remote_command(shell, raw)
 
 
 def build_ssh_follow_argv(
@@ -255,6 +271,24 @@ class SshFollowTransportAdapter:
             raise PeerTransportError(f"failed to spawn ssh for {peer.origin_env_id}: {exc}") from exc
 
         done = threading.Event()
+        stderr_buf = bytearray()
+        stderr_lock = threading.Lock()
+
+        def _drain_stderr() -> None:
+            err_stream = proc.stderr
+            if err_stream is None:
+                return
+            try:
+                while True:
+                    chunk = err_stream.read(1024)
+                    if not chunk:
+                        break
+                    with stderr_lock:
+                        if len(stderr_buf) < MAX_STDERR_BYTES:
+                            remaining = MAX_STDERR_BYTES - len(stderr_buf)
+                            stderr_buf.extend(chunk[:remaining])
+            except OSError:
+                return
 
         def _watch_stop() -> None:
             while not done.is_set():
@@ -262,11 +296,17 @@ class SshFollowTransportAdapter:
                     _terminate_process(proc)
                     return
 
+        stderr_thread = threading.Thread(
+            target=_drain_stderr,
+            name=f"fleet-ssh-stderr-{peer.origin_env_id}",
+            daemon=True,
+        )
         watcher = threading.Thread(
             target=_watch_stop,
             name=f"fleet-ssh-stop-{peer.origin_env_id}",
             daemon=True,
         )
+        stderr_thread.start()
         watcher.start()
         try:
             stdout = proc.stdout
@@ -287,12 +327,9 @@ class SshFollowTransportAdapter:
                 yield frame
             if not stop_event.is_set():
                 rc = proc.wait(timeout=2.0)
-                stderr_text = ""
-                if proc.stderr is not None:
-                    try:
-                        stderr_text = proc.stderr.read(512).decode("utf-8", errors="replace").strip()
-                    except OSError:
-                        stderr_text = ""
+                stderr_thread.join(timeout=1.0)
+                with stderr_lock:
+                    stderr_text = stderr_buf[:512].decode("utf-8", errors="replace").strip()
                 if rc != 0:
                     detail = f": {stderr_text}" if stderr_text else ""
                     raise PeerTransportError(f"ssh exited with status {rc}{detail}")
@@ -309,4 +346,5 @@ class SshFollowTransportAdapter:
                     proc.stderr.close()
                 except OSError:
                     pass
+            stderr_thread.join(timeout=1.0)
             watcher.join(timeout=1.0)
