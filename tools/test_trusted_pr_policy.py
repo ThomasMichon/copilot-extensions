@@ -121,6 +121,12 @@ def test_maintainer_approval_coalesces_signals_and_catches_up_on_a_schedule() ->
     )
     assert_coalesces_only_identical_signals(approval, schedule=True)
     triggers = approval["on"] if "on" in approval else approval[True]
+    assert triggers["workflow_run"] == {
+        "workflows": ["Pull request signal", "CI"], "types": ["completed"],
+    }
+    assert triggers["repository_dispatch"] == {
+        "types": ["maintainer-approval-review-submitted"],
+    }
     assert triggers["schedule"] == [{"cron": "*/5 * * * *"}]
     job_groups = [
         job["concurrency"]["group"] for job in approval["jobs"].values() if "concurrency" in job
