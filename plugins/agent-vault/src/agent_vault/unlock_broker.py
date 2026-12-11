@@ -268,6 +268,13 @@ def load_unlock_broker_config(*, strict: bool = False) -> UnlockBrokerConfig | N
 
 def read_broker_token(path: Path, *, env_key: str | None = None) -> str | None:
     """Read a bootstrap bearer token from a bounded ordinary local file."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = -1
     try:
         info = path.lstat()
         if (
@@ -278,9 +285,28 @@ def read_broker_token(path: Path, *, env_key: str | None = None) -> str | None:
         ):
             log.warning("Refusing unlock_broker token_file %s (not a bounded ordinary file)", path)
             return None
-        with path.open("rb") as stream:
+        fd = os.open(path, flags)
+        opened_info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened_info.st_mode)
+            or opened_info.st_size > MAX_TOKEN_FILE_BYTES
+            or (
+                info.st_ino
+                and opened_info.st_ino
+                and (info.st_dev, info.st_ino) != (opened_info.st_dev, opened_info.st_ino)
+            )
+        ):
+            log.warning("Refusing replaced or non-regular unlock_broker token_file %s", path)
+            return None
+        with os.fdopen(fd, "rb", closefd=True) as stream:
+            fd = -1
             raw = stream.read(MAX_TOKEN_FILE_BYTES + 1)
     except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return None
     if len(raw) > MAX_TOKEN_FILE_BYTES:
         return None
@@ -467,16 +493,18 @@ def _fetch_target(
     parsed = urllib.parse.urlsplit(request_url)
     hostname = parsed.hostname or ""
     path = parsed.path or "/"
+    default_port = 443 if parsed.scheme == "https" else 80
+    target_port = parsed.port or default_port
     conn: http.client.HTTPConnection
     if parsed.scheme == "https":
         conn = http.client.HTTPSConnection(
             hostname,
-            port=parsed.port,
+            port=target_port,
             timeout=remaining,
             context=ssl.create_default_context(),
         )
     elif parsed.scheme == "http":
-        conn = http.client.HTTPConnection(hostname, port=parsed.port, timeout=remaining)
+        conn = http.client.HTTPConnection(hostname, port=target_port, timeout=remaining)
     else:
         return None
 
@@ -491,11 +519,43 @@ def _fetch_target(
             sock_ref = active_sock[0]
         _close_connection_quietly(conn, sock_ref)
 
-    def _execute_http() -> None:
-        try:
-            conn.connect()
+    def _connect_bounded(connect_hosts: tuple[str, ...]) -> None:
+        last_err: OSError | None = None
+        raw_sock: socket.socket | None = None
+        for idx, addr in enumerate(connect_hosts):
+            rem = deadline - time.monotonic()
+            if timed_out.is_set() or rem <= 0:
+                raise TimeoutError("broker connect deadline exceeded")
+            slice_timeout = rem / max(1, len(connect_hosts) - idx)
+            try:
+                raw_sock = socket.create_connection((addr, target_port), timeout=slice_timeout)
+                break
+            except OSError as exc:
+                last_err = exc
+        if raw_sock is None:
+            raise last_err or OSError("unable to connect to broker")
+        with state_lock:
+            active_sock[0] = raw_sock
+        if timed_out.is_set() or time.monotonic() > deadline:
+            _close_socket_quietly(raw_sock)
+            raise TimeoutError("broker connect deadline exceeded")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            _close_socket_quietly(raw_sock)
+            raise TimeoutError("broker tls deadline exceeded")
+        raw_sock.settimeout(rem)
+        if parsed.scheme == "https":
+            ssl_ctx = ssl.create_default_context()
+            tls_sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=hostname)
             with state_lock:
-                active_sock[0] = conn.sock
+                active_sock[0] = tls_sock
+            conn.sock = tls_sock
+        else:
+            conn.sock = raw_sock
+
+    def _execute_http(connect_hosts: tuple[str, ...]) -> None:
+        try:
+            _connect_bounded(connect_hosts)
             if timed_out.is_set() or time.monotonic() > deadline:
                 return
             conn.request("GET", path, headers=headers)
@@ -533,15 +593,16 @@ def _fetch_target(
                 sock_ref = active_sock[0]
             _close_connection_quietly(conn, sock_ref)
 
-    # Numeric IP literals never block in DNS resolution; run directly with a
-    # socket-abort watchdog so loopback fallbacks work even if DNS workers are
-    # saturated and never incur thread-join overhead past the deadline.
-    if _is_ip_literal(hostname):
+    # Numeric IP literals and explicit loopback `localhost` bypass DNS and the
+    # remote worker semaphore so loopback fallbacks remain reachable even when
+    # remote DNS workers are saturated, and retain active_sock before TLS.
+    if _is_ip_literal(hostname) or hostname.lower() == "localhost":
+        connect_hosts = (hostname,) if _is_ip_literal(hostname) else ("127.0.0.1", "::1")
         watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), _abort)
         watchdog.daemon = True
         watchdog.start()
         try:
-            _execute_http()
+            _execute_http(connect_hosts)
         finally:
             watchdog.cancel()
         return None if timed_out.is_set() else result[0]
@@ -552,7 +613,7 @@ def _fetch_target(
 
     def _run_bounded_worker() -> None:
         try:
-            _execute_http()
+            _execute_http((hostname,))
         finally:
             _WORKER_SEMAPHORE.release()
 

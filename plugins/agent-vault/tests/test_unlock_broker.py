@@ -712,10 +712,11 @@ def test_repeated_dns_timeouts_bound_workers_and_reach_third_fallback(
     token_file = Path(__file__).resolve()
     try:
         with _BrokerCaptureServer(HealthyFallback) as fallback:
+            fallback_port = fallback.base_url.rsplit(":", 1)[1]
             cfg = unlock_broker.validate_unlock_broker_config({
                 "url": "https://hang-1.example.test/vault-broker",
                 "token_file": str(token_file),
-                "local_fallback_url": fallback.base_url,
+                "local_fallback_url": f"http://localhost:{fallback_port}",
                 "timeout_seconds": 0.5,
             })
             for _ in range(5):
@@ -723,3 +724,59 @@ def test_repeated_dns_timeouts_bound_workers_and_reach_third_fallback(
             assert started_dns <= 2
     finally:
         release_dns.set()
+
+
+def test_stalled_tls_handshake_aborts_within_deadline() -> None:
+    # TCP listener that accepts immediately and never speaks TLS.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(2)
+    port = sock.getsockname()[1]
+    stop = threading.Event()
+
+    def _serve_stalled_tls() -> None:
+        try:
+            sock.settimeout(2.0)
+            conn, _ = sock.accept()
+            with conn:
+                stop.wait(timeout=3.0)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=_serve_stalled_tls, daemon=True)
+    thread.start()
+    try:
+        cfg = unlock_broker.validate_unlock_broker_config({
+            "url": f"https://127.0.0.1:{port}",
+            "timeout_seconds": 0.5,
+        })
+        start = time.monotonic()
+        assert unlock_broker.fetch_broker_password(cfg) is None
+        assert time.monotonic() - start < 1.2
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_read_broker_token_refuses_replacement_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    token_file = tmp_path / "broker.env"
+    token_file.write_text("TOKEN=original\n", encoding="utf-8")
+    replacement = tmp_path / "other.env"
+    replacement.write_text("TOKEN=swapped\n", encoding="utf-8")
+
+    real_open = os.open
+
+    def _racy_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if Path(str(path)) == token_file:
+            # Simulate atomic replacement between lstat() and open().
+            return real_open(replacement, flags, *args, **kwargs)  # type: ignore[arg-type]
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", _racy_open)
+    assert unlock_broker.read_broker_token(token_file, env_key="TOKEN") is None
