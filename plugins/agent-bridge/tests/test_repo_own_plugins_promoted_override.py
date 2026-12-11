@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,11 @@ from plugin_resolve.promoted_override import (
     LOCAL_MANIFEST_VERSION,
     OVERRIDE_ENV,
 )
+
+
+def _test_env(footprint: Path, **extra: str) -> dict[str, str]:
+    """Merge inherited PATH/environment before applying promoted-footprint test overrides."""
+    return {**os.environ, OVERRIDE_ENV: str(footprint), **extra}
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -508,7 +514,7 @@ def test_prepare_local_plugins_selects_promoted_gen2_before_old_source_or_cache(
         venue_plugins.prepare_local_plugins(
             target,
             str(stale_checkout),
-            {OVERRIDE_ENV: str(footprint)},
+            _test_env(footprint),
             prepared_context=prepared_ctx,
         )
     )
@@ -549,11 +555,11 @@ def test_prepare_local_plugins_selects_promoted_gen2_before_old_source_or_cache(
         venue_plugins.prepare_local_plugins(
             target,
             str(remote_checkout),
-            {
-                OVERRIDE_ENV: str(footprint),
-                "COPILOT_HOME": str(custom_home),
-                "COPILOT_CACHE_HOME": str(custom_cache),
-            },
+            _test_env(
+                footprint,
+                COPILOT_HOME=str(custom_home),
+                COPILOT_CACHE_HOME=str(custom_cache),
+            ),
             prepared_context=remote_ctx,
         )
     )
@@ -567,11 +573,11 @@ def test_prepare_local_plugins_selects_promoted_gen2_before_old_source_or_cache(
             venue_plugins.prepare_local_plugins(
                 target,
                 str(remote_checkout),
-                {
-                    OVERRIDE_ENV: str(footprint),
-                    "COPILOT_HOME": str(custom_home),
-                    "COPILOT_CACHE_HOME": str(custom_cache),
-                },
+                _test_env(
+                    footprint,
+                    COPILOT_HOME=str(custom_home),
+                    COPILOT_CACHE_HOME=str(custom_cache),
+                ),
                 prepared_context={},
             )
         )
@@ -601,7 +607,7 @@ def test_prepare_local_plugins_selects_promoted_gen2_before_old_source_or_cache(
         venue_plugins.prepare_local_plugins(
             target,
             str(external_checkout),
-            {OVERRIDE_ENV: str(footprint)},
+            _test_env(footprint),
             prepared_context=ext_ctx,
         )
     )
@@ -672,7 +678,7 @@ def test_real_local_plugin_request_related_planning_external_preservation_and_in
         venue_plugins.prepare_local_plugins(
             target,
             str(exec_checkout),
-            {OVERRIDE_ENV: str(footprint)},
+            _test_env(footprint),
             prepared_context=ctx,
         )
     )
@@ -703,7 +709,7 @@ def test_real_local_plugin_request_related_planning_external_preservation_and_in
         venue_plugins.prepare_local_plugins(
             target,
             str(exec_checkout_ext),
-            {OVERRIDE_ENV: str(footprint)},
+            _test_env(footprint),
             prepared_context=ext_ctx,
         )
     )
@@ -733,7 +739,7 @@ def test_real_local_plugin_request_related_planning_external_preservation_and_in
     with pytest.raises(ValueError, match="origin changed during preparation: copilot-extensions"):
         pr_prep.prepare(
             {"repo": str(interleaved_checkout), "plugins": [], "marketplaces": {}, "local_mode": "reference"},
-            environment={OVERRIDE_ENV: str(footprint)},
+            environment=_test_env(footprint),
         )
 
 
@@ -849,7 +855,7 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         venue_plugins.prepare_local_plugins(
             target,
             str(remote_target_only),
-            {OVERRIDE_ENV: str(footprint)},
+            _test_env(footprint),
             prepared_context=ctx_remote_only,
         )
     )
@@ -875,7 +881,7 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         venue_plugins.prepare_local_plugins(
             target,
             str(remote_target_mixed),
-            {OVERRIDE_ENV: str(footprint)},
+            _test_env(footprint),
             prepared_context=ctx_mixed,
         )
     )
@@ -902,7 +908,7 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
     )
     pr_prep.prepare(
         {"repo": str(unstamped), "plugins": [], "marketplaces": {}, "local_mode": "reference"},
-        environment={OVERRIDE_ENV: str(footprint)},
+        environment=_test_env(footprint),
     )
     assert _resolve_on_disk(unstamped, "efforts") == (gen2_market / "plugins" / "efforts").resolve()
     unstamped_receipt = pr_reg.strict_json(
@@ -926,7 +932,7 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
     )
     pr_prep.prepare(
         {"repo": str(unowned_gen1), "plugins": [], "marketplaces": {}, "local_mode": "reference"},
-        environment={OVERRIDE_ENV: str(footprint)},
+        environment=_test_env(footprint),
     )
     assert _resolve_on_disk(unowned_gen1, "efforts") == (gen2_market / "plugins" / "efforts").resolve()
     gen1_receipt = pr_reg.strict_json(
@@ -948,7 +954,7 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         allow_external=True,
         local_mode="reference",
         target_checkout=plan_target,
-        environment={OVERRIDE_ENV: str(plan_fp)},
+        environment=_test_env(plan_fp),
     )
     optional_plan = pr_refl.build_plan(
         [{"source": "efforts@copilot-extensions", "enable": True, "allow_missing": True}],
@@ -956,18 +962,18 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         allow_external=True,
         local_mode="reference",
         target_checkout=plan_target,
-        environment={OVERRIDE_ENV: str(plan_fp)},
+        environment=_test_env(plan_fp),
     )
     # Advance active generation to gen-2 omitting `efforts`.
     _make_promoted_footprint(plan_fp, gen_id="gen-2", commit="2" * 40, plugins=("agent-worktrees",))
     with pytest.raises(ValueError, match="Required local plugin is absent: efforts@copilot-extensions"):
         pr_prep.prepare(
             {**required_plan, "repo": str(plan_target), "local_mode": "reference"},
-            environment={OVERRIDE_ENV: str(plan_fp)},
+            environment=_test_env(plan_fp),
         )
     omitted_result = pr_prep.prepare(
         {**optional_plan, "repo": str(plan_target), "local_mode": "reference"},
-        environment={OVERRIDE_ENV: str(plan_fp)},
+        environment=_test_env(plan_fp),
     )
     assert "efforts@copilot-extensions" not in omitted_result
 
@@ -1007,11 +1013,11 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
             venue_plugins.local_plugin_request(
                 target,
                 str(ext_target),
-                {OVERRIDE_ENV: str(broken_fp)},
+                _test_env(broken_fp),
             )
         )
         assert req is not None
-        prepared = pr_prep.prepare(req, environment={OVERRIDE_ENV: str(broken_fp)})
+        prepared = pr_prep.prepare(req, environment=_test_env(broken_fp))
         assert prepared["efforts@copilot-extensions"] == str(
             (external_mp / "plugins" / "efforts").resolve()
         )
@@ -1071,11 +1077,11 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         venue_plugins.local_plugin_request(
             target,
             str(ext_target),
-            {OVERRIDE_ENV: str(stale_fp)},
+            _test_env(stale_fp),
         )
     )
     assert req_stale is not None
-    prepared_stale = pr_prep.prepare(req_stale, environment={OVERRIDE_ENV: str(stale_fp)})
+    prepared_stale = pr_prep.prepare(req_stale, environment=_test_env(stale_fp))
     assert prepared_stale["efforts@copilot-extensions"] == str(
         (external_mp / "plugins" / "efforts").resolve()
     )
@@ -1103,11 +1109,11 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         allow_external=True,
         local_mode="reference",
         target_checkout=rep_checkout,
-        environment={OVERRIDE_ENV: str(repeat_fp)},
+        environment=_test_env(repeat_fp),
     )
     res_run1 = pr_prep.prepare(
         {**plan1, "repo": str(rep_checkout), "local_mode": "reference"},
-        environment={OVERRIDE_ENV: str(repeat_fp)},
+        environment=_test_env(repeat_fp),
     )
     assert "efforts@copilot-extensions" in res_run1
 
@@ -1118,11 +1124,11 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         allow_external=True,
         local_mode="reference",
         target_checkout=rep_checkout,
-        environment={OVERRIDE_ENV: str(repeat_fp)},
+        environment=_test_env(repeat_fp),
     )
     res_run2 = pr_prep.prepare(
         {**plan2, "repo": str(rep_checkout), "local_mode": "reference"},
-        environment={OVERRIDE_ENV: str(repeat_fp)},
+        environment=_test_env(repeat_fp),
     )
     assert "efforts@copilot-extensions" not in res_run2
     disk_mp_after = local_marketplace_path(
@@ -1161,11 +1167,11 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         allow_external=True,
         local_mode="reference",
         target_checkout=rb_checkout,
-        environment={OVERRIDE_ENV: str(rb_fp)},
+        environment=_test_env(rb_fp),
     )
     rb_res1 = pr_prep.prepare(
         {**rb_plan_gen2, "repo": str(rb_checkout), "local_mode": "reference"},
-        environment={OVERRIDE_ENV: str(rb_fp)},
+        environment=_test_env(rb_fp),
     )
     assert "efforts@copilot-extensions" in rb_res1
 
@@ -1177,11 +1183,11 @@ def test_round6_external_controller_retired_gen_disk_persistence_and_target_over
         allow_external=True,
         local_mode="reference",
         target_checkout=rb_checkout,
-        environment={OVERRIDE_ENV: str(rb_fp)},
+        environment=_test_env(rb_fp),
     )
     rb_res2 = pr_prep.prepare(
         {**rb_plan_gen1, "repo": str(rb_checkout), "local_mode": "reference"},
-        environment={OVERRIDE_ENV: str(rb_fp)},
+        environment=_test_env(rb_fp),
     )
     assert "efforts@copilot-extensions" not in rb_res2
     rb_disk_mp = local_marketplace_path(
