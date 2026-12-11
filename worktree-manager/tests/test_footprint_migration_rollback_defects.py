@@ -524,6 +524,23 @@ def test_e26_installed_gaps_ignores_stale_payload_dir_when_live_source_is_curren
 
     assert lifecycle.installed_gaps(home, ("agent-dispatch", "agent-vault", "agent-worktrees")) == {}
 
+    # Case D: provenance-backed snapshot confirmed by current-version takes precedence over a
+    # global launcher naming a different publisher whose resolver lacks maintenance admission.
+    confirmed_snap = home / ".agent-mcp" / "snapshots" / "0.8.0-dev1"
+    other_publisher = home / "other-publisher" / "agent-mcp"
+    write(confirmed_snap / "snapshot-provenance.json", "{}\n")
+    write(confirmed_snap / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(other_publisher / "plugin.json", '{"name":"agent-mcp"}\n')
+    write(other_publisher / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(home / ".agent-mcp" / "current-version", "0.8.0-dev1\n")
+    write(home / ".agent-mcp" / "payload-dir", f"{confirmed_snap}\n")
+    write(
+        home / ".local" / "bin" / "agent-mcp.ps1",
+        f"$env:AGENT_MCP_PAYLOAD_ROOT = '{other_publisher}'\n",
+    )
+    assert services.resolve_payload_root(home, "agent-mcp", "legacy") == confirmed_snap
+    assert lifecycle.installed_gaps(home, ("agent-mcp",)) == {}
+
     # If the actual live payload lacks the admission marker, installed_gaps still flags it!
     write(current_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
     gaps = lifecycle.installed_gaps(home, ("agent-dispatch", "agent-vault", "agent-worktrees"))
@@ -532,13 +549,23 @@ def test_e26_installed_gaps_ignores_stale_payload_dir_when_live_source_is_curren
 
     # Actual gate selection: when legacy bin/runtime-gate.* coexists with a stale payload-dir
     # containing snapshot-provenance.json, side_launcher selects <live_payload>/scripts/runtime-gate.*
-    # so the invoked gate uses the live payload (never the stale payload-dir snapshot).
+    # so the invoked gate uses the live payload (never the stale payload-dir snapshot), and
+    # installed_gaps checks only the selected payload gate's helper tree (not unused bin/ helpers).
     gate_name = "runtime-gate.ps1" if os.name == "nt" else "runtime-gate.sh"
     write(stale_dispatch / "snapshot-provenance.json", "{}\n")
     write(home / ".agent-dispatch" / "bin" / gate_name, "# legacy bin gate\n")
+    write(
+        home / ".agent-dispatch" / "bin" / "installation-context" / "_installation_context_maintenance.py",
+        unmarked,
+    )
+    write(
+        current_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py",
+        marked,
+    )
     live_gate = write(current_dispatch / "scripts" / gate_name, "# live payload gate\n")
     selected_gate, pin = services.side_launcher(home, "agent-dispatch", "legacy")
     assert selected_gate == live_gate and pin is True
+    assert lifecycle.installed_gaps(home, ("agent-dispatch",)) == {}
     env = services.side_environment(
         services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=pin,
     )

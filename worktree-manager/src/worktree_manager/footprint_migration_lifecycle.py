@@ -69,14 +69,18 @@ def installed_gaps(home: Path, apps: Iterable[str]) -> dict[str, list[str]]:
     ``current-version`` snapshot, ``installed-plugins``, or ``payload-dir``
     last); an app without such a gate is not gated.
     """
-    from .footprint_migration_services import resolve_payload_root
+    from .footprint_migration_services import resolve_payload_root, side_launcher
 
     result: dict[str, list[str]] = {}
     for app in apps:
-        roots = [home / f".{app}"]
         payload = resolve_payload_root(home, app, "legacy")
-        if payload is not None and payload not in roots:
-            roots.append(payload)
+        selected, _pin = side_launcher(home, app, "legacy")
+        if payload is not None and selected is not None and selected.parent == payload / "scripts":
+            roots = [payload]
+        else:
+            roots = [home / f".{app}"]
+            if payload is not None and payload not in roots:
+                roots.append(payload)
         files = [
             root / directory / name for root in roots for directory in _GATE_DIRECTORIES
             for name in _RESOLVERS if (root / directory / name).is_file()

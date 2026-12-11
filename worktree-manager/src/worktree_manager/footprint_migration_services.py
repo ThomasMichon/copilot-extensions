@@ -603,19 +603,23 @@ def _active_snapshot_dir(root: Path) -> Path | None:
 def resolve_payload_root(home: Path, app: str, side: str) -> Path | None:
     """Resolve the active payload root for ``app`` on ``side`` without letting stale ``payload-dir`` win.
 
-    Priority on the ``legacy`` side matches what the live launcher uses:
-    1. Explicit ``<PREFIX>_PAYLOAD_ROOT`` from the installed global launcher.
-    2. Active snapshot matching ``~/.<app>/current-version`` (``snapshots/<ver>``).
-    3. Installed plugin payload under ``~/.copilot/installed-plugins/``.
-    4. ``~/.<app>/payload-dir`` only as a last fallback when none of 1–3 exist.
+    Priority on the ``legacy`` side matches what the live runtime actually uses:
+    1. Provenance-backed snapshot confirmed by ``~/.<app>/current-version``
+       (``snapshots/<current-version>`` carrying ``snapshot-provenance.json``).
+    2. Explicit ``<PREFIX>_PAYLOAD_ROOT`` from the installed global launcher.
+    3. Active snapshot matching ``~/.<app>/current-version`` (``snapshots/<ver>``).
+    4. Installed plugin payload under ``~/.copilot/installed-plugins/``.
+    5. ``~/.<app>/payload-dir`` only as a last fallback when none of 1–4 exist.
     """
     root = install_root(home, app, side)
     prefix = app.upper().replace("-", "_")
+    active_snapshot = _active_snapshot_dir(root)
+    if active_snapshot is not None and (active_snapshot / "snapshot-provenance.json").is_file():
+        return active_snapshot
     if side == "legacy":
         from_launcher = _launcher_payload_root(home, app, prefix)
         if from_launcher is not None:
             return from_launcher
-    active_snapshot = _active_snapshot_dir(root)
     if active_snapshot is not None:
         return active_snapshot
     if side == "legacy":
