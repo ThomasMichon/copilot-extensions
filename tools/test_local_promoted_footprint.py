@@ -175,7 +175,7 @@ def _install_fake_pipeline(
                 _bind_canonical_identity(
                     app_dir, plugin=component, version="0.1.0", commit=commit, tree=source_tree,
                 )
-        comp_tree = hashlib.sha1(f"{commit}:{main_head}".encode("utf-8")).hexdigest()
+        comp_tree = source_tree
         return {
             "schema": "copilot-extensions.install-source",
             "version": 1,
