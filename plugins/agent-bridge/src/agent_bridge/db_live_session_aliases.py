@@ -255,12 +255,7 @@ def register_live_session_atomic(
     canonical_cwd: str | None = None
     if pre_is_local:
         eff_raw_cwd = cwd if cwd is not None else (prior_row["cwd"] if prior_row is not None else None)
-        prior_canon = prior_row["canonical_cwd"] if prior_row is not None else None
-        prior_raw_cwd = prior_row["cwd"] if prior_row is not None else None
-        if prior_canon and eff_raw_cwd is not None and eff_raw_cwd == prior_raw_cwd:
-            canonical_cwd = str(prior_canon)
-            resolved_for_cwd = str(eff_raw_cwd)
-        elif eff_raw_cwd:
+        if eff_raw_cwd:
             canonical_cwd = _resolve_canon_outside_lock(str(eff_raw_cwd))
             resolved_for_cwd = str(eff_raw_cwd)
     descendant_managed_overlaps = (
@@ -307,15 +302,14 @@ def register_live_session_atomic(
                 eff_cwd_str = str(eff_cwd_in_tx) if eff_cwd_in_tx is not None else None
                 persisted_canon: str | None = None
                 if is_local_eff and eff_cwd_str:
-                    if existing is not None and existing["canonical_cwd"] and eff_cwd_str == existing["cwd"]:
-                        # Bind strictly to the current persisted cwd inside the tx.
-                        persisted_canon = str(existing["canonical_cwd"])
-                    elif resolved_for_cwd == eff_cwd_str:
+                    if resolved_for_cwd == eff_cwd_str:
                         persisted_canon = canonical_cwd
                     elif _attempt < 2:
                         # Concurrent update changed cwd or locality between pre-read and lock; retry outside lock.
                         conn.rollback()
                         retry_cwd = eff_cwd_str
+                    elif existing is not None and existing["canonical_cwd"] and eff_cwd_str == existing["cwd"]:
+                        persisted_canon = str(existing["canonical_cwd"])
                     else:
                         persisted_canon = lexical_path_key(eff_cwd_str)
                 if retry_cwd is None and is_local_eff and persisted_canon and overlaps_for_canon != persisted_canon and _attempt < 2:

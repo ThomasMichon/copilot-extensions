@@ -325,6 +325,7 @@ def restore_placement_ownership_for_resume(
     row = manager.db.get_session(session.session_id)
     placement_dir: str | None = None
     allow_additional = False
+    has_anchor_dir = False
     if row and row.get("config_json"):
         try:
             cfg_obj = _json.loads(row["config_json"])
@@ -333,9 +334,15 @@ def restore_placement_ownership_for_resume(
                 if isinstance(raw_dir, str) and raw_dir.strip():
                     placement_dir = raw_dir
                 allow_additional = bool(cfg_obj.get("allow_additional_anchor"))
+                has_anchor_dir = bool(cfg_obj.get("placement_anchor_dir"))
         except ValueError:
             pass
     worktree_id = getattr(target, "worktree_id", None)
+    from .singleton_anchor import repo_name_from_anchor_key
+
+    is_anchor_session = has_anchor_dir or (
+        isinstance(worktree_id, str) and repo_name_from_anchor_key(worktree_id) is not None
+    )
     if placement_dir is None:
         persisted_dir = row.get("target_dir") if row else None
         if (
@@ -426,7 +433,10 @@ def restore_placement_ownership_for_resume(
                 for mrow in conn.execute(
                     "SELECT id, target_dir, "
                     "CASE WHEN json_valid(config_json) = 1 "
-                    "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir "
+                    "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
+                    "CASE WHEN json_valid(config_json) = 1 "
+                    "AND json_extract(config_json, '$.allow_additional_anchor') = 1 "
+                    "THEN 1 ELSE 0 END AS is_additional "
                     "FROM sessions WHERE target_type = 'local' "
                     "AND status IN ('created', 'starting', 'running', 'idle') "
                     "AND (target_dir IS NOT NULL OR (json_valid(config_json) = 1 "
@@ -434,6 +444,8 @@ def restore_placement_ownership_for_resume(
                 ).fetchall():
                     msid = mrow["id"]
                     if msid in exclude:
+                        continue
+                    if is_anchor_session and mrow["is_additional"]:
                         continue
                     mrow_dirs = {
                         d for d in (lexical_path_key(mrow["target_dir"]), lexical_path_key(mrow["pdir"]))

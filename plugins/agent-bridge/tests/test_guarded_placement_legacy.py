@@ -628,12 +628,12 @@ def test_repeated_unchanged_heartbeats_reuse_canonical_cwd_without_fs_walks(
     ) == "live"
     assert len(calls) == 1
 
-    # 5 repeated heartbeats with the same cwd must reuse persisted canonical_cwd (0 extra walks).
-    for step in range(1, 6):
+    # Repeated heartbeats within the 60s TTL cache reuse canonical_cwd (0 extra walks).
+    for offset in (10.0, 20.0, 30.0, 40.0, 50.0):
         assert tmp_db.register_live_session(
             session_id="cli-hb-1", machine=pa.local_machine_key(), cwd=str(wt_dir),
             worktree_id="wt-hb-1", repo="example", branch="main", pid=9301, role="worker",
-            now=now + step * 30.0,
+            now=now + offset,
         ) == "live"
     assert len(calls) == 1
 

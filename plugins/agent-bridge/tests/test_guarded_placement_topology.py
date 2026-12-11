@@ -626,5 +626,96 @@ def test_repeated_heartbeats_above_nested_checkouts_cache_descendant_overlap_sca
     assert len(dir_key_calls) == 2
 
 
+def test_existing_cli_heartbeat_refreshes_canonical_cwd_after_ancestor_git_init(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """CLI registered in /project/src refreshes canonical_cwd after TTL + git init /project and sees /project lock."""
+    proj = tmp_path / "proj-hb-topo"
+    src = proj / "src"
+    src.mkdir(parents=True)
+    now = time.time()
+    host = local_machine_key()
+
+    # 1. CLI registers in /project/src and managed bridge occupies /project BEFORE git init /project.
+    assert tmp_db.register_live_session(
+        session_id="cli-hb-topo", machine=host, cwd=str(src),
+        worktree_id=None, repo=None, branch=None, pid=9981, role="worker", now=now,
+    ) == "live"
+    tmp_db.create_session(
+        "mgr-root-topo", "mgr-root-topo", None, str(proj), "local", "idle", now + 1,
+        target_json=SpawnTarget(type="local", cwd=str(proj), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(proj)),
+    )
+
+    # 2. Initialize Git at /project -> /project/src now shares checkout root /project!
+    subprocess.run(["git", "init", str(proj)], check=True, capture_output=True)
+
+    # 3. After the 60s TTL expires, an unchanged-cwd heartbeat refreshes canonical_cwd to /project -> reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-hb-topo", machine=host, cwd=str(src),
+        worktree_id=None, repo=None, branch=None, pid=9981, role="worker", now=now + 65.0,
+    ) == "reserved"
+
+
+def test_primary_and_additional_anchor_can_each_resume_while_other_is_active(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Stopping primary A and resuming A while authorized additional B is active succeeds, and vice versa."""
+    from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+
+    anchor_dir = tmp_path / "anchor-sym-resume"
+    anchor_dir.mkdir()
+    anchor_norm = norm_path(str(anchor_dir))
+    assert anchor_norm is not None
+    now = time.time()
+    target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "anchor-primary", "anchor-primary", "example", str(anchor_dir), "local", "idle", now,
+        target_json=target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=False,
+    )
+    tmp_db.create_session(
+        "anchor-additional", "anchor-additional", "example", str(anchor_dir), "local", "idle", now + 1,
+        target_json=target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=True,
+    )
+    mgr = SessionManager(tmp_db)
+    sess_a = mgr.get_session("anchor-primary", exact=True)
+    sess_b = mgr.get_session("anchor-additional", exact=True)
+    assert sess_a is not None and sess_b is not None
+
+    # Order 1: stop primary A while additional B is active -> resuming A succeeds!
+    tmp_db.update_session_status("anchor-primary", "stopped", now + 2)
+    tmp_db.release_worktree_ownership(session_id="anchor-primary")
+    tmp_db.update_session_status("anchor-additional", "idle", now + 2)
+    restore_placement_ownership_for_resume(mgr, sess_a, now=now + 3)
+
+    # Order 2: stop additional B while primary A is active -> resuming B succeeds!
+    tmp_db.update_session_status("anchor-primary", "idle", now + 4)
+    tmp_db.update_session_status("anchor-additional", "stopped", now + 4)
+    restore_placement_ownership_for_resume(mgr, sess_b, now=now + 5)
+
+    # Unrelated active holder at the same directory still blocks resuming A!
+    tmp_db.update_session_status("anchor-primary", "stopped", now + 6)
+    tmp_db.release_worktree_ownership(session_id="anchor-primary")
+    tmp_db.execute_write(
+        "INSERT INTO sessions (id, name, target_dir, target_type, target_json, config_json, "
+        "status, created_at, updated_at) VALUES ('unrelated-holder', 'u', ?, 'local', ?, NULL, 'idle', ?, ?)",
+        (str(anchor_dir), SpawnTarget(type="local", cwd=str(anchor_dir), explicit_cwd=True).to_json(), now + 6, now + 6),
+    )
+    with pytest.raises(PlacementAdmissionError) as blocked:
+        restore_placement_ownership_for_resume(mgr, sess_a, now=now + 7)
+    assert blocked.value.code == "placement_assigned"
+    assert blocked.value.detail()["existing_session_id"] == "unrelated-holder"
+
+
+
 
 
