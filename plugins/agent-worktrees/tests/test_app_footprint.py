@@ -180,11 +180,9 @@ def test_e15_sqlite_file_uri_strips_windows_extended_length_prefix(tmp_path: Pat
     assert unc_uri == (
         "file:////server/share/apps/agent-worktrees/state/worktrees-current.sqlite3?mode=ro"
     )
-    # SQLite must accept the URI syntax without rejecting the authority (file itself need not exist).
-    try:
-        sqlite3.connect(unc_uri, uri=True, timeout=0.05).close()
-    except sqlite3.Error as exc:
-        assert "invalid uri authority" not in str(exc).lower(), str(exc)
+    # SQLite parses URI authority before checking access mode, avoiding any SMB/network open.
+    with pytest.raises(sqlite3.OperationalError, match="no such access mode"):
+        sqlite3.connect(app_footprint.sqlite_file_uri(unc, "mode=invalid"), uri=True)
 
     db = tmp_path / "worktrees-current.sqlite3"
     generation = "a" * 32
