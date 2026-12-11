@@ -142,12 +142,12 @@ def _github_status(repo: str, number: int) -> dict[str, Any]:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
+    if args.worktrees_command is not None:
+        return _cmd_native(args)
     try:
         from .master_cli import installation_state_root, status_from_args
         status = status_from_args(args, state_root=installation_state_root(_WATCH_INVOCATION))
         if status is None:
-            if args.worktrees_command is not None:
-                return _cmd_native(args)
             status = _github_status(args.repo, args.number)
     except (RuntimeError, ValueError, OSError) as exc:
         if args.json:
@@ -374,16 +374,30 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 
 
 def _cmd_wait(args: argparse.Namespace) -> int:
+    if args.worktrees_command is not None:
+        return _cmd_native(args)
+    from .master_cli import installation_state_root, resolve_client_for_args, status_from_args
+
     deadline = time.monotonic() + args.timeout
     status: dict[str, Any] | None = None
     timed_out = False
+    try:
+        master_client = resolve_client_for_args(
+            args, state_root=installation_state_root(_WATCH_INVOCATION),
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
+        else:
+            print(f"agent-pull-requests: {exc}", file=sys.stderr)
+        return 1
     while True:
         try:
-            from .master_cli import installation_state_root, status_from_args
-            status = status_from_args(args, state_root=installation_state_root(_WATCH_INVOCATION))
+            status = (
+                status_from_args(args, client=master_client)
+                if master_client is not None else None
+            )
             if status is None:
-                if args.worktrees_command is not None:
-                    return _cmd_native(args)
                 status = _github_status(args.repo, args.number)
         except (RuntimeError, ValueError, OSError) as exc:
             if args.json:
@@ -604,9 +618,7 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
-    fetch = wrap_daemon_fetch(
-        _watch_github_snapshot, explicit=getattr(args, "master_config", None), state_root=root,
-    )
+    fetch = wrap_daemon_fetch(_watch_github_snapshot, state_root=root)
     bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     if mode == "active":
@@ -919,7 +931,6 @@ def build_parser() -> argparse.ArgumentParser:
         "serve", help="run the resident PR-watch daemon in the foreground"
     )
     serve.add_argument("--poll-interval", type=float, default=30.0, help="seconds between polls per watched PR")
-    serve.add_argument("--master-config", default=None, help="master federation JSON path")
     serve.add_argument("--passive-instance", help=argparse.SUPPRESS)
     serve.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     serve.set_defaults(handler=_cmd_serve)

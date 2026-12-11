@@ -380,32 +380,18 @@ def test_real_shipped_repository_gateway_interoperability(
     )
     projection = RepositoryProjection(store, (identity,))
 
-    def _make_snap(num: int) -> PRSnapshot:
+    def _make_snap(num: int, *, reviews: list[dict[str, Any]] | None = None) -> PRSnapshot:
         return decode_snapshot(
             {
-                "schema": "agent-worktrees.pr-snapshot",
-                "version": 1,
-                "provider": "github",
-                "api_base": "https://api.github.com",
-                "repo": "owner/real",
-                "pr": num,
-                "pr_state": "open",
-                "merged": False,
-                "head_sha": "a" * 40,
-                "base_ref": "main",
-                "base_sha": "b" * 40,
-                "mergeable": True,
-                "checks_state": "success",
-                "checks_complete": True,
-                "title": f"Real gateway PR {num}",
-                "draft": False,
-                "author": "author-a",
-                "reviews": [],
-                "reviews_complete": True,
+                "schema": "agent-worktrees.pr-snapshot", "version": 1, "provider": "github",
+                "api_base": "https://api.github.com", "repo": "owner/real", "pr": num,
+                "pr_state": "open", "merged": False, "head_sha": "a" * 40, "base_ref": "main",
+                "base_sha": "b" * 40, "mergeable": True, "checks_state": "success",
+                "checks_complete": True, "title": f"Real gateway PR {num}", "draft": False,
+                "author": "author-a", "reviews": reviews or [], "reviews_complete": True,
                 "updated_at": "2026-12-11T08:05:00Z",
             },
-            "owner/real",
-            num,
+            "owner/real", num,
         )
 
     projection.apply(
@@ -531,6 +517,49 @@ def test_real_shipped_repository_gateway_interoperability(
         assert rc == 0
         na_p2 = json.loads(capsys.readouterr().out)
         assert len(na_p2["next_actions"]) == 1
+
+        # Prove real shipped WatchGateway review update fires review_changed via fingerprints.
+        fired: list[Any] = []
+        sig = threading.Event()
+        daemon = WatchDaemon(
+            fetch=federated_fetch(
+                client, lambda *_: (_ for _ in ()).throw(AssertionError("forge")),
+            ),
+            notify=lambda ev: (fired.append(ev), sig.set(), 0)[2],
+            poll_interval=0.05, idle_exit=0.5, persist=False,
+        )
+        try:
+            reg = daemon.compute(
+                "register",
+                {
+                    "repo": "owner/real", "number": 77, "subscriber_id": "sub-real-review",
+                    "until": ["review_changed"],
+                    "notify": {"kind": "command", "argv": [sys.executable, "-c", "pass"]},
+                },
+            )
+            assert reg.get("registered") is True
+            time.sleep(0.15)
+            assert not sig.is_set()
+            updated = _make_snap(
+                77,
+                reviews=[{
+                    "id": 50, "state": "APPROVED", "user": "reviewer-a",
+                    "commit_id": "a" * 40, "dismissed": False,
+                    "submitted_at": "2026-12-11T08:10:00Z",
+                }],
+            )
+            inv_ok = {
+                identity.key: {
+                    "outcome": "complete", "numbers": [77, 78], "pages": 1, "error": "",
+                },
+            }
+            projection.apply(
+                inv_ok, {(identity.key, "owner/real", 77): updated}, expires_at=now + 60,
+            )
+            assert sig.wait(timeout=3.0)
+            assert "review_changed" in fired[0].transitions
+        finally:
+            daemon.close()
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -726,6 +755,11 @@ def test_identity_mismatch_closed_unmerged_staleness_and_malformed_discovery() -
         assert exc.value.code == "master_target_ambiguous"
         server.extra_repos.clear()
 
+        # Provider mismatch must fail closed when GitHub provider is expected.
+        with pytest.raises(MasterUnavailableError) as exc:
+            client.fetch_pr("owner/sample", 42, expected_provider="gitea")
+        assert exc.value.code == "master_identity_mismatch"
+
         # Redirects and oversized responses still fail closed.
         server.redirect_next = True
         with pytest.raises(MasterUnavailableError) as exc:
@@ -849,14 +883,10 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
     try:
         inst_state = tmp_path / "inst-state"
         inst_state.mkdir(mode=0o700)
-        cfg_path = _write_config(
+        _write_config(
             inst_state / "master.json",
-            {
-                "schema": SCHEMA,
-                "version": 1,
-                "url": server.url,
-                "targets": {"owner/sample": "sample-repo"},
-            },
+            {"schema": SCHEMA, "version": 1, "url": server.url,
+             "targets": {"owner/sample": "sample-repo"}},
         )
         assert discover_master_config(state_root=inst_state) is not None
 
@@ -885,93 +915,78 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
         assert st["source"] == "master"
         assert st["state"] == "OPEN"
 
-        # `status` with --worktrees-command still uses installation federation for covered repo.
+        # `status` with --worktrees-command preserves native Worktrees route untouched.
+        native_calls: list[str] = []
         monkeypatch.setattr(
             cli_main,
             "_cmd_native",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected native call")),
+            lambda a: (native_calls.append(a.command), 0)[1],
         )
         rc = cli_main.main(
             ["status", "--repo", "owner/sample", "--number", "42",
              "--worktrees-command", sys.executable, "--json"]
         )
         assert rc == 0
-        st_wt = json.loads(capsys.readouterr().out)
-        assert st_wt["source"] == "master"
+        assert native_calls == ["status"]
 
-        # Governed `serve --master-config PATH` forwards master_config to watch_entry.ensure().
-        seen: list[tuple[Any, float, str | None]] = []
+        # `wait` reuses one MasterClient across multiple polls (only 1 capabilities fetch).
+        server.requests.clear()
 
-        def _fake_ensure(
-            inv: Any, *, poll_interval: float = 30.0, master_config: str | None = None,
-        ) -> bool:
-            seen.append((inv, poll_interval, master_config))
-            return True
+        def _flip_merged() -> None:
+            time.sleep(0.15)
+            server.pr_state = "closed"
+            server.merged = True
 
-        monkeypatch.setattr(watch_entry, "ensure", _fake_ensure)
-        rc = cli_main.main(["serve", "--poll-interval", "15", "--master-config", str(cfg_path)])
-        assert rc == 0
-        assert seen == [(fake_inv, 15.0, str(cfg_path))]
-
-        # `wait` with --worktrees-command uses master and returns 0 on MERGED.
-        server.pr_state = "closed"
-        server.merged = True
+        flipper = threading.Thread(target=_flip_merged, daemon=True)
+        flipper.start()
         rc = cli_main.main(
-            ["wait", "--repo", "owner/sample", "--number", "42", "--interval", "0.1",
-             "--timeout", "2", "--worktrees-command", sys.executable, "--json"]
+            ["wait", "--repo", "owner/sample", "--number", "42", "--interval", "0.05",
+             "--timeout", "3", "--json"]
         )
+        flipper.join(timeout=3)
         assert rc == 0
         wt = json.loads(capsys.readouterr().out)
         assert wt["state"] == "MERGED"
         assert wt["timedOut"] is False
+        cap_calls = [
+            p for m, p, _ in server.requests if m == "GET" and p.endswith("/capabilities")
+        ]
+        query_calls = [p for m, p, _ in server.requests if m == "POST" and p.endswith("/query")]
+        assert len(cap_calls) == 1 and len(query_calls) >= 2
     finally:
         server.close()
 
 
-def test_governed_restart_preserves_custom_master_config(
+def test_governed_ensure_refuses_incumbent_when_state_root_master_config_differs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Restart preserves an incumbent's custom masterConfig absent from env/state_root."""
+    """ensure() refuses an existing unfederated incumbent when state_root/master.json is added."""
     from contextlib import contextmanager
 
-    from zdd.cutover import CutoverResult
-
-    from agent_pull_requests.watch_journal import WatchJournal
-
-    custom_cfg = _write_config(
-        tmp_path / "custom-elsewhere.json",
+    inst_state = tmp_path / "inst-state"
+    run_root = tmp_path / "run-root"
+    plugin_root = tmp_path / "plugin-root"
+    for d in (inst_state, run_root, plugin_root):
+        d.mkdir(mode=0o700)
+    _write_config(
+        inst_state / "master.json",
         {"schema": SCHEMA, "version": 1, "url": "http://127.0.0.1:19999"},
     )
-    inst_state = tmp_path / "inst-state"
-    inst_state.mkdir(mode=0o700)
-    run_root = tmp_path / "run-root"
-    run_root.mkdir(mode=0o700)
-    plugin_root = tmp_path / "plugin-root"
-    plugin_root.mkdir(mode=0o700)
-    (plugin_root / "deploy-manifest.json").write_bytes(b'{"ok":true}')
 
     @contextmanager
     def _tx(**_kw: Any) -> Any:
         yield SimpleNamespace()
 
     inst = SimpleNamespace(
-        state_root=inst_state,
-        run_root=run_root,
-        plugin_root=plugin_root,
-        transaction=_tx,
+        state_root=inst_state, run_root=run_root, plugin_root=plugin_root, transaction=_tx,
     )
     fake_runtime = SimpleNamespace(runtime_version="1.0.0")
     inv = SimpleNamespace(
-        require_current=lambda: None,
-        fresh_installation=lambda: inst,
-        runtime=fake_runtime,
+        require_current=lambda: None, fresh_installation=lambda: inst, runtime=fake_runtime,
     )
     fake_owner = SimpleNamespace(
-        instance=SimpleNamespace(runtime=fake_runtime),
-        health=lambda **_kw: {"masterConfig": str(custom_cfg.resolve())},
+        instance=SimpleNamespace(runtime=fake_runtime), health=lambda **_kw: {},
     )
-    forwarded: list[str | None] = []
-
     monkeypatch.setattr(watch_entry, "preflight_watch_state", lambda *_a, **_kw: None)
     monkeypatch.setattr(watch_entry, "incumbent", lambda *_a, **_kw: fake_owner)
     monkeypatch.setattr(
@@ -982,19 +997,5 @@ def test_governed_restart_preserves_custom_master_config(
         "agent_pull_requests.watch_transition_fresh.has_pending_fresh_bootstrap",
         lambda *_a, **_kw: True,
     )
-    monkeypatch.setattr(
-        WatchJournal,
-        "begin",
-        staticmethod(lambda *_a, **_kw: SimpleNamespace(_document={"phase": "complete"})),
-    )
-
-    def _fake_run_target(
-        _journal: Any, _inv: Any, *, poll_interval: float, timeout: float,
-        master_config: str | None = None,
-    ) -> CutoverResult:
-        forwarded.append(master_config)
-        return CutoverResult(ok=True)
-
-    monkeypatch.setattr(watch_entry, "run_target", _fake_run_target)
-    assert watch_entry.ensure(inv, restart=True) is True  # type: ignore[arg-type]
-    assert forwarded == [str(custom_cfg.resolve())]
+    with pytest.raises(PermissionError, match="different master configuration"):
+        watch_entry.ensure(inv)  # type: ignore[arg-type]

@@ -11,6 +11,7 @@ silently bypassing it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -247,6 +248,29 @@ def _pr_url(identity: dict[str, Any], repo: str, number: int) -> str:
     return f"{endpoint}/{repo}/pull/{number}" if endpoint else f"{repo}#{number}"
 
 
+def _review_observation(facts: dict[str, Any]) -> dict[str, Any] | None:
+    """Carry authoritative review-change fingerprints without fabricating reviewDecision."""
+    if facts.get("reviews_complete") is not True:
+        return None
+    reviews = facts.get("reviews")
+    if not isinstance(reviews, list):
+        return None
+    canonical = json.dumps(reviews, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {"fingerprints": {"approvals": digest}}
+
+
+def _provider_matches(identity: dict[str, Any], expected_provider: str | None) -> bool:
+    if expected_provider is None:
+        return True
+    if str(identity.get("provider") or "").casefold() != expected_provider.casefold():
+        return False
+    if expected_provider.casefold() == "github":
+        host = (urlsplit(str(identity.get("endpoint") or "")).hostname or "").casefold()
+        return host in ("github.com", "api.github.com")
+    return True
+
+
 def _build_snapshot_and_status(
     *,
     repo: str,
@@ -254,6 +278,7 @@ def _build_snapshot_and_status(
     response: dict[str, Any],
     max_age_seconds: int,
     clock: Callable[[], float],
+    expected_provider: str | None = None,
 ) -> tuple[PRSnapshot, dict[str, Any]]:
     inventory = response.get("inventory")
     identity = response.get("identity")
@@ -268,6 +293,11 @@ def _build_snapshot_and_status(
     if not isinstance(actual_repo, str) or actual_repo.casefold() != repo.casefold():
         raise MasterUnavailableError(
             "master_identity_mismatch", f"expected {repo!r}, got {actual_repo!r}",
+        )
+    if not _provider_matches(identity, expected_provider):
+        raise MasterUnavailableError(
+            "master_identity_mismatch",
+            f"expected provider {expected_provider!r}, got {identity.get('provider')!r}",
         )
     if inventory.get("outcome") != "complete":
         raise MasterUnavailableError(
@@ -340,6 +370,7 @@ def _build_snapshot_and_status(
         checks_state=checks_state,
         updated_at=updated_at,
         provider=provider,
+        observation=_review_observation(facts),
         native_snapshot=native_payload,
     )
     status = {
@@ -370,6 +401,8 @@ class _TargetBinding:
     repository_key: str
     target: str
     repo: str
+    provider: str
+    endpoint: str
 
 
 def _validate_target_slug(target: str) -> str:
@@ -575,6 +608,8 @@ class MasterClient:
             repository_key=payload["repository_key"],
             target=slug,
             repo=identity["repo"],
+            provider=str(identity.get("provider") or ""),
+            endpoint=str(identity.get("endpoint") or ""),
         )
         return payload
 
@@ -668,7 +703,9 @@ class MasterClient:
     def audit(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._repository_operation(target, "audit", payload)
 
-    def fetch_pr(self, repo: str, number: int) -> tuple[PRSnapshot, dict[str, Any]]:
+    def fetch_pr(
+        self, repo: str, number: int, *, expected_provider: str | None = None,
+    ) -> tuple[PRSnapshot, dict[str, Any]]:
         target = self.resolve_target(repo)
         if target is None:
             raise MasterUnavailableError("master_target_unconfigured", repo)
@@ -677,6 +714,13 @@ class MasterClient:
             raise MasterUnavailableError(
                 "master_identity_mismatch", f"expected {repo!r}, target bound to {binding.repo!r}",
             )
+        if not _provider_matches(
+            {"provider": binding.provider, "endpoint": binding.endpoint}, expected_provider,
+        ):
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                f"expected provider {expected_provider!r}, target bound to {binding.provider!r}",
+            )
         response = self.query(target, {"number": number})
         return _build_snapshot_and_status(
             repo=repo,
@@ -684,22 +728,25 @@ class MasterClient:
             response=response,
             max_age_seconds=self.config.max_age_seconds,
             clock=self._clock,
+            expected_provider=expected_provider,
         )
 
 
 def federated_fetch(
     client: MasterClient,
     fallback_fetch: Callable[[str, int], PRSnapshot],
+    *,
+    expected_provider: str | None = "github",
 ) -> Callable[[str, int], PRSnapshot]:
     """Route covered repos exclusively through the upstream master; never silently fall back."""
     def _fetch(repo: str, number: int) -> PRSnapshot:
         if repo.casefold() in client.config.targets:
-            snapshot, _ = client.fetch_pr(repo, number)
+            snapshot, _ = client.fetch_pr(repo, number, expected_provider=expected_provider)
             return snapshot
         if client.config.auto_discover:
             target = client.resolve_target(repo)
             if target is not None:
-                snapshot, _ = client.fetch_pr(repo, number)
+                snapshot, _ = client.fetch_pr(repo, number, expected_provider=expected_provider)
                 return snapshot
         return fallback_fetch(repo, number)
 

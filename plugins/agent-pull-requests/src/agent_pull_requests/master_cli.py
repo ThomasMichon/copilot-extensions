@@ -26,20 +26,36 @@ def resolve_client(
     return None if config is None else MasterClient(config)
 
 
+def resolve_client_for_args(
+    args: argparse.Namespace, *, state_root: Path | None = None,
+) -> MasterClient | None:
+    from .watch_storage import state_dir
+
+    explicit = getattr(args, "master_config", None)
+    root = None if explicit is not None else (
+        state_root if state_root is not None else state_dir()
+    )
+    return resolve_client(explicit=explicit, state_root=root)
+
+
 def status_from_master(
     repo: str,
     number: int,
     *,
     explicit: str | Path | None = None,
     state_root: Path | None = None,
+    client: MasterClient | None = None,
+    expected_provider: str | None = "github",
 ) -> dict[str, Any] | None:
     """Return master-backed status if configured and covering repo; raise on master failure."""
-    client = resolve_client(explicit=explicit, state_root=state_root)
-    if client is None:
+    active = client if client is not None else resolve_client(
+        explicit=explicit, state_root=state_root,
+    )
+    if active is None:
         return None
-    if not client.covers(repo):
+    if not active.covers(repo):
         return None
-    _, status = client.fetch_pr(repo, number)
+    _, status = active.fetch_pr(repo, number, expected_provider=expected_provider)
     return status
 
 
@@ -53,16 +69,16 @@ def cast_path(value: Any) -> Path | None:
 
 
 def status_from_args(
-    args: argparse.Namespace, *, state_root: Path | None = None,
+    args: argparse.Namespace,
+    *,
+    state_root: Path | None = None,
+    client: MasterClient | None = None,
 ) -> dict[str, Any] | None:
-    from .watch_storage import state_dir
-
-    explicit = getattr(args, "master_config", None)
-    root = None if explicit is not None else (
-        state_root if state_root is not None else state_dir()
-    )
+    active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
+    if active is None:
+        return None
     return status_from_master(
-        args.repo, args.number, explicit=explicit, state_root=root,
+        args.repo, args.number, client=active, expected_provider="github",
     )
 
 
@@ -87,19 +103,14 @@ def serve_governed(
 ) -> int:
     from .watch_entry import ensure, serve_passive
 
-    explicit_master = getattr(args, "master_config", None)
     if getattr(args, "passive_instance", None):
-        fresh_fn = getattr(invocation, "fresh_installation", None)
-        state_root = None if fresh_fn is None else fresh_fn().state_root
-        effective = effective_master_config_path(explicit=explicit_master, state_root=state_root)
-        wrapped = wrap_daemon_fetch(fetch, explicit=explicit_master, state_root=state_root)
+        state_root = installation_state_root(invocation)
+        effective = effective_master_config_path(state_root=state_root)
+        wrapped = wrap_daemon_fetch(fetch, state_root=state_root)
         return serve_passive(
             invocation, args, fetch=wrapped, native_fetch=native_fetch, master_config=effective,
         )
-    if explicit_master is not None:
-        ensure(invocation, poll_interval=args.poll_interval, master_config=explicit_master)
-    else:
-        ensure(invocation, poll_interval=args.poll_interval)
+    ensure(invocation, poll_interval=args.poll_interval)
     return 0
 
 
