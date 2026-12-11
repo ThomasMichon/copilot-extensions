@@ -122,8 +122,10 @@ Not every worktree owns a head session. Separate **session binding** from
   paired knowledge companion or a cross-repo child checkout).
 - **Tracking `status: finalized` vs. closure `FINAL`:** a record with
   `status: finalized` still renders as `MERGED` (not `FINAL`) while effective
-  held claims or open follow-ups remain. Check `closure` and `cleanup_bucket`
-  instead of relying on `status: finalized` alone.
+  held claims or open follow-ups remain. Check `closure.closure.final` (fresh
+  proof), `closure.display.label` (durable closeout display, not removal
+  permission), and `cleanup_bucket` instead of relying on `status: finalized`
+  alone; keep fresh removal checks in the owning cleanup operation.
 
 ## Am I in a Worktree?
 

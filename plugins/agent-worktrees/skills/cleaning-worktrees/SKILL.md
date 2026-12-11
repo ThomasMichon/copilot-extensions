@@ -23,9 +23,12 @@ worktrees (those with a head session: `reciprocal_relation.binding.state` is
 (companions or child checkouts with no head session, controlled indirectly via
 `owner_ref` / `controllers`; see
 [Agent-bound vs. owned/driven worktrees](../../docs/worktree-lifecycle.md#agent-bound-vs-owneddriven-worktrees)).
-Check the closure descriptor (`FINAL` vs. `MERGED` / `cleanup_bucket`) rather
-than trusting tracking `status: finalized` alone, because lingering claims or
-open follow-ups keep a finalized record out of `FINAL`. Include known
+Check the closure descriptor (`closure.closure.final` for fresh proof,
+`closure.display.label` for durable closeout display, and `cleanup_bucket`)
+rather than trusting tracking `status: finalized` alone, because lingering
+claims or open follow-ups keep a finalized record out of `FINAL`. A cached
+`FINAL` display label never substitutes for the owning cleanup operation's
+fresh removal checks. Include known
 finalized-retained children rather than equating an empty active-obligation
 view with an empty disk footprint. Apply only supported, authorized cleanup and
 verify each outcome. Never force-release a claim, infer disposability from

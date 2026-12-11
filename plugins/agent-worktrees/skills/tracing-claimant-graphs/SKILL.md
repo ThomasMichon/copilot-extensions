@@ -49,8 +49,11 @@ Session binding and upstream ownership are separate facts (see
 - **Owned / driven (headless) worktree:** has no own head session (`unbound` or
   `terminal`). It exists only because another worktree or session created or
   drives it indirectly (such as a paired companion or cross-repo child
-  checkout). Trace its `owner_ref` upward to find the agent-bound owner
-  responsible for closing it out.
+  checkout). Because `claims show` omits controller records and a
+  controller-owned child can have an empty `owner_ref`, inspect both `owner_ref`
+  and active `controllers` / `controller_findings` from `list --json` (following
+  `controller_ref` or tracing `controller_session_id`), and leave unresolved
+  responsibility unknown rather than assuming a root.
 
 ## The two hops
 

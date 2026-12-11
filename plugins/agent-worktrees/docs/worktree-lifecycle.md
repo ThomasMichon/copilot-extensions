@@ -45,28 +45,37 @@ it). Keep them separate during inventory, tracing, finalization, and cleanup:
   in `list --json` (`bound-here` or `handed-off` means the worktree has a head
   session; `unbound` or `terminal` means it does not).
 - **Tracing upstream and outbound claims:** run
-  `claims show --worktree-id <id> --json` to read both `owner_ref` (who owns
-  this worktree upstream) and `outbound` (which resources this worktree holds
-  as `active` or `at-rest` claims). Use `claimant-liveness "<owner_ref>" --json`
-  to check whether the upstream owner is still alive, and
-  `claims transitive --worktree-id <id> --json` to walk nested child worktrees.
-  Close out owned children and paired companions bottom-up before finalizing an
-  agent-bound parent.
+  `claims show --worktree-id <id> --json` to read `owner_ref` (recorded creator)
+  and `outbound` (resources this worktree holds as `active` or `at-rest`
+  claims). Because `claims show` omits controller records and a
+  controller-owned child can have an empty `owner_ref`, also inspect active
+  `controllers` and `controller_findings` in `list --json`, following
+  `controller_ref` or tracing `controller_session_id` (and leaving unresolved
+  responsibility unknown rather than assuming a root). Use
+  `claimant-liveness "<owner_ref>" --json` to check whether the upstream owner
+  is still alive, and `claims transitive --worktree-id <id> --json` to walk
+  nested child worktrees. Close out owned children and paired companions
+  bottom-up before finalizing an agent-bound parent.
 
 ### Tracking `status: finalized` vs. closure label `FINAL`
 
-Do not treat tracking `status: finalized` as proof that a worktree is `FINAL`:
+Keep tracking state, durable display state, and fresh removal proof separate:
 
 - **`status: finalized`** records only that `finalize` completed at least once.
-- **Closure `FINAL`** (`closure.final: true`, or `closure.display.label == "FINAL"`
-  on cached views) requires confirmed default-branch containment, zero effective
-  held claims, and zero open follow-ups.
+- **`closure.display.label == "FINAL"`** is a durable lifecycle display
+  projection that can survive fetch-free cached polling and settled `at-rest`
+  session claims; it shows completed closeout, not permission to delete storage.
+- **Fresh `closure.closure.final: true`** requires confirmed default-branch
+  containment, zero effective held claims, zero open follow-ups, and a
+  cleanable disposition. Removal always relies on the owning cleanup
+  operation's fresh revalidation checks, never a cached display label.
 
 A worktree whose tracking record says `status: finalized` still renders as
 `MERGED` (not `FINAL`) when lingering self-session claims, unreleased outbound
-claims, or open follow-ups remain. Inventory, closeout, and cleanup workflows
-must inspect the closure descriptor (`closure.label`, `closure.display.label`,
-and `cleanup_bucket`) rather than trusting `status: finalized` alone.
+claims, or open follow-ups remain. Inventory and closeout workflows must check
+the closure descriptor (`closure.closure.final`, `closure.label`,
+`closure.display.label`, and `cleanup_bucket`) rather than trusting
+`status: finalized` alone.
 
 **Committed ≠ merged ≠ deployed.** A commit lives only on the worktree branch;
 **merged** (via the default-branch landing) makes the change shared and *primes*
