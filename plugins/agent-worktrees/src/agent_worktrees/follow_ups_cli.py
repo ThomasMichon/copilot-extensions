@@ -92,16 +92,23 @@ def _follow_up_to_json(fu: tracking_claims.FollowUpRecord) -> dict[str, Any]:
 
 
 def _last_session_timestamp(rec: tracking.WorktreeRecord) -> str | None:
-    """Return the newest non-empty session or resume timestamp on ``rec``."""
+    """Return the newest non-empty session, activation, or resume timestamp on ``rec``."""
     stamps: list[str] = []
     for entry in rec.sessions or ():
         if entry.ended_at:
             stamps.append(entry.ended_at)
         if entry.started_at:
             stamps.append(entry.started_at)
-    if stamps:
-        return max(stamps)
-    return rec.last_resumed_at or rec.started_at or None
+        for activation in entry.activations or ():
+            if activation.ended_at:
+                stamps.append(activation.ended_at)
+            if activation.started_at:
+                stamps.append(activation.started_at)
+    if rec.last_resumed_at:
+        stamps.append(rec.last_resumed_at)
+    if rec.started_at:
+        stamps.append(rec.started_at)
+    return max(stamps) if stamps else None
 
 
 def _legacy_follow_up_provenance(

@@ -50,6 +50,8 @@ def test_legacy_follow_up_json_includes_provenance_and_commands(
     rec_path = _seed_record(tmp_path, monkeypatch)
     rec = tracking.load_record(rec_path)
     rec.follow_up = True
+    rec.started_at = "2026-09-09T09:00:00"
+    rec.last_resumed_at = "2026-09-10T11:00:00"
     rec.status_note_at = "2026-09-10T12:00:00"
     rec.activity = "Waiting on review feedback"
     rec.activity_at = "2026-09-10T12:05:00"
@@ -141,3 +143,45 @@ def test_legacy_provenance_omitted_when_no_legacy_flag_or_when_itemized_entries_
     assert follow_ups_cli.cmd_follow_ups(_show_args(json_out=True)) == 0
     itemized = json.loads(capfd.readouterr().out)
     assert "legacy_provenance" not in itemized
+
+
+def test_legacy_provenance_uses_newest_activation_or_resume_timestamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees.tracking_session_activations import SessionActivation
+
+    rec_path = _seed_record(tmp_path, monkeypatch)
+    rec = tracking.load_record(rec_path)
+    rec.follow_up = True
+    rec.started_at = "2026-09-01T08:00:00"
+    rec.last_resumed_at = "2026-09-12T10:00:00"
+    rec.sessions = [
+        tracking.SessionEntry(
+            session_id="sess-resumed",
+            started_at="2026-09-01T08:00:00",
+            activations=[
+                SessionActivation(
+                    ordinal=1,
+                    started_at="2026-09-01T08:00:00",
+                    start_recorded_at="2026-09-01T08:00:00",
+                    ended_at="2026-09-01T09:00:00",
+                ),
+                SessionActivation(
+                    ordinal=2,
+                    started_at="2026-09-14T16:30:00",
+                    start_recorded_at="2026-09-14T16:30:00",
+                ),
+            ],
+        ),
+    ]
+    tracking.save_record(rec, rec_path)
+    assert follow_ups_cli.cmd_follow_ups(_show_args(json_out=True)) == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["legacy_provenance"]["last_session_at"] == "2026-09-14T16:30:00"
+
+    # When last_resumed_at is newer than recorded session intervals, it wins.
+    rec.last_resumed_at = "2026-09-15T11:45:00"
+    tracking.save_record(rec, rec_path)
+    assert follow_ups_cli.cmd_follow_ups(_show_args(json_out=True)) == 0
+    payload2 = json.loads(capfd.readouterr().out)
+    assert payload2["legacy_provenance"]["last_session_at"] == "2026-09-15T11:45:00"
