@@ -39,6 +39,8 @@ def validate_inventory_args(args: argparse.Namespace) -> str | None:
             ("--refresh", "refresh"),
             ("--glance", "glance"),
             ("--codename", "codename"),
+            ("--current", "current"),
+            ("--passive", "passive"),
         ):
             if getattr(args, attr, False):
                 return f"--all-projects cannot be combined with {flag}"
