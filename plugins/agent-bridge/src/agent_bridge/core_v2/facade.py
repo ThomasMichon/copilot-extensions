@@ -18,7 +18,6 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from agent_bridge.events import EventLog
-from agent_bridge.session_host import far_side_v2
 from agent_bridge.transport import SpawnTarget
 
 from .acp_driver import AcpDriverConfig
@@ -612,28 +611,16 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 reserved_sid = sid
 
             await self._check_hosting_policy(effective_target, operation="launch")
+
+            record = await self._register_prepared_session(sid, meta, effective_cwd)
             if permission_callback is not None:
                 self._permission_callbacks[sid] = permission_callback
-
-            record = self._registry.get(sid)
-            if record is None:
-                if self._registry.is_ended(sid):
-                    raise ValueError(f"Session {sid!r} has already ended")
-                if self._legacy.get_session(sid) is not None:
-                    raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
-                transport = self._transport_factory(sid, meta)
-                self._transports[sid] = transport
-                record = self._registry.upsert(
-                    session_id=sid,
-                    venue_id=transport.venue_id,
-                    secret_hex=far_side_v2.new_launch_secret(),
-                    cwd=effective_cwd,
-                    state=SessionState.DISCONNECTED,
-                    metadata=meta,
-                    background_recovery_enabled=True,
-                )
+                if not record.metadata.get("requires_manual_permission"):
+                    self._registry.merge_metadata(sid, {"requires_manual_permission": True})
+                    record = self._require_record(sid)
 
             actor = await self._ensure_actor_for_record(record)
+            self._sync_transport_permission_posture(sid)
             await actor.ensure(dedup_key=effective_key)
             acp_sid = await self._connect_driver_if_supported(actor, adopt=False)
             self._sync_record(
@@ -746,7 +733,9 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             if permission_callback is not None:
                 self._permission_callbacks[sid] = permission_callback
                 self._registry.merge_metadata(sid, {"requires_manual_permission": True})
+                record = self._require_record(sid)
             actor = await self._ensure_actor_for_record(record)
+            self._sync_transport_permission_posture(sid)
             was_connected = actor.driver is not None
             await actor.ensure()
             newly_reattached = (not was_connected) and actor.reattached_host

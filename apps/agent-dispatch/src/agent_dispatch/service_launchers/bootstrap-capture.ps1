@@ -24,8 +24,42 @@ function Invoke-BootstrapOwnedCapture {
     }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $fenceKey = 'CopilotExtensions.BootstrapCapture.Unconfirmed'
-    if ($null -ne [AppDomain]::CurrentDomain.GetData($fenceKey)) {
-        throw 'Bootstrap capture retains unconfirmed cleanup; replay is refused.'
+    $retained = [AppDomain]::CurrentDomain.GetData($fenceKey)
+    if ($null -ne $retained) {
+        $cleared = $false
+        if ($retained -is [hashtable] -and $retained.ContainsKey('Job') -and $retained.ContainsKey('Process')) {
+            $recheckMs = [Math]::Min(1000, $CleanupMilliseconds)
+            $jobCleared = $true
+            if ($null -ne $retained.Job -and -not $retained.Job.IsClosed) {
+                $jobCleared = $false
+                if ($null -ne $retained.Retirement) {
+                    try {
+                        [void]$retained.Retirement.Invoke(
+                            $null, @($retained.Job.DangerousGetHandle(), [int]$recheckMs)
+                        )
+                        $retained.Job.Dispose()
+                        $jobCleared = $true
+                    } catch { $jobCleared = $false }
+                }
+            }
+            $processCleared = $true
+            if ($null -ne $retained.Process) {
+                try {
+                    $processCleared = $retained.Process.HasExited -or
+                        $retained.Process.WaitForExit([int]$recheckMs)
+                } catch { $processCleared = $false }
+            }
+            if ($jobCleared -and $processCleared) {
+                if ($null -ne $retained.Process) {
+                    try { $retained.Process.Dispose() } catch { }
+                }
+                [AppDomain]::CurrentDomain.SetData($fenceKey, $null)
+                $cleared = $true
+            }
+        }
+        if (-not $cleared) {
+            throw 'Bootstrap capture retains unconfirmed cleanup; replay is refused. Start a fresh PowerShell process if the stalled helper does not exit.'
+        }
     }
     $workDeadline = $TimeoutMilliseconds - $CleanupMilliseconds
     $utf8 = New-Object Text.UTF8Encoding($false)
@@ -199,7 +233,7 @@ function Invoke-BootstrapOwnedCapture {
                 } finally {
                     if ($retain) {
                         [AppDomain]::CurrentDomain.SetData(
-                            $fenceKey, @{Job = $job; Process = $process; Failure = $failure}
+                            $fenceKey, @{Job = $job; Process = $process; Retirement = $retirement; Failure = $failure}
                         )
                     } else { $process.Dispose() }
                 }

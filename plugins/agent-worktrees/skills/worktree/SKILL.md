@@ -106,6 +106,27 @@ transferred with the checked form
 `Blocked; transferred to \`<tracked objective>\`: ...`, required review/merge
 gates have passed, and the effort is archived and released.
 
+### Agent-bound vs. owned/driven worktrees
+
+Not every worktree owns a head session. Separate **session binding** from
+**upstream ownership** (full table in
+[worktree-lifecycle.md](../../docs/worktree-lifecycle.md#agent-bound-vs-owneddriven-worktrees)):
+
+- **Agent-bound worktree:** has a head session
+  (`reciprocal_relation.binding.state` is `bound-here` or `handed-off`). It can
+  be a **root** (`owner_ref` empty) or a **hybrid agent-bound child** that has
+  both its own head session and an upstream `owner_ref` / controller (for
+  example, a dispatched worker).
+- **Owned / driven (headless) worktree:** has no own head session (`unbound` or
+  `terminal`). Another worktree or session drives it indirectly (for example, a
+  paired knowledge companion or a cross-repo child checkout).
+- **Tracking `status: finalized` vs. closure `FINAL`:** a record with
+  `status: finalized` still renders as `MERGED` (not `FINAL`) while effective
+  held claims or open follow-ups remain. Check `closure.closure.final` (fresh
+  proof), `closure.display.label` (durable closeout display, not removal
+  permission), and `cleanup_bucket` instead of relying on `status: finalized`
+  alone; keep fresh removal checks in the owning cleanup operation.
+
 ## Am I in a Worktree?
 
 Check the branch name:

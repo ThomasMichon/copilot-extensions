@@ -676,7 +676,18 @@ def run_tick(
             **no_window_kwargs(),
         )
         returncode = int(completed.returncode)
-        error = None
+        error: str | None = None
+        if returncode != 0:
+            stderr_snippet = (
+                str(getattr(completed, "stderr", "") or "").strip()[:300]
+                if task_output_json
+                else ""
+            )
+            error = (
+                f"emitter command exited {returncode}: {stderr_snippet}"
+                if stderr_snippet
+                else f"emitter command exited {returncode}"
+            )
         created = (
             _author_tasks(client, spec, str(completed.stdout or ""), runner=runner)
             if returncode == 0 and task_output_json
@@ -684,7 +695,8 @@ def run_tick(
         )
         _append_receipts(spec["id"], created, tick_id=f"{holder}:{started_at}", clock=clock)
         if relevance and relevance["relevance"]["errors"]:
-            error = "emitter relevance reconciliation has unresolved errors"
+            rel_err = "emitter relevance reconciliation has unresolved errors"
+            error = f"{error}; {rel_err}" if error else rel_err
     except subprocess.TimeoutExpired as exc:
         returncode = None
         error = f"timed out after {exc.timeout}s"
