@@ -39,6 +39,7 @@ from .promoted_override import (
     OVERRIDE_FILE_NAME as PROMOTED_OVERRIDE_FILE_NAME,
     PromotedMarketplaceOverride,
     PromotedOverrideError,
+    configured_promoted_footprint_root,
     resolve_promoted_marketplace_override,
 )
 from .resolve import ResolvedPlugins, resolve_repo_plugins
@@ -65,6 +66,7 @@ __all__ = [
     "PromotedOverrideError",
     "RepoPluginSettings",
     "ResolvedPlugins",
+    "configured_promoted_footprint_root",
     "has_plugin_manifest",
     "load_marketplace",
     "local_marketplace_path",

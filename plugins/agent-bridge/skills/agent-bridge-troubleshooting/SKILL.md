@@ -150,6 +150,14 @@ Investigate these symptoms without assuming a particular race or cause:
 - Existing evidence may show that a **fresh `create`** on the same target
   reaches `[idle]` while resume hangs. Do not create a replacement merely to
   run this diagnostic control.
+- **Check `events.jsonl` size before diagnosing a transport or auth race:** a
+  multi-hundred-MiB or multi-GiB `~/.copilot/session-state/<acp_session_id>/events.jsonl`
+  can cause multi-minute ACP `session/load` parse delays that look like a
+  `[starting]` stall. Once the session is stopped/idle and operator-authorized,
+  run `agent-logger`'s offline `session-sync chunk-events` (dry-run, then
+  `--apply` with default verified ZIP backups; see `agent-logger:session-sync-setup`)
+  to shrink the active head — note that this improves resume latency and
+  memory, not total disk usage today.
 
 If SSH itself fails, investigate the CodeSpace/transport boundary (see the
 `agent-codespaces:codespaces-lifecycle` skill). An existing failed fresh-create

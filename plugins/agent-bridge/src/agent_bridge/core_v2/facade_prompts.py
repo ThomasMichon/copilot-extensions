@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
 
 log = logging.getLogger("agent-bridge.core-v2.facade")
+# Disjoint public ID namespace for v2_pending_prompts so IDs never collide with
+# legacy sessions.db.pending_prompts rows (1, 2, ...) returned by POST /messages.
+_V2_QUEUE_ID_OFFSET = 1_000_000_000
 
 
 @dataclass
@@ -59,6 +62,7 @@ class _FacadePromptsMixin:
             )
             return {"stop_reason": "interrupted", "turn_index": turn_index}
         start_evt = event_log.append("user_message", {"content": prompt, "turn_index": turn_index})
+        facade._record_v2_turn_start(session_id, turn_index, prompt)
         event_log.append(
             "session_state_changed",
             {"status": SessionStatus.RUNNING.value, "turn_index": turn_index},
@@ -85,6 +89,17 @@ class _FacadePromptsMixin:
                     "error",
                     {"message": str(exc), "turn_index": turn_index},
                 )
+            facade._record_v2_turn_complete(
+                session_id,
+                turn_index,
+                response_text="".join(
+                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_message"
+                ),
+                thought_text="".join(
+                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_thought"
+                ),
+                stop_reason=f"error: {exc}",
+            )
             event_log.append(
                 "session_state_changed",
                 {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
@@ -105,16 +120,42 @@ class _FacadePromptsMixin:
         # Real AcpClient.send_prompt() already emits canonical turn_complete via
         # _on_acp_event; emit one here only when the driver did not emit one.
         emitted_during_turn = event_log.get_events(start_evt.id)
+        stop_reason = (
+            str(result.get("stop_reason"))
+            if isinstance(result, dict) and result.get("stop_reason")
+            else "end_turn"
+        )
         if not any(evt.event == "turn_complete" for evt in emitted_during_turn):
-            stop_reason = (
-                str(result.get("stop_reason"))
-                if isinstance(result, dict) and result.get("stop_reason")
-                else "end_turn"
-            )
             event_log.append(
                 "turn_complete",
                 {"turn_index": turn_index, "stop_reason": stop_reason},
             )
+        resp_text = "".join(
+            str(evt.data.get("text", ""))
+            for evt in emitted_during_turn
+            if evt.event == "agent_message"
+        )
+        if not resp_text and isinstance(result, dict) and isinstance(result.get("text"), str):
+            resp_text = str(result["text"])
+        thought_text = "".join(
+            str(evt.data.get("text", ""))
+            for evt in emitted_during_turn
+            if evt.event == "agent_thought"
+        )
+        raw_tool_calls = result.get("tool_calls") if isinstance(result, dict) else None
+        tool_calls = (
+            [dict(tc) for tc in raw_tool_calls if isinstance(tc, dict)]
+            if isinstance(raw_tool_calls, list)
+            else None
+        )
+        facade._record_v2_turn_complete(
+            session_id,
+            turn_index,
+            response_text=resp_text,
+            thought_text=thought_text,
+            stop_reason=stop_reason,
+            tool_calls=tool_calls,
+        )
         event_log.append(
             "session_state_changed",
             {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
@@ -128,6 +169,7 @@ class _FacadePromptsMixin:
         for rec in facade._registry.list_all():
             if rec.state is not SessionState.STOPPED:
                 facade._schedule_pending_drain(rec.session_id)
+                facade._schedule_managed_message_drain(rec.session_id)
 
     def _schedule_pending_drain(self, session_id: str, *, delay: float = 0.0) -> None:
         facade = cast("CoreV2SessionFacade", self)
@@ -167,6 +209,13 @@ class _FacadePromptsMixin:
                         )
                         if admitted is None and nxt is None:
                             return
+                        # Honor global FIFO across both stores: if an older managed message is waiting,
+                        # delegate to the managed-message drain rather than jumping ahead of it.
+                        if admitted is None and nxt is not None:
+                            oldest_legacy = facade._oldest_legacy_managed_created_at(session_id)
+                            if oldest_legacy is not None and oldest_legacy <= float(nxt["created_at"]):
+                                facade._schedule_managed_message_drain(session_id)
+                                return
                         actor = await facade._ensure_actor_for_record(record)
                         snap = actor.snapshot()
                         if snap.state is SessionState.RUNNING:
@@ -222,7 +271,7 @@ class _FacadePromptsMixin:
                             continue
                         facade._event_log_for(session_id).append(
                             "prompt_dequeued",
-                            {"queue_id": nxt["id"], "caller_id": nxt["caller_id"]},
+                            {"queue_id": int(nxt["id"]) + _V2_QUEUE_ID_OFFSET, "caller_id": nxt["caller_id"]},
                         )
                         facade._start_turn_task(
                             session_id,
@@ -279,6 +328,7 @@ class _FacadePromptsMixin:
                         "core_v2 background turn %s/%d failed: %s", session_id, turn_index, exc
                     )
             facade._schedule_pending_drain(session_id)
+            facade._schedule_managed_message_drain(session_id)
 
         task.add_done_callback(_on_done)
 
@@ -551,6 +601,7 @@ class _FacadePromptsMixin:
                     and actor.driver is None
                     and snap.state is SessionState.DISCONNECTED
                 )
+                has_managed_backlog = facade._oldest_legacy_managed_created_at(sid) is not None
                 must_queue = (
                     snap.state is SessionState.RUNNING
                     or facade._has_active_turn_task(sid)
@@ -558,6 +609,7 @@ class _FacadePromptsMixin:
                     or disconnected_unverified
                     or sid in facade._handoffs_in_progress
                     or facade._registry.count_pending_prompts(sid) > 0
+                    or has_managed_backlog
                     or facade._is_draining()
                 )
                 if must_queue:
@@ -567,11 +619,21 @@ class _FacadePromptsMixin:
                         caller_id=caller_id,
                         dedup_key=dedup_key,
                     )
-                    if disconnected_unverified:
+                    if snap.state is SessionState.STOPPED and has_managed_backlog and not no_resume and not facade._is_draining():
+                        await facade._check_hosting_policy(fresh, operation="resume")
+                        snap = await actor.ensure()
+                        facade._sync_record(snap, background_recovery_enabled=True)
+                        await facade._adopt_if_reattached(
+                            sid, actor, acp_session_id=fresh.acp_session_id
+                        )
+                        facade._schedule_managed_message_drain(sid)
+                    elif disconnected_unverified:
                         facade._schedule_pending_drain(sid)
+                    elif has_managed_backlog and snap.state is SessionState.IDLE:
+                        facade._schedule_managed_message_drain(sid)
                     return {
                         "queued": True,
-                        "queue_id": qid,
+                        "queue_id": qid + _V2_QUEUE_ID_OFFSET,
                         "position": pos,
                         "status": STATE_TO_STATUS[snap.state].value,
                         "session_id": sid,
@@ -599,7 +661,7 @@ class _FacadePromptsMixin:
                         facade._schedule_pending_drain(sid, delay=0.25)
                         return {
                             "queued": True,
-                            "queue_id": qid,
+                            "queue_id": qid + _V2_QUEUE_ID_OFFSET,
                             "position": pos,
                             "status": SessionStatus.RUNNING.value,
                             "session_id": sid,
@@ -614,7 +676,7 @@ class _FacadePromptsMixin:
                     )
                     return {
                         "queued": True,
-                        "queue_id": qid,
+                        "queue_id": qid + _V2_QUEUE_ID_OFFSET,
                         "position": pos,
                         "status": STATE_TO_STATUS[actor.snapshot().state].value,
                         "session_id": sid,
@@ -638,21 +700,51 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            return facade._registry.list_pending_prompts(record.session_id)
+            v2_items = [
+                {**item, "id": int(item["id"]) + _V2_QUEUE_ID_OFFSET}
+                for item in facade._registry.list_pending_prompts(record.session_id)
+            ]
+            legacy_items = facade._list_legacy_managed_queue(record.session_id)
+            combined = [*v2_items, *legacy_items]
+            combined.sort(key=lambda item: (float(item.get("created_at", 0.0)), int(item["id"])))
+            return combined
         return list(facade._legacy.list_pending_queue(session_id))
 
     def remove_pending_prompt(self, session_id: str, queue_id: int) -> bool:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            return facade._registry.remove_pending_prompt(record.session_id, queue_id)
+            if queue_id > _V2_QUEUE_ID_OFFSET:
+                return facade._registry.remove_pending_prompt(
+                    record.session_id, queue_id - _V2_QUEUE_ID_OFFSET
+                )
+            in_v2 = any(
+                int(item["id"]) == queue_id
+                for item in facade._registry.list_pending_prompts(record.session_id)
+            )
+            in_legacy = any(
+                int(item["id"]) == queue_id
+                for item in facade._list_legacy_managed_queue(record.session_id)
+            )
+            # Refuse ambiguous pre-upgrade raw IDs present in both queues so neither is
+            # deleted by mistake; callers delete v2 prompts via their offset public ID.
+            if in_v2 and in_legacy:
+                return False
+            if in_legacy:
+                return facade._remove_legacy_managed_prompt(record.session_id, queue_id)
+            if in_v2 and not facade._has_managed_receipt(record.session_id, queue_id):
+                return facade._registry.remove_pending_prompt(record.session_id, queue_id)
+            return False
         return bool(facade._legacy.remove_pending_prompt(session_id, queue_id))
 
     def clear_pending_queue(self, session_id: str) -> None:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            cleared = facade._registry.clear_pending_prompts(record.session_id)
+            cleared = (
+                facade._registry.clear_pending_prompts(record.session_id)
+                + facade._clear_legacy_managed_queue(record.session_id)
+            )
             if cleared > 0:
                 facade._event_log_for(record.session_id).append("queue_cleared", {"cleared": cleared})
             return

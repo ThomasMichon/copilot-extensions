@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -44,6 +44,10 @@ async def read_receipt(
     """Observe historical admission without resuming or submitting on a miss."""
     from .native_keyed_admission import stored_receipt, validate_holder
 
+    resolves_v2 = getattr(manager, "resolves_core_v2_session", None)
+    if callable(resolves_v2) and resolves_v2(session_id):
+        return cast("dict[str, Any] | None", manager.read_native_bound_receipt_v2(session_id, request))
+
     session = manager.get_session(session_id)
     if session is None:
         raise KeyError("native_session_unavailable")
@@ -61,6 +65,10 @@ async def submit(
     from .session_manager import DaemonDrainingError
     from .session_prompts import SessionNotRunningError
     from .session_status import SessionStatus
+
+    resolves_v2 = getattr(manager, "resolves_core_v2_session", None)
+    if callable(resolves_v2) and resolves_v2(session_id):
+        return cast("dict[str, Any]", await manager.submit_native_bound_prompt_v2(session_id, request))
 
     session = manager.get_session(session_id)
     if session is None:

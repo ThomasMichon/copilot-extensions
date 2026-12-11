@@ -95,7 +95,14 @@ class TaskStoreV2(_StoreAttachmentsMixin):
         )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        for _attempt in range(10):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or _attempt == 9:
+                    raise
+                time.sleep(0.05 * (_attempt + 1))
         self._conn.execute("PRAGMA synchronous=NORMAL")
         with self._lock:
             migrate_core_v2_schema(self._conn)

@@ -107,3 +107,74 @@ def test_bash_token_helper_keeps_git_config_parameters_parseable(tmp_path: Path,
     assert (tmp_path / "errors").read_text() == ""
     assert (tmp_path / "helpers").read_text().splitlines() == ["", "!gh auth git-credential"]
     assert (tmp_path / "inherited").read_text().strip() == ("1" if inherited else "")
+
+
+@pytest.mark.parametrize("host", [h for h in HOSTS if h != "bash"])
+def test_e19_bootstrap_ps1_removes_git_env_vars_without_empty_string_poisoning(
+    tmp_path: Path, host: str,
+) -> None:
+    """E19: bootstrap.ps1 genuinely removes GIT_* vars instead of setting them to empty strings."""
+    exe = shutil.which(host)
+    if not exe:
+        pytest.skip(f"{host} unavailable")
+    real_git = shutil.which("git")
+    if not real_git:
+        pytest.skip("git unavailable")
+
+    policy_dir = tmp_path / ".copilot-extensions"
+    policy_dir.mkdir()
+    (policy_dir / "install-footprint").write_bytes(b"new\n")
+
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "HARNESS_REPO": "example/fixture",
+        "KNOWLEDGE_REPO": "",
+        "GIT_INDEX_FILE": "foreign-index-fixture",
+        "FIXTURE_ENTRY": str(HERE / "bootstrap.ps1"),
+        "FIXTURE_REAL_GIT": real_git,
+        "FIXTURE_PROBE_REPO": str(tmp_path / "probe-repo"),
+    }
+    for key in ("GIT_CONFIG", "GIT_DIR", "GIT_WORK_TREE", "GH_TOKEN", "GITHUB_TOKEN"):
+        env.pop(key, None)
+
+    ps_command = r"""
+$ErrorActionPreference = 'Stop'
+$inside = @()
+function git {
+    foreach ($k in @('GIT_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')) {
+        if (Test-Path -LiteralPath "Env:$k") {
+            throw "Unexpected present env var during git: $k=$([Environment]::GetEnvironmentVariable($k))"
+        }
+    }
+    & $env:FIXTURE_REAL_GIT -c core.hooksPath=NUL init --quiet $env:FIXTURE_PROBE_REPO
+    if ($LASTEXITCODE -ne 0) { throw "Real git init failed with exit $LASTEXITCODE" }
+    $global:LASTEXITCODE = 1
+}
+$failedAsExpected = $false
+try {
+    & ([scriptblock]::Create([IO.File]::ReadAllText($env:FIXTURE_ENTRY))) -Root elsewhere -Stage
+} catch {
+    if ($_.Exception.Message -like 'Git could not read*') { $failedAsExpected = $true }
+    else { throw }
+}
+if (-not $failedAsExpected) { throw 'Expected bootstrap preflight refusal' }
+foreach ($k in @('GIT_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE')) {
+    if (Test-Path -LiteralPath "Env:$k") {
+        throw "Unset var poisoned after finally: $k=$([Environment]::GetEnvironmentVariable($k))"
+    }
+}
+if ($env:GIT_INDEX_FILE -cne 'foreign-index-fixture') {
+    throw "Saved GIT_INDEX_FILE not restored: $($env:GIT_INDEX_FILE)"
+}
+Write-Output 'E19_OK'
+"""
+    completed = subprocess.run(
+        [exe, "-NoProfile", "-NonInteractive", "-Command", ps_command],
+        capture_output=True, text=True, cwd=tmp_path, env=env, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert completed.returncode == 0, f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
+    assert "E19_OK" in completed.stdout
+    assert (tmp_path / "probe-repo" / ".git").is_dir()

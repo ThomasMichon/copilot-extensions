@@ -113,10 +113,15 @@ def _exact_notice_current(held: _RecoveryAdmission) -> bool:
     return bool(session is not None and session._stop_notices == held.stop_notices)
 
 
+def _same_manager(a: Any, b: Any) -> bool:
+    """Compare logical managers across the ``CoreV2SessionFacade`` wrapper boundary."""
+    return getattr(a, "_legacy", a) is getattr(b, "_legacy", b)
+
+
 def _assert_recovery_current(manager: SessionManager, session_id: str) -> _RecoveryAdmission:
     held = _recovery_admission.get()
     if (
-        held is None or not held.active or held.manager is not manager
+        held is None or not held.active or not _same_manager(held.manager, manager)
         or held.session_id != session_id or held.task is not asyncio.current_task()
     ):
         raise ValueError("cold recovery requires its task-bound admission")
@@ -131,7 +136,7 @@ def manual_recovery_stop_token(manager: SessionManager, session_id: str) -> str 
     """Authorize only the stop token captured by this task's manual resume."""
     held = _recovery_admission.get()
     if (
-        held is not None and held.active and held.manager is manager
+        held is not None and held.active and _same_manager(held.manager, manager)
         and held.session_id == session_id and held.task is asyncio.current_task()
         and not held.automatic and _exact_notice_current(held)
     ):
@@ -170,7 +175,7 @@ def recovery_admission(
     """Serialize native recovery with drain and count until its admission settles."""
     held = _recovery_admission.get()
     if held is not None and held.active and held.task is asyncio.current_task():
-        if held.manager is not manager or held.session_id != session_id:
+        if not _same_manager(held.manager, manager) or held.session_id != session_id:
             raise ValueError("native recovery admission belongs to another session")
         if automatic and not held.automatic:
             raise ColdRecoveryStoppedError("Automatic recovery cannot reuse a manual admission")
@@ -183,7 +188,7 @@ def recovery_admission(
         raise DaemonDrainingError("session")
     origin = _automatic_recovery.get()
     if origin is not None and (
-        not origin.active or origin.manager is not manager
+        not origin.active or not _same_manager(origin.manager, manager)
         or origin.session_id != session_id or origin.task is not asyncio.current_task()
     ):
         raise ValueError("automatic cold recovery belongs to another task/session")
@@ -275,7 +280,7 @@ def reconnect_admitted_before_drain(
 ) -> bool:
     held = _recovery_admission.get()
     if (
-        held is None or not held.active or held.manager is not manager
+        held is None or not held.active or not _same_manager(held.manager, manager)
         or held.session_id != session_id or held.task is not asyncio.current_task()
     ):
         return False
@@ -297,7 +302,7 @@ def require_custody(manager: SessionManager, session_id: str) -> _Custody:
     if (
         held is None
         or not held.active
-        or held.manager is not manager
+        or not _same_manager(held.manager, manager)
         or held.session_id != session_id
         or held.task is not asyncio.current_task()
     ):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -149,6 +149,12 @@ def validate_holder(
 async def submit(
     manager: Any, session_id: str, request: KeyedNativePrompt, *, read_only: bool = False,
 ) -> dict[str, Any] | None:
+    resolves_v2 = getattr(manager, "resolves_core_v2_session", None)
+    if callable(resolves_v2) and resolves_v2(session_id):
+        if read_only:
+            return cast("dict[str, Any] | None", manager.read_native_bound_receipt_v2(session_id, request))
+        raise ValueError("native_workspace_history_unproven")
+
     session = manager.get_session(session_id)
     if session is None or session.session_id != session_id:
         raise KeyError("native_session_unavailable")

@@ -10,7 +10,9 @@ function gh {
     throw 'Git repository access must not require GitHub CLI'
 }
 function git {
-    if ($env:GIT_INDEX_FILE) { throw 'Preflight inherited an unrelated index' }
+    if ((Test-Path -LiteralPath 'Env:GIT_INDEX_FILE') -or
+        (Test-Path -LiteralPath 'Env:GIT_CONFIG') -or
+        (Test-Path -LiteralPath 'Env:GIT_DIR')) { throw 'Preflight inherited an unrelated git environment variable' }
     if ($args -notcontains 'ls-remote') { throw 'Unexpected Git mutation' }
     $global:calls.Add("git:$($args[-2])")
     $global:LASTEXITCODE = if ($global:allowRead) { 0 } else { 1 }
@@ -69,7 +71,11 @@ try {
     [Environment]::SetEnvironmentVariable($profileKey, $fixture)
     Test-BootstrapAuth
 } finally {
-    [Environment]::SetEnvironmentVariable($profileKey, $priorProfile)
+    if ($null -eq $priorProfile) {
+        Remove-Item -LiteralPath "Env:$profileKey" -ErrorAction SilentlyContinue
+    } else {
+        [Environment]::SetEnvironmentVariable($profileKey, $priorProfile)
+    }
     [IO.File]::Delete($policy)
     [IO.Directory]::Delete($policyDir)
     [IO.Directory]::Delete($fixture)
