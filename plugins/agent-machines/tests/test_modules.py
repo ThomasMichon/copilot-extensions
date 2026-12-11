@@ -376,6 +376,25 @@ def test_payload_provider_repository_disable_overrides_global_enablement(
     assert "required active plugin is unavailable" in result.stderr_tail
 
 
+def test_payload_provider_fails_closed_when_repository_settings_are_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg = _provider_package(tmp_path)
+    _root, captured = _payload_plugin_home(
+        tmp_path, monkeypatch, global_enabled=True, repo_enabled=None,
+    )
+    settings = tmp_path / "acme" / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text("{not valid json", encoding="utf-8")
+
+    result = modules.run_module(pkg, pkg.modules[0], "windows", dry_run=True)
+
+    assert result.returncode == 127
+    assert not result.ok
+    assert "indeterminate" in result.stderr_tail
+    assert captured == {}
+
+
 def test_invalid_payload_provider_invocation_rejected(tmp_path: Path) -> None:
     data = {
         "schema_version": 3,

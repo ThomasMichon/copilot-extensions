@@ -396,8 +396,25 @@ def check_bootstrap_floor(packages: list[RequirementPackage]) -> list[Finding]:
     findings: list[Finding] = []
     plugins = _enabled_plugins_union(packages)
     markets = _marketplace_union(packages)
+    declared_floor = {
+        str(name).split("@", 1)[0]
+        for pkg in packages
+        for name in (pkg.bootstrap_floor.get("plugins") or [])
+    }
 
+    for floor_plugin in sorted(declared_floor):
+        if plugins.get(floor_plugin) is False:
+            findings.append(
+                Finding(
+                    "error",
+                    "bootstrap-floor",
+                    f"a package disables bootstrap-floor plugin '{floor_plugin}' "
+                    f"(declared in bootstrap-floor.plugins).",
+                )
+            )
     for critical in BOOTSTRAP_CRITICAL_PLUGINS:
+        if critical in declared_floor:
+            continue
         if plugins.get(critical) is False:
             findings.append(
                 Finding(

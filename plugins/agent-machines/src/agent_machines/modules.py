@@ -135,8 +135,10 @@ def _active_plugins(project_root: Path | None = None) -> dict[str, Any]:
     user-global settings leave it unset or ``false``. Resolve the package's
     source repository first, so a repository-scoped enablement satisfies a
     required plugin; registered-project resolution remains the fallback, except
-    for a plugin the repository explicitly turns off.
+    for a plugin the repository explicitly turns off. Fails closed when the
+    repository-scoped activation report is indeterminate.
     """
+    from dropin_registry import ScanAuthority
     from plugin_activation import resolve_active_plugins
 
     active: dict[str, Any] = {}
@@ -144,7 +146,12 @@ def _active_plugins(project_root: Path | None = None) -> dict[str, Any]:
     if project_root is not None:
         from plugin_resolve import read_repo_settings
 
-        active.update(resolve_active_plugins(project_root=project_root).active)
+        scoped = resolve_active_plugins(project_root=project_root)
+        if scoped.authority is ScanAuthority.INDETERMINATE:
+            raise RuntimeError(
+                f"repository plugin activation is indeterminate for {project_root}"
+            )
+        active.update(scoped.active)
         disabled = {
             source
             for source, enabled in read_repo_settings(project_root).enabled.items()

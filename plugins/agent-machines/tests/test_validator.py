@@ -294,6 +294,22 @@ def test_bootstrap_floor_global_disable_is_advisory(tmp_path: Path) -> None:
     )
 
 
+def test_bootstrap_floor_declared_plugin_disable_remains_error(tmp_path: Path) -> None:
+    data = base_package("a/x", gate=["*"])
+    data["bootstrap-floor"] = {"plugins": ["agent-worktrees@copilot-extensions"]}
+    data["manage"]["copilot.settings"]["values"]["enabledPlugins"] = {
+        "agent-worktrees@copilot-extensions": False
+    }
+    findings = validate([_pkg(tmp_path, "a", data)])
+    assert has_errors(findings)
+    assert any(
+        f.code == "bootstrap-floor" and f.level == "error" for f in findings
+    )
+    assert not any(
+        f.code == "bootstrap-floor" and f.level == "advisory" for f in findings
+    )
+
+
 def test_bootstrap_floor_global_disable_in_grouped_settings_is_advisory(
     tmp_path: Path,
 ) -> None:
