@@ -1,0 +1,9 @@
+{
+  "comment": "Document oversized events.jsonl check and session-sync chunk-events remediation in diagnosing-copilot-cli-startup",
+  "changes": [
+    {
+      "plugin": "customizing-copilot",
+      "type": "patch"
+    }
+  ]
+}

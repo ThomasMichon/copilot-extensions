@@ -9,7 +9,8 @@ description: >
   Trigger phrases include: - 'set up session sync' - 'sync my sessions' - 'ingest
   rescued sessions' - 'rescue-push' - 'change the sync target' - 'sync to
   OneDrive' - 'sync sessions over SSH' - 'session-sync config' - 'where do my
-  sessions go' - 'compact-logs' - 'process-log ZIP snapshots'
+  sessions go' - 'compact-logs' - 'process-log ZIP snapshots' - 'chunk-events'
+  - 'chunk oversized events.jsonl' - 'slow Copilot startup from large events.jsonl'
 ---
 
 # Session Sync Setup
@@ -305,6 +306,40 @@ remove `$AGENT_LOGGER_HOME/rescue-sync/checkpoint.json`; this does not remove
 published evidence. Renaming a provider container creates a new venue identity
 under the current name-based contract. Rescue-venue destination pruning is not
 yet wired to `sync.retention_days`.
+
+## Chunking oversized event logs (startup/resume performance)
+
+Long-lived sessions whose `~/.copilot/session-state/<id>/events.jsonl` grows to
+hundreds of MiB or multi-GiB add tens of seconds to minutes of Copilot CLI
+startup/resume latency and raise per-session memory use. Use offline
+`session-sync chunk-events` on **inactive** sessions to split older history
+into bounded `<= 100 MiB` linked `events.<n>.jsonl` segments and rewrite a
+compact head `events.jsonl` starting at the latest `session.context_cleared` or
+`session.compaction_complete` boundary (100% SHA-256 history conservation
+verified through `journal_chain`):
+
+```text
+<agent-logger catalog "session-sync" argv[0]> chunk-events --json
+<agent-logger catalog "session-sync" argv[0]> chunk-events --apply --json
+<agent-logger catalog "session-sync" argv[0]> chunk-events --restore <backup.zip> --session <id> --apply
+```
+
+- **Safe by default:** automatically skips live/locked sessions (`inuse.*`) and
+  logs modified within `--min-idle-seconds` (default `1800`), refuses
+  `sync.session_files: essential`, and writes a SHA-256-verified lossless pre-chunk
+  ZIP backup under `<agent-logger-home>/events-backups/<session-id>/` before
+  mutating any session (keep backups enabled unless explicitly opting out with
+  `--no-backup`).
+- **Performance, not disk space (today):** chunking shrinks only the active
+  head `events.jsonl` that Copilot CLI parses on startup/resume. Total disk
+  usage does **not** decrease today because archived `events.<n>.jsonl` segments
+  remain uncompressed on disk (plus the pre-chunk ZIP backups) unless Copilot
+  CLI gains support for reading compressed older segments. For disk reclamation
+  on old untracked sessions, use `sync.compact` below.
+- **Vs. `rotate-events`:** `rotate-events` drives live runtime rotation via
+  headless `copilot --acp` (and the runtime may decline sessions it cannot
+  checkpoint); `chunk-events` works completely offline with bounded segments
+  and verified pre-chunk ZIP backups.
 
 ## Compaction (cold-session archival)
 

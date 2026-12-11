@@ -1,0 +1,9 @@
+{
+  "comment": "Point inactive oversized events.jsonl sessions to agent-logger session-sync chunk-events",
+  "changes": [
+    {
+      "plugin": "context-handoff",
+      "type": "patch"
+    }
+  ]
+}

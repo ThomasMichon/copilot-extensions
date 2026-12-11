@@ -168,6 +168,12 @@ SHA-256-verifies a lossless ZIP backup of the untouched `events.jsonl` under
 from overwriting them. Roll back a session to its untouched pre-chunk state
 with `session-sync chunk-events --restore <backup.zip> --session <id> --apply`.
 
+Chunking targets Copilot CLI startup/resume latency and memory by shrinking the
+active head `events.jsonl`. It does not reduce total on-disk `session-state`
+size today because archived `events.<n>.jsonl` segments stay uncompressed on
+disk (plus the pre-chunk ZIP backups); use `session-sync compact` for
+cold-session disk reclamation on old untracked sessions.
+
 ## Design principles
 
 - **Personality- and layout-neutral.** Voices, output path templates,
