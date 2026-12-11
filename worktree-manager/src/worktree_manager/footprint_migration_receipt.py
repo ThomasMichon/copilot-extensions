@@ -102,20 +102,20 @@ def _select_srcroot(
     return str(home / "src")
 
 
-def _validated_paths(suite: Path, folder: Path) -> tuple[Path, Path]:
+def _validated_paths(home: Path, suite: Path, folder: Path) -> tuple[Path, Path]:
     target = suite / "registry" / SUITE_FOOTPRINT_RECEIPT
-    link = first_indirect(suite, target)
+    link = first_indirect(home, target)
     if link is not None:
         raise RuntimeError(f"destination passes through a symlink or junction: {link}")
     displaced = folder / "displaced" / _DISPLACED_NAME
-    backup_link = first_indirect(folder, displaced)
+    backup_link = first_indirect(home, displaced)
     if backup_link is not None:
         raise RuntimeError(f"displaced backup passes through a symlink or junction: {backup_link}")
     return target, displaced
 
 
 def _reconcile_prior_unreverted(
-    suite: Path, prior_journals: list[dict[str, Any]], folder_for: Callable[[str], Path],
+    home: Path, suite: Path, prior_journals: list[dict[str, Any]], folder_for: Callable[[str], Path],
 ) -> None:
     """Undo a leftover receipt from an earlier failed apply or failed rollback cleanup."""
     by_id = {
@@ -133,7 +133,7 @@ def _reconcile_prior_unreverted(
                 and isinstance(reverted_id, str)
                 and reverted_id in by_id
             ):
-                restore_suite_footprint_receipt(suite, folder_for(reverted_id), by_id[reverted_id])
+                restore_suite_footprint_receipt(home, suite, folder_for(reverted_id), by_id[reverted_id])
             break
         if direction != "legacy-to-new":
             continue
@@ -141,7 +141,7 @@ def _reconcile_prior_unreverted(
             break
         mid = prior.get("migrationId")
         if isinstance(mid, str) and mid and isinstance(prior.get("suiteFootprintReceipt"), dict):
-            restore_suite_footprint_receipt(suite, folder_for(mid), prior)
+            restore_suite_footprint_receipt(home, suite, folder_for(mid), prior)
 
 
 def ensure_suite_footprint_receipt(
@@ -156,8 +156,8 @@ def ensure_suite_footprint_receipt(
 ) -> dict[str, Any] | None:
     """Ensure ``<suite>/registry/footprint.json`` exists after a forward migration copy."""
     if prior_journals and folder_for is not None:
-        _reconcile_prior_unreverted(suite, list(prior_journals), folder_for)
-    receipt_path, displaced_path = _validated_paths(suite, folder)
+        _reconcile_prior_unreverted(home, suite, list(prior_journals), folder_for)
+    receipt_path, displaced_path = _validated_paths(home, suite, folder)
     registry = suite / "registry"
     projects_doc = _read_yaml(registry / "projects.yaml")
     projects = projects_doc.get("projects")
@@ -219,7 +219,7 @@ def ensure_suite_footprint_receipt(
 
 
 def restore_suite_footprint_receipt(
-    suite: Path, folder: Path, journal: dict[str, Any] | None,
+    home: Path, suite: Path, folder: Path, journal: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """Undo an unchanged migration-owned ``registry/footprint.json`` on rollback or revert."""
     if not isinstance(journal, dict):
@@ -227,7 +227,7 @@ def restore_suite_footprint_receipt(
     record = journal.get("suiteFootprintReceipt")
     if not isinstance(record, dict) or record.get("preserved") is True or record.get("state") == "skipped":
         return None
-    target, displaced = _validated_paths(suite, folder)
+    target, displaced = _validated_paths(home, suite, folder)
     expected_hash = record.get("sha256After")
     if target.is_file() and isinstance(expected_hash, str) and sha256(target) != expected_hash:
         return {"path": str(target), "preservedEdited": True}
@@ -241,6 +241,7 @@ def restore_suite_footprint_receipt(
 
 
 def safe_restore_suite_footprint_receipt(
+    home: Path,
     suite: Path,
     folder: Path,
     source_journal: dict[str, Any] | None,
@@ -248,6 +249,6 @@ def safe_restore_suite_footprint_receipt(
 ) -> None:
     """Best-effort receipt cleanup that never masks primary rollback or compensation."""
     try:
-        restore_suite_footprint_receipt(suite, folder, source_journal)
+        restore_suite_footprint_receipt(home, suite, folder, source_journal)
     except (OSError, ValueError, RuntimeError) as error:
         target_journal["suiteFootprintReceiptError"] = f"{type(error).__name__}: {error}"

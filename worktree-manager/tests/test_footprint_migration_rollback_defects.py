@@ -843,7 +843,7 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     edited = json.loads(receipt_path.read_text(encoding="utf-8"))
     edited["default_project"] = "alpha"
     receipt_path.write_text(json.dumps(edited) + "\n", encoding="utf-8")
-    preserved = receipts.restore_suite_footprint_receipt(suite, folder, journal)
+    preserved = receipts.restore_suite_footprint_receipt(home, suite, folder, journal)
     assert preserved is not None and preserved.get("preservedEdited") is True
     assert json.loads(receipt_path.read_text(encoding="utf-8"))["default_project"] == "alpha"
     receipt_path.unlink()
@@ -871,7 +871,10 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     empty_reg = empty_suite / "registry"
     write(empty_reg / "config.yaml", "machine: migrated-box\n")
     write(empty_reg / "projects.yaml", "projects: {}\n")
-    write(empty_reg / "repos.yaml", "repos:\n  companion:\n    class: knowledge\n")
+    write(
+        empty_reg / "repos.yaml",
+        "account_map:\n  example-org: example-acct\nrepos:\n  companion:\n    class: knowledge\n",
+    )
     checkout = tmp_path / "src" / "new-harness"
     checkout.mkdir(parents=True)
     subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
@@ -892,7 +895,9 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     registered = bootstrap_harness.first_registration(empty_suite, tmp_path / "src", str(checkout))
     assert registered.samefile(checkout)
     assert (empty_reg / "config.yaml").read_text(encoding="utf-8") == "machine: migrated-box\n"
-    assert "companion" in (empty_reg / "repos.yaml").read_text(encoding="utf-8")
+    repos_after = json.loads((empty_reg / "repos.yaml").read_text(encoding="utf-8"))
+    assert repos_after["account_map"] == {"example-org": "example-acct"}
+    assert "companion" in repos_after["repos"]
     assert (empty_reg / "footprint.json").is_file()
 
     # 6. Ambiguous multi-harness registry without footprint.json accepts an explicit --repo choice.
@@ -912,7 +917,8 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     assert json.loads((ambig_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "beta"
 
     # 7. Retry after a crashed pending record preserves a recovery-created receipt with a different digest.
-    retry_suite = tmp_path / "retry-suite"
+    retry_home = tmp_path / "retry-home"
+    retry_suite = states.suite_root(retry_home)
     retry_reg = retry_suite / "registry"
     write(retry_reg / "projects.yaml", "projects:\n  alpha: {}\n")
     write(retry_reg / "repos.yaml", f"repos:\n  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n")
@@ -927,9 +933,9 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     }
     retry_journal: dict[str, object] = {"migrationId": "20261210T200003Z-retry001"}
     res = receipts.ensure_suite_footprint_receipt(
-        home, retry_suite, states.migration_dir(home, "20261210T200003Z-retry001"),
+        retry_home, retry_suite, states.migration_dir(retry_home, "20261210T200003Z-retry001"),
         retry_journal, persist=lambda: None,
-        prior_journals=[crashed_prior], folder_for=lambda mid: states.migration_dir(home, mid),
+        prior_journals=[crashed_prior], folder_for=lambda mid: states.migration_dir(retry_home, mid),
     )
     assert res is not None and res.get("preserved") is True
     assert json.loads((retry_reg / "footprint.json").read_text(encoding="utf-8"))["srcroot"] == str(tmp_path / "custom-src")

@@ -243,7 +243,7 @@ def test_e21_prepare_applications_creates_missing_output_parent_and_surfaces_std
         raise subprocess.CalledProcessError(
             1, command,
             output="unfiltered-stdout-secret",
-            stderr="line1\nFileNotFoundError: https://user:supersecret@feed.example/simple token=topsecret",
+            stderr="Authorization: Bearer raw-bearer-secret\nFileNotFoundError: https://user:supersecret@feed.example/simple token=topsecret",
         )
 
     monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
@@ -255,11 +255,7 @@ def test_e21_prepare_applications_creates_missing_output_parent_and_surfaces_std
             tool, resolved, ("agent-worktrees",), output.with_name("run-002"), deadline=deadline,
         )
     message = str(exc_info.value)
-    assert "preparer exited 1" in message
-    assert "FileNotFoundError" in message
-    assert "supersecret" not in message
-    assert "topsecret" not in message
-    assert "unfiltered-stdout-secret" not in message
+    assert message == "Complete-application preparation failed: preparer exited 1 (FileNotFoundError)"
 
 
 @pytest.mark.parametrize("case", ["deadline", "names", "main", "assets", "uv", "extras"])

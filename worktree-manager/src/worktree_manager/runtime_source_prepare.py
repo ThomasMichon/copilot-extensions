@@ -42,24 +42,26 @@ def _ensure_private_parent(directory: Path) -> None:
         owner.mkdir_private(path, exist_ok=True)
 
 
-def _safe_error_line(raw: object) -> str:
-    """Return a single credential-safe stderr diagnostic line, never stdout or URLs."""
+_SAFE_ERROR_CATEGORIES = (
+    "FileNotFoundError", "PermissionError", "NotADirectoryError", "IsADirectoryError",
+    "TimeoutError", "ValueError", "RuntimeError", "OSError", "CalledProcessError",
+)
+
+
+def _error_category(raw: object) -> str:
+    """Return a fixed exception category from stderr, never echoing free-form text."""
     if isinstance(raw, bytes):
         text = raw.decode("utf-8", errors="replace")
     elif isinstance(raw, str):
         text = raw
     else:
         return ""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        return ""
-    line = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", "<url>", lines[-1])
-    line = re.sub(
-        r"(?i)(authorization|bearer|token|password|passwd|secret|apikey|api_key)\s*[:=]\s*\S+",
-        r"\1=<redacted>",
-        line,
-    )
-    return line[:240]
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        for category in _SAFE_ERROR_CATEGORIES:
+            if stripped == category or stripped.startswith(category + ":"):
+                return category
+    return ""
 
 
 def _windows_safe_cwd(
@@ -350,8 +352,8 @@ def prepare_applications(
             procutil=agent_procutil, construction_fd=None,
         )
     except subprocess.CalledProcessError as error:
-        detail = _safe_error_line(error.stderr)
-        suffix = f" ({detail})" if detail else ""
+        category = _error_category(error.stderr)
+        suffix = f" ({category})" if category else ""
         raise ValueError(
             f"Complete-application preparation failed: preparer exited {error.returncode}{suffix}"
         ) from error

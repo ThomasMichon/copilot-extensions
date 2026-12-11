@@ -435,7 +435,11 @@ def read_journals(home: Path) -> list[dict[str, Any]]:
         except FileNotFoundError:
             continue
         value = json.loads(text)
-        if not isinstance(value, dict) or value.get("schema") != JOURNAL_SCHEMA:
+        if (
+            not isinstance(value, dict)
+            or value.get("schema") != JOURNAL_SCHEMA
+            or value.get("migrationId") != directory.name
+        ):
             raise ValueError(f"unrecognized footprint migration journal: {path}")
         sequence = value.get("sequence", 0)
         if not isinstance(sequence, int) or isinstance(sequence, bool):
@@ -677,7 +681,7 @@ def restore_receipt_for(
     mid = source_journal.get("migrationId")
     if isinstance(mid, str) and mid:
         safe_restore_suite_footprint_receipt(
-            suite_root(home), migration_dir(home, mid), source_journal, target_journal,
+            home, suite_root(home), migration_dir(home, mid), source_journal, target_journal,
         )
 
 
