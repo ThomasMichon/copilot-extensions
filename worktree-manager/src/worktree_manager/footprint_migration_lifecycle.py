@@ -65,17 +65,18 @@ def installed_gaps(home: Path, apps: Iterable[str]) -> dict[str, list[str]]:
     """Installed gate resolvers that would refuse the migration's own verbs, per app.
 
     A legacy global launcher runs its gate from ``~/.<app>/bin`` or from the
-    payload its ``payload-dir`` names; an app without such a gate is not gated.
+    resolved active payload root (global launcher ``<PREFIX>_PAYLOAD_ROOT``,
+    ``current-version`` snapshot, ``installed-plugins``, or ``payload-dir``
+    last); an app without such a gate is not gated.
     """
+    from .footprint_migration_services import resolve_payload_root
+
     result: dict[str, list[str]] = {}
     for app in apps:
         roots = [home / f".{app}"]
-        try:
-            payload = (home / f".{app}" / "payload-dir").read_text(encoding="utf-8").strip()
-        except OSError:
-            payload = ""
-        if payload and Path(payload).is_absolute():
-            roots.append(Path(payload))
+        payload = resolve_payload_root(home, app, "legacy")
+        if payload is not None and payload not in roots:
+            roots.append(payload)
         files = [
             root / directory / name for root in roots for directory in _GATE_DIRECTORIES
             for name in _RESOLVERS if (root / directory / name).is_file()

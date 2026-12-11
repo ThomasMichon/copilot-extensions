@@ -444,14 +444,91 @@ def test_e13_side_environment_populates_payload_root_from_launcher_or_installed_
     )
     assert env_bridge["AGENT_BRIDGE_PAYLOAD_ROOT"] == str(installed_payload)
 
-    # 4. payload-dir with snapshot-provenance.json wins over launcher and installed-plugins.
-    snapshot_payload = home / ".agent-dispatch" / "snapshots" / "0.5.3"
-    write(snapshot_payload / "snapshot-provenance.json", "{}\n")
-    write(home / ".agent-dispatch" / "payload-dir", f"{snapshot_payload}\n")
-    env_snap = services.side_environment(
+    # 4. E26: stale payload-dir must NOT override live launcher, current-version snapshot, or installed-plugins.
+    stale_snapshot = home / ".agent-dispatch" / "snapshots" / "0.1.2-dev205"
+    write(stale_snapshot / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-dispatch" / "payload-dir", f"{stale_snapshot}\n")
+    env_dispatch_with_stale = services.side_environment(
         services.scrubbed_environment({}), home, "agent-dispatch", "legacy", pin_root=True,
     )
-    assert env_snap["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(snapshot_payload)
+    assert env_dispatch_with_stale["AGENT_DISPATCH_PAYLOAD_ROOT"] == str(launcher_payload)
+
+    # 5. Active current-version snapshot wins over installed-plugins and stale payload-dir when launcher unset.
+    active_snap = home / ".agent-index" / "snapshots" / "0.9.0-dev1"
+    stale_index_snap = home / ".agent-index" / "snapshots" / "0.1.0-dev100"
+    write(active_snap / "plugin.json", '{"name":"agent-index"}\n')
+    write(stale_index_snap / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-index" / "current-version", "0.9.0-dev1\n")
+    write(home / ".agent-index" / "payload-dir", f"{stale_index_snap}\n")
+    installed_index = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-index"
+    write(installed_index / "plugin.json", '{"name":"agent-index"}\n')
+    env_index = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-index", "legacy", pin_root=True,
+    )
+    assert env_index["AGENT_INDEX_PAYLOAD_ROOT"] == str(active_snap)
+
+    # 6. installed-plugins wins over stale payload-dir when neither launcher nor current-version snapshot exists.
+    stale_bridge_snap = home / ".agent-bridge" / "snapshots" / "0.1.0-dev100"
+    write(stale_bridge_snap / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-bridge" / "payload-dir", f"{stale_bridge_snap}\n")
+    env_bridge_with_stale = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-bridge", "legacy", pin_root=True,
+    )
+    assert env_bridge_with_stale["AGENT_BRIDGE_PAYLOAD_ROOT"] == str(installed_payload)
+
+    # 7. payload-dir is used only as last fallback when launcher, current-version snapshot, and installed-plugins are absent.
+    fallback_payload = home / ".agent-logger" / "snapshots" / "0.2.0"
+    write(fallback_payload / "snapshot-provenance.json", "{}\n")
+    write(home / ".agent-logger" / "payload-dir", f"{fallback_payload}\n")
+    env_logger = services.side_environment(
+        services.scrubbed_environment({}), home, "agent-logger", "legacy", pin_root=True,
+    )
+    assert env_logger["AGENT_LOGGER_PAYLOAD_ROOT"] == str(fallback_payload)
+
+
+def test_e26_installed_gaps_ignores_stale_payload_dir_when_live_source_is_current(
+    home: Path,
+) -> None:
+    """E26: stale ~/.<app>/payload-dir pointing to an ancient snapshot does not trigger false installed_gaps."""
+    from worktree_manager import footprint_migration_lifecycle as lifecycle
+
+    marked = lifecycle.ADMISSION_MARKER.decode("utf-8") + "\n"
+    unmarked = "# ancient pre-admission resolver\n"
+
+    # Case A: launcher PAYLOAD_ROOT is current (marked), payload-dir points to ancient unmarked snapshot.
+    stale_dispatch = home / ".agent-dispatch" / "snapshots" / "0.1.2-dev205"
+    current_dispatch = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-dispatch"
+    write(stale_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(current_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(home / ".agent-dispatch" / "payload-dir", f"{stale_dispatch}\n")
+    write(
+        home / ".local" / "bin" / "agent-dispatch.ps1",
+        f"$env:AGENT_DISPATCH_PAYLOAD_ROOT = '{current_dispatch}'\n",
+    )
+
+    # Case B: current-version snapshot is current (marked), payload-dir points to ancient unmarked snapshot.
+    stale_vault = home / ".agent-vault" / "snapshots" / "0.1.0-dev100"
+    current_vault = home / ".agent-vault" / "snapshots" / "0.4.2-dev1"
+    write(stale_vault / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(current_vault / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(home / ".agent-vault" / "current-version", "0.4.2-dev1\n")
+    write(home / ".agent-vault" / "payload-dir", f"{stale_vault}\n")
+
+    # Case C: installed-plugins is current (marked), payload-dir points to ancient unmarked snapshot.
+    stale_aw = home / ".agent-worktrees" / "snapshots" / "1.5.5-dev60"
+    current_aw = home / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    write(current_aw / "plugin.json", '{"name":"agent-worktrees"}\n')
+    write(stale_aw / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    write(current_aw / "scripts" / "installation-context" / "_installation_context_maintenance.py", marked)
+    write(home / ".agent-worktrees" / "payload-dir", f"{stale_aw}\n")
+
+    assert lifecycle.installed_gaps(home, ("agent-dispatch", "agent-vault", "agent-worktrees")) == {}
+
+    # If the actual live payload lacks the admission marker, installed_gaps still flags it!
+    write(current_dispatch / "scripts" / "installation-context" / "_installation_context_maintenance.py", unmarked)
+    gaps = lifecycle.installed_gaps(home, ("agent-dispatch", "agent-vault", "agent-worktrees"))
+    assert list(gaps) == ["agent-dispatch"]
+    assert str(current_dispatch) in gaps["agent-dispatch"][0]
 
 
 def test_e13_dispatch_runtime_gate_ps1_handles_empty_payload_root(tmp_path: Path) -> None:

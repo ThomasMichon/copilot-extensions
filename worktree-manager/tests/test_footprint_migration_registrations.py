@@ -573,7 +573,7 @@ def test_failed_switch_keep_keeps_legacy_held_and_enables_incoming(
     ) -> dict[str, Any]:
         nonlocal tripped
         if tripped:
-            return restore(target, record, directory)
+            return dict(restore(target, record, directory))
         tripped = True
         raise PermissionError(13, "launcher in use")
 
@@ -717,6 +717,102 @@ def test_pending_restart_systemd_service_held_stopped_and_restored(home: Path) -
     assert ["start", "agent-dispatch.service"] in calls
     assert state["agent-dispatch.service"] == "active"
     assert regs.read_ledger(home) == {}
+
+
+def test_e25_plan_refuses_unmodifiable_enabled_windows_tasks_upfront(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E25: --plan refuses enabled admin-owned/Highest scheduled tasks with exact schtasks commands."""
+    dispatch_profile(home)
+    world = World(home)
+    footprints = FakeFootprints(tmp_path / "fp", DISPATCH)
+    bridge_cmd = rf'pwsh.exe -File "{home}\.agent-bridge\start.ps1"'
+    dispatch_cmd = rf'pwsh.exe -File "{home}\.agent-dispatch\serve.ps1"'
+    codespaces_cmd = rf'pwsh.exe -File "{home}\.agent-codespaces\owner.ps1"'
+    ssh_cmd = rf'pwsh.exe -File "{home}\.agent-ssh\carrier.ps1"'
+    backend = FakeBackend([
+        Registration(
+            TASK, r"\Agent Bridge", bridge_cmd, enabled=True,
+            modifiable=False, unmodifiable_reason="requires-elevation",
+        ),
+        Registration(
+            TASK, r"\Agent Dispatch", dispatch_cmd, enabled=True,
+            modifiable=False, unmodifiable_reason="requires-elevation",
+        ),
+        # Already disabled by hand -> must NOT block plan!
+        Registration(
+            TASK, r"\Agent Codespaces", codespaces_cmd, enabled=False,
+            modifiable=False, unmodifiable_reason="requires-elevation",
+        ),
+        # SSH carrier -> excluded by matcher, must NOT block plan!
+        Registration(
+            TASK, r"\Agent SSH", ssh_cmd, enabled=True,
+            modifiable=False, unmodifiable_reason="requires-elevation",
+        ),
+    ])
+    steps = world.steps(footprints)
+    steps.registrations = backend
+    real_matcher = regs.Matcher
+    monkeypatch.setattr(regs, "Matcher", lambda h, **_kw: real_matcher(h, windows=True))
+
+    planned = run(migration.plan, home, steps, enumerator=world.enumerate)
+    assert planned["ready"] is False
+    refusals = [r for r in planned["refusals"] if r["reason"] == "registration-access-denied"]
+    assert len(refusals) == 1
+    refusal = refusals[0]
+    assert refusal["step"] == "quiesce"
+    assert refusal["registrations"] == [r"\Agent Bridge", r"\Agent Dispatch"]
+    assert refusal["commands"] == [
+        r'schtasks /Change /TN "\Agent Bridge" /DISABLE',
+        r'schtasks /Change /TN "\Agent Dispatch" /DISABLE',
+    ]
+    assert r'schtasks /Change /TN "\Agent Bridge" /DISABLE' in refusal["detail"]
+    assert r'schtasks /Change /TN "\Agent Dispatch" /DISABLE' in refusal["detail"]
+    assert backend.events == []  # strictly read-only
+
+    # After operator disables both tasks from an elevated prompt, plan becomes ready.
+    backend.items[f"{TASK}:\\Agent Bridge"] = Registration(
+        TASK, r"\Agent Bridge", bridge_cmd, enabled=False,
+        modifiable=False, unmodifiable_reason="requires-elevation",
+    )
+    backend.items[f"{TASK}:\\Agent Dispatch"] = Registration(
+        TASK, r"\Agent Dispatch", dispatch_cmd, enabled=False,
+        modifiable=False, unmodifiable_reason="requires-elevation",
+    )
+    planned_after = run(migration.plan, home, steps, enumerator=world.enumerate)
+    assert planned_after["ready"] is True, planned_after
+
+
+def test_e25_windows_backend_parses_modifiable_fields_from_task_json(home: Path) -> None:
+    """WindowsBackend._tasks() propagates modifiable/unmodifiableReason while staying compatible with minimal JSON."""
+    payload = [
+        {
+            "path": "\\", "name": "Agent Bridge", "state": "Ready", "enabled": True,
+            "modifiable": False, "unmodifiableReason": "requires-elevation",
+            "actions": [{"execute": "pwsh.exe", "arguments": str(home / ".agent-bridge")}],
+        },
+        {
+            "path": "\\", "name": "Agent Dispatch", "state": "Ready", "enabled": True,
+            "modifiable": True, "unmodifiableReason": None,
+            "actions": [{"execute": "pwsh.exe", "arguments": str(home / ".agent-dispatch")}],
+        },
+        {
+            "path": "\\", "name": "Legacy Mock", "state": "Ready", "enabled": True,
+            "actions": [{"execute": "pwsh.exe", "arguments": str(home / ".agent-index")}],
+        },
+    ]
+    backend = backends.WindowsBackend(
+        powershell=lambda _s, _e: (0, json.dumps(payload), ""),
+        registry=FakeWinreg(),
+    )
+    found = {item.name: item for item in backend.scan()}
+    assert found[r"\Agent Bridge"].modifiable is False
+    assert found[r"\Agent Bridge"].unmodifiable_reason == "requires-elevation"
+    assert found[r"\Agent Dispatch"].modifiable is True
+    assert found[r"\Agent Dispatch"].unmodifiable_reason is None
+    assert found[r"\Legacy Mock"].modifiable is None
+    assert found[r"\Legacy Mock"].unmodifiable_reason is None
+
 
 
 def test_active_bridge_systemd_service_suspends_autostart_without_stopping_live_service(
