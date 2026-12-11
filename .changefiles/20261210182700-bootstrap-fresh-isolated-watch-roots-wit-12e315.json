@@ -1,0 +1,9 @@
+{
+  "comment": "Bootstrap fresh isolated watch roots with subscriber_cwd/v1 on POSIX and Windows",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "dev"
+    }
+  ]
+}
