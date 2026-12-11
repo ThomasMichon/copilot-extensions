@@ -43,6 +43,15 @@ def status_from_master(
     return status
 
 
+def installation_state_root(invocation: Any) -> Path | None:
+    fresh = getattr(invocation, "fresh_installation", None)
+    return None if fresh is None else cast_path(fresh().state_root)
+
+
+def cast_path(value: Any) -> Path | None:
+    return value if isinstance(value, Path) else None
+
+
 def status_from_args(
     args: argparse.Namespace, *, state_root: Path | None = None,
 ) -> dict[str, Any] | None:
@@ -156,12 +165,12 @@ def run_master_command(
             req = {"role": args.role, "max_age_seconds": args.max_age_seconds}
             if args.reviewer:
                 req["reviewer"] = args.reviewer
-            if args.author:
-                req["author"] = args.author
             if args.after is not None:
                 req["after"] = args.after
             if args.limit is not None:
                 req["limit"] = args.limit
+            if args.cursor:
+                req["cursor"] = args.cursor
             return _emit(args, client.worklists(args.target, req))
         if sub == "next-actions":
             req = {"reviewer": args.reviewer, "max_age_seconds": args.max_age_seconds}
@@ -169,6 +178,8 @@ def run_master_command(
                 req["after"] = args.after
             if args.limit is not None:
                 req["limit"] = args.limit
+            if args.cursor:
+                req["cursor"] = args.cursor
             return _emit(args, client.next_actions(args.target, req))
         if sub == "audit":
             req = {"number": args.number, "max_age_seconds": args.max_age_seconds}
@@ -214,9 +225,9 @@ def add_parser(subparsers: Any) -> None:
     worklists.add_argument("--target", required=True, help="configured master target slug")
     worklists.add_argument("--role", choices=("reviewer", "author"), default="reviewer")
     worklists.add_argument("--reviewer", default=None, help="reviewer actor login")
-    worklists.add_argument("--author", default=None, help="author actor login")
     worklists.add_argument("--after", type=int, default=None, help="pagination offset")
     worklists.add_argument("--limit", type=int, default=None, help="maximum items per page")
+    worklists.add_argument("--cursor", default=None, help="projection cursor for pagination")
     worklists.add_argument("--max-age-seconds", type=int, default=1800)
     worklists.add_argument("--master-config", default=None, help=cfg_help)
     worklists.add_argument("--json", action="store_true", help="emit machine-readable JSON")
@@ -229,6 +240,7 @@ def add_parser(subparsers: Any) -> None:
     next_actions.add_argument("--reviewer", required=True, help="reviewer actor login")
     next_actions.add_argument("--after", type=int, default=None, help="pagination offset")
     next_actions.add_argument("--limit", type=int, default=None, help="maximum actions per page")
+    next_actions.add_argument("--cursor", default=None, help="projection cursor for pagination")
     next_actions.add_argument("--max-age-seconds", type=int, default=1800)
     next_actions.add_argument("--master-config", default=None, help=cfg_help)
     next_actions.add_argument("--json", action="store_true", help="emit machine-readable JSON")

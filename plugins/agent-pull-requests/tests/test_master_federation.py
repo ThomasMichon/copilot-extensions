@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from fleet_manager.gateway_service_channel import BODY_BYTES
-from fleet_manager.gateway_service_handler import RequestLifetime
+from fleet_manager.gateway_service_handler import BoundedServiceResponse, RequestLifetime
 from fleet_manager.local_service_handler import LocalCallerContext, LocalServiceRequest
 
 from agent_pull_requests import __main__ as cli_main
@@ -29,9 +29,9 @@ from agent_pull_requests.master_federation import (
     federated_fetch,
     load_master_config,
 )
+from agent_pull_requests.repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
 from agent_pull_requests.repository_contract import RepositoryIdentity
 from agent_pull_requests.repository_projection import RepositoryProjection
-from agent_pull_requests.repository_subscriptions import PROTOCOL as REPOSITORY_PROTOCOL
 from agent_pull_requests.watch_contract import PRSnapshot
 from agent_pull_requests.watch_daemon import WatchDaemon
 from agent_pull_requests.watch_gateway import WatchGateway, WatchScopeBinding
@@ -62,6 +62,7 @@ class _FakeRepositoryGatewayServer:
         self.head_sha = "a" * 40
         self.reviews: list[dict[str, Any]] = []
         self.reviews_complete: bool | None = True
+        self.review_decision: str | None = None
         self.redirect_next = False
         self.oversized_next = False
         server_ref = self
@@ -212,6 +213,11 @@ class _FakeRepositoryGatewayServer:
                                     "draft": False,
                                     "reviews": list(server_ref.reviews),
                                     "reviews_complete": server_ref.reviews_complete,
+                                    **(
+                                        {"review_decision": server_ref.review_decision}
+                                        if server_ref.review_decision is not None
+                                        else {}
+                                    ),
                                     "updated_at": "2026-12-11T08:00:00Z",
                                 },
                             }
@@ -359,8 +365,10 @@ def _write_config(path: Path, data: dict[str, Any]) -> Path:
     return path
 
 
-def test_real_shipped_repository_gateway_interoperability(tmp_path: Path) -> None:
-    """MasterClient interoperates end-to-end with the actual shipped WatchGateway handler."""
+def test_real_shipped_repository_gateway_interoperability(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """MasterClient and CLI interoperate end-to-end with the actual shipped WatchGateway."""
     now = int(time.time())
     store = ReplayStore(
         tmp_path, "ns-real", clock=lambda: float(now),
@@ -371,51 +379,41 @@ def test_real_shipped_repository_gateway_interoperability(tmp_path: Path) -> Non
         "ns-real", "github", "https://api.github.com", "reviewer-a", "owner/real",
     )
     projection = RepositoryProjection(store, (identity,))
-    snap = decode_snapshot(
-        {
-            "schema": "agent-worktrees.pr-snapshot",
-            "version": 1,
-            "provider": "github",
-            "api_base": "https://api.github.com",
-            "repo": "owner/real",
-            "pr": 77,
-            "pr_state": "open",
-            "merged": False,
-            "head_sha": "a" * 40,
-            "base_ref": "main",
-            "base_sha": "b" * 40,
-            "mergeable": True,
-            "checks_state": "success",
-            "checks_complete": True,
-            "title": "Real gateway PR",
-            "draft": False,
-            "reviews": [
-                {
-                    "id": 10,
-                    "state": "CHANGES_REQUESTED",
-                    "user": "reviewer-a",
-                    "commit_id": "a" * 40,
-                    "dismissed": False,
-                    "submitted_at": "2026-12-11T08:05:00Z",
-                },
-                {
-                    "id": 9,
-                    "state": "APPROVED",
-                    "user": "reviewer-a",
-                    "commit_id": "a" * 40,
-                    "dismissed": False,
-                    "submitted_at": "2026-12-11T08:00:00Z",
-                },
-            ],
-            "reviews_complete": True,
-            "updated_at": "2026-12-11T08:05:00Z",
-        },
-        "owner/real",
-        77,
-    )
+
+    def _make_snap(num: int) -> PRSnapshot:
+        return decode_snapshot(
+            {
+                "schema": "agent-worktrees.pr-snapshot",
+                "version": 1,
+                "provider": "github",
+                "api_base": "https://api.github.com",
+                "repo": "owner/real",
+                "pr": num,
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "a" * 40,
+                "base_ref": "main",
+                "base_sha": "b" * 40,
+                "mergeable": True,
+                "checks_state": "success",
+                "checks_complete": True,
+                "title": f"Real gateway PR {num}",
+                "draft": False,
+                "author": "author-a",
+                "reviews": [],
+                "reviews_complete": True,
+                "updated_at": "2026-12-11T08:05:00Z",
+            },
+            "owner/real",
+            num,
+        )
+
     projection.apply(
-        {identity.key: {"outcome": "complete", "numbers": [77], "pages": 1, "error": ""}},
-        {(identity.key, "owner/real", 77): snap},
+        {identity.key: {"outcome": "complete", "numbers": [77, 78], "pages": 1, "error": ""}},
+        {
+            (identity.key, "owner/real", 77): _make_snap(77),
+            (identity.key, "owner/real", 78): _make_snap(78),
+        },
         expires_at=now + 60,
     )
     gateway = WatchGateway(
@@ -454,6 +452,8 @@ def test_real_shipped_repository_gateway_interoperability(tmp_path: Path) -> Non
                 lifetime=RequestLifetime(),
             )
             resp = asyncio.run(repository_gateway.handle(gateway, req))
+            if not isinstance(resp, BoundedServiceResponse):
+                raise AssertionError(f"unexpected response type: {type(resp)!r}")
             self.send_response(resp.status)
             for name, val in resp.headers:
                 self.send_header(name, val)
@@ -471,24 +471,66 @@ def test_real_shipped_repository_gateway_interoperability(tmp_path: Path) -> Non
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
-        client = MasterClient(
-            MasterConfig(url=f"http://127.0.0.1:{httpd.server_address[1]}"),
-            clock=lambda: float(now),
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        cfg_path = _write_config(
+            tmp_path / "real-master.json",
+            {"schema": SCHEMA, "version": 1, "url": url},
         )
+        client = MasterClient(MasterConfig(url=url), clock=lambda: float(now))
         listing = client.list_repositories()
         assert listing["protocol"] == REPOSITORY_PROTOCOL
         assert listing["repositories"][0]["target"] == "real-repo"
         snap_out, status_out = client.fetch_pr("owner/real", 77)
         assert snap_out.head_sha == "a" * 40
-        assert snap_out.review_decision == "CHANGES_REQUESTED"
+        assert snap_out.review_decision == ""
         assert status_out["source"] == "master"
         assert status_out["repo"] == "owner/real"
         audit_doc = client.audit("real-repo", {"number": 77, "reviewer": "reviewer-a"})
         assert audit_doc["pull"]["number"] == 77
-        assert client.worklists(
-            "real-repo", {"role": "reviewer", "reviewer": "reviewer-a"},
-        )["total"] == 1
-        assert "next_actions" in client.next_actions("real-repo", {"reviewer": "reviewer-a"})
+
+        # CLI worklists (--role author and paginated --role reviewer with --cursor).
+        rc = cli_main.main(
+            ["master", "worklists", "--target", "real-repo", "--role", "author",
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        author_wl = json.loads(capsys.readouterr().out)
+        assert author_wl["role"] == "author"
+
+        rc = cli_main.main(
+            ["master", "worklists", "--target", "real-repo", "--role", "reviewer",
+             "--reviewer", "reviewer-a", "--limit", "1",
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        wl_p1 = json.loads(capsys.readouterr().out)
+        assert wl_p1["more"] is True
+        rc = cli_main.main(
+            ["master", "worklists", "--target", "real-repo", "--role", "reviewer",
+             "--reviewer", "reviewer-a", "--after", str(wl_p1["next_after"]),
+             "--limit", "1", "--cursor", wl_p1["cursor"],
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        wl_p2 = json.loads(capsys.readouterr().out)
+        assert wl_p2["returned"] == 1
+
+        # CLI next-actions paginated second page using --cursor.
+        rc = cli_main.main(
+            ["master", "next-actions", "--target", "real-repo", "--reviewer", "reviewer-a",
+             "--limit", "1", "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        na_p1 = json.loads(capsys.readouterr().out)
+        assert na_p1["more"] is True
+        rc = cli_main.main(
+            ["master", "next-actions", "--target", "real-repo", "--reviewer", "reviewer-a",
+             "--after", str(na_p1["next_after"]), "--limit", "1", "--cursor", na_p1["cursor"],
+             "--master-config", str(cfg_path), "--json"]
+        )
+        assert rc == 0
+        na_p2 = json.loads(capsys.readouterr().out)
+        assert len(na_p2["next_actions"]) == 1
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -541,31 +583,51 @@ def test_load_master_config_validation(tmp_path: Path) -> None:
         load_master_config(bad_extra)
 
 
-def test_authorization_header_constructed_without_masking(tmp_path: Path) -> None:
-    """Verify the actual wire Authorization header sent over HTTP matches token bytes."""
-    expected_value = "fed-fixture-9f31a7b2c4d8"
+def test_authorization_header_reused_across_requests_and_refreshed_on_403(tmp_path: Path) -> None:
+    """Verify wire Authorization header bytes, bounded credential reuse, and 403 invalidation."""
+    expected_v1 = "fed-fixture-9f31a7b2c4d8"
+    expected_v2 = "fed-fixture-rotated-1234"
     expected_scheme = "Bear" + "er "
-    expected_header = expected_scheme + expected_value
-    server = _FakeRepositoryGatewayServer(required_auth=expected_header)
+    server = _FakeRepositoryGatewayServer(required_auth=expected_scheme + expected_v1)
+    counter = tmp_path / "calls.txt"
+    token_file = tmp_path / "tok.txt"
+    token_file.write_text(expected_v1, encoding="utf-8")
+    cred_script = tmp_path / "emit_tok.py"
+    cred_script.write_text(
+        "from pathlib import Path\n"
+        f"c = Path({str(counter)!r})\n"
+        "c.write_text(str(int(c.read_text()) + 1 if c.exists() else 1))\n"
+        f"print(Path({str(token_file)!r}).read_text().strip())\n",
+        encoding="utf-8",
+    )
     try:
-        cred_script = tmp_path / "emit_tok.py"
-        cred_script.write_text(f"print({expected_value!r})\n", encoding="utf-8")
         client = MasterClient(
             MasterConfig(
                 url=server.url,
                 credential_command=(sys.executable, str(cred_script)),
+                credential_ttl_seconds=300,
                 targets={"owner/sample": "sample-repo"},
-            )
+            ),
+            clock=lambda: float(server.now),
         )
-        health = client.health()
-        assert health["protocol"] == REPOSITORY_PROTOCOL
-        assert server.received_headers[-1]["authorization"] == expected_header
+        # Multiple requests reuse one credential subprocess call.
+        for _ in range(5):
+            client.fetch_pr("owner/sample", 42)
+        assert int(counter.read_text()) == 1
+        assert server.received_headers[-1]["authorization"] == expected_scheme + expected_v1
         assert "*" not in server.received_headers[-1]["authorization"]
+
+        # Rotate required auth on server -> first 403 invalidates cache and refreshes once.
+        token_file.write_text(expected_v2, encoding="utf-8")
+        server.required_auth = expected_scheme + expected_v2
+        client.fetch_pr("owner/sample", 42)
+        assert int(counter.read_text()) == 2
+        assert server.received_headers[-1]["authorization"] == expected_scheme + expected_v2
     finally:
         server.close()
 
 
-def test_review_ordering_dismissal_and_incomplete_reviews() -> None:
+def test_review_decision_preserves_authoritative_aggregate_only() -> None:
     server = _FakeRepositoryGatewayServer()
     try:
         client = MasterClient(
@@ -574,16 +636,8 @@ def test_review_ordering_dismissal_and_incomplete_reviews() -> None:
             ),
             clock=lambda: float(server.now),
         )
-        # Reversed string-ID order: ID 10 (later CHANGES_REQUESTED) precedes ID 9 (APPROVED).
+        # Without an authoritative upstream aggregate review_decision, stay unknown ("").
         server.reviews = [
-            {
-                "id": 10,
-                "state": "CHANGES_REQUESTED",
-                "user": "reviewer-a",
-                "commit_id": server.head_sha,
-                "dismissed": False,
-                "submitted_at": "2026-12-11T08:10:00Z",
-            },
             {
                 "id": 9,
                 "state": "APPROVED",
@@ -593,42 +647,15 @@ def test_review_ordering_dismissal_and_incomplete_reviews() -> None:
                 "submitted_at": "2026-12-11T08:05:00Z",
             },
         ]
-        snap, _ = client.fetch_pr("owner/sample", 42)
-        assert snap.review_decision == "CHANGES_REQUESTED"
-
-        # Missing submitted_at -> unknown (empty) rather than guessing by ID string order.
-        server.reviews = [
-            {
-                "id": 10,
-                "state": "APPROVED",
-                "user": "reviewer-a",
-                "commit_id": server.head_sha,
-                "dismissed": False,
-            }
-        ]
+        server.review_decision = None
         snap, _ = client.fetch_pr("owner/sample", 42)
         assert snap.review_decision == ""
 
-        # Dismissed approval with complete reviews -> REVIEW_REQUIRED (not unknown).
-        server.reviews = [
-            {
-                "id": 11,
-                "state": "APPROVED",
-                "user": "reviewer-a",
-                "commit_id": server.head_sha,
-                "dismissed": True,
-                "submitted_at": "2026-12-11T08:15:00Z",
-            }
-        ]
-        server.reviews_complete = True
-        snap, _ = client.fetch_pr("owner/sample", 42)
-        assert snap.review_decision == "REVIEW_REQUIRED"
-
-        # Incomplete reviews -> empty unknown state.
-        server.reviews = []
-        server.reviews_complete = False
-        snap, _ = client.fetch_pr("owner/sample", 42)
-        assert snap.review_decision == ""
+        # Authoritative upstream aggregate review_decision is preserved verbatim.
+        for value in ("APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"):
+            server.review_decision = value
+            snap, _ = client.fetch_pr("owner/sample", 42)
+            assert snap.review_decision == value
     finally:
         server.close()
 
@@ -677,6 +704,27 @@ def test_identity_mismatch_closed_unmerged_staleness_and_malformed_discovery() -
             disc_client.covers("owner/sample")
         assert exc.value.code == "master_response_invalid"
         assert disc_client.covers("owner/sample") is True
+
+        # Ambiguous owner/repo slug across providers must fail closed during discovery.
+        server.extra_repos.append(
+            {
+                "target": "sample-gitea",
+                "identity": {
+                    "namespace": server.namespace,
+                    "provider": "gitea",
+                    "endpoint": "https://forge.example",
+                    "account": "reviewer-a",
+                    "repo": "owner/sample",
+                },
+                "inventory": {"outcome": "complete", "observed_at": server.now},
+                "known_members": 1,
+            }
+        )
+        ambig_client = MasterClient(MasterConfig(url=server.url, auto_discover=True))
+        with pytest.raises(MasterUnavailableError) as exc:
+            ambig_client.resolve_target("owner/sample")
+        assert exc.value.code == "master_target_ambiguous"
+        server.extra_repos.clear()
 
         # Redirects and oversized responses still fail closed.
         server.redirect_next = True
@@ -742,18 +790,9 @@ def test_discovery_ttl_refresh_and_fail_closed_retention() -> None:
         server.close()
 
 
-def test_watch_daemon_fires_review_changed_on_dismissal_from_master() -> None:
+def test_watch_daemon_fires_review_changed_on_authoritative_decision_transition() -> None:
     server = _FakeRepositoryGatewayServer()
-    server.reviews = [
-        {
-            "id": 1,
-            "state": "APPROVED",
-            "user": "reviewer-a",
-            "commit_id": server.head_sha,
-            "dismissed": False,
-            "submitted_at": "2026-12-11T08:00:00Z",
-        }
-    ]
+    server.review_decision = "APPROVED"
     fired_events: list[Any] = []
     fired_signal = threading.Event()
     direct_calls: list[tuple[str, int]] = []
@@ -793,17 +832,7 @@ def test_watch_daemon_fires_review_changed_on_dismissal_from_master() -> None:
             assert reg.get("registered") is True
             time.sleep(0.15)
             assert not fired_signal.is_set()
-            # Dismiss the only approval -> REVIEW_REQUIRED -> fires review_changed!
-            server.reviews = [
-                {
-                    "id": 1,
-                    "state": "APPROVED",
-                    "user": "reviewer-a",
-                    "commit_id": server.head_sha,
-                    "dismissed": True,
-                    "submitted_at": "2026-12-11T08:00:00Z",
-                }
-            ]
+            server.review_decision = "REVIEW_REQUIRED"
             assert fired_signal.wait(timeout=3.0)
             assert "review_changed" in fired_events[0].transitions
             assert direct_calls == []
@@ -856,6 +885,20 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
         assert st["source"] == "master"
         assert st["state"] == "OPEN"
 
+        # `status` with --worktrees-command still uses installation federation for covered repo.
+        monkeypatch.setattr(
+            cli_main,
+            "_cmd_native",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected native call")),
+        )
+        rc = cli_main.main(
+            ["status", "--repo", "owner/sample", "--number", "42",
+             "--worktrees-command", sys.executable, "--json"]
+        )
+        assert rc == 0
+        st_wt = json.loads(capsys.readouterr().out)
+        assert st_wt["source"] == "master"
+
         # Governed `serve --master-config PATH` forwards master_config to watch_entry.ensure().
         seen: list[tuple[Any, float, str | None]] = []
 
@@ -870,12 +913,12 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
         assert rc == 0
         assert seen == [(fake_inv, 15.0, str(cfg_path))]
 
-        # `wait` returns immediately with exit 0 when master reports MERGED.
+        # `wait` with --worktrees-command uses master and returns 0 on MERGED.
         server.pr_state = "closed"
         server.merged = True
         rc = cli_main.main(
             ["wait", "--repo", "owner/sample", "--number", "42", "--interval", "0.1",
-             "--timeout", "2", "--json"]
+             "--timeout", "2", "--worktrees-command", sys.executable, "--json"]
         )
         assert rc == 0
         wt = json.loads(capsys.readouterr().out)
@@ -883,3 +926,75 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
         assert wt["timedOut"] is False
     finally:
         server.close()
+
+
+def test_governed_restart_preserves_custom_master_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restart preserves an incumbent's custom masterConfig absent from env/state_root."""
+    from contextlib import contextmanager
+
+    from zdd.cutover import CutoverResult
+
+    from agent_pull_requests.watch_journal import WatchJournal
+
+    custom_cfg = _write_config(
+        tmp_path / "custom-elsewhere.json",
+        {"schema": SCHEMA, "version": 1, "url": "http://127.0.0.1:19999"},
+    )
+    inst_state = tmp_path / "inst-state"
+    inst_state.mkdir(mode=0o700)
+    run_root = tmp_path / "run-root"
+    run_root.mkdir(mode=0o700)
+    plugin_root = tmp_path / "plugin-root"
+    plugin_root.mkdir(mode=0o700)
+    (plugin_root / "deploy-manifest.json").write_bytes(b'{"ok":true}')
+
+    @contextmanager
+    def _tx(**_kw: Any) -> Any:
+        yield SimpleNamespace()
+
+    inst = SimpleNamespace(
+        state_root=inst_state,
+        run_root=run_root,
+        plugin_root=plugin_root,
+        transaction=_tx,
+    )
+    fake_runtime = SimpleNamespace(runtime_version="1.0.0")
+    inv = SimpleNamespace(
+        require_current=lambda: None,
+        fresh_installation=lambda: inst,
+        runtime=fake_runtime,
+    )
+    fake_owner = SimpleNamespace(
+        instance=SimpleNamespace(runtime=fake_runtime),
+        health=lambda **_kw: {"masterConfig": str(custom_cfg.resolve())},
+    )
+    forwarded: list[str | None] = []
+
+    monkeypatch.setattr(watch_entry, "preflight_watch_state", lambda *_a, **_kw: None)
+    monkeypatch.setattr(watch_entry, "incumbent", lambda *_a, **_kw: fake_owner)
+    monkeypatch.setattr(
+        "agent_pull_requests.watch_transition_fresh.bootstrap_fresh_isolated_root",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "agent_pull_requests.watch_transition_fresh.has_pending_fresh_bootstrap",
+        lambda *_a, **_kw: True,
+    )
+    monkeypatch.setattr(
+        WatchJournal,
+        "begin",
+        staticmethod(lambda *_a, **_kw: SimpleNamespace(_document={"phase": "complete"})),
+    )
+
+    def _fake_run_target(
+        _journal: Any, _inv: Any, *, poll_interval: float, timeout: float,
+        master_config: str | None = None,
+    ) -> CutoverResult:
+        forwarded.append(master_config)
+        return CutoverResult(ok=True)
+
+    monkeypatch.setattr(watch_entry, "run_target", _fake_run_target)
+    assert watch_entry.ensure(inv, restart=True) is True  # type: ignore[arg-type]
+    assert forwarded == [str(custom_cfg.resolve())]

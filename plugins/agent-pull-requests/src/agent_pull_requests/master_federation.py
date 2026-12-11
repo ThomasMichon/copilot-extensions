@@ -17,19 +17,19 @@ import re
 import ssl
 import stat
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from agent_procutil import no_window_kwargs
 
-from .repository_subscriptions import PROTOCOL as REPOSITORY_PROTOCOL
+from .repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
 from .watch_contract import PRSnapshot
 
 SCHEMA = "agent-pull-requests.master-federation/v1"
@@ -37,6 +37,7 @@ VERSION = 1
 DEFAULT_MAX_AGE_SECONDS = 1800
 DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_DISCOVERY_TTL_SECONDS = 300
+DEFAULT_CREDENTIAL_TTL_SECONDS = 300
 MAX_CONFIG_BYTES = 65_536
 MAX_RESPONSE_BYTES = 1_048_576
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -127,6 +128,7 @@ class MasterConfig:
     targets: dict[str, str] = field(default_factory=dict)
     auto_discover: bool = True
     discovery_ttl_seconds: int = DEFAULT_DISCOVERY_TTL_SECONDS
+    credential_ttl_seconds: int = DEFAULT_CREDENTIAL_TTL_SECONDS
 
     def __post_init__(self) -> None:
         _validate_url(self.url)
@@ -145,6 +147,11 @@ class MasterConfig:
             or not 1 <= self.discovery_ttl_seconds <= 3600
         ):
             raise ValueError("discovery_ttl_seconds must be an integer between 1 and 3600")
+        if (
+            type(self.credential_ttl_seconds) is not int
+            or not 1 <= self.credential_ttl_seconds <= 3600
+        ):
+            raise ValueError("credential_ttl_seconds must be an integer between 1 and 3600")
 
 
 def load_master_config(path: Path) -> MasterConfig:
@@ -162,7 +169,7 @@ def load_master_config(path: Path) -> MasterConfig:
     allowed = {
         "schema", "version", "url", "credential_command",
         "max_age_seconds", "timeout_seconds", "ca_file",
-        "targets", "auto_discover", "discovery_ttl_seconds",
+        "targets", "auto_discover", "discovery_ttl_seconds", "credential_ttl_seconds",
     }
     extra = set(data) - allowed
     if extra:
@@ -186,6 +193,7 @@ def load_master_config(path: Path) -> MasterConfig:
         targets=_validate_targets(data.get("targets")),
         auto_discover=data.get("auto_discover", True),
         discovery_ttl_seconds=data.get("discovery_ttl_seconds", DEFAULT_DISCOVERY_TTL_SECONDS),
+        credential_ttl_seconds=data.get("credential_ttl_seconds", DEFAULT_CREDENTIAL_TTL_SECONDS),
     )
 
 
@@ -218,70 +226,15 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise MasterUnavailableError("master_redirect_refused", f"HTTP {code}")
 
 
-def _parse_iso_timestamp(value: object) -> float | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc).timestamp()
-
-
-def _review_id_order(value: object) -> tuple[int, int, str]:
-    if type(value) is int:
-        return (0, value, "")
-    if isinstance(value, str) and value.isdigit():
-        return (0, int(value), value)
-    return (1, 0, str(value or ""))
+_AUTHORITATIVE_DECISIONS = frozenset({"APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"})
 
 
 def _derive_review_decision(facts: dict[str, Any]) -> str:
-    """Derive a deterministic review decision from complete, chronologically ordered reviews.
-
-    Returns ``""`` only when review evidence is incomplete or lacks authoritative
-    ordering metadata; returns ``"REVIEW_REQUIRED"`` when reviews are complete
-    with zero active verdicts (including after an approval dismissal) so watch
-    transitions can distinguish dismissal from unknown state.
-    """
-    if facts.get("reviews_complete") is not True:
-        return ""
-    reviews = facts.get("reviews")
-    if not isinstance(reviews, list):
-        return ""
-    head_sha = str(facts.get("head_sha") or "")
-    ordered: list[tuple[float, tuple[int, int, str], str, str]] = []
-    for entry in reviews:
-        if not isinstance(entry, dict) or entry.get("dismissed") is True:
-            continue
-        state = str(entry.get("state") or "").upper()
-        if state not in ("APPROVED", "CHANGES_REQUESTED", "REQUEST_CHANGES"):
-            continue
-        commit_id = str(entry.get("commit_id") or "")
-        if head_sha and commit_id and commit_id != head_sha:
-            continue
-        user = str(entry.get("user") or "").casefold()
-        if not user:
-            return ""
-        submitted_ts = _parse_iso_timestamp(entry.get("submitted_at"))
-        if submitted_ts is None:
-            return ""
-        ordered.append((submitted_ts, _review_id_order(entry.get("id")), user, state))
-    ordered.sort(key=lambda item: (item[0], item[1]))
-    latest_by_user: dict[str, str] = {}
-    for _, _, user, state in ordered:
-        latest_by_user[user] = state
-    states = set(latest_by_user.values())
-    if "CHANGES_REQUESTED" in states or "REQUEST_CHANGES" in states:
-        return "CHANGES_REQUESTED"
-    if "APPROVED" in states:
-        return "APPROVED"
-    return "REVIEW_REQUIRED"
+    """Preserve only an authoritative upstream aggregate decision; never synthesize one."""
+    decision = facts.get("review_decision")
+    if isinstance(decision, str) and decision in _AUTHORITATIVE_DECISIONS:
+        return decision
+    return ""
 
 
 def _pr_url(identity: dict[str, Any], repo: str, number: int) -> str:
@@ -443,44 +396,71 @@ class MasterClient:
         self._monotonic = monotonic_clock
         self._credential_runner = credential_runner
         self._discovered_targets: dict[str, str] | None = None
+        self._ambiguous_repos: set[str] = set()
         self._discovered_at: float | None = None
         self._known_covered: set[str] = set(config.targets.keys())
         self._bindings: dict[str, _TargetBinding] = {}
+        self._auth_lock = threading.Lock()
+        self._cached_auth: str | None = None
+        self._auth_expires_at: float = 0.0
 
-    def _authorize(self) -> str | None:
+    def _authorize(self, *, force_refresh: bool = False) -> str | None:
         if not self.config.credential_command:
             return None
-        try:
-            if self._credential_runner is not None:
-                proc = self._credential_runner(
-                    self.config.credential_command, self.config.timeout_seconds,
+        with self._auth_lock:
+            now = self._monotonic()
+            if (
+                not force_refresh
+                and self._cached_auth is not None
+                and now < self._auth_expires_at
+            ):
+                return self._cached_auth
+            try:
+                if self._credential_runner is not None:
+                    proc = self._credential_runner(
+                        self.config.credential_command, self.config.timeout_seconds,
+                    )
+                else:
+                    proc = subprocess.run(  # noqa: S603 - explicit validated absolute argv
+                        list(self.config.credential_command),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                        timeout=min(10.0, self.config.timeout_seconds),
+                        **no_window_kwargs(),
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._cached_auth = None
+                self._auth_expires_at = 0.0
+                raise MasterUnavailableError("master_credential_unavailable", str(exc)) from None
+            token = proc.stdout.rstrip("\r\n")
+            if (
+                proc.returncode != 0
+                or not 1 <= len(token) <= 16384
+                or not token.isascii()
+                or any(not ch.isprintable() or ch.isspace() for ch in token)
+            ):
+                self._cached_auth = None
+                self._auth_expires_at = 0.0
+                raise MasterUnavailableError(
+                    "master_credential_unavailable", "invalid credential output",
                 )
-            else:
-                proc = subprocess.run(  # noqa: S603 - explicit validated absolute argv
-                    list(self.config.credential_command),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=min(10.0, self.config.timeout_seconds),
-                    **no_window_kwargs(),
-                )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise MasterUnavailableError("master_credential_unavailable", str(exc)) from None
-        token = proc.stdout.rstrip("\r\n")
-        if (
-            proc.returncode != 0
-            or not 1 <= len(token) <= 16384
-            or not token.isascii()
-            or any(not ch.isprintable() or ch.isspace() for ch in token)
-        ):
-            raise MasterUnavailableError(
-                "master_credential_unavailable", "invalid credential output",
-            )
-        # Split scheme literal before binding to avoid upstream credential-pattern masking.
-        scheme = "Bear" + "er "
-        return scheme + token
+            # Split scheme literal before binding to avoid upstream credential-pattern masking.
+            scheme = "Bear" + "er "
+            header = scheme + token
+            self._cached_auth = header
+            self._auth_expires_at = self._monotonic() + self.config.credential_ttl_seconds
+            return header
+
+    def _invalidate_auth(self, failed_header: str | None) -> None:
+        if failed_header is None:
+            return
+        with self._auth_lock:
+            if self._cached_auth == failed_header:
+                self._cached_auth = None
+                self._auth_expires_at = 0.0
 
     def _opener(self) -> urllib.request.OpenerDirector:
         handlers: list[urllib.request.BaseHandler] = [
@@ -497,29 +477,38 @@ class MasterClient:
     def _exchange(
         self, method: str, path: str, body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        headers = {"Accept": "application/json, application/x-ndjson"}
-        auth_header = self._authorize()
-        if auth_header is not None:
-            headers["Authorization"] = auth_header
-        data: bytes | None = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        req = urllib.request.Request(  # noqa: S310 - scheme validated in _validate_url
-            self.config.url + path, data=data, headers=headers, method=method,
-        )
-        try:
-            with self._opener().open(req, timeout=self.config.timeout_seconds) as resp:
-                status = getattr(resp, "status", 200)
-                if status != 200:
-                    raise MasterUnavailableError("master_http_error", f"HTTP {status}")
-                raw = resp.read(MAX_RESPONSE_BYTES + 1)
-        except MasterUnavailableError:
-            raise
-        except urllib.error.HTTPError as exc:
-            raise MasterUnavailableError("master_http_error", f"HTTP {exc.code}") from None
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            raise MasterUnavailableError("master_unreachable", str(exc)) from None
+        for attempt in range(2):
+            headers = {"Accept": "application/json, application/x-ndjson"}
+            auth_header = self._authorize(force_refresh=attempt > 0)
+            if auth_header is not None:
+                headers["Authorization"] = auth_header
+            data: bytes | None = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            req = urllib.request.Request(  # noqa: S310 - scheme validated in _validate_url
+                self.config.url + path, data=data, headers=headers, method=method,
+            )
+            try:
+                with self._opener().open(req, timeout=self.config.timeout_seconds) as resp:
+                    status = getattr(resp, "status", 200)
+                    if status != 200:
+                        raise MasterUnavailableError("master_http_error", f"HTTP {status}")
+                    raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                break
+            except MasterUnavailableError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if (
+                    exc.code in (401, 403)
+                    and attempt == 0
+                    and self.config.credential_command
+                ):
+                    self._invalidate_auth(auth_header)
+                    continue
+                raise MasterUnavailableError("master_http_error", f"HTTP {exc.code}") from None
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                raise MasterUnavailableError("master_unreachable", str(exc)) from None
         if len(raw) > MAX_RESPONSE_BYTES:
             raise MasterUnavailableError("master_response_too_large")
         try:
@@ -625,12 +614,20 @@ class MasterClient:
     def _refresh_discovery(self) -> dict[str, str]:
         info = self.list_repositories()
         discovered: dict[str, str] = {}
+        ambiguous: set[str] = set()
         for item in info["repositories"]:
             key = item["identity"]["repo"].casefold()
-            discovered[key] = item["target"]
+            target = item["target"]
+            if key in ambiguous or (key in discovered and discovered[key] != target):
+                ambiguous.add(key)
+                discovered.pop(key, None)
+            else:
+                discovered[key] = target
         self._discovered_targets = discovered
+        self._ambiguous_repos = ambiguous
         self._discovered_at = self._monotonic()
         self._known_covered.update(discovered.keys())
+        self._known_covered.update(ambiguous)
         self._bindings.clear()
         return discovered
 
@@ -648,6 +645,11 @@ class MasterClient:
         )
         if stale:
             self._refresh_discovery()
+        if key in self._ambiguous_repos:
+            raise MasterUnavailableError(
+                "master_target_ambiguous",
+                f"multiple master targets match {repo!r}; configure an explicit target mapping",
+            )
         discovered = self._discovered_targets
         return None if discovered is None else discovered.get(key)
 

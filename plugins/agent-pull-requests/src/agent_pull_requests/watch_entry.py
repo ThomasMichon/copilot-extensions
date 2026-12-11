@@ -160,10 +160,36 @@ def incumbent(
     return client
 
 
+def _inherited_master_config(
+    invocation: WatchInvocation, *, timeout: float,
+) -> str | None:
+    try:
+        endpoint = dial(invocation)
+    except Exception:
+        return None
+    if endpoint is None:
+        return None
+    try:
+        health = request(
+            *endpoint, kind="health", key=uuid4().hex, payload={},
+            request_deadline_s=min(5.0, timeout), completion_timeout_s=min(5.0, timeout),
+        )
+    except DaemonUnavailable:
+        return None
+    value = health.get("masterConfig")
+    return value if isinstance(value, str) and value else None
+
+
 def run_target(
     journal: WatchJournal, invocation: WatchInvocation, *, poll_interval: float, timeout: float,
     master_config: str | None = None,
 ) -> CutoverResult:
+    effective_master = (
+        master_config
+        if master_config is not None
+        else _inherited_master_config(invocation, timeout=timeout)
+    )
+
     def spawn(port: int, instance_id: str) -> Any:
         invocation.require_current()
         installation = invocation.fresh_installation()
@@ -178,8 +204,8 @@ def run_target(
             "--passive-instance", instance_id, "--port", str(port),
             "--poll-interval", str(poll_interval),
         ]
-        if master_config is not None:
-            argv.extend(["--master-config", master_config])
+        if effective_master is not None:
+            argv.extend(["--master-config", effective_master])
         return spawn_daemon(
             argv,
             cwd=invocation.runtime.runtime_root,
@@ -219,15 +245,18 @@ def ensure(
             )
         preflight_watch_state(installation.state_root, installation=installation, guard=guard)
         owner = incumbent(invocation, guard, timeout=timeout)
+        incumbent_master = (
+            None if owner is None else owner.health(timeout=timeout).get("masterConfig")
+        )
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
-            if master_config is not None:
-                running_master = owner.health(timeout=timeout).get("masterConfig")
-                if running_master != effective_master:
-                    raise PermissionError(
-                        "running watch owner uses a different master configuration; "
-                        "run 'agent-pull-requests restart' or stop it first"
-                    )
+            if master_config is not None and incumbent_master != effective_master:
+                raise PermissionError(
+                    "running watch owner uses a different master configuration; "
+                    "run 'agent-pull-requests restart' or stop it first"
+                )
             return True
+        if master_config is None and effective_master is None and isinstance(incumbent_master, str):
+            effective_master = effective_master_config_path(explicit=incumbent_master)
         manifest = _regular_bytes(installation.plugin_root / "deploy-manifest.json")
         if manifest is None:
             raise PermissionError("watch selected runtime has no completed deployment manifest")
@@ -235,9 +264,13 @@ def ensure(
             installation, guard, target=invocation.runtime, target_manifest=manifest,
             predecessor=None if owner is None else owner.instance, environment={},
         )
-        result = run_target(
-            journal, invocation, poll_interval=poll_interval, timeout=timeout,
-            master_config=effective_master,
+        result = (
+            run_target(
+                journal, invocation, poll_interval=poll_interval, timeout=timeout,
+                master_config=effective_master,
+            )
+            if effective_master is not None
+            else run_target(journal, invocation, poll_interval=poll_interval, timeout=timeout)
         )
         if not result.ok or journal._document["phase"] != "complete":
             raise RuntimeError("watch startup rolled back; no new owner was committed")

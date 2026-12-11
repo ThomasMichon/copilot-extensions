@@ -142,12 +142,9 @@ def _github_status(repo: str, number: int) -> dict[str, Any]:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    if args.worktrees_command is not None and getattr(args, "master_config", None) is None:
-        return _cmd_native(args)
     try:
-        from .master_cli import status_from_args
-        root = None if _WATCH_INVOCATION is None else _WATCH_INVOCATION.fresh_installation().state_root
-        status = status_from_args(args, state_root=root)
+        from .master_cli import installation_state_root, status_from_args
+        status = status_from_args(args, state_root=installation_state_root(_WATCH_INVOCATION))
         if status is None:
             if args.worktrees_command is not None:
                 return _cmd_native(args)
@@ -377,16 +374,13 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 
 
 def _cmd_wait(args: argparse.Namespace) -> int:
-    if args.worktrees_command is not None and getattr(args, "master_config", None) is None:
-        return _cmd_native(args)
     deadline = time.monotonic() + args.timeout
     status: dict[str, Any] | None = None
     timed_out = False
     while True:
         try:
-            from .master_cli import status_from_args
-            root = None if _WATCH_INVOCATION is None else _WATCH_INVOCATION.fresh_installation().state_root
-            status = status_from_args(args, state_root=root)
+            from .master_cli import installation_state_root, status_from_args
+            status = status_from_args(args, state_root=installation_state_root(_WATCH_INVOCATION))
             if status is None:
                 if args.worktrees_command is not None:
                     return _cmd_native(args)
@@ -968,11 +962,10 @@ def main(
         from .report_cli import run
         return cast(Callable[..., int], run)(args, report_host)
     if args.command == "master":
-        from .master_cli import run_master_command
+        from .master_cli import installation_state_root, run_master_command
         from .watch_invocation import WatchInvocation
         inv = WatchInvocation.capture(require_selected=False)
-        root = None if inv is None else inv.fresh_installation().state_root
-        return run_master_command(args, state_root=root)
+        return run_master_command(args, state_root=installation_state_root(inv))
     from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
     _WATCH_INVOCATION = WatchInvocation.capture(
