@@ -470,6 +470,13 @@ def _compose_locked(
             for name, definition in legacy_settings.marketplaces.items()
             if _is_local_marketplace(definition)
         }
+    from . import promoted_footprint_overlay
+
+    ledger_owned_marketplaces = {
+        name
+        for name, value in marketplaces.items()
+        if promoted_footprint_overlay.is_ledger_owned_marketplace(output_path, name, value)
+    }
     proven_legacy_names = (
         _legacy_local_marketplaces(
             existing=marketplaces,
@@ -478,6 +485,7 @@ def _compose_locked(
             legacy_definitions=legacy_local_definitions,
             legacy_knowledge_path=legacy_knowledge,
         )
+        - ledger_owned_marketplaces
         if markerless_legacy
         else set()
     )
@@ -505,6 +513,13 @@ def _compose_locked(
         committed_settings.read_harness_committed_marketplaces(harness)
     )
     for name, definition in sorted(desired_marketplaces.items()):
+        if name in ledger_owned_marketplaces:
+            # Ledger-owned local promoted-footprint override: always owned by
+            # the harness checkout, never adopted into knowledge's marker, and
+            # never treated as a local-marketplace collision even when the
+            # knowledge checkout also carries the same promoted override.
+            harness_owned_marketplaces.add(name)
+            continue
         if name in local_names and name in marketplaces:
             if not markerless_legacy or name not in proven_legacy_names:
                 conflicting_marketplaces.append(name)
@@ -513,18 +528,13 @@ def _compose_locked(
         if base_definition is None:
             candidates[name] = definition
         elif not same_json_value(base_definition, definition):
-            from . import promoted_footprint_overlay
-
             committed_definition = harness_committed_marketplaces.get(name)
             if (
                 committed_definition is not None
                 and same_json_value(committed_definition, base_definition)
-            ) or promoted_footprint_overlay.is_ledger_owned_marketplace(
-                output_path, name, marketplaces.get(name),
             ):
                 # The collision is purely with the harness's own *committed*
-                # marketplace declaration or a ledger-owned local promoted-
-                # footprint override -- resolution is well-defined (the
+                # marketplace declaration -- resolution is well-defined (the
                 # harness's value always wins): don't cascade this into
                 # blocking `name@...` enabledPlugins overrides below.
                 harness_owned_marketplaces.add(name)
@@ -557,7 +567,7 @@ def _compose_locked(
     if markerless_legacy:
         for source, on in enabled.items():
             _, marketplace = split_source(source)
-            if marketplace not in local_names:
+            if marketplace not in local_names or marketplace in ledger_owned_marketplaces:
                 continue
             if (
                 marketplace not in proven_legacy_names
@@ -568,7 +578,7 @@ def _compose_locked(
     for source, on in sorted(knowledge_settings.enabled.items()):
         if not on:
             continue
-        if is_self_referential_harness_plugin(source, local_names):
+        if is_self_referential_harness_plugin(source, local_names - ledger_owned_marketplaces):
             # Exact personal receipts retired above; preserve other contributors.
             excluded_enabled.append(source)
             continue
@@ -579,7 +589,7 @@ def _compose_locked(
         if source in enabled and not same_json_value(enabled[source], on):
             conflicting_enabled.append(source)
             continue
-        if marketplace in local_names and not markerless_legacy and source in enabled:
+        if marketplace in local_names and marketplace not in ledger_owned_marketplaces and not markerless_legacy and source in enabled:
             conflicting_enabled.append(source)
             continue
         if source in harness_settings.enabled:

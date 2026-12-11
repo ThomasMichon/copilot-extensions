@@ -208,10 +208,14 @@ def is_ledger_owned_marketplace(
     return overlay.same_json_value(current_value, record.get("value"))
 
 
-def _ensure_git_ignored(checkout: Path) -> None:
-    """Ensure ``.github/copilot/settings.local.json`` is untracked and git-ignored."""
+def _assert_untracked(checkout: Path) -> bool:
+    """Fail closed unless ``.github/copilot/settings.local.json`` is untracked in Git.
+
+    Returns ``True`` when ``checkout`` is a Git checkout (and the path is confirmed
+    untracked), or ``False`` when ``checkout`` is not a Git checkout.
+    """
     if not os.path.lexists(checkout / ".git"):
-        return
+        return False
     rel_posix = _SETTINGS_REL.as_posix()
     try:
         tracked = git_ops.git(
@@ -219,29 +223,51 @@ def _ensure_git_ignored(checkout: Path) -> None:
             cwd=checkout, isolated_repository=True, input_data=b"",
             timeout=10, kill_tree=True, check=False,
         )
-    except (git_ops.GitError, subprocess.TimeoutExpired):
-        return
+    except (git_ops.GitError, subprocess.TimeoutExpired, OSError) as exc:
+        raise PromotedFootprintOverlayError(
+            f"Cannot verify Git tracking state for {rel_posix} in {checkout}: {exc}"
+        ) from exc
     if tracked.returncode == 0:
         raise PromotedFootprintOverlayError(
             f"Refusing to modify tracked {rel_posix} in {checkout}"
         )
+    if tracked.returncode != 1:
+        detail = os.fsdecode(tracked.stderr).strip() or f"exit {tracked.returncode}"
+        raise PromotedFootprintOverlayError(
+            f"Unexpected Git ls-files status for {rel_posix} in {checkout}: {detail}"
+        )
+    return True
+
+
+def _ensure_git_ignored(checkout: Path) -> None:
+    """Ensure ``.github/copilot/settings.local.json`` is untracked and git-ignored."""
+    if not _assert_untracked(checkout):
+        return
+    rel_posix = _SETTINGS_REL.as_posix()
     try:
         ignored = git_ops.git(
             "check-ignore", "-q", "--", rel_posix,
             cwd=checkout, isolated_repository=True, input_data=b"",
             timeout=10, kill_tree=True, check=False,
         )
-    except (git_ops.GitError, subprocess.TimeoutExpired):
-        return
+    except (git_ops.GitError, subprocess.TimeoutExpired, OSError) as exc:
+        raise PromotedFootprintOverlayError(
+            f"Cannot verify Git ignore state for {rel_posix} in {checkout}: {exc}"
+        ) from exc
     if ignored.returncode == 0:
         return
+    if ignored.returncode != 1:
+        detail = os.fsdecode(ignored.stderr).strip() or f"exit {ignored.returncode}"
+        raise PromotedFootprintOverlayError(
+            f"Unexpected Git check-ignore status for {rel_posix} in {checkout}: {detail}"
+        )
     try:
         common_res = git_ops.git(
             "rev-parse", "--path-format=absolute", "--git-common-dir",
             cwd=checkout, isolated_repository=True, input_data=b"",
             timeout=10, kill_tree=True,
         )
-    except (git_ops.GitError, subprocess.TimeoutExpired) as exc:
+    except (git_ops.GitError, subprocess.TimeoutExpired, OSError) as exc:
         raise PromotedFootprintOverlayError(
             f"Cannot locate Git common dir for {checkout}: {exc}"
         ) from exc
@@ -266,6 +292,36 @@ def _ensure_git_ignored(checkout: Path) -> None:
             handle.write(f"{prefix}{_GIT_EXCLUDE_RULE}\n")
 
 
+def _read_ledger_entry(ledger_file: Path, entry_key: str) -> dict[str, Any] | None:
+    try:
+        ledger_file.lstat()
+    except FileNotFoundError:
+        return None
+    with tracking._RecordLock(ledger_file, timeout=30.0, require_sidecar=True):
+        entries = _load_ledger_unlocked(ledger_file)
+        record = entries.get(entry_key)
+        return dict(record) if isinstance(record, dict) else None
+
+
+def _commit_ledger_entry(
+    ledger_file: Path, entry_key: str, record: dict[str, Any] | None,
+) -> None:
+    if record is None:
+        try:
+            ledger_file.lstat()
+        except FileNotFoundError:
+            return
+    else:
+        ledger_file.parent.mkdir(parents=True, exist_ok=True)
+    with tracking._RecordLock(ledger_file, timeout=30.0, require_sidecar=True):
+        entries = _load_ledger_unlocked(ledger_file)
+        if record is None:
+            entries.pop(entry_key, None)
+        else:
+            entries[entry_key] = record
+        _write_ledger_unlocked(ledger_file, entries)
+
+
 def sync_checkout_overlay(
     checkout_path: str | Path,
     *,
@@ -288,76 +344,47 @@ def sync_checkout_overlay(
     ledger_file = ledger_path(suite_root)
     entry_key = _normalize_key(settings_path)
 
+    # Fast no-op when both override and ledger are absent (including under symlinked profiles).
+    if resolved_override is None:
+        try:
+            ledger_file.lstat()
+        except FileNotFoundError:
+            return {
+                "action": "no-op",
+                "checkout": str(checkout),
+                "settings_local": str(settings_path),
+                "changed": False,
+                "trusted": False,
+            }
+
     with kp._overlay_transaction(settings_path):
         _check_ordinary_checkout_settings(checkout, settings_path)
-        ledger_file.parent.mkdir(parents=True, exist_ok=True)
-        with tracking._RecordLock(ledger_file, timeout=30.0, require_sidecar=True):
-            entries = _load_ledger_unlocked(ledger_file)
-            prior = entries.get(entry_key)
-            prior_value = prior.get("value") if isinstance(prior, dict) else None
+        prior = _read_ledger_entry(ledger_file, entry_key)
+        prior_value = prior.get("value") if isinstance(prior, dict) else None
 
-            if resolved_override is None:
-                if prior is None:
-                    return {
-                        "action": "no-op",
-                        "checkout": str(checkout),
-                        "settings_local": str(settings_path),
-                        "changed": False,
-                        "trusted": False,
-                    }
-                if not settings_path.is_file():
-                    entries.pop(entry_key, None)
-                    _write_ledger_unlocked(ledger_file, entries)
-                    return {
-                        "action": "retired",
-                        "checkout": str(checkout),
-                        "settings_local": str(settings_path),
-                        "changed": False,
-                        "trusted": False,
-                    }
-                existing = overlay._load_json_object(settings_path)
-                marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
-                current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
-                if current is not None and not overlay.same_json_value(current, prior_value):
-                    entries.pop(entry_key, None)
-                    _write_ledger_unlocked(ledger_file, entries)
-                    return {
-                        "action": "preserved_operator_edit",
-                        "checkout": str(checkout),
-                        "settings_local": str(settings_path),
-                        "changed": False,
-                        "trusted": False,
-                    }
-                result = dict(existing)
-                marketplaces.pop(PROMOTED_MARKETPLACE_NAME, None)
-                if marketplaces:
-                    result["extraKnownMarketplaces"] = marketplaces
-                else:
-                    result.pop("extraKnownMarketplaces", None)
-                changed = overlay._write_overlay(settings_path, result)
-                entries.pop(entry_key, None)
-                _write_ledger_unlocked(ledger_file, entries)
+        if resolved_override is None:
+            if prior is None:
+                return {
+                    "action": "no-op",
+                    "checkout": str(checkout),
+                    "settings_local": str(settings_path),
+                    "changed": False,
+                    "trusted": False,
+                }
+            if not settings_path.is_file():
+                _commit_ledger_entry(ledger_file, entry_key, None)
                 return {
                     "action": "retired",
                     "checkout": str(checkout),
                     "settings_local": str(settings_path),
-                    "changed": changed,
+                    "changed": False,
                     "trusted": False,
                 }
-
-            desired = resolved_override.marketplace_definition()
             existing = overlay._load_json_object(settings_path)
             marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
             current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
-
-            if (
-                current is not None
-                and not overlay.same_json_value(current, desired)
-                and (prior_value is None or not overlay.same_json_value(current, prior_value))
-            ):
-                if prior is not None:
-                    entries.pop(entry_key, None)
-                    _write_ledger_unlocked(ledger_file, entries)
+            if current is not None and not overlay.same_json_value(current, prior_value):
+                _commit_ledger_entry(ledger_file, entry_key, None)
                 return {
                     "action": "preserved_operator_edit",
                     "checkout": str(checkout),
@@ -365,13 +392,54 @@ def sync_checkout_overlay(
                     "changed": False,
                     "trusted": False,
                 }
-
-            _ensure_git_ignored(checkout)
+            # Run Git tracking check outside the shared ledger lock before mutating/deleting.
+            _assert_untracked(checkout)
             result = dict(existing)
-            marketplaces[PROMOTED_MARKETPLACE_NAME] = desired
-            result["extraKnownMarketplaces"] = marketplaces
+            marketplaces.pop(PROMOTED_MARKETPLACE_NAME, None)
+            if marketplaces:
+                result["extraKnownMarketplaces"] = marketplaces
+            else:
+                result.pop("extraKnownMarketplaces", None)
             changed = overlay._write_overlay(settings_path, result)
-            entries[entry_key] = {
+            _commit_ledger_entry(ledger_file, entry_key, None)
+            return {
+                "action": "retired",
+                "checkout": str(checkout),
+                "settings_local": str(settings_path),
+                "changed": changed,
+                "trusted": False,
+            }
+
+        desired = resolved_override.marketplace_definition()
+        existing = overlay._load_json_object(settings_path)
+        marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
+        current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+
+        if (
+            current is not None
+            and not overlay.same_json_value(current, desired)
+            and (prior_value is None or not overlay.same_json_value(current, prior_value))
+        ):
+            if prior is not None:
+                _commit_ledger_entry(ledger_file, entry_key, None)
+            return {
+                "action": "preserved_operator_edit",
+                "checkout": str(checkout),
+                "settings_local": str(settings_path),
+                "changed": False,
+                "trusted": False,
+            }
+
+        # Run Git probes/exclude updates under checkout-local lock only (never holding ledger lock).
+        _ensure_git_ignored(checkout)
+        result = dict(existing)
+        marketplaces[PROMOTED_MARKETPLACE_NAME] = desired
+        result["extraKnownMarketplaces"] = marketplaces
+        changed = overlay._write_overlay(settings_path, result)
+        _commit_ledger_entry(
+            ledger_file,
+            entry_key,
+            {
                 "checkout": str(checkout),
                 "settings_local": str(settings_path),
                 "marketplace": PROMOTED_MARKETPLACE_NAME,
@@ -379,8 +447,8 @@ def sync_checkout_overlay(
                 "footprint_root": str(resolved_override.footprint_root),
                 "generation_dir": resolved_override.generation_dir,
                 "source_commit": resolved_override.source_commit,
-            }
-            _write_ledger_unlocked(ledger_file, entries)
+            },
+        )
 
     trusted = False
     if ensure_trust:

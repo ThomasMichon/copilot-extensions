@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import knowledge_plugins, promoted_footprint_overlay as pfo
+from agent_worktrees import git_ops, knowledge_plugins, promoted_footprint_overlay as pfo, tracking
 from plugin_resolve.promoted_override import (
     LOCAL_MANIFEST_NAME,
     LOCAL_MANIFEST_SCHEMA,
@@ -205,12 +205,13 @@ def test_preserves_operator_edits_and_unrelated_settings(
     assert live_after["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == "/custom/operator/path"
 
 
-def test_refuses_tracked_settings_local_json(tmp_path: Path) -> None:
+def test_refuses_tracked_settings_local_json_on_stamp_and_retirement(tmp_path: Path) -> None:
     suite_root = tmp_path / "suite-state"
     footprint = tmp_path / "local-promoted"
     _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
-    _write_override_config(suite_root, footprint)
+    override_file = _write_override_config(suite_root, footprint)
 
+    # Case 1: Already tracked before stamping -> refused fail-closed.
     checkout = _init_git_repo(tmp_path / "tracked-repo")
     settings_path = checkout / ".github" / "copilot" / "settings.local.json"
     settings_path.parent.mkdir(parents=True)
@@ -221,8 +222,89 @@ def test_refuses_tracked_settings_local_json(tmp_path: Path) -> None:
     with pytest.raises(pfo.PromotedFootprintOverlayError, match="tracked"):
         pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
 
+    # Case 2: Managed untracked overlay subsequently tracked via `git add -f` -> retirement refuses mutation.
+    managed_repo = _init_git_repo(tmp_path / "managed-then-tracked")
+    stamped = pfo.sync_checkout_overlay(managed_repo, suite_root=suite_root, env={}, ensure_trust=False)
+    assert stamped["action"] == "stamped"
+    managed_settings = managed_repo / ".github" / "copilot" / "settings.local.json"
+    before_bytes = managed_settings.read_bytes()
+    _git(managed_repo, "add", "-f", ".github/copilot/settings.local.json")
+    _git(managed_repo, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "Force track")
 
-def test_knowledge_overlay_cooperates_without_marker_conflict(
+    override_file.unlink()
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="tracked"):
+        pfo.sync_checkout_overlay(managed_repo, suite_root=suite_root, env={}, ensure_trust=False)
+    assert managed_settings.read_bytes() == before_bytes
+
+
+def test_git_probe_failures_abort_and_git_runs_outside_ledger_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+    checkout = _init_git_repo(tmp_path / "probe-repo")
+
+    # Timeout in Git tracking probe aborts fail-closed without writing settings.local.json.
+    def timeout_git(*_args: object, **_kwargs: object) -> Any:
+        raise subprocess.TimeoutExpired(cmd="git", timeout=10)
+
+    monkeypatch.setattr(git_ops, "git", timeout_git)
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="Cannot verify Git tracking state"):
+        pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert not (checkout / ".github" / "copilot" / "settings.local.json").exists()
+
+    # Unexpected exit code from git check-ignore also aborts fail-closed.
+    monkeypatch.undo()
+    real_git = git_ops.git
+
+    def bad_check_ignore(*args: str, **kwargs: Any) -> Any:
+        if args and args[0] == "check-ignore":
+            return subprocess.CompletedProcess(args=["git", *args], returncode=128, stdout=b"", stderr=b"fatal")
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", bad_check_ignore)
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="Unexpected Git check-ignore status"):
+        pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert not (checkout / ".github" / "copilot" / "settings.local.json").exists()
+
+    # Verify ledger lock is NOT held while _ensure_git_ignored runs (non-blocking lock probe succeeds).
+    monkeypatch.setattr(git_ops, "git", real_git)
+    real_ensure = pfo._ensure_git_ignored
+    ledger_lock_acquirable: list[bool] = []
+
+    def spy_ensure(target: Path) -> None:
+        ledger_file = pfo.ledger_path(suite_root)
+        ledger_file.parent.mkdir(parents=True, exist_ok=True)
+        with tracking._RecordLock(ledger_file, timeout=0.2, require_sidecar=True):
+            ledger_lock_acquirable.append(True)
+        real_ensure(target)
+
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", spy_ensure)
+    result = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert result["action"] == "stamped"
+    assert ledger_lock_acquirable == [True]
+
+
+def test_absent_override_and_ledger_under_symlinked_profile_is_noop(tmp_path: Path) -> None:
+    real_home = tmp_path / "real-home"
+    (real_home / ".copilot-extensions").mkdir(parents=True)
+    linked_home = tmp_path / "linked-home"
+    try:
+        linked_home.symlink_to(real_home, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    linked_suite = linked_home / ".copilot-extensions"
+    checkout = tmp_path / "plain-checkout"
+    checkout.mkdir()
+
+    res = pfo.sync_checkout_overlay(checkout, suite_root=linked_suite, env={}, ensure_trust=False)
+    assert res["action"] == "no-op"
+    assert res["changed"] is False
+
+
+def test_knowledge_overlay_cooperates_when_both_paired_checkouts_stamped_across_recompose(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     suite_root = tmp_path / "suite-state"
@@ -256,22 +338,30 @@ def test_knowledge_overlay_cooperates_without_marker_conflict(
         encoding="utf-8",
     )
 
-    # Stamp promoted-footprint overlay first (zero marker inside settings.local.json).
+    # Stamp BOTH harness and knowledge checkouts (exact paired-worktree creation behavior).
     pfo.sync_checkout_overlay(harness, suite_root=suite_root, env={}, ensure_trust=False)
+    pfo.sync_checkout_overlay(knowledge, suite_root=suite_root, env={}, ensure_trust=False)
 
-    # Knowledge composition recognizes the ledger-owned override as harness-owned and enables efforts@copilot-extensions.
-    composed = knowledge_plugins.compose(harness, knowledge)
-    assert composed["conflicts"]["marketplaces"] == []
-    assert composed["conflicts"]["enabled_plugins"] == []
-    assert "copilot-extensions" in composed["harness_owned_marketplaces"]
-    assert "efforts@copilot-extensions" in composed["enabled_plugins"]
+    # Compose TWICE: both first and subsequent compositions must keep zero conflicts,
+    # keep efforts@copilot-extensions enabled, never adopt copilot-extensions into
+    # knowledge's marker, and preserve the local promoted directory override.
+    for _ in range(2):
+        composed = knowledge_plugins.compose(harness, knowledge)
+        assert composed["conflicts"]["marketplaces"] == []
+        assert composed["conflicts"]["enabled_plugins"] == []
+        assert "copilot-extensions" in composed["harness_owned_marketplaces"]
+        assert "efforts@copilot-extensions" in composed["enabled_plugins"]
 
-    final_settings = json.loads((harness / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
-    assert (
-        final_settings["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
-        == gen1_market.as_posix()
-    )
-    assert final_settings["enabledPlugins"]["efforts@copilot-extensions"] is True
+        final_settings = json.loads(
+            (harness / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+        )
+        assert (
+            final_settings["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
+            == gen1_market.as_posix()
+        )
+        assert final_settings["enabledPlugins"]["efforts@copilot-extensions"] is True
+        marker = final_settings.get("_agentWorktreesKnowledgePluginOverlay", {})
+        assert "copilot-extensions" not in marker.get("marketplaces", {})
 
 
 def test_refresh_managed_overlays_and_cli_prunes_stale_entries(

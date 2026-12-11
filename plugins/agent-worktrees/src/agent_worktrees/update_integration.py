@@ -201,7 +201,8 @@ def finish(
     try:
         from . import promoted_footprint_overlay
 
-        overlay_report = promoted_footprint_overlay.refresh_managed_overlays()
+        with _selected_payload(payload, environment):
+            overlay_report = promoted_footprint_overlay.refresh_managed_overlays()
         if overlay_report["errors"]:
             detail = "; ".join(
                 f"{item['checkout']}: {item['error']}" for item in overlay_report["errors"][:3]
