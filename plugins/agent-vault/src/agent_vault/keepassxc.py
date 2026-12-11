@@ -65,13 +65,33 @@ class KeePassXCBackend:
     def available(self) -> bool:
         return self._cli_path is not None
 
+    @staticmethod
+    def _canonical_kpdb(kpdb: str) -> str:
+        if not kpdb:
+            return ""
+        try:
+            return os.path.realpath(kpdb)
+        except OSError:
+            return kpdb
+
+    def _password_key(self, kpdb: str) -> str | None:
+        if not kpdb:
+            return None
+        if kpdb in self._master_pass:
+            return kpdb
+        target = self._canonical_kpdb(kpdb)
+        for stored in self._master_pass:
+            if self._canonical_kpdb(stored) == target:
+                return stored
+        return None
+
     def unlocked_vaults(self) -> list[str]:
         """Return database paths with cached master passwords."""
         return sorted(self._master_pass)
 
     def has_password(self, kpdb: str) -> bool:
         """Return whether a master password is cached for this database."""
-        return bool(kpdb and kpdb in self._master_pass)
+        return self._password_key(kpdb) is not None
 
     def status(self, kpdb: str | None = None) -> str:
         """Return backend status for one database, or any database when omitted."""
@@ -84,18 +104,24 @@ class KeePassXCBackend:
     def set_password(self, kpdb: str, password: str) -> None:
         """Cache a master password for a database."""
         if kpdb:
+            existing = self._password_key(kpdb)
+            if existing is not None and existing != kpdb:
+                self._master_pass.pop(existing, None)
             self._master_pass[kpdb] = password
 
     def get_password(self, kpdb: str) -> str | None:
         """Return the cached password for a database."""
-        return self._master_pass.get(kpdb)
+        key = self._password_key(kpdb)
+        return self._master_pass.get(key) if key is not None else None
 
     def clear_password(self, kpdb: str | None = None) -> None:
         """Clear one cached password, or all cached passwords when omitted."""
         if kpdb is None:
             self._master_pass.clear()
         else:
-            self._master_pass.pop(kpdb, None)
+            target = self._canonical_kpdb(kpdb)
+            for key in [k for k in self._master_pass if k == kpdb or self._canonical_kpdb(k) == target]:
+                self._master_pass.pop(key, None)
 
     def verify_password(self, kpdb: str, password: str) -> bool:
         """Verify a master password against a database."""
@@ -122,12 +148,13 @@ class KeePassXCBackend:
         args: list[str],
         timeout: float = 10,
     ) -> subprocess.CompletedProcess[str] | None:
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             return None
         try:
             return subprocess.run(
                 [self._cli_path, *args],
-                input=self._master_pass[kpdb] + "\n",
+                input=master + "\n",
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -157,21 +184,34 @@ class KeePassXCBackend:
             raise IdentityKeyError("operation_expired", "Owner-key operation expired; inspect vault before retrying.")
         return self._run(kpdb, args, timeout=min(10, remaining))
 
-    def _identity_listing(self, kpdb: str, deadline: float) -> set[str]:
+    def _identity_listing(
+        self, kpdb: str, deadline: float, target_path: str | None = None,
+    ) -> set[str]:
         from .identity_key import IdentityKeyError
 
         result = self._identity_run(kpdb, ["ls", "-q", "-R", "-f", kpdb, "/"], deadline)
         if result is None or result.returncode != 0:
             raise IdentityKeyError("vault_read_failed", "Authoritative vault listing failed; no entry was created.")
+        target_clean = target_path.strip("/") if target_path else ""
+        watch_paths: set[str] | None = None
+        if target_clean:
+            tparts = target_clean.split("/")
+            watch_paths = {"/".join(tparts[:i]) for i in range(1, len(tparts) + 1)}
         paths: set[str] = set()
-        for line in result.stdout.splitlines():
-            if line == "[empty]" and len(result.stdout.splitlines()) == 1:
+        raw_lines = result.stdout.splitlines()
+        for line in raw_lines:
+            if line == "[empty]" and len(raw_lines) == 1:
                 continue
             path = line
+            if watch_paths is not None:
+                norm_parts = [seg.strip() for seg in path.strip().rstrip("/").split("/")]
+                norm = "/".join(norm_parts)
+                if norm not in watch_paths and not norm.startswith(target_clean + "/"):
+                    continue
             parts = path.rstrip("/").split("/")
             if (
                 not path or path != path.strip()
-                or any(part in ("", ".", "..") for part in parts)
+                or any(part in ("", ".", "..") or part != part.strip() for part in parts)
                 or any(ord(char) < 32 for char in path)
                 or path in paths or path.rstrip("/") in paths
                 or path + "/" in paths
@@ -188,7 +228,7 @@ class KeePassXCBackend:
         """Absence is established only by a successful recursive root listing."""
         from .identity_key import IdentityKeyError
 
-        paths = self._identity_listing(kpdb, deadline)
+        paths = self._identity_listing(kpdb, deadline, entry_path)
         if entry_path + "/" in paths:
             raise IdentityKeyError("ambiguous_entry", "Owner entry resolves to a group; no entry was created.")
         if entry_path not in paths:
@@ -210,7 +250,7 @@ class KeePassXCBackend:
         """Create only; never edit, retry an add, or report subprocess diagnostics."""
         from .identity_key import IdentityKeyError
 
-        paths = self._identity_listing(kpdb, deadline)
+        paths = self._identity_listing(kpdb, deadline, entry_path)
         if entry_path in paths:
             return
         if entry_path + "/" in paths:
@@ -222,10 +262,11 @@ class KeePassXCBackend:
                 raise IdentityKeyError("ambiguous_entry", "Owner path parent is an entry, not a group.")
             if group + "/" not in paths:
                 result = self._identity_run(kpdb, ["mkdir", "-q", kpdb, group], deadline)
-                paths = self._identity_listing(kpdb, deadline)
+                paths = self._identity_listing(kpdb, deadline, entry_path)
                 if result is None or result.returncode != 0 or group + "/" not in paths:
                     raise IdentityKeyError("group_create_failed", "Could not create owner-entry group; inspect vault before retrying.")
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             raise IdentityKeyError("needs_unlock", "Vault locked; explicitly unlock and retry.")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -233,7 +274,7 @@ class KeePassXCBackend:
         try:
             subprocess.run(
                 [self._cli_path, "add", "-q", kpdb, entry_path, "-p"],
-                input=self._master_pass[kpdb] + "\n" + value + "\n",
+                input=master + "\n" + value + "\n",
                 capture_output=True,
                 text=True,
                 timeout=min(10, remaining),
@@ -261,7 +302,8 @@ class KeePassXCBackend:
         parts = [p for p in entry_path.strip("/").split("/") if p]
         if len(parts) < 2:
             return
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             return
         cumulative = ""
         for seg in parts[:-1]:
@@ -269,7 +311,7 @@ class KeePassXCBackend:
             try:
                 subprocess.run(
                     [self._cli_path, "mkdir", "-q", kpdb, cumulative],
-                    input=self._master_pass[kpdb] + "\n",
+                    input=master + "\n",
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -289,7 +331,8 @@ class KeePassXCBackend:
         generate: bool = False,
     ) -> tuple[bool, str]:
         """Create a new KeePass entry. Returns (success, message)."""
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             return False, "CLI not available or vault locked"
         self._ensure_parent_groups(kpdb, entry_path)
         args = ["add", "-q", kpdb, entry_path]
@@ -299,7 +342,7 @@ class KeePassXCBackend:
             args.extend(["--url", url])
         if generate:
             args.append("-g")
-        stdin = self._master_pass[kpdb] + "\n"
+        stdin = master + "\n"
         if password and not generate:
             args.append("-p")
             stdin += password + "\n"
@@ -330,9 +373,10 @@ class KeePassXCBackend:
         Returns ``(success, message)`` for a definitive result and raises
         :class:`PasswordMutationAmbiguous` when subprocess completion is unknown.
         """
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             return False, "CLI not available or vault locked"
-        stdin = self._master_pass[kpdb] + "\n" + password + "\n"
+        stdin = master + "\n" + password + "\n"
         try:
             r = subprocess.run(
                 [self._cli_path, "edit", "-q", kpdb, entry_path, "-p"],
@@ -360,7 +404,8 @@ class KeePassXCBackend:
         """Import an attachment into an entry. Returns (success, message)."""
         import tempfile
 
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             return False, "CLI not available or vault locked"
         tmp_path = None
         try:
@@ -378,7 +423,7 @@ class KeePassXCBackend:
                     attachment_name,
                     tmp_path,
                 ],
-                input=self._master_pass[kpdb] + "\n",
+                input=master + "\n",
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -415,7 +460,8 @@ class KeePassXCBackend:
         """Export an attachment from an entry. Returns (data, message)."""
         import tempfile
 
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             return None, "CLI not available or vault locked"
         tmp_path = None
         try:
@@ -431,7 +477,7 @@ class KeePassXCBackend:
                     attachment_name,
                     tmp_path,
                 ],
-                input=self._master_pass[kpdb] + "\n",
+                input=master + "\n",
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -541,12 +587,13 @@ class KeePassXCBackend:
 
     def _run_raw(self, kpdb: str, args: list[str]) -> subprocess.CompletedProcess[bytes] | None:
         """Like ``_run`` but returns undecoded output, so line endings survive."""
-        if not self._cli_path or not self.has_password(kpdb):
+        master = self.get_password(kpdb)
+        if not self._cli_path or master is None:
             return None
         try:
             return subprocess.run(
                 [self._cli_path, *args],
-                input=(self._master_pass[kpdb] + "\n").encode("utf-8"),
+                input=(master + "\n").encode("utf-8"),
                 capture_output=True,
                 timeout=10,
                 **no_window_kwargs(),

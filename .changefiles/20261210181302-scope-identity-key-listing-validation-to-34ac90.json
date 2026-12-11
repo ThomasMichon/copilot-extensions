@@ -1,0 +1,9 @@
+{
+  "comment": "Scope identity-key listing validation to the target entry lineage and resolve symlinked kpdb paths when checking cached unlock state",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
