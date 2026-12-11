@@ -7,6 +7,7 @@ from typing import TypedDict, cast
 
 from .list_arguments import ARGUMENTS
 from .configuration_entry import select_configuration_read
+from .identity_read_entry import select_identity_read
 
 
 def select_read(argv: list[str]) -> Callable[[], int] | None:
@@ -108,7 +109,8 @@ def run_module_if_selected() -> None:
     import sys
 
     selected = (
-        select_configuration_read(sys.argv[1:])
+        select_identity_read(sys.argv[1:])
+        or select_configuration_read(sys.argv[1:])
         or select_current_feed(sys.argv[1:]) or select_read(sys.argv[1:])
     )
     if selected is not None:
@@ -139,7 +141,8 @@ def console_entry() -> None:
     import sys
 
     selected = (
-        select_configuration_read(sys.argv[1:])
+        select_identity_read(sys.argv[1:])
+        or select_configuration_read(sys.argv[1:])
         or select_current_feed(sys.argv[1:]) or select_read(sys.argv[1:])
     )
     if selected is None:

@@ -428,7 +428,7 @@ def runtime_enabled(cwd: str | None = None) -> bool:
     path, repository = _discover_repo_config(cwd, strict=True)
     machine = load_global_config(strict=True)
     _validate_config_data(repository, "repository vault configuration")
-    _validate_config_data(machine, "global vault configuration")
+    _validate_config_data(machine, "global vault configuration", allow_native_only=True)
     from configuration_context import RepositoryContextRequired
 
     from .repo_discovery import eligible_discovered_repo

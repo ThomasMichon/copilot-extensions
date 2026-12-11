@@ -24,6 +24,9 @@ import time
 import unicodedata
 
 NAMESPACE = ".github/instructions/agent-worktrees-generated"
+CONTEXT_LOCALS_NAMESPACE = ".github/copilot/context-locals"
+INSTRUCTIONS_NAMESPACE = ".github/instructions"
+LOCAL_INSTRUCTION_SUFFIX = ".local.instructions.md"
 EXCLUDE_RULE = f"/{NAMESPACE}/"
 _MAX_EXCLUDE_BYTES = 2 * 1024 * 1024
 _MAX_POINTER_BYTES = 4096
@@ -120,7 +123,9 @@ def _nested_at_or_above(directory: Path, root: Path) -> bool:
     return False
 
 
-def _redirection(path: Path, root: Path, anchor: str) -> str | None:
+def _redirection(
+    path: Path, root: Path, anchor: str, *, namespace: str = NAMESPACE,
+) -> str | None:
     """Explain why changing *path* could reach outside the namespace, or return None.
 
     A directory can be replaced by a link or junction after the walk, for
@@ -147,7 +152,7 @@ def _redirection(path: Path, root: Path, anchor: str) -> str | None:
     except (OSError, ValueError):
         inside = False
     if not inside:
-        return f"left {_relative(path, root)} unchanged because it resolves outside {NAMESPACE}"
+        return f"left {_relative(path, root)} unchanged because it resolves outside {namespace}"
     return None
 
 
@@ -221,10 +226,10 @@ def _git_directories(root: Path) -> tuple[Path, Path] | None:
     return Path(os.path.abspath(git_dir)), Path(os.path.abspath(common))
 
 
-def _namespace_state(root: Path) -> str:
-    """Classify the namespace as ``absent``, ``directory`` or ``linked``."""
+def _directory_state(root: Path, namespace: str) -> str:
+    """Classify *namespace* below *root* as ``absent``, ``directory`` or ``linked``."""
     current = root
-    for part in NAMESPACE.split("/"):
+    for part in namespace.split("/"):
         current = current / part
         info = _lstat(current)
         if info is None:
@@ -236,9 +241,17 @@ def _namespace_state(root: Path) -> str:
     return "directory"
 
 
-def _tracked(root: Path, *, deadline: float | None) -> set[str]:
-    # Include staged removals so an in-progress index change is never undone.
-    pathspec = f":(icase){NAMESPACE}"
+def _namespace_state(root: Path) -> str:
+    """Classify the namespace as ``absent``, ``directory`` or ``linked``."""
+    return _directory_state(root, NAMESPACE)
+
+
+def _tracked_under(root: Path, namespace: str, *, deadline: float | None) -> set[str]:
+    # Include staged removals so an in-progress index change is never undone,
+    # and match from the top-level path segment so ancestor gitlinks (such as
+    # an uninitialized submodule at ``.github/copilot``) are always returned.
+    top = namespace.split("/", 1)[0]
+    pathspec = f":(icase){top}"
     output = (
         _git(root, "ls-files", "-z", "--", pathspec, deadline=deadline)
         + _git(
@@ -247,6 +260,10 @@ def _tracked(root: Path, *, deadline: float | None) -> set[str]:
         )
     )
     return {_folded(os.fsdecode(raw)) for raw in output.split(b"\0") if raw}
+
+
+def _tracked(root: Path, *, deadline: float | None) -> set[str]:
+    return _tracked_under(root, NAMESPACE, deadline=deadline)
 
 
 def _index_signature(git_dir: Path) -> tuple[int, int, int, int] | None:
@@ -300,7 +317,7 @@ def _collect(
 
 def _remove_untracked(
     root: Path, git_dir: Path, candidates: list[Path], result: CleanupResult,
-    *, anchor: str, deadline: float | None,
+    *, anchor: str, deadline: float | None, namespace: str = NAMESPACE,
 ) -> set[str] | None:
     """Delete the candidates that Git does not track; return the tracked paths.
 
@@ -316,7 +333,11 @@ def _remove_untracked(
     pending = candidates
     for _attempt in range(_EVIDENCE_ATTEMPTS):
         before = _index_signature(git_dir)
-        tracked = _tracked(root, deadline=deadline)
+        tracked = (
+            _tracked(root, deadline=deadline)
+            if namespace == NAMESPACE
+            else _tracked_under(root, namespace, deadline=deadline)
+        )
         pending = [path for path in pending if not _protected(_relative(path, root), tracked)]
         if _index_signature(git_dir) != before:
             continue
@@ -334,7 +355,7 @@ def _remove_untracked(
                     f"left {_relative(path, root)} unchanged because it is inside a nested Git repository"
                 )
                 continue
-            redirected = _redirection(path, root, anchor)
+            redirected = _redirection(path, root, anchor, namespace=namespace)
             if redirected is not None:
                 _skip(result, redirected)
                 continue
@@ -354,19 +375,25 @@ def _remove_untracked(
     return None
 
 
-def _prune(directories: list[Path], root: Path, anchor: str, result: CleanupResult) -> None:
+def _prune(
+    directories: list[Path], root: Path, anchor: str, result: CleanupResult,
+    *, namespace: str = NAMESPACE,
+) -> int:
+    removed = 0
     for directory in directories:
         info = _lstat(directory)
         if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
             continue
-        redirected = _redirection(directory, root, anchor)
+        redirected = _redirection(directory, root, anchor, namespace=namespace)
         if redirected is not None:
             _skip(result, redirected)
             continue
         try:
             directory.rmdir()
+            removed += 1
         except OSError:
             pass
+    return removed
 
 
 def _without_rule(content: bytes) -> bytes:
@@ -458,15 +485,44 @@ def _remove_exclude_rule(common_dir: Path) -> bool:
     return True
 
 
-def _remove_retired_metadata(git_dir: Path) -> None:
+def _list_retired_metadata(git_dir: Path) -> list[Path]:
     directory = git_dir / _METADATA_DIRECTORY
     info = _lstat(directory)
     if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
-        return
+        return []
+    found: list[Path] = []
     for name in _RETIRED_METADATA:
         path = directory / name
         entry = _lstat(path)
-        if entry is not None and stat.S_ISREG(entry.st_mode):
+        if entry is not None and not _is_link(entry) and stat.S_ISREG(entry.st_mode):
+            found.append(path)
+    return found
+
+
+def _metadata_path_safe(git_dir: Path, path: Path, anchor: str) -> bool:
+    """Return whether *path* is still a regular file inside a plain metadata dir."""
+    directory = git_dir / _METADATA_DIRECTORY
+    dir_info = _lstat(directory)
+    if dir_info is None or _is_link(dir_info) or not stat.S_ISDIR(dir_info.st_mode):
+        return False
+    try:
+        resolved_dir = os.path.normcase(os.path.realpath(directory))
+        resolved_path = os.path.normcase(os.path.realpath(path))
+        if resolved_dir != anchor or os.path.commonpath([resolved_path, anchor]) != anchor:
+            return False
+    except (OSError, ValueError):
+        return False
+    entry = _lstat(path)
+    return entry is not None and not _is_link(entry) and stat.S_ISREG(entry.st_mode)
+
+
+def _remove_retired_metadata(git_dir: Path) -> None:
+    anchor = os.path.normcase(os.path.realpath(git_dir / _METADATA_DIRECTORY))
+    paths = _list_retired_metadata(git_dir)
+    if not paths:
+        return
+    for path in paths:
+        if _metadata_path_safe(git_dir, path, anchor):
             path.unlink(missing_ok=True)
 
 

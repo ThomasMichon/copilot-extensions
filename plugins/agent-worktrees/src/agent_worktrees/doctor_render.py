@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 def _cutover_blocked(report: dict[str, object]) -> bool:
     if report.get("cutover_in_progress"):
@@ -111,7 +113,7 @@ def render_daemon_health_report(report: dict[str, object]) -> None:
             )
 
 
-def render_dropin_registry_report(label: str, report: dict) -> None:
+def render_dropin_registry_report(label: str, report: dict[str, Any]) -> None:
     """Render one exhaustive report-only drop-in registry section."""
     authority = report.get("authority", "indeterminate")
     active = report.get("active_entries") or []
@@ -130,7 +132,7 @@ def render_dropin_registry_report(label: str, report: dict) -> None:
             print(f"        -> {finding['remedy']}")
 
 
-def render_retirement_holds(report: dict | None) -> None:
+def render_retirement_holds(report: dict[str, Any] | None) -> None:
     """Display independent ownership and process-use holds without repair authority."""
     if report is None:
         return
@@ -153,3 +155,131 @@ def render_retirement_holds(report: dict | None) -> None:
             print(f"        checkout: {item['checkout']}")
             print("        -> settle process use with its owner before retrying cleanup")
     print("      These holds remain protected; --fix does not release claims or stop processes.")
+
+
+def _as_int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _bucket_count(item: dict[str, object], key: str, field: str) -> int:
+    bucket = item.get(key)
+    return _as_int(bucket.get(field)) if isinstance(bucket, dict) else 0
+
+
+def _item_summary_parts(item: dict[str, object], *, applied: bool) -> list[str]:
+    field = "removed" if applied else "found"
+    parts: list[str] = []
+    for key, label in (
+        ("generated_files", "generated"),
+        ("context_locals_files", "context-locals"),
+        ("local_instruction_files", "*.local.instructions.md"),
+        ("metadata_files", "metadata"),
+    ):
+        count = _bucket_count(item, key, field)
+        if count:
+            parts.append(f"{count} {label}")
+    dirs = _bucket_count(item, "retired_dirs", field)
+    if dirs:
+        parts.append(f"{dirs} dir(s)")
+    exclude = item.get("exclude_rule")
+    if isinstance(exclude, dict) and exclude.get(field):
+        parts.append("info/exclude rule")
+    return parts
+
+
+def render_retired_projection_report(
+    report: dict[str, object] | None, *, applied: bool = False,
+) -> None:
+    """Render retired static instruction-projection findings for ``doctor``."""
+    if report is None:
+        return
+    chk = "\u2713"
+    checked = _as_int(report.get("checked"))
+    affected = _as_int(report.get("affected"))
+    files_found = _as_int(report.get("files_found"))
+    files_removed = _as_int(report.get("files_removed"))
+    dirs_found = _as_int(report.get("dirs_found"))
+    dirs_removed = _as_int(report.get("dirs_removed"))
+    exclude_found = _as_int(report.get("exclude_rules_found"))
+    exclude_removed = _as_int(report.get("exclude_rules_removed"))
+    skipped_count = _as_int(report.get("skipped_count"))
+    failure_count = _as_int(report.get("failure_count"))
+
+    if affected == 0 and not (
+        files_found or dirs_found or exclude_found or skipped_count or failure_count
+    ):
+        print(
+            f"  {chk} Retired instruction projections: clean "
+            f"({checked} checkout(s) scanned)"
+        )
+        return
+
+    if applied:
+        clean_fix = (
+            failure_count == 0
+            and skipped_count == 0
+            and files_removed == files_found
+            and exclude_removed == exclude_found
+        )
+        marker = chk if clean_fix else "!"
+        summary_bits: list[str] = []
+        if files_found or files_removed:
+            summary_bits.append(f"removed {files_removed}/{files_found} file(s)")
+        if dirs_removed:
+            summary_bits.append(f"pruned {dirs_removed} dir(s)")
+        if exclude_found or exclude_removed:
+            summary_bits.append(
+                f"removed {exclude_removed}/{exclude_found} info/exclude rule(s)"
+            )
+        if skipped_count:
+            summary_bits.append(f"{skipped_count} skipped")
+        if failure_count:
+            summary_bits.append(f"{failure_count} failed")
+        summary = ", ".join(summary_bits) or "checked"
+        print(
+            f"  {marker} Retired instruction projections: {summary} "
+            f"across {affected}/{checked} checkout(s)"
+        )
+    else:
+        summary_bits = []
+        if files_found:
+            summary_bits.append(f"{files_found} file(s)")
+        if dirs_found:
+            summary_bits.append(f"{dirs_found} empty retired dir(s)")
+        if exclude_found:
+            summary_bits.append(f"{exclude_found} info/exclude rule(s)")
+        if skipped_count:
+            summary_bits.append(f"{skipped_count} skipped")
+        if failure_count:
+            summary_bits.append(f"{failure_count} failed")
+        summary = ", ".join(summary_bits) or "findings"
+        hint = (
+            " (run `doctor --fix` to clean)"
+            if (files_found or dirs_found or exclude_found)
+            else ""
+        )
+        print(
+            f"  ! Retired instruction projections: {summary} "
+            f"across {affected}/{checked} checkout(s){hint}"
+        )
+
+    raw_items = report.get("items")
+    items = [i for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
+    for item in items[:8]:
+        repo = str(item.get("repo") or "?")
+        kind = str(item.get("kind") or "checkout")
+        wt_id = str(item.get("worktree_id") or "")
+        label = f"{repo} ({kind}{f' {wt_id}' if wt_id else ''})"
+        parts = _item_summary_parts(item, applied=applied)
+        detail = f": {', '.join(parts)}" if parts else ""
+        print(f"      - {label}{detail}  [{item.get('path', '')}]")
+        item_skipped = item.get("skipped")
+        if isinstance(item_skipped, list):
+            for msg in item_skipped:
+                print(f"        skipped: {msg}")
+        item_failures = item.get("failures")
+        if isinstance(item_failures, list):
+            for msg in item_failures:
+                print(f"        failed: {msg}")
+    if len(items) > 8:
+        print(f"      ... and {len(items) - 8} more checkout(s)")

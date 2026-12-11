@@ -42,6 +42,8 @@ def available() -> bool:
 
 
 def validate_or_exit() -> None:
+    if not _channel:
+        return
     from agent_procutil._terminal_offer import validate_or_exit as require_offer
 
     require_offer(_channel)
