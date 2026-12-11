@@ -18,6 +18,7 @@ Security boundaries:
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import logging
 import math
@@ -47,7 +48,9 @@ MIN_TIMEOUT_SECONDS = 0.5
 MAX_TIMEOUT_SECONDS = 30.0
 MAX_TOKEN_FILE_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_OUTSTANDING_WORKERS = 4
 
+_WORKER_SEMAPHORE = threading.BoundedSemaphore(MAX_OUTSTANDING_WORKERS)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ALLOWED_KEYS = frozenset({
     "url",
@@ -377,8 +380,14 @@ def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | N
     if tcp_ep is None:
         return None
     candidate_url = f"http://{tcp_ep.address}"
-    parsed = urllib.parse.urlsplit(candidate_url)
-    if not _is_loopback_host(parsed.hostname or ""):
+    try:
+        parsed = urllib.parse.urlsplit(candidate_url)
+        hostname = parsed.hostname or ""
+        _ = parsed.port
+    except ValueError:
+        log.warning("Ignoring malformed unlock_broker rendezvous endpoint %r", tcp_ep.address)
+        return None
+    if not _is_loopback_host(hostname):
         log.warning("Ignoring non-loopback unlock_broker rendezvous endpoint %r", tcp_ep.address)
         return None
     return f"{candidate_url}{cfg.local_endpoint_path}", False
@@ -419,6 +428,14 @@ def _target_deadline(overall_deadline: float, remaining_targets: int) -> float:
     if remaining_targets <= 1:
         return overall_deadline
     return min(overall_deadline, now + (remaining / remaining_targets))
+
+
+def _is_ip_literal(hostname: str) -> bool:
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
 
 
 def _fetch_target(
@@ -474,7 +491,7 @@ def _fetch_target(
             sock_ref = active_sock[0]
         _close_connection_quietly(conn, sock_ref)
 
-    def _run_request() -> None:
+    def _execute_http() -> None:
         try:
             conn.connect()
             with state_lock:
@@ -516,12 +533,34 @@ def _fetch_target(
                 sock_ref = active_sock[0]
             _close_connection_quietly(conn, sock_ref)
 
-    worker = threading.Thread(target=_run_request, daemon=True)
+    # Numeric IP literals never block in DNS resolution; run directly with a
+    # socket-abort watchdog so loopback fallbacks work even if DNS workers are
+    # saturated and never incur thread-join overhead past the deadline.
+    if _is_ip_literal(hostname):
+        watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), _abort)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            _execute_http()
+        finally:
+            watchdog.cancel()
+        return None if timed_out.is_set() else result[0]
+
+    if not _WORKER_SEMAPHORE.acquire(blocking=False):
+        log.warning("Unlock broker worker pool saturated; skipping %r", hostname)
+        return None
+
+    def _run_bounded_worker() -> None:
+        try:
+            _execute_http()
+        finally:
+            _WORKER_SEMAPHORE.release()
+
+    worker = threading.Thread(target=_run_bounded_worker, daemon=True)
     worker.start()
     worker.join(timeout=max(0.0, deadline - time.monotonic()))
     if worker.is_alive():
         _abort()
-        worker.join(timeout=0.2)
         return None
     return result[0]
 

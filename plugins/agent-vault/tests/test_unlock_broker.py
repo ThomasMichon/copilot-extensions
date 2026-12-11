@@ -644,3 +644,82 @@ def test_chunked_connection_close_trickle_aborts_within_deadline() -> None:
     assert unlock_broker.fetch_broker_password(cfg) is None
     assert time.monotonic() - start < 1.2
     thread.join(timeout=3)
+
+
+def test_malformed_rendezvous_address_skips_to_configured_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"password": "after-bad-rv"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    bad_ep = rendezvous.Endpoint(transport="tcp", address="[::1", source="file")
+    monkeypatch.setattr(rendezvous, "read_endpoint", lambda *_a, **_kw: bad_ep)
+    with _BrokerCaptureServer(Handler) as srv:
+        cfg = unlock_broker.validate_unlock_broker_config({
+            "rendezvous_app": "vault-broker",
+            "url": srv.base_url,
+            "timeout_seconds": 2,
+        })
+        assert unlock_broker.fetch_broker_password(cfg) == "after-bad-rv"
+
+
+def test_repeated_dns_timeouts_bound_workers_and_reach_third_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_getaddrinfo = socket.getaddrinfo
+    release_dns = threading.Event()
+    started_dns = 0
+    dns_lock = threading.Lock()
+
+    def _stalled_dns(host: object, *args: object, **kwargs: object) -> object:
+        nonlocal started_dns
+        if host in {"hang-1.example.test", "hang-2.example.test"}:
+            with dns_lock:
+                started_dns += 1
+            release_dns.wait(timeout=5.0)
+            raise socket.gaierror("stalled")
+        return real_getaddrinfo(host, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _stalled_dns)
+    monkeypatch.setattr(unlock_broker, "read_broker_token", lambda *_a, **_kw: "tok-1")
+    monkeypatch.setattr(
+        unlock_broker,
+        "_WORKER_SEMAPHORE",
+        threading.BoundedSemaphore(2),
+    )
+
+    class HealthyFallback(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"password": "loopback-survived"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    token_file = Path(__file__).resolve()
+    try:
+        with _BrokerCaptureServer(HealthyFallback) as fallback:
+            cfg = unlock_broker.validate_unlock_broker_config({
+                "url": "https://hang-1.example.test/vault-broker",
+                "token_file": str(token_file),
+                "local_fallback_url": fallback.base_url,
+                "timeout_seconds": 0.5,
+            })
+            for _ in range(5):
+                assert unlock_broker.fetch_broker_password(cfg) == "loopback-survived"
+            assert started_dns <= 2
+    finally:
+        release_dns.set()
