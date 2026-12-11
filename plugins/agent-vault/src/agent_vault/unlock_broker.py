@@ -23,11 +23,12 @@ import logging
 import math
 import os
 import re
+import socket
+import ssl
 import stat
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -311,28 +312,24 @@ def _build_auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": scheme + token}
 
 
-class _NoBrokerRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> None:
-        return None
+def _close_connection_quietly(conn: http.client.HTTPConnection) -> None:
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
 
 
-def _open_broker_request(request: urllib.request.Request, *, timeout: float) -> Any:
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoBrokerRedirect(),
-    )
-    return opener.open(request, timeout=timeout)
-
-
-def _read_bounded_response(resp: Any, *, deadline: float) -> bytes | None:
+def _read_bounded_response(resp: http.client.HTTPResponse, *, deadline: float) -> bytes | None:
     """Read up to ``MAX_RESPONSE_BYTES`` enforcing an overall monotonic deadline."""
     chunks: list[bytes] = []
     total = 0
@@ -341,7 +338,7 @@ def _read_bounded_response(resp: Any, *, deadline: float) -> bytes | None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
-        if getattr(resp, "isclosed", lambda: False)():
+        if resp.isclosed():
             break
         raw_fp = getattr(resp, "fp", None)
         raw_sock = getattr(raw_fp, "raw", None)
@@ -381,12 +378,13 @@ def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool] | N
         )
     except EndpointUnavailable:
         return None
-    if ep.transport != "tcp":
+    tcp_ep = ep.usable(lambda transport: transport == "tcp")
+    if tcp_ep is None:
         return None
-    candidate_url = f"http://{ep.address}"
+    candidate_url = f"http://{tcp_ep.address}"
     parsed = urllib.parse.urlsplit(candidate_url)
     if not _is_loopback_host(parsed.hostname or ""):
-        log.warning("Ignoring non-loopback unlock_broker rendezvous endpoint %r", ep.address)
+        log.warning("Ignoring non-loopback unlock_broker rendezvous endpoint %r", tcp_ep.address)
         return None
     return f"{candidate_url}{cfg.local_endpoint_path}", False
 
@@ -418,6 +416,16 @@ def _candidate_targets(cfg: UnlockBrokerConfig) -> list[tuple[str, bool]]:
     return candidates
 
 
+def _target_deadline(overall_deadline: float, remaining_targets: int) -> float:
+    now = time.monotonic()
+    remaining = overall_deadline - now
+    if remaining <= 0:
+        return now
+    if remaining_targets <= 1:
+        return overall_deadline
+    return min(overall_deadline, now + (remaining / remaining_targets))
+
+
 def _fetch_target(
     cfg: UnlockBrokerConfig,
     request_url: str,
@@ -429,7 +437,7 @@ def _fetch_target(
     if remaining <= 0:
         return None
 
-    headers: dict[str, str] = {}
+    headers: dict[str, str] = {"Connection": "close"}
     if is_remote:
         if cfg.token_file is None:
             log.debug("Remote unlock_broker configured without token_file; skipping")
@@ -438,17 +446,50 @@ def _fetch_target(
         if not token:
             log.debug("Remote unlock_broker token_file unreadable or empty; skipping")
             return None
-        headers = _build_auth_headers(token)
+        headers.update(_build_auth_headers(token))
     elif cfg.token_file is not None:
         token = read_broker_token(cfg.token_file, env_key=cfg.token_env_key)
         if token:
-            headers = _build_auth_headers(token)
+            headers.update(_build_auth_headers(token))
 
-    request = urllib.request.Request(request_url, headers=headers)  # noqa: S310 -- scheme validated
+    parsed = urllib.parse.urlsplit(request_url)
+    hostname = parsed.hostname or ""
+    path = parsed.path or "/"
+    conn: http.client.HTTPConnection
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            hostname,
+            port=parsed.port,
+            timeout=remaining,
+            context=ssl.create_default_context(),
+        )
+    elif parsed.scheme == "http":
+        conn = http.client.HTTPConnection(hostname, port=parsed.port, timeout=remaining)
+    else:
+        return None
+
+    timed_out = threading.Event()
+
+    def _on_deadline() -> None:
+        timed_out.set()
+        _close_connection_quietly(conn)
+
+    watchdog = threading.Timer(remaining, _on_deadline)
+    watchdog.daemon = True
+    watchdog.start()
     try:
-        with _open_broker_request(request, timeout=remaining) as resp:
-            raw = _read_bounded_response(resp, deadline=deadline)
-        if raw is None:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        if timed_out.is_set() or time.monotonic() > deadline:
+            return None
+        if resp.status == 404:
+            log.debug("Unlock broker has no master password held")
+            return None
+        if resp.status != 200:
+            log.warning("Unlock broker returned HTTP %d", resp.status)
+            return None
+        raw = _read_bounded_response(resp, deadline=deadline)
+        if raw is None or timed_out.is_set():
             log.debug("Unlock broker response exceeded deadline or size bound")
             return None
         data = json.loads(raw.decode("utf-8"))
@@ -456,15 +497,8 @@ def _fetch_target(
             return None
         password = data.get("password")
         return password if isinstance(password, str) and password else None
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            log.debug("Unlock broker has no master password held")
-        else:
-            log.warning("Unlock broker returned HTTP %d", exc.code)
-        return None
     except (
         http.client.HTTPException,
-        urllib.error.URLError,
         TimeoutError,
         OSError,
         UnicodeError,
@@ -472,13 +506,20 @@ def _fetch_target(
     ) as exc:
         log.debug("Unlock broker unavailable (%s)", exc)
         return None
+    finally:
+        watchdog.cancel()
+        _close_connection_quietly(conn)
 
 
 def fetch_broker_password(cfg: UnlockBrokerConfig) -> str | None:
     """Fetch an operator-held master password from the first reachable configured broker target."""
-    deadline = time.monotonic() + cfg.timeout_seconds
-    for request_url, is_remote in _candidate_targets(cfg):
-        password = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=deadline)
+    overall_deadline = time.monotonic() + cfg.timeout_seconds
+    targets = _candidate_targets(cfg)
+    for index, (request_url, is_remote) in enumerate(targets):
+        budget = _target_deadline(overall_deadline, len(targets) - index)
+        if budget <= time.monotonic():
+            break
+        password = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=budget)
         if password:
             return password
     return None
@@ -492,17 +533,18 @@ def provide_configured_broker_unlock(
         cfg = load_unlock_broker_config(strict=False)
         if cfg is None:
             return None
-        deadline = time.monotonic() + cfg.timeout_seconds
+        overall_deadline = time.monotonic() + cfg.timeout_seconds
         targets = _candidate_targets(cfg)
     except Exception as exc:
         log.warning("Unlock provider %r configuration lookup failed: %s", PROVIDER_NAME, exc)
         return None
 
-    for request_url, is_remote in targets:
-        if time.monotonic() >= deadline:
+    for index, (request_url, is_remote) in enumerate(targets):
+        budget = _target_deadline(overall_deadline, len(targets) - index)
+        if budget <= time.monotonic():
             break
         try:
-            candidate = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=deadline)
+            candidate = _fetch_target(cfg, request_url, is_remote=is_remote, deadline=budget)
         except Exception as exc:
             log.warning("Unlock provider %r lookup raised: %s", PROVIDER_NAME, exc)
             continue

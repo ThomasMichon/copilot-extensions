@@ -392,3 +392,137 @@ def test_malformed_http_response_is_isolated_in_ensure_unlocked(
     svc.cli.has_password.return_value = False
     assert svc.ensure_unlocked(str(kpdb), reason="malformed-http", allow_prompt=False) is False
     thread.join(timeout=3)
+
+
+def test_runtime_enabled_and_cache_targets_accept_native_unlock_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault import cache_targets, configuration
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".agent-vault.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
+    native_cfg = tmp_path / "global.json"
+    native_cfg.write_text(
+        json.dumps({
+            "kpdb": str(tmp_path / "db.kdbx"),
+            "unlock_broker": {
+                "url": "https://broker.example.test/vault-broker",
+                "timeout_seconds": 2,
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native_cfg))
+    assert configuration.runtime_enabled(str(repo)) is True
+    assert isinstance(cache_targets.configured(str(repo)), dict)
+
+
+def test_rendezvous_pipe_record_uses_advertised_loopback_tcp_alt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"password": "from-alt-tcp"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    with _BrokerCaptureServer(Handler) as srv:
+        host_port = srv.base_url.removeprefix("http://")
+        ep = rendezvous.Endpoint(
+            transport="pipe",
+            address=r"\\.\pipe\vault-broker",
+            source="file",
+            alt=(rendezvous.Endpoint(transport="tcp", address=host_port, source="file"),),
+        )
+        monkeypatch.setattr(rendezvous, "resolve", lambda *_a, **_kw: ep)
+        cfg = unlock_broker.validate_unlock_broker_config({"rendezvous_app": "vault-broker"})
+        assert unlock_broker.fetch_broker_password(cfg) == "from-alt-tcp"
+
+
+def test_slow_response_headers_abort_within_deadline() -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(2)
+    port = sock.getsockname()[1]
+
+    def _serve_slow_headers() -> None:
+        try:
+            conn, _ = sock.accept()
+            with conn:
+                conn.recv(1024)
+                conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                for i in range(15):
+                    time.sleep(0.12)
+                    conn.sendall(f"X-Slow-{i}: 1\r\n".encode("ascii"))
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=_serve_slow_headers, daemon=True)
+    thread.start()
+
+    cfg = unlock_broker.validate_unlock_broker_config({
+        "url": f"http://127.0.0.1:{port}",
+        "timeout_seconds": 0.5,
+    })
+    start = time.monotonic()
+    assert unlock_broker.fetch_broker_password(cfg) is None
+    assert time.monotonic() - start < 1.2
+    thread.join(timeout=3)
+
+
+def test_hanging_primary_reserves_budget_for_local_fallback() -> None:
+    # Silent primary that accepts TCP and never replies.
+    hang_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    hang_sock.bind(("127.0.0.1", 0))
+    hang_sock.listen(2)
+    hang_port = hang_sock.getsockname()[1]
+    stop_hang = threading.Event()
+
+    def _serve_hang() -> None:
+        try:
+            hang_sock.settimeout(2.0)
+            conn, _ = hang_sock.accept()
+            with conn:
+                stop_hang.wait(timeout=3.0)
+        except OSError:
+            pass
+        finally:
+            hang_sock.close()
+
+    hang_thread = threading.Thread(target=_serve_hang, daemon=True)
+    hang_thread.start()
+
+    class HealthyFallback(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"password": "saved-by-fallback"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    try:
+        with _BrokerCaptureServer(HealthyFallback) as fallback:
+            cfg = unlock_broker.validate_unlock_broker_config({
+                "url": f"http://127.0.0.1:{hang_port}",
+                "local_fallback_url": fallback.base_url,
+                "timeout_seconds": 1.2,
+            })
+            start = time.monotonic()
+            assert unlock_broker.fetch_broker_password(cfg) == "saved-by-fallback"
+            assert time.monotonic() - start < 1.5
+    finally:
+        stop_hang.set()
+        hang_thread.join(timeout=3)
