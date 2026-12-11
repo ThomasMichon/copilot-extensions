@@ -85,25 +85,21 @@ def register(sub: Any) -> None:
 
 
 def expire_passwords(service: VaultService) -> None:
-    from .keepassxc import pop_kpdb_aliases
-
     if not service._credential_lock.acquire(blocking=False):
         return
     try:
+        now = time.time()
         for kpdb, stamp in list(service._password_set_at.items()):
             deadline = service._password_expiration(kpdb, stamp)
-            still_held = (
-                service.cli.has_password(kpdb)
-                or kpdb in tuple(getattr(service.cli, "_master_pass", ()))
-            )
-            if deadline is None or time.time() < deadline or not still_held:
+            if deadline is None or now < deadline:
+                continue
+            if not service.cli.has_password(kpdb):
                 continue
             log.info("Password TTL expired - clearing %s", kpdb)
-            ids = service.cli.known_identities(kpdb) if hasattr(service.cli, "known_identities") else None
-            service.invalidate_cache(kpdb)
             service.cli.clear_password(kpdb)
-            pop_kpdb_aliases(service._password_set_at, kpdb, identities=ids)
-            pop_kpdb_aliases(service._password_handoff_deadlines, kpdb, identities=ids)
+            service.invalidate_cache(kpdb)
+            service._password_set_at.pop(kpdb, None)
+            service._password_handoff_deadlines.pop(kpdb, None)
     finally:
         service._credential_lock.release()
 
@@ -124,19 +120,16 @@ def describe_password_lifetime(
     try:
         if not kpdb:
             return result
-        if not service.cli.has_password(kpdb):
+        canon = canonical_kpdb(kpdb)
+        if not service.cli.has_password(canon):
             result["state"] = "locked"
             return result
-        stamp = service._password_set_at.get(kpdb)
+        stamp = service._password_set_at.get(canon)
         if stamp is None:
-            target = canonical_kpdb(kpdb)
-            stamp = next(
-                (v for k, v in tuple(service._password_set_at.items()) if canonical_kpdb(k) == target),
-                None,
-            )
+            stamp = service._password_set_at.get(kpdb)
         if stamp is None:
             return result
-        deadline = service._password_expiration(kpdb, stamp)
+        deadline = service._password_expiration(canon if canon in service._password_set_at else kpdb, stamp)
         if deadline is None:
             result["state"] = "unbounded"
         else:
