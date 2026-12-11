@@ -29,7 +29,9 @@ from .watch_private import (
     _windows_private,
     confirm_private,
     require_private,
-    write_private,
+)
+from .watch_private import (
+    write_private as write_private,
 )
 from .watch_sealing import _record_identity
 from .watch_storage import (
