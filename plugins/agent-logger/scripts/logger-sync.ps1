@@ -14,10 +14,12 @@ if (-not $AgentRtPy) {
 }
 . (Join-Path $PSScriptRoot 'bootstrap-capture.ps1')
 . (Join-Path $PSScriptRoot 'bootstrap-uv.ps1')
+$_admissionBudget = Get-UvRuntimeAdmissionBudget
 $_invoke = {
     param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
     Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
-        -Environment $Environment -TimeoutMilliseconds 10000 -CleanupMilliseconds 500
+        -Environment $Environment -TimeoutMilliseconds $_admissionBudget.TimeoutMilliseconds `
+        -CleanupMilliseconds $_admissionBudget.CleanupMilliseconds
 }
 $_selection = Resolve-UvRuntimePython -ExpectedPython $AgentRtPy `
     -UvPath '__PREPARED_UV__' -InvokeCaptured $_invoke

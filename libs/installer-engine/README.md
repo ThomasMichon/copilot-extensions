@@ -9,6 +9,25 @@ Windows pre-interpreter capture accepts an optional existing absolute
 directory; selection never changes the caller's process directory or environment.
 The existing packaged capture host, deadline and descendant-settlement owner are unchanged.
 
+When a prior `Invoke-BootstrapOwnedCapture` call retains an unconfirmed Job or
+helper-process cleanup fence in `[AppDomain]::CurrentDomain`, a subsequent call
+in the same PowerShell process re-checks that retained entry (retrying
+`JobRetirement.TerminateAndWait` if the Job handle is still open, and checking
+`Process.HasExited` / bounded `WaitForExit`). The fence clears and disposes the
+exited helper only when both Job and process retirement are confirmed; while
+either remains unconfirmed, replay stays refused with guidance to start a fresh
+PowerShell process.
+
+PowerShell runtime-admission callers read their capture budget through
+`Get-UvRuntimeAdmissionBudget` in `bootstrap-uv.ps1` (defaults: `30000` ms
+timeout, `3000` ms cleanup reserve). Callers on slow or contended hosts may
+override these in milliseconds via
+`COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_TIMEOUT_MS` (integer `2000`–`7200000`) and
+`COPILOT_EXTENSIONS_BOOTSTRAP_CAPTURE_CLEANUP_MS` (integer `250`–`timeout - 1`).
+When only a timeout under `3000` ms is set, the default cleanup reserve clamps
+automatically to `max(250, min(3000, timeout / 10))`. Invalid or out-of-range
+values fail closed.
+
 Closed-wheel Source construction loads child process ownership from the retained
 `agent-procutil` wheel, not the application's development dependency graph or an
 ambient installation. The existing temporary-input owner retains its inspected

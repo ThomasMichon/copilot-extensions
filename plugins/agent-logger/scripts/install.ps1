@@ -1420,7 +1420,7 @@ function Write-SyncTaskLauncher {
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         . (Join-Path $ScriptDir 'bootstrap-capture.ps1')
         $capability = Invoke-BootstrapOwnedCapture -FilePath (Join-Path $ScriptDir 'bootstrap-capture.exe') `
-            -ArgList @('--capabilities') -TimeoutMilliseconds 10000 -CleanupMilliseconds 500
+            -ArgList @('--capabilities') -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000
         if ($capability.ExitCode -ne 0 -or
             ($capability.Stdout | ConvertFrom-Json -ErrorAction Stop).capabilities -cnotcontains 'finite-task-v1') {
             throw 'Logger sync requires the native finite-task provider.'
