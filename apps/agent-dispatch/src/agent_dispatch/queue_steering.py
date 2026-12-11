@@ -286,20 +286,27 @@ class QueueSteeringMixin:
                 (task_id, ts, payload, sender, idempotency_key, fingerprint),
             )
             resumed = task.status == Status.SUSPENDED
+            held = task.hold_reason is not None
             from .queue_pool_recovery import recovery_assignment, request_recovery
             pool_recovery = resumed and recovery_assignment(conn, task_id) is not None
             cold_headless = bool(resumed and self._has_headless_reservation(conn, task_id))
-            notify_owned_transition = resumed
+            notify_owned_transition = resumed and not held
             if pool_recovery:
                 conn.execute(
                     "UPDATE tasks SET awaiting_steer=0, card_draft=NULL WHERE id=?", (task_id,),
                 )
-                if task.hold_reason is None:
+                if not held:
                     request_recovery(
                         cast("TaskQueue", self), conn, cast(Task, self._fetch(conn, task_id)), ts=ts,
                         wake_requested=wake_requested, message=wake_message,
                     )
                     wake_enqueued = wake_requested
+            elif held:
+                conn.execute(
+                    "UPDATE tasks SET awaiting_steer = 0, card_draft = NULL,"
+                    " updated_at = ? WHERE id = ?",
+                    (ts, task_id),
+                )
             elif cold_headless:
                 conn.execute(
                     "UPDATE tasks SET awaiting_steer = 0, resume_requested = 1,"
@@ -335,19 +342,18 @@ class QueueSteeringMixin:
                 ts=ts,
                 from_status=task.status,
                 to_status=(
-                    Status.SUSPENDED
-                    if cold_headless or pool_recovery
-                    else Status.STARTED
-                    if resumed
+                    Status.STARTED
+                    if resumed and not held and not cold_headless and not pool_recovery
                     else task.status
                 ),
                 worker=sender,
                 note=(
                     f"steer submitted{f' by {sender}' if sender else ''}"
-                    f"{'; resume requested for cold body' if cold_headless else ''}"
-                    f"{'; recovery held' if pool_recovery and task.hold_reason is not None else ''}"
-                    f"{'; recovery requested' if pool_recovery and task.hold_reason is None else ''}"
-                    f"{'; resumed' if resumed and not cold_headless and not pool_recovery else ''}"
+                    f"{'; recovery held' if pool_recovery and held else ''}"
+                    f"{'; recovery requested' if pool_recovery and not held else ''}"
+                    f"{'; held' if held and not pool_recovery else ''}"
+                    f"{'; resume requested for cold body' if cold_headless and not held else ''}"
+                    f"{'; resumed' if resumed and not held and not cold_headless and not pool_recovery else ''}"
                 ),
             )
             result = self._fetch(conn, task_id)
@@ -362,6 +368,7 @@ class QueueSteeringMixin:
                 wake = WakeOperation._from_row(row) if row is not None else None
             if (
                 wake_requested
+                and not held
                 and not cold_headless and not pool_recovery
                 and result is not None
                 and result.owner
@@ -379,7 +386,7 @@ class QueueSteeringMixin:
                 raise TaskError(f"no such task {task_id!r}")
             wake_status = (
                 "not_requested" if not wake_requested
-                else "held" if pool_recovery and task.hold_reason is not None
+                else "held" if held
                 else "resume_requested" if cold_headless or pool_recovery
                 else wake.status if wake is not None
                 else "no_owner" if result is not None and not result.owner
