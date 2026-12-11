@@ -521,12 +521,16 @@ def test_real_shipped_repository_gateway_interoperability(
         # Prove real shipped WatchGateway review update fires review_changed via fingerprints.
         fired: list[Any] = []
         sig = threading.Event()
+        def _on_review(ev: Any) -> int:
+            fired.append(ev)
+            sig.set()
+            return 0
+
         daemon = WatchDaemon(
             fetch=federated_fetch(
                 client, lambda *_: (_ for _ in ()).throw(AssertionError("forge")),
             ),
-            notify=lambda ev: (fired.append(ev), sig.set(), 0)[2],
-            poll_interval=0.05, idle_exit=0.5, persist=False,
+            notify=_on_review, poll_interval=0.05, idle_exit=0.5, persist=False,
         )
         try:
             reg = daemon.compute(
@@ -917,25 +921,23 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
 
         # `status` with --worktrees-command preserves native Worktrees route untouched.
         native_calls: list[str] = []
-        monkeypatch.setattr(
-            cli_main,
-            "_cmd_native",
-            lambda a: (native_calls.append(a.command), 0)[1],
-        )
+
+        def _fake_native(a: Any) -> int:
+            native_calls.append(a.command)
+            return 0
+
+        monkeypatch.setattr(cli_main, "_cmd_native", _fake_native)
         rc = cli_main.main(
             ["status", "--repo", "owner/sample", "--number", "42",
              "--worktrees-command", sys.executable, "--json"]
         )
-        assert rc == 0
-        assert native_calls == ["status"]
-
+        assert rc == 0 and native_calls == ["status"]
         # `wait` reuses one MasterClient across multiple polls (only 1 capabilities fetch).
         server.requests.clear()
 
         def _flip_merged() -> None:
             time.sleep(0.15)
-            server.pr_state = "closed"
-            server.merged = True
+            server.pr_state, server.merged = "closed", True
 
         flipper = threading.Thread(target=_flip_merged, daemon=True)
         flipper.start()
@@ -946,8 +948,7 @@ def test_cli_installation_state_root_and_governed_serve_forwarding(
         flipper.join(timeout=3)
         assert rc == 0
         wt = json.loads(capsys.readouterr().out)
-        assert wt["state"] == "MERGED"
-        assert wt["timedOut"] is False
+        assert wt["state"] == "MERGED" and wt["timedOut"] is False
         cap_calls = [
             p for m, p, _ in server.requests if m == "GET" and p.endswith("/capabilities")
         ]
