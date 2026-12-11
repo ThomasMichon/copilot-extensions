@@ -1058,7 +1058,14 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
         "state": "rolled-back", "revertsMigrationId": ap1,
     }
     states.restore_receipt_for(rb_home, ap1_j, rb_j)
+    assert rb_j.get("preservedReceiptOperatorOwned") is True
     assert isinstance(rb_j.get("preservedReceiptSha256"), str)
+    # Operator edits the operator-owned receipt a second time while legacy is selected.
+    second_edit = {
+        "schema": "copilot-extensions.suite-footprint", "version": 1,
+        "root": str(rb_suite), "default_project": "operator-second-edit", "srcroot": str(tmp_path / "src"),
+    }
+    write(rb_reg / "footprint.json", json.dumps(second_edit) + "\n")
     ap2 = "20261210T200009Z-apply011"
     ap2_j: dict[str, object] = {"migrationId": ap2, "direction": "legacy-to-new"}
     ap2_rec = receipts.ensure_suite_footprint_receipt(
@@ -1067,7 +1074,31 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     )
     assert ap2_rec is not None and ap2_rec.get("preserved") is True and ap2_rec.get("preservedEdited") is True
     assert ap2_rec.get("compatibilityWarning")
-    assert json.loads((rb_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "operator-edit"
+    assert json.loads((rb_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "operator-second-edit"
+
+    # 7f. Unreadable existing receipt with unresolved prior cleanup is kept in place with warning.
+    unread_j: dict[str, object] = {"migrationId": "20261210T200010Z-apply012", "direction": "legacy-to-new"}
+    real_sha256 = copy_mod.sha256
+    monkeypatch.setattr(receipts, "sha256", lambda _p: (_ for _ in ()).throw(PermissionError("unreadable")))
+    unread_rec = receipts.ensure_suite_footprint_receipt(
+        rb_home, rb_suite, states.migration_dir(rb_home, "20261210T200010Z-apply012"),
+        unread_j, persist=lambda: None,
+        prior_journals=[ap1_j, {**rb_j, "suiteFootprintReceiptError": "PermissionError: locked"}],
+        folder_for=lambda mid: states.migration_dir(rb_home, mid),
+    )
+    monkeypatch.setattr(receipts, "sha256", real_sha256)
+    assert unread_rec is not None and unread_rec["state"] == "carried"
+    assert "could not be verified" in str(unread_rec.get("compatibilityWarning", ""))
+    assert json.loads((rb_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "operator-second-edit"
+
+    # 7g. Empty projects.yaml with fallback-platform catalog entry detects checkout conflict.
+    fb_suite = tmp_path / "fallback-conflict-suite"
+    fb_reg = fb_suite / "registry"
+    write(fb_reg / "projects.yaml", "projects: {}\n")
+    fb_other = "wsl" if platform_key != "wsl" else "linux"
+    write(fb_reg / "repos.yaml", f"repos:\n  new-harness:\n    {fb_other}: {json.dumps(str(anchor_a))}\n")
+    with pytest.raises(ValueError, match="refers to another checkout"):
+        bootstrap_harness.first_registration(fb_suite, tmp_path / "src", str(checkout))
 
     # 8. Retrying local --repo whose basename differs from its custom registry key succeeds after receipt creation.
     alias_suite = tmp_path / "alias-suite"

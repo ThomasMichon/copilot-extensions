@@ -285,12 +285,23 @@ def _check_migrated_target(
         if not isinstance(prior_entry, dict):
             raise ValueError("Existing repository catalog entry conflicts; explicit registration update required")
         prior_path = prior_entry.get(platform_key)
+        if not (isinstance(prior_path, str) and prior_path):
+            fallback = harness_state._registered_repo_path(prior_entry, platform_key)
+            if fallback and Path(os.path.expanduser(fallback)).is_absolute():
+                prior_path = fallback
         if isinstance(prior_path, str) and prior_path:
-            if Path(os.path.expanduser(prior_path)).absolute() != checkout.absolute():
-                raise ValueError(
-                    "Existing repository catalog entry refers to another checkout; "
-                    "explicit registration update required"
-                )
+            prior_resolved = Path(os.path.expanduser(prior_path)).absolute()
+            if prior_resolved != checkout.absolute():
+                same = False
+                try:
+                    same = prior_resolved.samefile(checkout)
+                except OSError:
+                    same = False
+                if not same:
+                    raise ValueError(
+                        "Existing repository catalog entry refers to another checkout; "
+                        "explicit registration update required"
+                    )
         prior_remote = prior_entry.get("remote")
         if isinstance(prior_remote, str) and prior_remote and remote is not None:
             if repository_remote(prior_remote)[1].casefold() != remote.casefold():
