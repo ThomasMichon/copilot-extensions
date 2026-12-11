@@ -1,0 +1,9 @@
+{
+  "comment": "Honor repository-level plugin enablement for payload provider modules and report a user-global false or removal of agent-worktrees/agent-machines as an advisory instead of an error.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

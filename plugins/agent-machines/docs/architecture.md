@@ -1102,7 +1102,10 @@ guide.
   retain the collection-shape advisory under `enforce`;
 - list/opaque collection leaves under `enforce` are shape advisories because
   they should be `ensure-present` unions;
-- explicitly disabling a bootstrap-critical plugin is an error;
+- explicitly disabling or removing the user-global activation of a built-in
+  bootstrap-critical plugin is an advisory (repositories enable it per
+  project); removing a plugin a package names in `bootstrap-floor.plugins` is
+  an error;
 - enabled-plugin tombstones under schema v1 are errors;
 - the false-only `copilot.settings.plugin-tombstones` enforce group is accepted
   under schema v1 and validated as a distinct backward-compatible contract;

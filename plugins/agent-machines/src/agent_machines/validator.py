@@ -13,14 +13,18 @@ Two rules, plus one advisory, all computable from manifests alone (no live
   packages enforcing the same scalar leaf to different values is a hard
   **conflict**. A list/opaque collection leaf under ``enforce`` should instead
   be ``ensure-present`` (union), so declaring one is a shape **advisory**.
-* **Bootstrap-floor assertion** -- the union of enabled plugins/marketplaces must
-  contain the stack-critical set, and no package may set one ``false``; otherwise
-  restore could disable its own trigger (a fleet-wide self-heal outage).
+* **Bootstrap-floor assertion** -- if any package manages marketplaces, the
+  union must contain the stack-critical marketplace. Plugins named by a
+  package's ``bootstrap-floor.plugins`` may not be removed. Setting a built-in
+  bootstrap-critical plugin ``false`` or removing it from user-global settings
+  is only an advisory: removal never uninstalls the plugin, and Copilot CLI
+  enables it per repository through ``.github/copilot/settings.json``.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -70,7 +74,7 @@ class _SettingCandidate:
         return contributor(self.package, self.spec)
 
 
-def _managed_values_under(pkg: RequirementPackage, prefix: str):
+def _managed_values_under(pkg: RequirementPackage, prefix: str) -> Iterator[Any]:
     """Yield values from the root surface and every grouping below it."""
     for key, spec in pkg.manage.items():
         if (
@@ -110,7 +114,9 @@ def _marketplace_union(packages: list[RequirementPackage]) -> set[str]:
     return out
 
 
-def _enforced_nodes(prefix: tuple[str, ...], value: Any):
+def _enforced_nodes(
+    prefix: tuple[str, ...], value: Any
+) -> Iterator[tuple[tuple[str, ...], Any]]:
     """Yield every value node, including maps that restore deep-merges."""
     yield prefix, value
     if isinstance(value, dict) and prefix not in _OPAQUE_SETTING_MAPS:
@@ -161,7 +167,7 @@ def _semantic_key(value: Any) -> tuple[str, str]:
 def _authority_resolution(
     path: tuple[str, ...],
     candidates: list[_SettingCandidate],
-    semantic_value,
+    semantic_value: Callable[[_SettingCandidate], Any],
 ) -> tuple[list[_SettingCandidate], list[_SettingCandidate], bool]:
     highest = max(candidate.authority for candidate in candidates)
     selected = sorted(
@@ -219,15 +225,15 @@ def _settings_authority_analysis(
                 )
                 if isinstance(enabled_plugins, dict):
                     for plugin, enabled in enabled_plugins.items():
-                        leaf_key = (
+                        tombstone_key: tuple[str, ...] = (
                             "copilot.settings",
                             "enabledPlugins",
                             str(plugin),
                         )
                         candidate = _SettingCandidate(pkg, key, spec, enabled)
-                        enforced_shapes.setdefault(leaf_key, []).append(candidate)
+                        enforced_shapes.setdefault(tombstone_key, []).append(candidate)
                         if isinstance(enabled, _SCALAR):
-                            enforced_scalar.setdefault(leaf_key, []).append(candidate)
+                            enforced_scalar.setdefault(tombstone_key, []).append(candidate)
                 continue
             # copilot.settings.* suffixes group contributions but do not change
             # their physical settings.json root.
@@ -395,11 +401,12 @@ def check_bootstrap_floor(packages: list[RequirementPackage]) -> list[Finding]:
         if plugins.get(critical) is False:
             findings.append(
                 Finding(
-                    "error",
+                    "advisory",
                     "bootstrap-floor",
-                    f"a package disables the bootstrap-critical plugin "
-                    f"'{critical}' (enforce/union must never remove it -- "
-                    f"restore would disable its own trigger).",
+                    f"a package sets the bootstrap-critical plugin '{critical}' "
+                    f"to false in user-global settings. This keeps the plugin "
+                    f"installed and its runtime available to restore; enable it "
+                    f"per repository in .github/copilot/settings.json.",
                 )
             )
     # A missing critical marketplace is only an error when *some* package manages
@@ -425,7 +432,7 @@ def check_plugin_activation_removals(
     findings: list[Finding] = []
     removals: dict[str, set[str]] = {}
     declarations: dict[str, set[str]] = {}
-    protected = set(BOOTSTRAP_CRITICAL_PLUGINS)
+    protected: set[str] = set()
 
     for pkg in packages:
         protected.update(
@@ -457,6 +464,17 @@ def check_plugin_activation_removals(
                     "bootstrap-floor",
                     f"packages {', '.join(sorted(owners))} remove bootstrap-protected "
                     f"plugin '{identity}'",
+                )
+            )
+        elif base in BOOTSTRAP_CRITICAL_PLUGINS:
+            findings.append(
+                Finding(
+                    "advisory",
+                    "bootstrap-floor",
+                    f"packages {', '.join(sorted(owners))} remove the user-global "
+                    f"enablement of bootstrap-critical plugin '{identity}'. The "
+                    f"plugin stays installed; enable it per repository in "
+                    f".github/copilot/settings.json.",
                 )
             )
         conflicting = declarations.get(identity)

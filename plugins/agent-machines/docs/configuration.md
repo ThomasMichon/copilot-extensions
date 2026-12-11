@@ -152,7 +152,7 @@ configuration ordering does not grant apply/install/service/auth authority.
 | `manage` | Mapping from managed key to specification object, default empty. |
 | `aliases` | Optional native alias mapping, default empty. |
 | `per-machine` / `per_machine` | Alternative spelling of one machine-keyed manage overlay; declaring both fails. Default empty/null. Case-insensitive duplicate keys and multiple matching aliases fail. |
-| `bootstrap-floor` / `bootstrap_floor` | Native bootstrap-floor mapping, default empty; critical core plugins/marketplaces cannot be removed. |
+| `bootstrap-floor` / `bootstrap_floor` | Native bootstrap-floor mapping, default empty; declared floor plugins and the critical marketplace cannot be removed. A user-global `false` for `agent-worktrees`/`agent-machines` is only an advisory. |
 | `exclude` | Native secret/capture exclusion list, default empty. |
 | `modules`, `resources` | Ordered declaration lists, default empty; independently validated desired-state inputs. |
 
