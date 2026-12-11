@@ -553,6 +553,97 @@ def test_worktrees_workspace_authority_project_mapping_finalize_contract_and_key
     with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
         failing_auth.ensure_workspace(repo="unknown/repo", task_id="t3", dedup_key="dk-3")
 
+    # Host-prefixed slugs resolve cleanly across IPv6, single-label hosts, and nested namespaces
+    # without truncating repository paths or collapsing distinct IPv6 authorities.
+    def _multi_host_runner(argv: Sequence[str], _t: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(argv),
+            0,
+            json.dumps({
+                "version": 1,
+                "repos": [
+                    {"name": "gh-repo", "remote": "https://github.com/org/repo.git"},
+                    {"name": "gt-repo", "remote": "https://gitea.example.test/org/repo.git"},
+                    {"name": "ipv6-one", "remote": "https://[2001:db8::1]/org/repo.git"},
+                    {"name": "nested-b", "remote": "https://forge.example.test/team-b/common/repo.git"},
+                    {"name": "single-host", "remote": "ssh://git@forge/org/repo.git"},
+                    {"name": "scp-num", "remote": "git@forge:123/team/repo.git"},
+                    {"name": "ipv6-scp-num", "remote": "git@[2001:db8::1]:123/team/repo.git"},
+                    {"name": "ported-https", "remote": "https://forge.example.test:8443/org/repo.git"},
+                    {"name": "ipv6-ported", "remote": "https://[2001:db8::1]:8443/org/repo.git"},
+                ],
+            }),
+            "",
+        )
+
+    multi_auth = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"], runner=_multi_host_runner
+    )
+    assert multi_auth.resolve_project("gitea.example.test/org/repo") == "gt-repo"
+    assert multi_auth.resolve_project("github.com/org/repo") == "gh-repo"
+    assert multi_auth.resolve_project("https://[2001:db8::1]/org/repo") == "ipv6-one"
+    assert multi_auth.resolve_project("https://forge.example.test:8443/org/repo") == "ported-https"
+    assert multi_auth.resolve_project("https://[2001:db8::1]:8443/org/repo") == "ipv6-ported"
+    assert multi_auth.resolve_project("forge/org/repo") == "single-host"
+    assert multi_auth.resolve_project("forge.example.test/team-b/common/repo") == "nested-b"
+    assert multi_auth.resolve_project("forge/123/team/repo") == "scp-num"
+    assert multi_auth.resolve_project("[2001:db8::1]/123/team/repo") == "ipv6-scp-num"
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("org/repo")
+    # Explicit mismatched ports (both hostname and bracketed IPv6) must be rejected.
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("https://forge.example.test:9443/org/repo")
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("https://[2001:db8::1]:9443/org/repo")
+    # Shortened selectors dropping numeric SCP namespaces must be rejected.
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("forge/team/repo")
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("[2001:db8::1]/team/repo")
+    # Distinct IPv6 host must never match [2001:db8::1].
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("https://[2001:db8::2]/org/repo")
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("[2001:db8::2]/org/repo")
+    # Distinct nested namespace on the same host must never collide with team-b/common/repo.
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("forge.example.test/team-a/common/repo")
+
+
+def test_emitter_run_tick_surfaces_nonzero_returncode_as_error() -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from agent_dispatch.client import DispatchClient
+    from agent_dispatch.producers import emitter
+
+    class _LeaseClient:
+        def acquire_schedule_lease(
+            self, *_args: Any, **_kw: Any
+        ) -> dict[str, Any]:
+            return {"granted": True, "lease": {"holder": "host-a"}}
+
+    def _runner(_command: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(returncode=1, stdout="", stderr="readiness gate closed\n")
+
+    result = emitter.run_tick(
+        cast(DispatchClient, _LeaseClient()),
+        {
+            "id": "review-emitter",
+            "command": ["fake-emitter"],
+            "interval_seconds": 30,
+            "task_output": "json",
+        },
+        holder="host-a",
+        runner=_runner,
+    )
+    assert result["held"] is True
+    assert result["returncode"] == 1
+    assert result["created"] == []
+    assert isinstance(result["error"], str)
+    assert "exited 1" in result["error"]
+    assert "readiness gate closed" in result["error"]
+
 
 def test_runtime_wiring_env_bounded_memory_and_full_supervisor_v2_loop(tmp_path: Path) -> None:
     assert core_v2_enabled_from_env({}) is False

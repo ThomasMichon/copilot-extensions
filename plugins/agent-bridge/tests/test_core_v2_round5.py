@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -466,10 +467,293 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
         monkeypatch.setattr("agent_bridge.hosting_policy.marketplace_id", lambda: "")
 
         # R5 #14, #15, #16, #17, #18: transport_builder delegation & forwarding!
+        prep_target = SpawnTarget(
+            type="local",
+            cwd=str(ws),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": ["--allow-all"], "automatic": ["--plugin-dir", "/old"]},
+            copilot_args=["--allow-all", "--plugin-dir", "/old"],
+        )
+        assert supports_core_v2_target(prep_target, platform="linux") is True
+        assert supports_core_v2_target(prep_target, platform="win32") is False
         assert supports_core_v2_target(
-            SpawnTarget(type="local", cwd=str(ws), local_plugin_preparation=True),
+            SpawnTarget(type="local", cwd=str(ws), local_plugin_preparation=True, elevated=True),
             platform="linux",
         ) is False
+        prep_tr = build_venue_transport(
+            "s-prep",
+            {
+                "target": json.loads(prep_target.to_json()),
+                "cwd": str(ws),
+                "copilot_args": ["--model", "model-a"],
+                "caller_id": "wt-caller-1",
+                "caller_owner_ref": "host/proj/wt-caller-1#sess-qual-1",
+                "caller_session_id": "sess-qual-1",
+            },
+        )
+        assert isinstance(prep_tr, LocalDriverVenueTransport)
+        assert prep_tr._prepare_target is not None
+        assert prep_tr._prepare_target.caller_worktree == "wt-caller-1"
+        assert prep_tr._prepare_target.caller_owner_ref == "host/proj/wt-caller-1#sess-qual-1"
+        from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
+
+        prov = (prep_tr._prepare_target.venue or {}).get(REQUEST_OVERRIDES_KEY, {})
+        assert prov.get("controller_worktree_origin") == "affinity"
+        assert prov.get("controller_session_id") == "sess-qual-1"
+        seen_prep_args: list[str] = []
+
+        async def _fake_prepare(target_arg: Any, work_dir: str, env_arg: dict[str, str], *, prepared_context: dict[str, Any]) -> list[str]:
+            seen_prep_args.append(work_dir)
+            env_arg["PREPARED_PLUGIN_TEST"] = "1"
+            prepared_context["applicable"] = True
+            return ["--plugin-dir", "/prepared-new"]
+
+        custom_copilot = ws / "custom-copilot"
+        custom_copilot.write_text("#!/bin/sh\n", encoding="utf-8")
+        custom_copilot.chmod(0o755)
+        monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _fake_prepare)
+        resolved_argv, resolved_env = await prep_tr._resolve_launch_inputs(
+            {"COPILOT_PATH": str(custom_copilot)}
+        )
+        assert seen_prep_args == [str(ws)]
+        assert resolved_argv == (
+            str(custom_copilot),
+            "--acp",
+            "--allow-all",
+            "--plugin-dir",
+            "/prepared-new",
+            "--model",
+            "model-a",
+        )
+        assert resolved_env is not None and resolved_env.get("PREPARED_PLUGIN_TEST") == "1"
+
+        # Targets without explicit --allow-all get launch-only preapproval unless manual permission is requested.
+        unapproved_target = SpawnTarget(
+            type="local",
+            cwd=str(ws),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": [], "automatic": ["--plugin-dir", "/old"]},
+            copilot_args=["--plugin-dir", "/old"],
+        )
+        auto_tr = build_venue_transport(
+            "s-prep-auto",
+            {"target": json.loads(unapproved_target.to_json()), "cwd": str(ws)},
+        )
+        assert isinstance(auto_tr, LocalDriverVenueTransport)
+        auto_argv, _ = await auto_tr._resolve_launch_inputs({"COPILOT_PATH": str(custom_copilot)})
+        assert "--allow-all" in auto_argv
+
+        manual_tr = build_venue_transport(
+            "s-prep-manual",
+            {
+                "target": json.loads(unapproved_target.to_json()),
+                "cwd": str(ws),
+                "requires_manual_permission": True,
+            },
+        )
+        assert isinstance(manual_tr, LocalDriverVenueTransport)
+        manual_argv, _ = await manual_tr._resolve_launch_inputs(
+            {"COPILOT_PATH": str(custom_copilot)}
+        )
+        assert "--allow-all" not in manual_argv
+
+        # Preparation failure on start_session raises LocalLaunchPreparationError with zero retained session row.
+        from agent_bridge.local_launch_preparation import LocalLaunchPreparationError
+
+        async def _failing_prepare(*_a: Any, **_kw: Any) -> list[str]:
+            raise RuntimeError("plugin prepare boom")
+
+        monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _failing_prepare)
+        prep_reg = SessionRegistryStore(tmp_path / "prep_fail_reg.db")
+        prep_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(tmp_path / "prep_fail_ops.db", driver_factory=_drv_factory),
+            registry=prep_reg,
+            transport_factory=build_venue_transport,
+            enabled=True,
+        )
+        try:
+            with pytest.raises(LocalLaunchPreparationError, match="plugin prepare boom"):
+                await prep_facade.start_session(unapproved_target, session_id="s-prep-fail")
+            assert prep_facade.get_session("s-prep-fail") is None
+            assert prep_reg.get("s-prep-fail") is None
+            assert prep_facade.live_host_count == 0
+        finally:
+            await prep_facade.shutdown_core_v2()
+
+        # Interleaved concurrent starts for the same session_id do not overwrite first transport/metadata,
+        # and stop(reap_host=True) -> resume(permission_callback=...) recomputes posture to drop --allow-all.
+        monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _fake_prepare)
+        gate_started = asyncio.Event()
+        release_second = asyncio.Event()
+        created_transports: list[LocalDriverVenueTransport] = []
+        launched_argvs: list[tuple[str, ...]] = []
+
+        class _TrackingLocalTransport(LocalDriverVenueTransport):
+            def __init__(self, inner: LocalDriverVenueTransport, tag: str) -> None:
+                super().__init__(
+                    child_argv=inner._child_argv,
+                    venue_id=inner.venue_id,
+                    cwd=inner._cwd,
+                    policy_context=inner._policy_context,
+                    base_env=inner._base_env,
+                    prepare_target=inner._prepare_target,
+                    manual_permissions=inner._manual_permissions,
+                )
+                self.tag = tag
+                self._regs: list[HostRegistration] = []
+
+            async def prepare_launch(self) -> None:
+                if self.tag == "second":
+                    gate_started.set()
+                    await release_second.wait()
+                await super().prepare_launch()
+
+            async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+                return list(self._regs)
+
+            async def launch(
+                self,
+                *,
+                session_id: str,
+                launch_id: str,
+                secret_hex: str,
+                env: Mapping[str, str] | None = None,
+            ) -> HostRegistration:
+                cached = self._prepared_once
+                self._prepared_once = None
+                if cached is not None and env is None:
+                    argv, _ = cached
+                else:
+                    argv, _ = await self._resolve_launch_inputs({"COPILOT_PATH": str(custom_copilot)})
+                launched_argvs.append(argv)
+                reg = HostRegistration(
+                    session_id=session_id,
+                    launch_id=launch_id,
+                    remote_port=41000 + len(launched_argvs),
+                    host_pid=9000 + len(launched_argvs),
+                    host_start_ticks=1234,
+                    boot_id="boot-local",
+                )
+                self._regs = [reg]
+                return reg
+
+            async def stop_host(self, reg: HostRegistration) -> bool:
+                self._regs = []
+                return True
+
+        call_no = 0
+
+        def _tracking_factory(sid: str, meta: Mapping[str, Any]) -> Any:
+            nonlocal call_no
+            call_no += 1
+            base_tr = build_venue_transport(sid, meta)
+            assert isinstance(base_tr, LocalDriverVenueTransport)
+            tr_wrapped = _TrackingLocalTransport(base_tr, "first" if call_no == 1 else "second")
+            created_transports.append(tr_wrapped)
+            return tr_wrapped
+
+        ws2 = tmp_path / "ws-alt"
+        ws2.mkdir()
+        alt_target = SpawnTarget(
+            type="local",
+            cwd=str(ws2),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": [], "automatic": ["--plugin-dir", "/old"]},
+            copilot_args=["--plugin-dir", "/old"],
+        )
+        race_reg = SessionRegistryStore(tmp_path / "race_reg.db")
+        race_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "race_ops.db",
+                reconciler=facade.engine._reconciler,
+                driver_factory=_drv_factory,
+            ),
+            registry=race_reg,
+            transport_factory=_tracking_factory,
+            enabled=True,
+        )
+        try:
+            monkeypatch.setenv("COPILOT_PATH", str(custom_copilot))
+            # Start second first so it blocks inside prepare_launch(), then let first register, then release second.
+            call_no = 1  # next factory call gets tag="second"
+            t_second = asyncio.create_task(
+                race_facade.start_session(alt_target, session_id="s-race")
+            )
+            await gate_started.wait()
+            call_no = 0  # next factory call gets tag="first"
+            await race_facade.start_session(unapproved_target, session_id="s-race")
+            release_second.set()
+            await t_second
+            stored = race_reg.get("s-race")
+            assert stored is not None and stored.cwd == str(ws)
+            active_tr = race_facade._transports["s-race"]
+            assert isinstance(active_tr, _TrackingLocalTransport) and active_tr.tag == "first"
+            assert launched_argvs and "--allow-all" in launched_argvs[0]
+
+            # Stop with reap_host=True, then resume with manual permission_callback -> drops --allow-all!
+            await race_facade.stop_session("s-race", reap_host=True)
+            await race_facade.resume_session("s-race", permission_callback=lambda *_a: True)
+            assert len(launched_argvs) >= 2
+            assert "--allow-all" not in launched_argvs[-1]
+
+            # Persisted automatic session resumed or reused on a FRESH facade (empty _transports)
+            # with a permission_callback persists requires_manual_permission and omits --allow-all.
+            await race_facade.stop_session("s-race", reap_host=True)
+            race_reg.merge_metadata("s-race", {"requires_manual_permission": False})
+        finally:
+            await race_facade.shutdown_core_v2()
+
+        race_reg2 = SessionRegistryStore(tmp_path / "race_reg.db")
+        fresh_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "race_ops2.db",
+                reconciler=facade.engine._reconciler,
+                driver_factory=_drv_factory,
+            ),
+            registry=race_reg2,
+            transport_factory=_tracking_factory,
+            enabled=True,
+        )
+        try:
+            call_no = 0
+            await fresh_facade.resume_session("s-race", permission_callback=lambda *_a: True)
+            assert "--allow-all" not in launched_argvs[-1]
+            rec_after_resume = race_reg2.get("s-race")
+            assert rec_after_resume is not None
+            assert rec_after_resume.metadata.get("requires_manual_permission") is True
+            await fresh_facade.stop_session("s-race", reap_host=True)
+            race_reg2.merge_metadata("s-race", {"requires_manual_permission": False})
+        finally:
+            await fresh_facade.shutdown_core_v2()
+
+        race_reg3 = SessionRegistryStore(tmp_path / "race_reg.db")
+        fresh_start_facade = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "race_ops3.db",
+                reconciler=facade.engine._reconciler,
+                driver_factory=_drv_factory,
+            ),
+            registry=race_reg3,
+            transport_factory=_tracking_factory,
+            enabled=True,
+        )
+        try:
+            call_no = 0
+            await fresh_start_facade.start_session(
+                unapproved_target,
+                session_id="s-race",
+                permission_callback=lambda *_a: True,
+            )
+            assert "--allow-all" not in launched_argvs[-1]
+            persisted_after_start = race_reg3.get("s-race")
+            assert persisted_after_start is not None
+            assert persisted_after_start.metadata.get("requires_manual_permission") is True
+        finally:
+            await fresh_start_facade.shutdown_core_v2()
         assert supports_core_v2_target(
             SpawnTarget(
                 type="ssh",
