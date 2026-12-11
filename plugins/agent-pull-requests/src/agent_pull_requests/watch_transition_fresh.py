@@ -9,11 +9,14 @@ exist, so neither POSIX nor Windows requires a historical-descriptor boot crossi
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
 import stat
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -28,6 +31,7 @@ from .watch_private import (
     _sync_directory,
     _windows_private,
     require_private,
+    windows_move_no_replace,
 )
 from .watch_private import (
     confirm_private as confirm_private,
@@ -118,12 +122,15 @@ def _plain_identity(path: Path, *, directory: bool) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
-def _create_private_writer_lock(paths: WatchStatePaths) -> tuple[int, int]:
+def _create_private_writer_lock(
+    paths: WatchStatePaths, *, lock_path: Path | None = None,
+) -> tuple[int, int]:
     """Ensure ``writer.lock`` exists with owner-private 0600 mode regardless of umask."""
+    target = paths.writer_lock if lock_path is None else lock_path
     created = False
     try:
         fd = os.open(
-            paths.writer_lock,
+            target,
             os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
@@ -137,8 +144,64 @@ def _create_private_writer_lock(paths: WatchStatePaths) -> tuple[int, int]:
             os.close(fd)
         created = True
     if created and sys.platform != "win32":
-        _sync_directory(paths.historical_lock)
-    return _plain_identity(paths.writer_lock, directory=False)
+        _sync_directory(target.parent)
+    return _plain_identity(target, directory=False)
+
+
+def _move_dir_no_replace(source: Path, destination: Path) -> None:
+    """Atomically install *source* at *destination* without replacing any existing entry."""
+    if sys.platform == "win32":
+        windows_move_no_replace(source, destination)
+        return
+    if sys.platform.startswith("linux"):
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+        rename.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+        ]
+        rename.restype = ctypes.c_int
+        # AT_FDCWD = -100, RENAME_NOREPLACE = 1
+        if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+            code = ctypes.get_errno()
+            if code in (errno.EEXIST, errno.ENOTEMPTY):
+                raise FileExistsError(code, os.strerror(code), str(destination))
+            raise OSError(code, os.strerror(code), str(destination))
+        _sync_directory(destination.parent)
+        return
+    if sys.platform == "darwin":
+        rename_np = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).renamex_np
+        rename_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rename_np.restype = ctypes.c_int
+        # RENAME_EXCL = 4
+        if rename_np(os.fsencode(source), os.fsencode(destination), 4) != 0:
+            code = ctypes.get_errno()
+            if code in (errno.EEXIST, errno.ENOTEMPTY):
+                raise FileExistsError(code, os.strerror(code), str(destination))
+            raise OSError(code, os.strerror(code), str(destination))
+        _sync_directory(destination.parent)
+        return
+    raise NotImplementedError("atomic no-replace barrier installation is unsupported")
+
+
+def _remove_staged_dir(staged: Path) -> None:
+    """Best-effort cleanup of a private never-installed staging directory."""
+    for name in (_BOOTSTRAP_MARKER_NAME, "writer.lock"):
+        try:
+            (staged / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        for entry in list(staged.iterdir()):
+            if (
+                entry.name.startswith(f".{_BOOTSTRAP_MARKER_NAME}.")
+                and entry.name.endswith(".tmp")
+            ):
+                entry.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        staged.rmdir()
+    except OSError:
+        pass
 
 
 def _cleanup_marker_staging(paths: WatchStatePaths) -> None:
@@ -618,78 +681,82 @@ def bootstrap_fresh_isolated_root(
     if phase != "absent":
         return False
 
-    try:
-        paths.historical_lock.mkdir(mode=0o700)
-    except FileExistsError:
-        try:
-            info = paths.historical_lock.lstat()
-        except FileNotFoundError:
-            return False
-        if stat.S_ISDIR(info.st_mode) and not (
-            getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
-        ):
-            return _wait_or_recover_existing_barrier(
-                canonical, paths, installation=installation, guard=guard,
-            )
-        return False
-
     binding: Document = {"kind": "legacy", "stateRoot": str(canonical)}
     if installation is not None:
         binding.update(kind="installation", installation=installation.evidence())
 
+    # Stage an already-attributed barrier directory (containing owner-private
+    # writer.lock and durably confirmed fresh-bootstrap.json) BEFORE installing
+    # it at historical_lock with atomic no-replace. A hard kill before install
+    # leaves historical_lock absent; a hard kill after install leaves a fully
+    # attributable, recoverable barrier.
+    staged = Path(tempfile.mkdtemp(prefix=".fresh-bootstrap-stage.", dir=canonical))
     lease: SingleInstance | None = None
-    marker_published = False
+    installed = False
     try:
         if sys.platform == "win32":
-            _windows_private(paths.historical_lock, protect=True)
+            _windows_private(staged, protect=True)
         else:
-            os.chmod(paths.historical_lock, 0o700)
-            _sync_directory(paths.historical_lock)
-            _sync_directory(canonical)
-        barrier = _plain_identity(paths.historical_lock, directory=True)
-        # Acquire writer.lock BEFORE making fresh-bootstrap.json visible so no
-        # concurrent peer can claim recovery before the creator finishes.
-        identity = _create_private_writer_lock(paths)
-        candidate_lease = single_instance_lease.SingleInstance(
-            paths.historical_lock, service="writer",
-        )
-        try:
-            candidate_lease.acquire(expected_file_identity=identity)
-        except AlreadyRunningError:
-            return _wait_or_recover_existing_barrier(
-                canonical, paths, installation=installation, guard=guard,
-            )
-        lease = candidate_lease
+            os.chmod(staged, 0o700)
+            _sync_directory(staged)
+        barrier = _plain_identity(staged, directory=True)
+        staged_lock = staged / "writer.lock"
+        lock_identity = _create_private_writer_lock(paths, lock_path=staged_lock)
         marker_doc: Document = {
             "schema": _BOOTSTRAP_SCHEMA,
             "version": 1,
             "binding": binding,
             "barrier": {"device": barrier[0], "inode": barrier[1]},
         }
-        write_private(
-            _bootstrap_marker_path(paths), marker_doc, replace=False, create_parent=False,
-        )
-        confirm_private(_bootstrap_marker_path(paths))
-        marker_published = True
+        staged_marker = staged / _BOOTSTRAP_MARKER_NAME
+        write_private(staged_marker, marker_doc, replace=False, create_parent=False)
+        confirm_private(staged_marker)
+
+        if sys.platform != "win32":
+            candidate_lease = single_instance_lease.SingleInstance(staged, service="writer")
+            candidate_lease.acquire(expected_file_identity=lock_identity)
+            lease = candidate_lease
+
+        try:
+            _move_dir_no_replace(staged, paths.historical_lock)
+        except FileExistsError:
+            if lease is not None:
+                lease.release()
+                lease = None
+            _remove_staged_dir(staged)
+            try:
+                info = paths.historical_lock.lstat()
+            except FileNotFoundError:
+                return False
+            if stat.S_ISDIR(info.st_mode) and not (
+                getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+            ):
+                return _wait_or_recover_existing_barrier(
+                    canonical, paths, installation=installation, guard=guard,
+                )
+            return False
+
+        installed = True
+        if lease is not None:
+            lease.lock_path = paths.writer_lock
+        else:
+            candidate_lease = single_instance_lease.SingleInstance(
+                paths.historical_lock, service="writer",
+            )
+            try:
+                candidate_lease.acquire(expected_file_identity=lock_identity)
+            except AlreadyRunningError:
+                return _wait_or_recover_existing_barrier(
+                    canonical, paths, installation=installation, guard=guard,
+                )
+            lease = candidate_lease
         return _finish_bootstrap_under_lease(canonical, paths, binding, barrier)
     except BaseException:
-        if (
-            not marker_published
-            and not os.path.lexists(paths.journal)
-            and not os.path.lexists(paths.isolated_subscriptions.parent)
-        ):
+        if not installed:
             if lease is not None:
-                try:
-                    _cleanup_marker_staging(paths)
-                    _unlink_marker(paths)
-                finally:
-                    lease.release()
-                    lease = None
-            try:
-                paths.writer_lock.unlink(missing_ok=True)
-                paths.historical_lock.rmdir()
-            except OSError:
-                pass
+                lease.release()
+                lease = None
+            _remove_staged_dir(staged)
         raise
     finally:
         if lease is not None:

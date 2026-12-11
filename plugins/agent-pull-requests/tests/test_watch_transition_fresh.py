@@ -546,18 +546,16 @@ def test_peer_arriving_immediately_after_marker_publication_waits_for_creator(
 ) -> None:
     from agent_pull_requests import watch_transition_fresh as fresh
 
-    paths = watch_state_paths(tmp_path)
-    real_confirm = fresh.confirm_private
-    marker_visible = threading.Event()
+    real_move = fresh._move_dir_no_replace
+    barrier_installed = threading.Event()
     release_creator = threading.Event()
 
-    def pause_at_marker_confirm(path: Path) -> None:
-        real_confirm(path)
-        if path == paths.historical_lock / "fresh-bootstrap.json":
-            marker_visible.set()
-            assert release_creator.wait(timeout=5.0)
+    def pause_after_install(source: Path, destination: Path) -> None:
+        real_move(source, destination)
+        barrier_installed.set()
+        assert release_creator.wait(timeout=5.0)
 
-    monkeypatch.setattr(fresh, "confirm_private", pause_at_marker_confirm)
+    monkeypatch.setattr(fresh, "_move_dir_no_replace", pause_after_install)
     creator_results: list[bool] = []
     creator_errors: list[BaseException] = []
 
@@ -569,9 +567,9 @@ def test_peer_arriving_immediately_after_marker_publication_waits_for_creator(
 
     creator = threading.Thread(target=run_creator, daemon=True)
     creator.start()
-    assert marker_visible.wait(timeout=5.0)
+    assert barrier_installed.wait(timeout=5.0)
 
-    # Peer arrives immediately after marker publication; creator already owns writer.lock.
+    # Peer arrives immediately after atomic barrier+marker install; creator holds writer.lock.
     peer_results: list[bool] = []
     peer_errors: list[BaseException] = []
 
@@ -636,7 +634,7 @@ def test_marker_publication_failure_rolls_back_creator_barrier_for_retry(
     real_write_private = fresh.write_private
 
     def fail_on_marker(path: Path, data: Any, **kwargs: Any) -> None:
-        if path == paths.historical_lock / "fresh-bootstrap.json":
+        if path.name == "fresh-bootstrap.json":
             raise OSError("simulated marker publication failure")
         real_write_private(path, data, **kwargs)
 
@@ -644,10 +642,56 @@ def test_marker_publication_failure_rolls_back_creator_barrier_for_retry(
     with pytest.raises(OSError, match="simulated marker publication failure"):
         bootstrap_fresh_isolated_root(tmp_path)
     assert not paths.historical_lock.exists()
+    assert not list(tmp_path.glob(".fresh-bootstrap-stage.*"))
 
     monkeypatch.setattr(fresh, "write_private", real_write_private)
     assert bootstrap_fresh_isolated_root(tmp_path) is True
     assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_hard_kill_before_barrier_install_leaves_root_unblocked_for_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_move = fresh._move_dir_no_replace
+
+    def simulate_kill_before_install(source: Path, _destination: Path) -> None:
+        # Leave staged directory intact as a hard SIGKILL before atomic install would.
+        raise RuntimeError(f"simulated kill with staged={source}")
+
+    monkeypatch.setattr(fresh, "_remove_staged_dir", lambda _staged: None)
+    monkeypatch.setattr(fresh, "_move_dir_no_replace", simulate_kill_before_install)
+    with pytest.raises(RuntimeError, match="simulated kill"):
+        bootstrap_fresh_isolated_root(tmp_path)
+    assert not paths.historical_lock.exists()
+    assert list(tmp_path.glob(".fresh-bootstrap-stage.*"))
+
+    # Next start is completely unblocked because historical_lock was never created unattributed.
+    monkeypatch.setattr(fresh, "_move_dir_no_replace", real_move)
+    assert bootstrap_fresh_isolated_root(tmp_path) is True
+    assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_atomic_no_replace_never_clobbers_racing_historical_lock_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_move = fresh._move_dir_no_replace
+
+    def race_historical_file_before_install(source: Path, destination: Path) -> None:
+        paths.historical_lock.write_bytes(b"historical-lock-winner")
+        real_move(source, destination)
+
+    monkeypatch.setattr(fresh, "_move_dir_no_replace", race_historical_file_before_install)
+    assert bootstrap_fresh_isolated_root(tmp_path) is False
+    assert paths.historical_lock.is_file()
+    assert paths.historical_lock.read_bytes() == b"historical-lock-winner"
+    assert not list(tmp_path.glob(".fresh-bootstrap-stage.*"))
+    assert preflight_watch_state(tmp_path) == "legacy"
 
 
 def test_peer_racing_between_absence_checks_and_phase_read_converges_to_active(
