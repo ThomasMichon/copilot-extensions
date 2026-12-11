@@ -142,7 +142,7 @@ def _active_plugins(project_root: Path | None = None) -> dict[str, Any]:
     from plugin_activation import resolve_active_plugins
 
     active: dict[str, Any] = {}
-    disabled: set[str] = set()
+    blocked: set[str] = set()
     if project_root is not None:
         from plugin_resolve import read_repo_settings
 
@@ -152,13 +152,17 @@ def _active_plugins(project_root: Path | None = None) -> dict[str, Any]:
                 f"repository plugin activation is indeterminate for {project_root}"
             )
         active.update(scoped.active)
-        disabled = {
+        repo_settings = read_repo_settings(project_root)
+        blocked = {
             source
-            for source, enabled in read_repo_settings(project_root).enabled.items()
-            if enabled is False
+            for source, enabled in repo_settings.enabled.items()
+            if enabled is False or source not in scoped.active
         }
+        blocked.update(
+            source for source in scoped.decisions if source not in scoped.active
+        )
     for source, plugin in resolve_active_plugins().active.items():
-        if source not in disabled:
+        if source not in blocked:
             active.setdefault(source, plugin)
     return active
 
