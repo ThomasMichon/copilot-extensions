@@ -604,28 +604,17 @@ class _LiveSessionsMixin(LiveControlsMixin):
         self, *, worktree_id: str | None = None, session_id: str | None = None
     ) -> int:
         """Release an ACP-ownership reservation -- by worktree, by owning
-        session, or both (#2912). Called when an owned session stops/ends so a
-        live CLI can take the freed worktree without waiting on lease staleness.
+        session, or both (#2912). Transfers to an active handoff replacement
+        if one is still starting for ``session_id``.
         Returns how many reservations were removed."""
-        if worktree_id is not None and session_id is not None:
-            cur = self.execute_write(
-                "DELETE FROM worktree_ownership "
-                "WHERE worktree_id=? AND session_id=?",
-                (worktree_id, session_id),
-            )
-        elif worktree_id is not None:
-            cur = self.execute_write(
-                "DELETE FROM worktree_ownership WHERE worktree_id=?",
-                (worktree_id,),
-            )
-        elif session_id is not None:
-            cur = self.execute_write(
-                "DELETE FROM worktree_ownership WHERE session_id=?",
-                (session_id,),
-            )
-        else:
+        if worktree_id is None and session_id is None:
             return 0
-        return cur.rowcount
+        from .placement_resume import release_or_transfer_worktree_ownership_in_tx
+
+        with self._runtime_transaction(write=True) as conn:
+            return release_or_transfer_worktree_ownership_in_tx(
+                conn, worktree_id=worktree_id, session_id=session_id,
+            )
 
     def get_worktree_ownership(self, worktree_id: str) -> dict[str, Any] | None:
         rows = self.execute_read(

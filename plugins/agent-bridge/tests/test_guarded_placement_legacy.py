@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -239,5 +240,112 @@ def test_wsl_execution_space_treats_windows_host_key_as_foreign(
         "SELECT status FROM live_sessions WHERE session_id='win-stale'",
     )[0]
     assert stale_row["status"] == "live"
+
+
+def test_stop_predecessor_during_handoff_keeps_placement_reserved_until_successor_retires(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopping a predecessor while its handoff successor is STARTING must not admit CLI registration."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent_bridge.placement_admission import local_machine_key
+    from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_status import SessionStatus
+    from test_guarded_placement_admission import _patch_fake_local_spawn
+
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-stop-a", "native-stop-b"])
+    stop_flag = False
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: stop_flag)),
+    )
+    wt_dir = tmp_path / "wt-stop-during-handoff"
+    wt_dir.mkdir()
+    manager = SessionManager(tmp_db)
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example",
+        worktree_id="wt-stop-handoff", explicit_cwd=True,
+    )
+
+    async def exercise() -> None:
+        nonlocal stop_flag
+        pred = await manager.start_session(target, agent_name="example")
+        assert pred.status == SessionStatus.IDLE
+
+        orig_connect = SessionManager._connect_via_session_host
+        successor_starting = asyncio.Event()
+        allow_successor_finish = asyncio.Event()
+        calls = 0
+
+        async def _gated_connect(self: SessionManager, t: SpawnTarget, **kw: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                successor_starting.set()
+                await allow_successor_finish.wait()
+            return await orig_connect(self, t, **kw)
+
+        monkeypatch.setattr(SessionManager, "_connect_via_session_host", _gated_connect)
+
+        handoff_task = asyncio.create_task(
+            manager.handoff_session(pred.session_id, seed_text="brief"),
+        )
+        await asyncio.wait_for(successor_starting.wait(), timeout=5.0)
+
+        # Concurrent stop commits for the predecessor while successor is STILL STARTING!
+        stop_flag = True
+        await manager.stop_session(pred.session_id)
+        assert pred.status == SessionStatus.STOPPED
+
+        # Placement MUST remain reserved against CLI registration (both worktree and dir).
+        cli_during = tmp_db.register_live_session(
+            session_id="cli-during-stop-handoff",
+            machine=local_machine_key(),
+            worktree_id="wt-stop-handoff",
+            repo="example",
+            branch="main",
+            cwd=str(wt_dir),
+            pid=9101,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_during == "reserved"
+
+        cli_dir_during = tmp_db.register_live_session(
+            session_id="cli-dir-during-stop-handoff",
+            machine=local_machine_key(),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            cwd=str(wt_dir),
+            pid=9102,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_dir_during == "reserved"
+
+        # Let successor finish starting; handoff sees stop_arrived and retires successor.
+        allow_successor_finish.set()
+        with pytest.raises(RuntimeError, match="stop was requested"):
+            await handoff_task
+
+        # Once successor is retired and predecessor is stopped, CLI registration is admitted.
+        cli_after = tmp_db.register_live_session(
+            session_id="cli-after-retire",
+            machine=local_machine_key(),
+            worktree_id="wt-stop-handoff",
+            repo="example",
+            branch="main",
+            cwd=str(wt_dir),
+            pid=9103,
+            role="worker",
+            now=time.time(),
+        )
+        assert cli_after == "live"
+
+    asyncio.run(exercise())
+
 
 

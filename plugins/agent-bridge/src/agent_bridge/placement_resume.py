@@ -461,3 +461,63 @@ def handoff_anchor_kwargs(db: Any, session: Any) -> dict[str, Any]:
         "allow_additional_anchor": allow_additional,
     }
 
+
+def release_or_transfer_worktree_ownership_in_tx(
+    conn: Any,
+    *,
+    worktree_id: str | None = None,
+    session_id: str | None = None,
+    now: float | None = None,
+) -> int:
+    """Release ``worktree_ownership`` or transfer it to an active handoff successor."""
+    if session_id is not None:
+        replacement = conn.execute(
+            "SELECT id FROM sessions "
+            "WHERE target_type = 'local' "
+            "AND status IN ('created', 'starting', 'running', 'idle') "
+            "AND json_valid(config_json) = 1 "
+            "AND json_type(config_json, '$.placement_replaces') = 'array' "
+            "AND COALESCE(json_extract(config_json, '$.allow_additional_anchor'), 0) = 0 "
+            "AND EXISTS ("
+            "  SELECT 1 FROM json_each(json_extract(config_json, '$.placement_replaces')) "
+            "  WHERE value = ?"
+            ") "
+            "ORDER BY created_at DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if replacement is not None:
+            ts = time.time() if now is None else now
+            succ_id = replacement["id"]
+            if worktree_id is not None:
+                conn.execute(
+                    "UPDATE worktree_ownership SET session_id=?, updated_at=? "
+                    "WHERE worktree_id=? AND session_id=?",
+                    (succ_id, ts, worktree_id, session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE worktree_ownership SET session_id=?, updated_at=? "
+                    "WHERE session_id=?",
+                    (succ_id, ts, session_id),
+                )
+            return 0
+    if worktree_id is not None and session_id is not None:
+        cur = conn.execute(
+            "DELETE FROM worktree_ownership WHERE worktree_id=? AND session_id=?",
+            (worktree_id, session_id),
+        )
+    elif worktree_id is not None:
+        cur = conn.execute(
+            "DELETE FROM worktree_ownership WHERE worktree_id=?",
+            (worktree_id,),
+        )
+    elif session_id is not None:
+        cur = conn.execute(
+            "DELETE FROM worktree_ownership WHERE session_id=?",
+            (session_id,),
+        )
+    else:
+        return 0
+    return int(cur.rowcount)
+
+

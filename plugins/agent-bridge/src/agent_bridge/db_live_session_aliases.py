@@ -81,6 +81,18 @@ _REGISTER_SQL = (
     "  ) "
     "    AND s.status IN ('created', 'starting', 'running', 'idle')"
     ") "
+    "AND NOT EXISTS ("
+    "  SELECT 1 FROM sessions s "
+    "  WHERE s.target_type = 'local' "
+    "    AND s.status IN ('created', 'starting', 'running', 'idle') "
+    "    AND json_valid(s.config_json) = 1 "
+    "    AND json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
+    "    AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0 "
+    "    AND ("
+    "      (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') = ? AND ? IS NOT NULL) "
+    "      OR ('dir:' || json_extract(s.config_json, '$.placement_dir') = ? AND ? IS NOT NULL)"
+    "    )"
+    ") "
     "ON CONFLICT(session_id) DO UPDATE SET "
     # A heartbeat that omits metadata (only the id, while the extension's own
     # metadata resolves) keeps what's known, like pid: never erase targeting.
@@ -115,6 +127,19 @@ _REGISTER_SQL = (
     "    OR (wo.worktree_id = ? AND ? IS NOT NULL)"
     "  ) "
     "    AND s.status IN ('created', 'starting', 'running', 'idle')"
+    ") "
+    "AND NOT EXISTS ("
+    "  SELECT 1 FROM sessions s "
+    "  WHERE s.target_type = 'local' "
+    "    AND s.status IN ('created', 'starting', 'running', 'idle') "
+    "    AND json_valid(s.config_json) = 1 "
+    "    AND json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
+    "    AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0 "
+    "    AND ("
+    "      (json_valid(s.target_json) = 1 "
+    "       AND json_extract(s.target_json, '$.worktree_id') = COALESCE(excluded.worktree_id, live_sessions.worktree_id)) "
+    "      OR ('dir:' || json_extract(s.config_json, '$.placement_dir') = ? AND ? IS NOT NULL)"
+    "    )"
     ")"
 )
 
@@ -265,8 +290,10 @@ def register_live_session_atomic(
             cur = conn.execute(
                 _REGISTER_SQL,
                 (session_id, session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid,
-                 role, driven_by, venue, process_started_at, origin, now, now, worktree_id,
-                 worktree_id, eff_dir_key, eff_dir_key, eff_dir_key, eff_dir_key),
+                 role, driven_by, venue, process_started_at, origin, now, now,
+                 worktree_id, worktree_id, eff_dir_key, eff_dir_key,
+                 worktree_id, worktree_id, eff_dir_key, eff_dir_key,
+                 eff_dir_key, eff_dir_key, eff_dir_key, eff_dir_key),
             )
             session_id = db.resolve_live_session_id(session_id)  # the id actually written
             if cur.rowcount != 1:

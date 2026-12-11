@@ -80,8 +80,10 @@ def _manager_foreign_machines(mgr: Any) -> frozenset[str]:
     from_resolver = _resolver_foreign_machines(resolver, local_host)
     if from_resolver:
         return from_resolver
-    raw = getattr(db, "_foreign_machine_keys", frozenset())
-    return frozenset(raw) if raw else frozenset()
+    raw: object = getattr(db, "_foreign_machine_keys", None)
+    if isinstance(raw, (frozenset, set, list, tuple)):
+        return frozenset(k for k in raw if isinstance(k, str))
+    return frozenset()
 
 
 def is_local_machine_name(

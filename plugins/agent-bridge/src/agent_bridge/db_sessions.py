@@ -126,6 +126,9 @@ class _SessionsMixin:
                 cfg_obj["allow_additional_anchor"] = True
             if canonical_owner_dir:
                 cfg_obj["placement_dir"] = canonical_owner_dir
+            replaces = [sid for sid in exclude_session_ids if sid]
+            if replaces and not allow_additional_anchor:
+                cfg_obj["placement_replaces"] = replaces
             config_json = _json.dumps(cfg_obj)
             parameters = (session_id, name, agent_name, caller_id, caller_session_id,
                  target_dir, target_type,
@@ -192,6 +195,21 @@ class _SessionsMixin:
                     if canonical_dir_owner is not None:
                         conn.execute(
                             "INSERT OR REPLACE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (canonical_dir_owner, session_id, now, now),
+                        )
+                elif not allow_additional_anchor:
+                    # Preserve an active predecessor's row untouched on launch failure,
+                    # while acquiring any already-free reservation immediately.
+                    if placement_worktree_id is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO worktree_ownership "
+                            "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (placement_worktree_id, session_id, now, now),
+                        )
+                    if canonical_dir_owner is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO worktree_ownership "
                             "(worktree_id, session_id, reserved_at, updated_at) VALUES (?, ?, ?, ?)",
                             (canonical_dir_owner, session_id, now, now),
                         )
@@ -475,7 +493,10 @@ class _SessionsMixin:
             (successor_id, now, now, predecessor_id),
         )
         self.execute_write(
-            "UPDATE sessions SET predecessor_id=?, updated_at=? WHERE id=?",
+            "UPDATE sessions SET predecessor_id=?, "
+            "config_json=CASE WHEN json_valid(config_json)=1 "
+            "THEN json_remove(config_json, '$.placement_replaces') ELSE config_json END, "
+            "updated_at=? WHERE id=?",
             (predecessor_id, now, successor_id),
         )
         # Transfer predecessor's ownership reservations atomically to successor
@@ -542,9 +563,9 @@ class _SessionsMixin:
                 removed(conn, session_id)
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
                 if release_ownership:
-                    conn.execute(
-                        "DELETE FROM worktree_ownership WHERE session_id=?", (session_id,),
-                    )
+                    from .placement_resume import release_or_transfer_worktree_ownership_in_tx
+
+                    release_or_transfer_worktree_ownership_in_tx(conn, session_id=session_id)
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
                 conn.commit()
             except BaseException:
