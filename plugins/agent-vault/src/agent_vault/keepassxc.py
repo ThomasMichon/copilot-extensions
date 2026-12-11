@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import time
+from typing import Any
 import uuid
 
 from agent_procutil import no_window_kwargs
@@ -47,6 +48,51 @@ class PasswordMutationAmbiguous(RuntimeError):
     """The password subprocess failed after its commit state became unknown."""
 
 
+def canonical_kpdb(kpdb: str) -> str:
+    """Resolve symlinks for a KeePass database path when possible."""
+    if not kpdb:
+        return ""
+    try:
+        return os.path.realpath(kpdb)
+    except OSError:
+        return kpdb
+
+
+def pop_kpdb_aliases(mapping: dict[str, Any], kpdb: str) -> None:
+    """Remove *kpdb* and any symlink-equivalent keys from *mapping*."""
+    if not kpdb:
+        return
+    target = canonical_kpdb(kpdb)
+    for key in tuple(mapping):
+        if key == kpdb or canonical_kpdb(key) == target:
+            mapping.pop(key, None)
+
+
+def get_kpdb_alias(mapping: dict[str, Any], kpdb: str) -> Any:
+    """Return the value for *kpdb* or any symlink-equivalent key in *mapping*."""
+    if not kpdb:
+        return None
+    if kpdb in mapping:
+        return mapping[kpdb]
+    target = canonical_kpdb(kpdb)
+    for key, value in tuple(mapping.items()):
+        if canonical_kpdb(key) == target:
+            return value
+    return None
+
+
+def invalidate_kpdb_cache_entries(
+    cache: dict[tuple[str, str, str], str],
+    generations: dict[tuple[str, str, str], int],
+    kpdb: str,
+) -> None:
+    """Remove all in-memory cache and generation entries for *kpdb* and symlink aliases."""
+    target = canonical_kpdb(kpdb)
+    for key in [k for k in tuple(cache) if k[0] == kpdb or canonical_kpdb(k[0]) == target]:
+        cache.pop(key, None)
+        generations.pop(key, None)
+
+
 class KeePassXCBackend:
     """keepassxc-cli backend - full access with master password."""
 
@@ -65,29 +111,20 @@ class KeePassXCBackend:
     def available(self) -> bool:
         return self._cli_path is not None
 
-    @staticmethod
-    def _canonical_kpdb(kpdb: str) -> str:
-        if not kpdb:
-            return ""
-        try:
-            return os.path.realpath(kpdb)
-        except OSError:
-            return kpdb
-
     def _password_key(self, kpdb: str) -> str | None:
         if not kpdb:
             return None
         if kpdb in self._master_pass:
             return kpdb
-        target = self._canonical_kpdb(kpdb)
-        for stored in self._master_pass:
-            if self._canonical_kpdb(stored) == target:
+        target = canonical_kpdb(kpdb)
+        for stored in tuple(self._master_pass):
+            if canonical_kpdb(stored) == target:
                 return stored
         return None
 
     def unlocked_vaults(self) -> list[str]:
         """Return database paths with cached master passwords."""
-        return sorted(self._master_pass)
+        return sorted(tuple(self._master_pass))
 
     def has_password(self, kpdb: str) -> bool:
         """Return whether a master password is cached for this database."""
@@ -104,9 +141,7 @@ class KeePassXCBackend:
     def set_password(self, kpdb: str, password: str) -> None:
         """Cache a master password for a database."""
         if kpdb:
-            existing = self._password_key(kpdb)
-            if existing is not None and existing != kpdb:
-                self._master_pass.pop(existing, None)
+            pop_kpdb_aliases(self._master_pass, kpdb)
             self._master_pass[kpdb] = password
 
     def get_password(self, kpdb: str) -> str | None:
@@ -119,9 +154,7 @@ class KeePassXCBackend:
         if kpdb is None:
             self._master_pass.clear()
         else:
-            target = self._canonical_kpdb(kpdb)
-            for key in [k for k in self._master_pass if k == kpdb or self._canonical_kpdb(k) == target]:
-                self._master_pass.pop(key, None)
+            pop_kpdb_aliases(self._master_pass, kpdb)
 
     def verify_password(self, kpdb: str, password: str) -> bool:
         """Verify a master password against a database."""
@@ -203,6 +236,10 @@ class KeePassXCBackend:
             if line == "[empty]" and len(raw_lines) == 1:
                 continue
             path = line
+            # Leading whitespace or control characters indicate malformed or
+            # non-flattened listing output across the whole listing.
+            if not path or path != path.lstrip() or any(ord(char) < 32 for char in path):
+                raise IdentityKeyError("ambiguous_entry", "Malformed or duplicate vault paths; no entry was created.")
             if watch_paths is not None:
                 norm_parts = [seg.strip() for seg in path.strip().rstrip("/").split("/")]
                 norm = "/".join(norm_parts)
@@ -210,9 +247,8 @@ class KeePassXCBackend:
                     continue
             parts = path.rstrip("/").split("/")
             if (
-                not path or path != path.strip()
+                path != path.strip()
                 or any(part in ("", ".", "..") or part != part.strip() for part in parts)
-                or any(ord(char) < 32 for char in path)
                 or path in paths or path.rstrip("/") in paths
                 or path + "/" in paths
             ):
@@ -460,7 +496,11 @@ class KeePassXCBackend:
         """Export an attachment from an entry. Returns (data, message)."""
         import tempfile
 
-        master = self.get_password(kpdb)
+        master = (
+            self.get_password(kpdb)
+            if hasattr(self, "get_password")
+            else (self._master_pass.get(kpdb) if self.has_password(kpdb) else None)
+        )
         if not self._cli_path or master is None:
             return None, "CLI not available or vault locked"
         tmp_path = None

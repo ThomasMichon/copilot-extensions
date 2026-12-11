@@ -48,7 +48,7 @@ from .config import within_group as _within_group
 from .extensions import ActionContext, UnlockContext, get_registry as get_registry
 from .extensions import StartupContext as StartupContext
 from .gcm import git_credential_action
-from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous
+from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous, get_kpdb_alias, invalidate_kpdb_cache_entries, pop_kpdb_aliases
 from .federated_relay import RelayRuntime
 from .prompt import prompt_password
 from .rendezvous import (
@@ -324,7 +324,7 @@ class VaultService:
 
     def _password_expiration(self, kpdb: str, set_at: float) -> float | None:
         deadline = set_at + self.password_ttl if self.password_ttl > 0 else None
-        inherited = self._password_handoff_deadlines.get(kpdb)
+        inherited = get_kpdb_alias(self._password_handoff_deadlines, kpdb)
         return (
             min(deadline, inherited) if deadline is not None and inherited is not None
             else inherited if inherited is not None else deadline
@@ -349,9 +349,7 @@ class VaultService:
             self.cache.clear()
             self._credential_generations.clear()
         else:
-            for key in [key for key in self.cache if key[0] == kpdb]:
-                del self.cache[key]
-                self._credential_generations.pop(key, None)
+            invalidate_kpdb_cache_entries(self.cache, self._credential_generations, kpdb)
         if persistent:
             self._blocked_service_cache.add(
                 service_cache.database_binding(kpdb) if kpdb else service_cache.PREFIX,
@@ -432,8 +430,9 @@ class VaultService:
             if provided is not None:
                 pw, provider_name = provided
                 self.cli.set_password(kpdb, pw)
+                pop_kpdb_aliases(self._password_set_at, kpdb)
+                pop_kpdb_aliases(self._password_handoff_deadlines, kpdb)
                 self._password_set_at[kpdb] = time.time()
-                self._password_handoff_deadlines.pop(kpdb, None)
                 self._unlock_failed_at.pop(kpdb, None)
                 self._record_unlock_error(kpdb, None)
                 self._last_dismiss[kpdb] = False
@@ -500,8 +499,9 @@ class VaultService:
                 pw = prompted_password
                 if self.cli.verify_password(kpdb, pw):
                     self.cli.set_password(kpdb, pw)
+                    pop_kpdb_aliases(self._password_set_at, kpdb)
+                    pop_kpdb_aliases(self._password_handoff_deadlines, kpdb)
                     self._password_set_at[kpdb] = time.time()
-                    self._password_handoff_deadlines.pop(kpdb, None)
                     self._unlock_failed_at.pop(kpdb, None)
                     self._record_unlock_error(kpdb, None)
                     self._last_dismiss[kpdb] = False
@@ -748,11 +748,9 @@ class VaultService:
                 was_unlocked = self.cli.has_password(lock_kpdb)
                 self.cli.clear_password(lock_kpdb)
                 self.invalidate_cache(lock_kpdb)
-                self._password_set_at.pop(lock_kpdb, None)
-                self._password_handoff_deadlines.pop(lock_kpdb, None)
-                self._unlock_failed_at.pop(lock_kpdb, None)
+                for _m in (self._password_set_at, self._password_handoff_deadlines, self._unlock_failed_at, self._last_dismiss):
+                    pop_kpdb_aliases(_m, lock_kpdb)
                 self._record_unlock_error(lock_kpdb, None)
-                self._last_dismiss.pop(lock_kpdb, None)
             else:
                 was_unlocked = bool(self.cli.unlocked_vaults())
                 self.cli.clear_password()

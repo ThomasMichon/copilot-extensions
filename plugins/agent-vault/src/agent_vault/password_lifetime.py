@@ -85,6 +85,8 @@ def register(sub: Any) -> None:
 
 
 def expire_passwords(service: VaultService) -> None:
+    from .keepassxc import pop_kpdb_aliases
+
     if not service._credential_lock.acquire(blocking=False):
         return
     try:
@@ -95,8 +97,8 @@ def expire_passwords(service: VaultService) -> None:
             log.info("Password TTL expired - clearing %s", kpdb)
             service.cli.clear_password(kpdb)
             service.invalidate_cache(kpdb)
-            service._password_set_at.pop(kpdb, None)
-            service._password_handoff_deadlines.pop(kpdb, None)
+            pop_kpdb_aliases(service._password_set_at, kpdb)
+            pop_kpdb_aliases(service._password_handoff_deadlines, kpdb)
     finally:
         service._credential_lock.release()
 
@@ -104,6 +106,8 @@ def expire_passwords(service: VaultService) -> None:
 def describe_password_lifetime(
     service: VaultService, kpdb: str | None,
 ) -> dict[str, object]:
+    from .keepassxc import canonical_kpdb
+
     result: dict[str, object] = {
         "contract": CONTRACT,
         "version": VERSION,
@@ -119,6 +123,12 @@ def describe_password_lifetime(
             result["state"] = "locked"
             return result
         stamp = service._password_set_at.get(kpdb)
+        if stamp is None:
+            target = canonical_kpdb(kpdb)
+            stamp = next(
+                (v for k, v in tuple(service._password_set_at.items()) if canonical_kpdb(k) == target),
+                None,
+            )
         if stamp is None:
             return result
         deadline = service._password_expiration(kpdb, stamp)

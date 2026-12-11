@@ -98,3 +98,56 @@ def test_keepassxc_backend_matches_symlinked_kpdb_unlock_state(tmp_path: Path) -
     backend.clear_password(str(real_db))
     assert backend.has_password(str(link_db)) is False
     assert backend.has_password(str(real_db)) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_service_alias_lock_expiry_and_reunlock_stay_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlocking through a symlink and locking/expiring/re-unlocking through its
+    resolved path must invalidate memory cache and lifetime entries consistently."""
+    from agent_vault import password_lifetime, service, service_unlock
+
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_db = real_dir / "shared.kdbx"
+    real_db.write_bytes(b"kdbx")
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+    link_db = link_dir / "shared.kdbx"
+
+    svc = service.VaultService()
+    svc.password_ttl = 60
+    monkeypatch.setattr(svc.cli, "verify_password", lambda kpdb, pw: pw == "master")
+
+    # 1. Unlock via symlink, populate memory cache under resolved path, expire TTL
+    svc.cli.set_password(str(link_db), "master")
+    svc._password_set_at[str(link_db)] = time.time() - 120
+    svc.cache[(str(real_db), "Identity/PR-attribution", "password")] = SAMPLE_KEY
+
+    password_lifetime.expire_passwords(svc)
+    assert svc.cli.has_password(str(link_db)) is False
+    assert svc.cli.has_password(str(real_db)) is False
+    assert (str(real_db), "Identity/PR-attribution", "password") not in svc.cache
+    assert svc._password_set_at == {}
+
+    # 2. Unlock via symlink (old timestamp), then re-unlock via resolved path ->
+    #    old symlink timestamp must NOT linger and prematurely expire the new unlock!
+    svc.cli.set_password(str(link_db), "master")
+    svc._password_set_at[str(link_db)] = time.time() - 120
+    resp = service_unlock.handle_unlock(
+        svc, {"action": "unlock", "password": "master"}, str(real_db), "", "", "test",
+        password_ttl=60, logger=service.log,
+    )
+    assert resp["ok"] is True
+    password_lifetime.expire_passwords(svc)
+    assert svc.cli.has_password(str(real_db)) is True
+    assert svc.cli.has_password(str(link_db)) is True
+    assert list(svc._password_set_at) == [str(real_db)]
+
+    # 3. Locking via symlink clears resolved cache and password
+    svc.cache[(str(real_db), "Identity/PR-attribution", "password")] = SAMPLE_KEY
+    svc.invalidate_cache(str(link_db))
+    assert (str(real_db), "Identity/PR-attribution", "password") not in svc.cache
+    svc.cli.clear_password(str(link_db))
+    assert svc.cli.has_password(str(real_db)) is False
