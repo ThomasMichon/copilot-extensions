@@ -12,6 +12,7 @@ from . import (
     claims_transitive_cli,
     git_ops,
     output,
+    paired_claims,
     reciprocal_presentation,
     session_lease,
     tracking,
@@ -75,7 +76,12 @@ def _classify_git_read_only(
             remote=remote,
             default_branch=default_branch,
         )
-        return (info.state.value, int(info.dirty or 0))
+        state_val = (
+            "missing"
+            if info.state == git_ops.WorktreeState.GONE
+            else info.state.value
+        )
+        return (state_val, int(info.dirty or 0))
     except Exception:
         return ("unknown", 0)
 
@@ -105,6 +111,31 @@ def _step_dict(
     }
 
 
+def _child_claim_settlement_kind(
+    parent_rec: tracking.WorktreeRecord,
+    parent_proj: str,
+    child_rec: tracking.WorktreeRecord,
+    claim: tracking_claims.ResourceClaim,
+) -> tuple[str | None, str]:
+    """Classify post-finalization settlement needed for ``parent_rec``'s claim on ``child_rec``."""
+    if claim.has_producer:
+        return ("producer", "")
+    reserved_bundle = tracking_claims.claim_handoff_reservation(parent_rec, claim)
+    if reserved_bundle:
+        return ("handoff", reserved_bundle)
+    if child_rec.status == "finalized":
+        return ("sweep-finalized", "")
+    parent_qualified = tracking_claims.format_claim_ref(
+        parent_rec.execution_machine, parent_proj, parent_rec.worktree_id
+    )
+    is_owner = child_rec.owner_ref == parent_qualified or (
+        child_rec.owner_ref == parent_rec.worktree_id and child_rec.repo == parent_proj
+    )
+    if not is_owner:
+        return ("sweep-active", "")
+    return (None, "")
+
+
 def _collect_node_blockers_and_steps(
     rec: tracking.WorktreeRecord,
     project: str,
@@ -113,45 +144,63 @@ def _collect_node_blockers_and_steps(
     dirty_count: int,
     *,
     child_steps_present: bool,
-    unsettled_finalized_children: list[tuple[str, bool]] | None = None,
+    child_claim_settlements: list[tuple[str, str, str, str, str]] | None = None,
     knowledge_pair_harness: tuple[str, str] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[str, str, dict[str, Any]]]]:
     """Classify local (non-child-worktree) blockers and emit ordered steps for one node."""
     from . import checkout_hydration_catalog
 
     blockers: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
+    child_settle_steps: list[tuple[str, str, dict[str, Any]]] = []
     wid = rec.worktree_id
     proj_prefix = f"agent-worktrees --project {project}"
 
-    # 0. Active outbound worktree claims targeting children that are already finalized.
-    # Producer-managed claims are skipped by `claims sweep`, so only legacy claims get
-    # an automatic sweep step; producer claims require explicit allocation reconciliation.
-    for child_ref, has_producer in unsettled_finalized_children or ():
-        if has_producer:
+    # 0. Parent worktree claims that will not be auto-settled by child finalization:
+    # producer claims and handoff-reserved claims require manual reconciliation;
+    # lingering finalized-child claims and non-owner legacy claims require `claims sweep --apply`
+    # between child finalization and child cleanup.
+    for c_proj, c_wid, child_ref, settle_kind, detail_tag in child_claim_settlements or ():
+        if settle_kind == "producer":
             blockers.append({
                 "code": "unsettled-producer-child-claim",
                 "ref": child_ref,
-                "detail": f"parent holds protected producer claim on finalized child {child_ref}; claims sweep skips producer claims",
+                "detail": f"parent holds protected producer claim on child {child_ref}; finalize and claims sweep skip producer claims",
                 "safe_automatic": False,
             })
-            steps.append(_step_dict(
+            child_settle_steps.append((c_proj, c_wid, _step_dict(
                 project=project,
                 worktree_id=wid,
                 role=role,
                 category="reconcile-producer-child-claim",
                 safe_automatic=False,
-                summary=f"Reconcile protected producer claim on finalized child {child_ref} before finalizing {wid}",
+                summary=f"Reconcile protected producer claim on child {child_ref} after child finalization and before child cleanup",
                 command=f"{proj_prefix} claims show --worktree-id {wid} --json",
-            ))
-        else:
+            )))
+        elif settle_kind == "handoff":
+            blockers.append({
+                "code": "reserved-handoff-child-claim",
+                "ref": child_ref,
+                "detail": f"parent claim on {child_ref} is reserved by handoff bundle {detail_tag}; claims sweep skips reserved claims",
+                "safe_automatic": False,
+            })
+            child_settle_steps.append((c_proj, c_wid, _step_dict(
+                project=project,
+                worktree_id=wid,
+                role=role,
+                category="reconcile-handoff-child-claim",
+                safe_automatic=False,
+                summary=f"Reconcile handoff bundle {detail_tag} reserving claim on {child_ref} before child cleanup and finalizing {wid}",
+                command=f"{proj_prefix} claims show --worktree-id {wid} --json",
+            )))
+        elif settle_kind == "sweep-finalized":
             blockers.append({
                 "code": "unsettled-finalized-child-claim",
                 "ref": child_ref,
                 "detail": f"parent still holds unsettled worktree claim on already-finalized child {child_ref}",
                 "safe_automatic": True,
             })
-            steps.append(_step_dict(
+            child_settle_steps.append((c_proj, c_wid, _step_dict(
                 project=project,
                 worktree_id=wid,
                 role=role,
@@ -159,7 +208,17 @@ def _collect_node_blockers_and_steps(
                 safe_automatic=True,
                 summary=f"Settle parent {wid}'s lingering active claim on finalized child {child_ref}",
                 command=f"{proj_prefix} claims sweep --apply",
-            ))
+            )))
+        elif settle_kind == "sweep-active":
+            child_settle_steps.append((c_proj, c_wid, _step_dict(
+                project=project,
+                worktree_id=wid,
+                role=role,
+                category="settle-child-claim",
+                safe_automatic=True,
+                summary=f"Settle non-owner parent {wid}'s legacy claim on {child_ref} after child finalization and before child cleanup",
+                command=f"{proj_prefix} claims sweep --apply",
+            )))
 
     # 1. Active effort binding
     if rec.active_effort is not None:
@@ -258,8 +317,9 @@ def _collect_node_blockers_and_steps(
             command=f"git -C \"{rec.worktree_path}\" status --short",
         ))
 
-    # 3. Tracked PRs
-    open_prs = [pr for pr in rec.prs if pr.state not in ("merged", "closed")]
+    # 3. Tracked PRs (`abandoned` marks a cancelled unpublished creation attempt, not a live PR)
+    open_prs = [pr for pr in rec.prs if pr.state not in ("merged", "closed", "abandoned")]
+    closed_unmerged_prs = [pr for pr in rec.prs if pr.state == "closed"]
     if open_prs:
         nums = ", ".join(f"#{pr.number}" if pr.number is not None else "?" for pr in open_prs)
         blockers.append({
@@ -276,8 +336,8 @@ def _collect_node_blockers_and_steps(
             summary=f"Reconcile or land open PR(s) {nums} on {wid}",
             command=f"{proj_prefix} list --worktree-id {wid} --json",
         ))
-    elif rec.prs and not any(pr.state == "merged" for pr in rec.prs) and git_state not in ("completed", "missing") and rec.status != "finalized":
-        nums = ", ".join(f"#{pr.number}" if pr.number is not None else "?" for pr in rec.prs)
+    elif closed_unmerged_prs and not any(pr.state == "merged" for pr in rec.prs) and git_state not in ("completed", "missing") and rec.status != "finalized":
+        nums = ", ".join(f"#{pr.number}" if pr.number is not None else "?" for pr in closed_unmerged_prs)
         blockers.append({
             "code": "closed-unmerged-pr",
             "detail": f"PR {nums} closed without merging",
@@ -529,7 +589,7 @@ def _collect_node_blockers_and_steps(
                 command=f"agent-worktrees --project {h_proj} cleanup --worktree-id {h_wid} --paired --json",
             ))
 
-    return blockers, steps
+    return blockers, steps, child_settle_steps
 
 
 def build_closeout_plan(
@@ -599,19 +659,24 @@ def build_closeout_plan(
         knowledge_pair_harness: tuple[str, str] | None = None
         if rec.is_paired and rec.pair_role == "harness" and rec.pair_kind == "worktree":
             parsed_pair = tracking_claims.parse_claim_ref(rec.pair_ref or "")
+            sibling = paired_claims.reciprocal_sibling(rec)
             if (
-                parsed_pair is not None
+                sibling is not None
+                and parsed_pair is not None
                 and parsed_pair.is_qualified
                 and parsed_pair.project
                 and (not parsed_pair.machine or parsed_pair.machine == machine)
             ):
-                pair_edge = (parsed_pair.project, parsed_pair.worktree_id)
+                pair_edge = (sibling.repo, sibling.worktree_id)
             else:
                 unresolved.append({
                     "path": list(here),
                     "ref": rec.pair_ref or "",
                     "category": "unresolved-pair-ref",
-                    "reason": "worktree-paired harness companion reference is missing, unqualified, or cross-machine",
+                    "reason": (
+                        "worktree-paired harness companion reference is missing, "
+                        "cross-machine, or fails reciprocal pair validation"
+                    ),
                 })
                 child_had_steps = True
         elif (
@@ -621,36 +686,29 @@ def build_closeout_plan(
             and rec.pair_kind == "worktree"
         ):
             parsed_harness = tracking_claims.parse_claim_ref(rec.pair_ref or "")
+            sibling = paired_claims.reciprocal_sibling(rec)
             if (
-                parsed_harness is not None
+                sibling is not None
+                and parsed_harness is not None
                 and parsed_harness.is_qualified
                 and parsed_harness.project
                 and (not parsed_harness.machine or parsed_harness.machine == machine)
             ):
-                knowledge_pair_harness = (parsed_harness.project, parsed_harness.worktree_id)
-                h_rec, h_err = _load_local(parsed_harness.project, parsed_harness.worktree_id)
-                if h_rec is None:
-                    unresolved.append({
-                        "path": list(here),
-                        "ref": rec.pair_ref or "",
-                        "category": "unresolved-pair-ref",
-                        "reason": f"paired harness record unavailable: {h_err}",
-                    })
-                    child_had_steps = True
-                elif h_rec.status != "finalized":
+                knowledge_pair_harness = (sibling.repo, sibling.worktree_id)
+                if sibling.status != "finalized":
                     ordered_steps.append(_step_dict(
-                        project=parsed_harness.project,
-                        worktree_id=parsed_harness.worktree_id,
+                        project=sibling.repo,
+                        worktree_id=sibling.worktree_id,
                         role="root",
                         category="inspect-paired-harness",
                         safe_automatic=False,
                         summary=(
-                            f"Inspect and finalize paired harness {parsed_harness.project}/"
-                            f"{parsed_harness.worktree_id} before joint paired cleanup"
+                            f"Inspect and finalize paired harness {sibling.repo}/"
+                            f"{sibling.worktree_id} before joint paired cleanup"
                         ),
                         command=(
-                            f"agent-worktrees --project {parsed_harness.project} "
-                            f"closeout-plan --worktree-id {parsed_harness.worktree_id} --json"
+                            f"agent-worktrees --project {sibling.repo} "
+                            f"closeout-plan --worktree-id {sibling.worktree_id} --json"
                         ),
                     ))
                     child_had_steps = True
@@ -659,11 +717,14 @@ def build_closeout_plan(
                     "path": list(here),
                     "ref": rec.pair_ref or "",
                     "category": "unresolved-pair-ref",
-                    "reason": "worktree-paired knowledge harness reference is missing, unqualified, or cross-machine",
+                    "reason": (
+                        "worktree-paired knowledge harness reference is missing, "
+                        "cross-machine, or fails reciprocal pair validation"
+                    ),
                 })
                 child_had_steps = True
 
-        unsettled_finalized_children: list[tuple[str, bool]] = []
+        child_claim_settlements: list[tuple[str, str, str, str, str]] = []
         active_child_claims: dict[tuple[str, str], tracking_claims.ResourceClaim] = {}
         for claim in rec.resources:
             if claim.kind != "worktree" or not claim.is_unsettled:
@@ -712,46 +773,45 @@ def build_closeout_plan(
             before_count = len(ordered_steps)
             c_rec, _c_err = _load_local(c_proj, c_wid)
             c_edge = (c_proj, c_wid)
-            # If the child is already finalized but the parent still holds an active
-            # claim on it, settle/reconcile the parent's claim BEFORE child cleanup
-            # removes the child's record.
-            if c_rec is not None and c_rec.status == "finalized" and c_edge in active_child_claims:
+            if c_rec is not None and c_edge in active_child_claims:
                 c_claim = active_child_claims[c_edge]
-                unsettled_finalized_children.append((c_claim.ref, c_claim.has_producer))
-                child_had_steps = True
+                settle_kind, detail_tag = _child_claim_settlement_kind(rec, proj, c_rec, c_claim)
+                if settle_kind is not None:
+                    child_claim_settlements.append(
+                        (c_proj, c_wid, c_claim.ref, settle_kind, detail_tag)
+                    )
+                    child_had_steps = True
             sub_blocked = _visit(c_proj, c_wid, role=c_role, chain=here)
             if sub_blocked or len(ordered_steps) > before_count:
                 child_had_steps = True
 
         git_state, dirty_count = _classify_git_read_only(rec, proj)
         agent_bound, head_sid, binding_state = _binding_summary(rec)
-        blockers, node_steps = _collect_node_blockers_and_steps(
+        blockers, node_steps, child_settle_steps = _collect_node_blockers_and_steps(
             rec,
             proj,
             role,
             git_state,
             dirty_count,
             child_steps_present=child_had_steps,
-            unsettled_finalized_children=unsettled_finalized_children,
+            child_claim_settlements=child_claim_settlements,
             knowledge_pair_harness=knowledge_pair_harness,
         )
-        # Ensure unsettled-finalized-child settlement/reconciliation steps run BEFORE
-        # any child cleanup step that removes the finalized child record.
-        settle_steps = [
-            s for s in node_steps
-            if s["category"] in ("settle-finalized-child-claim", "reconcile-producer-child-claim")
-        ]
-        other_steps = [
-            s for s in node_steps
-            if s["category"] not in ("settle-finalized-child-claim", "reconcile-producer-child-claim")
-        ]
-        if settle_steps:
-            first_cleanup = next(
-                (i for i, s in enumerate(ordered_steps) if s["category"] in ("cleanup-worktree", "joint-paired-cleanup")),
+        # Insert each parent-claim settlement/reconciliation step right before its target
+        # child's cleanup step (and after child finalization) so the child record is not
+        # archived before the parent's claim is reconciled.
+        for target_proj, target_wid, settle_step in child_settle_steps:
+            cleanup_idx = next(
+                (
+                    i for i, existing in enumerate(ordered_steps)
+                    if existing["project"] == target_proj
+                    and existing["worktree_id"] == target_wid
+                    and existing["category"] in ("cleanup-worktree", "joint-paired-cleanup")
+                ),
                 len(ordered_steps),
             )
-            ordered_steps[first_cleanup:first_cleanup] = settle_steps
-        ordered_steps.extend(other_steps)
+            ordered_steps.insert(cleanup_idx, settle_step)
+        ordered_steps.extend(node_steps)
         nodes.append({
             "project": proj,
             "worktree_id": wid,

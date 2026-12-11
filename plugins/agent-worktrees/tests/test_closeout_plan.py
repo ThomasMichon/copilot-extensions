@@ -23,6 +23,14 @@ from agent_worktrees import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_test_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_worktrees import record_reporting
+
+    monkeypatch.setattr(cfg, "detect_machine", lambda: "test-host")
+    monkeypatch.setattr(record_reporting, "_hostname", lambda: "test-host")
+
+
 def _write_record(
     base: Path,
     project: str,
@@ -34,8 +42,10 @@ def _write_record(
     follow_up: bool = False,
     follow_ups: list[tracking_claims.FollowUpRecord] | None = None,
     prs: list[tracking.PRRecord] | None = None,
+    pair_id: str | None = None,
     pair_role: str | None = None,
     pair_ref: str | None = None,
+    owner_ref: str | None = None,
     session_id: str | None = None,
 ) -> tracking.WorktreeRecord:
     tdir = base / project / "worktrees"
@@ -64,7 +74,8 @@ def _write_record(
         resources=list(resources or []),
         follow_up=follow_up,
         follow_ups=list(follow_ups or []),
-        pair_id=f"pair-{wid}" if pair_role else None,
+        owner_ref=owner_ref,
+        pair_id=pair_id if pair_id is not None else (f"pair-{wid}" if pair_role else None),
         pair_role=pair_role,
         pair_kind="worktree" if pair_role else None,
         pair_ref=pair_ref,
@@ -133,6 +144,7 @@ def test_closeout_plan_topological_bottom_up_order_across_child_companion_and_bl
         "knowledge",
         "root-wt-k",
         status="active",
+        pair_id="pair-root-wt",
         pair_role="knowledge",
         pair_ref="test-host/harness/root-wt",
     )
@@ -145,6 +157,7 @@ def test_closeout_plan_topological_bottom_up_order_across_child_companion_and_bl
         status="active",
         session_id="sess-root",
         follow_up=True,
+        pair_id="pair-root-wt",
         pair_role="harness",
         pair_ref="test-host/knowledge/root-wt-k",
         resources=[
@@ -384,11 +397,124 @@ def test_closeout_plan_handles_missing_dehydrated_diamond_unresolved_pair_produc
     assert "claims sweep" not in (prod_step["command"] or "")
 
     # 5. Knowledge-role paired root emits harness-targeted joint cleanup step instead of empty plan.
-    _write_record(tmp_path, "harness", "pair-h", status="finalized", pair_role="harness", pair_ref="test-host/knowledge/pair-h-k")
-    _write_record(tmp_path, "knowledge", "pair-h-k", status="finalized", pair_role="knowledge", pair_ref="test-host/harness/pair-h")
+    _write_record(
+        tmp_path, "harness", "pair-h", status="finalized",
+        pair_id="pair-shared", pair_role="harness", pair_ref="test-host/knowledge/pair-h-k",
+    )
+    _write_record(
+        tmp_path, "knowledge", "pair-h-k", status="finalized",
+        pair_id="pair-shared", pair_role="knowledge", pair_ref="test-host/harness/pair-h",
+    )
     plan_k = closeout_plan_cli.build_closeout_plan("pair-h-k", "knowledge", machine="test-host")
+    assert plan_k["unresolved"] == []
     assert any(
         s["category"] == "joint-paired-cleanup"
         and "--project harness cleanup --worktree-id pair-h --paired --json" in (s["command"] or "")
         for s in plan_k["steps"]
     )
+
+
+def test_closeout_plan_handles_gone_pair_mismatch_abandoned_pr_handoff_reservation_and_active_child_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+    from agent_worktrees import claim_handoffs
+
+    monkeypatch.setattr(cfg, "project_dir", lambda project=None: tmp_path / (project or "p"))
+
+    # 1. Existing directory without `.git` -> real classify_worktree returns GONE, normalized to missing blocker.
+    _write_record(tmp_path, "p", "wt-gone-dir", status="active")
+    plan_gone = closeout_plan_cli.build_closeout_plan("wt-gone-dir", "p", machine="test-host")
+    assert plan_gone["ready_to_finalize"] is False
+    assert plan_gone["nodes"][0]["git_state"] == "missing"
+    assert any(b["code"] == "missing-checkout" for b in plan_gone["nodes"][0]["blockers"])
+
+    monkeypatch.setattr(closeout_plan_cli, "_classify_git_read_only", lambda rec, proj: ("completed", 0))
+
+    # 2. Mismatched pair_id fails reciprocal_sibling validation in both harness and knowledge branches.
+    _write_record(
+        tmp_path, "harness", "mis-h", status="finalized",
+        pair_id="pair-A", pair_role="harness", pair_ref="test-host/knowledge/mis-k",
+    )
+    _write_record(
+        tmp_path, "knowledge", "mis-k", status="finalized",
+        pair_id="pair-B", pair_role="knowledge", pair_ref="test-host/harness/mis-h",
+    )
+    plan_mis_h = closeout_plan_cli.build_closeout_plan("mis-h", "harness", machine="test-host")
+    assert any(u["category"] == "unresolved-pair-ref" for u in plan_mis_h["unresolved"])
+    plan_mis_k = closeout_plan_cli.build_closeout_plan("mis-k", "knowledge", machine="test-host")
+    assert any(u["category"] == "unresolved-pair-ref" for u in plan_mis_k["unresolved"])
+
+    # 3. Abandoned PR creation attempt is terminal and NOT reported as an open or closed-unmerged PR.
+    _write_record(
+        tmp_path, "p", "wt-abandoned-pr", status="active",
+        prs=[tracking.PRRecord(number=None, url="", state="abandoned")],
+    )
+    plan_ab = closeout_plan_cli.build_closeout_plan("wt-abandoned-pr", "p", machine="test-host")
+    assert plan_ab["ready_to_finalize"] is True
+    assert not any(b["code"] in ("open-pr", "closed-unmerged-pr") for b in plan_ab["nodes"][0]["blockers"])
+
+    # 4. Registry-only handoff bundle reservation blocks automatic `claims sweep --apply`.
+    _write_record(tmp_path, "p", "res-child", status="finalized")
+    _write_record(
+        tmp_path, "p", "res-parent", status="active",
+        resources=[
+            tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/res-child", state="active"),
+        ],
+    )
+    monkeypatch.setattr(
+        claim_handoffs, "active_bundle_for_claim",
+        lambda source, target: "bundle-xyz" if target == "test-host/p/res-child" else "",
+    )
+    plan_res = closeout_plan_cli.build_closeout_plan("res-parent", "p", machine="test-host")
+    assert plan_res["ready_to_finalize"] is False
+    res_step = next(s for s in plan_res["steps"] if s["category"] == "reconcile-handoff-child-claim")
+    assert res_step["safe_automatic"] is False
+    assert "claims sweep" not in (res_step["command"] or "")
+    idx_res = next(i for i, s in enumerate(plan_res["steps"]) if s["category"] == "reconcile-handoff-child-claim")
+    idx_res_clean = next(i for i, s in enumerate(plan_res["steps"]) if s["worktree_id"] == "res-child" and s["category"] == "cleanup-worktree")
+    assert idx_res < idx_res_clean
+    monkeypatch.setattr(claim_handoffs, "active_bundle_for_claim", lambda _s, _t: "")
+
+    # 5a. Shared initially-active descendant: non-owner parent B gets claim sweep AFTER child finalize and BEFORE child cleanup.
+    _write_record(tmp_path, "p", "shared-act", status="active", owner_ref="test-host/p/own-a")
+    _write_record(tmp_path, "p", "own-a", status="active", resources=[
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/shared-act", state="active"),
+    ])
+    _write_record(tmp_path, "p", "other-b", status="active", resources=[
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/shared-act", state="active"),
+    ])
+    _write_record(tmp_path, "p", "diamond-top", status="active", resources=[
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/own-a", state="active"),
+        tracking_claims.ResourceClaim(kind="worktree", ref="test-host/p/other-b", state="active"),
+    ])
+    plan_sh = closeout_plan_cli.build_closeout_plan("diamond-top", "p", machine="test-host")
+    s_sh = plan_sh["steps"]
+    idx_c_fin = next(i for i, s in enumerate(s_sh) if s["worktree_id"] == "shared-act" and s["category"] == "finalize-worktree")
+    idx_b_settle = next(i for i, s in enumerate(s_sh) if s["worktree_id"] == "other-b" and s["category"] == "settle-child-claim")
+    idx_c_clean = next(i for i, s in enumerate(s_sh) if s["worktree_id"] == "shared-act" and s["category"] == "cleanup-worktree")
+    assert idx_c_fin < idx_b_settle < idx_c_clean
+
+    # 5b. Initially-active producer-owned child gets manual reconciliation AFTER child finalize and BEFORE child cleanup.
+    _write_record(tmp_path, "p", "act-prod-child", status="active", owner_ref="test-host/p/act-prod-parent")
+    _write_record(tmp_path, "p", "act-prod-parent", status="active")
+    ap_path = tmp_path / "p" / "worktrees" / "act-prod-parent.yaml"
+    ap_doc = yaml.safe_load(ap_path.read_text(encoding="utf-8"))
+    ap_doc["resources"] = [{
+        "kind": "worktree",
+        "ref": "test-host/p/act-prod-child",
+        "state": "active",
+        "producer": {
+            "version": 1, "kind": "owned-worktree", "lifetime": "owned-worktree",
+            "phase": "active", "token": "tok-act",
+        },
+    }]
+    ap_path.write_text(yaml.safe_dump(ap_doc, sort_keys=False), encoding="utf-8")
+    plan_ap = closeout_plan_cli.build_closeout_plan("act-prod-parent", "p", machine="test-host")
+    s_ap = plan_ap["steps"]
+    idx_ap_c_fin = next(i for i, s in enumerate(s_ap) if s["worktree_id"] == "act-prod-child" and s["category"] == "finalize-worktree")
+    idx_ap_rec = next(i for i, s in enumerate(s_ap) if s["category"] == "reconcile-producer-child-claim")
+    idx_ap_c_clean = next(i for i, s in enumerate(s_ap) if s["worktree_id"] == "act-prod-child" and s["category"] == "cleanup-worktree")
+    assert idx_ap_c_fin < idx_ap_rec < idx_ap_c_clean
+    assert s_ap[idx_ap_rec]["safe_automatic"] is False
+    assert "claims sweep" not in (s_ap[idx_ap_rec]["command"] or "")
