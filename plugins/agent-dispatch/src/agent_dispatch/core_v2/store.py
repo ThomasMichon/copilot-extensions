@@ -452,7 +452,13 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         ts = time.time() if now is None else float(now)
         lease_until = ts + max(1.0, float(lease_seconds))
         pending_clause = (
-            "AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1 "
+            "AND ("
+            "  (pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1) "
+            "  OR (parked_at IS NULL AND EXISTS ("
+            "    SELECT 1 FROM task_attachments a "
+            "    WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+            "  ))"
+            ") "
             if pending_only
             else ""
         )
@@ -483,7 +489,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "      other.status IN ('claimed', 'started') "
                     "      OR (other.status = 'queued' AND other.pending_dedup_key IS NOT NULL "
                     "          AND other.pending_launch_attempted = 1) "
-                    "      OR (other.status = 'suspended' AND other.parked_at IS NULL "
+                    "      OR (other.status IN ('suspended', 'queued') AND other.parked_at IS NULL "
                     "          AND EXISTS ("
                     "            SELECT 1 FROM task_attachments a "
                     "            WHERE a.task_id = other.id AND a.detached_at IS NULL"
@@ -510,22 +516,15 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     if isinstance(existing_key, str) and existing_key
                     else f"dispatch:{task_id}:attempt:{next_attempt}"
                 )
-                has_att = self._conn.execute(
-                    "SELECT 1 FROM task_attachments "
-                    "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
-                    (task_id,),
-                ).fetchone() is not None
                 self._conn.execute(
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
-                    "claimed_at = ?, "
-                    "resume_started_at = CASE WHEN ? THEN COALESCE(resume_started_at, ?) ELSE resume_started_at END, "
+                    "claimed_at = ?, resume_started_at = COALESCE(resume_started_at, ?), "
                     "attempt = ?, pending_dedup_key = ?, execution_key = ?, "
                     "target = COALESCE(target, ?), not_before = 0.0, updated_at = ? WHERE id = ?",
                     (
                         worker,
                         lease_until,
                         ts,
-                        1 if has_att else 0,
                         ts,
                         next_attempt,
                         dedup_key,

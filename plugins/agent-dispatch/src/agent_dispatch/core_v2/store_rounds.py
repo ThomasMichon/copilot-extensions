@@ -232,9 +232,10 @@ class _StoreRoundsMixin:
                         [ts, worker, task_id, *ids],
                     )
                 store._conn.execute(
-                    "UPDATE tasks SET pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
-                    "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
-                    (ts, task_id),
+                    "UPDATE tasks SET round_started_at = ?, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (ts, ts, task_id),
                 )
                 updated = store._select_task(task_id)
                 store._conn.execute("COMMIT")
@@ -396,7 +397,7 @@ class _StoreRoundsMixin:
                     else None
                 )
                 unparked_suspended = (
-                    task.status is TaskStatusV2.SUSPENDED
+                    task.status in (TaskStatusV2.SUSPENDED, TaskStatusV2.QUEUED)
                     and task.parked_at is None
                     and att_sid is not None
                 )
@@ -500,7 +501,7 @@ class _StoreRoundsMixin:
                     )
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "suspended_at = NULL, parked_at = NULL, resume_started_at = NULL, "
+                        "suspended_at = NULL, resume_started_at = NULL, "
                         "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
                         "pending_worktree_id = NULL, pending_launch_attempted = 0, prompt = ?, "
                         "recovery_prompt = NULL, payload = ?, title = ?, labels = ?, "
@@ -690,7 +691,7 @@ class _StoreRoundsMixin:
                 if task.status is TaskStatusV2.SUSPENDED:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "suspended_at = NULL, parked_at = NULL, resume_started_at = NULL, "
+                        "suspended_at = NULL, resume_started_at = NULL, "
                         "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
                         "pending_worktree_id = NULL, pending_launch_attempted = 0, prompt = ?, "
                         "recovery_prompt = NULL, payload = ?, updated_at = ? WHERE id = ?",
@@ -707,8 +708,8 @@ class _StoreRoundsMixin:
                     action = "woke_for_closeout"
                 else:
                     store._conn.execute(
-                        "UPDATE tasks SET payload = ?, updated_at = ? WHERE id = ?",
-                        (payload_json, ts, task_id),
+                        "UPDATE tasks SET payload = ?, recovery_prompt = ?, updated_at = ? WHERE id = ?",
+                        (payload_json, prompt_text, ts, task_id),
                     )
                     store._audit(
                         task_id,

@@ -24,6 +24,7 @@ class BridgeSessionStatus:
 
     session_id: str
     state: str  # idle | running | disconnected | stopped | ended | failed
+    pending_queue_count: int | None = None
 
 
 @runtime_checkable

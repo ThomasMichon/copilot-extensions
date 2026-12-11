@@ -513,10 +513,30 @@ class HttpKeyedBridgeClient:
             raise BridgeAdapterError(
                 f"agent-bridge GET /api/v1/sessions/{bridge_session_id} returned invalid payload"
             )
+        raw_q = body.get("pending_queue_count", body.get("queued_prompts"))
+        pending_q = int(raw_q) if isinstance(raw_q, int) and not isinstance(raw_q, bool) else None
         return BridgeSessionStatus(
             session_id=str(body.get("session_id") or bridge_session_id),
             state=str(body["status"]).lower(),
+            pending_queue_count=pending_q,
         )
+
+    def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
+        """Return whether Bridge still holds queued undelivered prompts for ``bridge_session_id``."""
+        quoted = urllib.parse.quote(bridge_session_id, safe="")
+        code, body = self._request_json(
+            "GET",
+            f"/api/v1/sessions/{quoted}/queue",
+            allow_statuses=frozenset({404}),
+            settle_404_on_discovered=True,
+        )
+        if code == 404:
+            return False
+        if not isinstance(body, dict) or not isinstance(body.get("pending"), list):
+            raise BridgeAdapterError(
+                f"agent-bridge GET /api/v1/sessions/{bridge_session_id}/queue returned invalid payload"
+            )
+        return len(body["pending"]) > 0
 
     def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
         """Idempotently end ``bridge_session_id`` (204/200/404 all confirm stopped)."""

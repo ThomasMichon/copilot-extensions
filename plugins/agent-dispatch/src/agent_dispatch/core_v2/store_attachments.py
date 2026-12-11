@@ -118,7 +118,7 @@ class _StoreAttachmentsMixin:
                 "AND ("
                 "  (status IN ('claimed', 'started') AND owner = ?) "
                 "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1) "
-                "  OR (status = 'suspended' AND parked_at IS NULL "
+                "  OR (status IN ('suspended', 'queued') AND parked_at IS NULL "
                 "      AND EXISTS ("
                 "        SELECT 1 FROM task_attachments a "
                 "        WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
@@ -140,7 +140,7 @@ class _StoreAttachmentsMixin:
                 "    (t.status IN ('claimed', 'started') AND t.owner = ?) "
                 "    OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
                 "        AND t.pending_launch_attempted = 1) "
-                "    OR (t.status = 'suspended' AND t.parked_at IS NULL "
+                "    OR (t.status IN ('suspended', 'queued') AND t.parked_at IS NULL "
                 "        AND EXISTS ("
                 "          SELECT 1 FROM task_attachments a "
                 "          WHERE a.task_id = t.id AND a.detached_at IS NULL"
@@ -548,6 +548,9 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM v2_session_cleanups sc WHERE sc.task_id = wc.task_id"
+                ") "
                 f"{label_sql} "
                 "ORDER BY wc.created_at ASC",
                 (repo, repo, target, target, *label_params),
@@ -580,6 +583,9 @@ class _StoreAttachmentsMixin:
                 "WHERE (? IS NULL OR COALESCE(wc.repo, t.repo) = ?) "
                 "AND (? IS NULL OR COALESCE(wc.target, t.target) IS NULL "
                 "     OR COALESCE(wc.target, t.target) = ?) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM v2_session_cleanups sc WHERE sc.task_id = wc.task_id"
+                ") "
                 f"{label_sql} "
                 "ORDER BY wc.created_at ASC",
                 (repo, repo, target, target, *label_params),

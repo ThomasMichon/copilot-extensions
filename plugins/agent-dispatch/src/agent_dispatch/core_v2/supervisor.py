@@ -21,9 +21,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .models import (
-    BridgeAdapterError,
     BridgeDeliveryTerminalError,
-    BridgeSessionNotFoundError,
     TaskStoreError,
     normalize_labels,
 )
@@ -31,17 +29,16 @@ from .store import (
     CONCLUDED_STATUSES,
     HELD_STATUSES,
     LeaseOwnershipError,
-    TaskRecordV2,
     TaskStatusV2,
     TaskStoreV2,
 )
+from .supervisor_rounds import _SupervisorRoundsMixin
 from .supervisor_types import (
     BridgeSessionRef as BridgeSessionRef,
     BridgeSessionStatus as BridgeSessionStatus,
     CycleReport as CycleReport,
     KeyedBridgeClient as KeyedBridgeClient,
     WorkspaceAuthority as WorkspaceAuthority,
-    bridge_supports_idempotent_delivery,
     format_inbox_prompt,
     park_dedup_key_for as park_dedup_key_for,
     session_dedup_key_for as session_dedup_key_for,
@@ -51,13 +48,11 @@ from .supervisor_types import (
 log = logging.getLogger("agent-dispatch.core-v2.supervisor")
 
 _LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected"})
-_NEEDS_RESUME_STATES = frozenset({"stopped", "disconnected"})
 _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
-_TERMINAL_DELIVERY_STATES = frozenset({"removed", "target_changed"})
 
 
-class SupervisorV2:
+class SupervisorV2(_SupervisorRoundsMixin):
     """Minimal poll-and-reconcile supervisor delegating sessions to ``agent-bridge``."""
 
     def __init__(
@@ -78,6 +73,8 @@ class SupervisorV2:
         pickup_timeout_seconds: float | None = None,
         review_timeout_seconds: float | None = None,
         max_attempts: int | None = None,
+        suspended_probe_interval_seconds: float = 300.0,
+        park_retry_base_seconds: float = 15.0,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -101,6 +98,10 @@ class SupervisorV2:
             float(review_timeout_seconds) if review_timeout_seconds is not None else None
         )
         self._max_attempts = int(max_attempts) if max_attempts is not None else None
+        self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
+        self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
+        self._suspended_next_probe: dict[int, float] = {}
+        self._park_failures: dict[int, int] = {}
 
     def _is_paused(self) -> bool:
         return bool(self._paused()) if callable(self._paused) else bool(self._paused)
@@ -139,268 +140,34 @@ class SupervisorV2:
             return bool(fn(dedup_key, task_id=task_id, repo=repo))  # type: ignore[call-arg]
         return bool(fn(dedup_key, task_id=task_id))
 
-    def _require_idempotent_delivery_support(self) -> None:
-        """Fail closed before resuming or marking delivery if receiver-side deduplication is unavailable."""
-        if not bridge_supports_idempotent_delivery(self._bridge):
-            raise BridgeAdapterError(
-                "bridge client submit_prompt does not accept idempotency_key; "
-                "refusing non-idempotent multi-round delivery"
-            )
-        check_mm = getattr(self._bridge, "require_managed_messages_support", None)
-        if callable(check_mm):
-            check_mm()
-
-    def _submit_idempotent_prompt(
-        self,
-        bridge_session_id: str,
-        prompt: str,
-        *,
-        delivery_key: str,
-        caller_id: str,
-    ) -> str | None:
-        """Deliver a prompt with mandatory receiver-side deduplication; return effective session_id."""
-        self._require_idempotent_delivery_support()
-        submit_fn = getattr(self._bridge, "submit_prompt")
-        res = submit_fn(
-            bridge_session_id,
-            prompt,
-            queue=True,
-            caller_id=caller_id,
-            idempotency_key=delivery_key,
-        )
-        if isinstance(res, dict):
-            delivery_state = str(res.get("delivery_state") or "").lower()
-            if delivery_state in _TERMINAL_DELIVERY_STATES:
-                raise BridgeDeliveryTerminalError(
-                    f"message {delivery_key!r} on {bridge_session_id!r} ended in "
-                    f"terminal-undelivered state {delivery_state!r}"
-                )
-            raw_sid = res.get("session_id")
-            if isinstance(raw_sid, str) and raw_sid.strip():
-                return raw_sid.strip()
-        return None
-
-    def _reconcile_suspended_attachment(
-        self,
-        task: TaskRecordV2,
-        att_id: int,
-        bridge_session_id: str,
-        *,
-        ts: float,
-        report: CycleReport,
-    ) -> None:
-        try:
-            status = self._bridge.get_session_status(bridge_session_id)
-        except Exception as exc:
-            log.debug("Suspended status probe deferred for %s: %s", task.id, exc)
-            report.errors.append(f"probe:{task.id}:{exc}")
-            return
-        if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
-            self._store.reconcile_lost_suspended_attachment(
-                task.id,
-                expected_attachment_id=att_id,
-                expected_bridge_session_id=bridge_session_id,
-                now=ts,
-            )
-            return
-        if status.state.lower() == "stopped":
-            if task.parked_at is None:
-                self._store.mark_suspended_parked(
-                    task.id, expected_attempt=task.attempt, now=ts
-                )
-            return
-        if status.state.lower() in _LIVE_SESSION_STATES:
-            # Recheck suspension status, attempt, attachment, and inbox AFTER the
-            # probe so a wake/resume racing the probe is never force-parked.
-            fresh = self._store.get_task(task.id)
-            fresh_att = self._store.active_attachment(task.id)
-            if (
-                fresh is None
-                or fresh.status is not TaskStatusV2.SUSPENDED
-                or fresh.attempt != task.attempt
-                or fresh_att is None
-                or fresh_att.id != att_id
-                or fresh_att.bridge_session_id != bridge_session_id
-                or self._store.peek_unconsumed_inbox(task.id)
-            ):
-                return
-            park_fn = getattr(self._bridge, "park_session", None)
-            if callable(park_fn):
-                try:
-                    park_fn(
-                        bridge_session_id,
-                        dedup_key=park_dedup_key_for(task.id, bridge_session_id, task.attempt),
-                    )
-                    self._store.mark_suspended_parked(
-                        task.id, expected_attempt=task.attempt, now=ts
-                    )
-                    report.parked_sessions.append(task.id)
-                except Exception as exc:
-                    log.warning("Failed to park suspended session %s for %s: %s", bridge_session_id, task.id, exc)
-                    report.errors.append(f"park:{task.id}:{exc}")
-
-    def _resume_deadline_reason(self, task: TaskRecordV2, *, ts: float) -> str | None:
-        anchor = (
-            task.resume_started_at
-            if task.resume_started_at is not None
-            else (task.claimed_at if task.claimed_at is not None else task.created_at)
-        )
-        elapsed = ts - anchor
-        if self._pickup_timeout_seconds is not None and elapsed >= self._pickup_timeout_seconds:
-            return "pickup_timeout"
-        if self._review_timeout_seconds is not None and elapsed >= self._review_timeout_seconds:
-            return "review_timeout"
-        return None
-
-    def _resume_claimed_attachment(
-        self,
-        claimed: TaskRecordV2,
-        att_id: int,
-        bridge_session_id: str,
-        *,
-        ts: float,
-        report: CycleReport,
-    ) -> tuple[bool, bool]:
-        """Resume a woken task on its existing Bridge session without creating a second session/worktree.
-
-        Returns ``(resumed_ok, holds_slot)``. ``holds_slot`` is ``True`` both on success
-        and when a transient failure leaves an uncertain resumed/delivered round in flight.
-        """
-        delivery_attempted = bool(claimed.pending_launch_attempted and claimed.pending_delivery_key)
-        try:
-            cur_status = self._bridge.get_session_status(bridge_session_id)
-            if cur_status is None or cur_status.state.lower() in _TERMINAL_BRIDGE_STATES:
-                self._store.detach_lost_resume_attachment(
-                    claimed.id,
-                    self._supervisor_id,
-                    expected_attempt=claimed.attempt,
-                    expected_attachment_id=att_id,
-                    retry_after=0.0,
-                    now=ts,
-                )
-                return False, False
-            # Verify receiver-side deduplication support BEFORE marking the attempt
-            # or resuming the parked child so unsupported peers never launch a child.
-            self._require_idempotent_delivery_support()
-            if claimed.pending_delivery_key is not None and claimed.pending_delivery_prompt is not None:
-                delivery_key = claimed.pending_delivery_key
-                wake_prompt = claimed.pending_delivery_prompt
-                delivery_inbox_ids = claimed.pending_delivery_inbox_ids
-            else:
-                pending_inbox = self._store.peek_unconsumed_inbox(claimed.id)
-                wake_prompt = format_inbox_prompt(pending_inbox, claimed.prompt)
-                delivery_inbox_ids = tuple(entry.id for entry in pending_inbox)
-                inbox_sig = (
-                    f"{delivery_inbox_ids[0]}-{delivery_inbox_ids[-1]}"
-                    if delivery_inbox_ids
-                    else f"attempt-{claimed.attempt}"
-                )
-                delivery_key = f"dispatch-resume:{claimed.id}:{inbox_sig}"
-            persisted = self._store.record_pending_delivery(
-                claimed.id,
-                self._supervisor_id,
-                expected_attempt=claimed.attempt,
-                delivery_key=delivery_key,
-                delivery_prompt=wake_prompt,
-                inbox_ids=delivery_inbox_ids,
-                mark_launch_attempted=True,
-                now=ts,
-            )
-            delivery_attempted = True
-            delivery_key = persisted.pending_delivery_key or delivery_key
-            wake_prompt = persisted.pending_delivery_prompt or wake_prompt
-            delivery_inbox_ids = persisted.pending_delivery_inbox_ids
-
-            if cur_status.state.lower() in _NEEDS_RESUME_STATES:
-                resume_fn = getattr(self._bridge, "resume_session", None)
-                if callable(resume_fn):
-                    resume_fn(bridge_session_id)
-            returned_sid = self._submit_idempotent_prompt(
-                bridge_session_id,
-                wake_prompt,
-                delivery_key=delivery_key,
-                caller_id=delivery_key,
-            )
-            self._store.start_resumed_task(
-                claimed.id,
-                self._supervisor_id,
-                expected_attempt=claimed.attempt,
-                expected_attachment_id=att_id,
-                consumed_inbox_ids=delivery_inbox_ids,
-                next_bridge_session_id=returned_sid,
-                now=ts,
-            )
-            report.dispatched.append(claimed.id)
-            report.resumed_tasks.append(claimed.id)
-            return True, True
-        except BridgeSessionNotFoundError:
-            self._store.detach_lost_resume_attachment(
-                claimed.id,
-                self._supervisor_id,
-                expected_attempt=claimed.attempt,
-                expected_attachment_id=att_id,
-                retry_after=0.0,
-                now=ts,
-            )
-            return False, False
-        except BridgeDeliveryTerminalError as exc:
-            log.warning("Terminal undelivered receipt on resume for %s: %s", claimed.id, exc)
-            report.errors.append(f"delivery_terminal:{claimed.id}:{exc}")
-            self._store.reclaim_timed_out_round(
-                claimed.id,
-                supervisor_id=self._supervisor_id,
-                expected_attachment_id=att_id,
-                expected_bridge_session_id=bridge_session_id,
-                expected_attempt=claimed.attempt,
-                expected_owner=self._supervisor_id,
-                reason="delivery_terminal_undelivered",
-                max_attempts=self._max_attempts,
-                now=ts,
-            )
-            return False, True
-        except LeaseOwnershipError as exc:
-            log.warning("Delayed resume rejected after takeover for %s: %s", claimed.id, exc)
-            report.errors.append(f"stale_launch:{claimed.id}:{exc}")
-            return False, False
-        except Exception as exc:
-            log.warning("Resume failed for task %s on %s: %s", claimed.id, bridge_session_id, exc)
-            report.errors.append(f"resume:{claimed.id}:{exc}")
-            deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
-            exhausted = self._max_attempts is not None and claimed.attempt >= self._max_attempts
-            if deadline_reason is not None or (delivery_attempted and exhausted):
-                reclaimed = self._store.reclaim_timed_out_round(
-                    claimed.id,
-                    supervisor_id=self._supervisor_id,
-                    expected_attachment_id=att_id,
-                    expected_bridge_session_id=bridge_session_id,
-                    expected_attempt=claimed.attempt,
-                    expected_owner=self._supervisor_id,
-                    reason=deadline_reason or "resume_max_attempts",
-                    max_attempts=self._max_attempts,
-                    now=ts,
-                )
-                if reclaimed:
-                    report.timed_out_rounds.append(claimed.id)
-                return False, bool(reclaimed)
-            backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
-            yielded = self._store.yield_claimed_attempt(
-                claimed.id,
-                self._supervisor_id,
-                expected_attempt=claimed.attempt,
-                note=f"resume_error:{type(exc).__name__}",
-                retry_after=backoff,
-                preserve_pending=delivery_attempted,
-                launch_attempted=delivery_attempted,
-                now=ts,
-            )
-            return False, bool(yielded and delivery_attempted)
-
     def run_cycle(self, *, now: float | None = None) -> CycleReport:
         """Execute one idempotent reconcile + dispatch cycle."""
         ts = time.time() if now is None else float(now)
         report = CycleReport()
 
-        # 1a. Drain deferred workspace-cleanup obligations in scope via agent-worktrees.
+        # 1a. Drain deferred session-teardown obligations FIRST so a still-running
+        # worker is stopped before its workspace can ever be released underneath it.
+        for pending_dk, tid, known_sid in self._store.list_session_cleanups(
+            repo=self._repo, target=self._target, labels=self._labels
+        ):
+            try:
+                if known_sid is not None:
+                    self._bridge.stop_session(
+                        known_sid,
+                        dedup_key=stop_dedup_key_for(tid, known_sid),
+                    )
+                    self._store.complete_session_cleanup(pending_dk)
+                elif self._bridge.stop_session_by_dedup_key(
+                    pending_dk,
+                    stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
+                ):
+                    self._store.complete_session_cleanup(pending_dk)
+            except Exception as exc:
+                log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
+                report.errors.append(f"session_cleanup:{tid}:{exc}")
+
+        # 1b. Drain deferred workspace-cleanup obligations in scope via agent-worktrees
+        # (gated by SQL on no remaining session teardown for the same task).
         if self._workspaces is not None:
             for wt_id, tid, cleanup_repo in self._store.list_workspace_cleanups_with_repo(
                 repo=self._repo, target=self._target, labels=self._labels
@@ -422,27 +189,6 @@ class SupervisorV2:
                 except Exception as exc:
                     log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
                     report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
-
-        # 1b. Drain deferred session-teardown obligations (e.g. task abandoned after
-        # an uncertain ensure_session timeout, or yielded after attachment binding).
-        for pending_dk, tid, known_sid in self._store.list_session_cleanups(
-            repo=self._repo, target=self._target, labels=self._labels
-        ):
-            try:
-                if known_sid is not None:
-                    self._bridge.stop_session(
-                        known_sid,
-                        dedup_key=stop_dedup_key_for(tid, known_sid),
-                    )
-                    self._store.complete_session_cleanup(pending_dk)
-                elif self._bridge.stop_session_by_dedup_key(
-                    pending_dk,
-                    stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
-                ):
-                    self._store.complete_session_cleanup(pending_dk)
-            except Exception as exc:
-                log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
-                report.errors.append(f"session_cleanup:{tid}:{exc}")
 
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
@@ -738,6 +484,7 @@ class SupervisorV2:
                             task.round_started_at is None
                             or (ts - task.round_started_at) >= self._idle_suspend_grace_seconds
                         )
+                        and not self._has_pending_receiver_work(att.bridge_session_id, status)
                     ):
                         try:
                             self._store.suspend_task(
@@ -771,9 +518,35 @@ class SupervisorV2:
                                         self._store.mark_suspended_parked(
                                             task.id, expected_attempt=task.attempt, now=ts
                                         )
+                                        self._park_failures.pop(att.id, None)
+                                        self._suspended_next_probe[att.id] = (
+                                            ts + self._suspended_probe_interval_seconds
+                                        )
                                         report.parked_sessions.append(task.id)
                         except (LeaseOwnershipError, TaskStoreError):
                             pass
+
+        # 2b. Enforce pickup/review deadlines and max_attempts for unattached pending
+        # launches backing off in queue so repeated ensure_session failures cannot
+        # retain slots or exclusive keys indefinitely.
+        for pending_task in self._store.list_pending_unattached_launches(
+            repo=self._repo, target=self._target, labels=self._labels
+        ):
+            deadline_reason = self._resume_deadline_reason(pending_task, ts=ts)
+            exhausted = (
+                self._max_attempts is not None and pending_task.attempt >= self._max_attempts
+            )
+            if deadline_reason is not None or exhausted:
+                reclaimed = self._store.reclaim_timed_out_unattached_launch(
+                    pending_task.id,
+                    supervisor_id=self._supervisor_id,
+                    expected_attempt=pending_task.attempt,
+                    reason=deadline_reason or "launch_max_attempts",
+                    max_attempts=self._max_attempts,
+                    now=ts,
+                )
+                if reclaimed:
+                    report.timed_out_rounds.append(pending_task.id)
 
         # 3. Reclaim remaining unattached expired local leases in scope (attached tasks
         # are already reconciled in step 2, so an inconclusive probe never duplicates them).
@@ -937,6 +710,26 @@ class SupervisorV2:
             except Exception as exc:
                 log.warning("Keyed dispatch failed for task %s: %s", claimed.id, exc)
                 report.errors.append(f"dispatch:{claimed.id}:{exc}")
+                deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
+                exhausted = (
+                    self._max_attempts is not None and claimed.attempt >= self._max_attempts
+                )
+                if (launch_attempted or claimed.pending_launch_attempted) and (
+                    deadline_reason is not None or exhausted
+                ):
+                    reclaimed = self._store.reclaim_timed_out_unattached_launch(
+                        claimed.id,
+                        supervisor_id=self._supervisor_id,
+                        expected_attempt=claimed.attempt,
+                        reason=deadline_reason or "launch_max_attempts",
+                        max_attempts=self._max_attempts,
+                        now=ts,
+                    )
+                    if reclaimed:
+                        report.timed_out_rounds.append(claimed.id)
+                        if consumes_new_slot:
+                            active_count += 1
+                    continue
                 backoff = min(300.0, 15.0 * (2 ** min(max(claimed.attempt - 1, 0), 5)))
                 preserve_key = launch_attempted or workspace_attempted
                 yielded = self._store.yield_claimed_attempt(

@@ -462,9 +462,9 @@ def test_auto_suspend_on_idle_respects_grace_and_pending_steers(tmp_path: Path) 
     assert r_steer.delivered_steers == [t1.id]
     assert r_steer.auto_suspended == []
 
-    # After Bridge goes idle again past grace with empty inbox -> auto-suspends & parks!
+    # After Bridge goes idle again past grace (120 + 15 = 135) with empty inbox -> auto-suspends & parks!
     bridge.sessions[att.bridge_session_id] = "idle"
-    r_susp = sup.run_cycle(now=125.0)
+    r_susp = sup.run_cycle(now=136.0)
     assert r_susp.auto_suspended == [t1.id]
     assert r_susp.parked_sessions == [t1.id]
     assert store.get_task(t1.id).status is TaskStatusV2.SUSPENDED  # type: ignore[union-attr]

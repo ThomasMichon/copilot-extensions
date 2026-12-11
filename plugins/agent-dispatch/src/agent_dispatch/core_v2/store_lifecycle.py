@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from .models import (
@@ -15,6 +15,7 @@ from .models import (
     TaskRecordV2,
     TaskStatusV2,
     TaskStoreError,
+    build_label_filter_sql,
     payload_hash,
 )
 
@@ -489,6 +490,121 @@ class _StoreLifecycleMixin:
                 if updated is None:
                     raise KeyError(f"Task {task_id!r} not found")
                 return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def list_pending_unattached_launches(
+        self,
+        *,
+        repo: str | None = None,
+        target: str | None = None,
+        labels: Sequence[str] | None = None,
+    ) -> list[TaskRecordV2]:
+        """List queued unattached tasks retaining an in-flight/uncertain keyed launch."""
+        store = cast("TaskStoreV2", self)
+        from .store import _TASK_SELECT_COLS
+
+        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        with store._lock:
+            rows = store._conn.execute(
+                f"SELECT {_TASK_SELECT_COLS} FROM tasks "  # noqa: S608
+                "WHERE status = 'queued' "
+                "AND pending_dedup_key IS NOT NULL "
+                "AND pending_launch_attempted = 1 "
+                "AND (? IS NULL OR repo = ?) "
+                "AND (? IS NULL OR target IS NULL OR target = ?) "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM task_attachments a "
+                "  WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                ") "
+                f"{label_sql} "
+                "ORDER BY created_at ASC, id ASC",
+                (repo, repo, target, target, *label_params),
+            ).fetchall()
+            return [store._row_to_task(r) for r in rows]
+
+    def reclaim_timed_out_unattached_launch(
+        self,
+        task_id: str,
+        *,
+        supervisor_id: str,
+        expected_attempt: int,
+        reason: str = "pickup_timeout",
+        max_attempts: int | None = None,
+        retry_after: float = 30.0,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically tear down a timed-out or attempt-exhausted unattached launch."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None or task.attempt != expected_attempt:
+                    store._conn.execute("COMMIT")
+                    return False
+                if task.status not in (TaskStatusV2.QUEUED, TaskStatusV2.CLAIMED):
+                    store._conn.execute("COMMIT")
+                    return False
+                if task.status is TaskStatusV2.CLAIMED and task.owner != supervisor_id:
+                    store._conn.execute("COMMIT")
+                    return False
+                has_att = store._conn.execute(
+                    "SELECT 1 FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if has_att is not None:
+                    store._conn.execute("COMMIT")
+                    return False
+                if task.pending_worktree_id:
+                    store._conn.execute(
+                        "INSERT OR IGNORE INTO v2_workspace_cleanups "
+                        "(worktree_id, task_id, repo, target, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (task.pending_worktree_id, task_id, task.repo, task.target, ts),
+                    )
+                if task.pending_dedup_key:
+                    store._conn.execute(
+                        "INSERT OR IGNORE INTO v2_session_cleanups "
+                        "(dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim) "
+                        "VALUES (?, ?, NULL, ?, ?, ?, 1)",
+                        (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                    )
+                    if not task.pending_worktree_id:
+                        store._conn.execute(
+                            "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
+                            "(dedup_key, task_id, repo, target, created_at) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                        )
+                exhausted = max_attempts is not None and task.attempt >= max_attempts
+                next_status = TaskStatusV2.DEAD_LETTER if exhausted else TaskStatusV2.QUEUED
+                not_before = 0.0 if exhausted else (ts + max(0.0, float(retry_after)))
+                store._conn.execute(
+                    "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "parked_at = NULL, not_before = ?, "
+                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                    "execution_key = NULL, updated_at = ? WHERE id = ?",
+                    (next_status.value, not_before, ts, task_id),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=task.status.value,
+                    to_status=next_status.value,
+                    worker=task.owner or supervisor_id,
+                    note=f"{reason}:max_attempts" if exhausted else reason,
+                )
+                store._conn.execute("COMMIT")
+                return True
             except BaseException:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")

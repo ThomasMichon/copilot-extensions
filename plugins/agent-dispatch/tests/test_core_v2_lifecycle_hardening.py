@@ -634,28 +634,28 @@ def test_yield_cleanup_failed_park_and_cleanup_exclusive_key_guard(tmp_path: Pat
     assert store.get_task(t2.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
     assert store.count_active_slots(owner="sup-1", repo="org/repo") == 1
 
-    # Once park succeeds, slot & exclusive_key release and t2 dispatches!
+    # Once park retry backoff (15s from t=25) elapses and park succeeds, slot & exclusive_key release and t2 dispatches!
     bridge.fail_park = False
-    r_park_ok = sup.run_cycle(now=30.0)
+    r_park_ok = sup.run_cycle(now=45.0)
     assert r_park_ok.parked_sessions == [t1.id]
     assert r_park_ok.dispatched == [t2.id]
 
     # Finding [2] & [4]: yield_task detaches running t2 with blocking cleanup; failed stop
     # holds slot, blocks exclusive_key change, and blocks new claims until stop succeeds!
     bridge.fail_stop = True
-    store.yield_task(t2.id, "sup-1", preserve_pending=False, now=35.0)
+    store.yield_task(t2.id, "sup-1", preserve_pending=False, now=50.0)
     with pytest.raises(TaskStoreError, match="Cannot change exclusive_key"):
-        store.update_or_wake_task(repo="org/repo", dedup_key="pr:2", exclusive_key="ex:B", now=36.0)
+        store.update_or_wake_task(repo="org/repo", dedup_key="pr:2", exclusive_key="ex:B", now=51.0)
     t3 = store.create_task(
-        repo="org/repo", dedup_key="pr:3", prompt="p3", exclusive_key="ex:A", now=37.0
+        repo="org/repo", dedup_key="pr:3", prompt="p3", exclusive_key="ex:A", now=52.0
     ).task
-    r_blocked = sup.run_cycle(now=40.0)
+    r_blocked = sup.run_cycle(now=55.0)
     assert r_blocked.dispatched == []
     assert store.get_task(t3.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
 
     # Once stop succeeds, cleanup drains and t2/t3 can proceed.
     bridge.fail_stop = False
-    r_unblocked = sup.run_cycle(now=45.0)
+    r_unblocked = sup.run_cycle(now=60.0)
     assert r_unblocked.dispatched == [t2.id]
     store.close()
 
@@ -809,4 +809,221 @@ def test_durable_resume_deadline_enforced_across_queued_retries(tmp_path: Path) 
     assert r_deadline.timed_out_rounds == [t1.id]
     assert store.active_attachment(t1.id) is None
     assert store.get_task(t1.id).resume_started_at is None  # type: ignore[union-attr]
+    store.close()
+
+
+def test_waking_unparked_suspended_task_keeps_slot_and_resumes_without_extra_slot(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 3 Finding [1]: waking before parking keeps reservation & resumes in Step 4a."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(
+        store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo", max_concurrent=1
+    )
+
+    t1 = store.create_task(
+        repo="org/repo", dedup_key="pr:1", prompt="p1", exclusive_key="ex:1", now=10.0
+    ).task
+    sup.run_cycle(now=10.0)
+    # Suspend t1, then wake BEFORE parking runs!
+    store.suspend_task(t1.id, "sup-1", now=15.0)
+    store.update_or_wake_task(
+        repo="org/repo", dedup_key="pr:1", steer_body="r2-before-park", now=16.0
+    )
+    t2 = store.create_task(
+        repo="org/repo", dedup_key="pr:2", prompt="p2", exclusive_key="ex:1", now=17.0
+    ).task
+
+    # Unparked woken t1 still holds slot + exclusive_key -> t2 cannot claim ex:1!
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 1
+    assert store.get_task(t1.id).parked_at is None  # type: ignore[union-attr]
+    r = sup.run_cycle(now=20.0)
+    assert r.resumed_tasks == [t1.id]
+    assert store.get_task(t2.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+    store.close()
+
+
+def test_closeout_steer_updates_recovery_prompt_for_replacement_after_session_loss(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 3 Finding [2]: session loss after closeout steer uses closeout prompt."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="review-pr-1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    store.wake_or_abandon_obsolete(
+        t1.id, reason="pr_merged", closeout_prompt="PR #1 merged: closeout only.", now=15.0
+    )
+    # Deliver and consume closeout steer.
+    sup.run_cycle(now=20.0)
+    assert store.peek_unconsumed_inbox(t1.id) == []
+
+    # Now lose the session -> replacement MUST launch with the closeout prompt, NOT review-pr-1!
+    att = store.active_attachment(t1.id)
+    assert att is not None
+    bridge.sessions.pop(att.bridge_session_id, None)
+    sup.run_cycle(now=25.0)
+    latest_dk = f"dispatch:{t1.id}:attempt:{store.get_task(t1.id).attempt}"  # type: ignore[union-attr]
+    assert bridge.creation_prompts[latest_dk] == "PR #1 merged: closeout only."
+    store.close()
+
+
+def test_workspace_cleanup_deferred_until_session_teardown_succeeds(tmp_path: Path) -> None:
+    """Covers Round 3 Finding [3]: workspace is never released while session teardown is failing."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    released: list[str] = []
+
+    class _Ws:
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, task_id, dedup_key)
+            return "wt-guarded"
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = task_id
+            released.append(worktree_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return True
+
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=_Ws(),
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        review_timeout_seconds=50.0,
+    )
+    store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0)
+    sup.run_cycle(now=10.0)
+    bridge.fail_stop = True
+    sup.run_cycle(now=100.0)  # times out t1, enqueues both session + workspace cleanups
+
+    # Next cycle: session stop fails -> workspace MUST NOT be released yet!
+    sup.run_cycle(now=105.0)
+    assert released == []
+
+    # Once session stop succeeds, workspace releases in the same cycle!
+    bridge.fail_stop = False
+    sup.run_cycle(now=110.0)
+    assert released == ["wt-guarded"]
+    store.close()
+
+
+def test_unattached_launch_enforces_pickup_timeout_and_max_attempts(tmp_path: Path) -> None:
+    """Covers Round 3 Finding [4]: repeated initial ensure_session failures respect limits."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _AlwaysFailEnsureBridge(_HardeningFakeBridge):
+        def ensure_session(
+            self,
+            *,
+            dedup_key: str,
+            target: str | None,
+            worktree_id: str | None,
+            prompt: str,
+            task_id: str,
+        ) -> BridgeSessionRef:
+            _ = (dedup_key, target, worktree_id, prompt, task_id)
+            raise BridgeAdapterError("persistent create timeout")
+
+    bridge = _AlwaysFailEnsureBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        pickup_timeout_seconds=100.0,
+        max_attempts=2,
+    )
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=1000.0).task
+    sup.run_cycle(now=1000.0)
+    assert store.get_task(t1.id).pending_launch_attempted is True  # type: ignore[union-attr]
+
+    # Retry attempt 2 at t=1050 hits max_attempts=2 -> dead-letters and queues dedup-key cleanup!
+    r2 = sup.run_cycle(now=1050.0)
+    assert r2.timed_out_rounds == [t1.id]
+    assert store.get_task(t1.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
+    assert len(store.list_session_cleanups(repo="org/repo")) == 1
+    store.close()
+
+
+def test_auto_suspend_waits_for_bridge_receiver_queued_work_and_suspended_probes_backoff(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 3 Findings [5] and [6]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _QueuedAndCountingBridge(_HardeningFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.receiver_queued = False
+            self.status_probe_count = 0
+            self.fail_park = False
+
+        def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+            self.status_probe_count += 1
+            return super().get_session_status(bridge_session_id)
+
+        def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
+            _ = bridge_session_id
+            return self.receiver_queued
+
+        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            if self.fail_park:
+                raise BridgeAdapterError("park transiently unavailable")
+            super().park_session(bridge_session_id, dedup_key=dedup_key)
+
+    bridge = _QueuedAndCountingBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=5.0,
+        suspended_probe_interval_seconds=300.0,
+        park_retry_base_seconds=30.0,
+    )
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=100.0).task
+    sup.run_cycle(now=100.0)
+    att = store.active_attachment(t1.id)
+    assert att is not None
+
+    # Finding [5]: steer accepted (202 queued) and Bridge still reports idle with queued work!
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="s1", now=102.0)
+    sup.run_cycle(now=105.0)  # delivers steer and consumes Dispatch inbox
+    bridge.sessions[att.bridge_session_id] = "idle"
+    bridge.receiver_queued = True
+    r_wait = sup.run_cycle(now=120.0)  # well past 5s grace
+    assert r_wait.auto_suspended == []
+    assert store.get_task(t1.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+
+    # Once receiver drains its queue, auto-suspend fires cleanly!
+    bridge.receiver_queued = False
+    bridge.fail_park = True
+    r_susp = sup.run_cycle(now=125.0)
+    assert r_susp.auto_suspended == [t1.id]
+
+    # Finding [6]: failed park backs off (30s) rather than hammering Bridge every 5s!
+    probes_before = bridge.status_probe_count
+    sup.run_cycle(now=130.0)  # first failed park -> sets next retry at 160.0
+    assert bridge.status_probe_count == probes_before + 1
+    sup.run_cycle(now=140.0)  # within 30s backoff -> ZERO probe calls!
+    assert bridge.status_probe_count == probes_before + 1
+
+    # After backoff elapses and park succeeds, parked_at is set -> subsequent cycles skip probing for 300s!
+    bridge.fail_park = False
+    sup.run_cycle(now=165.0)
+    assert store.get_task(t1.id).parked_at == 165.0  # type: ignore[union-attr]
+    probes_after_park = bridge.status_probe_count
+    sup.run_cycle(now=200.0)
+    sup.run_cycle(now=300.0)
+    assert bridge.status_probe_count == probes_after_park
     store.close()
