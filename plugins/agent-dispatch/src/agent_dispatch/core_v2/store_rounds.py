@@ -313,7 +313,9 @@ class _StoreRoundsMixin:
                 from_status = task.status.value
                 store._conn.execute(
                     "UPDATE tasks SET status = 'started', claimed_at = NULL, "
-                    "round_started_at = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "round_started_at = ?, resume_started_at = NULL, parked_at = NULL, "
+                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "updated_at = ? WHERE id = ?",
@@ -375,15 +377,14 @@ class _StoreRoundsMixin:
                     and task.pending_dedup_key is not None
                     and task.pending_launch_attempted
                 )
-                if (
-                    exclusive_key is not None
-                    and exclusive_key != task.exclusive_key
-                    and in_flight_active
-                ):
-                    raise TaskStoreError(
-                        f"Cannot change exclusive_key on active or in-flight task {task.id!r}"
-                    )
-
+                has_pending_cleanup = (
+                    store._conn.execute(
+                        "SELECT 1 FROM v2_session_cleanups "
+                        "WHERE task_id = ? AND blocks_claim = 1 LIMIT 1",
+                        (task.id,),
+                    ).fetchone()
+                    is not None
+                )
                 active_att = store._conn.execute(
                     "SELECT bridge_session_id FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -394,10 +395,24 @@ class _StoreRoundsMixin:
                     if active_att is not None and active_att["bridge_session_id"]
                     else None
                 )
+                unparked_suspended = (
+                    task.status is TaskStatusV2.SUSPENDED
+                    and task.parked_at is None
+                    and att_sid is not None
+                )
+                if (
+                    exclusive_key is not None
+                    and exclusive_key != task.exclusive_key
+                    and (in_flight_active or has_pending_cleanup or unparked_suspended)
+                ):
+                    raise TaskStoreError(
+                        f"Cannot change exclusive_key on active, unparked, or teardown-pending task {task.id!r}"
+                    )
 
                 # Preserve the immutable creation_prompt while an unattached keyed
-                # launch is in flight or backing off for replay, and queue the update
-                # in task_inbox for delivery once the attachment binds.
+                # launch is in flight or backing off for replay, persisting the newer
+                # prompt separately in recovery_prompt and queueing the update in
+                # task_inbox so neither replay nor post-consumption recovery loses it.
                 preserve_creation_prompt = (
                     att_sid is None
                     and task.pending_dedup_key is not None
@@ -407,6 +422,11 @@ class _StoreRoundsMixin:
                     task.prompt
                     if preserve_creation_prompt
                     else (prompt if prompt is not None else task.prompt)
+                )
+                next_recovery_prompt = (
+                    (prompt if prompt is not None else task.recovery_prompt)
+                    if preserve_creation_prompt
+                    else (None if prompt is not None else task.recovery_prompt)
                 )
                 next_payload = dict(payload) if payload is not None else dict(task.payload)
                 next_title = title if title is not None else task.title
@@ -421,10 +441,12 @@ class _StoreRoundsMixin:
 
                 if task.status in (TaskStatusV2.PROPOSED, TaskStatusV2.QUEUED):
                     store._conn.execute(
-                        "UPDATE tasks SET prompt = ?, payload = ?, title = ?, labels = ?, "
-                        "evaluator_ref = ?, exclusive_key = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE tasks SET prompt = ?, recovery_prompt = ?, payload = ?, "
+                        "title = ?, labels = ?, evaluator_ref = ?, exclusive_key = ?, "
+                        "updated_at = ? WHERE id = ?",
                         (
                             next_prompt,
+                            next_recovery_prompt,
                             payload_json,
                             next_title,
                             labels_json,
@@ -478,11 +500,11 @@ class _StoreRoundsMixin:
                     )
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "suspended_at = NULL, suspend_reason = NULL, not_before = 0.0, "
-                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, prompt = ?, payload = ?, title = ?, "
-                        "labels = ?, evaluator_ref = ?, exclusive_key = ?, updated_at = ? "
-                        "WHERE id = ?",
+                        "suspended_at = NULL, parked_at = NULL, resume_started_at = NULL, "
+                        "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, prompt = ?, "
+                        "recovery_prompt = NULL, payload = ?, title = ?, labels = ?, "
+                        "evaluator_ref = ?, exclusive_key = ?, updated_at = ? WHERE id = ?",
                         (
                             next_prompt,
                             payload_json,
@@ -522,10 +544,12 @@ class _StoreRoundsMixin:
                         consumed_by=None,
                     )
                     store._conn.execute(
-                        "UPDATE tasks SET prompt = ?, payload = ?, title = ?, labels = ?, "
-                        "evaluator_ref = ?, exclusive_key = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE tasks SET prompt = ?, recovery_prompt = ?, payload = ?, "
+                        "title = ?, labels = ?, evaluator_ref = ?, exclusive_key = ?, "
+                        "updated_at = ? WHERE id = ?",
                         (
                             next_prompt,
+                            next_recovery_prompt,
                             payload_json,
                             next_title,
                             labels_json,
@@ -666,10 +690,10 @@ class _StoreRoundsMixin:
                 if task.status is TaskStatusV2.SUSPENDED:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "suspended_at = NULL, suspend_reason = NULL, not_before = 0.0, "
-                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, prompt = ?, payload = ?, updated_at = ? "
-                        "WHERE id = ?",
+                        "suspended_at = NULL, parked_at = NULL, resume_started_at = NULL, "
+                        "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, prompt = ?, "
+                        "recovery_prompt = NULL, payload = ?, updated_at = ? WHERE id = ?",
                         (prompt_text, payload_json, ts, task_id),
                     )
                     store._audit(
@@ -710,6 +734,24 @@ class _StoreRoundsMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
+
+    def mark_suspended_parked(
+        self,
+        task_id: str,
+        *,
+        expected_attempt: int,
+        now: float | None = None,
+    ) -> bool:
+        """Record that a suspended task's Bridge session is parked, freeing its slot and exclusive_key."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            cur = store._conn.execute(
+                "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), updated_at = ? "
+                "WHERE id = ? AND status = 'suspended' AND attempt = ? AND parked_at IS NULL",
+                (ts, ts, task_id, expected_attempt),
+            )
+            return cur.rowcount > 0
 
     def reconcile_lost_suspended_attachment(
         self,
@@ -753,6 +795,11 @@ class _StoreRoundsMixin:
                     "UPDATE task_attachments SET detached_at = ?, detach_reason = ? "
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, detach_reason, expected_attachment_id),
+                )
+                store._conn.execute(
+                    "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), updated_at = ? "
+                    "WHERE id = ? AND status = 'suspended'",
+                    (ts, ts, task_id),
                 )
                 store._conn.execute("COMMIT")
                 return True
@@ -810,7 +857,9 @@ class _StoreRoundsMixin:
                 )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                    "claimed_at = NULL, round_started_at = NULL, not_before = ?, "
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "parked_at = NULL, not_before = ?, "
+                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
@@ -853,18 +902,26 @@ class _StoreRoundsMixin:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
                 task = store._select_task(task_id)
+                is_queued_resume = (
+                    task is not None
+                    and task.status is TaskStatusV2.QUEUED
+                    and expected_owner is None
+                    and task.owner is None
+                    and task.resume_started_at is not None
+                )
                 if (
                     task is None
-                    or task.status not in HELD_STATUSES
+                    or (task.status not in HELD_STATUSES and not is_queued_resume)
                     or task.attempt != expected_attempt
                     or task.owner != expected_owner
                 ):
                     store._conn.execute("COMMIT")
                     return False
-                still_expired = task.lease_until is not None and task.lease_until <= ts
-                if task.owner != supervisor_id and not still_expired:
-                    store._conn.execute("COMMIT")
-                    return False
+                if not is_queued_resume:
+                    still_expired = task.lease_until is not None and task.lease_until <= ts
+                    if task.owner != supervisor_id and not still_expired:
+                        store._conn.execute("COMMIT")
+                        return False
                 active = store._conn.execute(
                     "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -908,7 +965,9 @@ class _StoreRoundsMixin:
                 not_before = 0.0 if exhausted else (ts + max(0.0, float(retry_after)))
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
-                    "claimed_at = NULL, round_started_at = NULL, not_before = ?, "
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "parked_at = NULL, not_before = ?, "
+                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "

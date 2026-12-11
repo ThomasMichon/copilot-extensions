@@ -34,6 +34,10 @@ class BridgeSessionNotFoundError(BridgeAdapterError):
     """Raised when ``agent-bridge`` confirms a target session ID no longer exists (404)."""
 
 
+class BridgeDeliveryTerminalError(BridgeAdapterError):
+    """Raised when a Bridge managed-message receipt reports a terminal-undelivered state."""
+
+
 class TaskStatusV2(str, Enum):
     """Task lifecycle states (string values match legacy ``agent_dispatch.Status``)."""
 
@@ -107,6 +111,9 @@ class TaskRecordV2:
     pending_delivery_key: str | None = None
     pending_delivery_prompt: str | None = None
     pending_delivery_inbox_ids: tuple[int, ...] = ()
+    parked_at: float | None = None
+    recovery_prompt: str | None = None
+    resume_started_at: float | None = None
 
 
 @dataclass(frozen=True)

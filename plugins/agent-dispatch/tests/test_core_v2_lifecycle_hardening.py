@@ -13,6 +13,7 @@ import pytest
 
 from agent_dispatch.core_v2 import (
     BridgeAdapterError,
+    BridgeDeliveryTerminalError,
     BridgeSessionRef,
     BridgeSessionStatus,
     HttpKeyedBridgeClient,
@@ -520,12 +521,12 @@ def test_pre_upgrade_started_timeout_and_claimed_pickup_timeout_survives_lease_r
         store=store,
         bridge=no_sub,
         supervisor_id="sup-c",
-        repo="org/repo",
+        repo="org/repo-claim",
         pickup_timeout_seconds=10.0,
     )
-    t_c = store.create_task(repo="org/repo", dedup_key="pr:stuck", prompt="p", now=1000.0).task
-    claimed = store.claim_next("sup-c", repo="org/repo", now=1000.0)
-    assert claimed is not None
+    t_c = store.create_task(repo="org/repo-claim", dedup_key="pr:stuck", prompt="p", now=1000.0).task
+    claimed = store.claim_next("sup-c", repo="org/repo-claim", now=1000.0)
+    assert claimed is not None and claimed.id == t_c.id
     store.attach_session(t_c.id, bridge_session_id="v2-stuck", now=1000.0)
 
     # Poll at t=1005 (renews lease -> updates updated_at=1005, must NOT reset claimed_at=1000!).
@@ -536,4 +537,276 @@ def test_pre_upgrade_started_timeout_and_claimed_pickup_timeout_survives_lease_r
     # Poll at t=1010 -> 10s elapsed since claimed_at=1000 -> pickup_timeout fires!
     r10 = sup_claim.run_cycle(now=1010.0)
     assert r10.timed_out_rounds == [t_c.id]
+    store.close()
+
+
+def test_terminal_undelivered_receipt_rejected_and_does_not_consume_inbox(tmp_path: Path) -> None:
+    """Covers Round 2 Finding [1]: removed / target_changed receipts raise BridgeDeliveryTerminalError."""
+    def opener_removed(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200, json.dumps({"capabilities": {"durable_managed_messages": 1}}).encode()
+            )
+        if req.full_url.endswith("/messages"):
+            return _FakeHttpResponse(
+                202,
+                json.dumps({
+                    "session_id": "v2-s1",
+                    "queued": True,
+                    "duplicate": True,
+                    "delivery_state": "target_changed",
+                }).encode(),
+            )
+        raise AssertionError(f"unexpected {req.full_url}")
+
+    client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_removed
+    )
+    with pytest.raises(BridgeDeliveryTerminalError, match="target_changed"):
+        client.submit_prompt("v2-s1", "hello", idempotency_key="k-term")
+
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _TerminalReceiptBridge(_HardeningFakeBridge):
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            _ = (bridge_session_id, prompt, queue, caller_id, idempotency_key)
+            return {"session_id": bridge_session_id, "queued": True, "delivery_state": "removed"}
+
+    bridge = _TerminalReceiptBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="must-not-drop", now=15.0)
+    r = sup.run_cycle(now=20.0)
+    assert r.delivered_steers == []
+    assert any(err.startswith(f"delivery_terminal:{t1.id}:") for err in r.errors)
+    # Inbox entry MUST remain unconsumed; compromised attachment was detached and requeued!
+    assert len(store.peek_unconsumed_inbox(t1.id)) == 1
+    assert store.active_attachment(t1.id) is None
+    store.close()
+
+
+def test_yield_cleanup_failed_park_and_cleanup_exclusive_key_guard(tmp_path: Path) -> None:
+    """Covers Round 2 Findings [2], [3], and [4]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _FlakyParkBridge(_HardeningFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_park = False
+
+        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            if self.fail_park:
+                raise BridgeAdapterError("park failed")
+            super().park_session(bridge_session_id, dedup_key=dedup_key)
+
+    bridge = _FlakyParkBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        max_concurrent=1,
+        review_timeout_seconds=50.0,
+    )
+    t1 = store.create_task(
+        repo="org/repo", dedup_key="pr:1", prompt="p1", exclusive_key="ex:A", now=10.0
+    ).task
+    t2 = store.create_task(
+        repo="org/repo", dedup_key="pr:2", prompt="p2", exclusive_key="ex:A", now=11.0
+    ).task
+    sup.run_cycle(now=10.0)
+
+    # Finding [3]: suspend + failed park_session retains slot & exclusive_key!
+    store.suspend_task(t1.id, "sup-1", now=20.0)
+    bridge.fail_park = True
+    r_park_fail = sup.run_cycle(now=25.0)
+    assert any(err.startswith(f"park:{t1.id}:") for err in r_park_fail.errors)
+    assert r_park_fail.dispatched == []
+    assert store.get_task(t2.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 1
+
+    # Once park succeeds, slot & exclusive_key release and t2 dispatches!
+    bridge.fail_park = False
+    r_park_ok = sup.run_cycle(now=30.0)
+    assert r_park_ok.parked_sessions == [t1.id]
+    assert r_park_ok.dispatched == [t2.id]
+
+    # Finding [2] & [4]: yield_task detaches running t2 with blocking cleanup; failed stop
+    # holds slot, blocks exclusive_key change, and blocks new claims until stop succeeds!
+    bridge.fail_stop = True
+    store.yield_task(t2.id, "sup-1", preserve_pending=False, now=35.0)
+    with pytest.raises(TaskStoreError, match="Cannot change exclusive_key"):
+        store.update_or_wake_task(repo="org/repo", dedup_key="pr:2", exclusive_key="ex:B", now=36.0)
+    t3 = store.create_task(
+        repo="org/repo", dedup_key="pr:3", prompt="p3", exclusive_key="ex:A", now=37.0
+    ).task
+    r_blocked = sup.run_cycle(now=40.0)
+    assert r_blocked.dispatched == []
+    assert store.get_task(t3.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+
+    # Once stop succeeds, cleanup drains and t2/t3 can proceed.
+    bridge.fail_stop = False
+    r_unblocked = sup.run_cycle(now=45.0)
+    assert r_unblocked.dispatched == [t2.id]
+    store.close()
+
+
+def test_recovery_prompt_preserved_after_steer_consumption_and_session_loss(tmp_path: Path) -> None:
+    """Covers Round 2 Finding [5]: replacement after losing bound session uses updated recovery_prompt."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="head-1-prompt", now=10.0).task
+    bridge.drop_next_ensure_response = True
+    sup.run_cycle(now=10.0)
+
+    # Update arrives while initial launch is backing off -> frozen prompt stays head-1-prompt,
+    # recovery_prompt captures head-2-prompt!
+    store.update_or_wake_task(
+        repo="org/repo",
+        dedup_key="pr:1",
+        prompt="head-2-prompt",
+        steer_body="head-2-steer",
+        now=15.0,
+    )
+    assert store.get_task(t1.id).prompt == "head-1-prompt"  # type: ignore[union-attr]
+    assert store.get_task(t1.id).recovery_prompt == "head-2-prompt"  # type: ignore[union-attr]
+
+    # Replay succeeds using head-1-prompt and promotes recovery_prompt -> prompt!
+    sup.run_cycle(now=200.0)
+    assert store.get_task(t1.id).prompt == "head-2-prompt"  # type: ignore[union-attr]
+    # Steer is delivered and consumed (inbox now empty).
+    sup.run_cycle(now=205.0)
+    assert store.peek_unconsumed_inbox(t1.id) == []
+
+    # Now lose that session -> replacement MUST launch with head-2-prompt (NOT obsolete head-1-prompt)!
+    att = store.active_attachment(t1.id)
+    assert att is not None
+    bridge.sessions.pop(att.bridge_session_id, None)
+    sup.run_cycle(now=210.0)
+    new_att = store.active_attachment(t1.id)
+    assert new_att is not None
+    assert new_att.bridge_session_id != att.bridge_session_id
+    latest_dk = f"dispatch:{t1.id}:attempt:{store.get_task(t1.id).attempt}"  # type: ignore[union-attr]
+    assert bridge.creation_prompts[latest_dk] == "head-2-prompt"
+    store.close()
+
+
+def test_delivery_capability_checked_before_resume_and_kwargs_adapter_supported(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 2 Findings [6] and [8]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _NoIdemKeyBridge(_HardeningFakeBridge):
+        def submit_prompt(  # type: ignore[override]
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+        ) -> dict[str, Any]:
+            return {"session_id": bridge_session_id}
+
+    bridge = _NoIdemKeyBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    store.suspend_task(t1.id, "sup-1", now=20.0)
+    sup.run_cycle(now=25.0)
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="r2", now=30.0)
+
+    r_refuse = sup.run_cycle(now=35.0)
+    assert any("does not accept idempotency_key" in e for e in r_refuse.errors)
+    assert bridge.resume_calls == []  # MUST NOT resume parked child!
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 0
+
+    # Also test a Bridge whose require_managed_messages_support fails closed before resume.
+    class _UnsupportedPeerBridge(_HardeningFakeBridge):
+        def require_managed_messages_support(self) -> None:
+            raise BridgeAdapterError("daemon lacks durable_managed_messages")
+
+    peer_bridge = _UnsupportedPeerBridge()
+    peer_bridge.sessions["v2-h-1"] = "stopped"
+    sup_peer = SupervisorV2(store=store, bridge=peer_bridge, supervisor_id="sup-1", repo="org/repo")
+    r_peer = sup_peer.run_cycle(now=200.0)
+    assert any("durable_managed_messages" in e for e in r_peer.errors)
+    assert peer_bridge.resume_calls == []
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 0
+
+    # Forwarding **kwargs adapter MUST receive idempotency_key and succeed!
+    received_keys: list[str | None] = []
+
+    class _KwargsBridge(_HardeningFakeBridge):
+        def submit_prompt(
+            self, bridge_session_id: str, prompt: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            received_keys.append(kwargs.get("idempotency_key"))
+            return super().submit_prompt(bridge_session_id, prompt, **kwargs)
+
+    kw_bridge = _KwargsBridge()
+    kw_bridge.sessions["v2-h-1"] = "stopped"
+    sup_kw = SupervisorV2(store=store, bridge=kw_bridge, supervisor_id="sup-1", repo="org/repo")
+    r_kw = sup_kw.run_cycle(now=500.0)
+    assert r_kw.resumed_tasks == [t1.id]
+    assert len(received_keys) == 1 and received_keys[0] is not None
+    store.close()
+
+
+def test_durable_resume_deadline_enforced_across_queued_retries(tmp_path: Path) -> None:
+    """Covers Round 2 Finding [7]: persistent resume failure hits deadline/max_attempts and frees slot."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _AlwaysFailSubmitBridge(_HardeningFakeBridge):
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            _ = (bridge_session_id, prompt, queue, caller_id, idempotency_key)
+            raise BridgeAdapterError("persistent delivery outage")
+
+    bridge = _AlwaysFailSubmitBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        pickup_timeout_seconds=100.0,
+        max_attempts=3,
+    )
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=1000.0).task
+    sup.run_cycle(now=1000.0)
+    store.suspend_task(t1.id, "sup-1", now=1010.0)
+    sup.run_cycle(now=1015.0)
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="r2", now=1020.0)
+
+    # First resume attempt at t=1025 fails -> backs off with resume_started_at=1025.0 preserved.
+    sup.run_cycle(now=1025.0)
+    task_mid = store.get_task(t1.id)
+    assert task_mid is not None
+    assert task_mid.status is TaskStatusV2.QUEUED
+    assert task_mid.resume_started_at == 1025.0
+
+    # At t=1130 (> 100s after resume_started_at=1025.0), even while STILL queued in backoff,
+    # Step 2 enforces the durable deadline, detaches the broken attachment, and queues teardown!
+    r_deadline = sup.run_cycle(now=1130.0)
+    assert r_deadline.timed_out_rounds == [t1.id]
+    assert store.active_attachment(t1.id) is None
+    assert store.get_task(t1.id).resume_started_at is None  # type: ignore[union-attr]
     store.close()

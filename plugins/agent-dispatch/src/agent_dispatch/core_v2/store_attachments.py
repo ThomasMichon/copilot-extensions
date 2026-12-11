@@ -117,7 +117,12 @@ class _StoreAttachmentsMixin:
                 "AND (? IS NULL OR target IS NULL OR target = ?) "
                 "AND ("
                 "  (status IN ('claimed', 'started') AND owner = ?) "
-                "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1)"
+                "  OR (status = 'queued' AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1) "
+                "  OR (status = 'suspended' AND parked_at IS NULL "
+                "      AND EXISTS ("
+                "        SELECT 1 FROM task_attachments a "
+                "        WHERE a.task_id = tasks.id AND a.detached_at IS NULL"
+                "      ))"
                 ")"
                 f"{label_sql}",
                 (repo, repo, target, target, owner, *label_params),
@@ -134,7 +139,12 @@ class _StoreAttachmentsMixin:
                 "  t.id IS NULL OR NOT ("
                 "    (t.status IN ('claimed', 'started') AND t.owner = ?) "
                 "    OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
-                "        AND t.pending_launch_attempted = 1)"
+                "        AND t.pending_launch_attempted = 1) "
+                "    OR (t.status = 'suspended' AND t.parked_at IS NULL "
+                "        AND EXISTS ("
+                "          SELECT 1 FROM task_attachments a "
+                "          WHERE a.task_id = t.id AND a.detached_at IS NULL"
+                "        ))"
                 "  )"
                 ")"
                 f"{cleanup_label_sql}",
@@ -182,11 +192,12 @@ class _StoreAttachmentsMixin:
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "claimed_at = NULL, not_before = ?, pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
-                        "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
-                        "pending_delivery_inbox_ids = NULL, execution_key = NULL, updated_at = ? "
-                        "WHERE id = ?",
+                        "claimed_at = NULL, not_before = ?, "
+                        "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                        "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                        "execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
                 store._audit(
@@ -429,9 +440,10 @@ class _StoreAttachmentsMixin:
                 if task.status is TaskStatusV2.CLAIMED:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'started', claimed_at = NULL, "
-                        "round_started_at = ?, pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
-                        "updated_at = ? WHERE id = ?",
+                        "round_started_at = ?, resume_started_at = NULL, parked_at = NULL, "
+                        "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
+                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
                         (ts, ts, task_id),
                     )
                     store._audit(
@@ -444,8 +456,10 @@ class _StoreAttachmentsMixin:
                     )
                 else:
                     store._conn.execute(
-                        "UPDATE tasks SET pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                        "UPDATE tasks SET prompt = COALESCE(recovery_prompt, prompt), "
+                        "recovery_prompt = NULL, pending_dedup_key = NULL, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "updated_at = ? WHERE id = ?",
                         (ts, task_id),
                     )
                 updated = store._select_task(task_id)
@@ -782,7 +796,9 @@ class _StoreAttachmentsMixin:
                 )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                    "claimed_at = NULL, round_started_at = NULL, not_before = 0.0, "
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "parked_at = NULL, not_before = 0.0, "
+                    "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                     "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                     "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                     "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "

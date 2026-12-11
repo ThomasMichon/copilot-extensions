@@ -87,8 +87,9 @@ class _MultiRoundFakeBridge:
         *,
         queue: bool = True,
         caller_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        _ = caller_id
+        _ = (caller_id, idempotency_key)
         self.prompt_calls.append((bridge_session_id, prompt, queue))
         if bridge_session_id not in self.sessions:
             raise BridgeSessionNotFoundError(f"missing {bridge_session_id}")

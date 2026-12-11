@@ -123,7 +123,9 @@ class _StoreLifecycleMixin:
                                 )
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "claimed_at = NULL, round_started_at = NULL, not_before = ?, "
+                        "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                        "parked_at = NULL, not_before = ?, "
+                        "prompt = COALESCE(recovery_prompt, prompt), recovery_prompt = NULL, "
                         "pending_dedup_key = NULL, pending_worktree_id = NULL, "
                         "pending_launch_attempted = 0, pending_delivery_key = NULL, "
                         "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
@@ -221,11 +223,12 @@ class _StoreLifecycleMixin:
                     )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'suspended', owner = NULL, lease_until = NULL, "
-                    "claimed_at = NULL, round_started_at = NULL, suspended_at = ?, "
-                    "suspend_reason = ?, not_before = 0.0, pending_dedup_key = NULL, "
-                    "pending_worktree_id = NULL, pending_launch_attempted = 0, "
-                    "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
-                    "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "suspended_at = ?, parked_at = NULL, suspend_reason = ?, not_before = 0.0, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                    "updated_at = ? WHERE id = ?",
                     (ts, reason, ts, task_id),
                 )
                 store._audit(
@@ -458,8 +461,9 @@ class _StoreLifecycleMixin:
                 next_pending_wt = task.pending_worktree_id if awaiting_verification else None
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
-                    "claimed_at = NULL, round_started_at = NULL, suspended_at = NULL, "
-                    "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
+                    "claimed_at = NULL, round_started_at = NULL, resume_started_at = NULL, "
+                    "suspended_at = NULL, parked_at = NULL, suspend_reason = NULL, "
+                    "recovery_prompt = NULL, not_before = 0.0, pending_dedup_key = NULL, "
                     "pending_worktree_id = ?, pending_launch_attempted = 0, "
                     "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
                     "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",

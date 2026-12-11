@@ -27,6 +27,7 @@ from agent_dispatch import install_paths, peer_launch
 
 from .models import (
     BridgeAdapterError as BridgeAdapterError,
+    BridgeDeliveryTerminalError as BridgeDeliveryTerminalError,
     BridgeSessionNotFoundError as BridgeSessionNotFoundError,
 )
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
@@ -594,6 +595,10 @@ class HttpKeyedBridgeClient:
                 "refusing non-idempotent prompt delivery"
             )
 
+    def require_managed_messages_support(self) -> None:
+        """Fail closed before resuming or marking delivery if Bridge lacks ``durable_managed_messages``."""
+        self._require_managed_messages_capability()
+
     def submit_prompt(
         self,
         bridge_session_id: str,
@@ -608,6 +613,8 @@ class HttpKeyedBridgeClient:
         When ``idempotency_key`` is supplied, requires ``durable_managed_messages``
         and submits to ``POST /api/v1/sessions/{id}/messages`` so lost responses
         retry without duplicating execution or triggering successor handoff.
+        Terminal-undelivered receipts (``removed`` / ``target_changed``) raise
+        :class:`BridgeDeliveryTerminalError`.
         """
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         if idempotency_key is not None:
@@ -632,6 +639,12 @@ class HttpKeyedBridgeClient:
             if not isinstance(body, dict):
                 raise BridgeAdapterError(
                     f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/messages returned invalid payload"
+                )
+            delivery_state = str(body.get("delivery_state") or "").lower()
+            if delivery_state in {"removed", "target_changed"}:
+                raise BridgeDeliveryTerminalError(
+                    f"agent-bridge message {idempotency_key!r} on {bridge_session_id!r} "
+                    f"ended in terminal-undelivered state {delivery_state!r}"
                 )
             return body
 

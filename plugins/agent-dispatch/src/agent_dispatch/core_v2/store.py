@@ -80,7 +80,7 @@ _TASK_SELECT_COLS = (
     "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key, "
     "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, "
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
-    "pending_delivery_inbox_ids"
+    "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at"
 )
 
 
@@ -203,6 +203,15 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                 else None
             ),
             pending_delivery_inbox_ids=parse_json_int_tuple(row["pending_delivery_inbox_ids"]),
+            parked_at=(
+                float(row["parked_at"]) if row["parked_at"] is not None else None
+            ),
+            recovery_prompt=(
+                str(row["recovery_prompt"]) if row["recovery_prompt"] is not None else None
+            ),
+            resume_started_at=(
+                float(row["resume_started_at"]) if row["resume_started_at"] is not None else None
+            ),
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
@@ -436,6 +445,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         labels: Sequence[str] | None = None,
         lease_seconds: float = 900.0,
         pending_only: bool = False,
+        exclude_pending_cleanups: bool = False,
         now: float | None = None,
     ) -> TaskRecordV2 | None:
         """Atomically claim the oldest eligible queued task (honoring ``not_before``, labels, exclusive_key)."""
@@ -444,6 +454,14 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         pending_clause = (
             "AND pending_dedup_key IS NOT NULL AND pending_launch_attempted = 1 "
             if pending_only
+            else ""
+        )
+        cleanup_clause = (
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM v2_session_cleanups sc "
+            "  WHERE sc.task_id = tasks.id AND sc.blocks_claim = 1"
+            ") "
+            if exclude_pending_cleanups
             else ""
         )
         label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
@@ -456,10 +474,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "AND (not_before IS NULL OR not_before <= ?) "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
-                    "AND NOT EXISTS ("
-                    "  SELECT 1 FROM v2_session_cleanups sc "
-                    "  WHERE sc.task_id = tasks.id AND sc.blocks_claim = 1"
-                    ") "
+                    f"{cleanup_clause}"
                     "AND (exclusive_key IS NULL OR NOT EXISTS ("
                     "  SELECT 1 FROM tasks other "
                     "  WHERE other.id != tasks.id "
@@ -468,6 +483,11 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "      other.status IN ('claimed', 'started') "
                     "      OR (other.status = 'queued' AND other.pending_dedup_key IS NOT NULL "
                     "          AND other.pending_launch_attempted = 1) "
+                    "      OR (other.status = 'suspended' AND other.parked_at IS NULL "
+                    "          AND EXISTS ("
+                    "            SELECT 1 FROM task_attachments a "
+                    "            WHERE a.task_id = other.id AND a.detached_at IS NULL"
+                    "          )) "
                     "      OR EXISTS ("
                     "        SELECT 1 FROM v2_session_cleanups sc "
                     "        WHERE sc.task_id = other.id AND sc.blocks_claim = 1"
@@ -490,11 +510,30 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     if isinstance(existing_key, str) and existing_key
                     else f"dispatch:{task_id}:attempt:{next_attempt}"
                 )
+                has_att = self._conn.execute(
+                    "SELECT 1 FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                    (task_id,),
+                ).fetchone() is not None
                 self._conn.execute(
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
-                    "claimed_at = ?, attempt = ?, pending_dedup_key = ?, execution_key = ?, "
+                    "claimed_at = ?, "
+                    "resume_started_at = CASE WHEN ? THEN COALESCE(resume_started_at, ?) ELSE resume_started_at END, "
+                    "attempt = ?, pending_dedup_key = ?, execution_key = ?, "
                     "target = COALESCE(target, ?), not_before = 0.0, updated_at = ? WHERE id = ?",
-                    (worker, lease_until, ts, next_attempt, dedup_key, dedup_key, target, ts, task_id),
+                    (
+                        worker,
+                        lease_until,
+                        ts,
+                        1 if has_att else 0,
+                        ts,
+                        next_attempt,
+                        dedup_key,
+                        dedup_key,
+                        target,
+                        ts,
+                        task_id,
+                    ),
                 )
                 self._audit(
                     task_id,

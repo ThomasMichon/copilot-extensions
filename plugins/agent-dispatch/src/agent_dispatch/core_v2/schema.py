@@ -42,6 +42,9 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pending_delivery_key", "TEXT"),
     ("pending_delivery_prompt", "TEXT"),
     ("pending_delivery_inbox_ids", "TEXT"),
+    ("parked_at", "REAL"),
+    ("recovery_prompt", "TEXT"),
+    ("resume_started_at", "REAL"),
 )
 
 
@@ -105,7 +108,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 claimed_at REAL,
                 pending_delivery_key TEXT,
                 pending_delivery_prompt TEXT,
-                pending_delivery_inbox_ids TEXT
+                pending_delivery_inbox_ids TEXT,
+                parked_at REAL,
+                recovery_prompt TEXT,
+                resume_started_at REAL
             )
             """
         )
@@ -250,7 +256,7 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 repo TEXT,
                 target TEXT,
                 created_at REAL NOT NULL,
-                blocks_claim INTEGER NOT NULL DEFAULT 0
+                blocks_claim INTEGER NOT NULL DEFAULT 1
             )
             """
         )
@@ -259,7 +265,10 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
         }
         _add_column_if_missing(conn, "v2_session_cleanups", "bridge_session_id", "TEXT", sc_cols)
         _add_column_if_missing(
-            conn, "v2_session_cleanups", "blocks_claim", "INTEGER NOT NULL DEFAULT 0", sc_cols
+            conn, "v2_session_cleanups", "blocks_claim", "INTEGER NOT NULL DEFAULT 1", sc_cols
+        )
+        conn.execute(
+            "UPDATE v2_session_cleanups SET blocks_claim = 1 WHERE blocks_claim = 0"
         )
         conn.execute(
             """

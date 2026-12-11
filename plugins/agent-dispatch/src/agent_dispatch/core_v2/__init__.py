@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .bridge_adapter import (
     BridgeAdapterError,
+    BridgeDeliveryTerminalError,
     BridgeSessionNotFoundError,
     HttpKeyedBridgeClient,
     build_authorization_header,
@@ -58,6 +59,7 @@ __all__ = [
     "TERMINAL_STATUSES",
     "AttachmentV2",
     "BridgeAdapterError",
+    "BridgeDeliveryTerminalError",
     "BridgeSessionNotFoundError",
     "BridgeSessionRef",
     "BridgeSessionStatus",
