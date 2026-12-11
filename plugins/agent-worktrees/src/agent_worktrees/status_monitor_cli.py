@@ -601,7 +601,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 return cast(dict[str, Any], handover.accept(status_monitor_cutover.routing_dir(), os.getpid(), payload))
         if action == receipt_control.ACTION:
             return cast(dict[str, Any], receipts.handle(payload))
-        if action in {"agenda-read", "agenda-publish"}:
+        if action in {"agenda-read", "agenda-publish", "fleet-mirror-read", "fleet-mirror-apply"}:
             return worktrees_runtime.agenda_handle(action, payload)
         if action in {OBSERVATION_READ_ACTION, OBSERVATION_HISTORY_ACTION}:
             if not handover.read_admitted():

@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from .status_monitor_cutover import ControlServer, _ControlServer
 
+from . import fleet_mirror as fleet_mirror_mod
+from . import fleet_mirror_transport as fleet_mirror_tx
 from . import owner_observation_transport as observations
 from . import owner_observation_contract as observation_contract
 from . import status_monitor_recovery_contract as guarded_recovery
@@ -64,6 +66,17 @@ def handle_control_request(
                     else observations.encode_result(result)
                 )
                 return
+        if action in fleet_mirror_tx.ACTIONS:
+            try:
+                request = fleet_mirror_tx.decode_request(raw, action)
+            except fleet_mirror_mod.FleetMirrorError as exc:
+                err = fleet_mirror_tx.error_envelope(exc.code, str(exc))
+                handler.wfile.write(
+                    fleet_mirror_tx.encode_frame({"type": "error", **err})
+                    if action == fleet_mirror_tx.FEED_ACTION
+                    else fleet_mirror_tx.encode_result(err)
+                )
+                return
         if action in {"agenda-read", "agenda-publish", "agenda-feed"}:
             from . import agenda_contract
 
@@ -102,11 +115,11 @@ def handle_control_request(
             payload = {}
         owner = cast("ControlServer", server.owner)
         if action in {"worktrees-read", "repos-map-read", "picker-bootstrap", "configuration-owner-read",
-                      "agenda-read", "agenda-publish"} | observations.POINT_ACTIONS:
+                      "agenda-read", "agenda-publish"} | observations.POINT_ACTIONS | fleet_mirror_tx.POINT_ACTIONS:
             current_read = "worktrees-read" if action == "picker-bootstrap" else action
             owner._on_current_read_started(current_read)
         if owner.stream_handle is not None and action in {
-            "worktrees-feed", "agenda-feed", observations.FEED_ACTION,
+            "worktrees-feed", "agenda-feed", observations.FEED_ACTION, fleet_mirror_tx.FEED_ACTION,
         }:
             def disconnected() -> bool:
                 readable, _, _ = select.select([handler.request], [], [], 0)
