@@ -74,7 +74,11 @@ not a mandatory response to native token pressure.
 reports this session's `events.jsonl` size without automatic nudges or handoff
 instructions. Do not stop work, force a handoff or start a new session solely
 because the log is large. Token/context-pressure continuity remains separate.
-Never delete, truncate or edit `events.jsonl` yourself.
+Never delete, truncate or edit `events.jsonl` yourself. For an inactive
+oversized session (`>= 100 MiB`) causing slow startup or resume, use
+`agent-logger`'s offline `session-sync chunk-events` (with default verified
+pre-chunk ZIP backups; see `agent-logger:session-sync-setup`), which improves
+startup/resume latency and memory without reducing total disk usage today.
 
 ### Native checkpoint flow
 

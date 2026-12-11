@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 from .reconciler import ConnectedHost
+
+
+@dataclass
+class SessionSubscriberState:
+    """Shared live subscriber count and last-disconnect activity for one ``core_v2`` session."""
+
+    subscriber_count: int = 0
+    last_activity_at: float = 0.0
+
+    def touch(self, now: float | None = None) -> float:
+        ts = time.time() if now is None else float(now)
+        if ts > self.last_activity_at:
+            self.last_activity_at = ts
+        return self.last_activity_at
 
 
 async def close_driver_or_connected(driver: Any, connected: ConnectedHost) -> None:

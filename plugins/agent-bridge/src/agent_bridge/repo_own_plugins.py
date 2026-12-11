@@ -28,11 +28,19 @@ into the dispatch path.
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 from plugin_resolve import (
+    PROMOTED_MARKETPLACE_NAME,
     MarketplaceSourceKind,
+    PromotedMarketplaceOverride,
+    PromotedOverrideError,
+    configured_promoted_footprint_root,
     has_plugin_manifest,
     load_marketplace,
     local_marketplace_path,
@@ -40,6 +48,7 @@ from plugin_resolve import (
     marketplace_source_kind,
     plugin_dir,
     read_repo_settings,
+    resolve_promoted_marketplace_override,
     resolve_repo_plugins,
     split_source,
 )
@@ -47,6 +56,127 @@ from plugin_resolve import (
 log = logging.getLogger("agent-bridge")
 
 _INSTALLED = Path("~/.copilot/installed-plugins").expanduser()
+
+
+@dataclass(frozen=True)
+class _PromotedOverrideState:
+    configured: bool
+    override: PromotedMarketplaceOverride | None
+    configured_root: Path | None
+    verified_plugins: dict[str, Path]
+
+
+_BATCH_PROMOTED_OVERRIDE: ContextVar[_PromotedOverrideState | None] = ContextVar(
+    "_BATCH_PROMOTED_OVERRIDE", default=None,
+)
+
+
+def _plugin_manifest_name(plugin_root: Path) -> str | None:
+    """Return the declared ``name`` from a plugin's manifest, or ``None`` if invalid."""
+    for rel in (
+        Path("plugin.json"),
+        Path(".github") / "plugin" / "plugin.json",
+        Path(".claude-plugin") / "plugin.json",
+    ):
+        manifest = plugin_root / rel
+        if not manifest.is_file():
+            continue
+        try:
+            parsed = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        declared = parsed.get("name")
+        return declared.strip() if isinstance(declared, str) and declared.strip() else None
+    return None
+
+
+def _verified_promoted_plugins(override: PromotedMarketplaceOverride) -> dict[str, Path] | None:
+    """Validate marketplace and per-plugin manifest identities once per snapshot."""
+    mp = load_marketplace(override.marketplace_dir)
+    if mp is None or mp.name != PROMOTED_MARKETPLACE_NAME:
+        log.warning(
+            "Promoted marketplace at %s does not declare marketplace name %r -- refusing",
+            override.marketplace_dir, PROMOTED_MARKETPLACE_NAME,
+        )
+        return None
+    verified: dict[str, Path] = {}
+    for name, candidate in override.plugins.items():
+        if not has_plugin_manifest(candidate):
+            continue
+        declared = _plugin_manifest_name(candidate)
+        if declared != name:
+            log.warning(
+                "Refusing promoted plugin %r at %s: plugin.json declares name %r",
+                name, candidate, declared,
+            )
+            continue
+        verified[name] = candidate
+    return verified
+
+
+def _promoted_override(env: Mapping[str, str] | None = None) -> _PromotedOverrideState:
+    """Resolve the machine-local promoted-footprint override snapshot.
+
+    When an override is configured but invalid/unreadable, logs a warning and
+    returns ``configured=True, override=None`` along with the best-effort
+    ``configured_root`` so callers fail closed for ``copilot-extensions`` (both
+    blocking ``installed-plugins`` fallback and rejecting stale generation paths
+    inside the configured footprint) without disturbing unrelated marketplaces.
+    """
+    try:
+        override = (
+            resolve_promoted_marketplace_override()
+            if env is None
+            else resolve_promoted_marketplace_override(env=env)
+        )
+    except (PromotedOverrideError, OSError) as exc:
+        log.warning(
+            "Configured promoted-footprint marketplace override is invalid -- "
+            "refusing fallback to installed-plugins for %s: %s",
+            PROMOTED_MARKETPLACE_NAME, exc,
+        )
+        return _PromotedOverrideState(
+            configured=True,
+            override=None,
+            configured_root=configured_promoted_footprint_root(env=env),
+            verified_plugins={},
+        )
+    if override is None:
+        return _PromotedOverrideState(
+            configured=False, override=None, configured_root=None, verified_plugins={},
+        )
+    verified = _verified_promoted_plugins(override)
+    if verified is None:
+        return _PromotedOverrideState(
+            configured=True,
+            override=None,
+            configured_root=override.footprint_root,
+            verified_plugins={},
+        )
+    return _PromotedOverrideState(
+        configured=True,
+        override=override,
+        configured_root=override.footprint_root,
+        verified_plugins=verified,
+    )
+
+
+def _is_within_footprint(candidate: Path, footprint_root: Path) -> bool:
+    try:
+        return candidate.resolve().is_relative_to(footprint_root.resolve())
+    except OSError:
+        return False
+
+
+def _resolve_promoted_plugin(
+    name: str,
+    promoted: _PromotedOverrideState,
+) -> Path | None:
+    if promoted.override is None:
+        return None
+    return promoted.verified_plugins.get(name)
 
 
 def _installed_dir(name: str, marketplace: str) -> Path | None:
@@ -93,18 +223,65 @@ def repo_plugin_dir_args(anchor: str | Path | None) -> list[str]:
         anchor = Path(anchor)
         settings = read_repo_settings(anchor)
         res = resolve_repo_plugins(anchor)
+        uses_promoted_mp = any(
+            split_source(source)[1] == PROMOTED_MARKETPLACE_NAME
+            for source in (*res.resolved, *res.unresolved)
+        )
+        promoted = (
+            _promoted_override()
+            if uses_promoted_mp
+            else _PromotedOverrideState(
+                configured=False, override=None, configured_root=None, verified_plugins={},
+            )
+        )
 
         args: list[str] = []
         staged_local: list[str] = []
         staged_installed: list[str] = []
-        for source, plugin_dir in res.resolved.items():
-            args.extend(["--plugin-dir", str(plugin_dir)])
+        unavailable: list[str] = []
+        for source, resolved_dir in res.resolved.items():
+            name, marketplace = split_source(source)
+            if (
+                marketplace == PROMOTED_MARKETPLACE_NAME
+                and promoted.configured_root is not None
+                and _is_within_footprint(resolved_dir, promoted.configured_root)
+            ):
+                # Refresh stale generation paths stamped inside the same footprint
+                # to the live active generation (and fail closed if active validation
+                # failed), while leaving manual operator checkouts outside
+                # configured_root untouched.
+                live_dir = _resolve_promoted_plugin(name, promoted)
+                if live_dir is None:
+                    unavailable.append(source)
+                    continue
+                args.extend(["--plugin-dir", str(live_dir)])
+                staged_local.append(source)
+                continue
+            args.extend(["--plugin-dir", str(resolved_dir)])
             staged_local.append(source)
 
-        unavailable: list[str] = []
         installed_fallbacks: list[str] = []
+        declared_promoted_local = local_marketplace_path(
+            PROMOTED_MARKETPLACE_NAME, settings, repo_dir=anchor,
+        )
+        external_local_checkout = (
+            declared_promoted_local is not None
+            and promoted.configured_root is not None
+            and not _is_within_footprint(declared_promoted_local, promoted.configured_root)
+        )
         for source in res.unresolved:
             name, marketplace = split_source(source)
+            if marketplace == PROMOTED_MARKETPLACE_NAME and promoted.configured:
+                if external_local_checkout:
+                    unavailable.append(source)
+                    continue
+                promoted_dir = _resolve_promoted_plugin(name, promoted)
+                if promoted_dir is None:
+                    unavailable.append(source)
+                    continue
+                args.extend(["--plugin-dir", str(promoted_dir)])
+                staged_local.append(source)
+                continue
             installed_dir = _installed_dir(name, marketplace)
             if installed_dir is None:
                 unavailable.append(source)
@@ -162,6 +339,10 @@ def _resolve_ref_dir(source: str, repo_roots: list[Path]) -> Path | None:
     name, marketplace = split_source(source)
     if not name or not marketplace:
         return None
+    promoted: _PromotedOverrideState | None = None
+    if marketplace == PROMOTED_MARKETPLACE_NAME:
+        cached = _BATCH_PROMOTED_OVERRIDE.get()
+        promoted = cached if cached is not None else _promoted_override()
     for root in repo_roots:
         try:
             settings = read_repo_settings(root)
@@ -173,7 +354,9 @@ def _resolve_ref_dir(source: str, repo_roots: list[Path]) -> Path | None:
             # This anchor claims the marketplace name with a non-local
             # (remote) source -- there's nothing local to read here, but a
             # later anchor's own declaration of the same name must still
-            # not be consulted. Fall back to the installed payload only.
+            # not be consulted.
+            if promoted is not None and promoted.configured:
+                return _resolve_promoted_plugin(name, promoted)
             return _installed_dir(name, marketplace)
         # This anchor claims the marketplace name -- resolve exactly here,
         # success or failure, and never consult another anchor or the
@@ -182,6 +365,12 @@ def _resolve_ref_dir(source: str, repo_roots: list[Path]) -> Path | None:
         if mp_root is None:
             return None
         mp_root = mp_root.resolve()
+        if (
+            promoted is not None
+            and promoted.configured_root is not None
+            and _is_within_footprint(mp_root, promoted.configured_root)
+        ):
+            return _resolve_promoted_plugin(name, promoted)
         mp = load_marketplace(mp_root)
         # Validate the declared manifest identity, which defaults to the
         # registration key unless this local source explicitly maps it.
@@ -203,6 +392,8 @@ def _resolve_ref_dir(source: str, repo_roots: list[Path]) -> Path | None:
             )
             return None
         return payload if has_plugin_manifest(payload) else None
+    if promoted is not None and promoted.configured:
+        return _resolve_promoted_plugin(name, promoted)
     return _installed_dir(name, marketplace)
 
 
@@ -232,24 +423,33 @@ def related_plugin_dir_args(
         refs = related_plugins_for_repo(repo, anchors=roots)
         if not refs:
             return []
+        batch_promoted = (
+            _promoted_override()
+            if any(split_source(ref.source)[1] == PROMOTED_MARKETPLACE_NAME for ref in refs)
+            else None
+        )
+        token = _BATCH_PROMOTED_OVERRIDE.set(batch_promoted)
         args: list[str] = []
         resolved: list[str] = []
         unresolved: list[str] = []
-        for ref in refs:
-            try:
-                payload = _resolve_ref_dir(ref.source, roots)
-            except Exception as exc:  # pragma: no cover - defensive
-                log.debug(
-                    "related-repo plugin resolution raised for %s: %s",
-                    ref.source, exc,
-                )
-                unresolved.append(ref.source)
-                continue
-            if payload is None:
-                unresolved.append(ref.source)
-                continue
-            args.extend(["--plugin-dir", str(payload)])
-            resolved.append(ref.source)
+        try:
+            for ref in refs:
+                try:
+                    payload = _resolve_ref_dir(ref.source, roots)
+                except Exception as exc:  # pragma: no cover - defensive
+                    log.debug(
+                        "related-repo plugin resolution raised for %s: %s",
+                        ref.source, exc,
+                    )
+                    unresolved.append(ref.source)
+                    continue
+                if payload is None:
+                    unresolved.append(ref.source)
+                    continue
+                args.extend(["--plugin-dir", str(payload)])
+                resolved.append(ref.source)
+        finally:
+            _BATCH_PROMOTED_OVERRIDE.reset(token)
         if resolved:
             log.info(
                 "Resolved %d related-repo plugin(s) for local-loopback repo=%s "

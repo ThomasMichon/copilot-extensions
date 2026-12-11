@@ -64,7 +64,7 @@ async def stop_exact_managed(
         raise HTTPException(409, detail={"code": str(exc)}) from exc
     except RuntimeError as exc:
         raise HTTPException(502, detail={"code": "native_stop_unconfirmed"}) from exc
-    session = manager._sessions.get(session_id)
+    session = manager.get_session(session_id)
     row = manager.db.get_session(session_id)
     if (
         session is None or session.acp_session_id != body.native_session_id

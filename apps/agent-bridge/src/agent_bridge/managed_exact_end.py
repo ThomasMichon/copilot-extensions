@@ -83,6 +83,13 @@ async def end_exact(
     from .runtime_custody import RuntimeCustodyError
     from .session_manager import SessionBusyError
 
+    owns_v2 = getattr(manager, "owns_core_v2_session", None)
+    end_v2 = getattr(manager, "end_session_exact_v2", None)
+    if callable(owns_v2) and callable(end_v2) and owns_v2(session_id):
+        return cast(ExactEndResult, await end_v2(
+            session_id, native_session_id, if_idle=if_idle,
+        ))
+
     session = manager._sessions.get(session_id)
     if session is None:
         raise KeyError(session_id)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -140,6 +141,21 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "native_consumption_inbox": 1,
             "versioned_messages": 1,
             LIVE_MESSAGE_INSPECTION_CAPABILITY: LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
+            **(
+                {"directory_keyed_creation": 1}
+                if getattr(mgr, "core_v2_enabled", False) and sys.platform.startswith("linux")
+                else {}
+            ),
+            **(
+                {"remote_directory_keyed_creation": 1}
+                if getattr(mgr, "core_v2_enabled", False)
+                else {}
+            ),
+            **(
+                {"directory_keyed_creation_replay": 1}
+                if callable(getattr(mgr, "has_core_v2_create_key", None))
+                else {}
+            ),
         },
         "drain_contract": {"minimum": DRAIN_CONTRACT_VERSION, "maximum": DRAIN_CONTRACT_VERSION},
         "ssh_carriers": get_default_manager().carrier_diagnostics(),

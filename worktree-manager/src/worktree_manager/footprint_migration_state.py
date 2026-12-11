@@ -27,6 +27,11 @@ from .footprint_migration_copy import (
     SQLITE_SIDECARS, classify, copy_file, first_indirect, indirect, move_aside, narrow_to,
     sha256, write_json_private,
 )
+from .footprint_migration_receipt import (
+    SUITE_FOOTPRINT_RECEIPT,
+    ensure_suite_footprint_receipt,
+    safe_restore_suite_footprint_receipt as safe_restore_suite_footprint_receipt,
+)
 
 SUITE_NAME = ".copilot-extensions"
 JOURNAL_SCHEMA = "copilot-extensions.footprint-migration-journal"
@@ -340,7 +345,10 @@ def build_map(home: Path) -> StateMap:
         claimed.add(os.path.normcase(str(legacy)))
         if app == "agent-worktrees":
             state.roots += [
-                StateRoot(app, "registry", legacy, suite / "registry", only=WORKTREES_REGISTRY),
+                StateRoot(
+                    app, "registry", legacy, suite / "registry",
+                    only=WORKTREES_REGISTRY, skip=frozenset({SUITE_FOOTPRINT_RECEIPT}),
+                ),
                 StateRoot(app, "state", legacy, apps / app / "state", only=WORKTREES_STATE),
                 StateRoot(app, "app", legacy, apps / app, skip=(
                     WORKTREES_REGISTRY | WORKTREES_STATE | WORKTREES_IN_PLACE | {"state"}
@@ -427,7 +435,11 @@ def read_journals(home: Path) -> list[dict[str, Any]]:
         except FileNotFoundError:
             continue
         value = json.loads(text)
-        if not isinstance(value, dict) or value.get("schema") != JOURNAL_SCHEMA:
+        if (
+            not isinstance(value, dict)
+            or value.get("schema") != JOURNAL_SCHEMA
+            or value.get("migrationId") != directory.name
+        ):
             raise ValueError(f"unrecognized footprint migration journal: {path}")
         sequence = value.get("sequence", 0)
         if not isinstance(sequence, int) or isinstance(sequence, bool):
@@ -651,9 +663,27 @@ def copy_forward(
             aside=folder / "displaced" / str(index),
         ))
         _record_copied(folder, index, entry)
+    prior = [item for item in read_journals(home) if item.get("migrationId") != journal.get("migrationId")]
+    ensure_suite_footprint_receipt(
+        home, suite_root(home), folder, journal,
+        persist=lambda: write_journal(home, journal),
+        prior_journals=prior, folder_for=lambda mid: migration_dir(home, mid),
+    )
     journal["state"] = "copied"
     write_journal(home, journal)
     return journal
+
+
+def restore_receipt_for(
+    home: Path, source_journal: dict[str, Any], target_journal: dict[str, Any],
+) -> None:
+    """Best-effort receipt cleanup using current validated suite and journal paths."""
+    mid = source_journal.get("migrationId")
+    if isinstance(mid, str) and mid:
+        safe_restore_suite_footprint_receipt(
+            home, suite_root(home), migration_dir(home, mid), source_journal, target_journal,
+            folder_for=lambda oid: migration_dir(home, oid),
+        )
 
 
 def latest_applied(home: Path) -> dict[str, Any] | None:

@@ -20,9 +20,11 @@ from .creation_worktree_writer import bind_target, creation_writer
 from .acquisition_executor import executor
 from .acquisition_store import AcquisitionStore
 from .creation_custody import legacy_creation
-from .models import SessionStatus, StartSessionRequest, StartSessionResponse
+from .models import StartSessionResponse
 from .preference_models import PreferenceSource
 from .routes.worktrees import _fresh_start_locks
+from .session_start_models import StartSessionRequest
+from .session_status import SessionStatus
 from .worktree_head import parse_head_payload
 from .db import Database
 from .transport import SpawnTarget
@@ -43,7 +45,7 @@ def creation_fact_options(options: dict[str, Any]) -> dict[str, Any]:
     return facts
 
 
-def creation_facts(target: SpawnTarget, prompt: str | None, options: dict[str, Any]) -> dict:
+def creation_facts(target: SpawnTarget, prompt: str | None, options: dict[str, Any]) -> dict[str, Any]:
     return {
         "target": json.loads(target.to_json()), "prompt": prompt,
         "options": creation_fact_options(options),
@@ -59,8 +61,10 @@ async def allocate_workspace(
             "--interface", "acp", "--origin", "delegate", "--json"]
     if owner_ref:
         args += ["--owner-ref", owner_ref]
-    allocation = await worktree_command(
-        args, target.project, **({"before_spawn": before_spawn} if before_spawn is not None else {}),
+    allocation = (
+        await worktree_command(args, target.project, before_spawn=before_spawn)
+        if before_spawn is not None
+        else await worktree_command(args, target.project)
     )
     creation = allocation.get("creation")
     saved = allocation.get("worktree")
@@ -94,17 +98,45 @@ async def start_request(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
     try:
-        session, creation = await start(
-            manager, target, key=request.creation_key, prompt=request.creation_prompt,
-            provider_instance=request.provider_instance,
-            worktree_writer=request.worktree_writer,
-            agent_name=agent_name, caller_id=request.caller_id,
-            caller_session_id=request.caller_session_id, mcp_servers=request.mcp_servers,
-            copilot_args=request.copilot_args, env_overrides=env or None,
-            caller_owner_ref=request.caller_owner_ref, model=request.model, effort=request.effort,
-            **({"dispatch_origin": request.dispatch_origin.model_dump(mode="json")}
-               if request.dispatch_origin is not None else {}),
-        )
+        from .core_v2.transport_builder import supports_core_v2_target
+
+        start_keyed_v2 = getattr(manager, "start_keyed_v2_session", None)
+        has_key_v2 = getattr(manager, "has_core_v2_create_key", None)
+        existing_v2_key = callable(has_key_v2) and bool(has_key_v2(request.creation_key))
+        if (
+            callable(start_keyed_v2)
+            and (existing_v2_key or getattr(manager, "core_v2_enabled", False))
+            and not request.provider_instance
+            and request.worktree_writer is None
+            and request.dispatch_origin is None
+            and (existing_v2_key or supports_core_v2_target(target))
+        ):
+            session, creation = await start_keyed_v2(
+                target,
+                creation_key=request.creation_key,
+                creation_prompt=request.creation_prompt,
+                agent_name=agent_name,
+                caller_id=request.caller_id,
+                caller_session_id=request.caller_session_id,
+                mcp_servers=request.mcp_servers,
+                copilot_args=request.copilot_args,
+                env_overrides=env or None,
+                caller_owner_ref=request.caller_owner_ref,
+                model=request.model,
+                effort=request.effort,
+            )
+        else:
+            session, creation = await start(
+                manager, target, key=request.creation_key, prompt=request.creation_prompt,
+                provider_instance=request.provider_instance,
+                worktree_writer=request.worktree_writer,
+                agent_name=agent_name, caller_id=request.caller_id,
+                caller_session_id=request.caller_session_id, mcp_servers=request.mcp_servers,
+                copilot_args=request.copilot_args, env_overrides=env or None,
+                caller_owner_ref=request.caller_owner_ref, model=request.model, effort=request.effort,
+                **({"dispatch_origin": request.dispatch_origin.model_dump(mode="json")}
+                   if request.dispatch_origin is not None else {}),
+            )
     except AcquisitionRefused as exc:
         raise HTTPException(status_code=409, detail={
             "code": exc.code, "message": str(exc), "effect": exc.effect,
@@ -291,6 +323,7 @@ async def start(
                     async def before_launch() -> None:
                         try:
                             await require_target_hosting(target, operation="keyed creation")
+                            assert target.project is not None
                             current, current_head = await _workspace(
                                 target.project, worktree_id, expected=saved,
                             )
@@ -409,6 +442,7 @@ async def start(
                         ):
                             raise AcquisitionRefused("native_identity_changed", "strict creation recovery changed native identity")
                     async with session._turn_start_lock:
+                        assert target.project is not None
                         _, current_head = await _workspace(target.project, worktree_id, expected=saved)
                         if current_head != native:
                             raise AcquisitionRefused("head_changed", "native head changed before first-turn admission")

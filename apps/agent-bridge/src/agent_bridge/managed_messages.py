@@ -129,3 +129,13 @@ async def drain_ready(manager: SessionManager) -> None:
             (session.session_id,),
         ):
             await manager._kick_pending_drain(session, allow_resume=False)
+    kick_v2 = getattr(manager, "kick_managed_messages", None)
+    owns_v2 = getattr(manager, "owns_core_v2_session", None)
+    if callable(kick_v2) and callable(owns_v2):
+        rows = manager.db.execute_read(
+            "SELECT DISTINCT session_id FROM managed_message_receipts WHERE state='queued'",
+        )
+        for row in rows:
+            sid = str(row["session_id"])
+            if owns_v2(sid):
+                await kick_v2(sid)

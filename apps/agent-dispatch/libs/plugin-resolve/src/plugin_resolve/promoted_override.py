@@ -377,6 +377,60 @@ def _validate_footprint(directory: Path) -> PromotedMarketplaceOverride:
     )
 
 
+def configured_promoted_footprint_root(
+    *,
+    explicit: str | Path | None = None,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Best-effort, FIFO-safe extraction of the configured footprint root without validating its contents."""
+    raw: str | None = None
+    if explicit is not None:
+        raw = str(explicit)
+    else:
+        environ = os.environ if env is None else env
+        raw_env = environ.get(OVERRIDE_ENV)
+        if raw_env is not None and raw_env != "":
+            raw = raw_env
+        else:
+            config_root = default_override_root() if root is None else Path(root)
+            cfg_file = config_root / OVERRIDE_FILE_NAME
+            try:
+                info = cfg_file.lstat()
+            except OSError:
+                return None
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_size > MAX_OVERRIDE_BYTES
+            ):
+                return None
+            try:
+                with cfg_file.open("rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (
+                        not stat.S_ISREG(opened.st_mode)
+                        or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)
+                    ):
+                        return None
+                    raw_bytes = stream.read(MAX_OVERRIDE_BYTES + 1)
+                if len(raw_bytes) > MAX_OVERRIDE_BYTES:
+                    return None
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                return None
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("path"), str):
+                return None
+            raw = parsed["path"]
+    if not raw or not raw.strip():
+        return None
+    try:
+        candidate = Path(raw.strip()).expanduser()
+        return candidate.resolve(strict=False) if candidate.is_absolute() else None
+    except OSError:
+        return None
+
+
 def resolve_promoted_marketplace_override(
     *,
     explicit: str | Path | None = None,

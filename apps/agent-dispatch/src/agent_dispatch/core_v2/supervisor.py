@@ -348,7 +348,7 @@ class SupervisorV2:
             dedup_key = claimed.pending_dedup_key or session_dedup_key_for(claimed)
             freshly_allocated_wt: str | None = None
             workspace_attempted = False
-            launch_attempted = False
+            launch_attempted = bool(claimed.pending_launch_attempted)
             try:
                 worktree_id = claimed.pending_worktree_id
                 if worktree_id is None and self._workspaces is not None:
@@ -374,6 +374,32 @@ class SupervisorV2:
                     resolve_fn = getattr(self._workspaces, "resolve_project", None)
                     if callable(resolve_fn):
                         workspace_project = str(resolve_fn(claimed.repo))
+                ensure_params = inspect.signature(self._bridge.ensure_session).parameters
+                ensure_kwargs: dict[str, Any] = {}
+                if "project" in ensure_params:
+                    ensure_kwargs["project"] = workspace_project
+                target_dir_override: str | None = None
+                if worktree_id is None and "target_dir" in ensure_params:
+                    raw_dir = claimed.payload.get("target_dir") if isinstance(claimed.payload, dict) else None
+                    if isinstance(raw_dir, str) and raw_dir.strip():
+                        target_dir_override = raw_dir.strip()
+                        ensure_kwargs["target_dir"] = target_dir_override
+                # Negotiate directory-keyed creation capability BEFORE recording a potentially
+                # accepted launch so unsupported peers do not retain a concurrency slot.
+                # On retry of a previously attempted launch, rollback replay capability suffices.
+                if target_dir_override is not None:
+                    check_dir = getattr(self._bridge, "require_directory_creation_support", None)
+                    if callable(check_dir):
+                        check_params = inspect.signature(check_dir).parameters
+                        check_kw: dict[str, Any] = {}
+                        if "replay_only" in check_params:
+                            check_kw["replay_only"] = launch_attempted
+                        if "remote_target" in check_params:
+                            eff_target = claimed.target or self._target
+                            check_kw["remote_target"] = bool(eff_target and eff_target != "local")
+                        check_dir(**check_kw)
+                    if launch_attempted and "replay_only" in ensure_params:
+                        ensure_kwargs["replay_only"] = True
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
@@ -381,10 +407,6 @@ class SupervisorV2:
                     now=ts,
                 )
                 launch_attempted = True
-                ensure_params = inspect.signature(self._bridge.ensure_session).parameters
-                ensure_kwargs: dict[str, Any] = {}
-                if "project" in ensure_params:
-                    ensure_kwargs["project"] = workspace_project
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,

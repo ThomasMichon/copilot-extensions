@@ -792,6 +792,7 @@ def _switch_and_verify(
             journal["selectorObserved"] = observed
         context.switch_committed = False
         if incoming:
+            states.restore_receipt_for(home, journal, journal)
             try:
                 _run(context, "legacy-shims-remove", lambda: shims.remove(home))
             except Exception as shim_error:
@@ -888,6 +889,7 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         except Exception:
             _reinstate("shimRestoreError")
             raise
+        states.restore_receipt_for(home, applied, journal)
         journal["state"] = "rolled-back"
         states.write_journal(home, journal)
         receipt = _receipt(context, journal, "rolled-back")

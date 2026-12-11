@@ -160,10 +160,21 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         config.RuntimeSource("dev", allow_dev=True), tmp_path / "checkout",
         "a" * 40, "b" * 40, "c" * 40, "d" * 40,
     )
-    output = tmp_path / "prepared"
+    output = (
+        tmp_path
+        / "deep-out"
+        / ("dir_" + "x" * 60)
+        / ("dir_" + "y" * 60)
+        / ("dir_" + "z" * 60)
+        / ("dir_" + "w" * 60)
+        / "applications"
+        / "prepared"
+    )
+    assert len(str(output.parent)) > 260
     deadline = time.monotonic() + 30
     captured_command: list[str] = []
     captured_cwd: list[Path] = []
+    pre_child_state: list[tuple[bool, bool]] = []
 
     def fake_native(path: Path) -> str:
         text = str(path)
@@ -172,6 +183,9 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         return text
 
     def run(command: list[str], **options: Any) -> SimpleNamespace:
+        parent_target = Path(fake_native(output.parent))
+        output_target = Path(fake_native(output))
+        pre_child_state.append((parent_target.is_dir(), output_target.exists()))
         captured_command[:] = command
         captured_cwd.append(options["cwd"])
         return SimpleNamespace(stdout=json.dumps({
@@ -188,6 +202,7 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         tool, resolved, ("agent-worktrees",), output, deadline=deadline,
     )
     assert "agent-worktrees" in result
+    assert pre_child_state == [(True, False)]
     assert len(captured_cwd) == 1
     cwd = captured_cwd[0]
     assert isinstance(cwd, Path)
@@ -199,6 +214,63 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         assert captured_command[captured_command.index("--output") + 1] == fake_native(output)
     else:
         assert cwd == provider.parent
+
+
+def test_e21_prepare_applications_creates_missing_output_parent_and_surfaces_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E21: prepare_applications creates missing output.parent privately and surfaces stderr on failure."""
+    directory = tmp_path / "trusted" / "tools"
+    directory.mkdir(parents=True)
+    provider = directory / "local_install_source.py"
+    provider.write_text("# provider\n", encoding="utf-8")
+    tool = directory / "prepare_runtime_source.py"
+    resolved = ResolvedSource(
+        config.RuntimeSource("dev", allow_dev=True), tmp_path / "checkout",
+        "a" * 40, "b" * 40, "c" * 40, "d" * 40,
+    )
+    output = tmp_path / "fresh-manager-root" / "runtime-sources" / "applications" / "run-001"
+    assert not output.parent.exists()
+    deadline = time.monotonic() + 30
+    parent_existed_before_child = [False]
+    output_existed_before_child = [True]
+
+    def run_ok(command: list[str], **options: Any) -> SimpleNamespace:
+        parent_existed_before_child[0] = output.parent.is_dir()
+        output_existed_before_child[0] = output.exists()
+        return SimpleNamespace(stdout=json.dumps({
+            "agent-worktrees": str(output / "profiles" / "agent-worktrees" / "snapshot"),
+        }))
+
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.shutil.which", lambda name: "located-uv" if name == "uv" else None)
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        _select_uv_executable=lambda value: "selected-uv",
+        _native_retained_path=lambda path: str(path), run_owned=run_ok,
+    )))
+    snapshots = preparation.prepare_applications(
+        tool, resolved, ("agent-worktrees",), output, deadline=deadline,
+    )
+    assert parent_existed_before_child[0] is True
+    assert output_existed_before_child[0] is False
+    assert snapshots == {"agent-worktrees": output / "profiles" / "agent-worktrees" / "snapshot"}
+
+    def run_fail(command: list[str], **options: Any) -> SimpleNamespace:
+        raise subprocess.CalledProcessError(
+            1, command,
+            output="unfiltered-stdout-secret",
+            stderr="Authorization: Bearer raw-bearer-secret\nFileNotFoundError: https://user:supersecret@feed.example/simple token=topsecret",
+        )
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        _select_uv_executable=lambda value: "selected-uv",
+        _native_retained_path=lambda path: str(path), run_owned=run_fail,
+    )))
+    with pytest.raises(ValueError) as exc_info:
+        preparation.prepare_applications(
+            tool, resolved, ("agent-worktrees",), output.with_name("run-002"), deadline=deadline,
+        )
+    message = str(exc_info.value)
+    assert message == "Complete-application preparation failed: preparer exited 1 (FileNotFoundError)"
 
 
 @pytest.mark.parametrize("case", ["deadline", "names", "main", "assets", "uv", "extras"])
