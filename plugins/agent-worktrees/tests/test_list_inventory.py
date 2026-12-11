@@ -112,6 +112,8 @@ def test_composable_filters_and_chronological_sort_oldest_and_newest() -> None:
     ("--glance", "--headless"),
     ("--glance", "--sort", "oldest"),
     ("--all-projects", "--codename", "foo-bar"),
+    ("--all-projects", "--current", "--json"),
+    ("--all-projects", "--passive", "--json"),
 ])
 def test_invalid_inventory_flag_combinations_fail_closed(
     argv: tuple[str, ...], capfd: pytest.CaptureFixture[str],
