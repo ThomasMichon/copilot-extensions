@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -340,6 +340,7 @@ class WorktreesRuntime:
 
     def _bump_epochs_locked(
         self, project: str | None, *, targeted: bool = False,
+        targeted_parents: Mapping[str, tuple[str, ...]] | None = None,
     ) -> set[str]:
         """Bump the project's (and dependents') epochs, or the global epoch when unknown."""
         if project is None:
@@ -347,6 +348,11 @@ class WorktreesRuntime:
             return set()
         affected = self._affected_projects_locked(project)
         for name in affected:
+            if name != project and targeted and targeted_parents is not None and name in targeted_parents:
+                if not targeted_parents[name]:
+                    continue
+                self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+                continue
             next_ep = self._project_epochs.get(name, 0) + 1
             self._project_epochs[name] = next_ep
             if not targeted or name != project:
@@ -663,34 +669,10 @@ class WorktreesRuntime:
     def invalidate_targets(
         self, targets: Iterable[str] | None, *, fallback_cwd: str | None = None,
     ) -> None:
-        """Invalidate every project touched by a hook mutation, or globally when unknown."""
-        root_index = self.incremental.root_index
-        if targets is None:
-            self.invalidate_publication()
-            if fallback_cwd:
-                for wt_path in root_index.match((fallback_cwd,))[0]:
-                    self.note_changed(wt_path)
-            return
-        paths = [str(p) for p in targets if p]
-        matched, all_matched = root_index.match(paths, fallback_cwd=fallback_cwd)
-        for wt_path in matched:
-            self.note_changed(wt_path)
-        if all_matched:
-            return
-        if fallback_cwd:
-            paths.append(str(fallback_cwd))
-        if not paths or self._project_resolver is None:
-            self.invalidate_publication()
-            return
-        projects: set[str] = set()
-        for path in paths:
-            resolved = self._resolve_project(path)
-            if resolved is None:
-                self.invalidate_publication()
-                return
-            projects.add(resolved)
-        for project in projects:
-            self.invalidate_publication(project=project)
+        """Invalidate worktrees touched by a hook mutation and their claims-graph blast radius."""
+        from . import worktrees_sweep_tiers
+
+        worktrees_sweep_tiers.invalidate_targets(self, targets, fallback_cwd=fallback_cwd)
 
     @contextmanager
     def refreshing_record(
@@ -901,6 +883,11 @@ class WorktreesRuntime:
         """
         key = None if path is None else str(path)
         resolved_project = self._resolve_project(key)
+        from . import worktrees_sweep_tiers
+
+        parent_targets = worktrees_sweep_tiers.claiming_parent_paths_for_target(
+            self.incremental, resolved_project, key,
+        ) if key is not None and resolved_project is not None else {}
         with self._lock:
             if not self._admitting:
                 return
@@ -927,8 +914,20 @@ class WorktreesRuntime:
                 scope.own_save = False
                 scope.changed = True
             else:
-                affected = self._bump_epochs_locked(resolved_project, targeted=is_targeted)
-                self._changed_projects.update(affected - {resolved_project})
+                affected = self._bump_epochs_locked(
+                    resolved_project, targeted=is_targeted,
+                    targeted_parents=parent_targets if is_targeted else None,
+                )
+                for parent_proj in affected - {resolved_project}:
+                    if is_targeted and parent_proj in parent_targets:
+                        for parent_wt in parent_targets[parent_proj]:
+                            if not self._changed_all and (parent_wt in self._changed_paths or len(self._changed_paths) < _CHANGED_PATH_LIMIT):
+                                self._changed_paths.add(parent_wt)
+                                self._targeted_projects.add(parent_proj)
+                            else:
+                                self._changed_projects.add(parent_proj)
+                    else:
+                        self._changed_projects.add(parent_proj)
         if self._wake is not None:
             self._wake.set()
 

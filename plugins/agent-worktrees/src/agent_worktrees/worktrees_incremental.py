@@ -763,6 +763,7 @@ def plan_incremental_dirty_set(
     mux_map: Mapping[str, sessions.MuxInfo],
     mux_observed: bool,
     unobserved_mux_ids: set[str],
+    extra_seed_ids: Iterable[str] = (),
 ) -> IncrementalPlan | None:
     """Return an :class:`IncrementalPlan`, or ``None`` to fall back to full publication."""
     if (
@@ -786,7 +787,7 @@ def plan_incremental_dirty_set(
         if wid in snapshot.records and not _record_equal(rec, snapshot.records[wid])
     }
 
-    seed_ids: set[str] = set(added_ids) | set(modified_ids)
+    seed_ids: set[str] = set(added_ids) | set(modified_ids) | (set(extra_seed_ids) & records_by_id.keys())
     for wid in point_refresh_ids:
         if wid in records_by_id:
             seed_ids.add(wid)

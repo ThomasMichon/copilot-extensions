@@ -96,6 +96,7 @@ def publish_active_project(
     publication_recheck: Callable[[], None] | None = None,
     retry_epoch_conflicts: int = 0,
     allow_incremental: bool | None = None,
+    sweep_mode: str | None = None,
 ) -> int:
     """Publish existing facts, yielding between records when requested."""
     from . import __main__ as core
@@ -117,14 +118,14 @@ def publish_active_project(
             content_paths.clear()
 
         def publish() -> int:
-            extra = {"allow_incremental": allow_incremental} if allow_incremental is not None else {}
             return _publish_active_project(
                 runtime, project, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
                 on_progress=on_progress, content_paths=content_paths,
                 publication_guard=commit,
                 expected_epoch=epoch,
                 dep_epochs_snapshot=dep_epochs,
-                **extra,
+                allow_incremental=allow_incremental,
+                sweep_mode=sweep_mode,
             )
 
         if cleanup_owner is not None and git_ops._windows_observation():
@@ -465,6 +466,7 @@ def _publish_active_project(
     expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
     dep_epochs_snapshot: dict[str, int] | None = None,
     allow_incremental: bool | None = None,
+    sweep_mode: str | None = None,
 ) -> int:
     # The roster is only as fresh as the first fact read for it.
     collected_from = runtime.clock()
@@ -476,12 +478,14 @@ def _publish_active_project(
             else tracking.list_records(tracking_dir)
         )
         snapshot = runtime.incremental.get(project) if hasattr(runtime, "incremental") else None
-        if allow_incremental is not False and snapshot is not None:
+        inc_allowed = allow_incremental is not False and sweep_mode != "full"
+        if inc_allowed and snapshot is not None:
             has_targets, targeted_paths, untargeted = worktrees_incremental.changed_targets_for_runtime(
                 runtime, project,
             )
             has_refreshes = bool(runtime.refreshes.pending(project))
-            if not untargeted and (has_targets or has_refreshes):
+            tiered_sweep = sweep_mode in ("active", "background")
+            if not untargeted and (has_targets or has_refreshes or tiered_sweep):
                 inc_count = _publish_active_project_incremental(
                     runtime, project, records, snapshot=snapshot,
                     tracking_dir=tracking_dir, targeted_paths=targeted_paths,
@@ -489,6 +493,7 @@ def _publish_active_project(
                     managed_mux_cache=managed_mux_cache, on_progress=on_progress,
                     content_paths=content_paths, publication_guard=publication_guard,
                     expected_epoch=expected_epoch, dep_epochs_snapshot=dep_epochs_snapshot,
+                    sweep_mode=sweep_mode,
                 )
                 if inc_count is not None:
                     return inc_count
@@ -517,6 +522,7 @@ def _publish_active_project_incremental(
     publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
     expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
     dep_epochs_snapshot: dict[str, int] | None = None,
+    sweep_mode: str | None = None,
 ) -> int | None:
     from . import __main__ as core
 
@@ -555,6 +561,13 @@ def _publish_active_project_incremental(
 
     if (mux_age := psmux_observation.last_display_snapshot_age()) is not None:
         collected_from = min(collected_from, runtime.clock() - mux_age)
+    from . import worktrees_sweep_tiers
+
+    extra_seeds = worktrees_sweep_tiers.sweep_extra_seeds(
+        sweep_mode, project, snapshot, records,
+        mux_map=mux_map, unobserved_mux_ids=unobserved_mux_ids,
+        external_claimed_ids=runtime.active_claimed_worktrees(project),
+    )
     plan = worktrees_incremental.plan_incremental_dirty_set(
         project=project,
         snapshot=snapshot,
@@ -569,6 +582,7 @@ def _publish_active_project_incremental(
         mux_map=mux_map,
         mux_observed=mux_observed,
         unobserved_mux_ids=unobserved_mux_ids,
+        extra_seed_ids=extra_seeds,
     )
     if plan is None:
         # Pending refreshes already ran on ``records``; fall back to full without re-running them.

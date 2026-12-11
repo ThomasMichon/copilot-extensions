@@ -227,7 +227,7 @@ def untargeted_mid_sweep_changed(
         return True
     if dependency_epochs:
         for dep, dep_ep in dependency_epochs.items():
-            if project_writers.get(dep, 0) or project_epochs.get(dep, 0) != dep_ep:
+            if project_writers.get(dep, 0) or project_untargeted_epochs.get(dep, 0) > dep_ep:
                 return True
     return False
 
