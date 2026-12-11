@@ -1,0 +1,9 @@
+{
+  "comment": "Add opt-in upstream-master federation for local agent-pull-requests daemons and CLI reads",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}
