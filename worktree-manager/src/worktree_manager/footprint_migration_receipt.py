@@ -149,7 +149,7 @@ def _reconcile_prior_unreverted(
     prior_journals: list[dict[str, Any]],
     folder_for: Callable[[str], Path],
     current_journal: dict[str, Any],
-) -> tuple[str, dict[str, Any]] | None:
+) -> tuple[tuple[str, dict[str, Any]] | None, bool]:
     """Undo a leftover receipt from an earlier failed apply or interrupted/errored rollback."""
     by_id = {
         str(item["migrationId"]): item
@@ -158,13 +158,16 @@ def _reconcile_prior_unreverted(
     }
     errors: list[str] = []
     unresolved: tuple[str, dict[str, Any]] | None = None
+    preserved_edited = False
 
     def _try_restore(mid: str, source: dict[str, Any]) -> None:
-        nonlocal unresolved
+        nonlocal unresolved, preserved_edited
         try:
-            restore_suite_footprint_receipt(
+            outcome = restore_suite_footprint_receipt(
                 home, suite, folder_for(mid), source, folder_for=folder_for,
             )
+            if isinstance(outcome, dict) and outcome.get("preservedEdited") is True:
+                preserved_edited = True
         except (OSError, ValueError, RuntimeError) as error:
             errors.append(f"{mid}: {type(error).__name__}: {error}")
             raw_rec = source.get("suiteFootprintReceipt")
@@ -191,7 +194,34 @@ def _reconcile_prior_unreverted(
             _try_restore(mid, prior)
     if errors:
         current_journal["priorReceiptCleanupErrors"] = errors
-    return unresolved
+    return unresolved, preserved_edited
+
+
+def _preserve_edited_receipt(
+    suite: Path, receipt_path: Path, projects: dict[str, Any] | None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "state": "preserved",
+        "created": False,
+        "preserved": True,
+        "preservedEdited": True,
+    }
+    from . import registered_suite
+
+    try:
+        default_name, _anchors = registered_suite.registrations(suite)
+        record["defaultProject"] = default_name
+        if not isinstance(projects, dict) or default_name not in projects:
+            record["compatibilityWarning"] = (
+                f"Preserved receipt default {default_name!r} is not in migrated projects.yaml"
+            )
+    except ValueError as warning:
+        record["compatibilityWarning"] = str(warning)
+    if "compatibilityWarning" not in record and _valid_existing_receipt(
+        receipt_path, suite, projects or {},
+    ) is None:
+        record["compatibilityWarning"] = "Preserved receipt conflicts with migrated registry"
+    return record
 
 
 def ensure_suite_footprint_receipt(
@@ -205,11 +235,12 @@ def ensure_suite_footprint_receipt(
     folder_for: Callable[[str], Path] | None = None,
 ) -> dict[str, Any] | None:
     """Ensure ``<suite>/registry/footprint.json`` exists after a forward migration copy."""
-    unresolved = (
-        _reconcile_prior_unreverted(home, suite, list(prior_journals), folder_for, journal)
-        if prior_journals and folder_for is not None
-        else None
-    )
+    if prior_journals and folder_for is not None:
+        unresolved, preserved_edited = _reconcile_prior_unreverted(
+            home, suite, list(prior_journals), folder_for, journal,
+        )
+    else:
+        unresolved, preserved_edited = None, False
     receipt_path, displaced_path = _validated_paths(home, suite, folder)
     if unresolved is not None:
         expected_hash = unresolved[1].get("sha256After")
@@ -218,12 +249,17 @@ def ensure_suite_footprint_receipt(
                     and sha256(receipt_path) != expected_hash):
                 # Confirmed edited since the original migration wrote it.
                 unresolved = None
+                preserved_edited = True
         except OSError:
             pass
     registry = suite / "registry"
     projects_doc = _read_yaml(registry / "projects.yaml")
     projects = projects_doc.get("projects")
     if not isinstance(projects, dict) or not projects:
+        if preserved_edited and receipt_path.is_file():
+            record = _preserve_edited_receipt(suite, receipt_path, None)
+            journal["suiteFootprintReceipt"] = record
+            return record
         if unresolved is not None:
             record = _carried_record(unresolved)
             journal["suiteFootprintReceipt"] = record
@@ -239,6 +275,12 @@ def ensure_suite_footprint_receipt(
             "state": "preserved", "created": False, "preserved": True,
             "defaultProject": existing_default,
         }
+        if preserved_edited:
+            record["preservedEdited"] = True
+        journal["suiteFootprintReceipt"] = record
+        return record
+    if preserved_edited and receipt_path.is_file():
+        record = _preserve_edited_receipt(suite, receipt_path, projects)
         journal["suiteFootprintReceipt"] = record
         return record
     repos_doc = _read_yaml(registry / "repos.yaml")

@@ -973,6 +973,24 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     assert res is not None and res.get("preserved") is True
     assert json.loads((retry_reg / "footprint.json").read_text(encoding="utf-8"))["srcroot"] == str(tmp_path / "custom-src")
 
+    # 7b. Recovery-created receipt naming a project absent from legacy projects.yaml is still preserved
+    #     untouched on retry, with the registry conflict reported via compatibilityWarning.
+    conflict_receipt = {
+        "schema": "copilot-extensions.suite-footprint", "version": 1,
+        "root": str(retry_suite), "default_project": "gamma", "srcroot": str(tmp_path / "custom-src"),
+    }
+    write(retry_reg / "footprint.json", json.dumps(conflict_receipt) + "\n")
+    conflict_journal: dict[str, object] = {"migrationId": "20261210T200004Z-retry002"}
+    conflict_folder = states.migration_dir(retry_home, "20261210T200004Z-retry002")
+    conflict_res = receipts.ensure_suite_footprint_receipt(
+        retry_home, retry_suite, conflict_folder, conflict_journal, persist=lambda: None,
+        prior_journals=[crashed_prior], folder_for=lambda mid: states.migration_dir(retry_home, mid),
+    )
+    assert conflict_res is not None and conflict_res.get("preserved") is True
+    assert conflict_res.get("preservedEdited") is True and conflict_res.get("compatibilityWarning")
+    assert json.loads((retry_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "gamma"
+    assert not (conflict_folder / "displaced").exists()
+
     # 8. Retrying local --repo whose basename differs from its custom registry key succeeds after receipt creation.
     alias_suite = tmp_path / "alias-suite"
     alias_reg = alias_suite / "registry"
