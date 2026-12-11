@@ -1,0 +1,9 @@
+{
+  "comment": "Document agent-bound vs owned/driven worktree taxonomy and tracking finalized vs closure FINAL across worktree-lifecycle and skills (#16127)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

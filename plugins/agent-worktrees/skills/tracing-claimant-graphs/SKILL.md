@@ -34,6 +34,24 @@ opened from a **different repo's** worktree than the one you're standing in.
 Use this whenever the question is "who is actually behind this", not "let me
 create/finalize my own claim" (that's the `worktree` skill).
 
+## Agent-bound vs. owned/driven worktrees
+
+Session binding and upstream ownership are separate facts (see
+[worktree-lifecycle.md](../../docs/worktree-lifecycle.md#agent-bound-vs-owneddriven-worktrees)):
+
+- **Agent-bound worktree:** has its own head session
+  (`reciprocal_relation.binding.state` is `bound-here` or `handed-off`). It
+  may be a **root** (no `owner_ref`) or a **hybrid agent-bound child** that has
+  both a head session and an upstream `owner_ref` / active `controllers` entry
+  (such as a dispatched worker). When auditing agent-bound worktrees, inspect
+  both their upstream `owner_ref` (who depends on them) and their outbound
+  `claims` (what they hold).
+- **Owned / driven (headless) worktree:** has no own head session (`unbound` or
+  `terminal`). It exists only because another worktree or session created or
+  drives it indirectly (such as a paired companion or cross-repo child
+  checkout). Trace its `owner_ref` upward to find the agent-bound owner
+  responsible for closing it out.
+
 ## The two hops
 
 1. **Worktree -> owner.** From the worktree that did the work (in its own
