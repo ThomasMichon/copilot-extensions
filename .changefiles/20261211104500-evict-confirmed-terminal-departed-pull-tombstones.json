@@ -1,0 +1,9 @@
+{
+  "comment": "Evict oldest confirmed-terminal departed PR tombstones at repository summary capacity instead of permanently stalling observation",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
