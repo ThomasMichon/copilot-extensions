@@ -1,0 +1,9 @@
+{
+  "comment": "Fix live ADO HTTPS dual-stack fallback, Guid.Empty action namespaces, and PATCH usersLiked normalization",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

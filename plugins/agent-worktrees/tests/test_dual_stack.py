@@ -106,26 +106,74 @@ def test_connect_dual_stack_falls_back_when_ipv6_hangs(monkeypatch: pytest.Monke
         listener.close()
 
 
-def test_connect_dual_stack_single_family_delegates_to_create_connection(
+def test_connect_dual_stack_single_family_resolves_once_and_reuses_addrinfo(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[tuple[object, object, object]] = []
-    sentinel: Any = object()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    accepted: list[socket.socket] = []
 
-    def fake_create(
-        addr: object, timeout: object = None, src: object = None,
-    ) -> Any:
-        calls.append((addr, timeout, src))
-        return sentinel
+    def accept_once() -> None:
+        conn, _ = listener.accept()
+        accepted.append(conn)
 
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda *_args: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
-    )
-    monkeypatch.setattr(socket, "create_connection", fake_create)
-    assert dual_stack.connect_dual_stack(("example.test", 443), timeout=3.5) is sentinel
-    assert calls == [(("example.test", 443), 3.5, None)]
+    thread = threading.Thread(target=accept_once, daemon=True)
+    thread.start()
+
+    lookups: list[tuple[str, int]] = []
+
+    def fake_getaddrinfo(
+        host: str, target_port: int, _af: int, _st: int,
+    ) -> list[tuple[Any, ...]]:
+        lookups.append((host, target_port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    try:
+        sock = dual_stack.connect_dual_stack(("example.test", port), timeout=3.5)
+        try:
+            assert sock.family == socket.AF_INET
+            assert sock.gettimeout() == 3.5
+            assert lookups == [("example.test", port)]
+        finally:
+            sock.close()
+    finally:
+        thread.join(timeout=2)
+        for conn in accepted:
+            conn.close()
+        listener.close()
+
+
+def test_connect_dual_stack_aborts_without_dial_when_dns_exhausts_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    dialed: list[object] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def slow_getaddrinfo(
+        _host: str, _port: int, _af: int, _st: int,
+    ) -> list[tuple[Any, ...]]:
+        now[0] += 6.0
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+
+    def fail_socket(*args: Any, **kwargs: Any) -> Any:
+        dialed.append((args, kwargs))
+        raise AssertionError("socket must not be created after DNS exhausts budget")
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", fail_socket)
+
+    with pytest.raises(TimeoutError):
+        dual_stack.connect_dual_stack(("dev.azure.com", 443), timeout=5.0, clock=fake_clock)
+    assert dialed == []
 
 
 def test_deadline_https_connection_rejects_expired_budget_before_dial() -> None:

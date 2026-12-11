@@ -81,16 +81,43 @@ def connect_dual_stack(
         if timeout is socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
         else timeout
     )
+    deadline = None if resolved_timeout is None else clock() + resolved_timeout
     host, port = address
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     if not infos:
         raise OSError("getaddrinfo returns an empty list")
+    if deadline is not None and clock() >= deadline:
+        raise TimeoutError("timed out")
+
     families = {entry[0] for entry in infos}
     if not ({socket.AF_INET, socket.AF_INET6} <= families):
-        return socket.create_connection(address, timeout, source_address)
+        last_err: OSError | None = None
+        for af, socktype, proto, _canon, sa in infos:
+            single_remaining = None if deadline is None else deadline - clock()
+            if single_remaining is not None and single_remaining <= 0:
+                raise TimeoutError("timed out")
+            single_sock: socket.socket | None = None
+            try:
+                single_sock = socket.socket(af, socktype, proto)
+                if single_remaining is not None:
+                    single_sock.settimeout(single_remaining)
+                if source_address is not None:
+                    single_sock.bind(source_address)
+                single_sock.connect(sa)
+                _restore_timeout(single_sock, resolved_timeout)
+                return single_sock
+            except OSError as exc:
+                last_err = exc
+                if single_sock is not None:
+                    try:
+                        single_sock.close()
+                    except OSError:
+                        pass
+        if last_err is not None:
+            raise last_err
+        raise OSError("unable to connect")
 
     ordered = interleave_addrinfo(infos)
-    deadline = None if resolved_timeout is None else clock() + resolved_timeout
     pending: list[socket.socket] = []
     last_error: OSError | None = None
     index = 0
