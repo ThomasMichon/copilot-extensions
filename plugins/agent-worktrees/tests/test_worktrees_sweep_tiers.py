@@ -318,15 +318,15 @@ def test_live_process_discovery_promotes_newly_started_bare_copilot_into_active_
     assert rt.last_publish_was_incremental("demo") is True
     assert set(calls["classified"]) == {"wt-03"}
 
-    # 3. macOS / fallback: no /proc and no Win32 -> inuse.<pid>.lock on registered session
-    #    and newly-created <session-state> dir promotes the worktree without sweeping old dirs.
+    # 3. macOS / fallback with EMPTY build_process_table() (no /proc on Darwin):
+    #    table-free lock-PID liveness check on registered session still promotes wt-05.
     state_dir = sessions._session_state_dir()
     (state_dir / "sess-05").mkdir(parents=True, exist_ok=True)
     (state_dir / "sess-05" / "inuse.99993.lock").write_text("", encoding="utf-8")
-    rt._test_proc_table[0] = {  # type: ignore[attr-defined]
-        99993: {"ppid": 1, "name": "copilot", "start_time": "300"},
-    }
+    rt._test_proc_table[0] = {}  # type: ignore[attr-defined]
     monkeypatch.setattr(platform_mod, "system", lambda: "Darwin")
+    monkeypatch.setattr(sessions, "_is_process_alive", lambda pid: pid == 99993)
+    monkeypatch.setattr(sessions, "_is_copilot_process", lambda pid: pid == 99993)
     calls["classified"].clear()
     assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 12
     assert rt.last_publish_was_incremental("demo") is True
@@ -595,4 +595,49 @@ def test_mid_sweep_unclaimed_child_edit_does_not_force_parent_resweep_and_new_cl
     calls["classified"].clear()
     assert producer.publish_active_project(rt, allow_incremental=True) == 6
     assert len(calls["classified"]) == 6
+
+    # Clear pending child publish from subtest 2 before subtest 3.
+    rt._test_active_proj[0] = "child"  # type: ignore[attr-defined]
+    assert producer.publish_active_project(rt, allow_incremental=True) == 6
+    rt._test_active_proj[0] = "parent"  # type: ignore[attr-defined]
+
+    # 3. New worktree-level claim edge p2 -> child/c2 added while child is ALREADY
+    #    a registered dependency of parent, with concurrent edit to c2 mid-sweep.
+    p_recs[1].resources.append(ResourceClaim(kind="worktree", ref=f"{em}/child/c2", state="active"))
+    tracking.save_record(p_recs[1], p_track / "p2.yaml")
+    fired3 = False
+
+    def edit_newly_claimed_child_c2(_project: str, _records: list[tracking.WorktreeRecord]) -> None:
+        nonlocal fired3
+        if not fired3:
+            fired3 = True
+            rt.note_changed(c_recs[1].worktree_path)
+
+    rt.note_changed(p_recs[1].worktree_path)
+    assert rt.take_changed_projects(resolver) == {"parent"}
+    assert producer.publish_active_project(
+        rt, allow_incremental=True, observe_records=edit_newly_claimed_child_c2,
+    ) == 6
+    # Concurrent edit to newly-claimed c2 must queue a follow-up on parent (never dropped).
+    assert {"parent", "child"} <= rt.take_changed_projects(resolver)
+    rt.shutdown()
+
+
+def test_recently_resumed_worktree_stays_in_active_tier_for_60s_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roots, rt, calls = _setup_env(tmp_path, monkeypatch)
+    wt_root, track_dir = roots["demo"]
+    just_now = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
+    two_hours_ago = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    _make_record(wt_root, track_dir, "wt-recent", last_resumed_at=just_now, started_at=two_hours_ago)
+    _make_record(wt_root, track_dir, "wt-warm", started_at=two_hours_ago)
+    for i in range(6):
+        _make_record(wt_root, track_dir, f"wt-arch-{i}", status="archived", checkout=False)
+
+    assert producer.publish_active_project(rt, allow_incremental=False) == 8
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True, sweep_mode="active") == 8
+    assert rt.last_publish_was_incremental("demo") is True
+    assert calls["classified"] == ["wt-recent"]
     rt.shutdown()

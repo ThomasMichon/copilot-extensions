@@ -177,31 +177,49 @@ def _inspect_windows_proc(pid: int, name: str, k32: Any) -> tuple[bool, list[str
 
 
 def _discover_lock_backed_worktree_ids(
-    live_pids: set[int],
+    live_pids: set[int] | None,
     sid_to_wids: Mapping[str, set[str]],
     cwd_prefixes: list[tuple[str, str]],
     *,
     snapshot: ProjectPublishSnapshot | None = None,
 ) -> set[str]:
-    """Cross-platform lock check for live PIDs on registered sessions and new session dirs."""
-    if not live_pids:
+    """Cross-platform lock check on registered sessions and newly created session dirs.
+
+    When ``live_pids`` is provided (Linux/Windows process table), checks only
+    ``inuse.<pid>.lock`` for those live PIDs. When ``live_pids`` is ``None``
+    (e.g. macOS where ``build_process_table()`` has no ``/proc``), reads lock
+    PIDs via ``session_dir_cache`` and validates live Copilot PIDs directly.
+    """
+    if live_pids is not None and not live_pids:
         return set()
-    from . import reclaim, sessions
+    from . import reclaim, session_dir_cache, sessions
 
     state_dir = sessions._session_state_dir()
     if not state_dir.exists():
         return set()
+
+    def _dir_has_live_lock(sdir: Path) -> bool:
+        if live_pids is not None:
+            return any((sdir / f"inuse.{pid}.lock").exists() for pid in live_pids)
+        if not sdir.is_dir():
+            return False
+        raw_pids = (
+            session_dir_cache.read_lock_pids_cached(sdir, reclaim._lock_pids_checked)
+            if reclaim._lock_pids is reclaim._read_lock_pids
+            else reclaim._lock_pids(sdir)
+        )
+        return any(
+            sessions._is_process_alive(pid) and sessions._is_copilot_process(pid)
+            for pid in raw_pids
+        )
+
     matched: set[str] = set()
-    # 1. O(live_pids * registered_sessions_with_lock) direct exists check on registered sessions.
     for sid, wids in sid_to_wids.items():
         if "/" in sid or "\\" in sid or ".." in sid:
             continue
-        sdir = state_dir / sid
-        for pid in live_pids:
-            if (sdir / f"inuse.{pid}.lock").exists():
-                matched.update(wids)
-                break
-    # 2. If <session-state> mtime changed since snapshot, inspect ONLY newly created session dirs.
+        if _dir_has_live_lock(state_dir / sid):
+            matched.update(wids)
+    # If <session-state> mtime changed since snapshot, inspect ONLY newly created session dirs.
     if snapshot is not None and snapshot.session_state_dir_mtime_ns is not None and cwd_prefixes:
         try:
             current_mtime = state_dir.stat().st_mtime_ns
@@ -219,7 +237,7 @@ def _discover_lock_backed_worktree_ids(
                 new_dirs = []
             for dirname in new_dirs:
                 sdir = state_dir / dirname
-                if not any((sdir / f"inuse.{pid}.lock").exists() for pid in live_pids):
+                if not _dir_has_live_lock(sdir):
                     continue
                 cwd = reclaim._session_cwd(sdir)
                 if not cwd:
@@ -242,8 +260,8 @@ def discover_live_process_worktree_ids(
     Runs in O(live agent processes) using the real ``reclaim.build_process_table``
     schema (``{pid: {ppid, name, start_time}}``) paired with native OS process
     inspection (``/proc`` on Linux, Win32 PEB helpers on Windows) and
-    cross-platform ``inuse.<pid>.lock`` matching (covering macOS as well),
-    avoiding full ``<session-state>`` sweeps on tight active ticks.
+    cross-platform ``inuse.<pid>.lock`` matching (including macOS when the
+    process table is empty), avoiding full ``<session-state>`` sweeps.
     """
     if not records_by_id:
         return set()
@@ -252,14 +270,12 @@ def discover_live_process_worktree_ids(
     try:
         table = process_table_cache.cached(reclaim.build_process_table)
     except Exception:
-        return set()
-    if not table:
-        return set()
+        table = {}
 
     sys_name = platform.system()
     has_procfs = sys_name == "Linux" and Path("/proc/self/cmdline").exists()
     win_k32: Any = None
-    if sys_name == "Windows":
+    if sys_name == "Windows" and table:
         try:
             from . import procs
 
@@ -270,7 +286,7 @@ def discover_live_process_worktree_ids(
     cwds: list[str] = []
     sids: set[str] = set()
     unmatched_agent_pids: set[int] = set()
-    for pid, entry in table.items():
+    for pid, entry in (table or {}).items():
         if not isinstance(entry, Mapping):
             continue
         name = str(entry.get("name") or "")
@@ -288,7 +304,10 @@ def discover_live_process_worktree_ids(
                 unmatched_agent_pids.add(pid)
             cwds.extend(p_cwds)
             sids.update(p_sids)
-    if not cwds and not sids and not unmatched_agent_pids:
+    # On platforms without a populated process table (e.g. macOS without /proc),
+    # fall back to table-free lock-PID liveness checks on registered + new dirs.
+    use_tableless_locks = not table and sys_name != "Windows" and not has_procfs
+    if not cwds and not sids and not unmatched_agent_pids and not use_tableless_locks:
         return set()
 
     matched: set[str] = set()
@@ -318,7 +337,11 @@ def discover_live_process_worktree_ids(
     for sid in sids:
         for wid in sid_to_wids.get(sid, ()):
             matched.add(wid)
-    if unmatched_agent_pids:
+    if use_tableless_locks:
+        matched.update(_discover_lock_backed_worktree_ids(
+            None, sid_to_wids, cwd_prefixes, snapshot=snapshot,
+        ))
+    elif unmatched_agent_pids:
         matched.update(_discover_lock_backed_worktree_ids(
             unmatched_agent_pids, sid_to_wids, cwd_prefixes, snapshot=snapshot,
         ))
@@ -360,8 +383,14 @@ def active_tier_seed_ids(
     unobserved_mux_ids: set[str],
     external_claimed_ids: Iterable[str] = (),
     include_process_scan: bool = True,
+    now_dt: Any = None,
 ) -> set[str]:
-    """Return Tier-1 (actually-active + transitive claims-graph blast radius) IDs."""
+    """Return Tier-1 (actually-active, recently-active <15m, + transitive claims blast radius) IDs."""
+    from datetime import datetime, timezone
+    from . import display_observation_memo
+
+    current_dt = now_dt or datetime.now(timezone.utc)
+    recent_window = display_observation_memo.RECENT_SECONDS
     seeds: set[str] = set()
     # Keep previously active worktrees in the tight sweep so exits/settlements publish promptly.
     seeds.update(snapshot.active_worktree_ids)
@@ -376,6 +405,10 @@ def active_tier_seed_ids(
             continue
         if getattr(rec, "pending_handoffs", None):
             seeds.add(wid)
+            continue
+        # Preserve the documented <=60s dirtiness bound for recently active (<15m) checkouts.
+        if _is_potentially_active_record(rec, snapshot, now_dt=current_dt, window_s=recent_window, treat_missing_ts_as_active=False):
+            seeds.add(wid)
     if include_process_scan:
         seeds.update(discover_live_process_worktree_ids(records_by_id, snapshot=snapshot))
     return _close_in_project_claims(project, seeds, records_by_id, snapshot)
@@ -387,8 +420,9 @@ def _is_potentially_active_record(
     *,
     now_dt: Any,
     window_s: float = POTENTIALLY_ACTIVE_WINDOW_S,
+    treat_missing_ts_as_active: bool = True,
 ) -> bool:
-    """True when ``rec`` is an unfinalized, checkout-present worktree warm enough for Tier 2."""
+    """True when ``rec`` is an unfinalized, checkout-present worktree within ``window_s``."""
     if rec.status in _PASSIVE_STATUSES or not rec.worktree_path:
         return False
     sel = snapshot.selection_rows.get(rec.worktree_id)
@@ -411,7 +445,7 @@ def _is_potentially_active_record(
     ]
     latest = max((instant for instant in instants if instant is not None), default=None)
     if latest is None:
-        return True
+        return treat_missing_ts_as_active
     return bool((now_dt - latest).total_seconds() < window_s)
 
 
@@ -578,6 +612,23 @@ def collect_transitive_active_claimed_targets(
                     visited.add(target)
                     queue.append(target)
     return frozenset(claimed)
+
+
+def cross_project_claim_edges(
+    project: str,
+    records: Iterable[tracking.WorktreeRecord],
+    *,
+    loaded_records: dict[tuple[str, str, str], tracking.WorktreeRecord] | None = None,
+) -> frozenset[tuple[str, str, str]]:
+    """Return every transitive cross-project claim edge ``(owner_wid, target_proj, target_wid)``."""
+    edges: set[tuple[str, str, str]] = set()
+    for rec in records:
+        for tproj, twid in collect_transitive_active_claimed_targets(
+            project, rec, loaded_records=loaded_records,
+        ):
+            if tproj != project:
+                edges.add((rec.worktree_id, tproj, twid))
+    return frozenset(edges)
 
 
 def claiming_parent_paths_for_target(

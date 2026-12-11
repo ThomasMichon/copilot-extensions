@@ -769,6 +769,7 @@ def _publish_active_project_incremental(
         expected_epoch=expected_epoch,
         active_claimed=active_claimed,
         claim_dependencies=claim_dependencies,
+        claim_edges=worktrees_sweep_tiers.cross_project_claim_edges(project, records, loaded_records=descendant_records),
         dependency_epochs=dependency_epochs,
         record_heads=all_record_heads,
         incremental=(plan.removed_ids, snapshot.revision),
@@ -946,6 +947,8 @@ def _publish_active_project_records(
             }
             for record in records
         }
+        from . import worktrees_sweep_tiers
+
         runtime.publish(
             project, rows, observed_at=observed_at, collected_from=collected_from,
             refresh_requests=refresh_requests,
@@ -953,6 +956,7 @@ def _publish_active_project_records(
             expected_epoch=expected_epoch,
             active_claimed=active_claimed,
             claim_dependencies=claim_dependencies,
+            claim_edges=worktrees_sweep_tiers.cross_project_claim_edges(project, records, loaded_records=descendant_records),
             dependency_epochs=dependency_epochs,
             record_heads=record_heads,
         )

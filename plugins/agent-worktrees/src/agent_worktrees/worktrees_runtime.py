@@ -144,6 +144,7 @@ class WorktreesRuntime:
         self._project_resolver: Callable[[str], str | None] | None = None
         self._config_cache_for_project: Callable[[str], Any] | None = None
         self._active_claimed: dict[str, set[tuple[str, str]]] = {}
+        self._project_claim_edges: dict[str, set[tuple[str, str, str]]] = {}
         self._dependent_projects: dict[str, set[str]] = {}
         self._project_dependencies: dict[str, set[str]] = {}
         self._refresh_scope: ContextVar[_RefreshScope | None] = ContextVar(
@@ -222,7 +223,7 @@ class WorktreesRuntime:
                 self._unready_demand.clear(); self._unready_tokens.clear(); self._attempted_unready.clear()
                 self._refreshed.clear(); self._last_publish_incremental.clear()
                 self._changed_pending.clear(); self._changed_projects.clear(); self._targeted_projects.clear()
-                self._active_claimed.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
+                self._active_claimed.clear(); self._project_claim_edges.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
                 self.refreshes.clear()
                 self.incremental.clear()
             self.feed.activate()
@@ -243,7 +244,7 @@ class WorktreesRuntime:
             self._reason = reason
             self._unready_tokens.clear(); self._attempted_unready.clear(); self._last_publish_incremental.clear()
             self._changed_pending.clear(); self._changed_projects.clear(); self._targeted_projects.clear()
-            self._active_claimed.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
+            self._active_claimed.clear(); self._project_claim_edges.clear(); self._dependent_projects.clear(); self._project_dependencies.clear()
             self.refreshes.clear()
             self.incremental.clear()
         self.feed.close(reason)
@@ -754,6 +755,7 @@ class WorktreesRuntime:
         expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
         active_claimed: Iterable[tuple[str, str]] | None = None,
         claim_dependencies: Iterable[str] | None = None,
+        claim_edges: Iterable[tuple[str, str, str]] | None = None,
         dependency_epochs: dict[str, int] | None = None,
         incremental: tuple[Iterable[str], int] | None = None,
     ) -> None:
@@ -780,7 +782,11 @@ class WorktreesRuntime:
         )
         with self._lock:
             prior_deps = set(self._project_dependencies.get(project, ()))
+            prior_edges = set(self._project_claim_edges.get(project, ()))
         new_deps = ({d for d in claim_dependencies if d and d != project} - prior_deps) if claim_dependencies is not None else set()
+        cur_edges = set(claim_edges) if claim_edges is not None else None
+        if cur_edges is not None:
+            new_deps |= {tp for _w, tp, _tw in (cur_edges - prior_edges) if tp and tp != project}
         mid_sweep_changed = False
         with ExitStack() as publication:
             try:
@@ -789,16 +795,15 @@ class WorktreesRuntime:
                 with publication_guard() if publication_guard is not None else nullcontext():
                     publication.enter_context(self._activation_lock)
                     publication.enter_context(self.observations.publication(project))
-                    with self.publication_current(
-                        epoch, project=project, dependency_epochs=dependency_epochs,
-                        new_dependencies=new_deps,
-                    ) as changed_during_sweep:
+                    with self.publication_current(epoch, project=project, dependency_epochs=dependency_epochs, new_dependencies=new_deps) as changed_during_sweep:
                         mid_sweep_changed = changed_during_sweep
                         if self.store is not store:
                             raise ProjectionUnavailable("current-roster publisher changed")
                         store.publish_prepared(prepared, authority_check=self._elected)
                         if claim_dependencies is not None:
                             self._set_claim_dependencies_locked(project, claim_dependencies)
+                        if cur_edges is not None:
+                            self._project_claim_edges[project] = cur_edges
                         if active_claimed is not None:
                             self._active_claimed[project] = set(active_claimed)
                 self.native_observations.accepted(project)
@@ -830,14 +835,9 @@ class WorktreesRuntime:
                 self._refreshed[project] = started
                 self._last_publish_incremental[project] = incremental is not None
                 if (
-                    mid_sweep_changed
-                    or (
-                        self._admitting
-                        and epoch[0] == self.store.generation
-                        and self._epoch_changed_locked(
-                            epoch, project=project, dependency_epochs=dependency_epochs,
-                            new_dependencies=new_deps,
-                        )
+                    mid_sweep_changed or (
+                        self._admitting and epoch[0] == self.store.generation
+                        and self._epoch_changed_locked(epoch, project=project, dependency_epochs=dependency_epochs, new_dependencies=new_deps)
                     )
                 ):
                     mid_sweep_changed = True
@@ -847,12 +847,9 @@ class WorktreesRuntime:
                     if (
                         untargeted_mid_sweep_changed(
                             epoch, project=project, publication_epoch=self._publication_epoch,
-                            publication_writers=self._publication_writers,
-                            project_writers=self._project_writers,
-                            project_epochs=self._project_epochs,
-                            project_untargeted_epochs=self._project_untargeted_epochs,
-                            dependency_epochs=dependency_epochs,
-                            new_dependencies=new_deps,
+                            publication_writers=self._publication_writers, project_writers=self._project_writers,
+                            project_epochs=self._project_epochs, project_untargeted_epochs=self._project_untargeted_epochs,
+                            dependency_epochs=dependency_epochs, new_dependencies=new_deps,
                         )
                         or project not in self._targeted_projects
                     ):
