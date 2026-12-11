@@ -803,6 +803,7 @@ def _publish_active_project_incremental(
                 dirty_ids=frozen_dirty_ids,
                 removed_ids=plan.removed_ids,
                 dirty_record_heads=dirty_record_heads,
+                dirty_last_activity={r.worktree_id: v for r in dirty_records if (v := dirty_session_ctx.last_activity.get(sessions._normalize_path(r.worktree_path)))},
             ),
         )
     return len(records)
@@ -991,6 +992,7 @@ def _publish_active_project_records(
                         active_worktree_ids=active_worktree_ids,
                         content_path_by_id=content_path_by_id,
                         record_heads=record_heads,
+                        last_activity_by_id={r.worktree_id: v for r in records if (v := session_ctx.last_activity.get(sessions._normalize_path(r.worktree_path)))},
                     ),
                     full=True,
                 )

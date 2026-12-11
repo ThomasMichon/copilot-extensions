@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -196,6 +196,7 @@ class ProjectPublishSnapshot:
     active_worktree_ids: frozenset[str]
     content_path_by_id: dict[str, str]
     record_heads: dict[str, dict[str, Any]]
+    last_activity_by_id: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -399,6 +400,7 @@ def build_snapshot(
     active_worktree_ids: set[str],
     content_path_by_id: dict[str, str],
     record_heads: dict[str, dict[str, Any]],
+    last_activity_by_id: dict[str, str] | None = None,
 ) -> ProjectPublishSnapshot:
     records_by_id = {rec.worktree_id: rec for rec in records}
     rows_by_id = {row["id"]: dict(row) for row in rows}
@@ -439,9 +441,8 @@ def build_snapshot(
         owner_ref_dependents=owner_ref_dependents,
         controller_dependents=controller_dependents,
         controller_session_dependents=controller_session_dependents,
-        active_worktree_ids=frozenset(active_worktree_ids),
-        content_path_by_id=dict(content_path_by_id),
-        record_heads=dict(record_heads),
+        active_worktree_ids=frozenset(active_worktree_ids), content_path_by_id=dict(content_path_by_id),
+        record_heads=dict(record_heads), last_activity_by_id=dict(last_activity_by_id or {}),
     )
 
 
@@ -469,6 +470,7 @@ def update_snapshot(
     dirty_ids: frozenset[str],
     removed_ids: frozenset[str],
     dirty_record_heads: dict[str, dict[str, Any]],
+    dirty_last_activity: dict[str, str] | None = None,
 ) -> ProjectPublishSnapshot:
     rows = {wid: row for wid, row in snapshot.rows.items() if wid not in removed_ids}
     for row in dirty_rows:
@@ -497,10 +499,11 @@ def update_snapshot(
         if wid not in removed_ids and wid not in dirty_ids
     }
     content_paths.update(dirty_content_paths)
-    record_heads = {
-        wid: val for wid, val in snapshot.record_heads.items() if wid not in removed_ids
-    }
+    record_heads = {wid: val for wid, val in snapshot.record_heads.items() if wid not in removed_ids}
     record_heads.update(dirty_record_heads)
+    last_activity = {wid: val for wid, val in snapshot.last_activity_by_id.items() if wid not in removed_ids and wid not in dirty_ids}
+    if dirty_last_activity:
+        last_activity.update(dirty_last_activity)
     (
         in_project_targets,
         claim_parents,
@@ -538,9 +541,8 @@ def update_snapshot(
         owner_ref_dependents=owner_ref_dependents,
         controller_dependents=controller_dependents,
         controller_session_dependents=controller_session_dependents,
-        active_worktree_ids=frozenset(active_worktree_ids),
-        content_path_by_id=content_paths,
-        record_heads=record_heads,
+        active_worktree_ids=frozenset(active_worktree_ids), content_path_by_id=content_paths,
+        record_heads=record_heads, last_activity_by_id=last_activity,
     )
 
 

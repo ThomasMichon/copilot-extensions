@@ -440,6 +440,7 @@ def _is_potentially_active_record(
     instants = [
         sessions_messages.timestamp(value)
         for value in (
+            snapshot.last_activity_by_id.get(rec.worktree_id),
             last_msg,
             snap_row.get("live_intent_at") if isinstance(snap_row, Mapping) else None,
             snap_row.get("live_rest_at") if isinstance(snap_row, Mapping) else None,
@@ -698,25 +699,30 @@ def claiming_parent_paths_for_target(
                     reverse_edges.setdefault(rec_tgt, set()).add((proj, wid))
 
     ancestors_by_proj: dict[str, set[str]] = {}
-    queue: list[tuple[str, str]] = [(target_project, target_wid)]
-    visited: set[tuple[str, str]] = {(target_project, target_wid)}
+    queue: list[tuple[tuple[str, str], bool]] = [((target_project, target_wid), False)]
+    visited: set[tuple[tuple[str, str], bool]] = {((target_project, target_wid), False)}
     while queue:
-        node = queue.pop()
+        node, crossed = queue.pop()
         for parent_node in reverse_edges.get(node, ()):
-            if parent_node in visited:
+            next_crossed = crossed or (parent_node[0] != target_project)
+            state = (parent_node, next_crossed)
+            if state in visited:
                 continue
-            visited.add(parent_node)
-            queue.append(parent_node)
+            visited.add(state)
+            queue.append(state)
             if parent_node[0] != target_project:
                 ancestors_by_proj.setdefault(parent_node[0], set()).add(parent_node[1])
+            elif next_crossed and parent_node[1] != target_wid:
+                # Return-to-project ancestor across another project (A/parent -> B/mid -> A/child).
+                ancestors_by_proj.setdefault(target_project, set()).add(parent_node[1])
 
     parents: dict[str, tuple[str, ...]] = {}
     for proj, snap in snapshots.items():
-        if proj == target_project:
-            continue
-        # Only declare a project provably covered when every dependent project it
-        # reaches via claim_deps_by_id is also present in snapshots.
         all_deps = {dep for deps in snap.claim_deps_by_id.values() for dep in deps}
+        if proj == target_project:
+            found_same = ancestors_by_proj.get(target_project, set())
+            if not found_same:
+                continue
         if not all_deps.issubset(snapshots.keys()):
             continue
         found_wids = ancestors_by_proj.get(proj, set())

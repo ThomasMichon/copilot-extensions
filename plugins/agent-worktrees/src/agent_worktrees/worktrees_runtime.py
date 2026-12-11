@@ -785,13 +785,11 @@ class WorktreesRuntime:
             prior_deps = set(self._project_dependencies.get(project, ()))
             prior_edges = set(self._project_claim_edges.get(project, ()))
         new_deps = ({d for d in claim_dependencies if d and d != project} - prior_deps) if claim_dependencies is not None else set()
-        if claim_edges is None:
-            cur_edges = None
-        elif claim_edges_replaced_owners is not None:
-            replaced = set(claim_edges_replaced_owners)
-            cur_edges = {e for e in prior_edges if e[0] not in replaced} | set(claim_edges)
-        else:
-            cur_edges = set(claim_edges)
+        cur_edges = (
+            None if claim_edges is None
+            else ({e for e in prior_edges if e[0] not in set(claim_edges_replaced_owners)} | set(claim_edges))
+            if claim_edges_replaced_owners is not None else set(claim_edges)
+        )
         if cur_edges is not None:
             new_deps |= {tp for _w, tp, _tw in (cur_edges - prior_edges) if tp and tp != project}
         mid_sweep_changed = False
@@ -921,15 +919,17 @@ class WorktreesRuntime:
                 scope.changed = True
             else:
                 affected = self._bump_epochs_locked(resolved_project, targeted=is_targeted, targeted_parents=parent_targets if is_targeted else None)
-                for parent_proj in affected - {resolved_project}:
-                    if not (is_targeted and parent_proj in parent_targets):
-                        self._changed_projects.add(parent_proj)
+                for target_proj in affected:
+                    if target_proj == resolved_project and not (is_targeted and target_proj in parent_targets):
                         continue
-                    for parent_wt in parent_targets[parent_proj]:
+                    if not (is_targeted and target_proj in parent_targets):
+                        self._changed_projects.add(target_proj)
+                        continue
+                    for parent_wt in parent_targets[target_proj]:
                         if not self._changed_all and (parent_wt in self._changed_paths or len(self._changed_paths) < _CHANGED_PATH_LIMIT):
-                            self._changed_paths.add(parent_wt); self._targeted_projects.add(parent_proj)
+                            self._changed_paths.add(parent_wt); self._targeted_projects.add(target_proj)
                         else:
-                            self._changed_projects.add(parent_proj)
+                            self._changed_projects.add(target_proj)
         if self._wake is not None:
             self._wake.set()
 

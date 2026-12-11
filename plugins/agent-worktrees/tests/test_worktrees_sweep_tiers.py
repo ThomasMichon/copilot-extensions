@@ -699,3 +699,41 @@ def test_incremental_publish_does_not_traverse_clean_records_for_claim_edges(
     assert seen_edge_ids == ["p5"]
     assert ("p0", "child", "c0") in rt._project_claim_edges["parent"]
     rt.shutdown()
+
+
+def test_return_to_project_cross_project_claim_chain_notifies_same_project_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A/parent -> B/middle -> A/child: editing A/child must also notify A/parent incrementally."""
+    roots, rt, calls = _setup_env(tmp_path, monkeypatch, projects=("proj-a", "proj-b"))
+    a_root, a_track = roots["proj-a"]
+    b_root, b_track = roots["proj-b"]
+
+    a_child = _make_record(a_root, a_track, "a-child", project="proj-a")
+    em = a_child.execution_machine
+    _make_record(
+        b_root, b_track, "b-mid", project="proj-b",
+        resources=[ResourceClaim(kind="worktree", ref=f"{em}/proj-a/a-child", state="active")],
+    )
+    _make_record(
+        a_root, a_track, "a-parent", project="proj-a",
+        resources=[ResourceClaim(kind="worktree", ref=f"{em}/proj-b/b-mid", state="active")],
+    )
+    for i in range(6):
+        _make_record(a_root, a_track, f"a-other-{i}", project="proj-a")
+        _make_record(b_root, b_track, f"b-other-{i}", project="proj-b")
+
+    resolver = lambda p: "proj-a" if str(p).startswith(str(a_root)) else ("proj-b" if str(p).startswith(str(b_root)) else None)
+    rt.set_project_resolver(resolver)
+    for proj, cnt in (("proj-a", 8), ("proj-b", 7), ("proj-a", 8)):
+        rt._test_active_proj[0] = proj  # type: ignore[attr-defined]
+        assert producer.publish_active_project(rt, allow_incremental=False) == cnt
+
+    rt.note_changed(a_child.worktree_path)
+    assert rt.take_changed_projects(resolver) == {"proj-a", "proj-b"}
+    rt._test_active_proj[0] = "proj-a"  # type: ignore[attr-defined]
+    calls["classified"].clear()
+    assert producer.publish_active_project(rt, allow_incremental=True) == 8
+    assert rt.last_publish_was_incremental("proj-a") is True
+    assert set(calls["classified"]) == {"a-child", "a-parent"}
+    rt.shutdown()
