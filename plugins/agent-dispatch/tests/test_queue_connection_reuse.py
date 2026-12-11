@@ -63,18 +63,27 @@ def test_pooled_connections_reuse_per_thread_isolate_nesting_and_release_wal(
         q.pool_catalog_snapshot()
         assert connect_calls == 3
 
-        # Worker-thread pooled connections close cleanly when q.close() runs on the main thread.
-        worker_done = threading.Event()
+        # Direct conn.close() (e.g. snapshot readers not using `with`) releases back to the pool.
+        direct = q._connect()
+        assert direct.execute("SELECT 1").fetchone()[0] == 1
+        direct.close()
+        q.pool_catalog_snapshot()
+        assert connect_calls == 3
 
-        def worker() -> None:
-            q.pool_catalog_snapshot()
-            worker_done.set()
+        # Repeated short-lived worker threads reap exited threads' idle connections instead of leaking.
+        for _ in range(8):
+            done = threading.Event()
 
-        t = threading.Thread(target=worker)
-        t.start()
-        t.join(timeout=5)
-        assert worker_done.is_set()
-        assert len(q._pooled_conns) == 2
+            def short_worker(ev: threading.Event = done) -> None:
+                q.pool_catalog_snapshot()
+                ev.set()
+
+            t = threading.Thread(target=short_worker)
+            t.start()
+            t.join(timeout=5)
+            assert done.is_set()
+        # Main thread + at most 1 just-finished worker waiting for the next reap/close.
+        assert len(q._pooled_conns) <= 2
     finally:
         q.close()
 
@@ -122,3 +131,38 @@ def test_pool_publication_history_skips_identical_renewals_and_bounds_retention(
         ).fetchall()
     assert len(rows) == 4
     assert [r[0] for r in rows] == [scope.revision - 3, scope.revision - 2, scope.revision - 1, scope.revision]
+
+
+def test_pool_publication_history_drains_prepopulated_backlog_on_identical_renewals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pool_catalog, "POOL_PUBLICATION_HISTORY_RETENTION", 4)
+    monkeypatch.setattr(pool_catalog, "_POOL_HISTORY_PRUNE_BATCH", 3)
+    q = TaskQueue(tmp_path / "tasks.db")
+    scope = q.begin_pool_publication(
+        "host-a", "linux", "pub-1", expected_generation=0, now=100.0,
+    )
+    scope = q.publish_pool_catalog_scope(
+        "host-a", "linux", "pub-1", generation=scope.generation, expected_revision=scope.revision,
+        registration_revision=0, input_revision="in-1",
+        definitions=(_pool("w0"),), now=101.0,
+    )
+    # Seed a pre-upgrade backlog of 10 older rows (total = 11 rows > retention 4).
+    with q._connect() as conn:
+        for old_rev in range(1, 11):
+            conn.execute(
+                "INSERT INTO pool_publication_history VALUES (?, ?, ?, ?, ?, ?)",
+                ("host-a", "linux", 0, old_rev, '["old"]', 10.0 + old_rev),
+            )
+
+    # Identical renewals drain the backlog in bounded 3-row batches until converged at 4.
+    for step in range(4):
+        scope = q.publish_pool_catalog_scope(
+            "host-a", "linux", "pub-1", generation=scope.generation, expected_revision=scope.revision,
+            registration_revision=0, input_revision="in-1",
+            definitions=(_pool("w0"),), now=110.0 + step * 5.0,
+        )
+    with q._connect() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM pool_publication_history").fetchone()[0]
+    assert count == 4
+
