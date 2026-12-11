@@ -348,7 +348,15 @@ def test_real_project_resolution_and_cli_worktree_parity(
     across worktree, anchor, explicit --project, and discovery-fallback branches."""
     import argparse
     from agent_worktrees import __main__ as main_mod
-    from agent_worktrees import context_cli, invocation_project, record_config
+    from agent_worktrees import context_cli, invocation_project, record_config, worktree_identity
+
+    # conftest._assume_valid_claimant_worktree stubs worktree_identity._infer_worktree_id_from_cwd;
+    # restore the real helper so both identity_read_entry and context_cli.cmd_get run unstubbed.
+    monkeypatch.setattr(
+        worktree_identity,
+        "_infer_worktree_id_from_cwd",
+        getattr(main_mod, "_infer_worktree_id_from_cwd"),
+    )
 
     anchor = tmp_path / "anchor"
     anchor.mkdir()
