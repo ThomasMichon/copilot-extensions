@@ -673,7 +673,7 @@ def sweep_managed_worktrees(
                         or latest.worktree_id != current.worktree_id
                         or latest.kind not in tracking.MANAGED_KINDS
                         or latest.follow_up
-                        or latest.live_resources
+                        or session_lease.effective_held_claims(latest)
                         or fresh_owner_blocker
                         or latest.is_paired
                         or latest.pending_handoffs

@@ -278,6 +278,45 @@ def test_inbound_refusal_does_not_fallback_to_legacy(monkeypatch: pytest.MonkeyP
     assert res == {"available": False, "reason": "agent-dispatch call failed", "detail": "refused"}
 
 
+def test_claims_show_text_includes_inbound_exit_code_and_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        m,
+        "_dispatch_assigned_tasks",
+        lambda *_a: {"available": False, "reason": "agent-dispatch call failed", "detail": "refused"},
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = m.cmd_claims(
+            argparse.Namespace(
+                target=["show"], claim_worktree_ids=["wt-A"], json=False,
+                dry_run=False, expected_record_nonce=None, expected_claim_nonce=None,
+                expected_kind=None,
+            )
+        )
+    assert rc == 0
+    assert "(unavailable: agent-dispatch call failed (refused))" in buf.getvalue()
+
+    monkeypatch.setattr(
+        m,
+        "_dispatch_assigned_tasks",
+        lambda *_a: {"available": False, "reason": "boom", "exit_code": 2},
+    )
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        rc2 = m.cmd_claims(
+            argparse.Namespace(
+                target=["show"], claim_worktree_ids=["wt-A"], json=False,
+                dry_run=False, expected_record_nonce=None, expected_claim_nonce=None,
+                expected_kind=None,
+            )
+        )
+    assert rc2 == 0
+    assert "(unavailable: boom (exit=2))" in buf2.getvalue()
+
+
 # --- cmd_claims end-to-end --------------------------------------------------
 
 def _seed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, owner_ref: str | None=None, resources: list[tracking_claims.ResourceClaim] | None=None) -> Path:

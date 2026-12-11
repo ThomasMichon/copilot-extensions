@@ -948,7 +948,14 @@ def _claims_show(args: argparse.Namespace, worktree_id: str | None) -> int:
         print("    (none)")
     print("  Inbound (tasks this worktree claims):")
     if not inbound.get("available"):
-        print(f"    (unavailable: {inbound.get('reason', 'n/a')})")
+        reason = inbound.get("reason", "n/a")
+        extras: list[str] = []
+        if inbound.get("exit_code") is not None:
+            extras.append(f"exit={inbound['exit_code']}")
+        if inbound.get("detail"):
+            extras.append(str(inbound["detail"]))
+        suffix = f" ({'; '.join(extras)})" if extras else ""
+        print(f"    (unavailable: {reason}{suffix})")
     else:
         rows = [("assigned", t) for t in inbound.get("assigned", [])] + [
             ("owned", t) for t in inbound.get("owned", [])

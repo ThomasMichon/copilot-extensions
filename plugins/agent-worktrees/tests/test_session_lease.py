@@ -661,3 +661,90 @@ def test_expired_at_rest_self_session_does_not_mask_live_non_session_claim_in_di
     assert desc.label == "MERGED"
     assert desc.display is not None and desc.display["finalized"] is False
 
+
+def test_gc_apply_removes_finalized_managed_worktree_with_expired_self_session_claim(
+    state_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Apply-mode GC's final record-locked recheck must also exclude expired
+    finalized self-session claims instead of skipping as ``recheck-record-changed``."""
+    from agent_worktrees import reap_cli
+
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+    wt_dir = tmp_path / "wt-managed"
+    wt_dir.mkdir()
+    rec_path = tdir / "wt.yaml"
+    rec = _finalized_self(wt_dir, state="active", saved_at=rec_path)
+    rec.kind = "bridge"
+    rec.sessions = [
+        tracking.SessionEntry(
+            session_id="sess-1",
+            started_at="2026-06-01T10:00:00",
+            state="concluded",
+        ),
+    ]
+    rec.last_resumed_at = "2026-06-01T10:00:00"
+    rec.completed_at = "2026-06-01T10:00:00"
+    tracking.save_record(rec, rec_path)
+    _touch(state_dir, "sess-1", session_lease.ACTIVE_LEASE_TTL_S + 60)
+
+    repo = cast(
+        cfg.RepoConfig,
+        types.SimpleNamespace(
+            anchor=str(tmp_path), worktree_root=str(tmp_path),
+            remote="origin", default_branch="dev",
+        ),
+    )
+    config = cast(
+        cfg.Config,
+        types.SimpleNamespace(
+            default_repo=repo,
+            repo_name="p",
+            machine=rec.execution_machine,
+        ),
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a, **k: tdir)
+    monkeypatch.setattr(cfg, "project_dir", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: {})
+    monkeypatch.setattr(
+        sessions, "scan_sessions_fast",
+        lambda records: sessions.SessionContext(active_sessions={}),
+    )
+    monkeypatch.setattr(
+        git_ops, "classify_worktree",
+        lambda *a, **k: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED),
+    )
+    monkeypatch.setattr(git_ops, "current_branch", lambda _p: "worktree/wt")
+    monkeypatch.setattr(m, "_apply_tracking_override", lambda *a, **k: a[1])
+    monkeypatch.setattr(m, "_build_active_paths", lambda *a, **k: set())
+    monkeypatch.setattr(reap_cli, "_iso_epoch", lambda *a, **k: 0.0)
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda *a, **k: {})
+    monkeypatch.setattr("agent_worktrees.checkout_data.preservation_reason", lambda _p: None)
+    monkeypatch.setattr("agent_worktrees.terminal_pair_progress.gc_preservation_reason", lambda _p: None)
+    monkeypatch.setattr("agent_worktrees.execution_spaces.require_cleanup_identity", lambda r, a: None)
+
+    removed_ids: list[str] = []
+
+    def _fake_remove(
+        latest: tracking.WorktreeRecord,
+        _repo: cfg.RepoConfig,
+        _tdir: Path,
+    ) -> tuple[bool, list[str]]:
+        removed_ids.append(latest.worktree_id)
+        return True, []
+
+    monkeypatch.setattr(reap_cli, "_remove_managed_worktree", _fake_remove)
+    monkeypatch.setattr(m, "_remove_managed_worktree", _fake_remove)
+
+    res = reap_cli.sweep_managed_worktrees(
+        dry_run=False,
+        min_idle_secs=0.0,
+        config=config,
+        tracking_path=tdir,
+    )
+    assert removed_ids == ["wt"]
+    assert [r["id"] for r in res["removed"]] == ["wt"]
+    assert res["skipped"] == []
+
+
