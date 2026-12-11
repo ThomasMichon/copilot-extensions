@@ -153,7 +153,7 @@ async def submit(
     if callable(owns_v2) and owns_v2(session_id):
         if read_only:
             return cast("dict[str, Any] | None", manager.read_native_bound_receipt_v2(session_id, request))
-        return cast("dict[str, Any] | None", await manager.submit_native_bound_prompt_v2(session_id, request))
+        raise ValueError("native_workspace_history_unproven")
 
     session = manager.get_session(session_id)
     if session is None or session.session_id != session_id:

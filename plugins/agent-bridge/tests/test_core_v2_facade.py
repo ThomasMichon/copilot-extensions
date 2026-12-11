@@ -1027,11 +1027,12 @@ async def test_facade_native_binding_no_resume_exact_stop_and_durable_pending_qu
         assert facade2.list_pending_queue("v2-q") == []
         assert drivers2[0].prompts == ["queued-1", "queued-2"]
 
-        # Exact-stop with matching native ID stops local core_v2 session cleanly.
-        stopped_view = await facade2.stop_session("v2-q", expected_native_session_id="acp-v2-q")
-        assert stopped_view.status == SessionStatus.STOPPED
+        # Exact-stop with matching native ID refuses cleanly because Host-backed detach is unavailable.
+        with pytest.raises(ValueError, match="native_stop_detach_unavailable"):
+            await facade2.stop_session("v2-q", expected_native_session_id="acp-v2-q")
 
         # no_resume on STOPPED session raises SessionStoppedError.
+        await facade2.stop_session("v2-q", reap_host=False)
         with pytest.raises(SessionStoppedError):
             await facade2.submit_prompt("v2-q", "blocked", no_resume=True)
     finally:

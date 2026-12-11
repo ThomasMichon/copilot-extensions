@@ -280,6 +280,7 @@ class _FacadePromptsMixin:
                         "core_v2 background turn %s/%d failed: %s", session_id, turn_index, exc
                     )
             facade._schedule_pending_drain(session_id)
+            facade._schedule_managed_message_drain(session_id)
 
         task.add_done_callback(_on_done)
 

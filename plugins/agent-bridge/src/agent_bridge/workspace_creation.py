@@ -101,13 +101,15 @@ async def start_request(
         from .core_v2.transport_builder import supports_core_v2_target
 
         start_keyed_v2 = getattr(manager, "start_keyed_v2_session", None)
+        has_key_v2 = getattr(manager, "has_core_v2_create_key", None)
+        existing_v2_key = callable(has_key_v2) and bool(has_key_v2(request.creation_key))
         if (
             callable(start_keyed_v2)
-            and getattr(manager, "core_v2_enabled", False)
+            and (existing_v2_key or getattr(manager, "core_v2_enabled", False))
             and not request.provider_instance
             and request.worktree_writer is None
             and request.dispatch_origin is None
-            and supports_core_v2_target(target)
+            and (existing_v2_key or supports_core_v2_target(target))
         ):
             session, creation = await start_keyed_v2(
                 target,

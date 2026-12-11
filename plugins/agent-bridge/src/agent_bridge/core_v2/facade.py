@@ -332,6 +332,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         if actor is not None:
             self._sync_record(actor.snapshot())
         self._schedule_pending_drain(session_id)
+        self._schedule_managed_message_drain(session_id)
 
     async def _ensure_actor_for_record(self, record: CoreV2SessionRecord) -> SessionActor:
         async with self._register_lock:
@@ -573,6 +574,14 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                     "mcp_servers": meta.get("mcp_servers"),
                     "copilot_args": meta.get("copilot_args"),
                     "env_overrides": meta.get("env_overrides"),
+                    **(
+                        {
+                            "creation_prompt_present": meta.get("creation_prompt_present"),
+                            "creation_prompt": meta.get("creation_prompt"),
+                        }
+                        if "creation_prompt_present" in meta
+                        else {}
+                    ),
                 }
                 sid = self._registry.resolve_create_key(
                     effective_key,
@@ -773,6 +782,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             )
             if drain:
                 self._schedule_pending_drain(sid)
+                self._schedule_managed_message_drain(sid)
             return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
         finally:
             self._active_v2_starts -= 1
@@ -805,15 +815,11 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         sid = record.session_id
 
         if expected_native_session_id is not None:
-            if (
-                force
-                or reap_host
-                or not cancel_turn
-                or allow_background_recovery
-                or _automatic_reap
-            ):
+            if not expected_native_session_id or record.acp_session_id != expected_native_session_id:
+                raise ValueError("expected_native_mismatch: retained native conversation changed")
+            if force or reap_host or not cancel_turn or allow_background_recovery or _automatic_reap:
                 raise ValueError("native_stop_options_unsupported")
-            return await self.stop_session_exact_v2(sid, expected_native_session_id)
+            raise ValueError("native_stop_detach_unavailable")
 
         actor = await self._ensure_actor_for_record(record)
         if not force:

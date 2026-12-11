@@ -199,12 +199,40 @@ def test_managed_message_route_delivers_into_core_v2(
         assert r_dup.status_code == 202 and r_dup.json()["duplicate"] is True
         assert sum(len(d.prompts) for d in drivers) == 1
 
-        # Conflicting prompt for same idempotency_key returns 409.
-        r_bad = client.post(
+        # Managed message bound to a stale native session is marked target_changed and NEVER runs.
+        r_stale = client.post(
             f"/api/v1/sessions/{sid}/messages",
-            json={"prompt": "different prompt", "idempotency_key": "k-msg-1"},
+            json={
+                "prompt": "must not execute on wrong native",
+                "idempotency_key": "k-msg-stale",
+                "expected_native_session_id": "stale-native-id",
+            },
         )
-        assert r_bad.status_code == 409
+        assert r_stale.status_code == 202
+        time.sleep(0.15)
+        assert all("must not execute on wrong native" not in d.prompts for d in drivers)
+        stale_row = facade._legacy.db.execute_read(
+            "SELECT state FROM managed_message_receipts WHERE idempotency_key = ?",
+            ("k-msg-stale",),
+        )
+        assert stale_row and stale_row[0]["state"] == "target_changed"
+
+        # Managed message accepted while stopped drains automatically upon explicit resume.
+        r_stop = client.post(f"/api/v1/sessions/{sid}/stop?reap_host=true")
+        assert r_stop.status_code == 204
+        r_while_stopped = client.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"prompt": "drain after resume", "idempotency_key": "k-msg-after-stop"},
+        )
+        assert r_while_stopped.status_code == 202
+        time.sleep(0.1)
+        assert all("drain after resume" not in d.prompts for d in drivers)
+        r_res = client.post(f"/api/v1/sessions/{sid}/resume")
+        assert r_res.status_code == 200
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any("drain after resume" in d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert any("drain after resume" in d.prompts for d in drivers)
     finally:
         client.__exit__(None, None, None)
 
@@ -241,7 +269,7 @@ def test_keyed_workspace_creation_route_runs_core_v2_idempotently(
             time.sleep(0.02)
         assert sum(len(d.prompts) for d in drivers) == 1
 
-        # Conflicting payload for same creation_key returns 409.
+        # Conflicting payload (different dir, changed prompt, or removed prompt) returns 409.
         other_dir = tmp_path / "other"
         other_dir.mkdir()
         r_conflict = client.post(
@@ -249,6 +277,24 @@ def test_keyed_workspace_creation_route_runs_core_v2_idempotently(
             json={**req, "target_dir": str(other_dir)},
         )
         assert r_conflict.status_code == 409
+        r_prompt_changed = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={**req, "creation_prompt": "different task 42"},
+        )
+        assert r_prompt_changed.status_code == 409
+        req_no_prompt = {k: v for k, v in req.items() if k != "creation_prompt"}
+        r_prompt_removed = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json=req_no_prompt,
+        )
+        assert r_prompt_removed.status_code == 409
+
+        # Rollback (core_v2 disabled for new launches) still replays an existing v2 creation_key.
+        _facade._enabled = False
+        r_rb = client.post("/api/v1/sessions/workspace-creations", json=req)
+        assert r_rb.status_code == 200, r_rb.text
+        assert r_rb.json()["session_id"] == sid
+        assert r_rb.json()["creation"]["replayed"] is True
     finally:
         client.__exit__(None, None, None)
 
@@ -289,7 +335,53 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
                 break
             time.sleep(0.02)
 
-        # Exact stop refuses wrong native ID and succeeds on matching native ID.
+        # Native-bound settlement returns prior receipt for admitted key and fences unadmitted key.
+        r_settle_existing = client.post(
+            f"/api/v1/sessions/{sid}/turns/native-bound/send/settle",
+            json=send_req,
+        )
+        assert r_settle_existing.status_code == 200, r_settle_existing.text
+        assert r_settle_existing.json() == r_send.json()
+
+        # Unadmitted key on a session without workspace_embodiments fails closed with 409 (never 500).
+        unadmitted_req = {
+            "invocation_key": "inv-v2-never-sent",
+            "expected_native_session_id": native_id,
+            "prompt": "never admitted",
+        }
+        r_settle_new = client.post(
+            f"/api/v1/sessions/{sid}/turns/native-bound/send/settle",
+            json=unadmitted_req,
+        )
+        assert r_settle_new.status_code == 409
+        assert r_settle_new.json()["detail"]["code"] == "native_send_history_unproven"
+
+        # Keyed-native workspace prompt is explicitly refused on core_v2 sessions.
+        r_keyed = client.post(
+            f"/api/v1/sessions/{sid}/turns/native-bound/keyed",
+            json={
+                "version": 1,
+                "invocation_key": "k-keyed-1",
+                "expected_native_session_id": native_id,
+                "prompt": "workspace keyed",
+                "binding": {
+                    "task_id": "t1",
+                    "admission_generation": 1,
+                    "original_reservation_key": "res-1",
+                    "creation_key": "ck-1",
+                    "allocation_revision": 1,
+                    "expected_turn_index": 1,
+                    "origin_kind": "created",
+                    "worktree_id": "wt-1",
+                    "project": "proj",
+                    "path": str(tmp_path),
+                    "creation_nonce": "nonce-1",
+                },
+            },
+        )
+        assert r_keyed.status_code == 409
+
+        # Exact stop refuses cleanly with 409 (both wrong native ID and unsupported non-reclaiming detach).
         r_bad_stop = client.post(
             f"/api/v1/sessions/{sid}/stop/exact",
             json={"native_session_id": "wrong-native"},
@@ -300,8 +392,8 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
             f"/api/v1/sessions/{sid}/stop/exact",
             json={"native_session_id": native_id},
         )
-        assert r_stop.status_code == 200, r_stop.text
-        assert r_stop.json()["status"] == "stopped"
+        assert r_stop.status_code == 409
+        assert r_stop.json()["detail"]["code"] == "native_stop_detach_unavailable"
 
         # Exact end refuses wrong native ID and succeeds on matching native ID.
         r_bad_end = client.post(
