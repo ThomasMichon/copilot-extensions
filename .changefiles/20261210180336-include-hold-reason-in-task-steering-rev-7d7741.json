@@ -1,0 +1,9 @@
+{
+  "comment": "Include hold_reason in Task.steering_revision and enforce atomic hold gate in submit_steer without resuming or waking held tasks",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
