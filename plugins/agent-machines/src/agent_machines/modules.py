@@ -151,16 +151,12 @@ def _active_plugins(project_root: Path | None = None) -> dict[str, Any]:
             raise RuntimeError(
                 f"repository plugin activation is indeterminate for {project_root}"
             )
-        active.update(scoped.active)
         repo_settings = read_repo_settings(project_root)
-        blocked = {
-            source
-            for source, enabled in repo_settings.enabled.items()
-            if enabled is False or source not in scoped.active
-        }
-        blocked.update(
-            source for source in scoped.decisions if source not in scoped.active
-        )
+        for source, enabled in repo_settings.enabled.items():
+            if enabled is not False and source in scoped.active:
+                active[source] = scoped.active[source]
+            else:
+                blocked.add(source)
     for source, plugin in resolve_active_plugins().active.items():
         if source not in blocked:
             active.setdefault(source, plugin)

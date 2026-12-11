@@ -427,6 +427,66 @@ def test_payload_provider_blocks_global_fallback_when_scoped_plugin_decision_is_
     assert captured == {}
 
 
+@pytest.mark.parametrize("installed_copy_present", [True, False])
+def test_payload_provider_undeclared_global_plugin_preserves_registered_project_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed_copy_present: bool
+) -> None:
+    import plugin_activation
+    from dropin_registry import EntryDecision, Finding, ScanAuthority
+
+    pkg = _provider_package(tmp_path)
+    installed_root = tmp_path / "installed-agent-ssh"
+    project_root = tmp_path / "registered-project-agent-ssh"
+    for root in (installed_root, project_root):
+        (root / "bin").mkdir(parents=True)
+        (root / "bin" / "agent-ssh.ps1").write_text("", encoding="utf-8")
+        (root / "payload-invocation.json").write_text(
+            '{"version": 1, "command": "agent-ssh"}', encoding="utf-8",
+        )
+    source = "agent-ssh@copilot-extensions"
+
+    def fake_resolve(*, project_root: Path | None = None, **_kwargs: Any) -> Any:
+        if project_root is not None:
+            installed_plugin: Any = SimpleNamespace(root=installed_root)
+            missing_finding = Finding(
+                registry="plugin-activation",
+                entry=str(installed_root),
+                status="inactive",
+                reason="installed-root-missing",
+            )
+            decision: Any = (
+                EntryDecision.active(installed_plugin)
+                if installed_copy_present
+                else EntryDecision.inactive(missing_finding)
+            )
+            return plugin_activation.ActivationReport(
+                authority=ScanAuthority.COMPLETE,
+                decisions={source: decision},
+            )
+        project_plugin: Any = SimpleNamespace(root=project_root_dir)
+        project_decision: Any = EntryDecision.active(project_plugin)
+        return plugin_activation.ActivationReport(
+            authority=ScanAuthority.COMPLETE,
+            decisions={source: project_decision},
+        )
+
+    project_root_dir = project_root
+    monkeypatch.setattr(plugin_activation, "resolve_active_plugins", fake_resolve)
+    monkeypatch.setattr(shutil, "which", lambda _name: "pwsh")
+    captured: dict[str, Any] = {}
+
+    def run(command: list[str], **kwargs: Any) -> SimpleNamespace:
+        captured.update(command=command, kwargs=kwargs)
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    result = modules.run_module(pkg, pkg.modules[0], "windows", dry_run=True)
+
+    assert result.ok, result.stderr_tail
+    assert captured["kwargs"]["env"]["COPILOT_PLUGIN_ROOT"] == str(project_root.resolve())
+
+
 def test_invalid_payload_provider_invocation_rejected(tmp_path: Path) -> None:
     data = {
         "schema_version": 3,
