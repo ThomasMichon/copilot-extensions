@@ -34,7 +34,8 @@ class _BrokerCaptureServer:
     @property
     def base_url(self) -> str:
         host, port = self.server.server_address[:2]
-        return f"http://{host}:{port}"
+        host_str = host.decode("ascii") if isinstance(host, bytes) else host
+        return f"http://{host_str}:{port}"
 
 
 def test_validate_unlock_broker_config_rules(tmp_path: Path) -> None:
@@ -288,7 +289,9 @@ def test_rendezvous_rejects_non_loopback_and_falls_back_in_order(
     monkeypatch.setattr(
         rendezvous,
         "resolve",
-        lambda *_a, **_kw: rendezvous.Endpoint("tcp", "192.0.2.10:20010", "file"),
+        lambda *_a, **_kw: rendezvous.Endpoint(
+            transport="tcp", address="192.0.2.10:20010", source="file",
+        ),
     )
     monkeypatch.delenv(unlock_broker.DISABLE_ENV, raising=False)
 
