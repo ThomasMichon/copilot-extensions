@@ -4,20 +4,16 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import hashlib
 import importlib
-import importlib.util
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
-from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import no_window_kwargs
@@ -132,9 +128,7 @@ def _selection_mismatch_detail(expected: Mapping[str, Any], actual: Mapping[str,
 _APP_CMD_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _APP_ENV_RE = re.compile(r"[A-Z][A-Z0-9_]*")
 _APP_DIR_RE = re.compile(r"\.[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*")
-_MAX_GLOBAL_COMMAND_BYTES = 256 << 10
-GLOBAL_COMMAND_BASELINE_ENV = "COPILOT_EXTENSIONS_GLOBAL_COMMAND_BASELINE"
-_TRUSTED_BINSTUBS_CACHE: ModuleType | None = None
+_MAX_GLOBAL_COMMAND_BYTES = 65536
 
 
 def _is_indirect(path: Path) -> bool:
@@ -159,192 +153,11 @@ def _require_ordinary_dir(directory: Path) -> None:
         )
 
 
-def _same_dir(left: Path, right: Path) -> bool:
-    try:
-        return left.is_dir() and right.is_dir() and os.path.samefile(left, right)
-    except OSError:
-        return False
-
-
-def _load_trusted_binstubs_module() -> ModuleType:
-    """Load this installation's own trusted ``runtime_application_binstubs.py``."""
-    global _TRUSTED_BINSTUBS_CACHE
-    if _TRUSTED_BINSTUBS_CACHE is not None:
-        return _TRUSTED_BINSTUBS_CACHE
-    from . import app_footprint
-
-    here = Path(__file__).resolve()
-    candidates: list[Path] = []
-    app = app_footprint.current()
-    if app is not None:
-        prefix = Path(sys.prefix).resolve()
-        if prefix.name == ".venv" and _same_dir(prefix.parent.parent, app.root / "versions"):
-            candidates.append(prefix.parent / "runtime_application_binstubs.py")
-    # In a source checkout, prefer the canonical repository renderer over any bundled snapshot.
-    if len(here.parents) >= 5 and here.parents[2].name == "agent-worktrees" and here.parents[3].name == "plugins":
-        candidates.append(here.parents[4] / "libs" / "installer-engine" / "runtime_application_binstubs.py")
-    rel = Path("_runtime_admission") / "libs" / "installer-engine" / "runtime_application_binstubs.py"
-    candidates.append(here.parent / "_runtime_assets" / "scripts" / rel)
-    if len(here.parents) >= 3:
-        candidates.append(here.parents[2] / "scripts" / rel)
-    for path in candidates:
-        if not path.is_file() or _is_indirect(path):
-            continue
-        spec = importlib.util.spec_from_file_location("_aw_trusted_app_binstubs", path)
-        if spec is None or spec.loader is None:
-            continue
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _TRUSTED_BINSTUBS_CACHE = module
-        return module
-    raise ValueError("Trusted application launcher renderer is unavailable")
-
-
-def _historical_global_binstubs(
-    name: str, root_environment: str, default_directory: str, root_text: str, *, bind_root: bool,
-) -> dict[str, str]:
-    """Exact pre-#15940 app-footprint global binstub templates (post-#15751 and pre-#15751)."""
-    shell_root = (
-        f'root="${{{root_environment}:-}}"\n'
-        f'[ -n "$root" ] || root={shlex.quote(root_text)}\n'
-    )
-    shell_bind = f"{root_environment}=$root\nexport {root_environment}\n" if bind_root else ""
-    shell = (
-        "#!/bin/sh\n"
-        + shell_root
-        + 'version=$(cat "$root/current-version") || exit\n'
-        + 'case "$version" in [0-9]*) ;; *) '
-        + "echo 'Invalid current application version' >&2; exit 1;; esac\n"
-        + 'case "$version" in ""|*[!0-9A-Za-z._+-]*) '
-        + "echo 'Invalid current application version' >&2; exit 1;; esac\n"
-        + shell_bind
-        + f'exec "$root/versions/$version/{name}.sh" "$@"\n'
-    )
-    ps_quote = "'" + root_text.replace("'", "''") + "'"
-    if bind_root:
-        ps_body = (
-            f"$priorRoot = $env:{root_environment}\n"
-            f"$env:{root_environment} = $root\n"
-            "try {\n"
-            "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
-            f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{name}.ps1') @args\n"
-            "    } else {\n"
-            f"        & (Join-Path $slot '{name}.ps1') @args\n"
-            "    }\n"
-            "} finally {\n"
-            f"    $env:{root_environment} = $priorRoot\n"
-            "}\n"
-        )
-    else:
-        ps_body = f"& (Join-Path $slot '{name}.ps1') @args\n"
-    ps1 = (
-        "$ErrorActionPreference = 'Stop'\n"
-        f"$root = if ($env:{root_environment}) {{ $env:{root_environment} }} else {{ {ps_quote} }}\n"
-        "$version = [IO.File]::ReadAllText((Join-Path $root 'current-version')).Trim()\n"
-        "if ($version -notmatch '^[0-9][0-9A-Za-z._+-]*$') { throw 'Invalid current application version' }\n"
-        "$slot = Join-Path (Join-Path $root 'versions') $version\n"
-        + ps_body
-        + "exit $LASTEXITCODE\n"
-    )
-    cmd_root = root_text.replace("%", "%%")
-    cmd = (
-        "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
-        f'if not defined {root_environment} set "{root_environment}={cmd_root}"\r\n'
-        f'set "ROOT=%{root_environment}%"\r\n'
-        'set "VERSION="\r\n'
-        "for /L %%R in (1,1,4096) do (\r\n"
-        '    (set /p "VERSION="<"%ROOT%\\current-version") 2>nul\r\n'
-        "    if errorlevel 1 goto selector_final\r\n"
-        "    if defined VERSION goto selector_read\r\n"
-        ")\r\n"
-        ":selector_final\r\n"
-        'set /p "VERSION="<"%ROOT%\\current-version"\r\n'
-        "if errorlevel 1 exit /b 1\r\n"
-        ":selector_read\r\n"
-        "setlocal EnableDelayedExpansion\r\n"
-        'if "!VERSION!"=="" exit /b 1\r\n'
-        'for /f "delims=0123456789" %%I in ("!VERSION:~0,1!") do exit /b 1\r\n'
-        'for /f "delims=0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._+-" '
-        '%%I in ("!VERSION!") do exit /b 1\r\n'
-        'for /f "delims=" %%I in ("!VERSION!") do (\r\n'
-        '    endlocal\r\n    set "VERSION=%%I"\r\n)\r\n'
-        f'"%ROOT%\\versions\\%VERSION%\\{name}.cmd" %*\r\n'
-    )
-    return {name: shell, f"{name}.sh": shell, f"{name}.ps1": ps1, f"{name}.cmd": cmd}
-
-
-def _root_text_variants(root: Path) -> tuple[str, ...]:
-    plain = str(root)
-    variants: list[str] = [plain]
-    if plain.startswith("\\\\?\\"):
-        if plain[:8].casefold() == "\\\\?\\unc\\":
-            variants.append("\\\\" + plain[8:])
-        elif len(plain) >= 6 and plain[5] == ":":
-            variants.append(plain[4:])
-    elif os.name == "nt":
-        if plain.startswith("\\\\"):
-            variants.append("\\\\?\\UNC\\" + plain[2:])
-        elif len(plain) >= 3 and plain[1] == ":" and plain[2] in ("\\", "/"):
-            variants.append("\\\\?\\" + plain.replace("/", "\\"))
-    return tuple(dict.fromkeys(variants))
-
-
-def _incumbent_binding_specs(root: Path, component: str) -> list[tuple[str, str]]:
-    """Return ``(root_environment, default_directory)`` from the currently selected slot, if valid."""
-    try:
-        current = selected_version(root, component)
-        if not current:
-            return []
-        decl = _read(_member(root, f"versions/{current}/application.json"))
-    except (OSError, ValueError):
-        return []
-    root_env = decl.get("root_environment")
-    default_dir = decl.get("default_directory")
-    if (
-        isinstance(root_env, str) and _APP_ENV_RE.fullmatch(root_env)
-        and isinstance(default_dir, str) and _APP_DIR_RE.fullmatch(default_dir)
-    ):
-        return [(root_env, default_dir)]
-    return []
-
-
-def _allowed_application_global_commands(
-    root: Path, component: str, commands: list[str], bindings: list[tuple[str, str]],
-) -> dict[str, set[bytes]]:
-    renderer = _load_trusted_binstubs_module()
-    global_binstubs = cast(Callable[..., dict[str, str]], getattr(renderer, "global_binstubs"))
-    allowed: dict[str, set[bytes]] = {}
-    root_texts = _root_text_variants(root)
-
-    def _add(rendered: Mapping[str, str]) -> None:
-        for filename, text in rendered.items():
-            allowed.setdefault(filename, set()).add(
-                text.replace("\r\n", "\n").encode("utf-8"),
-            )
-
+def _declared_global_filenames(commands: list[str]) -> tuple[str, ...]:
+    names: list[str] = []
     for cmd in commands:
-        for root_env, default_dir in bindings:
-            current = global_binstubs(cmd, root_env, default_dir, root=root)
-            _add(current)
-            _add(global_binstubs(cmd, root_env, default_dir, root=None))
-            # Include pre-E15 Windows \\?\-prefixed baked-root variant of current template.
-            plain_text = root_texts[0]
-            for extra_text in root_texts[1:]:
-                _add({
-                    filename: text.replace(
-                        plain_text.replace("%", "%%") if filename.endswith(".cmd") else plain_text,
-                        extra_text.replace("%", "%%") if filename.endswith(".cmd") else extra_text,
-                    )
-                    for filename, text in current.items()
-                })
-            for root_text in root_texts:
-                _add(_historical_global_binstubs(
-                    cmd, root_env, default_dir, root_text, bind_root=True,
-                ))
-                _add(_historical_global_binstubs(
-                    cmd, root_env, default_dir, root_text, bind_root=False,
-                ))
-    return allowed
+        names.extend((cmd, f"{cmd}.sh", f"{cmd}.ps1", f"{cmd}.cmd"))
+    return tuple(dict.fromkeys(names))
 
 
 def plan_step(step: RuntimeUpdateStep, *, force: bool) -> RuntimeUpdateStep:
@@ -655,12 +468,14 @@ class PreparedApplication:
 
     def verify_global_commands(
         self, root: Path, environment: Mapping[str, str], *, home: Path | None = None,
-    ) -> dict[str, str | None]:
-        """Fail closed if any existing ``~/.local/bin/<cmd>*`` is not an authentic app front door.
+    ) -> None:
+        """Validate ``~/.local/bin`` ancestry and bounded ordinary targets in the declared scope.
 
-        Returns the verified per-filename SHA-256 baseline (``None`` when absent) for the
-        child installer's target ``~/.local/bin`` so publication can re-verify under its
-        target leases without a TOCTOU window.
+        Per ``visions/installer/README.md#authoritative-runtime-replacement``, explicit
+        app-footprint updates replace bounded ordinary launchers within the application's
+        declared ``commands`` scope without depending on incumbent launcher provenance,
+        while refusing symlinked/reparse parents or non-ordinary/oversized files and
+        leaving unrelated commands and user state untouched.
         """
         from . import reconcile
 
@@ -675,11 +490,7 @@ class PreparedApplication:
             or not isinstance(default_dir, str) or not _APP_DIR_RE.fullmatch(default_dir)
         ):
             raise ValueError("Prepared application declaration lacks valid global command metadata")
-        bindings = list(dict.fromkeys([
-            (root_env, default_dir),
-            *_incumbent_binding_specs(root, self.component),
-        ]))
-        allowed = _allowed_application_global_commands(root, self.component, commands, bindings)
+        filenames = _declared_global_filenames(commands)
         primary_home = home if home is not None else reconcile._home()
         homes: list[Path] = [primary_home]
         raw_env_home = (
@@ -687,24 +498,18 @@ class PreparedApplication:
             if os.name == "nt"
             else environment.get("HOME")
         )
-        child_home = primary_home
         if raw_env_home:
             env_home = Path(raw_env_home)
-            if env_home.is_absolute():
-                child_home = env_home
-                if not any(reconcile._same_path(env_home, h) for h in homes):
-                    homes.append(env_home)
-        child_baseline: dict[str, str | None] = {filename: None for filename in allowed}
+            if env_home.is_absolute() and not any(reconcile._same_path(env_home, h) for h in homes):
+                homes.append(env_home)
         for candidate_home in homes:
             directory = candidate_home / ".local" / "bin"
             # Always validate ancestry even when ``bin`` does not exist yet so a linked
             # ``~/.local`` parent cannot redirect first-time publication.
             _require_ordinary_dir(directory)
-            is_child_target = reconcile._same_path(candidate_home, child_home)
             if not os.path.lexists(directory):
                 continue
-            unrecognized: list[str] = []
-            for filename, expected_forms in allowed.items():
+            for filename in filenames:
                 path = directory / filename
                 if not os.path.lexists(path):
                     continue
@@ -717,18 +522,6 @@ class PreparedApplication:
                     raise ValueError(
                         f"Command ownership conflict: global command is not a bounded regular file: {path}"
                     )
-                raw = path.read_bytes()
-                if raw.replace(b"\r\n", b"\n") not in expected_forms:
-                    unrecognized.append(filename)
-                elif is_child_target:
-                    child_baseline[filename] = hashlib.sha256(raw).hexdigest()
-            if unrecognized:
-                names = ", ".join(sorted(unrecognized))
-                raise ValueError(
-                    "Command ownership conflict: Unrecognized global commands cannot be "
-                    f"replaced without incumbent ownership ({names})."
-                )
-        return child_baseline
 
     def argv(self, root: Path, *, repair: bool) -> tuple[str, ...]:
         uv = shutil.which("uv")

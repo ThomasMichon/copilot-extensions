@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -16,20 +15,16 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import app_footprint, reconcile, update_events, update_runtime, update_runtime_plan
+from agent_worktrees import reconcile, update_events, update_runtime, update_runtime_plan
 from agent_worktrees import update_runtime_application as ura
-from agent_worktrees.update_runtime_application import (
-    GLOBAL_COMMAND_BASELINE_ENV,
-    PreparedApplication,
-    _historical_global_binstubs,
-)
+from agent_worktrees.update_runtime_application import PreparedApplication
 from agent_worktrees.update_runtime_source import PIN_ENV, PreparedRuntimeSource
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load_canonical_binstubs() -> ModuleType:
-    """Load canonical libs/installer-engine/runtime_application_binstubs.py independently of ura."""
+    """Load canonical libs/installer-engine/runtime_application_binstubs.py."""
     path = ROOT / "libs" / "installer-engine" / "runtime_application_binstubs.py"
     spec = importlib.util.spec_from_file_location("_e27_canonical_binstubs", path)
     assert spec is not None and spec.loader is not None
@@ -195,10 +190,8 @@ def _setup_app_footprint_step(
 def test_e27_selector_new_app_update_accepts_authentic_app_front_doors_without_legacy_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """On selector=new, authentic post-#15940 app front doors pass and carry baseline digests to install."""
-    monkeypatch.setattr(ura, "_TRUSTED_BINSTUBS_CACHE", None)
+    """On selector=new, authentic post-#15940 app front doors pass and run install_source directly."""
     home, owner, app_root, step = _setup_app_footprint_step(tmp_path, monkeypatch)
-    # Render using canonical libs/installer-engine directly, independent of ura._load_trusted_binstubs_module.
     canonical = _load_canonical_binstubs()
     rendered: dict[str, str] = canonical.global_binstubs(
         "agent-worktrees", "AGENT_WORKTREES_HOME", ".agent-worktrees", root=app_root,
@@ -206,11 +199,8 @@ def test_e27_selector_new_app_update_accepts_authentic_app_front_doors_without_l
     assert "INHERITED_PIN" in rendered["agent-worktrees.cmd"]
     local_bin = home / ".local" / "bin"
     local_bin.mkdir(parents=True)
-    expected_baseline: dict[str, str] = {}
     for filename, text in rendered.items():
-        raw = text.encode("utf-8")
-        (local_bin / filename).write_bytes(raw)
-        expected_baseline[filename] = hashlib.sha256(raw).hexdigest()
+        (local_bin / filename).write_bytes(text.encode("utf-8"))
 
     captured: list[tuple[list[str], dict[str, str]]] = []
 
@@ -228,142 +218,24 @@ def test_e27_selector_new_app_update_accepts_authentic_app_front_doors_without_l
     assert "--install-application" in invoked
     assert invoked[invoked.index("--root") + 1] == str(app_root)
     assert child_env[PIN_ENV] == step.source.identity  # type: ignore[union-attr]
-    assert json.loads(child_env[GLOBAL_COMMAND_BASELINE_ENV]) == expected_baseline
 
 
-@pytest.mark.parametrize("bind_root", [True, False])
-def test_e27_selector_new_accepts_historical_pre_15940_app_front_doors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bind_root: bool,
+def test_e27_explicit_update_replaces_damaged_declared_launchers_while_preserving_unrelated_and_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pre-#15940 (and pre-#15751) app-footprint front doors for the same app root are admitted."""
-    home, _owner, app_root, step = _setup_app_footprint_step(tmp_path, monkeypatch)
+    """Authoritative replacement replaces damaged declared launchers without touching unrelated commands or state."""
+    home, owner, app_root, step = _setup_app_footprint_step(tmp_path, monkeypatch)
     local_bin = home / ".local" / "bin"
     local_bin.mkdir(parents=True)
-    rendered = _historical_global_binstubs(
-        "agent-worktrees", "AGENT_WORKTREES_HOME", ".agent-worktrees",
-        str(app_root), bind_root=bind_root,
-    )
-    for filename, text in rendered.items():
-        (local_bin / filename).write_text(text, encoding="utf-8", newline="")
+    for filename in ("agent-worktrees", "agent-worktrees.sh", "agent-worktrees.ps1", "agent-worktrees.cmd"):
+        (local_bin / filename).write_bytes(b"damaged or unrecognized old launcher\n")
+    unrelated = local_bin / "another-command"
+    unrelated.write_bytes(b"unrelated command\n")
+    state_db = app_root / "state" / "application.db"
+    state_db.parent.mkdir(parents=True, exist_ok=True)
+    state_db.write_bytes(b"preserved application state")
 
-    captured: list[list[str]] = []
-
-    def fake_human(argv: list[str], **_kw: Any) -> SimpleNamespace:
-        captured.append(argv)
-        return SimpleNamespace(status="OK", diagnostics=None)
-
-    monkeypatch.setattr(update_runtime, "_run_human_installer", fake_human)
-    monkeypatch.setattr(update_events, "installer_diagnostics", lambda *_a, **_kw: None)
-    assert update_runtime._execute_runtime_step(step) == "OK"
-    assert len(captured) == 1 and "--install-application" in captured[0]
-
-
-def test_e27_selector_new_refuses_foreign_or_tampered_global_commands(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Truly foreign or user-modified ~/.local/bin/<app>* commands are still refused fail-closed."""
-    home, _owner, _app_root, step = _setup_app_footprint_step(tmp_path, monkeypatch)
-    local_bin = home / ".local" / "bin"
-    local_bin.mkdir(parents=True)
-    (local_bin / "agent-worktrees.ps1").write_text("# custom user wrapper\nWrite-Host 'hi'\n", encoding="utf-8")
-
-    monkeypatch.setattr(
-        update_runtime, "_run_human_installer",
-        lambda *_a, **_kw: pytest.fail("foreign global command must refuse before running installer"),
-    )
-    status = update_runtime._execute_runtime_step(step)
-    assert "prepared source execution refused:" in status
-    assert "Command ownership conflict" in status
-    assert "agent-worktrees.ps1" in status
-
-
-def test_e27_selector_legacy_still_wraps_with_command_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """On selector=legacy, prepared application installs keep legacy command_binding.py wrapping."""
-    _home, owner, _legacy_root, step = _setup_app_footprint_step(
-        tmp_path, monkeypatch, selector="legacy",
-    )
-    captured: list[list[str]] = []
-
-    def fake_human(argv: list[str], **_kw: Any) -> SimpleNamespace:
-        captured.append(argv)
-        return SimpleNamespace(status="OK", diagnostics=None)
-
-    monkeypatch.setattr(update_runtime, "_run_human_installer", fake_human)
-    monkeypatch.setattr(update_events, "installer_diagnostics", lambda *_a, **_kw: None)
-    assert update_runtime._execute_runtime_step(step) == "OK"
-    assert len(captured) == 1
-    assert captured[0][3] == str(owner / "scripts" / "command_binding.py")
-    assert "--deferred-runtime" in captured[0]
-
-
-def test_e27_verify_global_commands_refuses_linked_parent_when_bin_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Ancestry validation refuses a symlinked ~/.local parent even when ~/.local/bin does not exist yet."""
-    home, _owner, app_root, step = _setup_app_footprint_step(tmp_path, monkeypatch)
-    assert step.source is not None and step.source.application is not None
-    outside = tmp_path / "outside-local"
-    outside.mkdir()
-    local_dir = home / ".local"
-    try:
-        os.symlink(outside, local_dir, target_is_directory=True)
-    except OSError:
-        # Windows without symlink privilege: simulate linked ancestor via _is_indirect.
-        local_dir.mkdir()
-        real_indirect = ura._is_indirect
-        monkeypatch.setattr(ura, "_is_indirect", lambda p: p == local_dir or real_indirect(p))
-    assert not (local_dir / "bin").exists()
-    with pytest.raises(ValueError, match="global command directory is linked"):
-        step.source.application.verify_global_commands(app_root, step.environment)
-
-
-def test_e27_loader_selects_running_slot_renderer_even_with_extended_sys_prefix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Physical samefile comparison selects the running slot's renderer even when sys.prefix carries \\\\?\\."""
-    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
-    slot = app_root / "versions" / "1.38.5"
-    venv = slot / ".venv"
-    venv.mkdir(parents=True)
-    marker_renderer = slot / "runtime_application_binstubs.py"
-    marker_renderer.write_text("SELECTED_FROM_SLOT = True\n", encoding="utf-8")
-
-    monkeypatch.setattr(ura, "_TRUSTED_BINSTUBS_CACHE", None)
-    monkeypatch.setattr(app_footprint, "current", lambda: app_footprint.Layout(app_root))
-    extended_prefix = f"\\\\?\\{venv.resolve()}" if os.name == "nt" else str(venv.resolve())
-    monkeypatch.setattr(sys, "prefix", extended_prefix)
-
-    loaded = ura._load_trusted_binstubs_module()
-    assert getattr(loaded, "SELECTED_FROM_SLOT", False) is True
-
-
-def test_e27_publication_aborts_if_command_replaced_between_verification_and_install_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """TOCTOU regression: a foreign wrapper written after verify_global_commands() is refused under target_leases."""
-    home, _owner, app_root, step = _setup_app_footprint_step(tmp_path, monkeypatch)
-    assert step.source is not None and step.source.application is not None
-    canonical = _load_canonical_binstubs()
-    rendered: dict[str, str] = canonical.global_binstubs(
-        "agent-worktrees", "AGENT_WORKTREES_HOME", ".agent-worktrees", root=app_root,
-    )
-    local_bin = home / ".local" / "bin"
-    local_bin.mkdir(parents=True)
-    for filename, text in rendered.items():
-        (local_bin / filename).write_bytes(text.encode("utf-8"))
-
-    # 1. Preflight verifies authentic front doors and captures baseline digests.
-    baseline = step.source.application.verify_global_commands(app_root, step.environment)
-
-    # 2. Between preflight verification and install.py's snapshot of `previous`, a foreign
-    #    wrapper replaces agent-worktrees.ps1.
-    foreign = b"# foreign wrapper inserted after verification\r\nexit 42\r\n"
-    target_ps1 = local_bin / "agent-worktrees.ps1"
-    target_ps1.write_bytes(foreign)
-
-    # 3. Run canonical runtime_application_install.install() with the carried baseline env.
+    # Wire the executor to actually invoke canonical runtime_application_install.install() on a staged slot.
     install_mod_path = ROOT / "libs" / "installer-engine" / "runtime_application_install.py"
     spec = importlib.util.spec_from_file_location("_e27_app_install", install_mod_path)
     assert spec is not None and spec.loader is not None
@@ -389,7 +261,7 @@ def test_e27_publication_aborts_if_command_replaced_between_verification_and_ins
     }
     fake_pub = SimpleNamespace(
         target_leases=lambda *_a, **_kw: nullcontext(),
-        publish_selectors=lambda *_a, **_kw: pytest.fail("must not publish selectors on baseline mismatch"),
+        publish_selectors=lambda root, ver, *_a: (root / "current-version").write_text(f"{ver}\n", encoding="utf-8"),
     )
     fake_runtime = SimpleNamespace(
         is_complete=lambda *_a, **_kw: True,
@@ -403,11 +275,92 @@ def test_e27_publication_aborts_if_command_replaced_between_verification_and_ins
     monkeypatch.setattr(app_install, "_publication_current", lambda *_a, **_kw: False)
     monkeypatch.setattr(app_install, "_run", lambda *_a, **_kw: None)
     monkeypatch.setattr(app_install, "_qualified", lambda *_a, **_kw: nullcontext((fake_runtime, lambda: None)))
-    monkeypatch.setenv(GLOBAL_COMMAND_BASELINE_ENV, json.dumps(baseline, sort_keys=True))
 
-    with pytest.raises(RuntimeError, match="changed since ownership verification"):
-        app_install.install(slot, stage=False, global_bin=local_bin)
+    invoked: list[list[str]] = []
 
-    # Foreign wrapper was never overwritten!
-    assert target_ps1.read_bytes() == foreign
+    def fake_human(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        invoked.append(argv)
+        res = app_install.install(slot, stage=False, global_bin=local_bin)
+        assert res["state"] == "installed"
+        return SimpleNamespace(status="OK", diagnostics=None)
+
+    monkeypatch.setattr(update_runtime, "_run_human_installer", fake_human)
+    monkeypatch.setattr(update_events, "installer_diagnostics", lambda *_a, **_kw: None)
+
+    assert update_runtime._execute_runtime_step(step) == "OK"
+    assert len(invoked) == 1
+    assert str(owner / "scripts" / "command_binding.py") not in invoked[0]
+    canonical = _load_canonical_binstubs()
+    expected: dict[str, str] = canonical.global_binstubs(
+        "agent-worktrees", "AGENT_WORKTREES_HOME", ".agent-worktrees", root=app_root,
+    )
+    for filename, text in expected.items():
+        assert (local_bin / filename).read_bytes() == text.encode("utf-8")
+    assert unrelated.read_bytes() == b"unrelated command\n"
+    assert state_db.read_bytes() == b"preserved application state"
+
+
+@pytest.mark.parametrize("fault", ["linked-parent", "linked-command", "directory-command", "oversized-command"])
+def test_e27_selector_new_refuses_linked_non_regular_or_oversized_global_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    """Symlinked/reparse parents (even when bin is absent), linked files, dirs, and >64 KiB targets fail closed."""
+    home, _owner, _app_root, step = _setup_app_footprint_step(tmp_path, monkeypatch)
+    local_dir = home / ".local"
+    local_bin = local_dir / "bin"
+    if fault == "linked-parent":
+        outside = tmp_path / "outside-local"
+        outside.mkdir()
+        try:
+            os.symlink(outside, local_dir, target_is_directory=True)
+        except OSError:
+            local_dir.mkdir()
+            real_indirect = ura._is_indirect
+            monkeypatch.setattr(ura, "_is_indirect", lambda p: p == local_dir or real_indirect(p))
+        assert not local_bin.exists()
+    else:
+        local_bin.mkdir(parents=True)
+        target = local_bin / "agent-worktrees.ps1"
+        if fault == "linked-command":
+            outside_file = tmp_path / "outside.ps1"
+            outside_file.write_text("# external\n", encoding="utf-8")
+            try:
+                os.symlink(outside_file, target)
+            except OSError:
+                target.write_text("# external\n", encoding="utf-8")
+                real_indirect = ura._is_indirect
+                monkeypatch.setattr(ura, "_is_indirect", lambda p: p == target or real_indirect(p))
+        elif fault == "directory-command":
+            target.mkdir()
+        else:
+            target.write_bytes(b"x" * 65537)
+
+    monkeypatch.setattr(
+        update_runtime, "_run_human_installer",
+        lambda *_a, **_kw: pytest.fail("invalid global target must refuse before running installer"),
+    )
+    status = update_runtime._execute_runtime_step(step)
+    assert "prepared source execution refused:" in status
+    assert "Command ownership conflict" in status
+
+
+def test_e27_selector_legacy_still_wraps_with_command_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On selector=legacy, prepared application installs keep legacy command_binding.py wrapping."""
+    _home, owner, _legacy_root, step = _setup_app_footprint_step(
+        tmp_path, monkeypatch, selector="legacy",
+    )
+    captured: list[list[str]] = []
+
+    def fake_human(argv: list[str], **_kw: Any) -> SimpleNamespace:
+        captured.append(argv)
+        return SimpleNamespace(status="OK", diagnostics=None)
+
+    monkeypatch.setattr(update_runtime, "_run_human_installer", fake_human)
+    monkeypatch.setattr(update_events, "installer_diagnostics", lambda *_a, **_kw: None)
+    assert update_runtime._execute_runtime_step(step) == "OK"
+    assert len(captured) == 1
+    assert captured[0][3] == str(owner / "scripts" / "command_binding.py")
+    assert "--deferred-runtime" in captured[0]
 
