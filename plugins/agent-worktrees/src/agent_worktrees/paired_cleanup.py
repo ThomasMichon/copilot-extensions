@@ -307,6 +307,8 @@ def reap_pair(
                             )
                             result["removed"] = all(_absent(subject.worktree_path) for subject in members)
                             if failures:
+                                if not result["removed"] and any(_absent(subject.worktree_path) for subject in members):
+                                    result["partial_removal"] = True
                                 return failures, warnings
                         for member, conf in zip(members, configs):
                             if member.branch != conf.default_repo.default_branch and _branch_head(member, conf) is not None:

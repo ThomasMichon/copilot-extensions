@@ -103,11 +103,12 @@ def handle_paired_cleanup(args: argparse.Namespace, worktree_ids: list[str]) -> 
                 "worktree_id": wid,
                 "reason": outcome.get("reason") or "pair already retired",
             })
-        elif outcome.get("removed"):
+        elif outcome.get("removed") or outcome.get("partial_removal"):
             entry: dict[str, Any] = {
                 "worktree_id": wid,
-                "removed": True,
-                "reason": outcome.get("reason") or "checkouts removed; completion incomplete",
+                "removed": bool(outcome.get("removed")),
+                "partial_removal": bool(outcome.get("partial_removal")),
+                "reason": outcome.get("reason") or "checkouts partially or fully removed; completion incomplete",
             }
             warnings = list(outcome.get("warnings") or [])
             if warnings:
