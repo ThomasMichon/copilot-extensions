@@ -29,6 +29,15 @@ MAX_OVERRIDE_BYTES = 65536
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 APP_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 REGISTERED_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_MARKETPLACE_JSON_CANDIDATES = (
+    ".github/plugin/marketplace.json",
+    ".claude-plugin/marketplace.json",
+)
+_PLUGIN_JSON_CANDIDATES = (
+    "plugin.json",
+    ".github/plugin/plugin.json",
+    ".claude-plugin/plugin.json",
+)
 
 _RAW_SOURCE_REFS = frozenset({
     "dev",
@@ -216,6 +225,9 @@ def validate_local_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         _validate_relative_wheels_dir(wheels_dir)
     elif wheels_dir is not None:
         _validate_relative_wheels_dir(wheels_dir)
+    marketplace_dir = manifest.get("marketplace_dir")
+    if marketplace_dir is not None:
+        _validate_relative_path(marketplace_dir, field="marketplace_dir")
     return manifest
 
 
@@ -626,6 +638,73 @@ def validate_promoted_commit(
     )
 
 
+def _validate_marketplace_directory(marketplace_path: Path, *, content_root: Path) -> Path:
+    _ordinary(marketplace_path)
+    if not marketplace_path.is_dir() or not marketplace_path.resolve().is_relative_to(content_root.resolve()):
+        raise PromotedFootprintError(
+            f"Promoted-footprint marketplace directory is missing or outside footprint: {marketplace_path}"
+        )
+    market_changefiles = marketplace_path / ".changefiles"
+    if market_changefiles.exists() or market_changefiles.is_symlink():
+        raise PromotedFootprintError(
+            f"Promoted-footprint marketplace directory unexpectedly contains .changefiles: {marketplace_path}"
+        )
+    manifest_file = next(
+        (marketplace_path / rel for rel in _MARKETPLACE_JSON_CANDIDATES
+         if (marketplace_path / rel).exists() or (marketplace_path / rel).is_symlink()),
+        None,
+    )
+    if manifest_file is None:
+        raise PromotedFootprintError(
+            f"Promoted-footprint marketplace directory is missing marketplace.json: {marketplace_path}"
+        )
+    parsed = _read_ordinary_json(manifest_file, label="marketplace.json")
+    plugins = parsed.get("plugins")
+    if not isinstance(plugins, list) or not plugins:
+        raise PromotedFootprintError(
+            f"Promoted-footprint marketplace.json must declare a non-empty plugins list: {manifest_file}"
+        )
+    resolved_market = marketplace_path.resolve()
+    for index, entry in enumerate(plugins):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+            raise PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugins[{index}] is malformed: {manifest_file}"
+            )
+        raw_source = entry.get("source")
+        if (
+            not isinstance(raw_source, str) or not raw_source or raw_source != raw_source.strip()
+            or raw_source.startswith(("/", "\\")) or "\\" in raw_source or ":" in raw_source
+        ):
+            raise PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} lacks a valid relative source"
+            )
+        source_rel = PurePosixPath(raw_source)
+        parts = tuple(part for part in source_rel.parts if part != ".")
+        if source_rel.is_absolute() or any(part == ".." for part in source_rel.parts) or not parts:
+            raise PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} escapes marketplace root"
+            )
+        plugin_dir = marketplace_path.joinpath(*parts)
+        _ordinary(plugin_dir)
+        if not plugin_dir.is_dir() or not plugin_dir.resolve().is_relative_to(resolved_market):
+            raise PromotedFootprintError(
+                f"Promoted-footprint marketplace is missing plugin directory for {entry['name']!r}: {plugin_dir}"
+            )
+        has_plugin_json = False
+        for rel in _PLUGIN_JSON_CANDIDATES:
+            pj = plugin_dir / rel
+            if pj.exists() or pj.is_symlink():
+                _ordinary(pj)
+                if pj.is_file():
+                    has_plugin_json = True
+                    break
+        if not has_plugin_json:
+            raise PromotedFootprintError(
+                f"Promoted-footprint marketplace plugin {entry['name']!r} is missing plugin.json: {plugin_dir}"
+            )
+    return marketplace_path
+
+
 def validate_promoted_directory(
     directory: Path, *, deadline: float | None = None,
 ) -> dict[str, Any]:
@@ -685,6 +764,12 @@ def validate_promoted_directory(
                 raise PromotedFootprintError(
                     f"Promoted-footprint wheels directory is missing or outside footprint: {wheels_path}"
                 )
+        marketplace_path: Path | None = None
+        marketplace_rel = manifest.get("marketplace_dir")
+        if marketplace_rel is not None:
+            marketplace_path = _validate_marketplace_directory(
+                target / marketplace_rel, content_root=content_root,
+            )
         for app in manifest["apps"]:
             candidates = (content_root / "apps" / app, content_root / "footprint" / "apps" / app)
             found = None
@@ -702,6 +787,7 @@ def validate_promoted_directory(
             "kind": manifest["kind"],
             "root": str(target),
             **({"generation_root": str(content_root)} if generation_rel is not None else {}),
+            **({"marketplace_root": str(marketplace_path)} if marketplace_path is not None else {}),
             "marker": LOCAL_MANIFEST_NAME,
             "manifest": manifest,
         }
@@ -772,6 +858,28 @@ def promoted_generation_root(directory: Path, metadata: dict[str, Any]) -> Path:
     if isinstance(generation_root, str) and generation_root:
         return Path(generation_root)
     return Path(directory)
+
+
+def promoted_marketplace_dir(directory: Path, metadata: dict[str, Any]) -> Path | None:
+    """Return the validated materialized marketplace root for a promoted footprint, or ``None``.
+
+    Local-promotion generations must explicitly declare ``marketplace_dir`` in
+    ``promoted-footprint.json`` (validated into ``metadata["marketplace_root"]``);
+    older generations that only staged manifest JSON stubs under ``marketplace/``
+    without declaring ``marketplace_dir`` return ``None``.
+    """
+    marketplace_root = metadata.get("marketplace_root")
+    if isinstance(marketplace_root, str) and marketplace_root:
+        return Path(marketplace_root)
+    if metadata.get("kind") == "promoted-checkout":
+        candidate = Path(directory)
+        if any(
+            (candidate / rel).exists() or (candidate / rel).is_symlink()
+            for rel in _MARKETPLACE_JSON_CANDIDATES
+        ):
+            return _validate_marketplace_directory(candidate, content_root=candidate)
+        return None
+    return None
 
 
 def default_override_root() -> Path:
