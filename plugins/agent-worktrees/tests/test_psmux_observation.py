@@ -745,6 +745,40 @@ def test_sweep_display_scope_shares_single_membership_observation(
         assert refreshed["live"].clients == 9
         assert len(many_calls) == 1
 
+    # Authoritative session_status() (e.g. pending point refresh before display read)
+    # bypasses the sweep cache even when membership changes after sweep enumeration.
+    monkeypatch.setattr(mux_observation, "observe_psmux_many", orig_many)
+    current_membership: dict[str, tuple[str, int, str]] = {
+        "wt-live": ("wt-live", 1, "$1:100"),
+    }
+    monkeypatch.setattr(reader, "observe_memberships", lambda **kw: dict(current_membership))
+    authoritative_calls: list[list[str]] = []
+
+    def live_many(names: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+        authoritative_calls.append(list(names))
+        return {
+            name: (
+                Observation("present", clients=current_membership[name][1], incarnation=current_membership[name][2])
+                if name in current_membership
+                else Observation("absent")
+            )
+            for name in names
+        }
+
+    with adapter.sweep_display_scope():
+        assert status_monitor_discovery.list_sessions("psmux") == {"wt-live": (1, "$1:100")}
+        # Membership changes after enumeration: wt-live exits before point refresh.
+        current_membership.clear()
+        monkeypatch.setattr(mux_observation, "observe_psmux_many", live_many)
+        monkeypatch.setattr(adapter, "_DEFAULT_OBSERVE_PSMUX_MANY", live_many)
+        # Display read still sees sweep cache; authoritative session_status() bypasses it.
+        cached_disp = adapter.display_status(["live"])
+        assert cached_disp["live"].exists and cached_disp["live"].clients == 1
+        assert authoritative_calls == []
+        auth = adapter.session_status(["live"], strict=True)
+        assert auth["live"].observed and not auth["live"].exists and auth["live"].clients == 0
+        assert authoritative_calls == [["wt-live"]]
+
     # Failed membership observation never seeds a stale cache; display_status falls back.
     monkeypatch.setattr(mux_observation, "observe_psmux_many", orig_many)
     monkeypatch.setattr(

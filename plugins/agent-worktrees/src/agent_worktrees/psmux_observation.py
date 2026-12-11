@@ -185,7 +185,8 @@ def session_status(
 
     deadline = time.monotonic() + min(timeout, 5)
     display_budget = min(timeout, 1) if strict else min(timeout, 5)
-    result = display_status(worktree_ids, timeout=display_budget)
+    with bypass_sweep_display_scope():
+        result = display_status(worktree_ids, timeout=display_budget)
     if strict and any(not info.observed for info in result.values()):
         remaining = deadline - time.monotonic()
         if remaining <= 0:

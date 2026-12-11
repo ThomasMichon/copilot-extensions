@@ -430,9 +430,16 @@ def is_dehydrated(record: Any) -> bool:
     """Whether a tracking record's missing checkout is held rather than gone."""
     if record is None:
         return False
+    from . import display_observation_memo
+
     path = getattr(record, "worktree_path", "")
     worktree_id = getattr(record, "worktree_id", "")
-    if isinstance(path, str) and path and not (isinstance(worktree_id, str) and worktree_id.startswith(".")):
+    if (
+        display_observation_memo.active()
+        and isinstance(path, str)
+        and path
+        and not (isinstance(worktree_id, str) and worktree_id.startswith("."))
+    ):
         index = catalog_index(Path(path).parent)
         if index.directory_unreadable:
             return True

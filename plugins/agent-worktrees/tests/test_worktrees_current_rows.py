@@ -185,3 +185,81 @@ def test_worktrees_current_rows_publish_real_unavailable_observations(tmp_path: 
     store.publish("project", [row], observed_at=123)
     assert store.read("project")["worktrees"] == [row]
     assert projection.read_advisory(tmp_path / "current.sqlite3", "project")["worktrees"] == [row]
+
+
+def test_record_lookup_scope_reuses_seeded_records_and_respects_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import controller_lineage
+
+    controller = tracking.WorktreeRecord(
+        worktree_id="parent",
+        branch="worktree/parent",
+        worktree_path=str(tmp_path / "parent"),
+        repo="example",
+        machine="host",
+        platform="windows",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+        sessions=[
+            tracking.SessionEntry("first", "2026-01-01T00:00:00", state="handed-off", successor="second"),
+            tracking.SessionEntry("second", "2026-01-02T00:00:00", predecessor="first"),
+        ],
+    )
+    child = tracking.WorktreeRecord(
+        worktree_id="child",
+        branch="worktree/child",
+        worktree_path=str(tmp_path / "child"),
+        repo="example",
+        machine="host",
+        platform="windows",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+        controllers=[
+            tracking.ControllerRelation(
+                kind="session",
+                source="explicit",
+                relation_revision=1,
+                created_at="2026-01-01T00:00:00",
+                controller_ref="host/example/parent#first",
+                controller_session_id="first",
+            )
+        ],
+    )
+    seeded = {("host", "example", "parent"): controller}
+    load_calls = 0
+
+    def forbidden_load(path: Path, *, copy_result: bool = True) -> tracking.WorktreeRecord:
+        nonlocal load_calls
+        load_calls += 1
+        raise AssertionError(f"unexpected load_record({path}, copy_result={copy_result})")
+
+    monkeypatch.setattr(tracking, "load_record", forbidden_load)
+    with controller_lineage.record_lookup_scope(seeded):
+        findings = controller_lineage.controller_findings(child, local_machine="host")
+    assert load_calls == 0
+    assert findings[0]["status"] == "resolved"
+    assert findings[0]["terminal_session_id"] == "second"
+
+    # Explicit monkeypatch of _default_record_loader bypasses seeded scope.
+    custom_calls: list[tuple[str, str]] = []
+
+    def custom_loader(project: str, worktree_id: str) -> tracking.WorktreeRecord | None:
+        custom_calls.append((project, worktree_id))
+        return None
+
+    monkeypatch.setattr(controller_lineage, "_default_record_loader", custom_loader)
+    with controller_lineage.record_lookup_scope(seeded):
+        findings2 = controller_lineage.controller_findings(child, local_machine="host")
+    assert custom_calls == [("example", "parent")]
+    assert findings2[0]["status"] == "missing-record"
+
