@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve @copilot-extensions --plugin-dir arguments from the active local promoted-footprint marketplace override in agent-bridge without falling back to installed-plugins when overridden",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}
