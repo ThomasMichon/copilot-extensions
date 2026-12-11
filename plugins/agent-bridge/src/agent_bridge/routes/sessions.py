@@ -475,11 +475,12 @@ def _enforce_worktree_head_guard(
     from ..worktree_head import resolve_head
 
     head = resolve_head(worktree_id)
-    if not head.occupied:
+    if not head.occupied and not head.pending_handoff:
         return
-    if head.active and allow_active_anchor:
+    pending = head.pending_handoff
+    if not pending and head.active and allow_active_anchor:
         return
-    if head.active and head.head_session and mgr is not None:
+    if not pending and head.active and head.head_session and mgr is not None:
         from ..placement_admission import known_worktree_session_ids
 
         if head.head_session not in known_worktree_session_ids(mgr, worktree_id):
@@ -488,7 +489,6 @@ def _enforce_worktree_head_guard(
                 worktree_id, head.head_session,
             )
             return
-    pending = head.occupied and not head.active
     raise HTTPException(
         status_code=409,
         detail={

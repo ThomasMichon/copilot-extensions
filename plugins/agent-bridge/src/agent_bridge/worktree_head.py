@@ -55,6 +55,12 @@ class HeadInfo:
     head_session: str | None = None
     state: str | None = None
     tracked: bool = False
+    has_pending_handoff: bool = False
+
+    @property
+    def pending_handoff(self) -> bool:
+        """True when a numbered handoff is pending, even alongside an active head."""
+        return bool(self.has_pending_handoff or (self.occupied and not self.active))
 
 
 _UNKNOWN = HeadInfo(
@@ -141,10 +147,21 @@ def parse_head_payload(stdout: str | None) -> HeadInfo:
         return _UNKNOWN
     head = doc.get("head_session")
     active = bool(doc.get("active"))
+    occupied = bool(doc.get("occupied", active))
+    raw_pending = doc.get("pending_handoffs")
+    if isinstance(raw_pending, bool):
+        has_pending = raw_pending
+    elif isinstance(raw_pending, (int, float)):
+        has_pending = raw_pending > 0
+    elif isinstance(raw_pending, (list, tuple, dict)):
+        has_pending = bool(raw_pending)
+    else:
+        has_pending = bool(occupied and not active)
     return HeadInfo(
         active=active,
-        occupied=bool(doc.get("occupied", active)),
+        occupied=occupied or has_pending,
         head_session=head if isinstance(head, str) else None,
         state=doc.get("state") if isinstance(doc.get("state"), str) else None,
         tracked=bool(doc.get("tracked")),
+        has_pending_handoff=has_pending,
     )

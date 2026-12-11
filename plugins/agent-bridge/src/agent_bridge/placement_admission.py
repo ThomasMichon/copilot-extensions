@@ -52,18 +52,23 @@ _JOIN_ACTIVE_OR_UNSUPERSEDED_SQL = (
 )
 
 
-def _is_reactivated_row(row: Mapping[str, Any] | None) -> bool:
-    """Return True if persisted ``config_json`` marks a reactivated predecessor assignment."""
+def _config_flag(row: Mapping[str, Any] | None, key: str) -> bool:
+    """Return True if persisted ``config_json`` has a truthy boolean flag ``key``."""
     if not row:
         return False
     raw = row.get("config_json")
-    if not isinstance(raw, str) or "placement_reactivated" not in raw:
+    if not isinstance(raw, str) or key not in raw:
         return False
     try:
         parsed = _json.loads(raw)
     except ValueError:
         return False
-    return isinstance(parsed, dict) and bool(parsed.get("placement_reactivated"))
+    return isinstance(parsed, dict) and bool(parsed.get(key))
+
+
+def _is_reactivated_row(row: Mapping[str, Any] | None) -> bool:
+    """Return True if persisted ``config_json`` marks a reactivated predecessor assignment."""
+    return _config_flag(row, "placement_reactivated")
 
 
 class PlacementAdmissionError(ValueError):
@@ -348,6 +353,7 @@ def _anchor_session_ids(
     now: float,
     local_machine: str | None,
     foreign_machines: frozenset[str] = frozenset(),
+    skip_additional_coresidents: bool = False,
     live_canonical_overrides: Mapping[str, str] | None = None,
     session_canonical_overrides: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
@@ -359,11 +365,16 @@ def _anchor_session_ids(
         "SELECT id, status, target_dir, "
         "CASE WHEN json_valid(config_json) = 1 "
         "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir, "
+        "CASE WHEN json_valid(config_json) = 1 "
+        "AND json_extract(config_json, '$.allow_additional_anchor') = 1 "
+        "THEN 1 ELSE 0 END AS is_additional, "
         "json_extract(target_json, '$.worktree_id') AS wid "
         f"FROM sessions WHERE status != 'ended' AND {_ACTIVE_OR_UNSUPERSEDED_SQL} AND target_type = 'local'",
     ).fetchall():
         sid = row["id"]
         if sid in exclude:
+            continue
+        if skip_additional_coresidents and row["is_additional"]:
             continue
         row_dirs = {
             d for d in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"]))
@@ -485,13 +496,17 @@ def assert_placement_free_in_tx(
         return
 
     if worktree_id:
+        skip_additional = bool(eff_anchor_keys and exclude)
         for row in conn.execute(
-            "SELECT id, status FROM sessions "
+            "SELECT id, status, "
+            "CASE WHEN json_valid(config_json) = 1 "
+            "AND json_extract(config_json, '$.allow_additional_anchor') = 1 "
+            "THEN 1 ELSE 0 END AS is_additional FROM sessions "
             f"WHERE status != 'ended' AND {_ACTIVE_OR_UNSUPERSEDED_SQL} AND target_type = 'local' "
             "AND json_extract(target_json, '$.worktree_id') = ?",
             (worktree_id,),
         ).fetchall():
-            if row["id"] not in exclude:
+            if row["id"] not in exclude and not (skip_additional and row["is_additional"]):
                 raise PlacementAdmissionError(
                     "placement_assigned",
                     f"Workspace {worktree_id} already has an assigned bridge ({row['id']}); "
@@ -624,6 +639,7 @@ def assert_placement_free_in_tx(
             now=ts,
             local_machine=local_host,
             foreign_machines=foreign_machines,
+            skip_additional_coresidents=bool(exclude),
             live_canonical_overrides=overrides,
             session_canonical_overrides=sess_overrides,
         )
@@ -730,6 +746,8 @@ def check_placement_before_start(
             # Consult persisted succession and reactivation: never skip an active
             # or explicitly reactivated predecessor whose historical successor_id is set.
             db_row = manager.db.get_session(existing.session_id)
+            if anchor_keys and exclude and _config_flag(db_row, "allow_additional_anchor"):
+                continue
             if (
                 not ex_active
                 and (
@@ -762,7 +780,9 @@ def check_placement_before_start(
                 )
     local_host = _manager_local_machine(manager)
     foreign_hosts = _manager_foreign_machines(manager)
-    live_overrides = prepare_live_session_canonical_cwds(manager.db)
+    live_overrides = prepare_live_session_canonical_cwds(
+        manager.db, local_machine=local_host, foreign_machines=foreign_hosts,
+    )
     with manager.db._write_lock:
         conn = manager.db._get_conn()
         assert_placement_free_in_tx(
@@ -889,7 +909,7 @@ def enforce_anchor_policy(
     )
     if anchor_key:
         head = resolve_head(anchor_key)
-        if head.occupied and not head.active:
+        if head.pending_handoff:
             raise PlacementAdmissionError(
                 "worktree_head_pending",
                 f"Anchor {anchor_key} has a pending handoff; resolve it before creating another session",

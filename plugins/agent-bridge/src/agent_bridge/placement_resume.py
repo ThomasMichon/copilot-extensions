@@ -13,12 +13,31 @@ if TYPE_CHECKING:
     from .session_manager import SessionManager
 
 
-def prepare_live_session_canonical_cwds(db: Any) -> dict[str, str]:
-    """Resolve canonical paths OUTSIDE DB locks for migrated local live_sessions lacking canonical_cwd."""
-    from .placement_admission import canonical_placement_dir
+def prepare_live_session_canonical_cwds(
+    db: Any,
+    *,
+    local_machine: str | None = None,
+    foreign_machines: frozenset[str] | None = None,
+) -> dict[str, str]:
+    """Resolve canonical paths OUTSIDE DB locks for local live_sessions lacking canonical_cwd."""
+    from .placement_admission import (
+        canonical_placement_dir,
+        is_local_machine_name,
+        local_machine_key,
+    )
 
     if db is None:
         return {}
+    local_host = (
+        local_machine
+        if isinstance(local_machine, str) and local_machine.strip()
+        else local_machine_key(fallback_machine=getattr(db, "_local_machine", None))
+    )
+    foreign_hosts = (
+        foreign_machines
+        if foreign_machines is not None
+        else frozenset(getattr(db, "_foreign_machine_keys", frozenset()))
+    )
     try:
         cols = {
             r[1] if not isinstance(r, Mapping) else r["name"]
@@ -29,15 +48,32 @@ def prepare_live_session_canonical_cwds(db: Any) -> dict[str, str]:
             if "canonical_cwd" in cols
             else "venue IS NULL AND cwd IS NOT NULL"
         )
-        rows = db.execute_read(f"SELECT session_id, cwd FROM live_sessions WHERE {where}")
+        rows = db.execute_read(f"SELECT session_id, cwd, machine FROM live_sessions WHERE {where}")
     except Exception:
         return {}
+    cache: dict[str, tuple[str, str]] = getattr(db, "_legacy_live_cwd_cache", None) or {}
+    db._legacy_live_cwd_cache = cache
+    local_ids: set[str] = set()
     overrides: dict[str, str] = {}
     for row in rows:
         sid = row["session_id"]
-        canon = canonical_placement_dir(row["cwd"])
-        if sid and canon:
+        raw_cwd = row["cwd"]
+        if not sid or not raw_cwd:
+            continue
+        if not is_local_machine_name(row["machine"], local_host, foreign_machines=foreign_hosts):
+            continue
+        local_ids.add(sid)
+        cached = cache.get(sid)
+        if cached is not None and cached[0] == raw_cwd:
+            canon: str | None = cached[1]
+        else:
+            canon = canonical_placement_dir(raw_cwd)
+            if canon:
+                cache[sid] = (raw_cwd, canon)
+        if canon:
             overrides[sid] = canon
+    for stale_sid in set(cache) - local_ids:
+        cache.pop(stale_sid, None)
     return overrides
 
 
@@ -259,7 +295,9 @@ def restore_placement_ownership_for_resume(
     )
     local_host = _manager_local_machine(manager)
     foreign_hosts = _manager_foreign_machines(manager)
-    live_overrides = prepare_live_session_canonical_cwds(manager.db)
+    live_overrides = prepare_live_session_canonical_cwds(
+        manager.db, local_machine=local_host, foreign_machines=foreign_hosts,
+    )
     exclude = {
         sid for sid in (session.session_id, getattr(session, "acp_session_id", None))
         if sid

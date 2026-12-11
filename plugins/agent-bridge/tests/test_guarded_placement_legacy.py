@@ -289,15 +289,16 @@ def test_stop_predecessor_during_handoff_keeps_placement_reserved_until_successo
 
         monkeypatch.setattr(SessionManager, "_connect_via_session_host", _gated_connect)
 
-        handoff_task = asyncio.create_task(
-            manager.handoff_session(pred.session_id, seed_text="brief"),
-        )
+        async def _run_handoff() -> Any:
+            return await manager.handoff_session(pred.session_id, seed_text="brief")
+
+        handoff_task: asyncio.Task[Any] = asyncio.create_task(_run_handoff())
         await asyncio.wait_for(successor_starting.wait(), timeout=5.0)
 
         # Concurrent stop commits for the predecessor while successor is STILL STARTING!
         stop_flag = True
         await manager.stop_session(pred.session_id)
-        assert pred.status == SessionStatus.STOPPED
+        assert pred.status.value == SessionStatus.STOPPED.value
 
         # Placement MUST remain reserved against CLI registration (both worktree and dir).
         cli_during = tmp_db.register_live_session(
@@ -536,7 +537,240 @@ def test_link_succession_commits_links_marker_and_ownership_atomically(
     assert pred_row is not None and pred_row["successor_id"] is None
     assert succ_row is not None and succ_row["predecessor_id"] is None
     assert _json.loads(succ_row["config_json"]).get("placement_replaces") == ["pred-a"]
-    assert tmp_db.get_worktree_ownership("wt-atomic-succ")["session_id"] == "pred-a"
+    owner_row = tmp_db.get_worktree_ownership("wt-atomic-succ")
+    assert owner_row is not None and owner_row["session_id"] == "pred-a"
+
+
+def test_active_anchor_head_with_pending_handoff_blocks_additional_anchor(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An active anchor head alongside pending_handoffs rejects additional-anchor as worktree_head_pending."""
+    import json as _json
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+
+    from agent_bridge.agent_registry_common import AgentConfig
+    from agent_bridge.placement_admission import enforce_anchor_policy
+    from agent_bridge.routes.sessions import _enforce_worktree_head_guard
+    from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_start_models import StartSessionRequest
+    from agent_bridge.worktree_head import parse_head_payload
+
+    anchor_dir = tmp_path / "pending-anchor"
+    anchor_dir.mkdir()
+    parsed = parse_head_payload(_json.dumps({
+        "active": True,
+        "occupied": True,
+        "head_session": "native-head-1",
+        "state": "active",
+        "tracked": True,
+        "pending_handoffs": [{"id": "h1"}],
+    }))
+    assert parsed.active is True
+    assert parsed.pending_handoff is True
+    monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", lambda _wid: parsed)
+
+    cfg = AgentConfig(
+        name="example", cwd=str(anchor_dir), project="example", supports_worktrees=True,
+    )
+    resolver = SimpleNamespace(agents={"example": cfg}, inventory_sources={})
+    mgr = SessionManager(tmp_db)
+    target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    with pytest.raises(PlacementAdmissionError) as refused:
+        enforce_anchor_policy(
+            StartSessionRequest(
+                agent="example", worktree_id="example@anchor",
+                anchor_direct=True, anchor_break_glass="additional-anchor",
+            ),
+            target, resolver, mgr, agent_name="example",
+        )
+    assert refused.value.code == "worktree_head_pending"
+
+    with pytest.raises(HTTPException) as http_refused:
+        _enforce_worktree_head_guard("example@anchor", mgr, allow_active_anchor=True)
+    assert http_refused.value.status_code == 409
+    detail = http_refused.value.detail
+    assert isinstance(detail, dict) and detail.get("reason") == "worktree_head_pending"
+
+
+def test_repeated_unchanged_heartbeats_reuse_canonical_cwd_without_fs_walks(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated heartbeats with unchanged cwd perform zero extra canonical_placement_dir walks."""
+    from agent_bridge import placement_admission as pa
+
+    wt_dir = tmp_path / "wt-hb-cache"
+    wt_dir.mkdir()
+    calls: list[str | None] = []
+    real_canon = pa.canonical_placement_dir
+
+    def _counting_canon(raw: str | None) -> str | None:
+        calls.append(raw)
+        return real_canon(raw)
+
+    monkeypatch.setattr(pa, "canonical_placement_dir", _counting_canon)
+    now = time.time()
+    assert tmp_db.register_live_session(
+        session_id="cli-hb-1", machine=pa.local_machine_key(), cwd=str(wt_dir),
+        worktree_id="wt-hb-1", repo="example", branch="main", pid=9301, role="worker", now=now,
+    ) == "live"
+    assert len(calls) == 1
+
+    # 5 repeated heartbeats with the same cwd must reuse persisted canonical_cwd (0 extra walks).
+    for step in range(1, 6):
+        assert tmp_db.register_live_session(
+            session_id="cli-hb-1", machine=pa.local_machine_key(), cwd=str(wt_dir),
+            worktree_id="wt-hb-1", repo="example", branch="main", pid=9301, role="worker",
+            now=now + step * 30.0,
+        ) == "live"
+    assert len(calls) == 1
+
+
+def test_foreign_heartbeat_with_cwd_omitting_machine_not_blocked_by_local_dir_reservation(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Foreign registration heartbeating with cwd and machine=None must not be rejected by local dir lock."""
+    from types import SimpleNamespace
+
+    from agent_bridge.session_manager import SessionManager
+
+    monkeypatch.setattr("agent_bridge.placement_admission.socket.gethostname", lambda: "workstation")
+    shared_dir = tmp_path / "shared-dir-hb"
+    shared_dir.mkdir()
+    now = time.time()
+    resolver = SimpleNamespace(
+        _local_machine=SimpleNamespace(key="workstation-wsl"),
+        machines={
+            "workstation": SimpleNamespace(key="workstation"),
+            "workstation-wsl": SimpleNamespace(key="workstation-wsl"),
+        },
+        agents={},
+    )
+    mgr = SessionManager(tmp_db)
+    mgr.set_resolver(resolver)
+
+    assert tmp_db.register_live_session(
+        session_id="win-cli-hb", machine="workstation", cwd=str(shared_dir),
+        worktree_id="wt-win-hb", repo="example", branch="main", pid=9401, role="worker", now=now,
+    ) == "live"
+    tmp_db.create_session(
+        "wsl-dir-owner", "wsl-dir-owner", "example", str(shared_dir), "local", "running", now + 1,
+        target_json=SpawnTarget(type="local", cwd=str(shared_dir), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(shared_dir)),
+        local_machine="workstation-wsl",
+    )
+    # Heartbeat includes cwd but omits machine -> retained machine='workstation' is foreign -> admitted!
+    assert tmp_db.register_live_session(
+        session_id="win-cli-hb", machine=None, cwd=str(shared_dir),
+        worktree_id=None, repo=None, branch=None, pid=9401, role=None, now=now + 2,
+    ) == "live"
+    row = tmp_db.get_live_session("win-cli-hb")
+    assert row is not None and row["machine"] == "workstation"
+
+
+def test_prepare_live_session_canonical_cwds_skips_foreign_and_caches_unchanged_local(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-lock live_sessions canonicalization skips foreign rows and caches unchanged local rows."""
+    from agent_bridge import placement_admission as pa
+    from agent_bridge.placement_resume import prepare_live_session_canonical_cwds
+
+    local_dir = tmp_path / "local-migrated"
+    foreign_dir = tmp_path / "foreign-migrated"
+    local_dir.mkdir()
+    foreign_dir.mkdir()
+    now = time.time()
+    tmp_db.execute_write(
+        "INSERT INTO live_sessions (session_id, machine, cwd, canonical_cwd, status, registered_at, updated_at) "
+        "VALUES (?, ?, ?, NULL, 'live', ?, ?), (?, ?, ?, NULL, 'live', ?, ?)",
+        (
+            "local-mig", "workstation-wsl", str(local_dir), now, now,
+            "foreign-mig", "workstation", str(foreign_dir), now, now,
+        ),
+    )
+
+    calls: list[str | None] = []
+    real_canon = pa.canonical_placement_dir
+
+    def _counting_canon(raw: str | None) -> str | None:
+        calls.append(raw)
+        return real_canon(raw)
+
+    monkeypatch.setattr(pa, "canonical_placement_dir", _counting_canon)
+    first = prepare_live_session_canonical_cwds(
+        tmp_db, local_machine="workstation-wsl", foreign_machines=frozenset({"workstation"}),
+    )
+    assert "local-mig" in first and "foreign-mig" not in first
+    assert calls == [str(local_dir)]
+
+    second = prepare_live_session_canonical_cwds(
+        tmp_db, local_machine="workstation-wsl", foreign_machines=frozenset({"workstation"}),
+    )
+    assert second == first
+    assert len(calls) == 1
+
+
+def test_direct_anchor_can_handoff_while_additional_anchor_remains_assigned(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Primary direct-anchor A can hand off while authorized additional-anchor B remains assigned."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent_bridge.session_manager import SessionManager
+    from test_guarded_placement_admission import _patch_fake_local_spawn
+
+    _patch_fake_local_spawn(monkeypatch, acp_ids=["native-a1", "native-b1", "native-a2"])
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=SimpleNamespace(changed=lambda _m: False)),
+    )
+    anchor_dir = tmp_path / "coresident-anchor"
+    anchor_dir.mkdir()
+    anchor_norm = norm_path(str(anchor_dir))
+    assert anchor_norm is not None
+    manager = SessionManager(tmp_db)
+    target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+
+    async def exercise() -> None:
+        sess_a = await manager.start_session(
+            target, agent_name="example",
+            placement_anchor_dir=anchor_norm, allow_additional_anchor=False,
+        )
+        sess_b = await manager.start_session(
+            target, agent_name="example",
+            placement_anchor_dir=anchor_norm, allow_additional_anchor=True,
+        )
+        # Handing off primary A succeeds while authorized additional-anchor B stays assigned!
+        sess_a2 = await manager.handoff_session(sess_a.session_id, seed_text="brief-a2")
+        assert sess_a2.acp_session_id == "native-a2"
+        assert manager.get_session(sess_b.session_id, exact=True) is not None
+
+        # Retained custody on B still blocks another handoff of A2!
+        owner = RuntimeInstallation(
+            "installation-co", "source-co", str(tmp_db.db_path.parent), str(tmp_db.db_path.absolute()),
+        )
+        epoch = tmp_db.initialize_runtime_epoch(owner)
+        admission = tmp_db.enroll_runtime_producer(
+            owner, epoch.epoch, RuntimeProducer("frontend-co", 333, "native-birth-co"),
+        )
+        tmp_db.execute_write(
+            "INSERT INTO turns(session_id,turn_index,prompt,runtime_custody_json) VALUES (?,?,?,?)",
+            (sess_b.session_id, 0, "held-b", admission.document()),
+        )
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            await manager.handoff_session(sess_a2.session_id, seed_text="blocked")
+        assert blocked.value.code == "anchor_custody_held"
+
+    asyncio.run(exercise())
+
 
 
 

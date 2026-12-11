@@ -208,30 +208,43 @@ def register_live_session_atomic(
         else local_machine_key(fallback_machine=getattr(db, "_local_machine", None))
     )
     foreign_hosts = frozenset(getattr(db, "_foreign_machine_keys", frozenset()))
-    is_local_req = venue is None and is_local_machine_name(
-        machine, local_host, foreign_machines=foreign_hosts,
+    prior_row: Any = None
+    try:
+        prior_rows = db.execute_read(
+            "SELECT cwd, canonical_cwd, machine, venue FROM live_sessions WHERE session_id=?",
+            (db.resolve_live_session_id(session_id),),
+        )
+        if prior_rows:
+            prior_row = prior_rows[0]
+    except Exception:
+        prior_row = None
+    pre_venue = venue if venue is not None else (prior_row["venue"] if prior_row is not None else None)
+    pre_machine = machine if machine is not None else (prior_row["machine"] if prior_row is not None else None)
+    pre_is_local = pre_venue is None and is_local_machine_name(
+        str(pre_machine) if pre_machine is not None else None,
+        local_host,
+        foreign_machines=foreign_hosts,
     )
-    canonical_cwd = canonical_placement_dir(cwd) if is_local_req and cwd else None
-    if canonical_cwd is None and cwd is None and venue is None:
-        # Backfill canonical_cwd OUTSIDE _write_lock for migrated local rows on ID-only heartbeats.
-        try:
-            prior_rows = db.execute_read(
-                "SELECT cwd, canonical_cwd, machine, venue FROM live_sessions WHERE session_id=?",
-                (db.resolve_live_session_id(session_id),),
-            )
-            if prior_rows:
-                pr = prior_rows[0]
-                if (
-                    pr["venue"] is None
-                    and pr["canonical_cwd"] is None
-                    and pr["cwd"]
-                    and is_local_machine_name(
-                        pr["machine"], local_host, foreign_machines=foreign_hosts,
-                    )
-                ):
-                    canonical_cwd = canonical_placement_dir(pr["cwd"])
-        except Exception:
-            pass
+    canonical_cwd: str | None = None
+    if pre_is_local:
+        eff_raw_cwd = cwd if cwd is not None else (prior_row["cwd"] if prior_row is not None else None)
+        prior_canon = prior_row["canonical_cwd"] if prior_row is not None else None
+        prior_raw_cwd = prior_row["cwd"] if prior_row is not None else None
+        if prior_canon and eff_raw_cwd is not None and eff_raw_cwd == prior_raw_cwd:
+            # Unchanged heartbeat: reuse stored canonical_cwd with zero filesystem walks.
+            canonical_cwd = str(prior_canon)
+        elif eff_raw_cwd:
+            cache: dict[str, tuple[float, str]] = getattr(db, "_heartbeat_canon_cache", None) or {}
+            db._heartbeat_canon_cache = cache
+            cached_entry = cache.get(eff_raw_cwd)
+            if cached_entry is not None and (now - cached_entry[0]) < 60.0:
+                canonical_cwd = cached_entry[1]
+            else:
+                canonical_cwd = canonical_placement_dir(eff_raw_cwd)
+                if canonical_cwd:
+                    if len(cache) >= 256:
+                        cache.clear()
+                    cache[eff_raw_cwd] = (now, canonical_cwd)
     requested_dir_key = (
         dir_ownership_key(canonical_cwd) if canonical_cwd else None
     )
@@ -301,17 +314,18 @@ def register_live_session_atomic(
                 else None
             )
             eff_dir_key = (
-                requested_dir_key
-                if requested_dir_key is not None
-                else (
-                    dir_ownership_key(existing_canon)
-                    if is_local_eff and existing_canon
-                    else None
+                (
+                    requested_dir_key
+                    if requested_dir_key is not None
+                    else (dir_ownership_key(existing_canon) if existing_canon else None)
                 )
+                if is_local_eff
+                else None
             )
+            persisted_canon = canonical_cwd if is_local_eff else None
             cur = conn.execute(
                 _REGISTER_SQL,
-                (session_id, session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid,
+                (session_id, session_id, machine, cwd, persisted_canon, worktree_id, repo, branch, pid,
                  role, driven_by, venue, process_started_at, origin, now, now,
                  guarded_wt_insert, guarded_wt_insert, legacy_wt_insert, legacy_wt_insert,
                  eff_dir_key, eff_dir_key,
