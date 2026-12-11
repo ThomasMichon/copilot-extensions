@@ -904,6 +904,7 @@ def create_app(
                         await worktree_status_relay
                     except asyncio.CancelledError:
                         pass
+                queue.close()
 
     app = FastAPI(
         title="agent-dispatch",

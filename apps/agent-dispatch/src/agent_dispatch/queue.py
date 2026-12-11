@@ -28,8 +28,11 @@ Design notes
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
@@ -160,6 +163,77 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+class _PooledConnection(sqlite3.Connection):
+    """Thread-local reusable SQLite connection that commits/rolls back on exit."""
+
+    _owner: TaskQueue | None = None
+    _thread_ref: weakref.ref[threading.Thread] | None = None
+    _in_use: bool = False
+    _discarded: bool = False
+
+    def _force_close(self) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            super().close()
+
+    def close(self) -> None:
+        """Release a direct-close caller back to the pool (or force-close if discarded)."""
+        try:
+            if self.in_transaction:
+                self.rollback()
+        except sqlite3.Error:
+            self._discarded = True
+        owner = self._owner
+        if owner is not None:
+            should_evict = False
+            with owner._pool_lock:
+                self._in_use = False
+                should_evict = self._discarded or owner._closed
+            if should_evict:
+                owner._evict_pooled(self)
+        else:
+            self._in_use = False
+            self._force_close()
+
+    def __enter__(self) -> _PooledConnection:
+        owner = self._owner
+        if owner is not None:
+            with owner._pool_lock:
+                self._in_use = True
+        else:
+            self._in_use = True
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
+        try:
+            if self.in_transaction:
+                if exc_type is None:
+                    self.commit()
+                else:
+                    self.rollback()
+            return False
+        except BaseException:
+            self._discarded = True
+            raise
+        finally:
+            if exc_type is not None and issubclass(exc_type, sqlite3.Error):
+                self._discarded = True
+            owner = self._owner
+            if owner is not None:
+                should_evict = False
+                with owner._pool_lock:
+                    self._in_use = False
+                    should_evict = self._discarded or owner._closed
+                if should_evict:
+                    owner._evict_pooled(self)
+            else:
+                self._in_use = False
+
+
 class TaskQueue(
     QueueStandingRecoveryMixin,
     QueueStandingSourcesMixin,
@@ -240,6 +314,7 @@ class TaskQueue(
         relationship_authority: str | None = None,
         standing_relationship_writer: RelationshipWriter | None = None,
         ordinary_relationship_writer: RelationshipWriter | None = None,
+        reuse_connections: bool = False,
     ):
         self.db_path = str(db_path)
         self.lease_seconds = lease_seconds
@@ -258,6 +333,12 @@ class TaskQueue(
         self._wake_notifier: Callable[[], None] | None = None
         self._owned_transition_notifier: Callable[[], None] | None = None
         self._run_waiter_prepare_notifier: Callable[[], None] | None = None
+        self._reuse_connections = bool(reuse_connections)
+        self._pool_local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._pooled_conns: set[_PooledConnection] = set()
+        self._closed = False
+        self._wal_configured = False
         # Blobs live in a ``payloads/`` directory beside the queue DB unless the
         # caller overrides it (e.g. a shared blob volume).
         if payload_dir is None:
@@ -272,28 +353,103 @@ class TaskQueue(
 
     # -- connection / schema -------------------------------------------------
 
-    def _connect(self) -> sqlite3.Connection:
+    def _open_connection(
+        self, *, factory: type[sqlite3.Connection], check_same_thread: bool = True,
+        configure_wal: bool = True,
+    ) -> sqlite3.Connection:
         conn = sqlite3.connect(
             self.db_path, timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None,
-            factory=_ClosingConnection,
+            factory=factory, check_same_thread=check_same_thread,
         )
         try:
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-            deadline = time.monotonic() + (_BUSY_TIMEOUT_MS / 1000)
-            while True:
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    break
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
+            if configure_wal:
+                deadline = time.monotonic() + (_BUSY_TIMEOUT_MS / 1000)
+                while True:
+                    try:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                self._wal_configured = True
             conn.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             conn.close()
             raise
         return conn
+
+    def _evict_pooled(self, conn: _PooledConnection) -> None:
+        with self._pool_lock:
+            self._pooled_conns.discard(conn)
+        if getattr(self._pool_local, "conn", None) is conn:
+            self._pool_local.conn = None
+        conn._force_close()
+
+    def _reap_dead_thread_conns(self) -> None:
+        """Close idle pooled connections whose owning worker threads have exited."""
+        to_close: list[_PooledConnection] = []
+        with self._pool_lock:
+            for conn in list(self._pooled_conns):
+                if conn._in_use:
+                    continue
+                thread = conn._thread_ref() if conn._thread_ref is not None else None
+                if thread is None or not thread.is_alive():
+                    conn._discarded = True
+                    self._pooled_conns.discard(conn)
+                    to_close.append(conn)
+        for conn in to_close:
+            conn._force_close()
+
+    def close(self) -> None:
+        """Close all idle thread-local pooled connections and mark active ones for close on exit."""
+        to_close: list[_PooledConnection] = []
+        with self._pool_lock:
+            self._closed = True
+            for conn in list(self._pooled_conns):
+                conn._discarded = True
+                if not conn._in_use:
+                    self._pooled_conns.discard(conn)
+                    to_close.append(conn)
+        self._pool_local.conn = None
+        for conn in to_close:
+            conn._force_close()
+
+    def _connect(self) -> sqlite3.Connection:
+        if not self._reuse_connections or self._closed or not self._wal_configured:
+            return self._open_connection(
+                factory=_ClosingConnection,
+                configure_wal=True,
+            )
+        cached: _PooledConnection | None = getattr(self._pool_local, "conn", None)
+        if cached is not None:
+            with self._pool_lock:
+                if self._closed or cached._discarded:
+                    self._pool_local.conn = None
+                    cached = None
+                elif cached._in_use:
+                    # Re-entrant _connect() on the same thread gets an isolated handle.
+                    return self._open_connection(factory=_ClosingConnection, configure_wal=False)
+                else:
+                    cached._in_use = True
+                    return cached
+        self._reap_dead_thread_conns()
+        raw = self._open_connection(
+            factory=_PooledConnection, check_same_thread=False, configure_wal=False,
+        )
+        assert isinstance(raw, _PooledConnection)
+        raw._owner = self
+        raw._thread_ref = weakref.ref(threading.current_thread())
+        with self._pool_lock:
+            if self._closed:
+                raw._force_close()
+                return self._open_connection(factory=_ClosingConnection, configure_wal=False)
+            raw._in_use = True
+            self._pooled_conns.add(raw)
+        self._pool_local.conn = raw
+        return raw
 
     def _migrate(self) -> None:
         with self._connect() as conn:
