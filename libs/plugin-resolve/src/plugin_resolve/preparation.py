@@ -27,6 +27,7 @@ from .marketplace import load_marketplace, marketplace_manifest_path
 from .promoted_override import (
     MARKETPLACE_NAME as PROMOTED_MARKETPLACE_NAME,
     PromotedOverrideError,
+    configured_promoted_footprint_root,
     resolve_promoted_marketplace_override,
 )
 from .payload import (
@@ -513,19 +514,59 @@ def prepare_payload(
     return payload
 
 
+def _is_external_path(candidate: Path, configured_root: Path | None) -> bool:
+    if configured_root is None:
+        return False
+    try:
+        return not candidate.resolve(strict=False).is_relative_to(configured_root.resolve(strict=False))
+    except OSError:
+        return False
+
+
+def _request_has_external_origin(
+    request_plugins: list[dict[str, Any]],
+    configured_root: Path | None,
+) -> bool:
+    """True when a controller related-plugin request carries an authored local origin outside footprint."""
+    if configured_root is None:
+        return False
+    for item in request_plugins:
+        if identity(item["source"])[1] != PROMOTED_MARKETPLACE_NAME:
+            continue
+        if "inventory" in item or "marketplace" in item:
+            continue
+        ref = item.get("reference")
+        local_src = item.get("local_source")
+        raw_root = (
+            ref.get("marketplace_root")
+            if isinstance(ref, dict)
+            else (local_src.get("marketplace_root") if isinstance(local_src, dict) else None)
+        )
+        if isinstance(raw_root, str) and raw_root and _is_external_path(Path(raw_root), configured_root):
+            return True
+    return False
+
+
 def _apply_promoted_marketplace_override(
     repo: Path,
     native_settings: RepoPluginSettings,
     request_plugins: list[dict[str, Any]],
     request_marketplaces: dict[str, Any],
     environment: dict[str, str],
-) -> tuple[RepoPluginSettings, dict[str, Any], dict[str, dict[str, Any]]]:
+) -> tuple[
+    RepoPluginSettings,
+    dict[str, Any],
+    dict[str, tuple[dict[str, Any] | None, dict[str, Any]]],
+]:
     """Redirect ``copilot-extensions`` declarations to the active promoted generation.
 
-    Runs before ``_plan_item`` validates old paths or acquires remote sources, so a
-    deleted prior generation or unstamped remote declaration resolves directly from
-    the live promoted marketplace without consulting ``COPILOT_HOME`` or caches.
-    Preserves an explicit local operator checkout outside ``footprint_root``.
+    Evaluates explicit external-checkout exemptions (from the checkout or from a
+    controller's related-plugin request) against the configured footprint root BEFORE
+    validating the active generation, so a broken active generation never aborts an
+    explicitly configured external checkout. Returns ``(native, req_marketplaces,
+    promoted_origins)`` where ``promoted_origins`` pairs each overridden marketplace's
+    initial authored origin with its promoted definition for fresh-origin verification
+    under ``register_prepared()``'s lock.
     """
     uses_promoted = any(
         identity(item["source"])[1] == PROMOTED_MARKETPLACE_NAME
@@ -536,6 +577,20 @@ def _apply_promoted_marketplace_override(
     )
     if not uses_promoted:
         return native_settings, request_marketplaces, {}
+    configured_root = configured_promoted_footprint_root(env=environment)
+    # 1. Check checkout-native external exemption BEFORE validating active generation.
+    existing_local = local_marketplace_path(
+        PROMOTED_MARKETPLACE_NAME, native_settings, repo_dir=repo,
+    )
+    if existing_local is not None and _is_external_path(existing_local, configured_root):
+        return native_settings, request_marketplaces, {}
+    # 2. When checkout has no copilot-extensions declaration, preserve controller-supplied
+    #    external local origins outside the configured footprint.
+    if (
+        PROMOTED_MARKETPLACE_NAME not in native_settings.marketplaces
+        and _request_has_external_origin(request_plugins, configured_root)
+    ):
+        return native_settings, request_marketplaces, {}
     override = resolve_promoted_marketplace_override(env=environment)
     if override is None:
         return native_settings, request_marketplaces, {}
@@ -545,18 +600,9 @@ def _apply_promoted_marketplace_override(
             f"Promoted marketplace at {override.marketplace_dir} does not declare "
             f"marketplace name {PROMOTED_MARKETPLACE_NAME!r}"
         )
-    existing_local = local_marketplace_path(
-        PROMOTED_MARKETPLACE_NAME, native_settings, repo_dir=repo,
-    )
-    if existing_local is not None:
-        try:
-            in_footprint = existing_local.resolve(strict=False).is_relative_to(
-                override.footprint_root.resolve(),
-            )
-        except OSError:
-            in_footprint = False
-        if not in_footprint:
-            return native_settings, request_marketplaces, {}
+    if existing_local is not None and _is_external_path(existing_local, override.footprint_root):
+        return native_settings, request_marketplaces, {}
+    initial_origin = native_settings.marketplaces.get(PROMOTED_MARKETPLACE_NAME)
     definition = override.marketplace_definition()
     updated_native = RepoPluginSettings(
         enabled=dict(native_settings.enabled),
@@ -565,7 +611,11 @@ def _apply_promoted_marketplace_override(
     updated_request_marketplaces = {
         **request_marketplaces, PROMOTED_MARKETPLACE_NAME: definition,
     }
-    return updated_native, updated_request_marketplaces, {PROMOTED_MARKETPLACE_NAME: definition}
+    return (
+        updated_native,
+        updated_request_marketplaces,
+        {PROMOTED_MARKETPLACE_NAME: (initial_origin, definition)},
+    )
 
 
 def prepare(
@@ -595,9 +645,9 @@ def prepare(
         ownership = strict_json(state_dir / "ownership.json")
         native_settings = _operator_settings(repo, ownership)
     request_marketplaces = dict(request.get("marketplaces", {}))
-    promoted_marketplaces: dict[str, dict[str, Any]] = {}
+    promoted_origins: dict[str, tuple[dict[str, Any] | None, dict[str, Any]]] = {}
     if local_mode == "reference":
-        native_settings, request_marketplaces, promoted_marketplaces = _apply_promoted_marketplace_override(
+        native_settings, request_marketplaces, promoted_origins = _apply_promoted_marketplace_override(
             repo, native_settings, request["plugins"], request_marketplaces, environment,
         )
     inventory = inventory_paths(repo, environment) if local_mode == "reference" else None
@@ -855,7 +905,7 @@ def prepare(
         environment=environment,
         prepared_context=prepared_context,
         omitted_sources=omitted,
-        promoted_marketplaces=promoted_marketplaces or None,
+        promoted_origins=promoted_origins or None,
     )
     if prepared_context is not None and cache_outcomes:
         # Reaches the SSH caller through the compiled context; the engine's diagnostics

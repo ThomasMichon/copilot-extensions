@@ -575,3 +575,163 @@ def test_prepare_local_plugins_selects_promoted_gen2_before_old_source_or_cache(
                 prepared_context={},
             )
         )
+
+    # Case 4 (Thread 11): Explicit external checkout outside footprint succeeds even while gen-2 is broken.
+    external_mp = tmp_path / "external-mp-ok"
+    _write_json(
+        external_mp / ".github" / "plugin" / "marketplace.json",
+        {"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "plugins/efforts"}]},
+    )
+    _write_json(external_mp / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "9.0.0"})
+    external_checkout = _init_checkout(tmp_path / "external-git-checkout")
+    _write_json(
+        external_checkout / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+    _write_json(
+        external_checkout / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(external_mp)}}
+            }
+        },
+    )
+    ext_ctx: dict[str, Any] = {}
+    ext_replacement = asyncio.run(
+        venue_plugins.prepare_local_plugins(
+            target,
+            str(external_checkout),
+            {OVERRIDE_ENV: str(footprint)},
+            prepared_context=ext_ctx,
+        )
+    )
+    assert ext_replacement == ["--plugin-dir", str((external_mp / "plugins" / "efforts").resolve())]
+    assert ext_ctx["plugins"][0]["version"] == "9.0.0"
+
+
+def test_real_local_plugin_request_related_planning_external_preservation_and_interleaved_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover Threads 12, 13, 14 with REAL unmocked local_plugin_request() and prepare()."""
+    import asyncio
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+    from agent_bridge import related_plugins, transport, venue_plugins
+    from plugin_resolve import preparation as pr_prep, registration as pr_reg
+
+    def _ref(source: str) -> Any:
+        return SimpleNamespace(source=source, selection=lambda: {"source": source, "enable": True})
+
+    def _init_checkout(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(path), "init", "-b", "main"], check=True, capture_output=True)
+        (path / "README.md").write_text("# repo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(path), "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-m", "init"],
+            check=True, capture_output=True,
+        )
+        return path
+
+    footprint = tmp_path / "promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40, plugins=("efforts",))
+    gen2_market = _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40, plugins=("efforts",))
+    _write_json(gen2_market / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "0.2.0"})
+    shutil.rmtree(footprint / "generations" / "gen-1")
+
+    monkeypatch.setattr(transport, "_find_copilot", lambda *_a, **_kw: "/nonexistent/copilot-never-called")
+
+    # Thread 13: Real local_plugin_request() + build_plan() when controller points at DELETED gen-1.
+    controller = _init_checkout(tmp_path / "controller-stale")
+    _write_json(
+        controller / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(gen1_market)}}
+            }
+        },
+    )
+    exec_checkout = _init_checkout(tmp_path / "exec-checkout")
+    monkeypatch.setattr(related_plugins, "control_plane_anchors", lambda: [controller])
+    monkeypatch.setattr(
+        related_plugins,
+        "related_plugins_for_repo",
+        lambda _project, anchors=None: [_ref("efforts@copilot-extensions")],
+    )
+    target = SimpleNamespace(
+        project="demo",
+        venue={},
+        uses_worktree_owner=False,
+        copilot_path=None,
+        caller_worktree=None,
+        caller_owner_ref=None,
+    )
+    ctx: dict[str, Any] = {}
+    replacement = asyncio.run(
+        venue_plugins.prepare_local_plugins(
+            target,
+            str(exec_checkout),
+            {OVERRIDE_ENV: str(footprint)},
+            prepared_context=ctx,
+        )
+    )
+    assert replacement == ["--plugin-dir", str(gen2_market / "plugins" / "efforts")]
+    assert ctx["plugins"][0]["version"] == "0.2.0"
+
+    # Thread 12: Controller supplies an external operator checkout outside footprint while
+    # execution checkout declares no copilot-extensions marketplace -> external checkout preserved.
+    external_mp = tmp_path / "controller-external-mp"
+    _write_json(
+        external_mp / ".github" / "plugin" / "marketplace.json",
+        {"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "plugins/efforts"}]},
+    )
+    _write_json(external_mp / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "7.7.7"})
+    ext_controller = _init_checkout(tmp_path / "controller-external")
+    _write_json(
+        ext_controller / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(external_mp)}}
+            }
+        },
+    )
+    exec_checkout_ext = _init_checkout(tmp_path / "exec-checkout-ext")
+    monkeypatch.setattr(related_plugins, "control_plane_anchors", lambda: [ext_controller])
+    ext_ctx: dict[str, Any] = {}
+    ext_replacement = asyncio.run(
+        venue_plugins.prepare_local_plugins(
+            target,
+            str(exec_checkout_ext),
+            {OVERRIDE_ENV: str(footprint)},
+            prepared_context=ext_ctx,
+        )
+    )
+    assert ext_replacement == ["--plugin-dir", str((external_mp / "plugins" / "efforts").resolve())]
+    assert ext_ctx["plugins"][0]["version"] == "7.7.7"
+
+    # Thread 14: Interleaved edit to settings.local.json during prepare() triggers origin-change guard.
+    interleaved_checkout = _init_checkout(tmp_path / "interleaved-checkout")
+    _write_json(
+        interleaved_checkout / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+    real_register = pr_reg.register_prepared
+
+    def mutate_then_register(*args: Any, **kwargs: Any) -> dict[str, str]:
+        _write_json(
+            interleaved_checkout / ".github" / "copilot" / "settings.local.json",
+            {
+                "extraKnownMarketplaces": {
+                    "copilot-extensions": {"source": {"source": "directory", "path": str(external_mp)}}
+                }
+            },
+        )
+        return real_register(*args, **kwargs)
+
+    monkeypatch.setattr(pr_prep, "register_prepared", mutate_then_register)
+    with pytest.raises(ValueError, match="origin changed during preparation: copilot-extensions"):
+        pr_prep.prepare(
+            {"repo": str(interleaved_checkout), "plugins": [], "marketplaces": {}, "local_mode": "reference"},
+            environment={OVERRIDE_ENV: str(footprint)},
+        )

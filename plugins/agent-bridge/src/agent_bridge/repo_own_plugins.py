@@ -30,8 +30,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import stat
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -39,11 +37,10 @@ from pathlib import Path
 
 from plugin_resolve import (
     PROMOTED_MARKETPLACE_NAME,
-    PROMOTED_OVERRIDE_ENV,
-    PROMOTED_OVERRIDE_FILE_NAME,
     MarketplaceSourceKind,
     PromotedMarketplaceOverride,
     PromotedOverrideError,
+    configured_promoted_footprint_root,
     has_plugin_manifest,
     load_marketplace,
     local_marketplace_path,
@@ -119,49 +116,6 @@ def _verified_promoted_plugins(override: PromotedMarketplaceOverride) -> dict[st
     return verified
 
 
-def _configured_footprint_root(env: Mapping[str, str] | None = None) -> Path | None:
-    """Best-effort extraction of the configured footprint root even if validation failed."""
-    environ = os.environ if env is None else env
-    raw = environ.get(PROMOTED_OVERRIDE_ENV)
-    if raw is None or raw == "":
-        cfg_file = Path.home() / ".copilot-extensions" / PROMOTED_OVERRIDE_FILE_NAME
-        try:
-            info = cfg_file.lstat()
-        except OSError:
-            return None
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or not stat.S_ISREG(info.st_mode)
-            or info.st_size > 65536
-        ):
-            return None
-        try:
-            with cfg_file.open("rb") as stream:
-                opened = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(opened.st_mode)
-                    or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)
-                ):
-                    return None
-                raw_bytes = stream.read(65537)
-            if len(raw_bytes) > 65536:
-                return None
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            return None
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("path"), str):
-            return None
-        raw = parsed["path"]
-    text = raw.strip()
-    if not text:
-        return None
-    try:
-        candidate = Path(text).expanduser()
-        return candidate.resolve() if candidate.is_absolute() else None
-    except OSError:
-        return None
-
-
 def _promoted_override(env: Mapping[str, str] | None = None) -> _PromotedOverrideState:
     """Resolve the machine-local promoted-footprint override snapshot.
 
@@ -186,7 +140,7 @@ def _promoted_override(env: Mapping[str, str] | None = None) -> _PromotedOverrid
         return _PromotedOverrideState(
             configured=True,
             override=None,
-            configured_root=_configured_footprint_root(env),
+            configured_root=configured_promoted_footprint_root(env=env),
             verified_plugins={},
         )
     if override is None:

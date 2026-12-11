@@ -199,7 +199,7 @@ def register_prepared(
     environment: Mapping[str, str] | None = None,
     prepared_context: dict[str, Any] | None = None,
     omitted_sources: frozenset[str] | set[str] = frozenset(),
-    promoted_marketplaces: Mapping[str, dict[str, Any]] | None = None,
+    promoted_origins: Mapping[str, tuple[dict[str, Any] | None, dict[str, Any]]] | None = None,
 ) -> dict[str, str]:
     """Merge only unclaimed or unchanged owned keys; return effective directories.
 
@@ -221,7 +221,15 @@ def register_prepared(
         data = _settings_document(path)
         receipt = strict_json(receipt_path)
         operator = _operator_settings(repo, receipt)
-        if promoted_marketplaces:
+        promoted_marketplaces: dict[str, dict[str, Any]] = {}
+        if promoted_origins:
+            for mp_name, (expected_authored, promoted_def) in promoted_origins.items():
+                fresh_authored = operator.marketplaces.get(mp_name)
+                if fresh_authored != expected_authored:
+                    raise ValueError(
+                        f"Target-native local marketplace origin changed during preparation: {mp_name}"
+                    )
+                promoted_marketplaces[mp_name] = promoted_def
             operator = RepoPluginSettings(
                 enabled=dict(operator.enabled),
                 marketplaces={**operator.marketplaces, **promoted_marketplaces},
