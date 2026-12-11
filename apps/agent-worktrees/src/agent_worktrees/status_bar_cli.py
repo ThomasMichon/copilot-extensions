@@ -14,7 +14,7 @@ from types import ModuleType
 from typing import Any, ParamSpec, Protocol, TypedDict, TypeVar, cast
 
 from . import config as cfg
-from . import closure_descriptor, git_ops, prune, push_timeout, sessions, tracking
+from . import closure_descriptor, git_ops, prune, push_timeout, session_lease, sessions, tracking
 from . import tracking_claims, tracking_session_registry
 from . import output
 from . import worktree_identity
@@ -558,7 +558,7 @@ def _render_status_segment(
         # down, remote unreachable) or a classification that short-circuited
         # before ever reaching the fetch step must not be treated as
         # authoritative current-state evidence either.
-        held_claims = sum(1 for c in rec.resources if c.is_live)
+        held_claims = session_lease.effective_held_claim_count(rec)
         open_follow_ups = tracking_claims.effective_open_follow_up_count(rec)
         disposition = prune.cleanup_disposition(
             rec, refined_info, turn_count=turns,
@@ -581,6 +581,7 @@ def _render_status_segment(
                 (info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation())
                 and finalized_checkout.matches(rec)
             ),
+            settled_sessions=session_lease.effective_settled_session_count(rec),
         )
         display_style = descriptor.display["style"] if descriptor.display else descriptor.style
         bg = _DESCRIPTOR_STYLE_BG.get(display_style, "colour238")
@@ -689,7 +690,7 @@ def _status_segment_json(
 
     closure = None
     if rec is not None:
-        held_claims = sum(1 for c in rec.resources if c.is_live)
+        held_claims = session_lease.effective_held_claim_count(rec)
         open_follow_ups = tracking_claims.effective_open_follow_up_count(rec)
         disposition = prune.cleanup_disposition(
             rec, refined_info, turn_count=turns,
@@ -712,6 +713,7 @@ def _status_segment_json(
                 (info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation())
                 and finalized_checkout.matches(rec)
             ),
+            settled_sessions=session_lease.effective_settled_session_count(rec),
         )
         closure = descriptor.to_dict()
 

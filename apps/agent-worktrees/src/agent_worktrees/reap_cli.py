@@ -14,7 +14,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import activity, disposition_history, finalize as fin, git_ops, handoff_trace, locks, prune, procs, sessions, tracking
+from . import activity, disposition_history, finalize as fin, git_ops, handoff_trace, locks, prune, procs, session_lease, sessions, tracking
 from . import output
 from . import claimant as claimant_mod
 from . import config as cfg
@@ -508,7 +508,7 @@ def sweep_managed_worktrees(
             has_live_session=has_live_session,
             idle_secs=idle_secs,
             min_idle_secs=min_idle_secs,
-            held_claims=sum(1 for c in rec.resources if c.is_live),
+            held_claims=session_lease.effective_held_claim_count(rec),
         )
         if verdict.action == "skip":
             result["skipped"].append({"id": rec.worktree_id, "reason": verdict.reason})
@@ -637,7 +637,7 @@ def sweep_managed_worktrees(
                 has_live_session=fresh_norm in fresh_ctx.active_sessions,
                 idle_secs=fresh_idle,
                 min_idle_secs=min_idle_secs,
-                held_claims=sum(1 for c in current.resources if c.is_live),
+                held_claims=session_lease.effective_held_claim_count(current),
             )
             if fresh_verdict.action == "skip":
                 result["skipped"].append(
@@ -673,7 +673,7 @@ def sweep_managed_worktrees(
                         or latest.worktree_id != current.worktree_id
                         or latest.kind not in tracking.MANAGED_KINDS
                         or latest.follow_up
-                        or latest.live_resources
+                        or session_lease.effective_held_claims(latest)
                         or fresh_owner_blocker
                         or latest.is_paired
                         or latest.pending_handoffs

@@ -53,6 +53,18 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     claims_parser.add_parsers(sub)
 
 
+_INBOUND_DETAIL_MAX_CHARS = 512
+
+
+def _compact_inbound_detail(text: object) -> str:
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    compact = " ".join(text.strip().split())
+    if len(compact) <= _INBOUND_DETAIL_MAX_CHARS:
+        return compact
+    return compact[: _INBOUND_DETAIL_MAX_CHARS - 3].rstrip() + "..."
+
+
 def _dispatch_assigned_tasks(machine: str, worktree_id: str, cwd: str) -> dict[str, Any]:
     """Best-effort inbound tasks a worktree claims, via agent-dispatch.
 
@@ -83,22 +95,50 @@ def _dispatch_assigned_tasks(machine: str, worktree_id: str, cwd: str) -> dict[s
         provider, ("worktree-status", True), ("--machine", True), (machine, False),
         ("--worktree", True), (worktree_id, False), kind="status")
     if full_argv is None:
-        return {"available": False, "reason": "agent-dispatch call failed"}
+        detail = (
+            "provider declares no status command"
+            if provider.status_command is None
+            else "invalid worktree identity argument"
+        )
+        return {
+            "available": False,
+            "reason": "agent-dispatch call failed",
+            "detail": detail,
+        }
+    failure: dict[str, Any] = {}
     proc = claim_providers._run_provider_process(
         provider,
         callback_args=callback_args,
         legacy_command=full_argv,
         timeout=15,
         cwd=cwd if cwd and Path(cwd).exists() else None,
+        failure=failure,
     )
     if proc is None:
-        return {"available": False, "reason": "agent-dispatch call failed"}
+        res: dict[str, Any] = {"available": False, "reason": "agent-dispatch call failed"}
+        detail = _compact_inbound_detail(failure.get("callback_error"))
+        if detail:
+            res["detail"] = detail
+        return res
     if proc.returncode != 0:
-        return {"available": False, "reason": (proc.stderr or "").strip() or "agent-dispatch error"}
+        stderr = _compact_inbound_detail(proc.stderr)
+        return {
+            "available": False,
+            "reason": stderr or f"agent-dispatch exited {proc.returncode}",
+            "exit_code": proc.returncode,
+        }
     try:
         data = json.loads(proc.stdout)
     except (ValueError, TypeError):
-        return {"available": False, "reason": "unparseable agent-dispatch output"}
+        res = {
+            "available": False,
+            "reason": "unparseable agent-dispatch output",
+            "exit_code": proc.returncode,
+        }
+        detail = _compact_inbound_detail(proc.stderr or proc.stdout)
+        if detail:
+            res["detail"] = detail
+        return res
     assigned = data.get("assigned") or []
     owned = data.get("owned") or []
     return {"available": True, "assigned": assigned, "owned": owned}
@@ -908,7 +948,14 @@ def _claims_show(args: argparse.Namespace, worktree_id: str | None) -> int:
         print("    (none)")
     print("  Inbound (tasks this worktree claims):")
     if not inbound.get("available"):
-        print(f"    (unavailable: {inbound.get('reason', 'n/a')})")
+        reason = inbound.get("reason", "n/a")
+        extras: list[str] = []
+        if inbound.get("exit_code") is not None:
+            extras.append(f"exit={inbound['exit_code']}")
+        if inbound.get("detail"):
+            extras.append(str(inbound["detail"]))
+        suffix = f" ({'; '.join(extras)})" if extras else ""
+        print(f"    (unavailable: {reason}{suffix})")
     else:
         rows = [("assigned", t) for t in inbound.get("assigned", [])] + [
             ("owned", t) for t in inbound.get("owned", [])
