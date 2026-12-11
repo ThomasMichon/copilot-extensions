@@ -1,0 +1,170 @@
+"""Tests for plugin_resolve.promoted_override."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from plugin_resolve import (
+    PROMOTED_OVERRIDE_ENV,
+    PROMOTED_OVERRIDE_FILE_NAME,
+    PromotedOverrideError,
+    resolve_promoted_marketplace_override,
+)
+from plugin_resolve.promoted_override import (
+    LOCAL_MANIFEST_NAME,
+    LOCAL_MANIFEST_SCHEMA,
+    LOCAL_MANIFEST_VERSION,
+    OVERRIDE_SCHEMA,
+    OVERRIDE_VERSION,
+)
+
+
+def _make_footprint(
+    root: Path,
+    *,
+    commit: str = "a" * 40,
+    gen_id: str = "gen-1",
+    include_marketplace_dir: bool = True,
+    plugins: tuple[str, ...] = ("agent-worktrees", "efforts"),
+) -> Path:
+    gen_root = root / "generations" / gen_id
+    market = gen_root / "marketplace"
+    (market / ".github" / "plugin").mkdir(parents=True)
+    (market / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps(
+            {
+                "name": "copilot-extensions",
+                "plugins": [
+                    {"name": name, "source": f"plugins/{name}"}
+                    for name in plugins
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for name in plugins:
+        pdir = market / "plugins" / name
+        pdir.mkdir(parents=True)
+        (pdir / "plugin.json").write_text(json.dumps({"name": name}), encoding="utf-8")
+
+    manifest: dict[str, object] = {
+        "schema": LOCAL_MANIFEST_SCHEMA,
+        "version": LOCAL_MANIFEST_VERSION,
+        "kind": "local-promotion",
+        "source_commit": commit,
+        "source_tree": "b" * 40,
+        "generation_dir": f"generations/{gen_id}",
+        "wheels_dir": f"generations/{gen_id}/wheels",
+        "apps": ["agent-worktrees"],
+    }
+    if include_marketplace_dir:
+        manifest["marketplace_dir"] = f"generations/{gen_id}/marketplace"
+    (root / LOCAL_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_resolve_precedence_and_plugin_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    cfg_root = home / ".copilot-extensions"
+    cfg_root.mkdir()
+    from_file = _make_footprint(home / "from-file", commit="1" * 40, gen_id="g-file")
+    from_env = _make_footprint(tmp_path / "from-env", commit="2" * 40, gen_id="g-env")
+    from_cli = _make_footprint(tmp_path / "from-cli", commit="3" * 40, gen_id="g-cli")
+
+    assert resolve_promoted_marketplace_override(root=cfg_root, env={}) is None
+
+    (cfg_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": OVERRIDE_SCHEMA,
+            "version": OVERRIDE_VERSION,
+            "path": "~/from-file",
+        }),
+        encoding="utf-8",
+    )
+    resolved = resolve_promoted_marketplace_override(root=cfg_root, env={})
+    assert resolved is not None
+    assert resolved.footprint_root == from_file.resolve()
+    assert resolved.marketplace_dir == (from_file / "generations" / "g-file" / "marketplace").resolve()
+    assert resolved.source_commit == "1" * 40
+    assert resolved.marketplace_definition() == {
+        "source": {
+            "source": "directory",
+            "path": resolved.marketplace_dir.as_posix(),
+        }
+    }
+    assert resolved.plugin_dir("efforts") == resolved.marketplace_dir / "plugins" / "efforts"
+    assert resolved.plugin_dir("missing") is None
+
+    # Empty env falls through to config file.
+    resolved_empty = resolve_promoted_marketplace_override(
+        root=cfg_root, env={PROMOTED_OVERRIDE_ENV: ""},
+    )
+    assert resolved_empty is not None and resolved_empty.source_commit == "1" * 40
+
+    # Env overrides config file.
+    resolved_env = resolve_promoted_marketplace_override(
+        root=cfg_root, env={PROMOTED_OVERRIDE_ENV: str(from_env)},
+    )
+    assert resolved_env is not None and resolved_env.source_commit == "2" * 40
+
+    # Explicit overrides env and config file.
+    resolved_cli = resolve_promoted_marketplace_override(
+        explicit=from_cli, root=cfg_root, env={PROMOTED_OVERRIDE_ENV: str(from_env)},
+    )
+    assert resolved_cli is not None and resolved_cli.source_commit == "3" * 40
+
+
+def test_resolve_fails_closed_on_invalid_or_legacy_targets(tmp_path: Path) -> None:
+    cfg_root = tmp_path / "suite-root"
+    cfg_root.mkdir()
+
+    # Legacy generation missing marketplace_dir fails closed.
+    legacy = _make_footprint(tmp_path / "legacy", include_marketplace_dir=False)
+    with pytest.raises(PromotedOverrideError, match="marketplace_dir"):
+        resolve_promoted_marketplace_override(explicit=legacy, root=cfg_root, env={})
+
+    # Raw source directory (.changefiles) fails closed.
+    raw = tmp_path / "raw"
+    (raw / ".changefiles").mkdir(parents=True)
+    with pytest.raises(PromotedOverrideError, match="raw source footprint"):
+        resolve_promoted_marketplace_override(explicit=raw, root=cfg_root, env={})
+
+    # Missing declared plugin.json fails closed.
+    broken = _make_footprint(tmp_path / "broken")
+    (broken / "generations" / "gen-1" / "marketplace" / "plugins" / "efforts" / "plugin.json").unlink()
+    with pytest.raises(PromotedOverrideError, match="missing plugin.json"):
+        resolve_promoted_marketplace_override(explicit=broken, root=cfg_root, env={})
+
+    # Relative path fails closed.
+    with pytest.raises(PromotedOverrideError, match="absolute path"):
+        resolve_promoted_marketplace_override(explicit="relative/dir", root=cfg_root, env={})
+
+
+def test_absent_override_under_symlinked_profile_returns_none(tmp_path: Path) -> None:
+    real_home = tmp_path / "real-home"
+    (real_home / ".copilot-extensions").mkdir(parents=True)
+    linked_home = tmp_path / "linked-home"
+    try:
+        linked_home.symlink_to(real_home, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    linked_root = linked_home / ".copilot-extensions"
+
+    assert resolve_promoted_marketplace_override(root=linked_root, env={}) is None
+
+    valid = _make_footprint(tmp_path / "valid")
+    (real_home / ".copilot-extensions" / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": OVERRIDE_SCHEMA, "version": OVERRIDE_VERSION, "path": str(valid)}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PromotedOverrideError, match="linked paths"):
+        resolve_promoted_marketplace_override(root=linked_root, env={})

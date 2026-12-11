@@ -513,16 +513,20 @@ def _compose_locked(
         if base_definition is None:
             candidates[name] = definition
         elif not same_json_value(base_definition, definition):
+            from . import promoted_footprint_overlay
+
             committed_definition = harness_committed_marketplaces.get(name)
-            if committed_definition is not None and same_json_value(committed_definition, base_definition):
+            if (
+                committed_definition is not None
+                and same_json_value(committed_definition, base_definition)
+            ) or promoted_footprint_overlay.is_ledger_owned_marketplace(
+                output_path, name, marketplaces.get(name),
+            ):
                 # The collision is purely with the harness's own *committed*
-                # marketplace declaration -- e.g. the harness's own local
-                # in-repo marketplace, incidentally redeclared elsewhere
-                # (differently) by the knowledge repo. No operator/native
-                # override participated, so resolution is well-defined (the
-                # harness's committed value always wins): don't cascade this
-                # into blocking `name@...` enabledPlugins overrides below,
-                # unlike a genuine ambiguous collision.
+                # marketplace declaration or a ledger-owned local promoted-
+                # footprint override -- resolution is well-defined (the
+                # harness's value always wins): don't cascade this into
+                # blocking `name@...` enabledPlugins overrides below.
                 harness_owned_marketplaces.add(name)
             else:
                 # The generic harness base remains authoritative on name collision.

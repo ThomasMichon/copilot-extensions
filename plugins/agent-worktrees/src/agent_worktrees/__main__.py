@@ -6115,7 +6115,7 @@ def _load_full_command_surface() -> None:
         "launch-update": update_launch_cli.cmd_launch_update,
         "repair-stale-anchor": cmd_repair_stale_anchor,
         "stage-update": update_cli.cmd_stage_request,
-        "reconcile-marketplaces": cmd_reconcile_marketplaces,
+        "reconcile-marketplaces": cmd_reconcile_marketplaces, "refresh-promoted-overlays": lambda a: __import__(f"{__package__}.promoted_footprint_overlay", fromlist=["cmd_refresh_promoted_overlays"]).cmd_refresh_promoted_overlays(a),
         "reconcile-plugins": update_cli.cmd_reconcile_request,
         "uninstall-plugins": cmd_uninstall_plugins,
         "reconcile-binstubs": cmd_reconcile_binstubs,

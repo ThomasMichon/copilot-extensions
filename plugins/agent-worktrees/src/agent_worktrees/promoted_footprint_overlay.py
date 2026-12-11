@@ -1,0 +1,586 @@
+"""Pure-schema local promoted-footprint marketplace overlay for managed checkouts.
+
+When a machine configures a promoted-footprint override (env var
+``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` or
+``~/.copilot-extensions/promoted-footprint-override.json``), stamps strictly
+valid Copilot schema into ``<checkout>/.github/copilot/settings.local.json``::
+
+    {
+      "extraKnownMarketplaces": {
+        "copilot-extensions": {
+          "source": {
+            "source": "directory",
+            "path": "<active-generation-marketplace-dir>"
+          }
+        }
+      }
+    }
+
+**Zero** non-Copilot keys are ever written into ``settings.local.json`` and
+**zero** non-Copilot files are ever written under ``~/.copilot/``. All
+ownership provenance lives in ``~/.copilot-extensions/agent-worktrees/
+promoted-footprint-overlays.json``, enabling safe generation updates, operator
+edit preservation, and clean retirement when the machine override is removed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import subprocess
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from plugin_resolve import (
+    PROMOTED_MARKETPLACE_NAME,
+    PromotedMarketplaceOverride,
+    PromotedOverrideError,
+    resolve_promoted_marketplace_override,
+)
+
+from . import config as cfg
+from . import git_ops, installer, permissions, repos, tracking
+from . import knowledge_overlay as overlay
+from . import knowledge_plugins as kp
+
+LEDGER_FILE_NAME = "promoted-footprint-overlays.json"
+LEDGER_SCHEMA = "copilot-extensions.promoted-footprint-overlays"
+LEDGER_VERSION = 1
+_SETTINGS_REL = Path(".github") / "copilot" / "settings.local.json"
+_GIT_EXCLUDE_RULE = "/.github/copilot/settings.local.json"
+_TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
+_UNSET = object()
+
+
+class PromotedFootprintOverlayError(RuntimeError):
+    """Raised when a promoted-footprint settings overlay cannot be safely managed."""
+
+
+def default_suite_root() -> Path:
+    """Return the default suite state root (strictly outside ``~/.copilot``)."""
+    return Path.home() / ".copilot-extensions"
+
+
+def ledger_path(suite_root: Path | None = None) -> Path:
+    """Return the external ownership ledger path under ``~/.copilot-extensions/agent-worktrees``."""
+    base = default_suite_root() if suite_root is None else Path(suite_root)
+    return base / "agent-worktrees" / LEDGER_FILE_NAME
+
+
+def _normalize_key(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path.resolve())))
+
+
+def _check_ordinary_checkout_settings(checkout: Path, settings_path: Path) -> None:
+    """Refuse symlinks/reparse points on checkout or ``.github/copilot/settings.local.json``."""
+    for candidate in (
+        checkout,
+        checkout / ".github",
+        checkout / ".github" / "copilot",
+        settings_path,
+    ):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PromotedFootprintOverlayError(
+                f"Refusing linked settings path: {candidate}"
+            )
+        if candidate != settings_path and not stat.S_ISDIR(info.st_mode):
+            raise PromotedFootprintOverlayError(
+                f"Settings parent is not a directory: {candidate}"
+            )
+        if candidate == settings_path and not stat.S_ISREG(info.st_mode):
+            raise PromotedFootprintOverlayError(
+                f"Settings path is not a regular file: {candidate}"
+            )
+
+
+def _check_ordinary_file(path: Path) -> None:
+    for candidate in reversed((path, *path.parents)):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PromotedFootprintOverlayError(
+                f"Refusing linked overlay ledger path: {candidate}"
+            )
+
+
+def _load_ledger_unlocked(path: Path) -> dict[str, dict[str, Any]]:
+    _check_ordinary_file(path)
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=overlay.unique_json_object,
+        )
+    except (OSError, ValueError) as exc:
+        raise PromotedFootprintOverlayError(
+            f"Cannot read promoted-footprint overlay ledger {path}: {exc}"
+        ) from exc
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("schema") != LEDGER_SCHEMA
+        or parsed.get("version") != LEDGER_VERSION
+        or not isinstance(parsed.get("entries"), dict)
+    ):
+        raise PromotedFootprintOverlayError(
+            f"Unsupported promoted-footprint overlay ledger format: {path}"
+        )
+    entries: dict[str, dict[str, Any]] = {}
+    for key, value in parsed["entries"].items():
+        if isinstance(key, str) and isinstance(value, dict):
+            entries[key] = dict(value)
+    return entries
+
+
+def _write_ledger_unlocked(path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    _check_ordinary_file(path)
+    if not entries:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise PromotedFootprintOverlayError(
+                f"Cannot remove empty overlay ledger {path}: {exc}"
+            ) from exc
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {
+        "schema": LEDGER_SCHEMA,
+        "version": LEDGER_VERSION,
+        "entries": dict(sorted(entries.items())),
+    }
+    rendered = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    staging: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            staging = Path(handle.name)
+            handle.write(rendered)
+        os.replace(staging, path)
+    except OSError as exc:
+        raise PromotedFootprintOverlayError(
+            f"Cannot update overlay ledger {path}: {exc}"
+        ) from exc
+    finally:
+        if staging is not None:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def is_ledger_owned_marketplace(
+    settings_local_path: Path,
+    marketplace: str,
+    current_value: Any,
+    *,
+    suite_root: Path | None = None,
+) -> bool:
+    """True when ``settings_local_path``'s ``marketplace`` entry matches our ledger record."""
+    if marketplace != PROMOTED_MARKETPLACE_NAME or current_value is None:
+        return False
+    path = ledger_path(suite_root)
+    try:
+        if not path.is_file():
+            return False
+        with tracking._RecordLock(path, timeout=10.0, require_sidecar=True):
+            entries = _load_ledger_unlocked(path)
+    except (OSError, TimeoutError, PromotedFootprintOverlayError):
+        return False
+    record = entries.get(_normalize_key(settings_local_path))
+    if not isinstance(record, dict) or record.get("marketplace") != marketplace:
+        return False
+    return overlay.same_json_value(current_value, record.get("value"))
+
+
+def _ensure_git_ignored(checkout: Path) -> None:
+    """Ensure ``.github/copilot/settings.local.json`` is untracked and git-ignored."""
+    if not os.path.lexists(checkout / ".git"):
+        return
+    rel_posix = _SETTINGS_REL.as_posix()
+    try:
+        tracked = git_ops.git(
+            "ls-files", "--error-unmatch", "--", rel_posix,
+            cwd=checkout, isolated_repository=True, input_data=b"",
+            timeout=10, kill_tree=True, check=False,
+        )
+    except (git_ops.GitError, subprocess.TimeoutExpired):
+        return
+    if tracked.returncode == 0:
+        raise PromotedFootprintOverlayError(
+            f"Refusing to modify tracked {rel_posix} in {checkout}"
+        )
+    try:
+        ignored = git_ops.git(
+            "check-ignore", "-q", "--", rel_posix,
+            cwd=checkout, isolated_repository=True, input_data=b"",
+            timeout=10, kill_tree=True, check=False,
+        )
+    except (git_ops.GitError, subprocess.TimeoutExpired):
+        return
+    if ignored.returncode == 0:
+        return
+    try:
+        common_res = git_ops.git(
+            "rev-parse", "--path-format=absolute", "--git-common-dir",
+            cwd=checkout, isolated_repository=True, input_data=b"",
+            timeout=10, kill_tree=True,
+        )
+    except (git_ops.GitError, subprocess.TimeoutExpired) as exc:
+        raise PromotedFootprintOverlayError(
+            f"Cannot locate Git common dir for {checkout}: {exc}"
+        ) from exc
+    common_dir = Path(os.fsdecode(common_res.stdout).strip())
+    info_dir = common_dir / "info"
+    exclude_path = info_dir / "exclude"
+    for candidate in (common_dir, info_dir, exclude_path):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PromotedFootprintOverlayError(
+                f"Refusing linked Git exclude path: {candidate}"
+            )
+    info_dir.mkdir(parents=True, exist_ok=True)
+    existing_text = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+    lines = [line.strip() for line in existing_text.splitlines()]
+    if _GIT_EXCLUDE_RULE not in lines:
+        prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+        with exclude_path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"{prefix}{_GIT_EXCLUDE_RULE}\n")
+
+
+def sync_checkout_overlay(
+    checkout_path: str | Path,
+    *,
+    override: PromotedMarketplaceOverride | None | object = _UNSET,
+    suite_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    ensure_trust: bool = True,
+) -> dict[str, Any]:
+    """Apply, update, or retire the promoted-footprint marketplace overlay for one checkout."""
+    checkout = Path(checkout_path).resolve()
+    if not checkout.is_dir():
+        raise PromotedFootprintOverlayError(f"Checkout directory does not exist: {checkout}")
+    resolved_override: PromotedMarketplaceOverride | None
+    if override is _UNSET:
+        resolved_override = resolve_promoted_marketplace_override(root=suite_root, env=env)
+    else:
+        resolved_override = override  # type: ignore[assignment]
+
+    settings_path = checkout / _SETTINGS_REL
+    ledger_file = ledger_path(suite_root)
+    entry_key = _normalize_key(settings_path)
+
+    with kp._overlay_transaction(settings_path):
+        _check_ordinary_checkout_settings(checkout, settings_path)
+        ledger_file.parent.mkdir(parents=True, exist_ok=True)
+        with tracking._RecordLock(ledger_file, timeout=30.0, require_sidecar=True):
+            entries = _load_ledger_unlocked(ledger_file)
+            prior = entries.get(entry_key)
+            prior_value = prior.get("value") if isinstance(prior, dict) else None
+
+            if resolved_override is None:
+                if prior is None:
+                    return {
+                        "action": "no-op",
+                        "checkout": str(checkout),
+                        "settings_local": str(settings_path),
+                        "changed": False,
+                        "trusted": False,
+                    }
+                if not settings_path.is_file():
+                    entries.pop(entry_key, None)
+                    _write_ledger_unlocked(ledger_file, entries)
+                    return {
+                        "action": "retired",
+                        "checkout": str(checkout),
+                        "settings_local": str(settings_path),
+                        "changed": False,
+                        "trusted": False,
+                    }
+                existing = overlay._load_json_object(settings_path)
+                marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
+                current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+                if current is not None and not overlay.same_json_value(current, prior_value):
+                    entries.pop(entry_key, None)
+                    _write_ledger_unlocked(ledger_file, entries)
+                    return {
+                        "action": "preserved_operator_edit",
+                        "checkout": str(checkout),
+                        "settings_local": str(settings_path),
+                        "changed": False,
+                        "trusted": False,
+                    }
+                result = dict(existing)
+                marketplaces.pop(PROMOTED_MARKETPLACE_NAME, None)
+                if marketplaces:
+                    result["extraKnownMarketplaces"] = marketplaces
+                else:
+                    result.pop("extraKnownMarketplaces", None)
+                changed = overlay._write_overlay(settings_path, result)
+                entries.pop(entry_key, None)
+                _write_ledger_unlocked(ledger_file, entries)
+                return {
+                    "action": "retired",
+                    "checkout": str(checkout),
+                    "settings_local": str(settings_path),
+                    "changed": changed,
+                    "trusted": False,
+                }
+
+            desired = resolved_override.marketplace_definition()
+            existing = overlay._load_json_object(settings_path)
+            marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
+            current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+
+            if (
+                current is not None
+                and not overlay.same_json_value(current, desired)
+                and (prior_value is None or not overlay.same_json_value(current, prior_value))
+            ):
+                if prior is not None:
+                    entries.pop(entry_key, None)
+                    _write_ledger_unlocked(ledger_file, entries)
+                return {
+                    "action": "preserved_operator_edit",
+                    "checkout": str(checkout),
+                    "settings_local": str(settings_path),
+                    "changed": False,
+                    "trusted": False,
+                }
+
+            _ensure_git_ignored(checkout)
+            result = dict(existing)
+            marketplaces[PROMOTED_MARKETPLACE_NAME] = desired
+            result["extraKnownMarketplaces"] = marketplaces
+            changed = overlay._write_overlay(settings_path, result)
+            entries[entry_key] = {
+                "checkout": str(checkout),
+                "settings_local": str(settings_path),
+                "marketplace": PROMOTED_MARKETPLACE_NAME,
+                "value": desired,
+                "footprint_root": str(resolved_override.footprint_root),
+                "generation_dir": resolved_override.generation_dir,
+                "source_commit": resolved_override.source_commit,
+            }
+            _write_ledger_unlocked(ledger_file, entries)
+
+    trusted = False
+    if ensure_trust:
+        trusted = permissions.ensure_trusted_folder(str(checkout))
+
+    if not changed and prior is not None:
+        action = "unchanged"
+    elif prior is not None:
+        action = "updated"
+    else:
+        action = "stamped"
+    return {
+        "action": action,
+        "checkout": str(checkout),
+        "settings_local": str(settings_path),
+        "marketplace_dir": str(resolved_override.marketplace_dir),
+        "changed": changed,
+        "trusted": trusted,
+    }
+
+
+def _collect_managed_checkouts(
+    *,
+    anchors: bool,
+    worktrees: bool,
+    suite_root: Path | None,
+) -> tuple[list[Path], list[str]]:
+    """Collect deduplicated managed anchor/worktree paths plus ledger keys to prune if absent."""
+    candidates: dict[str, Path] = {}
+
+    def _add(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            return
+        candidates.setdefault(_normalize_key(resolved), resolved)
+
+    if anchors:
+        try:
+            for entry in repos.list_repos(strict=False):
+                _add(entry.local_path())
+        except Exception:
+            pass
+        try:
+            projects = installer.read_projects_registry(strict=False).get("projects", {})
+            if isinstance(projects, dict):
+                for meta in projects.values():
+                    if isinstance(meta, dict):
+                        _add(meta.get("anchor"))
+        except Exception:
+            pass
+
+    if worktrees:
+        try:
+            projects = installer.read_projects_registry(strict=False).get("projects", {})
+            project_names = list(projects) if isinstance(projects, dict) else []
+        except Exception:
+            project_names = []
+        for project_name in project_names:
+            try:
+                records = tracking.list_records(cfg.tracking_dir(project_name), copy_records=False)
+            except Exception:
+                continue
+            for record in records:
+                if record.status in _TERMINAL_STATUSES:
+                    continue
+                if record.worktree_path:
+                    _add(record.worktree_path)
+
+    stale_keys: list[str] = []
+    ledger_file = ledger_path(suite_root)
+    if ledger_file.is_file():
+        try:
+            with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
+                entries = _load_ledger_unlocked(ledger_file)
+            for key, entry_record in entries.items():
+                raw_checkout = entry_record.get("checkout") if isinstance(entry_record, dict) else None
+                if isinstance(raw_checkout, str) and raw_checkout:
+                    path = Path(raw_checkout)
+                    if path.is_dir():
+                        _add(path)
+                    else:
+                        stale_keys.append(key)
+        except Exception:
+            pass
+
+    existing = [path for path in candidates.values() if path.is_dir()]
+    return existing, stale_keys
+
+
+def refresh_managed_overlays(
+    *,
+    checkouts: list[Path] | None = None,
+    anchors: bool = True,
+    worktrees: bool = True,
+    suite_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    ensure_trust: bool = True,
+) -> dict[str, Any]:
+    """Refresh (or retire) promoted-footprint overlays across managed anchors and worktrees."""
+    resolved_override = resolve_promoted_marketplace_override(root=suite_root, env=env)
+    stale_keys: list[str] = []
+    if checkouts is not None:
+        targets = [Path(path).resolve() for path in checkouts]
+    else:
+        targets, stale_keys = _collect_managed_checkouts(
+            anchors=anchors, worktrees=worktrees, suite_root=suite_root,
+        )
+
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for target in targets:
+        try:
+            results.append(
+                sync_checkout_overlay(
+                    target,
+                    override=resolved_override,
+                    suite_root=suite_root,
+                    env=env,
+                    ensure_trust=ensure_trust,
+                )
+            )
+        except (PromotedFootprintOverlayError, PromotedOverrideError, overlay.KnowledgePluginError, OSError) as exc:
+            errors.append({"checkout": str(target), "error": str(exc)})
+
+    pruned = 0
+    if stale_keys:
+        ledger_file = ledger_path(suite_root)
+        if ledger_file.is_file():
+            try:
+                with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
+                    entries = _load_ledger_unlocked(ledger_file)
+                    for key in stale_keys:
+                        if key in entries:
+                            entries.pop(key, None)
+                            pruned += 1
+                    _write_ledger_unlocked(ledger_file, entries)
+            except (OSError, TimeoutError, PromotedFootprintOverlayError) as exc:
+                errors.append({"checkout": str(ledger_file), "error": str(exc)})
+
+    return {
+        "override_active": resolved_override is not None,
+        "marketplace_dir": str(resolved_override.marketplace_dir) if resolved_override else None,
+        "processed": len(results),
+        "changed": sum(1 for item in results if item.get("changed")),
+        "pruned_stale_entries": pruned,
+        "results": results,
+        "errors": errors,
+    }
+
+
+def add_parser(sub: Any) -> None:
+    """Register the ``refresh-promoted-overlays`` subcommand on ``sub``."""
+    sp = sub.add_parser(
+        "refresh-promoted-overlays",
+        help="Stamp, refresh, or retire pure-schema promoted-footprint settings.local.json overlays",
+        allow_abbrev=False,
+    )
+    sp.add_argument(
+        "--checkout", action="append", default=[], metavar="PATH",
+        help="Target checkout path (repeatable; defaults to all registered anchors and active worktrees)",
+    )
+    sp.add_argument("--no-anchors", action="store_true", help="Skip registered repository anchors")
+    sp.add_argument("--no-worktrees", action="store_true", help="Skip active worktrees")
+    sp.add_argument("--no-trust", action="store_true", help="Do not update Copilot trustedFolders")
+    sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+
+def cmd_refresh_promoted_overlays(args: argparse.Namespace) -> int:
+    """CLI handler for ``agent-worktrees refresh-promoted-overlays``."""
+    raw_checkouts = getattr(args, "checkout", None) or []
+    checkouts = [Path(item) for item in raw_checkouts] if raw_checkouts else None
+    try:
+        report = refresh_managed_overlays(
+            checkouts=checkouts,
+            anchors=not getattr(args, "no_anchors", False),
+            worktrees=not getattr(args, "no_worktrees", False),
+            ensure_trust=not getattr(args, "no_trust", False),
+        )
+    except (PromotedOverrideError, PromotedFootprintOverlayError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+        else:
+            from . import output
+
+            output.err(f"Promoted-footprint overlay refresh failed: {exc}")
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": not report["errors"], **report}, sort_keys=True))
+    else:
+        from . import output
+
+        mode = f"active ({report['marketplace_dir']})" if report["override_active"] else "retired/inactive"
+        output.ok(
+            f"Promoted-footprint overlays {mode}: {report['processed']} checked, "
+            f"{report['changed']} updated, {len(report['errors'])} error(s)"
+        )
+        for item in report["errors"]:
+            output.warn(f"  {item['checkout']}: {item['error']}")
+    return 1 if report["errors"] else 0
