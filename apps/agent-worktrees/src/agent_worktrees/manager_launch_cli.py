@@ -315,7 +315,34 @@ def _usable_worktree_manager() -> tuple[str, ...] | None:
 
 def _worktree_manager_root() -> Path:
     configured = os.environ.get(_WORKTREE_MANAGER_ROOT_ENV, "").strip()
-    return Path(configured).expanduser() if configured else Path.home() / ".worktree-manager"
+    if configured:
+        return Path(configured).expanduser()
+    from . import app_footprint
+
+    try:
+        app = app_footprint.current()
+    except ValueError:
+        app = None
+    if app is not None:
+        providers_dir_fn = _core_helper(
+            "_control_plane_providers_dir", _control_plane_providers_dir,
+        )
+        discover = _core_helper(
+            "_discover_control_plane_provider_manifests",
+            _discover_control_plane_provider_manifests,
+        )
+        return _cpp._cached_app_provider_root(
+            _WORKTREE_MANAGER_BIN,
+            app.suite / "apps" / _WORKTREE_MANAGER_BIN,
+            selected_env=os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip(),
+            select=lambda directory: _control_plane_provider_selection(directory=directory),
+            providers_dir=providers_dir_fn(),
+            cacheable=(
+                providers_dir_fn is _control_plane_providers_dir
+                and discover is _discover_control_plane_provider_manifests
+            ),
+        )
+    return Path.home() / ".worktree-manager"
 
 
 def _current_version_slot(root: Path) -> Path | None:

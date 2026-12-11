@@ -48,6 +48,8 @@ from _local_promoted_footprint_fs import (
     WHEELS_DIR as _WHEELS_DIR,
     hold_generation_lease as hold_generation_lease,
 )
+import _local_promoted_marketplace as _marketplace
+from _local_promoted_marketplace import MARKETPLACE_DIR as _MARKETPLACE_DIR
 import application_roster
 import local_install_source
 import prepare_runtime_source as preparation
@@ -370,10 +372,10 @@ def _verify_generation_contents(
 
 
 def _existing_matches(
-    output: Path, *, repository: Path, source_commit: str, source_tree: str, main_seed: str,
+    output: Path, *, source_commit: str, source_tree: str, main_seed: str,
     selected_apps: tuple[str, ...], closure_components: tuple[str, ...],
     expected_project_keys: frozenset[str],
-    expected_marketplace_paths: list[str],
+    expected_marketplace_plugins: tuple[tuple[str, str], ...] | None,
     source_policy: str, min_age_days: int | None, deadline: float,
 ) -> dict[str, Any] | None:
     if not os.path.lexists(output):
@@ -392,6 +394,12 @@ def _existing_matches(
     gen_dir = manifest.get("generation_dir")
     if not isinstance(gen_dir, str) or not gen_dir:
         return None
+    composition_tree = manifest.get("composition_tree")
+    if not isinstance(composition_tree, str) or _SHA40.fullmatch(composition_tree) is None:
+        return None
+    expected_marketplace_dir = (
+        f"{gen_dir}/{_MARKETPLACE_DIR}" if expected_marketplace_plugins is not None else None
+    )
     if (
         manifest.get("source_commit") != source_commit
         or manifest.get("source_tree") != source_tree
@@ -403,6 +411,7 @@ def _existing_matches(
         or manifest.get("install_source") != f"{gen_dir}/{_INSTALL_SOURCE_NAME}"
         or manifest.get("wheels_dir") != f"{gen_dir}/{_WHEELS_DIR}"
         or manifest.get("source_dir") != f"{gen_dir}/{_SOURCE_DIR}"
+        or manifest.get("marketplace_dir") != expected_marketplace_dir
     ):
         return None
     try:
@@ -416,8 +425,13 @@ def _existing_matches(
             source_tree=source_tree,
             deadline=deadline,
         )
-        _verify_marketplace_metadata(
-            gen_root, repository, source_commit, expected_marketplace_paths, deadline=deadline,
+        _marketplace.verify_marketplace(
+            gen_root,
+            source_commit=source_commit,
+            source_tree=source_tree,
+            composition_tree=composition_tree,
+            expected_plugins=expected_marketplace_plugins,
+            deadline=deadline,
         )
     except (OSError, ValueError, LocalPromotionError, validator.PromotedFootprintError):
         preparation._remaining(deadline)
@@ -462,78 +476,6 @@ def _copy_published_apps(
             deadline=deadline,
         )
         shutil.copytree(emitted, apps_root / app, symlinks=False)
-
-
-def _marketplace_manifest_paths(
-    repository: Path, commit: str, *, deadline: float,
-) -> list[str]:
-    """Return all marketplace and plugin manifest paths declared in ``commit``."""
-    listed = preparation._git(repository, "ls-tree", "-r", "--name-only", commit, deadline=deadline)
-    candidates = [
-        path for path in listed.splitlines()
-        if path in {".github/plugin/marketplace.json", ".claude-plugin/marketplace.json"}
-        or (
-            path.startswith("plugins/")
-            and path.endswith("/plugin.json")
-            and path.count("/") in (2, 3)
-            and (
-                path.count("/") == 2
-                or path.split("/")[2] in {".claude-plugin", ".github"}
-            )
-        )
-        or (
-            path.startswith("plugins/")
-            and path.endswith("/.github/plugin/plugin.json")
-            and path.count("/") == 4
-        )
-    ]
-    if not any(path.endswith("/marketplace.json") for path in candidates):
-        return []
-    return sorted(candidates)
-
-
-def _verify_marketplace_metadata(
-    gen_root: Path, repository: Path, commit: str, expected_paths: list[str], *, deadline: float,
-) -> None:
-    """Verify ``gen_root/marketplace`` contains every committed marketplace/plugin manifest."""
-    if not expected_paths:
-        return
-    market_root = gen_root / "marketplace"
-    _fs.ordinary(market_root)
-    if not market_root.is_dir():
-        raise LocalPromotionError(f"Promoted generation is missing marketplace directory: {market_root}")
-    _fs.ordinary_tree(market_root, deadline=deadline)
-    actual_files = sorted(
-        path.relative_to(market_root).as_posix()
-        for path in market_root.rglob("*")
-        if path.is_file()
-    )
-    if actual_files != expected_paths:
-        raise LocalPromotionError(
-            "Promoted generation marketplace manifests differ from commit inventory"
-        )
-    for relative in expected_paths:
-        preparation._remaining(deadline)
-        expected_text = preparation._git(repository, "show", f"{commit}:{relative}", deadline=deadline)
-        dest = _fs.relative_member(market_root, relative, label=f"marketplace {relative}")
-        if dest.read_text(encoding="utf-8") != expected_text:
-            raise LocalPromotionError(f"Promoted generation marketplace file differs: {relative}")
-
-
-def _copy_marketplace_metadata(
-    repository: Path, commit: str, staged: Path, expected_paths: list[str], *, deadline: float,
-) -> None:
-    """Export marketplace and plugin manifests from ``commit`` for offline roster planning."""
-    if not expected_paths:
-        return
-    market_root = staged / "marketplace"
-    market_root.mkdir(mode=0o700)
-    for relative in expected_paths:
-        preparation._remaining(deadline)
-        text = preparation._git(repository, "show", f"{commit}:{relative}", deadline=deadline)
-        destination = _fs.relative_member(market_root, relative, label=f"marketplace {relative}")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(text, encoding="utf-8")
 
 
 def _selector_confirms_unpublished(target: Path, generation_rel: str) -> bool:
@@ -632,7 +574,7 @@ def promote_local(
     expected_project_keys = frozenset(
         _project_key_for_component(component) for component in closure_components
     )
-    expected_marketplace_paths = _marketplace_manifest_paths(
+    expected_marketplace_plugins = _marketplace.discover_expected_plugins(
         repository, resolved_commit, deadline=effective_deadline,
     )
 
@@ -642,14 +584,13 @@ def promote_local(
         if not force:
             existing = _existing_matches(
                 target,
-                repository=repository,
                 source_commit=resolved_commit,
                 source_tree=source_tree,
                 main_seed=resolved_main_seed,
                 selected_apps=selected_apps,
                 closure_components=closure_components,
                 expected_project_keys=expected_project_keys,
-                expected_marketplace_paths=expected_marketplace_paths,
+                expected_marketplace_plugins=expected_marketplace_plugins,
                 source_policy=source_policy,
                 min_age_days=min_age_days,
                 deadline=effective_deadline,
@@ -705,10 +646,18 @@ def promote_local(
                 staged, selected_apps, source_commit=resolved_commit,
                 source_tree=source_tree, deadline=effective_deadline,
             )
-            _copy_marketplace_metadata(
-                repository, resolved_commit, staged, expected_marketplace_paths,
+            marketplace_receipt = _marketplace.export_marketplace(
+                repository,
+                source_commit=resolved_commit,
+                source_tree=source_tree,
+                composition_tree=composition_tree,
+                staged=staged,
                 deadline=effective_deadline,
             )
+            if (expected_marketplace_plugins is not None) != (marketplace_receipt is not None):
+                raise LocalPromotionError(
+                    "Promoted composition_tree marketplace presence disagrees with source commit"
+                )
 
             gen_applications: dict[str, dict[str, str]] = {}
             root_applications: dict[str, dict[str, str]] = {}
@@ -744,6 +693,7 @@ def promote_local(
             gen_manifest: dict[str, Any] = {
                 **common_fields, "wheels_dir": _WHEELS_DIR, "install_source": _INSTALL_SOURCE_NAME,
                 "source_dir": _SOURCE_DIR, "applications": gen_applications,
+                **({"marketplace_dir": _MARKETPLACE_DIR} if marketplace_receipt is not None else {}),
             }
             (staged / _MANIFEST_NAME).write_text(
                 json.dumps(gen_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8",
@@ -753,6 +703,14 @@ def promote_local(
             _verify_generation_contents(
                 staged, selected_apps=selected_apps, expected_project_keys=expected_project_keys,
                 source_commit=resolved_commit, source_tree=source_tree, deadline=effective_deadline,
+            )
+            _marketplace.verify_marketplace(
+                staged,
+                source_commit=resolved_commit,
+                source_tree=source_tree,
+                composition_tree=composition_tree,
+                expected_plugins=expected_marketplace_plugins,
+                deadline=effective_deadline,
             )
 
             # Only initialize target after staging is fully built and verified.
@@ -782,6 +740,11 @@ def promote_local(
                 "install_source": f"{generation_rel}/{_INSTALL_SOURCE_NAME}",
                 "source_dir": f"{generation_rel}/{_SOURCE_DIR}",
                 "applications": root_applications,
+                **(
+                    {"marketplace_dir": f"{generation_rel}/{_MARKETPLACE_DIR}"}
+                    if marketplace_receipt is not None
+                    else {}
+                ),
             }
             validator.validate_local_manifest(root_manifest)
             temp_manifest = _fs.write_selector_temp(target, root_manifest)

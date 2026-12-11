@@ -646,3 +646,67 @@ def test_resolve_promoted_footprint_override_allows_absent_file_under_symlinked_
         pf.resolve_promoted_footprint_override(root=linked_root, env={})
 
 
+def test_validate_promoted_directory_validates_marketplace_dir_and_helper(tmp_path: Path) -> None:
+    # 1. Invalid marketplace_dir schema fails closed.
+    bad_manifest = _local_manifest()
+    bad_manifest["marketplace_dir"] = "../escape"
+    with pytest.raises(pf.PromotedFootprintError, match="invalid marketplace_dir"):
+        pf.validate_local_manifest(bad_manifest)
+
+    # 2. Valid local-promotion generation with marketplace_dir returns marketplace_root.
+    root = _make_local_promotion_dir(tmp_path / "with-market", gen_id="g1")
+    gen_dir = root / "generations" / "g1"
+    market = gen_dir / "marketplace"
+    (market / ".github" / "plugin").mkdir(parents=True)
+    (market / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+        encoding="utf-8",
+    )
+    (market / "plugins" / "efforts").mkdir(parents=True)
+    (market / "plugins" / "efforts" / "plugin.json").write_text(json.dumps({"name": "efforts"}), encoding="utf-8")
+
+    root_manifest = json.loads((root / pf.LOCAL_MANIFEST_NAME).read_text(encoding="utf-8"))
+    root_manifest["marketplace_dir"] = "generations/g1/marketplace"
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(root_manifest), encoding="utf-8")
+
+    validated = pf.validate_promoted_directory(root)
+    assert validated["marketplace_root"] == str(market)
+    assert pf.promoted_marketplace_dir(root, validated) == market
+
+    # 3. Missing declared plugin.json fails closed.
+    (market / "plugins" / "efforts" / "plugin.json").unlink()
+    with pytest.raises(pf.PromotedFootprintError, match="missing plugin.json"):
+        pf.validate_promoted_directory(root)
+
+    # 4. Presence of .changefiles inside marketplace_dir fails closed.
+    (market / "plugins" / "efforts" / "plugin.json").write_text(json.dumps({"name": "efforts"}), encoding="utf-8")
+    (market / ".changefiles").mkdir()
+    with pytest.raises(pf.PromotedFootprintError, match=r"\.changefiles"):
+        pf.validate_promoted_directory(root)
+    (market / ".changefiles").rmdir()
+
+    # 5. Missing marketplace_dir directory fails closed.
+    bad_root_manifest = dict(root_manifest)
+    bad_root_manifest["marketplace_dir"] = "generations/g1/no-such-marketplace"
+    (root / pf.LOCAL_MANIFEST_NAME).write_text(json.dumps(bad_root_manifest), encoding="utf-8")
+    with pytest.raises(pf.PromotedFootprintError, match="marketplace directory is missing"):
+        pf.validate_promoted_directory(root)
+
+    # 6. Legacy generation with manifest-only marketplace/ and NO marketplace_dir returns None.
+    legacy_root = _make_local_promotion_dir(tmp_path / "legacy-market", gen_id="g0")
+    legacy_market = legacy_root / "generations" / "g0" / "marketplace"
+    (legacy_market / ".github" / "plugin").mkdir(parents=True)
+    (legacy_market / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+        encoding="utf-8",
+    )
+    (legacy_market / "plugins" / "efforts").mkdir(parents=True)
+    (legacy_market / "plugins" / "efforts" / "plugin.json").write_text(
+        json.dumps({"name": "efforts"}), encoding="utf-8",
+    )
+    legacy_validated = pf.validate_promoted_directory(legacy_root)
+    assert "marketplace_root" not in legacy_validated
+    assert pf.promoted_marketplace_dir(legacy_root, legacy_validated) is None
+
+
+
