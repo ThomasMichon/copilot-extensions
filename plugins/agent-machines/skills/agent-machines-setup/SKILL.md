@@ -147,8 +147,9 @@ package.
 several repos compose by union. Within `enabledPlugins`, a declared `false` is
 an authoritative per-plugin tombstone while `true` remains additive and
 preserves an operator opt-out. Tombstones require `schema_version: 2`, so older
-exact-v1 runtimes reject the package before applying it. Do not explicitly disable bootstrap-critical
-plugins (`agent-worktrees`, `agent-machines`); if a package manages
+exact-v1 runtimes reject the package before applying it. A user-global `false` for the bootstrap-critical
+plugins (`agent-worktrees`, `agent-machines`) is an advisory, not an error;
+enable them per repository in `.github/copilot/settings.json`. If a package manages
 `extraKnownMarketplaces`, include the bootstrap-critical `copilot-extensions`
 marketplace or the validator errors.
 
@@ -229,8 +230,8 @@ manage:
 is dry-run-first, reports exact removals, and preserves unrelated settings.
 Never use `exclude` for this purpose (`exclude` prevents secret capture) or
 `prune` (garbage collection). Validation rejects value/removal conflicts and
-protects `agent-worktrees`, `agent-machines`, and every declared bootstrap-floor
-plugin.
+protects every declared bootstrap-floor plugin. Removing the user-global
+enablement of `agent-worktrees` or `agent-machines` is only an advisory.
 
 Run `<catalog argv[0]> validate` after authoring to catch conflicts.
 
