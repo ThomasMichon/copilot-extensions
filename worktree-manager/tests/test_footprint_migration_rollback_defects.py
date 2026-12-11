@@ -599,6 +599,71 @@ def test_e14_census_excludes_read_only_footprint_migrate_status_and_plan(home: P
     assert 5006 in holder_pids
 
 
+def test_e16_census_excludes_uv_run_wrapper_for_footprint_migrate(home: Path) -> None:
+    """E16: uv.exe run --no-sync ... worktree-manager.py footprint migrate is excluded safely."""
+    from worktree_manager import footprint_migration_processes as processes
+
+    root = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    slot = root / "versions" / "0.11.3-dev1+abc123"
+    uv_exe = home / ".local" / "bin" / "uv.exe"
+    script = slot / "worktree-manager.py"
+    base_uv = (
+        f'"{uv_exe}" run --locked --no-dev --no-editable --link-mode hardlink '
+        f"--python cpython-3.11.18-windows-x86_64-none --managed-python --no-sync "
+        f'--no-python-downloads --project "{slot}" '
+    )
+
+    uv_ancestor_plan = ProcessInfo(
+        pid=6001, parent=1, exe=str(uv_exe),
+        cmdline=f'{base_uv}python -I -X utf8 -B "{script}" footprint migrate --plan',
+    )
+    self_python_plan = ProcessInfo(
+        pid=6002, parent=6001, exe=r"C:\Python311\python.exe",
+        cmdline=f'python.exe -I -X utf8 -B "{script}" footprint migrate --plan',
+    )
+    uv_sibling_status = ProcessInfo(
+        pid=6003, parent=1, exe=str(uv_exe),
+        cmdline=f'{base_uv}python -I -X utf8 -B "{script}" footprint migrate --status',
+    )
+    uv_inline_c = ProcessInfo(
+        pid=6004, parent=1, exe=str(uv_exe),
+        cmdline=f'{base_uv}python -c "import worktree_manager; # footprint migrate --plan"',
+    )
+    uv_bundled_ic = ProcessInfo(
+        pid=6005, parent=1, exe=str(uv_exe),
+        cmdline=f'{base_uv}python -Ic "import worktree_manager; # footprint migrate --plan"',
+    )
+    uv_without_no_sync = ProcessInfo(
+        pid=6006, parent=1, exe=str(uv_exe),
+        cmdline=f'"{uv_exe}" run --project "{slot}" python -I "{script}" footprint migrate --plan',
+    )
+    uv_with_extra_pkg = ProcessInfo(
+        pid=6007, parent=1, exe=str(uv_exe),
+        cmdline=f'{base_uv}--with rogue-pkg python -I "{script}" footprint migrate --plan',
+    )
+    uv_sibling_apply = ProcessInfo(
+        pid=6008, parent=1, exe=str(uv_exe),
+        cmdline=f'{base_uv}python -I -X utf8 -B "{script}" footprint migrate --apply',
+    )
+
+    result = processes.census(
+        [root],
+        enumerator=lambda: [
+            uv_ancestor_plan, self_python_plan, uv_sibling_status,
+            uv_inline_c, uv_bundled_ic, uv_without_no_sync,
+            uv_with_extra_pkg, uv_sibling_apply,
+        ],
+        self_pid=6002,
+    )
+    excluded_reasons = {proc.pid: reason for reason, proc in result.excluded}
+    holder_pids = {proc.pid for proc in result.holders}
+    assert result.hosting == ()
+    assert excluded_reasons[6001] == "migration-launcher"
+    assert excluded_reasons[6002] == "migration"
+    assert excluded_reasons[6003] == "migration-observer"
+    assert holder_pids == {6004, 6005, 6006, 6007, 6008}
+
+
 def test_e12_rollback_plan_refuses_when_incoming_service_is_already_running(home: Path) -> None:
     """E12: an already-running legacy Dispatch coordinator blocks rollback before copy_back()."""
     dispatch_profile(home)

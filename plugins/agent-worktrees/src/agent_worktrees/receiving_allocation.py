@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterator, cast
 
-from . import owned_worktree as allocation, resource_producer as producer
+from . import app_footprint, owned_worktree as allocation, resource_producer as producer
 from .resource_relationship import valid_request_id
 
 if TYPE_CHECKING:
@@ -220,7 +220,9 @@ def _classify_retained_receiving_operation(
     if header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
         raise ValueError("original receiving classification requires a quiescent rollback journal")
     try:
-        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)
+        connection = sqlite3.connect(
+            app_footprint.sqlite_file_uri(path, "mode=ro&immutable=1"), uri=True, timeout=1,
+        )
     except sqlite3.Error as error:
         raise ValueError("original receiving classification is unavailable or malformed") from error
     deadline = time.monotonic() + 3
@@ -450,7 +452,9 @@ def recover_missing(
         or record.yaml_path.resolve() != (records / f"{record.worktree_id}.yaml").resolve()
     ):
         raise ValueError("receiving recovery ledger is redirected")
-    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    connection = sqlite3.connect(
+        app_footprint.sqlite_file_uri(path, "mode=ro", resolve=False), uri=True, timeout=5,
+    )
     try:
         try:
             if not any(

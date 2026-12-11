@@ -1,0 +1,13 @@
+{
+  "comment": "Normalize Windows extended-length paths for SQLite URIs and child cwds, exclude uv run migrate wrappers, and surface monitor promote errors",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
