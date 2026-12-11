@@ -1,0 +1,9 @@
+{
+  "comment": "Pace resident pane-arg expiry sweeps, cache settled git worktree dir lookups, and hoist per-batch claim defaults and session controller target lookups during roster materialization",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

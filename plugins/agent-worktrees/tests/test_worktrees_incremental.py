@@ -1810,3 +1810,186 @@ def test_delayed_second_project_carries_sweep_mux_snapshot_age_into_collected_fr
     assert seen_collected_from[0] == pytest.approx(500.0)
 
 
+def test_periodic_pane_args_sweeper_paces_and_sweeps_launch_roots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from agent_worktrees import sessions_pane_args
+
+    clock = [100.0]
+    sweeper = sessions_pane_args.PeriodicPaneArgsSweeper(interval=300.0, now=lambda: clock[0])
+    calls: list[float] = []
+    assert sweeper.maybe_sweep(lambda: calls.append(clock[0])) is True
+    clock[0] = 250.0
+    assert sweeper.maybe_sweep(lambda: calls.append(clock[0])) is False
+    clock[0] = 400.0
+    assert sweeper.maybe_sweep(lambda: calls.append(clock[0])) is True
+    assert calls == [100.0, 400.0]
+
+    # Verify optimized _launch_args_roots + _sweep_root expires old handoffs and skips fresh ones.
+    install_dir = tmp_path / "install"
+    (install_dir / "pane-args").mkdir(parents=True)
+    monkeypatch.setattr(cfg, "install_dir", lambda: install_dir)
+    tracking_root = tmp_path / "tracking"
+    pane_dir = tracking_root / "launch-attempts" / ("a" * 32) / ("b" * 32 + ".shell") / "pane-args"
+    pane_dir.mkdir(parents=True)
+    old_file = pane_dir / "aw-pane-old.json"
+    fresh_file = pane_dir / "aw-pane-fresh.json"
+    old_file.write_text("{}", encoding="utf-8")
+    fresh_file.write_text("{}", encoding="utf-8")
+    old_ts = time.time() - sessions_pane_args.PANE_ARGS_MAX_AGE - 60
+    os.utime(old_file, (old_ts, old_ts))
+
+    sessions_pane_args.sweep_mux_pane_args([tracking_root])
+    assert not old_file.exists()
+    assert fresh_file.exists()
+
+
+def test_git_dirs_cache_reuses_settled_worktree_and_invalidates_on_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from agent_worktrees import git_classification_memo as gcm
+
+    gcm.clear()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    git_dir_a = tmp_path / "gitdir-a"
+    git_dir_b = tmp_path / "gitdir-b"
+    common_a = tmp_path / "common-a"
+    for d in (git_dir_a, git_dir_b, common_a):
+        d.mkdir()
+    dot_git = wt / ".git"
+    dot_git.write_text(f"gitdir: {git_dir_a}\n", encoding="utf-8")
+    commondir = git_dir_a / "commondir"
+    commondir.write_text(f"{common_a}\n", encoding="utf-8")
+    old_ts = time.time() - 10
+    os.utime(dot_git, (old_ts, old_ts))
+    os.utime(commondir, (old_ts, old_ts))
+
+    assert gcm._git_dirs(wt) == (git_dir_a, common_a)
+    read_calls = 0
+    orig_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal read_calls
+        if self in (dot_git, commondir):
+            read_calls += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    assert gcm._git_dirs(wt) == (git_dir_a, common_a)
+    assert read_calls == 0
+
+    # Rewriting .git invalidates immediately.
+    dot_git.write_text(f"gitdir: {git_dir_b}\n", encoding="utf-8")
+    assert gcm._git_dirs(wt) == (git_dir_b, git_dir_b)
+    assert read_calls >= 1
+    gcm.clear()
+
+
+def test_claim_display_scope_resolves_once_per_batch_and_honors_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import claim_kinds_registry, worktrees_current_rows
+
+    rec1 = _make_record(tmp_path, tmp_path, "wt-c1")
+    rec2 = _make_record(tmp_path, tmp_path, "wt-c2")
+    discover_calls = 0
+    orig_discover = claim_kinds_registry.discover_claim_kind_contributions
+
+    def counting_discover(*args: Any, **kwargs: Any) -> Any:
+        nonlocal discover_calls
+        discover_calls += 1
+        return orig_discover(*args, **kwargs)
+
+    monkeypatch.setattr(claim_kinds_registry, "discover_claim_kind_contributions", counting_discover)
+    with worktrees_current_rows._claim_display_scope():
+        worktrees_current_rows.populate_claims({}, rec1, None, current_only=True)
+        worktrees_current_rows.populate_claims({}, rec2, None, current_only=True)
+    # One pair of effective_* lookups at scope entry, zero per-record calls inside the loop.
+    assert discover_calls == 2
+
+    # Monkeypatching effective_pecking_order bypasses the cached scope.
+    custom_calls = 0
+
+    def custom_order() -> dict[str, int]:
+        nonlocal custom_calls
+        custom_calls += 1
+        return {"pr": 0}
+
+    monkeypatch.setattr(claim_kinds_registry, "effective_pecking_order", custom_order)
+    with worktrees_current_rows._claim_display_scope():
+        worktrees_current_rows.populate_claims({}, rec1, None, current_only=True)
+    assert custom_calls == 1
+
+
+def test_controller_record_lookup_scope_caches_session_targets_and_honors_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from agent_worktrees import controller_lineage, session_projection
+
+    state_dir = tmp_path / "session-state"
+    sid = "77777777-7777-7777-7777-777777777777"
+    sdir = state_dir / sid
+    sdir.mkdir(parents=True)
+    (sdir / session_projection.SIDECAR_NAME).write_text(
+        json.dumps({
+            "version": 1,
+            "session_id": sid,
+            "relations": [{"project": "example", "worktree_id": "parent", "role": "bound", "relation_revision": 1}],
+            "overflow": False,
+            "omitted_relations": 0,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+
+    parent = _make_record(tmp_path, tmp_path, "parent", project="example", sessions_list=[
+        tracking.SessionEntry(sid, "2026-01-01T00:00:00"),
+    ])
+    rel = tracking.ControllerRelation(
+        kind="session", source="explicit", relation_revision=1,
+        created_at="2026-01-01T00:00:00", controller_session_id=sid,
+    )
+    child1 = _make_record(tmp_path, tmp_path, "child-1", project="example")
+    child2 = _make_record(tmp_path, tmp_path, "child-2", project="example")
+    child1.controllers = [rel]
+    child2.controllers = [rel]
+    seeded = {(parent.execution_machine, "example", "parent"): parent}
+
+    is_restored_calls = 0
+    orig_is_restored = session_projection.is_restored
+
+    def counting_is_restored(session_id: str) -> bool:
+        nonlocal is_restored_calls
+        is_restored_calls += 1
+        return orig_is_restored(session_id)
+
+    monkeypatch.setattr(session_projection, "is_restored", counting_is_restored)
+    with controller_lineage.record_lookup_scope(seeded):
+        f1 = controller_lineage.controller_findings(child1, local_machine=parent.execution_machine)
+        f2 = controller_lineage.controller_findings(child2, local_machine=parent.execution_machine)
+    assert is_restored_calls == 1
+    assert f1[0]["status"] == "resolved" and f2[0]["status"] == "resolved"
+
+    # Monkeypatching session_projection.read bypasses the scoped target cache.
+    custom_reads: list[str] = []
+
+    def custom_read(session_id: str) -> dict[str, Any] | None:
+        custom_reads.append(session_id)
+        return None
+
+    monkeypatch.setattr(session_projection, "read", custom_read)
+    with controller_lineage.record_lookup_scope(seeded):
+        f3 = controller_lineage.controller_findings(child1, local_machine=parent.execution_machine)
+    assert custom_reads == [sid]
+    assert f3[0]["status"] == "missing-projection"
+
+
+
