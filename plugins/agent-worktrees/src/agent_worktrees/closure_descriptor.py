@@ -12,7 +12,7 @@ existing ``prune.X`` call site keeps working unchanged.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import git_ops, tracking
 
@@ -143,25 +143,25 @@ class ClosureDescriptor:
 
     version: int
     computed_at: str
-    facts: dict
+    facts: dict[str, dict[str, Any]]
     base_state: str
     label: str
     style: str
     compact: str
-    git: dict
-    claims: dict
-    follow_ups: dict
-    blockers: list[dict]
+    git: dict[str, Any]
+    claims: dict[str, Any]
+    follow_ups: dict[str, Any]
+    blockers: list[dict[str, Any]]
     final: bool
     action_disposition: str
     action_bucket: str
-    display: dict | None = None
+    display: dict[str, Any] | None = None
 
     @property
     def display_compact(self) -> str:
-        return self.display["compact"] if self.display else self.compact
+        return str(self.display["compact"]) if self.display else self.compact
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
             "computed_at": self.computed_at,
@@ -282,7 +282,7 @@ def assemble_closure_descriptor(
         disposition.bucket == "clean" or info.state == S.COMPLETED
     )
 
-    blockers: list[dict] = []
+    blockers: list[dict[str, Any]] = []
     if rec.status == "finalizing":
         blockers.append({"code": "finalizing", "count": 1})
     bucket_code = _BUCKET_TO_BLOCKER.get(disposition.bucket)
@@ -301,7 +301,7 @@ def assemble_closure_descriptor(
     fresh_and_complete = evidence_mode == "refreshed" and evidence_complete
     upstream_confirmed = fresh_and_complete or repo_fetch_fresh
 
-    facts = {
+    facts: dict[str, dict[str, Any]] = {
         "checkpoint_activity": {
             "confirmed": True,
             "turns_since_checkpoint": turn_count,
@@ -444,7 +444,7 @@ def assemble_closure_descriptor(
     )
 
 
-def interpret_descriptor_payload(payload: dict | None) -> dict:
+def interpret_descriptor_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
     """Mixed-version fleet safety (Phase 5): interpret a raw closure-descriptor
     payload from a remote/cached source without trusting fields it may not
     understand. An absent/malformed/version-mismatched payload is NEVER
@@ -479,13 +479,14 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
     follow_ups = payload.get("follow_ups")
     # A missing/wrong-shaped required nested field is a malformed/truncated
     # payload -- a genuine descriptor always emits all four sections.
-    for field_name, field_value in (
-        ("closure", closure), ("action", action),
-        ("claims", claims), ("follow_ups", follow_ups),
-    ):
-        if not isinstance(field_value, dict):
-            return _unsupported_descriptor(
-                f"unsupported-descriptor:{field_name}-missing-or-not-a-mapping")
+    if not isinstance(closure, dict):
+        return _unsupported_descriptor("unsupported-descriptor:closure-missing-or-not-a-mapping")
+    if not isinstance(action, dict):
+        return _unsupported_descriptor("unsupported-descriptor:action-missing-or-not-a-mapping")
+    if not isinstance(claims, dict):
+        return _unsupported_descriptor("unsupported-descriptor:claims-missing-or-not-a-mapping")
+    if not isinstance(follow_ups, dict):
+        return _unsupported_descriptor("unsupported-descriptor:follow_ups-missing-or-not-a-mapping")
     label = payload.get("label")
     style = payload.get("style")
     final_value = closure.get("final")
@@ -561,7 +562,7 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
     }
 
 
-def _unsupported_descriptor(reason: str) -> dict:
+def _unsupported_descriptor(reason: str) -> dict[str, Any]:
     """The shared degrade-to-neutral result for any ``interpret_descriptor_
     payload`` rejection path -- every field renders as if there were no
     descriptor at all, never partially trusting a malformed payload."""
@@ -573,7 +574,7 @@ def _unsupported_descriptor(reason: str) -> dict:
     }
 
 
-def _non_negative_int(value) -> int | None:
+def _non_negative_int(value: object) -> int | None:
     """Validate a claim/follow-up count from an untrusted descriptor payload
     as a non-negative int, returning ``None`` for anything else (a string, a
     list, ``None``, a bool, or a negative number) rather than silently
