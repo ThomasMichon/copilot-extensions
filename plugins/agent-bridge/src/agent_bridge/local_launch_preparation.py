@@ -18,14 +18,29 @@ async def resolve_local_launch(
     before_plugin_preparation: Any = None,
 ) -> tuple[list[str], str | None, dict[str, str]]:
     """Use the transport owner's current resolver across both preparation paths."""
+    import inspect
+
     from .transport import resolve_local_launch as resolve
 
     if before_plugin_preparation is not None:
-        return await resolve(
-            target,
-            session_id=session_id,
-            before_plugin_preparation=before_plugin_preparation,
-        )
+        try:
+            sig = inspect.signature(resolve)
+            accepts_hook = (
+                "before_plugin_preparation" in sig.parameters
+                or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            accepts_hook = False
+        if accepts_hook:
+            return await resolve(
+                target,
+                session_id=session_id,
+                before_plugin_preparation=before_plugin_preparation,
+            )
+        args, cwd, environment = await resolve(target, session_id=session_id)
+        if callable(before_plugin_preparation):
+            before_plugin_preparation(target, cwd)
+        return args, cwd, environment
     return await resolve(target, session_id=session_id)
 
 
@@ -58,12 +73,30 @@ async def prepare(
     *,
     before_plugin_preparation: Any = None,
 ) -> PreparedLocalLaunch:
+    import inspect
+
     try:
-        args, cwd, environment = await resolve_local_launch(
-            target,
-            session_id=session_id,
-            before_plugin_preparation=before_plugin_preparation,
-        )
+        try:
+            sig = inspect.signature(resolve_local_launch)
+            accepts_hook = (
+                "before_plugin_preparation" in sig.parameters
+                or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            accepts_hook = False
+        if accepts_hook:
+            args, cwd, environment = await resolve_local_launch(
+                target,
+                session_id=session_id,
+                before_plugin_preparation=before_plugin_preparation,
+            )
+        else:
+            args, cwd, environment = await resolve_local_launch(
+                target,
+                session_id=session_id,
+            )
+            if callable(before_plugin_preparation):
+                before_plugin_preparation(target, cwd)
     except (AgentHostingError, PlacementAdmissionError):
         raise
     except Exception as exc:

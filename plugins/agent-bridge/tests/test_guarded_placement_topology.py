@@ -537,4 +537,94 @@ def test_post_start_git_init_blocks_directory_only_cli_registration_at_root_and_
     ) == "live"
 
 
+def test_resume_blocks_when_descendant_managed_session_shares_newly_initialized_git_root(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Stop A in /project -> start B in /project/src -> git init /project -> resume A is refused."""
+    from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+
+    proj = tmp_path / "proj-res-topo"
+    src = proj / "src"
+    src.mkdir(parents=True)
+    now = time.time()
+
+    # 1. Start A in /project, then stop A and release its ownership.
+    tmp_db.create_session(
+        "sess-a", "sess-a", None, str(proj), "local", "idle", now,
+        target_json=SpawnTarget(type="local", cwd=str(proj), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(proj)),
+    )
+    tmp_db.update_session_status("sess-a", "stopped", now + 1)
+    tmp_db.release_worktree_ownership(session_id="sess-a")
+
+    # 2. Start B in /project/src before git init /project (B holds dir:.../proj/src).
+    tmp_db.create_session(
+        "sess-b", "sess-b", None, str(src), "local", "idle", now + 2,
+        target_json=SpawnTarget(type="local", cwd=str(src), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(src)),
+    )
+
+    # 3. Initialize Git at /project -> A and B now share checkout root /project!
+    subprocess.run(["git", "init", str(proj)], check=True, capture_output=True)
+    mgr = SessionManager(tmp_db)
+    # Keep B active (SessionManager startup rehydration marks mock DB rows without a live PID stopped).
+    tmp_db.update_session_status("sess-b", "idle", now + 2)
+    sess_a = mgr.get_session("sess-a", exact=True)
+    assert sess_a is not None
+    with pytest.raises(PlacementAdmissionError) as blocked:
+        restore_placement_ownership_for_resume(mgr, sess_a, now=now + 3)
+    assert blocked.value.code == "placement_assigned"
+    assert blocked.value.detail()["existing_session_id"] == "sess-b"
+
+
+def test_repeated_heartbeats_above_nested_checkouts_cache_descendant_overlap_scans(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unchanged local heartbeats above independent nested checkouts do not repeat _dir_keys walks."""
+    from agent_bridge import placement_admission as pa
+
+    parent = tmp_path / "workspace-root"
+    child1 = parent / "repo-one"
+    child2 = parent / "repo-two"
+    child1.mkdir(parents=True)
+    child2.mkdir(parents=True)
+    subprocess.run(["git", "init", str(child1)], check=True, capture_output=True)
+    subprocess.run(["git", "init", str(child2)], check=True, capture_output=True)
+    now = time.time()
+    host = pa.local_machine_key()
+
+    # Two active managed bridges in independent nested git checkouts beneath parent.
+    for idx, child in enumerate((child1, child2), start=1):
+        tmp_db.create_session(
+            f"nested-{idx}", f"nested-{idx}", None, str(child), "local", "idle", now,
+            target_json=SpawnTarget(type="local", cwd=str(child), explicit_cwd=True).to_json(),
+            placement_explicit_dir=norm_path(str(child)),
+        )
+
+    dir_key_calls: list[str | None] = []
+    real_dir_keys = pa._dir_keys
+
+    def _counting_dir_keys(raw: str | None) -> frozenset[str]:
+        dir_key_calls.append(raw)
+        return real_dir_keys(raw)
+
+    monkeypatch.setattr(pa, "_dir_keys", _counting_dir_keys)
+
+    # First CLI registration at parent scans the 2 nested checkouts once.
+    assert tmp_db.register_live_session(
+        session_id="cli-parent", machine=host, cwd=str(parent),
+        worktree_id=None, repo=None, branch=None, pid=9971, role="worker", now=now,
+    ) == "live"
+    assert len(dir_key_calls) == 2
+
+    # Repeated unchanged heartbeats within TTL must hit the cache (0 additional _dir_keys walks).
+    for offset in (10.0, 20.0, 30.0, 40.0):
+        assert tmp_db.register_live_session(
+            session_id="cli-parent", machine=host, cwd=str(parent),
+            worktree_id=None, repo=None, branch=None, pid=9971, role="worker", now=now + offset,
+        ) == "live"
+    assert len(dir_key_calls) == 2
+
+
+
 

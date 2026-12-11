@@ -874,110 +874,27 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     facade._sync_record(snap, acp_session_id=acp_sid, background_recovery_enabled=True)
                 session = facade._view_from_record(facade._require_record(existing_rec.session_id), snapshot=snap)
             else:
-                retry_sid: str | None = None
-                if target.type == "local":
-                    from agent_bridge.placement_resume import reserve_v2_local_placement
+                from agent_bridge.placement_resume import start_v2_session_guarded
 
-                    retry_sid = reserve_v2_local_placement(
-                        facade,
-                        target,
-                        agent_name=agent_name,
-                        caller_id=effective_caller,
-                        caller_session_id=caller_session_id,
-                        placement_anchor_dir=placement_anchor_dir,
-                        allow_additional_anchor=allow_additional_anchor,
-                        existing_session_id=existing_id,
-                    )
-                try:
-                    session = await facade.start_session(
-                        target,
-                        agent_name=agent_name,
-                        caller_id=effective_caller,
-                        caller_session_id=caller_session_id,
-                        mcp_servers=mcp_servers,
-                        copilot_args=copilot_args,
-                        env_overrides=env_overrides,
-                        caller_owner_ref=caller_owner_ref,
-                        model=model,
-                        effort=effort,
-                        session_id=retry_sid,
-                        creation_key=creation_key,
-                        use_core_v2=True,
-                        metadata=prompt_meta,
-                    )
-                except (ValueError, OperationConflictError) as exc:
-                    if (
-                        retry_sid is not None
-                        and facade._registry.get(retry_sid) is None
-                        and (db := facade._legacy_db()) is not None
-                    ):
-                        with contextlib.suppress(Exception):
-                            db.delete_session(retry_sid, release_ownership=True)
-                    raise AcquisitionRefused("creation_conflict", str(exc)) from exc
-                except Exception:
-                    if (
-                        retry_sid is not None
-                        and facade._registry.get(retry_sid) is None
-                        and (db := facade._legacy_db()) is not None
-                    ):
-                        with contextlib.suppress(Exception):
-                            db.delete_session(retry_sid, release_ownership=True)
-                    raise
-                if retry_sid is not None and (db := facade._legacy_db()) is not None:
-                    with contextlib.suppress(Exception):
-                        db.update_session_status(retry_sid, "idle", time.time())
+                session = await start_v2_session_guarded(
+                    facade, target, creation_key=creation_key, effective_caller=effective_caller,
+                    agent_name=agent_name, caller_session_id=caller_session_id,
+                    mcp_servers=mcp_servers, copilot_args=copilot_args, env_overrides=env_overrides,
+                    caller_owner_ref=caller_owner_ref, model=model, effort=effort,
+                    prompt_meta=prompt_meta, placement_anchor_dir=placement_anchor_dir,
+                    allow_additional_anchor=allow_additional_anchor, existing_session_id=existing_id,
+                )
         else:
-            reserved_sid: str | None = None
-            if target.type == "local":
-                from agent_bridge.placement_resume import reserve_v2_local_placement
+            from agent_bridge.placement_resume import start_v2_session_guarded
 
-                reserved_sid = reserve_v2_local_placement(
-                    facade,
-                    target,
-                    agent_name=agent_name,
-                    caller_id=effective_caller,
-                    caller_session_id=caller_session_id,
-                    placement_anchor_dir=placement_anchor_dir,
-                    allow_additional_anchor=allow_additional_anchor,
-                )
-            try:
-                session = await facade.start_session(
-                    target,
-                    agent_name=agent_name,
-                    caller_id=effective_caller,
-                    caller_session_id=caller_session_id,
-                    mcp_servers=mcp_servers,
-                    copilot_args=copilot_args,
-                    env_overrides=env_overrides,
-                    caller_owner_ref=caller_owner_ref,
-                    model=model,
-                    effort=effort,
-                    session_id=reserved_sid,
-                    creation_key=creation_key,
-                    use_core_v2=True,
-                    metadata=prompt_meta,
-                )
-            except (ValueError, OperationConflictError) as exc:
-                if (
-                    reserved_sid is not None
-                    and facade._registry.get(reserved_sid) is None
-                    and (db := facade._legacy_db()) is not None
-                ):
-                    with contextlib.suppress(Exception):
-                        db.delete_session(reserved_sid, release_ownership=True)
-                raise AcquisitionRefused("creation_conflict", str(exc)) from exc
-            except Exception:
-                if (
-                    reserved_sid is not None
-                    and facade._registry.get(reserved_sid) is None
-                    and (db := facade._legacy_db()) is not None
-                ):
-                    with contextlib.suppress(Exception):
-                        db.delete_session(reserved_sid, release_ownership=True)
-                raise
-            if reserved_sid is not None and (db := facade._legacy_db()) is not None:
-                with contextlib.suppress(Exception):
-                    db.update_session_status(reserved_sid, "idle", time.time())
+            session = await start_v2_session_guarded(
+                facade, target, creation_key=creation_key, effective_caller=effective_caller,
+                agent_name=agent_name, caller_session_id=caller_session_id,
+                mcp_servers=mcp_servers, copilot_args=copilot_args, env_overrides=env_overrides,
+                caller_owner_ref=caller_owner_ref, model=model, effort=effort,
+                prompt_meta=prompt_meta, placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor,
+            )
 
         sid = session.session_id
         turn_index = None

@@ -264,7 +264,7 @@ def register_live_session_atomic(
             canonical_cwd = _resolve_canon_outside_lock(str(eff_raw_cwd))
             resolved_for_cwd = str(eff_raw_cwd)
     descendant_managed_overlaps = (
-        find_descendant_active_managed_overlaps(db, canonical_cwd)
+        find_descendant_active_managed_overlaps(db, canonical_cwd, now=now)
         if pre_is_local and canonical_cwd
         else []
     )
@@ -431,7 +431,9 @@ def register_live_session_atomic(
         if retry_cwd is not None:
             canonical_cwd = _resolve_canon_outside_lock(retry_cwd)
             resolved_for_cwd = retry_cwd
-            descendant_managed_overlaps = find_descendant_active_managed_overlaps(db, canonical_cwd)
+            descendant_managed_overlaps = find_descendant_active_managed_overlaps(
+                db, canonical_cwd, now=now,
+            )
             overlaps_for_canon = canonical_cwd
     return "reserved"
 

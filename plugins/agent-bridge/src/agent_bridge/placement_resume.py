@@ -364,6 +364,9 @@ def restore_placement_ownership_for_resume(
         foreign_machines=foreign_hosts,
         target_keys=dir_keys,
     )
+    managed_overrides = prepare_managed_session_canonical_dirs(
+        manager.db, target_keys=dir_keys,
+    )
     exclude = {
         sid for sid in (session.session_id, getattr(session, "acp_session_id", None))
         if sid
@@ -419,6 +422,30 @@ def restore_placement_ownership_for_resume(
                         worktree_id=worktree_id,
                         existing_session_id=holder["session_id"],
                     )
+            if dir_keys:
+                for mrow in conn.execute(
+                    "SELECT id, target_dir, "
+                    "CASE WHEN json_valid(config_json) = 1 "
+                    "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir "
+                    "FROM sessions WHERE target_type = 'local' "
+                    "AND status IN ('created', 'starting', 'running', 'idle') "
+                    "AND (target_dir IS NOT NULL OR (json_valid(config_json) = 1 "
+                    "AND json_extract(config_json, '$.placement_dir') IS NOT NULL))",
+                ).fetchall():
+                    msid = mrow["id"]
+                    if msid in exclude:
+                        continue
+                    mrow_dirs = {
+                        d for d in (lexical_path_key(mrow["target_dir"]), lexical_path_key(mrow["pdir"]))
+                        if d is not None
+                    } | set(managed_overrides.get(msid, frozenset()))
+                    if bool(mrow_dirs & dir_keys):
+                        raise PlacementAdmissionError(
+                            "placement_assigned",
+                            f"Directory {canonical_dir or placement_dir} is currently active under session {msid}",
+                            worktree_id=worktree_id,
+                            existing_session_id=msid,
+                        )
         if prior_val != "idle":
             conn.execute(
                 "UPDATE sessions SET status='starting', pid=NULL, updated_at=? WHERE id=?",
@@ -758,14 +785,17 @@ def v2_resume_placement_guard(facade: Any, record: Any, *, actor: Any | None = N
 
 
 def find_descendant_active_managed_overlaps(
-    db: Any, canonical_dir: str | None,
+    db: Any,
+    canonical_dir: str | None,
+    *,
+    now: float | None = None,
 ) -> list[tuple[str, str]]:
     """Return ``[(session_id, target_dir), ...]`` for active local managed sessions
     whose persisted placement lies strictly beneath ``canonical_dir`` and now
     resolves to ``canonical_dir`` after a Git checkout-topology change.
 
-    Runs OUTSIDE DB write locks; callers validate liveness and ``target_dir``
-    inside their write transaction.
+    Runs OUTSIDE DB write locks with bounded TTL + active-membership caching;
+    callers validate liveness and ``target_dir`` inside their write transaction.
     """
     from .placement_admission import _dir_keys, lexical_path_key
 
@@ -786,7 +816,7 @@ def find_descendant_active_managed_overlaps(
         )
     except Exception:
         return []
-    matches: list[tuple[str, str]] = []
+    candidates: list[tuple[str, str]] = []
     for row in rows:
         sid = row["id"]
         raw_dir = row["target_dir"]
@@ -797,9 +827,106 @@ def find_descendant_active_managed_overlaps(
             _is_descendant_of_any(lexical_path_key(raw_dir), target_keys)
             or _is_descendant_of_any(lexical_path_key(pdir), target_keys)
         ):
-            if canon_key in _dir_keys(raw_dir):
-                matches.append((str(sid), str(raw_dir)))
-    return matches
+            candidates.append((str(sid), str(raw_dir)))
+    if not candidates:
+        return []
+    ts = time.time() if now is None else float(now)
+    cache_key = (canon_key, tuple(sorted(candidates)))
+    cache: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, list[tuple[str, str]]]] = (
+        getattr(db, "_descendant_overlap_cache", None) or {}
+    )
+    db._descendant_overlap_cache = cache
+    cached = cache.get(cache_key)
+    if cached is not None and 0.0 <= (ts - cached[0]) < 60.0:
+        return list(cached[1])
+    matches = [
+        (sid, raw_dir)
+        for sid, raw_dir in candidates
+        if canon_key in _dir_keys(raw_dir)
+    ]
+    if len(cache) >= 256:
+        cache.clear()
+    cache[cache_key] = (ts, matches)
+    return list(matches)
+
+
+async def start_v2_session_guarded(
+    facade: Any,
+    target: Any,
+    *,
+    creation_key: str,
+    effective_caller: str,
+    agent_name: str | None,
+    caller_session_id: str | None,
+    mcp_servers: list[dict[str, Any]] | None,
+    copilot_args: list[str] | None,
+    env_overrides: dict[str, str] | None,
+    caller_owner_ref: str | None,
+    model: str | None,
+    effort: str | None,
+    prompt_meta: dict[str, Any],
+    placement_anchor_dir: str | None,
+    allow_additional_anchor: bool,
+    existing_session_id: str | None = None,
+) -> Any:
+    """Reserve local placement, launch a keyed Core V2 session, and clean up unrecorded prelaunch refusals."""
+    import contextlib
+
+    from .acquisition_contract import AcquisitionRefused
+    from .core_v2.operations import OperationConflictError
+
+    reserved_sid: str | None = None
+    if target.type == "local":
+        reserved_sid = reserve_v2_local_placement(
+            facade,
+            target,
+            agent_name=agent_name,
+            caller_id=effective_caller,
+            caller_session_id=caller_session_id,
+            placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            existing_session_id=existing_session_id,
+        )
+    try:
+        session = await facade.start_session(
+            target,
+            agent_name=agent_name,
+            caller_id=effective_caller,
+            caller_session_id=caller_session_id,
+            mcp_servers=mcp_servers,
+            copilot_args=copilot_args,
+            env_overrides=env_overrides,
+            caller_owner_ref=caller_owner_ref,
+            model=model,
+            effort=effort,
+            session_id=reserved_sid,
+            creation_key=creation_key,
+            use_core_v2=True,
+            metadata=prompt_meta,
+        )
+    except (ValueError, OperationConflictError) as exc:
+        if (
+            reserved_sid is not None
+            and facade._registry.get(reserved_sid) is None
+            and (db := facade._legacy_db()) is not None
+        ):
+            with contextlib.suppress(Exception):
+                db.delete_session(reserved_sid, release_ownership=True)
+        raise AcquisitionRefused("creation_conflict", str(exc)) from exc
+    except Exception:
+        if (
+            reserved_sid is not None
+            and facade._registry.get(reserved_sid) is None
+            and (db := facade._legacy_db()) is not None
+        ):
+            with contextlib.suppress(Exception):
+                db.delete_session(reserved_sid, release_ownership=True)
+        raise
+    if reserved_sid is not None and (db := facade._legacy_db()) is not None:
+        with contextlib.suppress(Exception):
+            db.update_session_status(reserved_sid, "idle", time.time())
+    return session
+
 
 
 
