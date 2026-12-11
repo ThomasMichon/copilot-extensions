@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import unquote, urlsplit
 
 from . import harness_state, registered_suite, runtime_source_repository, source_config
+from .footprint_migration_copy import write_private
 from .git_routing import checkout_environment
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -140,6 +144,90 @@ def _validate_prospective_anchors(
             )
 
 
+@contextmanager
+def _registry_publication_lock(registry: Path, *, timeout: float = 10.0) -> Iterator[None]:
+    """Short exclusive lock on ``<registry>/repos.lock``, compatible with Worktrees' writer."""
+    from . import mux_file_lock
+
+    lock_path = registry / "repos.lock"
+    runtime_source_repository._ordinary(lock_path)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    deadline = time.monotonic() + timeout
+    acquired = False
+    with os.fdopen(fd, "r+b") as handle:
+        try:
+            while True:
+                if mux_file_lock._try_lock_file_once(handle):
+                    acquired = True
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Could not acquire registry publication lock: {lock_path}")
+                time.sleep(0.05)
+            yield
+        finally:
+            if acquired:
+                mux_file_lock._unlock_file(handle)
+
+
+def _read_migrated_state(
+    registry: Path,
+) -> tuple[dict[str, object], dict[str, object], dict[str, object], dict[str, object]]:
+    inputs = harness_state.ProfileInputRoots(registry, {})
+    projects_doc: dict[str, object] = {}
+    existing_projects: dict[str, object] = {}
+    if (registry / "projects.yaml").exists() or (registry / "projects.yaml").is_symlink():
+        projects_doc = _load_existing_yaml(registry / "projects.yaml")
+        existing_projects = dict(harness_state.projects_registry(input_roots=inputs, strict=True)["projects"])
+    repos_doc: dict[str, object] = {}
+    existing_repos: dict[str, object] = {}
+    if (registry / "repos.yaml").exists() or (registry / "repos.yaml").is_symlink():
+        repos_doc = _load_existing_yaml(registry / "repos.yaml")
+        existing_repos = dict(harness_state.repos_registry(input_roots=inputs, strict=True)["repos"])
+    return projects_doc, existing_projects, repos_doc, existing_repos
+
+
+def _check_migrated_target(
+    registry: Path,
+    name: str,
+    checkout: Path,
+    remote: str | None,
+    platform_key: str,
+    existing_projects: dict[str, object],
+    existing_repos: dict[str, object],
+) -> Path:
+    inputs = harness_state.ProfileInputRoots(registry, {})
+    if existing_projects:
+        if name not in existing_projects:
+            raise ValueError("Existing registry requires an explicit registration update")
+        selected = harness_state.project_anchor_selection(name, input_roots=inputs)
+        if not selected.anchor or not Path(selected.anchor).is_absolute() or not Path(selected.anchor).is_dir():
+            raise ValueError(f"Registered harness {name} has no available anchor")
+        registered = Path(selected.anchor)
+        if remote is None and not registered.samefile(checkout):
+            raise ValueError("Existing harness name refers to another checkout")
+        return registered
+    if name in existing_repos:
+        prior_entry = existing_repos[name]
+        if not isinstance(prior_entry, dict):
+            raise ValueError("Existing repository catalog entry conflicts; explicit registration update required")
+        prior_path = prior_entry.get(platform_key)
+        if isinstance(prior_path, str) and prior_path:
+            if Path(prior_path).expanduser().absolute() != checkout.absolute():
+                raise ValueError(
+                    "Existing repository catalog entry refers to another checkout; "
+                    "explicit registration update required"
+                )
+        prior_remote = prior_entry.get("remote")
+        if isinstance(prior_remote, str) and prior_remote and remote is not None:
+            if repository_remote(prior_remote)[1].casefold() != remote.casefold():
+                raise ValueError(
+                    "Existing repository catalog entry refers to another remote; "
+                    "explicit registration update required"
+                )
+    return checkout
+
+
 def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
     """Create one complete registry or reuse an identical prior registration."""
     for path in (root, srcroot):
@@ -160,10 +248,6 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
 
     existing = registry.exists() or registry.is_symlink()
     has_receipt = (registry / "footprint.json").exists() or (registry / "footprint.json").is_symlink()
-    projects_doc: dict[str, object] = {}
-    repos_doc: dict[str, object] = {}
-    existing_projects: dict[str, object] = {}
-    existing_repos: dict[str, object] = {}
     platform_key = harness_state._platform_key()
 
     if existing and has_receipt:
@@ -178,42 +262,10 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
         runtime_source_repository._ordinary(registry)
         if not registry.is_dir():
             raise ValueError("Existing registry path must be a directory")
-        inputs = harness_state.ProfileInputRoots(registry, {})
-        if (registry / "projects.yaml").exists() or (registry / "projects.yaml").is_symlink():
-            projects_doc = _load_existing_yaml(registry / "projects.yaml")
-            existing_projects = dict(harness_state.projects_registry(input_roots=inputs, strict=True)["projects"])
-        if (registry / "repos.yaml").exists() or (registry / "repos.yaml").is_symlink():
-            repos_doc = _load_existing_yaml(registry / "repos.yaml")
-            existing_repos = dict(harness_state.repos_registry(input_roots=inputs, strict=True)["repos"])
-        if existing_projects:
-            if name not in existing_projects:
-                raise ValueError("Existing registry requires an explicit registration update")
-            selected = harness_state.project_anchor_selection(name, input_roots=inputs)
-            if not selected.anchor or not Path(selected.anchor).is_absolute() or not Path(selected.anchor).is_dir():
-                raise ValueError(f"Registered harness {name} has no available anchor")
-            registered = Path(selected.anchor)
-            if remote is None and not registered.samefile(checkout):
-                raise ValueError("Existing harness name refers to another checkout")
-            checkout = registered
-        elif name in existing_repos:
-            prior_entry = existing_repos[name]
-            if not isinstance(prior_entry, dict):
-                raise ValueError("Existing repository catalog entry conflicts; explicit registration update required")
-            prior_path = prior_entry.get(platform_key)
-            if isinstance(prior_path, str) and prior_path:
-                prior_resolved = Path(prior_path).expanduser().absolute()
-                if prior_resolved != checkout.absolute():
-                    raise ValueError(
-                        "Existing repository catalog entry refers to another checkout; "
-                        "explicit registration update required"
-                    )
-            prior_remote = prior_entry.get("remote")
-            if isinstance(prior_remote, str) and prior_remote and remote is not None:
-                if repository_remote(prior_remote)[1].casefold() != remote.casefold():
-                    raise ValueError(
-                        "Existing repository catalog entry refers to another remote; "
-                        "explicit registration update required"
-                    )
+        _pdoc, existing_projects, _rdoc, existing_repos = _read_migrated_state(registry)
+        checkout = _check_migrated_target(
+            registry, name, checkout, remote, platform_key, existing_projects, existing_repos,
+        )
     if remote:
         acquire_checkout(srcroot, checkout, remote)
     if not existing:
@@ -231,59 +283,73 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
             staging = Path(temporary) / "registry"
             staging.mkdir()
             for filename, document in documents:
-                (staging / filename).write_text(json.dumps(document) + "\n", encoding="utf-8")
+                write_private(staging / filename, (json.dumps(document) + "\n").encode("utf-8"))
             staging.rename(registry)
     elif not has_receipt:
-        # Complete first registration or select an explicit default in a migrated
-        # registry lacking footprint.json, preserving all top-level keys (such as
-        # account_map), validating every registered anchor before publishing the
-        # receipt, and writing footprint.json last so interrupted runs retry cleanly.
-        receipt_doc: dict[str, object] = {
-            "schema": "copilot-extensions.suite-footprint", "version": 1,
-            "root": str(root), "default_project": name, "srcroot": str(srcroot),
-        }
-        to_write: list[tuple[str, dict[str, object]]] = []
-        if existing_projects:
-            prospective_projects = {**projects_doc, "projects": existing_projects}
-            prospective_repos = {**repos_doc, "repos": existing_repos}
-            _validate_prospective_anchors(registry, prospective_projects, prospective_repos)
-            to_write.append(("footprint.json", receipt_doc))
-        else:
-            existing_entry = existing_repos.get(name)
-            merged_entry: dict[str, object] = (
-                dict(existing_entry) if isinstance(existing_entry, dict) else {}
+        # Serialize migrated-registry publication under repos.lock (checkout
+        # acquisition stays outside the lock), re-reading inputs and writing
+        # owner-only files with footprint.json last so interrupted runs retry cleanly.
+        with _registry_publication_lock(registry):
+            if (registry / "footprint.json").exists() or (registry / "footprint.json").is_symlink():
+                default, anchors = registered_suite.registrations(root)
+                if name != default or name not in anchors:
+                    raise ValueError("Existing registry requires an explicit registration update")
+                if remote is None and not anchors[name].samefile(checkout):
+                    raise ValueError("Existing harness name refers to another checkout")
+                return anchors[name]
+            projects_doc, existing_projects, repos_doc, existing_repos = _read_migrated_state(registry)
+            checkout = _check_migrated_target(
+                registry, name, checkout, remote, platform_key, existing_projects, existing_repos,
             )
-            merged_entry[platform_key] = str(checkout)
-            if remote:
-                merged_entry["remote"] = remote
-            existing_repos[name] = merged_entry
-            prospective_repos = {**repos_doc, "repos": existing_repos}
-            prospective_projects = {**projects_doc, "projects": {name: {}}}
-            _validate_prospective_anchors(registry, prospective_projects, prospective_repos)
-            to_write.extend([
-                ("repos.yaml", prospective_repos),
-                ("projects.yaml", prospective_projects),
-                ("footprint.json", receipt_doc),
-            ])
-        with tempfile.TemporaryDirectory(dir=registry) as temporary:
+            receipt_doc: dict[str, object] = {
+                "schema": "copilot-extensions.suite-footprint", "version": 1,
+                "root": str(root), "default_project": name, "srcroot": str(srcroot),
+            }
+            to_write: list[tuple[str, dict[str, object]]] = []
+            if existing_projects:
+                prospective_projects = {**projects_doc, "projects": existing_projects}
+                prospective_repos = {**repos_doc, "repos": existing_repos}
+                _validate_prospective_anchors(registry, prospective_projects, prospective_repos)
+                to_write.append(("footprint.json", receipt_doc))
+            else:
+                existing_entry = existing_repos.get(name)
+                merged_entry: dict[str, object] = (
+                    dict(existing_entry) if isinstance(existing_entry, dict) else {}
+                )
+                merged_entry[platform_key] = str(checkout)
+                if remote:
+                    merged_entry["remote"] = remote
+                existing_repos[name] = merged_entry
+                prospective_repos = {**repos_doc, "repos": existing_repos}
+                prospective_projects = {**projects_doc, "projects": {name: {}}}
+                _validate_prospective_anchors(registry, prospective_projects, prospective_repos)
+                to_write.extend([
+                    ("repos.yaml", prospective_repos),
+                    ("projects.yaml", prospective_projects),
+                    ("footprint.json", receipt_doc),
+                ])
             for filename, document in to_write:
-                staged = Path(temporary) / filename
-                staged.write_text(json.dumps(document) + "\n", encoding="utf-8")
-                os.replace(staged, registry / filename)
+                write_private(registry / filename, (json.dumps(document) + "\n").encode("utf-8"))
     return registered_suite.registrations(root)[1][name]
 
 
 def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> Path:
     default, anchors = registered_suite.registrations(root)
-    rows = harness_state.repos_registry(
-        strict=True, input_roots=harness_state.ProfileInputRoots(root / "registry", {}),
-    )["repos"]
+    repos_path = root / "registry" / "repos.yaml"
+    rows = (
+        harness_state.repos_registry(
+            strict=True, input_roots=harness_state.ProfileInputRoots(root / "registry", {}),
+        )["repos"]
+        if repos_path.is_file()
+        else {}
+    )
     for name, anchor in anchors.items():
         if name == default and repository:
             # first_registration refreshed a remote request; a local request
             # explicitly selects the working checkout without a fetch.
             continue
-        remote = rows[name].get("remote")
+        entry = rows.get(name)
+        remote = entry.get("remote") if isinstance(entry, dict) else None
         if remote:
             acquire_checkout(srcroot, anchor, repository_remote(remote)[1])
     return anchors[default]

@@ -69,10 +69,15 @@ def registrations(root: Path) -> tuple[str, dict[str, Path]]:
     registry = root / "registry"
     if not root.is_absolute():
         raise ValueError("An absolute suite footprint is required")
-    for name in ("footprint.json", "projects.yaml", "repos.yaml"):
+    for name in ("footprint.json", "projects.yaml"):
         runtime_source_repository._ordinary(registry / name)
         if not (registry / name).is_file():
             raise ValueError(f"Missing footprint registry input: {name}")
+    repos_path = registry / "repos.yaml"
+    if repos_path.exists() or repos_path.is_symlink():
+        runtime_source_repository._ordinary(repos_path)
+        if not repos_path.is_file():
+            raise ValueError("Missing footprint registry input: repos.yaml")
     receipt = json.loads((registry / "footprint.json").read_bytes())
     if (receipt.get("schema"), receipt.get("version"), receipt.get("root")) != (
         "copilot-extensions.suite-footprint", 1, str(root),
@@ -80,8 +85,12 @@ def registrations(root: Path) -> tuple[str, dict[str, Path]]:
         raise ValueError("Footprint identity mismatch")
     inputs = harness_state.ProfileInputRoots(registry, {})
     projects = harness_state.projects_registry(input_roots=inputs, strict=True)["projects"]
-    repos = harness_state.repos_registry(input_roots=inputs, strict=True)
-    docs = {registry / "projects.yaml": {"projects": projects}, registry / "repos.yaml": repos}
+    repos = (
+        harness_state.repos_registry(input_roots=inputs, strict=True)
+        if repos_path.is_file()
+        else {"repos": {}}
+    )
+    docs = {registry / "projects.yaml": {"projects": projects}, repos_path: repos}
     default = receipt["default_project"]
     if not isinstance(default, str) or default not in projects:
         raise ValueError("Default harness is not registered")

@@ -887,11 +887,11 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
             raise OSError("simulated interruption after repos.yaml")
         real_replace(src, dst)  # type: ignore[arg-type]
 
-    monkeypatch.setattr("worktree_manager.bootstrap_harness.os.replace", fail_second_replace)
+    monkeypatch.setattr("worktree_manager.footprint_migration_copy.os.replace", fail_second_replace)
     with pytest.raises(OSError, match="simulated interruption"):
         bootstrap_harness.first_registration(empty_suite, tmp_path / "src", str(checkout))
     assert not (empty_reg / "footprint.json").exists()
-    monkeypatch.setattr("worktree_manager.bootstrap_harness.os.replace", real_replace)
+    monkeypatch.setattr("worktree_manager.footprint_migration_copy.os.replace", real_replace)
     registered = bootstrap_harness.first_registration(empty_suite, tmp_path / "src", str(checkout))
     assert registered.samefile(checkout)
     assert (empty_reg / "config.yaml").read_text(encoding="utf-8") == "machine: migrated-box\n"
@@ -899,6 +899,23 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     assert repos_after["account_map"] == {"example-org": "example-acct"}
     assert "companion" in repos_after["repos"]
     assert (empty_reg / "footprint.json").is_file()
+
+    # 5b. Legacy projects.yaml-only registry (no repos.yaml) works in registrations() and refresh_registrations().
+    from worktree_manager import registered_suite
+
+    proj_only_suite = tmp_path / "proj-only-suite"
+    proj_only_reg = proj_only_suite / "registry"
+    write(proj_only_reg / "projects.yaml", f"projects:\n  new-harness:\n    anchor: {json.dumps(str(checkout))}\n")
+    write(
+        proj_only_reg / "footprint.json",
+        json.dumps({
+            "schema": "copilot-extensions.suite-footprint", "version": 1,
+            "root": str(proj_only_suite), "default_project": "new-harness", "srcroot": str(tmp_path / "src"),
+        }) + "\n",
+    )
+    default_only, anchors_only = registered_suite.registrations(proj_only_suite)
+    assert default_only == "new-harness" and anchors_only["new-harness"] == checkout
+    assert bootstrap_harness.refresh_registrations(proj_only_suite, tmp_path / "src", None) == checkout
 
     # 6. Ambiguous multi-harness registry without footprint.json accepts an explicit --repo choice.
     ambig_suite = tmp_path / "ambig-suite"
