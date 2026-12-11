@@ -18,12 +18,20 @@ advertisement, `legacy_callback_cwd/v1` and `acknowledged_notifications/v1`
 callback-cwd validation/execution, and `stateByVersion["2"]` subscription-ID
 map persistence are implemented on active isolated authority (gated off for
 ordinary legacy `watch-subscriptions.json` writers); the strict subscribe CLI
-selector `--notify-context caller|legacy` is implemented (#16027, defaulting to
-`legacy` until provider support is published separately from flipping the CLI
-default to `caller`); ordinary standalone and governed startup integration for
-committed active isolated roots is implemented (#16030), and the L7 source
-bundle has been promoted to `main` (#16064); native Windows/POSIX-boot
-qualification and caller-default cutover remain open.
+selector `--notify-context caller|legacy` landed in #16027, ordinary standalone
+and governed startup integration for committed active isolated roots landed in
+#16030, and staged atomic no-replace fresh-root isolated bootstrap landed in
+#16103 (promoted as `agent-pull-requests 0.9.11-dev2`). Installed POSIX
+fresh-root qualification on `0.9.11-dev2` verified auto-bootstrapped
+`fresh-directory-barrier`, `activeStateVersion: 2` / `engineGeneration: 2`
+without `watch-subscriptions.json`, and two distinct caller working directories
+across both `legacy_callback_cwd/v1` and `acknowledged_notifications/v1`
+surviving `agent-pull-requests restart` and executing relative scripts in their
+exact caller directories. Following that qualification, #16120 flipped the
+`watch subscribe --notify-context` default to `caller` while preserving
+`legacy` for unmigrated `--continuous` native callers. Historical POSIX-root
+boot-boundary migration and native Windows host qualification remain separate
+open gates.
 **Scope:** P5947-3/4, V5947-3/4 and G5947-3/4. This does not complete those
 items, expiry acceptance, M1, or the parent effort.
 **Vision reconciliation:** Closes the existing
@@ -169,9 +177,10 @@ capture the registering process's absolute current directory once, before
 registration. Do not use the daemon's state directory, executable directory,
 the daemon-starter's directory, or another subscriber's directory.
 
-The migrated CLI defaults to caller context. A proposed strict
-`--notify-context caller|legacy` selector makes the deliberate compatibility
-choice explicit; these flags are **not implemented by this proposal**.
+The migrated CLI defaults to caller context (#16120), with the strict
+`--notify-context caller|legacy` selector (#16027) making the deliberate
+compatibility choice explicit (while preserving `legacy` for unmigrated
+`--continuous` native callers).
 `legacy` preserves the old request/response and execution semantics and sends
 no cwd fields or new protocol. It is suitable only when the caller's callback
 is genuinely independent of cwd and its executable and file arguments use
