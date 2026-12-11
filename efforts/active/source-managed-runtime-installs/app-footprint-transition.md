@@ -1234,12 +1234,11 @@ Known gaps _(agent-recommended)_:
   forwarded legacy resolvers, the write fence, the published follow record,
   and follow-aware resolvers, hooks and Manager (#15868).
 - [x] App launchers ignore an inherited legacy or app-footprint root pin, and
-  the retained legacy Manager launchers ignore an app-footprint pin (#15964,
-  #15983).
+  the retained legacy Manager launchers ignore an app-footprint pin (#15940).
 - [x] Configuration owners and registry readers resolve on the app footprint
   (agent-mcp, agent-machines, agent-index, agent-logger), and an app-footprint
   owner accepts a legacy session's delivered configuration context from the
-  same installation cell (#15957, #15986).
+  same installation cell (#15964, resolving #15957).
 - [x] Legacy-footprint forwarding shims and `selector=new` updates (#15999,
   #16161, #16171): gated, idempotent, reversible shims in legacy entry points
   (`~/.<app>/versions/<v>/`, `~/.agent-worktrees/bin/resolve-runtime.*`, stale

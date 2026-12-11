@@ -1313,7 +1313,7 @@ onto one branch.
   Windows host, with the repeatable migration runbook committed in #16170
   (`docs/footprint-migration.md`). All real-machine migration fixes merged and
   promoted through `main` (`7205323422b0`: #15771, #15806, #15868, #15927,
-  #15928, #15957, #15964, #15983, #15986, #15999, #16006, #16052, #16097,
+  #15928, #15940, #15964, #15983, #15986, #15999, #16006, #16052, #16097,
   #16105, #16114, #16150, #16161, #16171). Verified live: `footprint migrate`
   apply, rollback drill, re-apply, 14+ hour soak on `selector=new` without
   stopping active Copilot sessions or SSH, bare project launchers opening the
