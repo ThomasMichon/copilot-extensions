@@ -765,3 +765,36 @@ def test_local_machine_alias_resolution_and_windows_shell_quoting() -> None:
     assert cmd_str.startswith('"C:\\Program Files\\Agent Tool\\agent-worktrees.exe" ')
 
 
+def test_retiring_worker_deduplicated_across_timed_out_stop_and_restart(tmp_path: Path) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3")
+    stuck_entered = threading.Event()
+    release_stuck = threading.Event()
+
+    def stuck_attempt(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, _stop: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        stuck_entered.set()
+        release_stuck.wait(timeout=3.0)
+        return iter(())
+
+    def idle_attempt(
+        _peer: PeerSpec, _gen: str | None, _rev: int | None, stop_event: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        stop_event.wait(timeout=3.0)
+        return iter(())
+
+    peer = PeerSpec(origin_env_id="peer-dedup:linux", project="demo", ssh_alias="peer-dedup")
+    mgr = PeerSubscriptionManager(store, _ScriptedAdapter([stuck_attempt, idle_attempt]), join_timeout_s=0.05)
+    mgr.start([peer])
+    try:
+        assert stuck_entered.wait(timeout=3.0)
+        mgr.stop(timeout=0.05)
+        mgr.start([peer])
+        retiring_rows = [s for s in mgr.status() if s["retiring"] is True]
+        assert len(retiring_rows) == 1
+    finally:
+        release_stuck.set()
+        mgr.stop()
+
+
+

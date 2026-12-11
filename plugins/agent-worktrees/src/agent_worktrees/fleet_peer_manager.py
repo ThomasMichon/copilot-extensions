@@ -82,10 +82,18 @@ class PeerSubscriptionManager:
         self._started = False
         self._next_incarnation = 0
         self._peers: dict[tuple[str, str], _PeerState] = {}
-        self._retiring: list[_PeerState] = []
+        self._retiring: dict[int, _PeerState] = {}
 
     def _prune_retiring_locked(self) -> None:
-        self._retiring = [st for st in self._retiring if st.thread is not None and st.thread.is_alive()]
+        self._retiring = {
+            inc: st
+            for inc, st in self._retiring.items()
+            if st.thread is not None and st.thread.is_alive()
+        }
+
+    def _track_retiring_locked(self, st: _PeerState) -> None:
+        st.state = "retiring"
+        self._retiring[st.incarnation] = st
 
     def _allocate_state(self, spec: PeerSpec) -> _PeerState:
         self._next_incarnation += 1
@@ -152,8 +160,7 @@ class PeerSubscriptionManager:
                     st.thread.join(timeout=self._join_timeout_s)
                     if st.thread.is_alive():
                         with self._lock:
-                            st.state = "retiring"
-                            self._retiring.append(st)
+                            self._track_retiring_locked(st)
                 if not replaced:
                     with self._write_lock:
                         with self._lock:
@@ -177,19 +184,41 @@ class PeerSubscriptionManager:
                                 pass
 
             to_start: list[_PeerState] = []
+            deferred_keys: list[tuple[str, str]] = []
+            over_budget = False
             with self._lock:
                 self._prune_retiring_locked()
                 running = self._started and not self._global_stop.is_set()
-                if running and (len(self._peers) + len(self._retiring) + len(pending_start) > MAX_PEERS):
-                    raise FleetMirrorError(
-                        "peer worker budget exceeded including retiring workers",
-                        code="capacity-exceeded",
-                    )
+                over_budget = running and (
+                    len(self._peers) + len(self._retiring) + len(pending_start) > MAX_PEERS
+                )
                 for key, spec in pending_start:
                     st = self._allocate_state(spec)
-                    self._peers[key] = st
-                    if running:
+                    if over_budget:
+                        st.state = "pending-capacity"
+                        st.last_error = "peer worker budget exceeded including retiring workers"
+                        deferred_keys.append(key)
+                    elif running:
                         to_start.append(st)
+                    self._peers[key] = st
+
+            if over_budget:
+                for origin_env_id, project in deferred_keys:
+                    with self._write_lock:
+                        try:
+                            if self._store.cursor(origin_env_id, project) is not None:
+                                self._store.set_connection_state(
+                                    origin_env_id,
+                                    project,
+                                    "disconnected",
+                                    error="peer replacement deferred: retiring worker budget exceeded",
+                                )
+                        except (MirrorOwnershipSuperseded, FleetMirrorError):
+                            pass
+                raise FleetMirrorError(
+                    "peer worker budget exceeded including retiring workers",
+                    code="capacity-exceeded",
+                )
 
             for st in to_start:
                 self._launch_worker(st)
@@ -204,7 +233,7 @@ class PeerSubscriptionManager:
                 for _key, st in items:
                     st.stop_event.set()
                 self._prune_retiring_locked()
-                retiring = list(self._retiring)
+                retiring = list(self._retiring.values())
             deadline = time.monotonic() + max(0.1, float(timeout))
             for (origin_env_id, project), st in items:
                 if st.thread is not None:
@@ -212,8 +241,7 @@ class PeerSubscriptionManager:
                     st.thread.join(timeout=remaining)
                     if st.thread.is_alive():
                         with self._lock:
-                            st.state = "retiring"
-                            self._retiring.append(st)
+                            self._track_retiring_locked(st)
                 with self._lock:
                     if st.state != "retiring":
                         st.state = "stopped"
@@ -255,7 +283,7 @@ class PeerSubscriptionManager:
                 }
                 for _, st in items
             ]
-            for st in self._retiring:
+            for st in self._retiring.values():
                 result.append(
                     {
                         "origin_env_id": st.spec.origin_env_id,
