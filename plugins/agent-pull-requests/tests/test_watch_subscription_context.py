@@ -92,13 +92,13 @@ def _wait_until(predicate: Any, *, timeout: float = 5.0) -> None:
     raise AssertionError("timed out waiting for expected watch condition")
 
 
-def test_parser_notify_context_choices_and_staged_legacy_default() -> None:
+def test_parser_notify_context_choices_and_caller_default() -> None:
     parser = cli.build_parser()
     default_args = parser.parse_args([
         "watch", "subscribe", "--repo", "owner/repo", "--number", "7",
         "--subscriber-id", "sub-1", "--notify-argv", "cb",
     ])
-    assert default_args.notify_context == "legacy"
+    assert default_args.notify_context == "caller"
 
     caller_args = parser.parse_args([
         "watch", "subscribe", "--repo", "owner/repo", "--number", "7",
@@ -117,6 +117,40 @@ def test_parser_notify_context_choices_and_staged_legacy_default() -> None:
             "watch", "subscribe", "--repo", "owner/repo", "--number", "7",
             "--subscriber-id", "sub-1", "--notify-context", "auto", "--notify-argv", "cb",
         ])
+
+
+def test_default_notify_context_captures_caller_cwd_and_requires_subscriber_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    caller_dir = tmp_path / "caller-default"
+    caller_dir.mkdir()
+    monkeypatch.chdir(caller_dir)
+    calls: list[tuple[str, Document]] = []
+
+    def request(kind: str, payload: Document) -> Document:
+        calls.append((kind, payload))
+        if kind == "health":
+            return {"capabilities": [SUBSCRIBER_CWD]}
+        return {
+            "registered": True,
+            "notification_protocol": LEGACY_CALLBACK_CWD,
+            "callback_context_protocol": SUBSCRIBER_CWD,
+            "callback_cwd": str(caller_dir),
+        }
+
+    monkeypatch.setattr(cli, "_watch_request", request)
+    assert cli.main([
+        "watch", "subscribe", "--repo", "owner/repo", "--number", "7",
+        "--subscriber-id", "default-caller", "--notify-argv", "cb", "--json",
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["registered"] is True
+    assert out["callback_context_protocol"] == SUBSCRIBER_CWD
+    assert out["callback_cwd"] == str(caller_dir)
+    assert calls[0][0] == "health"
+    assert calls[1][0] == "register"
+    assert calls[1][1]["notification_protocol"] == LEGACY_CALLBACK_CWD
+    assert calls[1][1]["notify"]["cwd"] == str(caller_dir)
 
 
 def test_programmatic_invalid_notify_context_fails_before_rpc(

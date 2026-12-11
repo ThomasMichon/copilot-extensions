@@ -1,0 +1,9 @@
+{
+  "comment": "Pass explicit --notify-context legacy in pr_watch_owner for cwd-independent callbacks",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}

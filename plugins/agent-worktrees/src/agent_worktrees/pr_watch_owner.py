@@ -166,7 +166,8 @@ def dispatch_owner(
             command = [
                 "watch", "subscribe", "--repo", args.repo, "--number", str(args.pr),
                 "--subscriber-id", subscriber, "--worktrees-command", worktrees,
-                "--continuous", "--acknowledged-notifications", "--json",
+                "--continuous", "--acknowledged-notifications",
+                "--notify-context", "legacy", "--json",
                 "--notify-stdin",
             ]
             for transition in _TRANSITIONS:

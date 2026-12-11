@@ -1736,7 +1736,8 @@ def test_native_cli_accepts_option_looking_callback_arguments_over_stdin(
     assert cli.main([
         "watch", "subscribe", "--repo", "project/repo", "--number", "7",
         "--subscriber-id", "owner", "--worktrees-command", str(command), "--continuous",
-        "--acknowledged-notifications", "--until", "merged", "--until", "closed",
+        "--acknowledged-notifications", "--notify-context", "legacy",
+        "--until", "merged", "--until", "closed",
         "--notify-stdin", "--json",
     ]) == 0
     assert json.loads(capsys.readouterr().out)["registered"]

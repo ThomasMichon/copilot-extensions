@@ -58,10 +58,10 @@ def add_subscribe_parser(
     watch_subscribe.add_argument(
         "--notify-context",
         choices=NOTIFY_CONTEXT_CHOICES,
-        default="legacy",
-        help="callback working-directory context ('caller' captures the invoking "
-        "process's absolute cwd and requires subscriber_cwd/v1; 'legacy' omits cwd "
-        "and is suitable only for cwd-independent callbacks)",
+        default="caller",
+        help="callback working-directory context (default: 'caller', which captures "
+        "the invoking process's absolute cwd and requires subscriber_cwd/v1; "
+        "'legacy' omits cwd and is suitable only for cwd-independent callbacks)",
     )
     watch_subscribe.add_argument(
         "--notify-argv",
