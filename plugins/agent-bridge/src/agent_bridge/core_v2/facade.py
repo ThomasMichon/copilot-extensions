@@ -24,9 +24,11 @@ from agent_bridge.transport import SpawnTarget
 from .acp_driver import AcpDriverConfig
 from .actor import SessionActor, SessionSnapshot, SessionState
 from .engine import SessionEngine
+from .facade_compat import _FacadeCompatMixin
 from .facade_ops import _FacadeOpsMixin
 from .facade_prompts import _FacadePromptsMixin, _TurnHandle
 from .session_view import (
+    STATE_TO_STATUS,
     CoreV2SessionRecord,
     CoreV2SessionView,
     SessionRegistryStore,
@@ -41,18 +43,21 @@ log = logging.getLogger("agent-bridge.core-v2.facade")
 
 CORE_V2_ENV = "AGENT_BRIDGE_CORE_V2"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 TransportFactory = Callable[[str, Mapping[str, Any]], VenueTransport]
 
 
 def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether ``AGENT_BRIDGE_CORE_V2`` opts into ``core_v2`` for new launches."""
+    """Return whether ``AGENT_BRIDGE_CORE_V2`` enables ``core_v2`` for new launches (default True)."""
     env = os.environ if environ is None else environ
-    raw = env.get(CORE_V2_ENV, "")
-    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY
+    raw = env.get(CORE_V2_ENV)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return True
+    return isinstance(raw, str) and raw.strip().lower() not in _FALSY
 
 
-class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
+class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMixin):
     """Adapter exposing the ``SessionManager`` seam over ``SessionEngine`` + legacy fallback."""
 
     def __init__(
@@ -306,17 +311,12 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             pending_queue_count=self._registry.count_pending_prompts(record.session_id),
             prompt_task=self._turn_tasks.get(record.session_id),
             progress=self._progress.get(record.session_id),
+            subscriber_state=self._subscriber_state_for(record.session_id),
         )
-        cached_usage = self._usage_cache.get(record.session_id)
-        if cached_usage is not None:
-            if cached_usage.get("context_size") is not None:
-                view.context_size = cached_usage["context_size"]
-            if cached_usage.get("context_used") is not None:
-                view.context_used = cached_usage["context_used"]
-            if cached_usage.get("usage_model"):
-                view.usage_model = cached_usage["usage_model"]
-            if cached_usage.get("last_usage_at") is not None:
-                view.last_usage_at = cached_usage["last_usage_at"]
+        if (cached := self._usage_cache.get(record.session_id)) is not None:
+            for key in ("context_size", "context_used", "usage_model", "last_usage_at"):
+                if cached.get(key) is not None and (key != "usage_model" or cached[key]):
+                    setattr(view, key, cached[key])
         if record.session_id in self._last_output_at:
             view.last_output_at = self._last_output_at[record.session_id]
         return view
@@ -327,6 +327,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         if actor is not None:
             self._sync_record(actor.snapshot())
         self._schedule_pending_drain(session_id)
+        self._schedule_managed_message_drain(session_id)
 
     async def _ensure_actor_for_record(self, record: CoreV2SessionRecord) -> SessionActor:
         async with self._register_lock:
@@ -378,6 +379,11 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             last_acked=snap.last_acked,
             acp_session_id=acp_session_id,
             background_recovery_enabled=background_recovery_enabled,
+        )
+        self._sync_legacy_db_status(
+            snap.session_id,
+            STATE_TO_STATUS[snap.state].value,
+            acp_session_id=acp_session_id,
         )
 
     async def _connect_driver_if_supported(
@@ -563,6 +569,14 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                     "mcp_servers": meta.get("mcp_servers"),
                     "copilot_args": meta.get("copilot_args"),
                     "env_overrides": meta.get("env_overrides"),
+                    **(
+                        {
+                            "creation_prompt_present": meta.get("creation_prompt_present"),
+                            "creation_prompt": meta.get("creation_prompt"),
+                        }
+                        if "creation_prompt_present" in meta
+                        else {}
+                    ),
                 }
                 sid = self._registry.resolve_create_key(
                     effective_key,
@@ -673,7 +687,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             if not handle.dispatched:
                 self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
         async with self._turn_lock_for(sid):
-            cleared = self._registry.clear_pending_prompts(sid)
+            cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
             actor = await self._ensure_actor_for_record(record)
@@ -763,6 +777,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             )
             if drain:
                 self._schedule_pending_drain(sid)
+                self._schedule_managed_message_drain(sid)
             return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
         finally:
             self._active_v2_starts -= 1
@@ -795,20 +810,9 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         sid = record.session_id
 
         if expected_native_session_id is not None:
-            if (
-                not expected_native_session_id
-                or record.acp_session_id != expected_native_session_id
-            ):
-                raise ValueError(
-                    "expected_native_mismatch: retained native conversation changed"
-                )
-            if (
-                force
-                or reap_host
-                or not cancel_turn
-                or allow_background_recovery
-                or _automatic_reap
-            ):
+            if not expected_native_session_id or record.acp_session_id != expected_native_session_id:
+                raise ValueError("expected_native_mismatch: retained native conversation changed")
+            if force or reap_host or not cancel_turn or allow_background_recovery or _automatic_reap:
                 raise ValueError("native_stop_options_unsupported")
             raise ValueError("native_stop_detach_unavailable")
 
@@ -880,6 +884,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         self._engine.unregister_session(sid)
         self._transports.pop(sid, None)
         self._event_logs.pop(sid, None)
+        self._pop_subscriber_state(sid)
         self._permission_callbacks.pop(sid, None)
         self._progress.pop(sid, None)
         self._usage_cache.pop(sid, None)
@@ -912,7 +917,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                     from agent_bridge.session_manager import SessionBusyError
 
                     raise SessionBusyError(sid, bg_tasks)
-            cleared = self._registry.clear_pending_prompts(sid)
+            cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
             await self.stop_session(
@@ -944,39 +949,45 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
         sid = record.session_id
         if force:
             return await self.end_session(sid, force=True, dedup_key=dedup_key)
-        async with self._turn_lock_for(sid):
-            fresh = self._require_record(sid)
-            actor = await self._ensure_actor_for_record(fresh)
-            if actor.driver is None and (
-                fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
-            ):
-                reattached = await actor.try_reattach(passive=True)
-                if reattached is not None:
-                    self._adopted_hosts.add(sid)
-                elif actor.snapshot().state is not SessionState.STOPPED:
+        with self._exact_end_fence_scope(sid):
+            async with self._turn_lock_for(sid):
+                self._reconcile_pending_receipt_turns(sid)
+                fresh = self._require_record(sid)
+                actor = await self._ensure_actor_for_record(fresh)
+                if actor.driver is None and (
+                    fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
+                ):
+                    reattached = await actor.try_reattach(passive=True)
+                    if reattached is not None:
+                        self._adopted_hosts.add(sid)
+                    elif actor.snapshot().state is not SessionState.STOPPED:
+                        from agent_bridge.session_manager import SessionBusyError
+                        raise SessionBusyError(sid, [])
+                bg_tasks = self._active_background_tasks(actor)
+                if bg_tasks:
                     from agent_bridge.session_manager import SessionBusyError
-
+                    raise SessionBusyError(sid, bg_tasks)
+                if (
+                    await self._is_adopted_turn_live(sid, actor)
+                    or self._oldest_legacy_managed_created_at(sid) is not None
+                    or self._registry.peek_next_admitted_turn(sid) is not None
+                    or bool(self._registry.list_pending_receipt_turns(sid))
+                ):
+                    from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
-            bg_tasks = self._active_background_tasks(actor)
-            if bg_tasks:
-                from agent_bridge.session_manager import SessionBusyError
-
-                raise SessionBusyError(sid, bg_tasks)
-            adopted_live = await self._is_adopted_turn_live(sid, actor)
-            if adopted_live:
-                from agent_bridge.session_manager import SessionBusyError
-
-                raise SessionBusyError(sid, [])
-            snap = await actor.stop_if_idle(
-                dedup_key=dedup_key,
-                extra_busy_check=lambda: (
-                    self._has_active_turn_task(sid)
-                    or self._registry.count_pending_prompts(sid) > 0
-                    or bool(self._active_background_tasks(actor))
-                    or sid in self._adopted_hosts
-                ),
-            )
-            return self._retire_ended_session(sid, snap)
+                snap = await actor.stop_if_idle(
+                    dedup_key=dedup_key,
+                    extra_busy_check=lambda: (
+                        self._has_active_turn_task(sid)
+                        or self._registry.count_pending_prompts(sid) > 0
+                        or self._oldest_legacy_managed_created_at(sid) is not None
+                        or self._registry.peek_next_admitted_turn(sid) is not None
+                        or bool(self._registry.list_pending_receipt_turns(sid))
+                        or bool(self._active_background_tasks(actor))
+                        or sid in self._adopted_hosts
+                    ),
+                )
+                return self._retire_ended_session(sid, snap)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

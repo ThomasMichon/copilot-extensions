@@ -83,6 +83,7 @@ def _route_local_start_via_classic(monkeypatch: Any) -> Any:
         )
         return client, acp_sid
 
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "0")
     monkeypatch.setattr(
         sm.SessionManager, "_connect_via_session_host", _fake_connect
     )

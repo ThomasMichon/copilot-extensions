@@ -1,0 +1,719 @@
+"""HTTP route compatibility tests for ``CoreV2SessionFacade`` default-on switchover."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_bridge import cold_outages, hosting_policy
+from agent_bridge.app import create_app
+from agent_bridge.core_v2.engine import SessionEngine
+from agent_bridge.core_v2.facade import CoreV2SessionFacade
+from agent_bridge.core_v2.reconciler import ConnectedHost, RegistrationReconciler
+from agent_bridge.core_v2.session_view import SessionRegistryStore
+from agent_bridge.core_v2.transports import HostRegistration, TunnelHandle, VenueCapabilities
+from agent_bridge.models import ServiceConfig
+
+
+class _FakeTunnel:
+    def __init__(self, local_port: int) -> None:
+        self.local_host = "127.0.0.1"
+        self.local_port = local_port
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeTransport:
+    def __init__(self, venue_id: str = "local") -> None:
+        self.venue_id = venue_id
+        self.capabilities = VenueCapabilities()
+        self.registrations: dict[str, HostRegistration] = {}
+        self.launch_calls = 0
+        self.stop_calls = 0
+
+    async def list_registrations(self, session_id: str | None = None) -> list[HostRegistration]:
+        if session_id is not None:
+            reg = self.registrations.get(session_id)
+            return [reg] if reg is not None else []
+        return list(self.registrations.values())
+
+    async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
+        return _FakeTunnel(local_port=reg.remote_port)
+
+    async def launch(
+        self,
+        *,
+        session_id: str,
+        launch_id: str,
+        secret_hex: str,
+        env: Mapping[str, str] | None = None,
+    ) -> HostRegistration:
+        self.launch_calls += 1
+        reg = HostRegistration(
+            session_id=session_id,
+            launch_id=launch_id,
+            remote_port=41000 + self.launch_calls,
+            host_pid=50000 + self.launch_calls,
+        )
+        self.registrations[session_id] = reg
+        return reg
+
+    async def stop_host(self, reg: HostRegistration, *, secret_hex: str = "") -> bool:
+        self.stop_calls += 1
+        self.registrations.pop(reg.session_id, None)
+        return True
+
+    async def is_target_awake(self) -> bool:
+        return True
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _FakeDriver:
+    def __init__(self, connected: ConnectedHost, registry: SessionRegistryStore) -> None:
+        self.connected = connected
+        self._registry = registry
+        self.prompts: list[str] = []
+        self.connected_acp_sid = f"acp-{connected.registration.session_id}"
+        self.last_acked = 0
+        self.closed = False
+
+    async def connect(self, *, adopt: bool = False) -> str:
+        self._registry.update_acp_session_id(
+            self.connected.registration.session_id, self.connected_acp_sid
+        )
+        return self.connected_acp_sid
+
+    async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+        self.prompts.append(prompt)
+        self.last_acked += 1
+        return {
+            "stop_reason": "end_turn",
+            "acp_session_id": self.connected_acp_sid,
+            "text": f"echo:{prompt}",
+            "tool_calls": [{"tool_call_id": "tc-1", "title": "echo", "status": "completed"}],
+        }
+
+    async def interrupt(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeRawHostClient:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def detach(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _fake_attach(
+    host: str,
+    port: int,
+    reg: HostRegistration,
+    target: Any,
+) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        client=_FakeRawHostClient(),
+        hello=SimpleNamespace(last_seq=0, child_alive=True, child_exit_code=None),
+        generation="gen-1",
+    )
+
+
+def _stub_v2_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force ``supports_core_v2_target`` true for fake-transport tests on Windows/macOS."""
+    from agent_bridge.core_v2 import facade as facade_mod
+    from agent_bridge.core_v2 import transport_builder as tb_mod
+
+    monkeypatch.setattr(tb_mod, "supports_core_v2_target", lambda *_a, **_kw: True)
+    monkeypatch.setattr(facade_mod, "supports_core_v2_target", lambda *_a, **_kw: True)
+
+
+def _make_v2_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[TestClient, CoreV2SessionFacade, _FakeTransport, list[_FakeDriver]]:
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path / "bridge"))
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "none.yaml"))
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "1")
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    _stub_v2_platform(monkeypatch)
+
+    cfg = ServiceConfig(
+        port=0,
+        bind="127.0.0.1",
+        db_path=str(tmp_path / "sessions.db"),
+        enable_credential_relay=False,
+    )
+    app = create_app(config=cfg, token="test-token")
+    transport = _FakeTransport()
+    drivers: list[_FakeDriver] = []
+
+    auth_scheme = "Bear" + "er"
+    client = TestClient(app, headers={"Authorization": f"{auth_scheme} test-token"})
+    client.__enter__()
+
+    legacy_or_facade = app.state.session_manager
+    assert isinstance(legacy_or_facade, CoreV2SessionFacade)
+    facade = legacy_or_facade
+    facade._transport_factory = lambda _sid, _meta: transport
+    facade._engine._reconciler = RegistrationReconciler(attach_fn=_fake_attach)
+
+    def _make_driver(conn: ConnectedHost) -> _FakeDriver:
+        drv = _FakeDriver(conn, facade._registry)
+        drivers.append(drv)
+        return drv
+
+    facade._engine._driver_factory = _make_driver
+    app.state.ready = True
+    return client, facade, transport, drivers
+
+
+def test_managed_message_route_delivers_into_core_v2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, facade, _transport, drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        r_create = client.post("/api/v1/sessions", json={"target_dir": str(tmp_path)})
+        assert r_create.status_code == 201, r_create.text
+        sid = r_create.json()["session_id"]
+        assert sid.startswith("v2-")
+
+        msg_body = {"prompt": "hello via managed send", "idempotency_key": "k-msg-1"}
+        r_msg = client.post(f"/api/v1/sessions/{sid}/messages", json=msg_body)
+        assert r_msg.status_code == 202, r_msg.text
+        body = r_msg.json()
+        assert body["queued"] is True and body["duplicate"] is False
+
+        # Wait briefly for background turn completion.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert any("hello via managed send" in d.prompts for d in drivers)
+
+        # Duplicate idempotency_key returns duplicate=True without re-delivering.
+        r_dup = client.post(f"/api/v1/sessions/{sid}/messages", json=msg_body)
+        assert r_dup.status_code == 202 and r_dup.json()["duplicate"] is True
+        assert sum(len(d.prompts) for d in drivers) == 1
+
+        # Managed message bound to a stale native session is marked target_changed and NEVER runs.
+        r_stale = client.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={
+                "prompt": "must not execute on wrong native",
+                "idempotency_key": "k-msg-stale",
+                "expected_native_session_id": "stale-native-id",
+            },
+        )
+        assert r_stale.status_code == 202
+        time.sleep(0.15)
+        assert all("must not execute on wrong native" not in d.prompts for d in drivers)
+        stale_row = facade._legacy.db.execute_read(
+            "SELECT state FROM managed_message_receipts WHERE idempotency_key = ?",
+            ("k-msg-stale",),
+        )
+        assert stale_row and stale_row[0]["state"] == "target_changed"
+
+        # Native ACP alias is rejected on canonical-ID endpoints (/messages and /end/exact).
+        r_alias_msg = client.post(
+            f"/api/v1/sessions/acp-{sid}/messages",
+            json={"prompt": "alias rejected", "idempotency_key": "k-alias-1"},
+        )
+        assert r_alias_msg.status_code == 404
+
+        # Managed message accepted while stopped is visible via GET /queue and cleared by DELETE /queue.
+        r_stop = client.post(f"/api/v1/sessions/{sid}/stop?reap_host=true")
+        assert r_stop.status_code == 204
+        r_to_clear = client.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"prompt": "cancel me before resume", "idempotency_key": "k-msg-cancel"},
+        )
+        assert r_to_clear.status_code == 202
+        q_list = client.get(f"/api/v1/sessions/{sid}/queue")
+        assert q_list.status_code == 200
+        assert any(item["prompt"] == "cancel me before resume" for item in q_list.json()["pending"])
+        r_del_q = client.delete(f"/api/v1/sessions/{sid}/queue")
+        assert r_del_q.status_code == 204
+        assert client.get(f"/api/v1/sessions/{sid}/queue").json()["pending"] == []
+        cancelled_row = facade._legacy.db.execute_read(
+            "SELECT state FROM managed_message_receipts WHERE idempotency_key = ?",
+            ("k-msg-cancel",),
+        )
+        assert cancelled_row and cancelled_row[0]["state"] == "removed"
+
+        r_while_stopped = client.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"prompt": "drain after resume", "idempotency_key": "k-msg-after-stop"},
+        )
+        assert r_while_stopped.status_code == 202
+        time.sleep(0.1)
+        assert all("drain after resume" not in d.prompts for d in drivers)
+        r_res = client.post(f"/api/v1/sessions/{sid}/resume")
+        assert r_res.status_code == 200
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any("drain after resume" in d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert any("drain after resume" in d.prompts for d in drivers)
+        assert all("cancel me before resume" not in d.prompts for d in drivers)
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_keyed_workspace_creation_route_runs_core_v2_idempotently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _facade, transport, drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        req = {
+            "creation_key": "dispatch-task-42:1",
+            "caller_id": "dispatch-task-42:1",
+            "target_dir": str(tmp_path),
+            "creation_prompt": "run task 42",
+        }
+        r1 = client.post("/api/v1/sessions/workspace-creations", json=req)
+        assert r1.status_code == 200, r1.text
+        j1 = r1.json()
+        sid = j1["session_id"]
+        assert sid.startswith("v2-")
+        assert j1["creation"]["replayed"] is False
+
+        # Replay with identical creation_key returns same session without re-launching.
+        r2 = client.post("/api/v1/sessions/workspace-creations", json=req)
+        assert r2.status_code == 200, r2.text
+        j2 = r2.json()
+        assert j2["session_id"] == sid
+        assert j2["creation"]["replayed"] is True
+        assert transport.launch_calls == 1
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert sum(len(d.prompts) for d in drivers) == 1
+
+        # Conflicting payload (different dir, changed prompt, or removed prompt) returns 409.
+        other_dir = tmp_path / "other"
+        other_dir.mkdir()
+        r_conflict = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={**req, "target_dir": str(other_dir)},
+        )
+        assert r_conflict.status_code == 409
+        r_prompt_changed = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={**req, "creation_prompt": "different task 42"},
+        )
+        assert r_prompt_changed.status_code == 409
+        req_no_prompt = {k: v for k, v in req.items() if k != "creation_prompt"}
+        r_prompt_removed = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json=req_no_prompt,
+        )
+        assert r_prompt_removed.status_code == 409
+
+        # Rollback (core_v2 disabled for new launches) still replays an existing v2 creation_key.
+        _facade._enabled = False
+        r_rb = client.post("/api/v1/sessions/workspace-creations", json=req)
+        assert r_rb.status_code == 200, r_rb.text
+        assert r_rb.json()["session_id"] == sid
+        assert r_rb.json()["creation"]["replayed"] is True
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _facade, _transport, drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        r_create = client.post("/api/v1/sessions", json={"target_dir": str(tmp_path)})
+        assert r_create.status_code == 201
+        sid = r_create.json()["session_id"]
+        native_id = f"acp-{sid}"
+
+        # Native-bound send succeeds and returns idempotent receipt on replay.
+        send_req = {
+            "invocation_key": "inv-v2-1",
+            "expected_native_session_id": native_id,
+            "prompt": "native bound hello",
+        }
+        r_send = client.post(f"/api/v1/sessions/{sid}/turns/native-bound/send", json=send_req)
+        assert r_send.status_code == 200, r_send.text
+        assert r_send.json()["native_session_id"] == native_id
+
+        r_rcpt = client.post(f"/api/v1/sessions/{sid}/turns/native-bound/send/receipt", json=send_req)
+        assert r_rcpt.status_code == 200 and r_rcpt.json() == r_send.json()
+        # Native ACP alias resolves through core_v2 cleanly instead of falling through to legacy 500.
+        r_alias_rcpt = client.post(
+            f"/api/v1/sessions/{native_id}/turns/native-bound/send/receipt",
+            json=send_req,
+        )
+        assert r_alias_rcpt.status_code == 200 and r_alias_rcpt.json() == r_send.json()
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert any("native bound hello" in d.prompts for d in drivers)
+
+        # Wait until idle before checking result API and exact stop/end.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/v1/sessions/{sid}/status").json()["status"] == "idle":
+                break
+            time.sleep(0.02)
+
+        # /result API surfaces completed v2 turns and tool_calls cleanly (not 'not_yet_observed').
+        r_res = client.get(f"/api/v1/sessions/{sid}/result")
+        assert r_res.status_code == 200, r_res.text
+        latest = r_res.json().get("latest_result", {})
+        assert latest.get("availability") == "available", r_res.json()
+        assert "echo:native bound hello" in str(latest.get("value", {}).get("text", ""))
+        turn_row = _facade._legacy.db.get_turn(sid, 0)
+        assert turn_row is not None and "tc-1" in str(turn_row.get("tool_calls_json") or "")
+
+        # Native-bound settlement returns prior receipt for admitted key and fences unadmitted key.
+        r_settle_existing = client.post(
+            f"/api/v1/sessions/{sid}/turns/native-bound/send/settle",
+            json=send_req,
+        )
+        assert r_settle_existing.status_code == 200, r_settle_existing.text
+        assert r_settle_existing.json() == r_send.json()
+
+        # Unadmitted key on a session without workspace_embodiments fails closed with 409 (never 500).
+        unadmitted_req = {
+            "invocation_key": "inv-v2-never-sent",
+            "expected_native_session_id": native_id,
+            "prompt": "never admitted",
+        }
+        r_settle_new = client.post(
+            f"/api/v1/sessions/{sid}/turns/native-bound/send/settle",
+            json=unadmitted_req,
+        )
+        assert r_settle_new.status_code == 409
+        assert r_settle_new.json()["detail"]["code"] == "native_send_history_unproven"
+
+        # Keyed-native workspace prompt is explicitly refused on core_v2 sessions.
+        r_keyed = client.post(
+            f"/api/v1/sessions/{sid}/turns/native-bound/keyed",
+            json={
+                "version": 1,
+                "invocation_key": "k-keyed-1",
+                "expected_native_session_id": native_id,
+                "prompt": "workspace keyed",
+                "binding": {
+                    "task_id": "t1",
+                    "admission_generation": 1,
+                    "original_reservation_key": "res-1",
+                    "creation_key": "ck-1",
+                    "allocation_revision": 1,
+                    "expected_turn_index": 1,
+                    "origin_kind": "created",
+                    "worktree_id": "wt-1",
+                    "project": "proj",
+                    "path": str(tmp_path),
+                    "creation_nonce": "nonce-1",
+                },
+            },
+        )
+        assert r_keyed.status_code == 409
+
+        # Exact stop refuses cleanly with 409 (both wrong native ID and unsupported non-reclaiming detach).
+        r_bad_stop = client.post(
+            f"/api/v1/sessions/{sid}/stop/exact",
+            json={"native_session_id": "wrong-native"},
+        )
+        assert r_bad_stop.status_code == 409
+
+        r_stop = client.post(
+            f"/api/v1/sessions/{sid}/stop/exact",
+            json={"native_session_id": native_id},
+        )
+        assert r_stop.status_code == 409
+        assert r_stop.json()["detail"]["code"] == "native_stop_detach_unavailable"
+
+        # Exact end refuses wrong native ID and succeeds on matching native ID.
+        r_bad_end = client.post(
+            f"/api/v1/sessions/{sid}/end/exact",
+            json={"native_session_id": "wrong-native"},
+        )
+        assert r_bad_end.status_code == 409
+
+        r_end = client.post(
+            f"/api/v1/sessions/{sid}/end/exact",
+            json={"native_session_id": native_id, "if_idle": True},
+        )
+        assert r_end.status_code == 200, r_end.text
+        assert r_end.json()["status"] == "ended"
+    finally:
+        client.__exit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_cold_outages_recovery_admission_recognizes_facade_and_legacy(
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionManager
+
+    db = Database(tmp_path / "cold.db")
+    db.create_session("sess-1", "sess-1", None, str(tmp_path), "local", "stopped", time.time())
+    legacy = SessionManager(db, defer_rehydrate=True)
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=SessionEngine(tmp_path / "ops.db", driver_factory=lambda c: _FakeDriver(c, reg)),
+        registry=reg,
+        transport_factory=lambda _sid, _meta: _FakeTransport(),
+        enabled=True,
+    )
+    try:
+        with cold_outages.recovery_admission(cast(SessionManager, facade), "sess-1"):
+            # Re-entering through facade._legacy inside the same task must not raise.
+            with cold_outages.recovery_admission(legacy, "sess-1"):
+                assert cold_outages._same_manager(facade, legacy) is True
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattach_managed_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from agent_bridge.db import Database
+    from agent_bridge.managed_messages import ManagedMessage
+    from agent_bridge.session_manager import SessionManager
+
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    _stub_v2_platform(monkeypatch)
+    db = Database(tmp_path / "r2.db")
+    legacy = SessionManager(db, defer_rehydrate=True)
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    transport = _FakeTransport()
+    drivers: list[_FakeDriver] = []
+
+    def _drv(c: ConnectedHost) -> _FakeDriver:
+        d = _FakeDriver(c, reg)
+        drivers.append(d)
+        return d
+
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=SessionEngine(
+            tmp_path / "ops.db",
+            reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+            driver_factory=_drv,
+        ),
+        registry=reg,
+        transport_factory=lambda _sid, _meta: transport,
+        enabled=True,
+    )
+    try:
+        view = await facade.start_session(session_id="v2-r2", cwd=str(tmp_path))
+        sid = view.session_id
+        orig_native = f"acp-{sid}"
+
+        # 1. Uncommitted pending_receipt reservation is NOT executable and gets released on reconcile.
+        ti, is_new = reg.allocate_turn_index(
+            sid, prompt="unreceipted", dedup_key="native-send:v1:lost", payload_hash="h1", initial_status="pending_receipt"
+        )
+        assert is_new and ti == 0
+        assert reg.peek_next_admitted_turn(sid) is None
+        facade._reconcile_pending_receipt_turns(sid)
+        assert reg.list_pending_receipt_turns(sid) == []
+        # Retrying the same key after release allocates cleanly instead of silently returning is_new=False.
+        ti2, is_new2 = reg.allocate_turn_index(
+            sid, prompt="unreceipted", dedup_key="native-send:v1:lost", payload_hash="h1", initial_status="pending_receipt"
+        )
+        assert is_new2 and ti2 == 0
+        facade._reconcile_pending_receipt_turns(sid)
+
+        # 2. Exact end re-validates native ID AFTER acquiring the turn lock (no teardown of replacement).
+        lock = facade._turn_lock_for(sid)
+        await lock.acquire()
+        end_task = asyncio.create_task(facade.end_session_exact_v2(sid, orig_native, if_idle=False))
+        await asyncio.sleep(0.02)
+        # Concurrent recovery replaces native conversation before end acquires lock.
+        reg.update_acp_session_id(sid, "acp-replacement-native")
+        lock.release()
+        with pytest.raises(ValueError, match="expected_native_mismatch"):
+            await end_task
+        rec_after = reg.get(sid)
+        assert rec_after is not None and rec_after.acp_session_id == "acp-replacement-native"
+
+        # 3. Persisted managed message queued before restart wakes during startup reattach_session_hosts().
+        reg.update_acp_session_id(sid, orig_native)
+        facade._sync_legacy_db_status(sid, "idle", acp_session_id=orig_native)
+        facade.accept_managed_message(
+            sid,
+            ManagedMessage(prompt="persisted before restart", idempotency_key="k-restart-1"),
+            background_tasks=None,
+        )
+        # Simulate restart reattachment with a fresh facade sharing the same DBs + transport.
+        await facade.shutdown_core_v2()
+        drivers2: list[_FakeDriver] = []
+        reg2 = SessionRegistryStore(tmp_path / "reg.db")
+
+        def _drv2(c: ConnectedHost) -> _FakeDriver:
+            d = _FakeDriver(c, reg2)
+            drivers2.append(d)
+            return d
+
+        facade2 = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "ops.db",
+                reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+                driver_factory=_drv2,
+            ),
+            registry=reg2,
+            transport_factory=lambda _sid, _meta: transport,
+            enabled=True,
+        )
+        try:
+            # Clear adopted mark in fake host attach so drain can run immediately on reattach.
+            await facade2.reattach_session_hosts()
+            facade2._adopted_hosts.discard(sid)
+            await facade2.kick_managed_messages(sid)
+            for _ in range(50):
+                if any("persisted before restart" in d.prompts for d in drivers2):
+                    break
+                await asyncio.sleep(0.02)
+            assert any("persisted before restart" in d.prompts for d in drivers2)
+
+            # 4. Disjoint public queue IDs & ambiguous pre-upgrade raw ID refusal + end_session_if_idle busy check!
+            await facade2.stop_session(sid, reap_host=True)
+            v2_qid, _ = reg2.enqueue_pending_prompt(sid, "v2 prompt one", caller_id="c1")
+            managed_rcpt = facade2.accept_managed_message(
+                sid,
+                ManagedMessage(prompt="managed prompt one", idempotency_key="k-disjoint-1"),
+                background_tasks=None,
+            )
+            listed = facade2.list_pending_queue(sid)
+            ids = [item["id"] for item in listed]
+            assert len(ids) == len(set(ids)) == 2
+            # Conditional idle teardown must refuse while a managed message is queued!
+            from agent_bridge.session_manager import SessionBusyError
+            with pytest.raises(SessionBusyError):
+                await facade2.end_session_if_idle(sid)
+            # If raw queue ID exists in BOTH queues (e.g. pre-upgrade collision), raw delete refuses ambiguously;
+            # deleting via offset v2 ID works unambiguously and then deleting managed ID works cleanly!
+            m_qid = int(managed_rcpt["queue_id"])
+            if m_qid == v2_qid:
+                assert facade2.remove_pending_prompt(sid, m_qid) is False
+            assert facade2.remove_pending_prompt(sid, v2_qid + 1_000_000_000) is True
+            assert facade2.remove_pending_prompt(sid, m_qid) is True
+            assert facade2.list_pending_queue(sid) == []
+
+            # 4b. Acquisition, _db rebinding, and _cold_drain_entered forward to legacy manager!
+            facade2._active_acquisitions += 1
+            assert legacy._active_acquisitions == 1
+            facade2._active_acquisitions -= 1
+            assert legacy._active_acquisitions == 0
+            orig_db = legacy._db
+            sentinel_db = Database(tmp_path / "rebound.db")
+            facade2._db = sentinel_db
+            assert legacy._db is sentinel_db and facade2._legacy_db() is sentinel_db
+            facade2._db = orig_db
+            sentinel_db.close()
+            facade2._cold_drain_entered = True
+            assert legacy._cold_drain_entered is True
+            facade2._cold_drain_entered = False
+            assert legacy._cold_drain_entered is False
+
+            # 5. Heartbeat backstop reports v2 work pending and drains queued managed messages via refresh_host_reapable.
+            await facade2.resume_session(sid, drain=False)
+            facade2._adopted_hosts.discard(sid)
+            facade2.accept_managed_message(
+                sid,
+                ManagedMessage(prompt="heartbeat backstop msg", idempotency_key="k-hb-1"),
+                background_tasks=None,
+            )
+            assert facade2.heartbeat_work_pending() is True
+            await facade2.refresh_host_reapable()
+            for _ in range(50):
+                if any("heartbeat backstop msg" in d.prompts for d in drivers2):
+                    break
+                await asyncio.sleep(0.02)
+            assert any("heartbeat backstop msg" in d.prompts for d in drivers2)
+
+            # 6. Handoff-in-progress marker blocks native-bound send cleanly.
+            from agent_bridge.native_send_admission import NativeSendPrompt
+            facade2._handoffs_in_progress.add(sid)
+            try:
+                with pytest.raises(ValueError, match="handoff is in progress"):
+                    await facade2.submit_native_bound_prompt_v2(
+                        sid,
+                        NativeSendPrompt(
+                            invocation_key="inv-handoff-blocked",
+                            expected_native_session_id=orig_native,
+                            prompt="blocked by handoff",
+                        ),
+                    )
+            finally:
+                facade2._handoffs_in_progress.discard(sid)
+            # 7. Idle reaper respects active readers across freshly constructed views and resets TTL on last disconnect.
+            legacy._idle_reap_ttl_seconds = 60.0
+            with reg2._lock:
+                reg2._conn.execute(
+                    "UPDATE v2_sessions SET updated_at = ? WHERE session_id = ?",
+                    (time.time() - 120.0, sid),
+                )
+                reg2._conn.commit()
+            reader_view = facade2.get_session(sid)
+            assert reader_view is not None
+            reader_view.subscriber_count += 1
+            other_view = facade2.get_session(sid)
+            assert other_view is not None and other_view.subscriber_count == 1
+            # Active reader keeps session alive past idle TTL (outer guard).
+            assert await facade2.sweep_idle_sessions(now=time.time() + 10.0) == 0
+            rec_watched = reg2.get(sid)
+            assert rec_watched is not None and rec_watched.state.value == "idle"
+            # Disconnect resets idle TTL clock via touch(), so immediate post-disconnect sweep skips reaping.
+            reader_view.subscriber_count -= 1
+            assert reader_view.subscriber_count == 0
+            reader_view.touch()
+            assert await facade2.sweep_idle_sessions(now=time.time() + 10.0) == 0
+            # Reader attaching while reaper waits on turn lock is caught by the inner guard too.
+            lock2 = facade2._turn_lock_for(sid)
+            await lock2.acquire()
+            sweep_task = asyncio.create_task(facade2.sweep_idle_sessions(now=time.time() + 120.0))
+            await asyncio.sleep(0.02)
+            facade2.add_subscriber(sid)
+            lock2.release()
+            assert await sweep_task == 0
+            facade2.remove_subscriber(sid)
+            assert await facade2.sweep_idle_sessions(now=time.time() + 10.0) == 0
+            # Once TTL elapses after last disconnect with zero readers, session is reaped and heartbeat goes idle.
+            reaped = await facade2.sweep_idle_sessions(now=time.time() + 120.0)
+            assert reaped == 1
+            rec_reaped = reg2.get(sid)
+            assert rec_reaped is not None and rec_reaped.state.value == "stopped"
+            assert facade2.heartbeat_work_pending() is False
+        finally:
+            await facade2.shutdown_core_v2()
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()

@@ -26,6 +26,7 @@ from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 from .actor import SessionSnapshot, SessionState
+from .actor_types import SessionSubscriberState
 from .operations import OperationConflictError
 
 STATE_TO_STATUS: dict[SessionState, SessionStatus] = {
@@ -114,6 +115,7 @@ class CoreV2SessionView:
         usage_model: str | None = None,
         last_usage_at: float | None = None,
         last_output_at: float | None = None,
+        subscriber_state: SessionSubscriberState | None = None,
     ) -> None:
         self.session_id = session_id
         self.name = name
@@ -140,12 +142,20 @@ class CoreV2SessionView:
         self.updated_at = updated_at
         self.last_output_at: float | None = last_output_at
         self.last_heartbeat_at: float | None = None
-        self.subscriber_count = 0
+        self._subscriber_state = subscriber_state if subscriber_state is not None else SessionSubscriberState()
         self.event_log = event_log if event_log is not None else EventLog()
         self.client = client
         self._prompt_task = prompt_task
         self.progress: dict[str, Any] = dict(progress or {})
         self.engine_kind = "core_v2"
+
+    @property
+    def subscriber_count(self) -> int:
+        return self._subscriber_state.subscriber_count
+
+    @subscriber_count.setter
+    def subscriber_count(self, value: int) -> None:
+        self._subscriber_state.subscriber_count = max(0, int(value))
 
     @property
     def active_background_tasks(self) -> list[str]:
@@ -166,7 +176,7 @@ class CoreV2SessionView:
         return None
 
     def touch(self) -> None:
-        self.updated_at = time.time()
+        self.updated_at = self._subscriber_state.touch()
 
     def is_at_rest(self) -> bool:
         return False
@@ -195,70 +205,56 @@ def build_session_view(
     pending_queue_count: int = 0,
     prompt_task: Any = None,
     progress: dict[str, Any] | None = None,
+    subscriber_state: SessionSubscriberState | None = None,
 ) -> CoreV2SessionView:
     """Build a ``CoreV2SessionView`` from durable record + optional live actor snapshot."""
     meta = record.metadata
     state = snapshot.state if snapshot is not None else record.state
-    venue_id = snapshot.venue_id if snapshot is not None else record.venue_id
-    launch_id = snapshot.launch_id if snapshot is not None else record.launch_id
-    last_acked = snapshot.last_acked if snapshot is not None else record.last_acked
-    queued = (
-        (snapshot.queued_prompts if snapshot is not None else 0) + max(0, pending_queue_count)
-    )
-    last_error = snapshot.last_error if snapshot is not None else None
-    target = deserialize_spawn_target(meta.get("target"), record.cwd)
-    raw_name = meta.get("name")
-    name = str(raw_name) if isinstance(raw_name, str) and raw_name else record.session_id
-    raw_agent = meta.get("agent_name")
-    agent_name = str(raw_agent) if isinstance(raw_agent, str) and raw_agent else None
-    raw_caller = meta.get("caller_id")
-    caller_id = str(raw_caller) if isinstance(raw_caller, str) and raw_caller else None
-    raw_csid = meta.get("caller_session_id")
-    caller_session_id = str(raw_csid) if isinstance(raw_csid, str) and raw_csid else None
-    raw_ctx_size = meta.get("context_size")
-    context_size = int(raw_ctx_size) if isinstance(raw_ctx_size, int) and not isinstance(raw_ctx_size, bool) else None
-    raw_ctx_used = meta.get("context_used")
-    context_used = int(raw_ctx_used) if isinstance(raw_ctx_used, int) and not isinstance(raw_ctx_used, bool) else None
-    raw_model = meta.get("usage_model")
-    usage_model = str(raw_model) if isinstance(raw_model, str) and raw_model else None
-    raw_last_usage = meta.get("last_usage_at")
-    last_usage_at = float(raw_last_usage) if isinstance(raw_last_usage, (int, float)) else None
-    raw_last_output = meta.get("last_output_at")
-    last_output_at = float(raw_last_output) if isinstance(raw_last_output, (int, float)) else None
+    queued = (snapshot.queued_prompts if snapshot is not None else 0) + max(0, pending_queue_count)
+    def _s(k: str) -> str | None:
+        return v if isinstance(v := meta.get(k), str) and v else None
+
+    def _i(k: str) -> int | None:
+        return int(v) if isinstance(v := meta.get(k), int) and not isinstance(v, bool) else None
+
+    def _f(k: str) -> float | None:
+        return float(v) if isinstance(v := meta.get(k), (int, float)) else None
     merged_progress: dict[str, Any] = {}
     if isinstance(meta.get("progress"), Mapping):
         merged_progress.update(meta["progress"])
     if progress:
         merged_progress.update(progress)
+    eff_updated_at = max(record.updated_at, subscriber_state.last_activity_at if subscriber_state else 0.0)
     return CoreV2SessionView(
         session_id=record.session_id,
-        name=name,
-        target=target,
+        name=_s("name") or record.session_id,
+        target=deserialize_spawn_target(meta.get("target"), record.cwd),
         status=STATE_TO_STATUS[state],
         state=state,
-        venue_id=venue_id,
-        launch_id=launch_id,
+        venue_id=snapshot.venue_id if snapshot is not None else record.venue_id,
+        launch_id=snapshot.launch_id if snapshot is not None else record.launch_id,
         acp_session_id=record.acp_session_id,
         cwd=record.cwd,
-        last_acked=last_acked,
+        last_acked=snapshot.last_acked if snapshot is not None else record.last_acked,
         queued_prompts=queued,
-        last_error=last_error,
+        last_error=snapshot.last_error if snapshot is not None else None,
         created_at=record.created_at,
-        updated_at=record.updated_at,
+        updated_at=eff_updated_at,
         turn_count=record.turn_count,
-        agent_name=agent_name,
-        caller_id=caller_id,
-        caller_session_id=caller_session_id,
+        agent_name=_s("agent_name"),
+        caller_id=_s("caller_id"),
+        caller_session_id=_s("caller_session_id"),
         pid=pid,
         event_log=event_log,
         client=client,
         prompt_task=prompt_task,
         progress=merged_progress,
-        context_size=context_size,
-        context_used=context_used,
-        usage_model=usage_model,
-        last_usage_at=last_usage_at,
-        last_output_at=last_output_at,
+        context_size=_i("context_size"),
+        context_used=_i("context_used"),
+        usage_model=_s("usage_model"),
+        last_usage_at=_f("last_usage_at"),
+        last_output_at=_f("last_output_at"),
+        subscriber_state=subscriber_state,
     )
 
 
@@ -420,6 +416,15 @@ class SessionRegistryStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    def lookup_create_key(self, dedup_key: str) -> str | None:
+        """Return the ``session_id`` already bound to ``dedup_key``, or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT session_id FROM v2_create_keys WHERE dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            return str(row["session_id"]) if row is not None else None
+
     def resolve_create_key(
         self,
         dedup_key: str,
@@ -464,6 +469,7 @@ class SessionRegistryStore:
         prompt: str | None = None,
         dedup_key: str | None = None,
         payload_hash: str | None = None,
+        initial_status: str = "admitted",
     ) -> tuple[int, bool]:
         """Atomically allocate a zero-based ``turn_index`` (or return prior index for ``dedup_key``).
 
@@ -505,8 +511,8 @@ class SessionRegistryStore:
                     self._conn.execute(
                         "INSERT INTO v2_turns "
                         "(session_id, turn_index, prompt, dedup_key, status, created_at) "
-                        "VALUES (?, ?, ?, ?, 'admitted', ?)",
-                        (session_id, turn_index, prompt, dedup_key, now),
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (session_id, turn_index, prompt, dedup_key, initial_status, now),
                     )
                 if dedup_key is not None:
                     self._conn.execute(
@@ -529,6 +535,31 @@ class SessionRegistryStore:
                 "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
                 (status, session_id, int(turn_index)),
             )
+
+    def release_uncommitted_turn(self, session_id: str, turn_index: int, dedup_key: str | None) -> None:
+        """Delete a non-executable ``pending_receipt`` turn reservation and its key."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "DELETE FROM v2_turns WHERE session_id = ? AND turn_index = ? AND status = 'pending_receipt'",
+                    (session_id, int(turn_index)),
+                )
+                if cur.rowcount > 0:
+                    if dedup_key is not None:
+                        self._conn.execute("DELETE FROM v2_turn_keys WHERE session_id = ? AND dedup_key = ?", (session_id, dedup_key))
+                    self._conn.execute("UPDATE v2_sessions SET turn_count = turn_count - 1 WHERE session_id = ? AND turn_count = ?", (session_id, int(turn_index) + 1))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def list_pending_receipt_turns(self, session_id: str) -> list[dict[str, Any]]:
+        """Return non-executable ``pending_receipt`` reservations awaiting reconciliation."""
+        with self._lock:
+            rows = self._conn.execute("SELECT turn_index, prompt, dedup_key FROM v2_turns WHERE session_id = ? AND status = 'pending_receipt' ORDER BY turn_index ASC", (session_id,)).fetchall()
+            return [dict(r) for r in rows]
 
     def peek_next_admitted_turn(self, session_id: str) -> dict[str, Any] | None:
         """Return the oldest admitted-but-never-dispatched turn for ``session_id``."""

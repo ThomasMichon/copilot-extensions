@@ -694,10 +694,11 @@ class _FakeLegacyManager:
 async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_rollback(
     tmp_path: Path,
 ) -> None:
-    assert core_v2_enabled_from_env({}) is False
+    assert core_v2_enabled_from_env({}) is True
     assert core_v2_enabled_from_env({CORE_V2_ENV: "1"}) is True
     assert core_v2_enabled_from_env({CORE_V2_ENV: "true"}) is True
     assert core_v2_enabled_from_env({CORE_V2_ENV: "0"}) is False
+    assert core_v2_enabled_from_env({CORE_V2_ENV: "false"}) is False
 
     ops_db = tmp_path / "ops.db"
     reg_db = tmp_path / "sessions.db"
@@ -1150,13 +1151,13 @@ def test_session_manager_from_config_wires_core_v2_on_env_and_rollback(
     cfg = ServiceConfig(db_path=str(db_path))
     db = Database(db_path)
     try:
-        # Default off with no v2 state -> plain legacy SessionManager.
-        monkeypatch.delenv(CORE_V2_ENV, raising=False)
+        # Explicit opt-out (AGENT_BRIDGE_CORE_V2=0) with no v2 state -> plain legacy SessionManager.
+        monkeypatch.setenv(CORE_V2_ENV, "0")
         mgr_off = session_manager_from_config(db, cfg, defer_rehydrate=True)
         assert not isinstance(mgr_off, CoreV2SessionFacade)
 
-        # AGENT_BRIDGE_CORE_V2=1 -> wrapped in CoreV2SessionFacade(enabled=True) (Thread 6).
-        monkeypatch.setenv(CORE_V2_ENV, "1")
+        # Default (env unset) -> wrapped in CoreV2SessionFacade(enabled=True).
+        monkeypatch.delenv(CORE_V2_ENV, raising=False)
         mgr_on = session_manager_from_config(db, cfg, defer_rehydrate=True)
         assert isinstance(mgr_on, CoreV2SessionFacade)
         assert mgr_on.core_v2_enabled is True

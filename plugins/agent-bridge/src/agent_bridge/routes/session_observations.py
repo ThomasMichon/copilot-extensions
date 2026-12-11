@@ -40,6 +40,19 @@ def failure(read: ReadRequest, exc: ObservationError) -> dict[str, Any]:
     }
 
 
+def _same_observed_session(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    return (
+        a is not None
+        and b is not None
+        and type(a).__name__ == "CoreV2SessionView"
+        and type(b).__name__ == "CoreV2SessionView"
+        and getattr(a, "session_id", None) == getattr(b, "session_id", None)
+        and getattr(a, "event_log", None) is getattr(b, "event_log", None)
+    )
+
+
 async def observations(request: Request, read: ReadRequest) -> AsyncGenerator[bytes, None]:
     """Own only this log waiter and idle-watch registration, not the actor."""
     state = request.app.state
@@ -83,7 +96,7 @@ async def observations(request: Request, read: ReadRequest) -> AsyncGenerator[by
                 current = admit(state, read)
                 if known is not None and (
                     current.log is not known.log or current.source != known.source
-                    or current.session is not known.session
+                    or not _same_observed_session(current.session, known.session)
                 ):
                     raise ObservationError("source-changed", "admitted session source changed")
                 known = current
