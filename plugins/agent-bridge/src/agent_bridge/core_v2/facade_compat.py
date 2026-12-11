@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -148,14 +149,16 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         response_text: str,
         thought_text: str,
         stop_reason: str,
+        tool_calls: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Persist completed turn output and ``completed_at`` in ``sessions.db.turns`` for result APIs."""
+        """Persist completed turn output, tool calls, and ``completed_at`` in ``sessions.db.turns``."""
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
         if db is None:
             return
         update_turn = getattr(db, "update_turn", None)
         if callable(update_turn):
+            tc_json = json.dumps(tool_calls) if tool_calls else None
             with contextlib.suppress(Exception):
                 update_turn(
                     session_id,
@@ -163,8 +166,71 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     response_text=response_text,
                     thought_text=thought_text or None,
                     stop_reason=stop_reason,
+                    tool_calls_json=tc_json,
                     completed_at=time.time(),
                 )
+
+    async def sweep_idle_sessions(self, now: float | None = None) -> int:
+        """Idle-reap unwatched, resumable local ``core_v2`` sessions alongside legacy sessions."""
+        from agent_bridge.session_manager import SessionBusyError
+
+        facade = cast("CoreV2SessionFacade", self)
+        legacy_sweep = getattr(facade._legacy, "sweep_idle_sessions", None)
+        reaped = int(await legacy_sweep(now=now)) if callable(legacy_sweep) else 0
+        ttl = float(getattr(facade._legacy, "_idle_reap_ttl_seconds", 0.0) or 0.0)
+        if ttl <= 0.0 or facade._closed or facade._is_draining():
+            return reaped
+        eff_now = time.time() if now is None else float(now)
+        for rec in facade._registry.list_all():
+            sid = rec.session_id
+            if (
+                rec.state is not SessionState.IDLE
+                or not rec.venue_id.startswith("local")
+                or rec.turn_count <= 0
+                or not rec.acp_session_id
+                or eff_now - rec.updated_at < ttl
+            ):
+                continue
+            ev_log = facade._event_logs.get(sid)
+            if ev_log is not None and getattr(ev_log, "subscriber_count", 0) > 0:
+                continue
+            if (
+                facade._has_active_turn_task(sid)
+                or facade._registry.count_pending_prompts(sid) > 0
+                or facade._oldest_legacy_managed_created_at(sid) is not None
+                or facade._registry.peek_next_admitted_turn(sid) is not None
+                or bool(facade._registry.list_pending_receipt_turns(sid))
+                or sid in facade._adopted_hosts
+            ):
+                continue
+            actor = facade._engine.get_actor(sid)
+            if actor is not None and facade._active_background_tasks(actor):
+                continue
+            try:
+                async with facade._turn_lock_for(sid):
+                    fresh = facade._registry.get(sid)
+                    ev_cur = facade._event_logs.get(sid)
+                    if (
+                        fresh is None
+                        or fresh.state is not SessionState.IDLE
+                        or eff_now - fresh.updated_at < ttl
+                        or (ev_cur is not None and getattr(ev_cur, "subscriber_count", 0) > 0)
+                        or facade._has_active_turn_task(sid)
+                        or facade._registry.count_pending_prompts(sid) > 0
+                        or facade._oldest_legacy_managed_created_at(sid) is not None
+                        or facade._registry.peek_next_admitted_turn(sid) is not None
+                        or bool(facade._registry.list_pending_receipt_turns(sid))
+                        or sid in facade._adopted_hosts
+                    ):
+                        continue
+                    await facade.stop_session(sid, reap_host=True, _automatic_reap=True)
+            except SessionBusyError:
+                continue
+            except Exception:
+                log.warning("Idle reap of v2 session %s failed", sid, exc_info=True)
+                continue
+            reaped += 1
+        return reaped
 
     def _oldest_legacy_managed_created_at(self, session_id: str) -> float | None:
         """Return the ``created_at`` of the oldest queued managed message for ``session_id``."""

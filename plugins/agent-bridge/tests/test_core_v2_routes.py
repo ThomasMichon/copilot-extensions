@@ -100,6 +100,7 @@ class _FakeDriver:
             "stop_reason": "end_turn",
             "acp_session_id": self.connected_acp_sid,
             "text": f"echo:{prompt}",
+            "tool_calls": [{"tool_call_id": "tc-1", "title": "echo", "status": "completed"}],
         }
 
     async def interrupt(self) -> None:
@@ -380,12 +381,14 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
                 break
             time.sleep(0.02)
 
-        # /result API surfaces completed v2 turns cleanly (not 'not_yet_observed').
+        # /result API surfaces completed v2 turns and tool_calls cleanly (not 'not_yet_observed').
         r_res = client.get(f"/api/v1/sessions/{sid}/result")
         assert r_res.status_code == 200, r_res.text
         latest = r_res.json().get("latest_result", {})
         assert latest.get("availability") == "available", r_res.json()
         assert "echo:native bound hello" in str(latest.get("value", {}).get("text", ""))
+        turn_row = _facade._legacy.db.get_turn(sid, 0)
+        assert turn_row is not None and "tc-1" in str(turn_row.get("tool_calls_json") or "")
 
         # Native-bound settlement returns prior receipt for admitted key and fences unadmitted key.
         r_settle_existing = client.post(
@@ -671,8 +674,12 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
                     )
             finally:
                 facade2._handoffs_in_progress.discard(sid)
-            # 7. Dormant stopped session with background recovery disabled does not keep heartbeat busy.
-            await facade2.stop_session(sid, reap_host=True, allow_background_recovery=False)
+            # 7. Idle reaper stops idle unwatched local v2 sessions past TTL, and dormant stopped session keeps heartbeat idle.
+            legacy._idle_reap_ttl_seconds = 60.0
+            reaped = await facade2.sweep_idle_sessions(now=time.time() + 120.0)
+            assert reaped == 1
+            rec_reaped = reg2.get(sid)
+            assert rec_reaped is not None and rec_reaped.state.value == "stopped"
             assert facade2.heartbeat_work_pending() is False
         finally:
             await facade2.shutdown_core_v2()

@@ -98,7 +98,7 @@ class _FacadePromptsMixin:
                 thought_text="".join(
                     str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_thought"
                 ),
-                stop_reason="error",
+                stop_reason=f"error: {exc}",
             )
             event_log.append(
                 "session_state_changed",
@@ -142,12 +142,19 @@ class _FacadePromptsMixin:
             for evt in emitted_during_turn
             if evt.event == "agent_thought"
         )
+        raw_tool_calls = result.get("tool_calls") if isinstance(result, dict) else None
+        tool_calls = (
+            [dict(tc) for tc in raw_tool_calls if isinstance(tc, dict)]
+            if isinstance(raw_tool_calls, list)
+            else None
+        )
         facade._record_v2_turn_complete(
             session_id,
             turn_index,
             response_text=resp_text,
             thought_text=thought_text,
             stop_reason=stop_reason,
+            tool_calls=tool_calls,
         )
         event_log.append(
             "session_state_changed",
