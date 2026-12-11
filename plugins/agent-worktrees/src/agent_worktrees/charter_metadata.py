@@ -139,8 +139,8 @@ def _dir_charter_names(tracking_dir: Path) -> frozenset[str] | None:
         root = config_cache.memoize_in_scope(_resolve_dir, tracking_dir)
         with os.scandir(root) as entries:
             names: frozenset[str] | None = frozenset(
-                norm for entry in entries
-                if (norm := os.path.normcase(entry.name)).endswith(".charter")
+                folded for entry in entries
+                if (folded := entry.name.casefold()).endswith(".charter")
             )
     except OSError:
         names = None
@@ -151,7 +151,7 @@ def _dir_charter_names(tracking_dir: Path) -> frozenset[str] | None:
 def load_charter(tracking_dir: Path, worktree_id: str) -> WorktreeCharter | None:
     """Read one worktree's charter sidecar in O(1), or None when absent/invalid."""
     names = _dir_charter_names(tracking_dir)
-    if names is not None and os.path.normcase(f"{worktree_id.strip()}.charter") not in names:
+    if names is not None and f"{worktree_id.strip()}.charter".casefold() not in names:
         return None
     try:
         path = charter_path(tracking_dir, worktree_id)

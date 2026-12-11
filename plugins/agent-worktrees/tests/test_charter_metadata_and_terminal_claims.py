@@ -391,10 +391,10 @@ def test_charter_batch_scope_skips_missing_sidecars_and_loads_present(
     assert loaded is not None and loaded.root_goal == "Stay fast"
     assert path_calls == ["wt-present"]
 
-    # Case-insensitive filesystem matching: normcase on both scanned names and lookup IDs.
+    # Case-insensitive filesystem matching even under POSIX identity normcase (e.g. macOS APFS).
     import os
 
-    monkeypatch.setattr(os.path, "normcase", str.lower)
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
     (tmp_path / "WT-CASE.CHARTER").write_text("charter_kind: standing\nroot_goal: Case match\n", encoding="utf-8")
     orig_resolve = charter_metadata.charter_path
     monkeypatch.setattr(
