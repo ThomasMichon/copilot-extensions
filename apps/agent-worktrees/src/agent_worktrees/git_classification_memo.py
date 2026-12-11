@@ -38,6 +38,7 @@ import dataclasses
 import functools
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -85,6 +86,11 @@ _cherry_backoff: collections.OrderedDict[Key, float] = collections.OrderedDict()
 _fetch_backoff: collections.OrderedDict[FetchKey, float] = collections.OrderedDict()
 # FetchKey -> (recorded_monotonic, normalized_common_dir, ref_and_config_fingerprint)
 _recent_fetches: collections.OrderedDict[FetchKey, tuple[float, str, Key]] = collections.OrderedDict()
+_GitDirStamp = tuple[int, int, int, int, int]
+_git_dirs_cache: collections.OrderedDict[
+    str, tuple[bool, _GitDirStamp, _GitDirStamp | None, Path, Path]
+] = collections.OrderedDict()
+_GIT_DIR_SETTLE_NS = 1_000_000_000
 
 
 @dataclasses.dataclass
@@ -521,6 +527,7 @@ def clear() -> None:
         _cherry_backoff.clear()
         _fetch_backoff.clear()
         _recent_fetches.clear()
+        _git_dirs_cache.clear()
     _cached_packed_refs.cache_clear()
 
 
@@ -561,10 +568,48 @@ def _head(git_dir: Path) -> str | None:
     return head[len("ref:"):].strip(_WS) if head.startswith("ref:") else None
 
 
+def _stat_stamp(path: Path) -> tuple[os.stat_result, _GitDirStamp] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st, (st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _git_dirs(path: Path) -> tuple[Path, Path] | None:
     dot_git = path / ".git"
+    dot_stat = _stat_stamp(dot_git)
+    if dot_stat is None:
+        return None
+    st, dot_stamp = dot_stat
+    is_dir = stat.S_ISDIR(st.st_mode)
+    cache_key = os.path.normcase(str(path))
+    now_ns = time.time_ns()
+    dot_settled = now_ns - st.st_mtime_ns >= _GIT_DIR_SETTLE_NS
+    if dot_settled:
+        with _lock:
+            cached = _git_dirs_cache.get(cache_key)
+        if cached is not None and cached[0] == is_dir and cached[1] == dot_stamp:
+            _, _, cached_common_stamp, cached_git_dir, cached_common = cached
+            cm_stat = _stat_stamp(cached_git_dir / "commondir")
+            if cached_common_stamp is None and cm_stat is None:
+                with _lock:
+                    if cache_key in _git_dirs_cache:
+                        _git_dirs_cache.move_to_end(cache_key)
+                return cached_git_dir, cached_common
+            if (
+                cached_common_stamp is not None
+                and cm_stat is not None
+                and cm_stat[1] == cached_common_stamp
+                and now_ns - cm_stat[0].st_mtime_ns >= _GIT_DIR_SETTLE_NS
+            ):
+                with _lock:
+                    if cache_key in _git_dirs_cache:
+                        _git_dirs_cache.move_to_end(cache_key)
+                return cached_git_dir, cached_common
+
     try:
-        if dot_git.is_dir():
+        if is_dir:
             git_dir = dot_git
         else:
             pointer = dot_git.read_text(encoding="utf-8").strip(_WS)
@@ -573,15 +618,51 @@ def _git_dirs(path: Path) -> tuple[Path, Path] | None:
             git_dir = Path(pointer[len("gitdir:"):].strip(_WS))
             if not git_dir.is_absolute():
                 git_dir = path / git_dir
+        commondir_path = git_dir / "commondir"
+        cm_before = _stat_stamp(commondir_path)
         try:
-            shared = (git_dir / "commondir").read_text(encoding="utf-8").strip(_WS)
+            shared = commondir_path.read_text(encoding="utf-8").strip(_WS)
         except FileNotFoundError:
             shared = ""
+            cm_before = None
     except (OSError, UnicodeDecodeError):
         return None
     common = git_dir
     if shared:
         common = Path(shared) if Path(shared).is_absolute() else git_dir / shared
+
+    after_dot = _stat_stamp(dot_git)
+    after_cm = _stat_stamp(commondir_path)
+    end_ns = time.time_ns()
+    if (
+        after_dot is not None
+        and stat.S_ISDIR(after_dot[0].st_mode) == is_dir
+        and after_dot[1] == dot_stamp
+        and end_ns - after_dot[0].st_mtime_ns >= _GIT_DIR_SETTLE_NS
+        and (
+            (cm_before is None and after_cm is None)
+            or (
+                cm_before is not None
+                and after_cm is not None
+                and after_cm[1] == cm_before[1]
+                and end_ns - after_cm[0].st_mtime_ns >= _GIT_DIR_SETTLE_NS
+            )
+        )
+    ):
+        with _lock:
+            _git_dirs_cache[cache_key] = (
+                is_dir,
+                dot_stamp,
+                cm_before[1] if cm_before is not None else None,
+                git_dir,
+                common,
+            )
+            _git_dirs_cache.move_to_end(cache_key)
+            while len(_git_dirs_cache) > MAX_ENTRIES:
+                _git_dirs_cache.popitem(last=False)
+    else:
+        with _lock:
+            _git_dirs_cache.pop(cache_key, None)
     return git_dir, common
 
 

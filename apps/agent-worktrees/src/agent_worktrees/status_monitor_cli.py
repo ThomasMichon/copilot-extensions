@@ -11,7 +11,7 @@ from collections.abc import Callable
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from .sessions_pane_args import sweep_registered_mux_pane_args as sweep_mux_pane_args
+from .sessions_pane_args import PeriodicPaneArgsSweeper, sweep_registered_mux_pane_args as sweep_mux_pane_args
 from .status_monitor_idle import (
     _TRACKING_WRITE_SHUTDOWN_GRACE_S as _TRACKING_WRITE_SHUTDOWN_GRACE_S,
     _wait_for_tracking_write_idle as _wait_for_tracking_write_idle,
@@ -262,6 +262,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
         elected=_allocation_owner_elected, context_lock=state_lock, wake=wake_event,
     )
     dehydration = DehydrationMaintenance(admitting=False)
+    pane_args_sweeper = PeriodicPaneArgsSweeper()
     hook_client = load_hook_client_module()
     hook_policy = resident_hook_policy_type(hook_client)
     if hook_policy.ready():
@@ -847,7 +848,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 )
                 core._status_monitor_recheck(governance, "pre-mutation:lock-renewal")
                 _publish_lock()
-                sweep_mux_pane_args()
+                pane_args_sweeper.maybe_sweep(sweep_mux_pane_args)
                 fast_project_resolver.refresh()
                 with state_lock:
                     allocation_linker.discover()
