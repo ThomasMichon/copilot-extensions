@@ -149,7 +149,7 @@ def _reconcile_prior_unreverted(
     prior_journals: list[dict[str, Any]],
     folder_for: Callable[[str], Path],
     current_journal: dict[str, Any],
-) -> tuple[tuple[str, dict[str, Any]] | None, bool]:
+) -> tuple[tuple[str, dict[str, Any]] | None, set[str]]:
     """Undo a leftover receipt from an earlier failed apply or interrupted/errored rollback."""
     by_id = {
         str(item["migrationId"]): item
@@ -158,16 +158,20 @@ def _reconcile_prior_unreverted(
     }
     errors: list[str] = []
     unresolved: tuple[str, dict[str, Any]] | None = None
-    preserved_edited = False
+    preserved_digests: set[str] = set()
+
+    def _collect_preserved(record: Any) -> None:
+        if (isinstance(record, dict) and record.get("preservedEdited") is True
+                and isinstance(record.get("sha256"), str) and record["sha256"]):
+            preserved_digests.add(record["sha256"])
 
     def _try_restore(mid: str, source: dict[str, Any]) -> None:
-        nonlocal unresolved, preserved_edited
+        nonlocal unresolved
         try:
             outcome = restore_suite_footprint_receipt(
                 home, suite, folder_for(mid), source, folder_for=folder_for,
             )
-            if isinstance(outcome, dict) and outcome.get("preservedEdited") is True:
-                preserved_edited = True
+            _collect_preserved(outcome)
         except (OSError, ValueError, RuntimeError) as error:
             errors.append(f"{mid}: {type(error).__name__}: {error}")
             raw_rec = source.get("suiteFootprintReceipt")
@@ -180,25 +184,30 @@ def _reconcile_prior_unreverted(
         direction = prior.get("direction")
         state = prior.get("state")
         if direction == "new-to-legacy" and state in ("copied", "switched", "rolled-back"):
+            carried_digest = prior.get("preservedReceiptSha256")
+            if isinstance(carried_digest, str) and carried_digest:
+                preserved_digests.add(carried_digest)
             reverted_id = prior.get("revertsMigrationId")
             if isinstance(reverted_id, str) and reverted_id in by_id:
+                _collect_preserved(by_id[reverted_id].get("suiteFootprintReceipt"))
                 if state != "rolled-back" or prior.get("suiteFootprintReceiptError"):
                     _try_restore(reverted_id, by_id[reverted_id])
             break
         if direction != "legacy-to-new":
             continue
         if state in ("switched", "applied"):
+            _collect_preserved(prior.get("suiteFootprintReceipt"))
             break
         mid = prior.get("migrationId")
         if isinstance(mid, str) and mid and isinstance(prior.get("suiteFootprintReceipt"), dict):
             _try_restore(mid, prior)
     if errors:
         current_journal["priorReceiptCleanupErrors"] = errors
-    return unresolved, preserved_edited
+    return unresolved, preserved_digests
 
 
 def _preserve_edited_receipt(
-    suite: Path, receipt_path: Path, projects: dict[str, Any] | None,
+    suite: Path, receipt_path: Path, projects: dict[str, Any] | None, *, digest: str | None = None,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "state": "preserved",
@@ -206,6 +215,8 @@ def _preserve_edited_receipt(
         "preserved": True,
         "preservedEdited": True,
     }
+    if digest is not None:
+        record["sha256"] = digest
     from . import registered_suite
 
     try:
@@ -236,28 +247,38 @@ def ensure_suite_footprint_receipt(
 ) -> dict[str, Any] | None:
     """Ensure ``<suite>/registry/footprint.json`` exists after a forward migration copy."""
     if prior_journals and folder_for is not None:
-        unresolved, preserved_edited = _reconcile_prior_unreverted(
+        unresolved, preserved_digests = _reconcile_prior_unreverted(
             home, suite, list(prior_journals), folder_for, journal,
         )
     else:
-        unresolved, preserved_edited = None, False
+        unresolved, preserved_digests = None, set()
     receipt_path, displaced_path = _validated_paths(home, suite, folder)
-    if unresolved is not None:
-        expected_hash = unresolved[1].get("sha256After")
+    current_digest: str | None = None
+    if receipt_path.is_file():
         try:
-            if (receipt_path.is_file() and isinstance(expected_hash, str)
-                    and sha256(receipt_path) != expected_hash):
-                # Confirmed edited since the original migration wrote it.
-                unresolved = None
-                preserved_edited = True
+            current_digest = sha256(receipt_path)
         except OSError:
-            pass
+            current_digest = None
+    preserved_edited = current_digest is not None and current_digest in preserved_digests
+    if unresolved is not None and current_digest is not None:
+        expected_hash = unresolved[1].get("sha256After")
+        prior_hash = unresolved[1].get("sha256Before")
+        if isinstance(expected_hash, str) and current_digest != expected_hash:
+            is_unstarted_displacement = (
+                unresolved[1].get("state") == "pending"
+                and unresolved[1].get("displaced") is True
+                and isinstance(prior_hash, str)
+                and current_digest == prior_hash
+            )
+            unresolved = None
+            if not is_unstarted_displacement:
+                preserved_edited = True
     registry = suite / "registry"
     projects_doc = _read_yaml(registry / "projects.yaml")
     projects = projects_doc.get("projects")
     if not isinstance(projects, dict) or not projects:
         if preserved_edited and receipt_path.is_file():
-            record = _preserve_edited_receipt(suite, receipt_path, None)
+            record = _preserve_edited_receipt(suite, receipt_path, None, digest=current_digest)
             journal["suiteFootprintReceipt"] = record
             return record
         if unresolved is not None:
@@ -277,10 +298,12 @@ def ensure_suite_footprint_receipt(
         }
         if preserved_edited:
             record["preservedEdited"] = True
+            if current_digest is not None:
+                record["sha256"] = current_digest
         journal["suiteFootprintReceipt"] = record
         return record
     if preserved_edited and receipt_path.is_file():
-        record = _preserve_edited_receipt(suite, receipt_path, projects)
+        record = _preserve_edited_receipt(suite, receipt_path, projects, digest=current_digest)
         journal["suiteFootprintReceipt"] = record
         return record
     repos_doc = _read_yaml(registry / "repos.yaml")
@@ -337,6 +360,8 @@ def ensure_suite_footprint_receipt(
             "srcroot": srcroot,
             "sha256After": planned_digest,
         }
+        if had_prior and current_digest is not None:
+            record["sha256Before"] = current_digest
     journal["suiteFootprintReceipt"] = record
     persist()
     if should_move_prior:
@@ -364,7 +389,15 @@ def restore_suite_footprint_receipt(
     if not isinstance(journal, dict):
         return None
     record = journal.get("suiteFootprintReceipt")
-    if not isinstance(record, dict) or record.get("preserved") is True or record.get("state") == "skipped":
+    if not isinstance(record, dict) or record.get("state") == "skipped":
+        return None
+    if record.get("preserved") is True:
+        if record.get("preservedEdited") is True and isinstance(record.get("sha256"), str):
+            return {
+                "path": str(suite / "registry" / SUITE_FOOTPRINT_RECEIPT),
+                "preservedEdited": True,
+                "sha256": record["sha256"],
+            }
         return None
     backup_folder = folder
     raw_origin = record.get("originMigrationId")
@@ -374,8 +407,14 @@ def restore_suite_footprint_receipt(
         backup_folder = folder_for(raw_origin) if folder_for is not None else folder.parent / raw_origin
     target, displaced = _validated_paths(home, suite, backup_folder)
     expected_hash = record.get("sha256After")
-    if target.is_file() and isinstance(expected_hash, str) and sha256(target) != expected_hash:
-        return {"path": str(target), "preservedEdited": True}
+    prior_hash = record.get("sha256Before")
+    if target.is_file() and isinstance(expected_hash, str):
+        actual_hash = sha256(target)
+        if actual_hash != expected_hash:
+            if (record.get("state") == "pending" and record.get("displaced") is True
+                    and isinstance(prior_hash, str) and actual_hash == prior_hash):
+                return {"path": str(target), "unstartedDisplacement": True}
+            return {"path": str(target), "preservedEdited": True, "sha256": actual_hash}
     if record.get("displaced") is True and displaced.is_file():
         write_private(target, displaced.read_bytes())
         return {"path": str(target), "restoredFrom": str(displaced)}
@@ -396,8 +435,11 @@ def safe_restore_suite_footprint_receipt(
 ) -> None:
     """Best-effort receipt cleanup that never masks primary rollback or compensation."""
     try:
-        restore_suite_footprint_receipt(
+        outcome = restore_suite_footprint_receipt(
             home, suite, folder, source_journal, folder_for=folder_for,
         )
+        if (isinstance(outcome, dict) and outcome.get("preservedEdited") is True
+                and isinstance(outcome.get("sha256"), str)):
+            target_journal["preservedReceiptSha256"] = outcome["sha256"]
     except (OSError, ValueError, RuntimeError) as error:
         target_journal["suiteFootprintReceiptError"] = f"{type(error).__name__}: {error}"

@@ -875,9 +875,12 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
         empty_reg / "repos.yaml",
         "account_map:\n  example-org: example-acct\nrepos:\n  companion:\n    class: knowledge\n",
     )
+    from worktree_manager.git_routing import checkout_environment
+
+    git_env = checkout_environment(os.environ)
     checkout = tmp_path / "src" / "new-harness"
     checkout.mkdir(parents=True)
-    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
+    subprocess.run(["git", "init", "--quiet", str(checkout)], env=git_env, check=True)
     real_replace = os.replace
     replace_calls = [0]
 
@@ -936,8 +939,8 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     # 6. Ambiguous multi-harness registry without footprint.json accepts an explicit --repo choice.
     ambig_suite = tmp_path / "ambig-suite"
     ambig_reg = ambig_suite / "registry"
-    subprocess.run(["git", "init", "--quiet", str(anchor_a)], check=True)
-    subprocess.run(["git", "init", "--quiet", str(anchor_b)], check=True)
+    subprocess.run(["git", "init", "--quiet", str(anchor_a)], env=git_env, check=True)
+    subprocess.run(["git", "init", "--quiet", str(anchor_b)], env=git_env, check=True)
     write(ambig_reg / "projects.yaml", "projects:\n  alpha: {}\n  beta: {}\n")
     write(
         ambig_reg / "repos.yaml",
@@ -990,6 +993,79 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     assert conflict_res.get("preservedEdited") is True and conflict_res.get("compatibilityWarning")
     assert json.loads((retry_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "gamma"
     assert not (conflict_folder / "displaced").exists()
+
+    # 7c. Malformed recovery receipt (JSON array or missing default_project) raises ValueError in
+    #     registered_suite.registrations() so apply records compatibilityWarning instead of aborting.
+    write(retry_reg / "footprint.json", "[]\n")
+    with pytest.raises(ValueError, match="JSON object"):
+        registered_suite.registrations(retry_suite)
+    write(
+        retry_reg / "footprint.json",
+        json.dumps({"schema": "copilot-extensions.suite-footprint", "version": 1, "root": str(retry_suite)}) + "\n",
+    )
+    with pytest.raises(ValueError, match="Default harness"):
+        registered_suite.registrations(retry_suite)
+
+    # 7d. Crash after persist() but before move_aside() is an unstarted displacement, not an edit:
+    #     retry displaces the original incompatible receipt and writes the valid receipt.
+    displace_home = tmp_path / "displace-home"
+    displace_suite = states.suite_root(displace_home)
+    displace_reg = displace_suite / "registry"
+    write(displace_reg / "projects.yaml", "projects:\n  alpha: {}\n")
+    write(displace_reg / "repos.yaml", f"repos:\n  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n")
+    write(displace_reg / "footprint.json", json.dumps({"schema": "wrong", "version": 0}) + "\n")
+    crash_mid = "20261210T200005Z-crash002"
+    crash_journal: dict[str, object] = {"migrationId": crash_mid, "direction": "legacy-to-new", "state": "copying"}
+    real_move_aside = receipts.move_aside
+    monkeypatch.setattr(receipts, "move_aside", lambda *_a, **_k: (_ for _ in ()).throw(OSError("crash before move")))
+    with pytest.raises(OSError, match="crash before move"):
+        receipts.ensure_suite_footprint_receipt(
+            displace_home, displace_suite, states.migration_dir(displace_home, crash_mid),
+            crash_journal, persist=lambda: None,
+        )
+    monkeypatch.setattr(receipts, "move_aside", real_move_aside)
+    retry_mid2 = "20261210T200006Z-retry003"
+    retry_j2: dict[str, object] = {"migrationId": retry_mid2, "direction": "legacy-to-new"}
+    rec_after_crash = receipts.ensure_suite_footprint_receipt(
+        displace_home, displace_suite, states.migration_dir(displace_home, retry_mid2),
+        retry_j2, persist=lambda: None,
+        prior_journals=[crash_journal], folder_for=lambda mid: states.migration_dir(displace_home, mid),
+    )
+    assert rec_after_crash is not None and rec_after_crash["state"] == "written"
+    assert json.loads((displace_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "alpha"
+
+    # 7e. Edited receipt preserved during rollback is carried via preservedReceiptSha256 across the
+    #     successful rollback so the next apply warns instead of overwriting it.
+    rb_home = tmp_path / "rb-preserve-home"
+    rb_suite = states.suite_root(rb_home)
+    rb_reg = rb_suite / "registry"
+    write(rb_reg / "projects.yaml", "projects:\n  alpha: {}\n")
+    write(rb_reg / "repos.yaml", f"repos:\n  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n")
+    ap1 = "20261210T200007Z-apply010"
+    ap1_j: dict[str, object] = {"migrationId": ap1, "direction": "legacy-to-new", "state": "applied"}
+    receipts.ensure_suite_footprint_receipt(
+        rb_home, rb_suite, states.migration_dir(rb_home, ap1), ap1_j, persist=lambda: None,
+    )
+    edited_doc = {
+        "schema": "copilot-extensions.suite-footprint", "version": 1,
+        "root": str(rb_suite), "default_project": "operator-edit", "srcroot": str(tmp_path / "src"),
+    }
+    write(rb_reg / "footprint.json", json.dumps(edited_doc) + "\n")
+    rb_j: dict[str, object] = {
+        "migrationId": "20261210T200008Z-rollb010", "direction": "new-to-legacy",
+        "state": "rolled-back", "revertsMigrationId": ap1,
+    }
+    states.restore_receipt_for(rb_home, ap1_j, rb_j)
+    assert isinstance(rb_j.get("preservedReceiptSha256"), str)
+    ap2 = "20261210T200009Z-apply011"
+    ap2_j: dict[str, object] = {"migrationId": ap2, "direction": "legacy-to-new"}
+    ap2_rec = receipts.ensure_suite_footprint_receipt(
+        rb_home, rb_suite, states.migration_dir(rb_home, ap2), ap2_j, persist=lambda: None,
+        prior_journals=[ap1_j, rb_j], folder_for=lambda mid: states.migration_dir(rb_home, mid),
+    )
+    assert ap2_rec is not None and ap2_rec.get("preserved") is True and ap2_rec.get("preservedEdited") is True
+    assert ap2_rec.get("compatibilityWarning")
+    assert json.loads((rb_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "operator-edit"
 
     # 8. Retrying local --repo whose basename differs from its custom registry key succeeds after receipt creation.
     alias_suite = tmp_path / "alias-suite"

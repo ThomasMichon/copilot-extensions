@@ -79,6 +79,8 @@ def registrations(root: Path) -> tuple[str, dict[str, Path]]:
         if not repos_path.is_file():
             raise ValueError("Missing footprint registry input: repos.yaml")
     receipt = json.loads((registry / "footprint.json").read_bytes())
+    if not isinstance(receipt, dict):
+        raise ValueError("Footprint receipt must be a JSON object")
     if (receipt.get("schema"), receipt.get("version"), receipt.get("root")) != (
         "copilot-extensions.suite-footprint", 1, str(root),
     ):
@@ -91,7 +93,7 @@ def registrations(root: Path) -> tuple[str, dict[str, Path]]:
         else {"repos": {}}
     )
     docs = {registry / "projects.yaml": {"projects": projects}, repos_path: repos}
-    default = receipt["default_project"]
+    default = receipt.get("default_project")
     if not isinstance(default, str) or default not in projects:
         raise ValueError("Default harness is not registered")
     anchors = {}
