@@ -227,6 +227,51 @@ def test_connect_dual_stack_aborts_fallback_dial_after_deadline_expires(
     assert dialed == [socket.AF_INET6]
 
 
+def test_connect_dual_stack_rejects_late_writable_socket_after_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    closed: list[bool] = []
+
+    class _LateSuccessSocket:
+        def setblocking(self, _flag: bool) -> None:
+            pass
+
+        def connect_ex(self, _sa: object) -> int:
+            return errno.EINPROGRESS
+
+        def getsockopt(self, _level: int, _opt: int) -> int:
+            return 0
+
+        def close(self) -> None:
+            closed.append(True)
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_getaddrinfo(
+        _host: str, _port: int, _af: int, _st: int,
+    ) -> list[tuple[Any, ...]]:
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+
+    def fake_select(
+        _r: list[Any], w: list[Any], _x: list[Any], _timeout: float | None,
+    ) -> tuple[list[Any], list[Any], list[Any]]:
+        now[0] += 6.0
+        return [], list(w), []
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_k: _LateSuccessSocket())
+    monkeypatch.setattr(stdlib_select, "select", fake_select)
+
+    with pytest.raises(TimeoutError):
+        dual_stack.connect_dual_stack(("dev.azure.com", 443), timeout=5.0, clock=fake_clock)
+    assert closed == [True]
+
+
 def test_deadline_https_connection_rejects_expired_budget_before_dial() -> None:
     conn = _DeadlineHTTPSConnection("dev.azure.com", deadline=10.0, clock=lambda: 10.5)
     with pytest.raises(_ReadDeadlineExpired):
