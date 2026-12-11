@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
+from typing import Any, TypeVar, cast
 
 from . import config as cfg
 from . import output
@@ -16,53 +19,55 @@ from . import git_ops, list_cache, profile_assignment, reclaim, sessions, tracki
 from . import status_monitor_runtime
 from .list_arguments import add_parsers as add_parsers
 
+_F = TypeVar("_F", bound=Callable[..., Any])
 
-def _core():
+
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: _F) -> _F:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(_F, candidate)
     return local
 
 
-def _apply_tracking_override(*args, **kwargs):
+def _apply_tracking_override(*args: Any, **kwargs: Any) -> Any:
     return _core()._apply_tracking_override(*args, **kwargs)
 
 
-def _build_active_paths(*args, **kwargs):
-    return _core()._build_active_paths(*args, **kwargs)
+def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]:
+    return cast(set[str], _core()._build_active_paths(*args, **kwargs))
 
 
-def _classify_one_record(*args, **kwargs):
+def _classify_one_record(*args: Any, **kwargs: Any) -> Any:
     return _core()._classify_one_record(*args, **kwargs)
 
 
-def _classify_records(*args, **kwargs):
+def _classify_records(*args: Any, **kwargs: Any) -> Any:
     return _core()._classify_records(*args, **kwargs)
 
 
-def _status_monitor_enabled(*args, **kwargs):
-    return _core_helper("_status_monitor_enabled", status_monitor_runtime._status_monitor_enabled)(*args, **kwargs)
+def _status_monitor_enabled(*args: Any, **kwargs: Any) -> bool:
+    return bool(_core_helper("_status_monitor_enabled", status_monitor_runtime._status_monitor_enabled)(*args, **kwargs))
 
 
-def _ensure_status_monitor(*args, **kwargs):
+def _ensure_status_monitor(*args: Any, **kwargs: Any) -> Any:
     return _core_helper("_ensure_status_monitor", status_monitor_runtime._ensure_status_monitor)(*args, **kwargs)
 
 
-def _worktree_to_dict(*args, **kwargs):
-    return _core()._worktree_to_dict(*args, **kwargs)
+def _worktree_to_dict(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return cast(dict[str, Any], _core()._worktree_to_dict(*args, **kwargs))
 
 
-def resolve_worktree_id_by_codename(*args, **kwargs):
-    return _core().resolve_worktree_id_by_codename(*args, **kwargs)
+def resolve_worktree_id_by_codename(*args: Any, **kwargs: Any) -> str | None:
+    return cast(str | None, _core().resolve_worktree_id_by_codename(*args, **kwargs))
 
 
-def _cmd_list_stream(args: argparse.Namespace, records) -> int:
+def _cmd_list_stream(args: argparse.Namespace, records: list[tracking.WorktreeRecord]) -> int:
     """Emit the worktree listing as newline-delimited JSON for the Picker's
     streaming SSH consumer -- one JSON object per line, each flushed immediately.
 
@@ -80,8 +85,9 @@ def _cmd_list_stream(args: argparse.Namespace, records) -> int:
     Each line is a standalone object written to the real stdout and flushed, so a
     reader over SSH sees rows as they are produced rather than all at the end."""
     out = sys.__stdout__
+    assert out is not None
 
-    def emit(obj: dict) -> None:
+    def emit(obj: dict[str, Any]) -> None:
         out.write(json.dumps(obj, default=str))
         out.write("\n")
         out.flush()
@@ -92,7 +98,10 @@ def _cmd_list_stream(args: argparse.Namespace, records) -> int:
     session_ctx = sessions.scan_sessions_fast(records)
     bare_orphan_wts: set[str] | None = None
 
-    def to_dict(rec, state_info):
+    def to_dict(
+        rec: tracking.WorktreeRecord,
+        state_info: git_ops.WorktreeStateInfo | None,
+    ) -> dict[str, Any]:
         wt = _worktree_to_dict(
             rec,
             mux_info=mux_map.get(rec.worktree_id),
@@ -129,7 +138,7 @@ def _cmd_list_stream(args: argparse.Namespace, records) -> int:
         }
         for rec in records
     ])
-    with cfg.cached_load_config_scope():
+    with getattr(cfg, "cached_load_config_scope")():
         for rec in records:
             wt = to_dict(rec, None)
             wt.update(delegate_overlay.get(rec.worktree_id, {}))
@@ -152,7 +161,7 @@ def _cmd_list_stream(args: argparse.Namespace, records) -> int:
     return 0
 
 
-def _list_records_for_args(args: argparse.Namespace):
+def _list_records_for_args(args: argparse.Namespace) -> list[tracking.WorktreeRecord]:
     """Load the filtered record set shared by ``list`` and daemon cache warm."""
     tracking_path = cfg.tracking_dir()
     status_filter = None if args.tracking_status == "all" else args.tracking_status
@@ -180,7 +189,9 @@ def _list_records_for_args(args: argparse.Namespace):
     return records
 
 
-def _filter_list_worktree(records, raw_id: str):
+def _filter_list_worktree(
+    records: list[tracking.WorktreeRecord], raw_id: str,
+) -> list[tracking.WorktreeRecord]:
     """Restrict list records to one exact or unique-suffix worktree id."""
     exact = [rec for rec in records if rec.worktree_id == raw_id]
     if exact:
@@ -197,9 +208,13 @@ def _refresh_list_record(
 ) -> tracking.WorktreeRecord | None:
     """Repair and refresh one record before an explicit Picker row read."""
     if strict:
-        from .record_liveness_refresh import refresh_record
+        from . import record_liveness_refresh
 
-        return refresh_record(rec)
+        refresh = cast(
+            Callable[[tracking.WorktreeRecord], tracking.WorktreeRecord | None],
+            record_liveness_refresh.refresh_record,
+        )
+        return refresh(rec)
     if getattr(rec, "sessions", None) is None:
         try:
             from .record_liveness_refresh import initialize_registry
@@ -226,6 +241,7 @@ def _refresh_list_record(
         tracking.stamp_mux_live(rec.worktree_id, mux_live, sync=True)
     except Exception:
         pass
+    return rec
 
 
 def _list_error(args: argparse.Namespace, message: str) -> int:
@@ -256,12 +272,12 @@ class _ListEnrichment:
 
 def _build_list_json_payload(
     args: argparse.Namespace,
-    records,
+    records: list[tracking.WorktreeRecord],
     *,
     stamp_session_state: bool = True,
     enrichment: _ListEnrichment | None = None,
-    cleanup_owner=None,
-) -> dict:
+    cleanup_owner: Any = None,
+) -> dict[str, Any]:
     """Build the enriched JSON listing without reading or writing its cache."""
     if enrichment is not None and stamp_session_state:
         raise ValueError("Shared list enrichment cannot stamp session state.")
@@ -314,7 +330,7 @@ def _build_list_json_payload(
                 bridge_live_wts = None
             enrichment.reclaim_observation = bare_orphan_wts, bridge_live_wts
         bare_orphan_wts, bridge_live_wts = enrichment.reclaim_observation
-    with cfg.cached_load_config_scope():
+    with getattr(cfg, "cached_load_config_scope")():
         worktrees = [
             _worktree_to_dict(
                 rec,
@@ -344,7 +360,7 @@ def _build_list_json_payload(
     return {"worktrees": worktrees}
 
 
-def _warm_list_cache_for_active_project(*, interval: float = 15, cleanup_owner=None) -> int:
+def _warm_list_cache_for_active_project(*, interval: float = 15, cleanup_owner: Any = None) -> int:
     """Refresh exact, recently requested list shapes for the active project."""
     if list_cache.ttl_seconds() <= 0:
         return 0
@@ -372,7 +388,7 @@ def _warm_list_cache_for_active_project(*, interval: float = 15, cleanup_owner=N
             records = _core_helper("_list_records_for_args", _list_records_for_args)(args)
             enrichment = _ListEnrichment(records, selection)
             enrichments[selection] = enrichment
-        with cfg.cached_load_config_scope():
+        with getattr(cfg, "cached_load_config_scope")():
             payload = _core_helper("_build_list_json_payload", _build_list_json_payload)(
                 args, enrichment.records, stamp_session_state=False, enrichment=enrichment,
                 **({"cleanup_owner": cleanup_owner} if cleanup_owner is not None else {}),
@@ -391,6 +407,13 @@ def _warm_list_cache_for_active_project(*, interval: float = 15, cleanup_owner=N
 
 def cmd_list(args: argparse.Namespace) -> int:
     """List worktrees from tracking records."""
+    from . import list_inventory
+
+    inv_error = list_inventory.validate_inventory_args(args)
+    if inv_error is not None:
+        return _core_helper("_list_error", _list_error)(args, inv_error)
+    if getattr(args, "all_projects", False):
+        return list_inventory.cmd_list_all_projects(args)
     if getattr(args, "follow", False) or getattr(args, "current", False) or getattr(
         args, "passive", False
     ) or (
@@ -435,7 +458,11 @@ def cmd_list(args: argparse.Namespace) -> int:
                             for row in cached["worktrees"])
                 )
             ):
-                output._json_output(cached)
+                emitted = dict(cached)
+                emitted["worktrees"] = list_inventory.apply_filters_and_sort(
+                    list(cached["worktrees"]), args,
+                )
+                output._json_output(emitted)
                 return 0
         if _status_monitor_enabled():
             _ensure_status_monitor()
@@ -483,7 +510,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                     with output.stdout_to_stderr():
                         output.warn("Mux enumeration unavailable; cached listing has no live mux observation.")
             worktrees = []
-            with cfg.cached_load_config_scope():
+            with getattr(cfg, "cached_load_config_scope")():
                 for rec in records:
                     mux_info = None
                     if mux_snapshot is not None:
@@ -504,10 +531,11 @@ def cmd_list(args: argparse.Namespace) -> int:
                     _overlay_cached_state(raw, rec)
                     worktrees.append(raw)
             delegate_cli.annotate_delegate_graph(worktrees)
+            worktrees = list_inventory.apply_filters_and_sort(worktrees, args)
             output._json_output({"worktrees": worktrees})
             return 0
         profile_assignment.maintain()
-        with cfg.cached_load_config_scope():
+        with getattr(cfg, "cached_load_config_scope")():
             _payload = _core_helper("_build_list_json_payload", _build_list_json_payload)(
                 args, records
             )
@@ -516,7 +544,11 @@ def cmd_list(args: argparse.Namespace) -> int:
             and any(row.get("state") == "unknown" for row in _payload["worktrees"])
         ):
             list_cache.write(_lc_key, _payload)
-        output._json_output(_payload)
+        emitted_payload = dict(_payload)
+        emitted_payload["worktrees"] = list_inventory.apply_filters_and_sort(
+            list(_payload["worktrees"]), args,
+        )
+        output._json_output(emitted_payload)
         return 0
 
     if not records:
@@ -526,6 +558,16 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     profile_assignment.maintain()
     session_ctx = sessions.scan_sessions_fast(records)
+    if list_inventory.has_inventory_transforms(args):
+        active_paths = {
+            sessions._normalize_path(p) for p in session_ctx.active_sessions
+        }
+        records = list_inventory.filter_and_sort_records(
+            records, args, active_paths=active_paths,
+        )
+        if not records:
+            print("No tracked worktrees.")
+            return 0
 
     print()
     print(f"{'ID':<42} {'Status':<12} {'Platform':<8} Title")

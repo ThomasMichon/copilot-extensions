@@ -426,23 +426,35 @@ def emit_current(args: Namespace) -> int:
         result = read_current(request, recover=False) if passive else read_current(request, wait=True)
     except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
         return output._json_error(str(exc))
+    from . import list_inventory
+
+    inv_error = list_inventory.validate_inventory_args(args)
+    if inv_error is not None:
+        return output._json_error(inv_error, 2)
+    filtered_rows = list_inventory.apply_filters_and_sort(list(result["worktrees"]), args)
+    emitted = dict(result)
+    emitted["worktrees"] = filtered_rows
+    if isinstance(result.get("projection"), dict):
+        proj = dict(result["projection"])
+        proj["selected_count"] = len(filtered_rows)
+        emitted["projection"] = proj
     if getattr(args, "stream", False):
-        head = result["projection"]
+        head = emitted["projection"]
         print(
             json.dumps(
                 {
                     "type": "begin",
                     "contract_version": CONTRACT_VERSION,
                     "projection": head,
-                    "availability": result.get("availability"),
-                    "selected_count": len(result["worktrees"]),
-                    **({"reporting_context": result["reporting_context"]}
-                       if "reporting_context" in result else {}),
+                    "availability": emitted.get("availability"),
+                    "selected_count": len(emitted["worktrees"]),
+                    **({"reporting_context": emitted["reporting_context"]}
+                       if "reporting_context" in emitted else {}),
                 }
             ),
             flush=True,
         )
-        for row in result["worktrees"]:
+        for row in emitted["worktrees"]:
             print(
                 json.dumps(
                     {
@@ -456,5 +468,5 @@ def emit_current(args: Namespace) -> int:
             )
         print(json.dumps({"type": "done", "projection": head}), flush=True)
     else:
-        output._json_output(result)
+        output._json_output(emitted)
     return 0
