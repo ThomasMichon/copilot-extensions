@@ -312,6 +312,32 @@ def build_plan(
                     )
                 except OSError:
                     external_owner = False
+        if not external_owner and target_checkout is not None and configured_root is not None:
+            from .registration import _operator_settings, strict_json
+            from .target import _repository_lines
+
+            target_path = Path(target_checkout)
+            lines = _repository_lines(
+                target_path, ["--show-toplevel", "--absolute-git-dir"], environment,
+            )
+            if lines is not None and len(lines) == 2:
+                target_root = Path(lines[0]).resolve(strict=True)
+                target_git_dir = Path(lines[1]).resolve(strict=True)
+                target_receipt = strict_json(
+                    target_git_dir / "copilot-venue-plugins" / "ownership.json"
+                )
+                target_settings = _operator_settings(target_root, target_receipt)
+            else:
+                target_root = target_path.resolve(strict=True)
+                target_settings = read_repo_settings(target_root)
+            target_local = local_marketplace_path(_PROMOTED_MP, target_settings, repo_dir=target_root)
+            if target_local is not None:
+                try:
+                    external_owner = not target_local.resolve(strict=False).is_relative_to(
+                        configured_root.resolve(strict=False),
+                    )
+                except OSError:
+                    external_owner = False
         if not external_owner:
             override = resolve_promoted_marketplace_override(env=environment)
             if override is not None:

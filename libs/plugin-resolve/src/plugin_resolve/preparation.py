@@ -523,28 +523,27 @@ def _is_external_path(candidate: Path, configured_root: Path | None) -> bool:
         return False
 
 
-def _request_has_external_origin(
-    request_plugins: list[dict[str, Any]],
+def _item_has_external_origin(
+    item: dict[str, Any],
     configured_root: Path | None,
 ) -> bool:
-    """True when a controller related-plugin request carries an authored local origin outside footprint."""
+    """True when a request item carries an authored local origin outside the promoted footprint."""
     if configured_root is None:
         return False
-    for item in request_plugins:
-        if identity(item["source"])[1] != PROMOTED_MARKETPLACE_NAME:
-            continue
-        if "inventory" in item or "marketplace" in item:
-            continue
-        ref = item.get("reference")
-        local_src = item.get("local_source")
-        raw_root = (
-            ref.get("marketplace_root")
-            if isinstance(ref, dict)
-            else (local_src.get("marketplace_root") if isinstance(local_src, dict) else None)
-        )
-        if isinstance(raw_root, str) and raw_root and _is_external_path(Path(raw_root), configured_root):
-            return True
-    return False
+    if "inventory" in item or "marketplace" in item:
+        return False
+    ref = item.get("reference")
+    local_src = item.get("local_source")
+    raw_root = (
+        ref.get("marketplace_root")
+        if isinstance(ref, dict)
+        else (local_src.get("marketplace_root") if isinstance(local_src, dict) else None)
+    )
+    return (
+        isinstance(raw_root, str)
+        and bool(raw_root)
+        and _is_external_path(Path(raw_root), configured_root)
+    )
 
 
 def _apply_promoted_marketplace_override(
@@ -557,6 +556,7 @@ def _apply_promoted_marketplace_override(
     RepoPluginSettings,
     dict[str, Any],
     dict[str, tuple[dict[str, Any] | None, dict[str, Any]]],
+    dict[str, Path],
 ]:
     """Redirect ``copilot-extensions`` declarations to the active promoted generation.
 
@@ -564,36 +564,49 @@ def _apply_promoted_marketplace_override(
     controller's related-plugin request) against the configured footprint root BEFORE
     validating the active generation, so a broken active generation never aborts an
     explicitly configured external checkout. Returns ``(native, req_marketplaces,
-    promoted_origins)`` where ``promoted_origins`` pairs each overridden marketplace's
-    initial authored origin with its promoted definition for fresh-origin verification
-    under ``register_prepared()``'s lock.
+    promoted_origins, promoted_roots)`` where ``promoted_origins`` pairs each
+    overridden marketplace's initial authored origin with its promoted definition for
+    fresh-origin verification under ``register_prepared()``'s lock.
     """
-    uses_promoted = any(
-        identity(item["source"])[1] == PROMOTED_MARKETPLACE_NAME
-        for item in request_plugins
-    ) or any(
+    promoted_request_items = [
+        item for item in request_plugins
+        if identity(item["source"])[1] == PROMOTED_MARKETPLACE_NAME
+    ]
+    target_uses_promoted = any(
         identity(source)[1] == PROMOTED_MARKETPLACE_NAME
         for source in native_settings.enabled_sources()
     )
-    if not uses_promoted:
-        return native_settings, request_marketplaces, {}
+    if not promoted_request_items and not target_uses_promoted:
+        return native_settings, request_marketplaces, {}, {}
     configured_root = configured_promoted_footprint_root(env=environment)
     # 1. Check checkout-native external exemption BEFORE validating active generation.
     existing_local = local_marketplace_path(
         PROMOTED_MARKETPLACE_NAME, native_settings, repo_dir=repo,
     )
     if existing_local is not None and _is_external_path(existing_local, configured_root):
-        return native_settings, request_marketplaces, {}
-    # 2. When checkout has no copilot-extensions declaration, preserve controller-supplied
-    #    external local origins outside the configured footprint.
+        return native_settings, request_marketplaces, {}, {}
+    # 2. When the checkout does not enable @copilot-extensions plugins itself and its
+    #    authored origin is absent or remote, preserve controller-supplied external
+    #    local checkouts without validating the active promoted generation.
+    authored_origin = native_settings.marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+    authored_is_remote_or_none = (
+        authored_origin is None
+        or authored_origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
+    )
     if (
-        PROMOTED_MARKETPLACE_NAME not in native_settings.marketplaces
-        and _request_has_external_origin(request_plugins, configured_root)
+        not target_uses_promoted
+        and authored_is_remote_or_none
+        and promoted_request_items
+        and all(
+            item["source"] not in native_settings.enabled
+            and _item_has_external_origin(item, configured_root)
+            for item in promoted_request_items
+        )
     ):
-        return native_settings, request_marketplaces, {}
+        return native_settings, request_marketplaces, {}, {}
     override = resolve_promoted_marketplace_override(env=environment)
     if override is None:
-        return native_settings, request_marketplaces, {}
+        return native_settings, request_marketplaces, {}, {}
     mp = load_marketplace(override.marketplace_dir)
     if mp is None or mp.name != PROMOTED_MARKETPLACE_NAME:
         raise PromotedOverrideError(
@@ -601,7 +614,7 @@ def _apply_promoted_marketplace_override(
             f"marketplace name {PROMOTED_MARKETPLACE_NAME!r}"
         )
     if existing_local is not None and _is_external_path(existing_local, override.footprint_root):
-        return native_settings, request_marketplaces, {}
+        return native_settings, request_marketplaces, {}, {}
     initial_origin = native_settings.marketplaces.get(PROMOTED_MARKETPLACE_NAME)
     definition = override.marketplace_definition()
     updated_native = RepoPluginSettings(
@@ -615,6 +628,7 @@ def _apply_promoted_marketplace_override(
         updated_native,
         updated_request_marketplaces,
         {PROMOTED_MARKETPLACE_NAME: (initial_origin, definition)},
+        {PROMOTED_MARKETPLACE_NAME: override.footprint_root},
     )
 
 
@@ -644,10 +658,17 @@ def prepare(
     with checkout_lock(state_dir):
         ownership = strict_json(state_dir / "ownership.json")
         native_settings = _operator_settings(repo, ownership)
+    authored_settings = native_settings
     request_marketplaces = dict(request.get("marketplaces", {}))
     promoted_origins: dict[str, tuple[dict[str, Any] | None, dict[str, Any]]] = {}
+    promoted_roots: dict[str, Path] = {}
     if local_mode == "reference":
-        native_settings, request_marketplaces, promoted_origins = _apply_promoted_marketplace_override(
+        (
+            native_settings,
+            request_marketplaces,
+            promoted_origins,
+            promoted_roots,
+        ) = _apply_promoted_marketplace_override(
             repo, native_settings, request["plugins"], request_marketplaces, environment,
         )
     inventory = inventory_paths(repo, environment) if local_mode == "reference" else None
@@ -658,14 +679,28 @@ def prepare(
     for item in request["plugins"]:
         spec = selection_spec(item)
         _name, marketplace = identity(item["source"])
+        authored_origin = authored_settings.marketplaces.get(marketplace)
         origin = native_settings.marketplaces.get(marketplace)
         selected = None
         if "target_relative" in item and native_settings.enabled.get(item["source"]) is False:
             continue
+        promoted_external_controller = (
+            marketplace in promoted_origins
+            and (
+                authored_origin is None
+                or authored_origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
+            )
+            and _item_has_external_origin(item, promoted_roots.get(marketplace))
+        )
         if origin is not None and not (
-            item.get("local_source")
-            and origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
-            and item["source"] not in native_settings.enabled
+            item["source"] not in native_settings.enabled
+            and (
+                (
+                    item.get("local_source")
+                    and origin.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
+                )
+                or promoted_external_controller
+            )
         ):
             kind = origin.get("source", {}).get("source")
             if kind not in REMOTE_MARKETPLACE_SOURCE_KINDS | LOCAL_MARKETPLACE_SOURCE_KINDS:
@@ -673,7 +708,7 @@ def prepare(
             required = (
                 native_settings.enabled.get(item["source"], False) if local_mode == "reference"
                 else item["source"] in native_settings.enabled
-            ) or bool(item.get("resolve_on_target"))
+            ) or bool(item.get("resolve_on_target")) or marketplace in promoted_origins
             selected = _plan_item(
                 item, (repo, native_settings), marketplaces,
                 allow_external=True, existing_root=staging,

@@ -735,3 +735,284 @@ def test_real_local_plugin_request_related_planning_external_preservation_and_in
             {"repo": str(interleaved_checkout), "plugins": [], "marketplaces": {}, "local_mode": "reference"},
             environment={OVERRIDE_ENV: str(footprint)},
         )
+
+
+def test_round6_external_controller_retired_gen_disk_persistence_and_target_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover round-6 Copilot review findings end to end with real unmocked helpers."""
+    import asyncio
+    import subprocess
+    from types import SimpleNamespace
+    from agent_bridge import related_plugins, transport, venue_plugins
+    from plugin_resolve import (
+        load_marketplace,
+        local_marketplace_path,
+        plugin_dir,
+        preparation as pr_prep,
+        read_repo_settings,
+        reflection as pr_refl,
+        registration as pr_reg,
+    )
+
+    def _ref(source: str, *, allow_missing: bool = False) -> Any:
+        spec: dict[str, Any] = {"source": source, "enable": True}
+        if allow_missing:
+            spec["allow_missing"] = True
+        return SimpleNamespace(source=source, selection=lambda: dict(spec))
+
+    def _init_checkout(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(path), "init", "-b", "main"], check=True, capture_output=True)
+        (path / "README.md").write_text("# repo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(path), "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-m", "init"],
+            check=True, capture_output=True,
+        )
+        return path
+
+    def _resolve_on_disk(checkout: Path, plugin_name: str) -> Path | None:
+        disk_settings = read_repo_settings(checkout)
+        mp_path = local_marketplace_path("copilot-extensions", disk_settings, repo_dir=checkout)
+        if mp_path is None:
+            return None
+        catalog = load_marketplace(mp_path)
+        return plugin_dir(catalog, plugin_name) if catalog is not None else None
+
+    monkeypatch.setattr(transport, "_find_copilot", lambda *_a, **_kw: "/nonexistent/copilot-never-called")
+
+    footprint = tmp_path / "promoted"
+    gen1_market = _make_promoted_footprint(
+        footprint, gen_id="gen-1", commit="1" * 40, plugins=("efforts", "agent-worktrees"),
+    )
+    _write_json(gen1_market / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "0.1.0"})
+    _write_json(gen1_market / "plugins" / "agent-worktrees" / "plugin.json", {"name": "agent-worktrees", "version": "0.1.0"})
+    gen2_market = _make_promoted_footprint(
+        footprint, gen_id="gen-2", commit="2" * 40, plugins=("efforts", "agent-worktrees"),
+    )
+    _write_json(gen2_market / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "0.2.0"})
+    _write_json(gen2_market / "plugins" / "agent-worktrees" / "plugin.json", {"name": "agent-worktrees", "version": "0.2.0"})
+
+    external_mp = tmp_path / "external-ce"
+    _write_json(
+        external_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [
+                {"name": "efforts", "source": "plugins/efforts"},
+                {"name": "agent-worktrees", "source": "plugins/agent-worktrees"},
+            ],
+        },
+    )
+    _write_json(external_mp / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "8.8.8"})
+    _write_json(external_mp / "plugins" / "agent-worktrees" / "plugin.json", {"name": "agent-worktrees", "version": "8.8.8"})
+
+    # 1. External controller checkout + remote target declaration without enabling that plugin
+    #    must preserve controller's external checkout (both standalone and alongside a target-enabled plugin).
+    ext_controller = _init_checkout(tmp_path / "ext-controller")
+    _write_json(
+        ext_controller / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(external_mp)}}
+            }
+        },
+    )
+    remote_target_only = _init_checkout(tmp_path / "remote-target-only")
+    _write_json(
+        remote_target_only / ".github" / "copilot" / "settings.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(related_plugins, "control_plane_anchors", lambda: [ext_controller])
+    monkeypatch.setattr(
+        related_plugins,
+        "related_plugins_for_repo",
+        lambda _project, anchors=None: [_ref("efforts@copilot-extensions")],
+    )
+    target = SimpleNamespace(
+        project="demo",
+        venue={},
+        uses_worktree_owner=False,
+        copilot_path=None,
+        caller_worktree=None,
+        caller_owner_ref=None,
+    )
+    ctx_remote_only: dict[str, Any] = {}
+    rep_remote_only = asyncio.run(
+        venue_plugins.prepare_local_plugins(
+            target,
+            str(remote_target_only),
+            {OVERRIDE_ENV: str(footprint)},
+            prepared_context=ctx_remote_only,
+        )
+    )
+    assert rep_remote_only == ["--plugin-dir", str((external_mp / "plugins" / "efforts").resolve())]
+    assert ctx_remote_only["plugins"][0]["version"] == "8.8.8"
+
+    # Also when target enables a DIFFERENT @copilot-extensions plugin: target's plugin uses gen-2,
+    # while controller's external plugin preserves external checkout.
+    remote_target_mixed = _init_checkout(tmp_path / "remote-target-mixed")
+    _write_json(
+        remote_target_mixed / ".github" / "copilot" / "settings.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}
+                }
+            },
+            "enabledPlugins": {"agent-worktrees@copilot-extensions": True},
+        },
+    )
+    ctx_mixed: dict[str, Any] = {}
+    asyncio.run(
+        venue_plugins.prepare_local_plugins(
+            target,
+            str(remote_target_mixed),
+            {OVERRIDE_ENV: str(footprint)},
+            prepared_context=ctx_mixed,
+        )
+    )
+    assert ctx_mixed["logical_payloads"]["efforts@copilot-extensions"] == str(
+        (external_mp / "plugins" / "efforts").resolve()
+    )
+    assert ctx_mixed["logical_payloads"]["agent-worktrees@copilot-extensions"] == str(
+        (gen2_market / "plugins" / "agent-worktrees").resolve()
+    )
+
+    # 2. Independent disk resolution after prepare() for unstamped checkout AND unowned gen-1 checkout,
+    #    plus authored-origin recovery.
+    unstamped = _init_checkout(tmp_path / "unstamped-disk")
+    _write_json(
+        unstamped / ".github" / "copilot" / "settings.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}
+                }
+            },
+            "enabledPlugins": {"efforts@copilot-extensions": True},
+        },
+    )
+    pr_prep.prepare(
+        {"repo": str(unstamped), "plugins": [], "marketplaces": {}, "local_mode": "reference"},
+        environment={OVERRIDE_ENV: str(footprint)},
+    )
+    assert _resolve_on_disk(unstamped, "efforts") == (gen2_market / "plugins" / "efforts").resolve()
+    unstamped_receipt = pr_reg.strict_json(
+        unstamped / ".git" / "copilot-venue-plugins" / "ownership.json"
+    )
+    unstamped_authored = pr_reg._operator_settings(unstamped, unstamped_receipt)
+    assert unstamped_authored.marketplaces["copilot-extensions"]["source"]["source"] == "github"
+
+    unowned_gen1 = _init_checkout(tmp_path / "unowned-gen1-disk")
+    _write_json(
+        unowned_gen1 / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+    _write_json(
+        unowned_gen1 / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(gen1_market)}}
+            }
+        },
+    )
+    pr_prep.prepare(
+        {"repo": str(unowned_gen1), "plugins": [], "marketplaces": {}, "local_mode": "reference"},
+        environment={OVERRIDE_ENV: str(footprint)},
+    )
+    assert _resolve_on_disk(unowned_gen1, "efforts") == (gen2_market / "plugins" / "efforts").resolve()
+    gen1_receipt = pr_reg.strict_json(
+        unowned_gen1 / ".git" / "copilot-venue-plugins" / "ownership.json"
+    )
+    gen1_authored = pr_reg._operator_settings(unowned_gen1, gen1_receipt)
+    assert gen1_authored.marketplaces["copilot-extensions"]["source"]["path"] == str(gen1_market)
+
+    # 3. Plan-then-promotion: plan built while gen-1 has `efforts`, then promotion advances to
+    #    gen-3 which omits `efforts` -> required fails closed (never retains retired gen-1);
+    #    allow_missing=True cleanly omits `efforts` without launching retired gen-1.
+    plan_fp = tmp_path / "plan-then-promote"
+    _make_promoted_footprint(plan_fp, gen_id="gen-1", commit="1" * 40, plugins=("efforts", "agent-worktrees"))
+    plan_controller = _init_checkout(tmp_path / "plan-controller")
+    plan_target = _init_checkout(tmp_path / "plan-target")
+    required_plan = pr_refl.build_plan(
+        [{"source": "efforts@copilot-extensions", "enable": True}],
+        [plan_controller],
+        allow_external=True,
+        local_mode="reference",
+        target_checkout=plan_target,
+        environment={OVERRIDE_ENV: str(plan_fp)},
+    )
+    optional_plan = pr_refl.build_plan(
+        [{"source": "efforts@copilot-extensions", "enable": True, "allow_missing": True}],
+        [plan_controller],
+        allow_external=True,
+        local_mode="reference",
+        target_checkout=plan_target,
+        environment={OVERRIDE_ENV: str(plan_fp)},
+    )
+    # Advance active generation to gen-2 omitting `efforts`.
+    _make_promoted_footprint(plan_fp, gen_id="gen-2", commit="2" * 40, plugins=("agent-worktrees",))
+    with pytest.raises(ValueError, match="Required local plugin is absent: efforts@copilot-extensions"):
+        pr_prep.prepare(
+            {**required_plan, "repo": str(plan_target), "local_mode": "reference"},
+            environment={OVERRIDE_ENV: str(plan_fp)},
+        )
+    omitted_result = pr_prep.prepare(
+        {**optional_plan, "repo": str(plan_target), "local_mode": "reference"},
+        environment={OVERRIDE_ENV: str(plan_fp)},
+    )
+    assert "efforts@copilot-extensions" not in omitted_result
+
+    # 4. Remote or undeclared controller + related @copilot-extensions plugin + broken promoted
+    #    generation + target_checkout explicitly selecting a valid external checkout -> succeeds!
+    broken_fp = tmp_path / "broken-fp"
+    broken_mp = _make_promoted_footprint(broken_fp, gen_id="gen-bad", commit="9" * 40, plugins=("efforts",))
+    (broken_mp / "plugins" / "efforts" / "plugin.json").unlink()
+
+    ext_target = _init_checkout(tmp_path / "ext-target-checkout")
+    _write_json(
+        ext_target / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(external_mp)}}
+            }
+        },
+    )
+    for label, ctrl_settings in (
+        (
+            "remote",
+            {
+                "extraKnownMarketplaces": {
+                    "copilot-extensions": {
+                        "source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}
+                    }
+                }
+            },
+        ),
+        ("undeclared", {}),
+    ):
+        ctrl = _init_checkout(tmp_path / f"ctrl-{label}")
+        if ctrl_settings:
+            _write_json(ctrl / ".github" / "copilot" / "settings.json", ctrl_settings)
+        monkeypatch.setattr(related_plugins, "control_plane_anchors", lambda c=ctrl: [c])
+        req = asyncio.run(
+            venue_plugins.local_plugin_request(
+                target,
+                str(ext_target),
+                {OVERRIDE_ENV: str(broken_fp)},
+            )
+        )
+        assert req is not None
+        prepared = pr_prep.prepare(req, environment={OVERRIDE_ENV: str(broken_fp)})
+        assert prepared["efforts@copilot-extensions"] == str(
+            (external_mp / "plugins" / "efforts").resolve()
+        )
+
