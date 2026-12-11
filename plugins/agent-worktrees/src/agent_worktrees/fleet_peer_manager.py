@@ -1,0 +1,308 @@
+"""Resident peer subscription manager feeding remote streams into ``FleetMirrorStore``."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from .fleet_mirror import (
+    MAX_PEERS,
+    MAX_ROWS_PER_PEER,
+    FleetMirrorError,
+    FleetMirrorStore,
+    MirrorOwnershipSuperseded,
+    MirrorResyncRequired,
+)
+from .fleet_peer_transport import (
+    FleetTransportAdapter,
+    PeerSpec,
+    PeerTransportError,
+)
+
+DEFAULT_INITIAL_BACKOFF_S = 1.0
+DEFAULT_MAX_BACKOFF_S = 30.0
+DEFAULT_CUTOVER_DELAY_S = 0.25
+MAX_TX_FRAMES = MAX_ROWS_PER_PEER + 32
+
+
+@dataclass
+class _PeerState:
+    spec: PeerSpec
+    stop_event: threading.Event
+    thread: threading.Thread | None = None
+    state: str = "starting"
+    reconnects: int = 0
+    transactions_applied: int = 0
+    resyncs: int = 0
+    last_error: str | None = None
+    last_commit_at: float | None = None
+
+
+class PeerSubscriptionManager:
+    """Supervise bounded per-peer subscriber threads feeding a local ``FleetMirrorStore``."""
+
+    def __init__(
+        self,
+        store: FleetMirrorStore,
+        adapter: FleetTransportAdapter,
+        *,
+        initial_backoff_s: float = DEFAULT_INITIAL_BACKOFF_S,
+        max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
+        cutover_delay_s: float = DEFAULT_CUTOVER_DELAY_S,
+    ) -> None:
+        self._store = store
+        self._adapter = adapter
+        self._initial_backoff_s = max(0.01, float(initial_backoff_s))
+        self._max_backoff_s = max(self._initial_backoff_s, float(max_backoff_s))
+        self._cutover_delay_s = max(0.0, float(cutover_delay_s))
+        self._lock = threading.Lock()
+        self._global_stop = threading.Event()
+        self._started = False
+        self._peers: dict[tuple[str, str], _PeerState] = {}
+
+    def start(self, peers: Iterable[PeerSpec] = ()) -> None:
+        """Start supervising the supplied peers."""
+        with self._lock:
+            self._global_stop.clear()
+            self._started = True
+        self.reconcile_peers(peers)
+
+    def reconcile_peers(
+        self,
+        peers: Iterable[PeerSpec],
+        *,
+        prune_removed: bool = False,
+    ) -> None:
+        """Add, update, or stop peer subscriber threads to match ``peers``."""
+        desired: dict[tuple[str, str], PeerSpec] = {}
+        for spec in peers:
+            key = (spec.origin_env_id, spec.project)
+            if len(desired) >= MAX_PEERS and key not in desired:
+                raise FleetMirrorError("peer subscription count exceeds MAX_PEERS", code="capacity-exceeded")
+            desired[key] = spec
+
+        to_stop: list[tuple[tuple[str, str], _PeerState]] = []
+        to_start: list[tuple[tuple[str, str], _PeerState]] = []
+        with self._lock:
+            running = self._started and not self._global_stop.is_set()
+            for key in list(self._peers):
+                current = self._peers[key]
+                target = desired.get(key)
+                if target is None or target != current.spec:
+                    to_stop.append((key, self._peers.pop(key)))
+                    current.stop_event.set()
+            for key, spec in desired.items():
+                if key not in self._peers:
+                    st = _PeerState(spec=spec, stop_event=threading.Event())
+                    self._peers[key] = st
+                    if running:
+                        to_start.append((key, st))
+
+        for (origin_env_id, project), st in to_stop:
+            if st.thread is not None:
+                st.thread.join(timeout=3.0)
+            if prune_removed and (origin_env_id, project) not in desired:
+                try:
+                    self._store.remove_peer(origin_env_id, project)
+                except MirrorOwnershipSuperseded:
+                    pass
+
+        for _key, st in to_start:
+            self._launch_worker(st)
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Stop all peer subscriber threads cleanly."""
+        with self._lock:
+            self._global_stop.set()
+            self._started = False
+            states = list(self._peers.values())
+            for st in states:
+                st.stop_event.set()
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        for st in states:
+            if st.thread is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                st.thread.join(timeout=remaining)
+
+    def status(self) -> list[dict[str, Any]]:
+        """Return bounded diagnostics for every supervised peer."""
+        with self._lock:
+            items = sorted(self._peers.items(), key=lambda kv: kv[0])
+            return [
+                {
+                    "origin_env_id": st.spec.origin_env_id,
+                    "project": st.spec.project,
+                    "ssh_alias": st.spec.ssh_alias,
+                    "state": st.state,
+                    "reconnects": st.reconnects,
+                    "transactions_applied": st.transactions_applied,
+                    "resyncs": st.resyncs,
+                    "last_error": st.last_error,
+                    "last_commit_at": st.last_commit_at,
+                }
+                for _, st in items
+            ]
+
+    def _launch_worker(self, st: _PeerState) -> None:
+        thread = threading.Thread(
+            target=self._run_peer,
+            args=(st,),
+            name=f"fleet-peer-{st.spec.origin_env_id}-{st.spec.project}",
+            daemon=True,
+        )
+        st.thread = thread
+        thread.start()
+
+    def _is_stopped(self, st: _PeerState) -> bool:
+        return self._global_stop.is_set() or st.stop_event.is_set()
+
+    def _wait_delay(self, st: _PeerState, seconds: float) -> bool:
+        """Sleep up to ``seconds``; return True if stopped early."""
+        deadline = time.monotonic() + seconds
+        while not self._is_stopped(st):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            st.stop_event.wait(timeout=min(remaining, 0.1))
+        return True
+
+    def _safe_set_state(
+        self,
+        st: _PeerState,
+        conn_state: str,
+        *,
+        error: str | None,
+    ) -> bool:
+        """Update mirror conn_state; return False if resident ownership was superseded."""
+        try:
+            self._store.set_connection_state(
+                st.spec.origin_env_id,
+                st.spec.project,
+                conn_state,
+                error=error,
+            )
+            return True
+        except MirrorOwnershipSuperseded:
+            with self._lock:
+                st.state = "superseded"
+                st.last_error = "fleet mirror ownership superseded"
+            st.stop_event.set()
+            return False
+        except FleetMirrorError:
+            return True
+
+    def _run_peer(self, st: _PeerState) -> None:
+        backoff = self._initial_backoff_s
+        first_attempt = True
+        while not self._is_stopped(st):
+            if not first_attempt:
+                with self._lock:
+                    st.reconnects += 1
+            first_attempt = False
+            cursor = self._store.cursor(st.spec.origin_env_id, st.spec.project)
+            if cursor is not None and cursor["origin_generation"]:
+                after_gen: str | None = str(cursor["origin_generation"])
+                after_rev: int | None = int(cursor["origin_revision"])
+            else:
+                after_gen = None
+                after_rev = None
+
+            with self._lock:
+                st.state = "connecting"
+            cutover_reconnect = False
+            resync_reconnect = False
+            failure_reason: str | None = None
+            committed_any = False
+
+            try:
+                stream = self._adapter.open_stream(
+                    st.spec,
+                    after_generation=after_gen,
+                    after_revision=after_rev,
+                    stop_event=st.stop_event,
+                )
+                tx_frames: list[dict[str, Any]] | None = None
+                expected_end: str | None = None
+                for frame in stream:
+                    if self._is_stopped(st):
+                        return
+                    kind = frame.get("type")
+                    if kind in {"heartbeat", "availability", "pending"}:
+                        continue
+                    if kind == "going-away":
+                        cutover_reconnect = True
+                        failure_reason = f"peer cutover: {frame.get('reason') or 'going-away'}"
+                        break
+                    if kind == "error":
+                        err_obj = frame.get("error")
+                        msg = (
+                            str(err_obj.get("message") or err_obj.get("code") or "peer feed error")
+                            if isinstance(err_obj, dict)
+                            else "peer feed error"
+                        )
+                        raise PeerTransportError(msg)
+                    if kind in {"begin", "update"}:
+                        if tx_frames is not None:
+                            raise PeerTransportError("nested feed transaction header before commit")
+                        tx_frames = [frame]
+                        expected_end = "done" if kind == "begin" else "commit"
+                        continue
+                    if tx_frames is None:
+                        raise PeerTransportError(f"unexpected frame outside transaction: {kind!r}")
+                    tx_frames.append(frame)
+                    if len(tx_frames) > MAX_TX_FRAMES:
+                        raise PeerTransportError("feed transaction exceeded frame bound")
+                    if kind == expected_end:
+                        self._store.apply_feed_transaction(
+                            st.spec.origin_env_id,
+                            st.spec.project,
+                            tx_frames,
+                        )
+                        tx_frames = None
+                        expected_end = None
+                        committed_any = True
+                        backoff = self._initial_backoff_s
+                        with self._lock:
+                            st.state = "live"
+                            st.transactions_applied += 1
+                            st.last_error = None
+                            st.last_commit_at = time.time()
+                if tx_frames is not None and not self._is_stopped(st):
+                    raise PeerTransportError("peer stream closed mid-transaction")
+                if not cutover_reconnect and not self._is_stopped(st):
+                    failure_reason = "peer stream ended"
+            except MirrorOwnershipSuperseded:
+                with self._lock:
+                    st.state = "superseded"
+                    st.last_error = "fleet mirror ownership superseded"
+                return
+            except MirrorResyncRequired as exc:
+                resync_reconnect = True
+                failure_reason = str(exc)
+                with self._lock:
+                    st.resyncs += 1
+            except (PeerTransportError, FleetMirrorError, OSError) as exc:
+                failure_reason = str(exc)
+
+            if self._is_stopped(st):
+                return
+
+            conn_state = "stale" if (cutover_reconnect or resync_reconnect) else "disconnected"
+            with self._lock:
+                st.state = conn_state
+                st.last_error = failure_reason
+            if not self._safe_set_state(st, conn_state, error=failure_reason):
+                return
+
+            delay = (
+                self._cutover_delay_s
+                if (cutover_reconnect or resync_reconnect)
+                else (self._initial_backoff_s if committed_any else backoff)
+            )
+            if not (cutover_reconnect or resync_reconnect):
+                backoff = min(self._max_backoff_s, backoff * 2.0)
+            if self._wait_delay(st, delay):
+                return
