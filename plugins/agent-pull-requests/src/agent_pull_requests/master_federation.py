@@ -517,14 +517,21 @@ class MasterClient:
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 raise MasterUnavailableError("master_timeout", "response read deadline expired")
-            if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+            if (
+                raw_sock is not None
+                and hasattr(raw_sock, "fileno")
+                and raw_sock.fileno() != -1
+                and hasattr(raw_sock, "settimeout")
+            ):
                 raw_sock.settimeout(remaining)
-            chunk = resp.read(4096)
+            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
             if not chunk:
                 break
             chunks.extend(chunk)
             if len(chunks) > MAX_RESPONSE_BYTES:
                 raise MasterUnavailableError("master_response_too_large")
+            if hasattr(resp, "isclosed") and resp.isclosed():
+                break
         return bytes(chunks)
 
     def _exchange(
