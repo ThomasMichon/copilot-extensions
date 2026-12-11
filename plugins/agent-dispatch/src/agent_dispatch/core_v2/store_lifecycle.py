@@ -439,26 +439,53 @@ class _StoreLifecycleMixin:
                         "(worktree_id, task_id, repo, target, created_at) VALUES (?, ?, ?, ?, ?)",
                         (task.pending_worktree_id, task_id, task.repo, task.target, ts),
                     )
-                if task.pending_dedup_key:
-                    has_active_att = store._conn.execute(
-                        "SELECT 1 FROM task_attachments "
-                        "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
-                        (task_id,),
-                    ).fetchone()
-                    if has_active_att is None:
+                active_att = store._conn.execute(
+                    "SELECT id, bridge_session_id FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if active_att is not None:
+                    att_sid = str(active_att["bridge_session_id"] or "")
+                    if att_sid:
                         store._conn.execute(
                             "INSERT OR IGNORE INTO v2_session_cleanups "
-                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
-                            "VALUES (?, ?, NULL, ?, ?, ?)",
+                            "(dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 1)",
+                            (
+                                f"conclude-stop:{task_id}:{att_sid}",
+                                task_id,
+                                att_sid,
+                                task.repo,
+                                task.target,
+                                ts,
+                            ),
+                        )
+                elif task.pending_dedup_key:
+                    req_json = json.dumps(
+                        {
+                            "task_id": task_id,
+                            "repo": task.repo,
+                            "target": task.target,
+                            "worktree_id": task.pending_worktree_id,
+                            "prompt": task.prompt,
+                            "payload": task.payload,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    store._conn.execute(
+                        "INSERT OR IGNORE INTO v2_session_cleanups "
+                        "(dedup_key, task_id, bridge_session_id, repo, target, created_at, "
+                        " blocks_claim, request_json) VALUES (?, ?, NULL, ?, ?, ?, 1, ?)",
+                        (task.pending_dedup_key, task_id, task.repo, task.target, ts, req_json),
+                    )
+                    if not task.pending_worktree_id and not awaiting_verification:
+                        store._conn.execute(
+                            "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
+                            "(dedup_key, task_id, repo, target, created_at) "
+                            "VALUES (?, ?, ?, ?, ?)",
                             (task.pending_dedup_key, task_id, task.repo, task.target, ts),
                         )
-                        if not task.pending_worktree_id and not awaiting_verification:
-                            store._conn.execute(
-                                "INSERT OR IGNORE INTO v2_workspace_key_cleanups "
-                                "(dedup_key, task_id, repo, target, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (task.pending_dedup_key, task_id, task.repo, task.target, ts),
-                            )
                 next_pending_wt = task.pending_worktree_id if awaiting_verification else None
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
@@ -501,18 +528,27 @@ class _StoreLifecycleMixin:
         repo: str | None = None,
         target: str | None = None,
         labels: Sequence[str] | None = None,
+        supervisor_id: str | None = None,
+        now: float | None = None,
     ) -> list[TaskRecordV2]:
-        """List queued unattached tasks retaining an in-flight/uncertain keyed launch."""
+        """List queued or eligible CLAIMED unattached tasks retaining an in-flight keyed launch."""
         store = cast("TaskStoreV2", self)
         from .store import _TASK_SELECT_COLS
 
+        ts = time.time() if now is None else float(now)
         label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
         with store._lock:
             rows = store._conn.execute(
                 f"SELECT {_TASK_SELECT_COLS} FROM tasks "  # noqa: S608
-                "WHERE status = 'queued' "
-                "AND pending_dedup_key IS NOT NULL "
+                "WHERE pending_dedup_key IS NOT NULL "
                 "AND pending_launch_attempted = 1 "
+                "AND ("
+                "  status = 'queued' "
+                "  OR (status = 'claimed' AND ("
+                "    (? IS NOT NULL AND owner = ?) "
+                "    OR (lease_until IS NOT NULL AND lease_until <= ?)"
+                "  ))"
+                ") "
                 "AND (? IS NULL OR repo = ?) "
                 "AND (? IS NULL OR target IS NULL OR target = ?) "
                 "AND NOT EXISTS ("
@@ -521,7 +557,7 @@ class _StoreLifecycleMixin:
                 ") "
                 f"{label_sql} "
                 "ORDER BY created_at ASC, id ASC",
-                (repo, repo, target, target, *label_params),
+                (supervisor_id, supervisor_id, ts, repo, repo, target, target, *label_params),
             ).fetchall()
             return [store._row_to_task(r) for r in rows]
 
@@ -549,9 +585,11 @@ class _StoreLifecycleMixin:
                 if task.status not in (TaskStatusV2.QUEUED, TaskStatusV2.CLAIMED):
                     store._conn.execute("COMMIT")
                     return False
-                if task.status is TaskStatusV2.CLAIMED and task.owner != supervisor_id:
-                    store._conn.execute("COMMIT")
-                    return False
+                if task.status is TaskStatusV2.CLAIMED:
+                    expired = task.lease_until is not None and task.lease_until <= ts
+                    if task.owner != supervisor_id and not expired:
+                        store._conn.execute("COMMIT")
+                        return False
                 has_att = store._conn.execute(
                     "SELECT 1 FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
@@ -568,11 +606,23 @@ class _StoreLifecycleMixin:
                         (task.pending_worktree_id, task_id, task.repo, task.target, ts),
                     )
                 if task.pending_dedup_key:
+                    req_json = json.dumps(
+                        {
+                            "task_id": task_id,
+                            "repo": task.repo,
+                            "target": task.target,
+                            "worktree_id": task.pending_worktree_id,
+                            "prompt": task.prompt,
+                            "payload": task.payload,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
                     store._conn.execute(
                         "INSERT OR IGNORE INTO v2_session_cleanups "
-                        "(dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim) "
-                        "VALUES (?, ?, NULL, ?, ?, ?, 1)",
-                        (task.pending_dedup_key, task_id, task.repo, task.target, ts),
+                        "(dedup_key, task_id, bridge_session_id, repo, target, created_at, "
+                        " blocks_claim, request_json) VALUES (?, ?, NULL, ?, ?, ?, 1, ?)",
+                        (task.pending_dedup_key, task_id, task.repo, task.target, ts, req_json),
                     )
                     if not task.pending_worktree_id:
                         store._conn.execute(

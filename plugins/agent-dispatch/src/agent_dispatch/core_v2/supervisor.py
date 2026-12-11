@@ -75,6 +75,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
         max_attempts: int | None = None,
         suspended_probe_interval_seconds: float = 300.0,
         park_retry_base_seconds: float = 15.0,
+        steer_retry_base_seconds: float = 15.0,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -100,8 +101,11 @@ class SupervisorV2(_SupervisorRoundsMixin):
         self._max_attempts = int(max_attempts) if max_attempts is not None else None
         self._suspended_probe_interval_seconds = max(0.0, float(suspended_probe_interval_seconds))
         self._park_retry_base_seconds = max(0.0, float(park_retry_base_seconds))
+        self._steer_retry_base_seconds = max(0.0, float(steer_retry_base_seconds))
         self._suspended_next_probe: dict[int, float] = {}
         self._park_failures: dict[int, int] = {}
+        self._steer_next_retry: dict[str, float] = {}
+        self._steer_failures: dict[str, int] = {}
 
     def _is_paused(self) -> bool:
         return bool(self._paused()) if callable(self._paused) else bool(self._paused)
@@ -147,6 +151,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
 
         # 1a. Drain deferred session-teardown obligations FIRST so a still-running
         # worker is stopped before its workspace can ever be released underneath it.
+        stop_key_params = inspect.signature(self._bridge.stop_session_by_dedup_key).parameters
         for pending_dk, tid, known_sid in self._store.list_session_cleanups(
             repo=self._repo, target=self._target, labels=self._labels
         ):
@@ -157,11 +162,26 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         dedup_key=stop_dedup_key_for(tid, known_sid),
                     )
                     self._store.complete_session_cleanup(pending_dk)
-                elif self._bridge.stop_session_by_dedup_key(
-                    pending_dk,
-                    stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
-                ):
-                    self._store.complete_session_cleanup(pending_dk)
+                else:
+                    stop_kwargs: dict[str, Any] = {}
+                    req_data = self._store.get_session_cleanup_request(pending_dk)
+                    if "creation_request" in stop_key_params and req_data is not None:
+                        stop_kwargs["creation_request"] = req_data
+                    if "project" in stop_key_params and self._workspaces is not None:
+                        resolve_fn = getattr(self._workspaces, "resolve_project", None)
+                        req_repo = (
+                            str(req_data["repo"])
+                            if isinstance(req_data, dict) and req_data.get("repo")
+                            else self._repo
+                        )
+                        if callable(resolve_fn) and req_repo:
+                            stop_kwargs["project"] = str(resolve_fn(req_repo))
+                    if self._bridge.stop_session_by_dedup_key(
+                        pending_dk,
+                        stop_dedup_key=stop_dedup_key_for(tid, pending_dk),
+                        **stop_kwargs,
+                    ):
+                        self._store.complete_session_cleanup(pending_dk)
             except Exception as exc:
                 log.warning("Deferred session teardown failed for %s: %s", pending_dk, exc)
                 report.errors.append(f"session_cleanup:{tid}:{exc}")
@@ -220,6 +240,7 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         att.bridge_session_id,
                         dedup_key=stop_dedup_key_for(task.id, att.bridge_session_id),
                     )
+                    self._store.complete_session_cleanup_for_session(task.id, att.bridge_session_id)
                     if awaiting_verification:
                         # Retain workspace & attachment until acceptance or abandonment.
                         continue
@@ -345,6 +366,28 @@ class SupervisorV2(_SupervisorRoundsMixin):
                         )
                     continue
 
+                # Enforce durable review deadline BEFORE probing Bridge so a
+                # persistent status-probe failure can never extend a hung round indefinitely.
+                if (
+                    self._review_timeout_seconds is not None
+                    and task.round_started_at is not None
+                    and (ts - task.round_started_at) >= self._review_timeout_seconds
+                ):
+                    reclaimed = self._store.reclaim_timed_out_round(
+                        task.id,
+                        supervisor_id=self._supervisor_id,
+                        expected_attachment_id=att.id,
+                        expected_bridge_session_id=att.bridge_session_id,
+                        expected_attempt=task.attempt,
+                        expected_owner=task.owner,
+                        reason="review_timeout",
+                        max_attempts=self._max_attempts,
+                        now=ts,
+                    )
+                    if reclaimed:
+                        report.timed_out_rounds.append(task.id)
+                    continue
+
                 try:
                     status = self._bridge.get_session_status(att.bridge_session_id)
                 except Exception as exc:
@@ -429,7 +472,8 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                     if steer_ids
                                     else ""
                                 )
-                            if steer_key and steer_text:
+                            if steer_key and steer_text and ts >= self._steer_next_retry.get(steer_key, 0.0):
+                                eff_key = steer_key
                                 try:
                                     self._require_idempotent_delivery_support()
                                     persisted = self._store.record_pending_delivery(
@@ -459,8 +503,12 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                         next_bridge_session_id=returned_sid,
                                         now=ts,
                                     )
+                                    self._steer_failures.pop(eff_key, None)
+                                    self._steer_next_retry.pop(eff_key, None)
                                     report.delivered_steers.append(task.id)
                                 except BridgeDeliveryTerminalError as exc:
+                                    self._steer_failures.pop(eff_key, None)
+                                    self._steer_next_retry.pop(eff_key, None)
                                     log.warning("Terminal undelivered steer for %s: %s", task.id, exc)
                                     report.errors.append(f"delivery_terminal:{task.id}:{exc}")
                                     self._store.reclaim_timed_out_round(
@@ -475,7 +523,20 @@ class SupervisorV2(_SupervisorRoundsMixin):
                                         now=ts,
                                     )
                                 except Exception as exc:
-                                    log.warning("Steer delivery failed for %s: %s", task.id, exc)
+                                    fails = self._steer_failures.get(eff_key, 0) + 1
+                                    self._steer_failures[eff_key] = fails
+                                    backoff = min(
+                                        300.0,
+                                        self._steer_retry_base_seconds * (2 ** min(fails - 1, 5)),
+                                    )
+                                    self._steer_next_retry[eff_key] = ts + backoff
+                                    log.warning(
+                                        "Steer delivery failed for %s (attempt %d, backoff %.1fs): %s",
+                                        task.id,
+                                        fails,
+                                        backoff,
+                                        exc,
+                                    )
                                     report.errors.append(f"steer:{task.id}:{exc}")
                     elif (
                         self._auto_suspend_on_idle
@@ -530,7 +591,11 @@ class SupervisorV2(_SupervisorRoundsMixin):
         # launches backing off in queue so repeated ensure_session failures cannot
         # retain slots or exclusive keys indefinitely.
         for pending_task in self._store.list_pending_unattached_launches(
-            repo=self._repo, target=self._target, labels=self._labels
+            repo=self._repo,
+            target=self._target,
+            labels=self._labels,
+            supervisor_id=self._supervisor_id,
+            now=ts,
         ):
             deadline_reason = self._resume_deadline_reason(pending_task, ts=ts)
             exhausted = (

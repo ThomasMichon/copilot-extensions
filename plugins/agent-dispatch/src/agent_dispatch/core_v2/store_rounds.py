@@ -618,10 +618,18 @@ class _StoreRoundsMixin:
                     else None
                 )
 
-                if att_sid is None and task.status in (
-                    TaskStatusV2.PROPOSED,
-                    TaskStatusV2.QUEUED,
-                    TaskStatusV2.SUSPENDED,
+                uncertain_launch = bool(
+                    task.pending_launch_attempted and task.pending_dedup_key is not None
+                )
+                if (
+                    att_sid is None
+                    and not uncertain_launch
+                    and task.status
+                    in (
+                        TaskStatusV2.PROPOSED,
+                        TaskStatusV2.QUEUED,
+                        TaskStatusV2.SUSPENDED,
+                    )
                 ):
                     if task.pending_worktree_id:
                         store._conn.execute(

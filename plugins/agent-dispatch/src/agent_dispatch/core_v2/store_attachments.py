@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from .models import (
     HELD_STATUSES,
@@ -688,6 +688,38 @@ class _StoreAttachmentsMixin:
                 (dedup_key,),
             )
             return cur.rowcount > 0
+
+    def complete_session_cleanup_for_session(self, task_id: str, bridge_session_id: str) -> int:
+        """Delete any pending session-cleanup obligations resolved for ``(task_id, bridge_session_id)``."""
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            cur = store._conn.execute(
+                "DELETE FROM v2_session_cleanups WHERE task_id = ? AND bridge_session_id = ?",
+                (task_id, bridge_session_id),
+            )
+            return int(cur.rowcount)
+
+    def get_session_cleanup_request(self, dedup_key: str) -> dict[str, Any] | None:
+        """Return retained creation-request metadata for a keyed session cleanup, if recorded."""
+        import json
+
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            row = store._conn.execute(
+                "SELECT request_json, repo FROM v2_session_cleanups WHERE dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            if row is None or not row["request_json"]:
+                return None
+            try:
+                parsed = json.loads(str(row["request_json"]))
+            except ValueError:
+                return None
+            if isinstance(parsed, dict):
+                if row["repo"] and "repo" not in parsed:
+                    parsed["repo"] = str(row["repo"])
+                return parsed
+            return None
 
     def list_workspace_key_cleanups(
         self,

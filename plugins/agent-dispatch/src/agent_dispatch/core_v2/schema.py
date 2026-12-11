@@ -256,7 +256,8 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 repo TEXT,
                 target TEXT,
                 created_at REAL NOT NULL,
-                blocks_claim INTEGER NOT NULL DEFAULT 1
+                blocks_claim INTEGER NOT NULL DEFAULT 1,
+                request_json TEXT
             )
             """
         )
@@ -267,6 +268,7 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(
             conn, "v2_session_cleanups", "blocks_claim", "INTEGER NOT NULL DEFAULT 1", sc_cols
         )
+        _add_column_if_missing(conn, "v2_session_cleanups", "request_json", "TEXT", sc_cols)
         conn.execute(
             "UPDATE v2_session_cleanups SET blocks_claim = 1 WHERE blocks_claim = 0"
         )

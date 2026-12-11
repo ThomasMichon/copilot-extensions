@@ -196,7 +196,7 @@ def test_lost_response_on_resume_and_steer_deduplicates_and_holds_slot_and_exclu
     bridge.drop_next_prompt_response = True
     sup.run_cycle(now=205.0)
     assert [p for _, p, _ in bridge.delivered_executions] == ["round-2-delta", "round-2-extra"]
-    r_steer_retry = sup.run_cycle(now=210.0)
+    r_steer_retry = sup.run_cycle(now=225.0)
     assert r_steer_retry.delivered_steers == [t1.id]
     assert [p for _, p, _ in bridge.delivered_executions] == ["round-2-delta", "round-2-extra"]
     assert store.peek_unconsumed_inbox(t1.id) == []
@@ -1026,4 +1026,218 @@ def test_auto_suspend_waits_for_bridge_receiver_queued_work_and_suspended_probes
     sup.run_cycle(now=200.0)
     sup.run_cycle(now=300.0)
     assert bridge.status_probe_count == probes_after_park
+    store.close()
+
+
+def test_concluded_task_failed_stop_holds_slot_and_exclusive_key_until_stopped(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 4 Finding [1]: concluding an attached task creates blocking session cleanup."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(
+        store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo", max_concurrent=1
+    )
+    t1 = store.create_task(
+        repo="org/repo", dedup_key="pr:1", prompt="p1", exclusive_key="ex:1", now=10.0
+    ).task
+    t2 = store.create_task(
+        repo="org/repo", dedup_key="pr:2", prompt="p2", exclusive_key="ex:1", now=11.0
+    ).task
+    sup.run_cycle(now=10.0)
+
+    # Complete t1 while Bridge stop fails -> slot & exclusive_key MUST stay held!
+    bridge.fail_stop = True
+    store.complete_task(t1.id, worker="sup-1", now=20.0)
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 1
+    r_blocked = sup.run_cycle(now=25.0)
+    assert r_blocked.dispatched == []
+    assert store.get_task(t2.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+
+    # Once stop succeeds, cleanup clears and t2 dispatches cleanly!
+    bridge.fail_stop = False
+    r_ok = sup.run_cycle(now=30.0)
+    assert r_ok.dispatched == [t2.id]
+    store.close()
+
+
+def test_http_cleanup_resolves_hashed_caller_or_replays_retained_request_to_stop() -> None:
+    """Covers Round 4 Finding [2]: default HTTP adapter resolves hashed project caller IDs or replays creation."""
+    from agent_dispatch.core_v2.bridge_adapter import workspace_creation_caller_id
+
+    dk = "dispatch:t-99:attempt:1"
+    hashed_caller = workspace_creation_caller_id("my-proj", dk)
+    stopped: list[str] = []
+
+    def opener_hashed(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/sessions"):
+            return _FakeHttpResponse(
+                200,
+                json.dumps({
+                    "sessions": [
+                        {"session_id": "v2-hashed-1", "caller_id": hashed_caller, "status": "running"}
+                    ]
+                }).encode(),
+            )
+        if req.get_method() == "DELETE" and "v2-hashed-1" in req.full_url:
+            stopped.append("v2-hashed-1")
+            return _FakeHttpResponse(204, b"")
+        raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+    client1 = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_hashed
+    )
+    assert client1.stop_session_by_dedup_key(dk, stop_dedup_key="stop-1", project="my-proj") is True
+    assert stopped == ["v2-hashed-1"]
+
+    # When GET /sessions misses (e.g. cold/unlisted) and retained creation_request exists, replay resolves & stops!
+    replayed_stop: list[str] = []
+
+    def opener_replay(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200, json.dumps({"protocol_version": 34, "min_protocol_version": 1}).encode()
+            )
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/sessions"):
+            return _FakeHttpResponse(200, json.dumps({"sessions": []}).encode())
+        if req.get_method() == "POST" and req.full_url.endswith("/workspace-creations"):
+            return _FakeHttpResponse(200, json.dumps({"session_id": "v2-replayed-2"}).encode())
+        if req.get_method() == "DELETE" and "v2-replayed-2" in req.full_url:
+            replayed_stop.append("v2-replayed-2")
+            return _FakeHttpResponse(204, b"")
+        raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+    client2 = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_replay
+    )
+    assert (
+        client2.stop_session_by_dedup_key(
+            dk,
+            stop_dedup_key="stop-2",
+            project="my-proj",
+            creation_request={"task_id": "t-99", "target": "rev", "prompt": "p1", "payload": {}},
+        )
+        is True
+    )
+    assert replayed_stop == ["v2-replayed-2"]
+
+
+def test_obsolete_uncertain_launch_steers_closeout_instead_of_abandoning(tmp_path: Path) -> None:
+    """Covers Round 4 Finding [3]: unattached queued task with pending_launch_attempted=True gets closeout steer."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="review-p1", now=10.0).task
+    bridge.drop_next_ensure_response = True
+    sup.run_cycle(now=10.0)
+    assert store.get_task(t1.id).pending_launch_attempted is True  # type: ignore[union-attr]
+
+    # PR merges while creation replay is backing off -> MUST steer closeout, NOT abandon!
+    out = store.wake_or_abandon_obsolete(
+        t1.id, reason="pr_merged", closeout_prompt="Closeout PR #1.", now=15.0
+    )
+    assert out.action == "steered_for_closeout"
+    assert out.task.status is TaskStatusV2.QUEUED
+    assert out.task.prompt == "review-p1"  # frozen creation prompt preserved for replay!
+    assert out.task.recovery_prompt == "Closeout PR #1."
+
+    # Replay succeeds and next cycle delivers the closeout steer to the live worker!
+    sup.run_cycle(now=200.0)
+    r_steer = sup.run_cycle(now=205.0)
+    assert r_steer.delivered_steers == [t1.id]
+    assert bridge.delivered_executions[-1][1] == "Closeout PR #1."
+    store.close()
+
+
+def test_review_timeout_enforced_during_probe_outage_and_claimed_unattached_restart_and_steer_backoff(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 4 Findings [4], [5], and [6]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+
+    class _ProbeAndSteerFlakyBridge(_HardeningFakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_probe = False
+            self.fail_steer = False
+            self.steer_attempts = 0
+
+        def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+            if self.fail_probe:
+                raise BridgeAdapterError("probe 503")
+            return super().get_session_status(bridge_session_id)
+
+        def submit_prompt(
+            self,
+            bridge_session_id: str,
+            prompt: str,
+            *,
+            queue: bool = True,
+            caller_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            self.steer_attempts += 1
+            if self.fail_steer:
+                raise BridgeAdapterError("steer 503")
+            return super().submit_prompt(
+                bridge_session_id,
+                prompt,
+                queue=queue,
+                caller_id=caller_id,
+                idempotency_key=idempotency_key,
+            )
+
+    bridge = _ProbeAndSteerFlakyBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        pickup_timeout_seconds=30.0,
+        review_timeout_seconds=100.0,
+        steer_retry_base_seconds=20.0,
+        lease_seconds=300.0,
+    )
+
+    # Finding [6]: failing live steer backs off per delivery key instead of retrying every poll.
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=1000.0).task
+    sup.run_cycle(now=1000.0)
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="s1", now=1005.0)
+    bridge.fail_steer = True
+    sup.run_cycle(now=1010.0)  # attempt 1 fails -> backoff 20s until 1030.0
+    assert bridge.steer_attempts == 1
+    sup.run_cycle(now=1020.0)  # inside backoff -> skipped!
+    assert bridge.steer_attempts == 1
+    bridge.fail_steer = False
+    r_ok = sup.run_cycle(now=1035.0)  # after backoff -> replays frozen key & succeeds!
+    assert r_ok.delivered_steers == [t1.id]
+    assert bridge.steer_attempts == 2
+
+    # Finding [4]: persistent status-probe outage still enforces review_timeout_seconds!
+    bridge.fail_probe = True
+    r_to = sup.run_cycle(now=1200.0)
+    assert r_to.timed_out_rounds == [t1.id]
+    assert store.active_attachment(t1.id) is None
+    assert len(store.list_session_cleanups(repo="org/repo")) == 1
+    bridge.fail_probe = False
+
+    # Finding [5]: restart leaving an unattached CLAIMED launch with pending_launch_attempted=1
+    # still enforces pickup_timeout_seconds (< lease_seconds) without waiting for lease expiry!
+    t2 = store.create_task(repo="org/repo-2", dedup_key="pr:2", prompt="p2", now=2000.0).task
+    claimed2 = store.claim_next("sup-1", repo="org/repo-2", lease_seconds=300.0, now=2000.0)
+    assert claimed2 is not None
+    store.record_pending_launch_attempted(t2.id, "sup-1", expected_attempt=claimed2.attempt, now=2001.0)
+    sup2 = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo-2",
+        pickup_timeout_seconds=30.0,
+        max_attempts=1,
+    )
+    # At t=2040, lease (2300) is NOT expired, but pickup_timeout (30s) IS exceeded -> dead-lettered!
+    r_cl = sup2.run_cycle(now=2040.0)
+    assert r_cl.timed_out_rounds == [t2.id]
+    assert store.get_task(t2.id).status is TaskStatusV2.DEAD_LETTER  # type: ignore[union-attr]
     store.close()
