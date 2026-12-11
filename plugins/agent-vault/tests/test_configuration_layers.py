@@ -445,6 +445,7 @@ def test_native_invocation_contract_is_read_only(monkeypatch: pytest.MonkeyPatch
             "service-cache-maintenance-v1",
             "native-password-lifetime-policy-v1",
             "native-password-lifetime-ensure-default-v1",
+            "native-unlock-broker-v1",
         ],
     }
 

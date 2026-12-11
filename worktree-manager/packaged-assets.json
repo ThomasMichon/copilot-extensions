@@ -21,7 +21,8 @@
       "canonicalDir": "plugins/agent-vault/src/agent_vault",
       "payloadDir": "scripts/runtime-source-tools/policy/agent_vault",
       "files": ["__init__.py", "configuration.py", "config.py", "invocation.py", "configuration_scope.py",
-                "_peer_launch.py", "cache_limits.py", "cache_manifests.py", "cache_targets.py", "credential_fields.py"]
+                "_peer_launch.py", "cache_limits.py", "cache_manifests.py", "cache_targets.py", "credential_fields.py",
+                "unlock_broker.py"]
     },
     {
       "canonicalDir": "plugins/agent-worktrees/src/agent_worktrees",

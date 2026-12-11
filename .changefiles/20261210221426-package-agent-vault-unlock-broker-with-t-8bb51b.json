@@ -1,0 +1,9 @@
+{
+  "comment": "Package agent_vault.unlock_broker with the agent-vault policy subset",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
