@@ -12,7 +12,16 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import git_ops, knowledge_plugins, promoted_footprint_overlay as pfo, tracking
+from agent_worktrees import (
+    config as cfg,
+    git_ops,
+    installer,
+    knowledge_plugins,
+    permissions,
+    promoted_footprint_overlay as pfo,
+    repos,
+    tracking,
+)
 from plugin_resolve.promoted_override import (
     LOCAL_MANIFEST_NAME,
     LOCAL_MANIFEST_SCHEMA,
@@ -401,3 +410,211 @@ def test_refresh_managed_overlays_and_cli_prunes_stale_entries(
     assert payload["ok"] is True
     assert payload["marketplace_dir"] == str(gen1_market)
     assert payload["pruned_stale_entries"] == 1
+
+
+def test_preserves_unowned_matching_entry_across_updates_and_retirement(tmp_path: Path) -> None:
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    override_file = _write_override_config(suite_root, footprint)
+
+    checkout = tmp_path / "operator-authored"
+    settings_path = checkout / ".github" / "copilot" / "settings.local.json"
+    settings_path.parent.mkdir(parents=True)
+    operator_entry = {"source": {"source": "directory", "path": gen1_market.as_posix()}}
+    settings_path.write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": operator_entry}}),
+        encoding="utf-8",
+    )
+
+    # Even though value equals desired, there is no ledger ownership -> must not claim it.
+    res = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res["action"] == "preserved_operator_edit"
+    assert not pfo.ledger_path(suite_root).exists()
+
+    # Generation advance and override retirement leave the operator-authored entry intact.
+    _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40)
+    res2 = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res2["action"] == "preserved_operator_edit"
+    override_file.unlink()
+    res3 = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert res3["action"] == "no-op"
+    final = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert final["extraKnownMarketplaces"]["copilot-extensions"] == operator_entry
+
+
+def test_transfers_knowledge_owned_copilot_extensions_entry_to_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+
+    harness = _init_git_repo(tmp_path / "harness-pre")
+    knowledge = _init_git_repo(tmp_path / "knowledge-pre")
+    (knowledge / ".github" / "copilot").mkdir(parents=True)
+    (knowledge / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}}
+            },
+            "enabledPlugins": {"efforts@copilot-extensions": True},
+        }),
+        encoding="utf-8",
+    )
+
+    # Compose knowledge BEFORE promoted override exists: knowledge owns copilot-extensions in its marker.
+    composed = knowledge_plugins.compose(harness, knowledge)
+    assert "copilot-extensions" in composed["marketplaces"]
+
+    # Now enable promoted-footprint override and stamp: ownership transfers cleanly to external ledger.
+    footprint = tmp_path / "local-promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+
+    stamped = pfo.sync_checkout_overlay(harness, suite_root=suite_root, env={}, ensure_trust=False)
+    assert stamped["action"] == "stamped"
+    assert stamped["changed"] is True
+    data = json.loads((harness / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+    assert data["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == gen1_market.as_posix()
+    assert "copilot-extensions" not in data["_agentWorktreesKnowledgePluginOverlay"]["marketplaces"]
+    assert data["enabledPlugins"]["efforts@copilot-extensions"] is True
+
+
+def test_refuses_overlay_when_gitignore_negation_keeps_settings_unignored(tmp_path: Path) -> None:
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+
+    checkout = _init_git_repo(tmp_path / "negated-ignore-repo")
+    (checkout / ".gitignore").write_text("!/.github/copilot/settings.local.json\n", encoding="utf-8")
+    _git(checkout, "add", ".gitignore")
+    _git(checkout, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "Negate ignore")
+
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="remains unignored"):
+        pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert not (checkout / ".github" / "copilot" / "settings.local.json").exists()
+
+
+def test_discovery_excludes_inventory_repos_foreign_records_and_honors_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+
+    admitted_anchor = tmp_path / "admitted-anchor"
+    admitted_anchor.mkdir()
+    inventory_only = tmp_path / "inventory-reference"
+    inventory_only.mkdir()
+    foreign_wt = tmp_path / "foreign-wt"
+    foreign_wt.mkdir()
+    terminal_wt = tmp_path / "terminal-wt"
+    terminal_wt.mkdir()
+
+    # Only admitted_anchor is in projects registry; inventory_only is only in repos.list_repos().
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {"projects": {"demo": {"anchor": str(admitted_anchor)}}},
+    )
+    monkeypatch.setattr(
+        repos,
+        "list_repos",
+        lambda strict=False: [
+            repos.RepoEntry(name="ref-only", repo_class="reference", paths={"linux": str(inventory_only)})
+        ],
+    )
+    foreign_record = tracking.WorktreeRecord(
+        worktree_id="wt-foreign",
+        branch="worktree/wt-foreign",
+        worktree_path=str(foreign_wt),
+        repo="demo",
+        machine="other-host",
+        platform=cfg.detect_platform(),
+        status="active",
+        started_at="2026-12-10T00:00:00Z",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at=None,
+    )
+    terminal_record = tracking.WorktreeRecord(
+        worktree_id="wt-term",
+        branch="worktree/wt-term",
+        worktree_path=str(terminal_wt),
+        repo="demo",
+        machine="local-host",
+        platform=cfg.detect_platform(),
+        status="finalized",
+        started_at="2026-12-10T00:00:00Z",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at="2026-12-10T01:00:00Z",
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda project=None: cfg.Config(
+        machine="local-host", platform=cfg.detect_platform(), srcroot=str(tmp_path), repo_name="demo",
+    ))
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / "tracking")
+    monkeypatch.setattr(
+        tracking,
+        "list_records",
+        lambda _path, copy_records=False: [foreign_record, terminal_record],
+    )
+
+    targets, _stale = pfo._collect_managed_checkouts(
+        anchors=True, worktrees=True, retiring=False, suite_root=suite_root,
+    )
+    assert targets == [admitted_anchor.resolve()]
+    assert inventory_only.resolve() not in targets
+    assert foreign_wt.resolve() not in targets
+    assert terminal_wt.resolve() not in targets
+
+    # Stamp admitted_anchor so ledger has an entry, then verify --no-anchors --no-worktrees touches 0 targets.
+    pfo.sync_checkout_overlay(admitted_anchor, suite_root=suite_root, env={}, ensure_trust=False)
+    filtered = pfo.refresh_managed_overlays(
+        anchors=False, worktrees=False, suite_root=suite_root, env={}, ensure_trust=False,
+    )
+    assert filtered["processed"] == 0
+    assert filtered["changed"] == 0
+
+
+def test_folder_trust_error_caught_per_checkout_in_json_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    monkeypatch.setenv(OVERRIDE_ENV, str(footprint))
+
+    first = tmp_path / "first-checkout"
+    first.mkdir()
+    second = tmp_path / "second-checkout"
+    second.mkdir()
+
+    def flaky_trust(path: str) -> bool:
+        if Path(path).resolve() == first.resolve():
+            raise permissions.FolderTrustError("simulated config.lock timeout")
+        return True
+
+    monkeypatch.setattr(permissions, "ensure_trusted_folder", flaky_trust)
+    rc = pfo.cmd_refresh_promoted_overlays(
+        argparse.Namespace(
+            checkout=[str(first), str(second)],
+            no_anchors=False,
+            no_worktrees=False,
+            no_trust=False,
+            json=True,
+        )
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["processed"] == 1
+    assert len(payload["errors"]) == 1
+    assert "simulated config.lock timeout" in payload["errors"][0]["error"]
+    assert (second / ".github" / "copilot" / "settings.local.json").is_file()

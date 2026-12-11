@@ -922,7 +922,8 @@ def _create_worktree_core(
             print("Added worktree path to trustedFolders.", file=sys.stderr)
         if build_launch_plan and permissions.ensure_extension_permission_approvals(worktree_path):
             print("Pre-approved facility extension permissions for worktree path.", file=sys.stderr)
-        promoted_footprint_overlay.sync_checkout_overlay(worktree_path, ensure_trust=True)
+        if build_launch_plan:
+            promoted_footprint_overlay.sync_checkout_overlay(worktree_path, ensure_trust=True)
         checked_profile = getattr(launch_preflight, "checked_profile", None)
         tool_options = {"checked_profile": checked_profile} if checked_profile is not None else {}
         local_cache_refresh.prepare_tool_roster(worktree_path, config=config, **tool_options)

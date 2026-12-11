@@ -290,6 +290,21 @@ def _ensure_git_ignored(checkout: Path) -> None:
         prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
         with exclude_path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(f"{prefix}{_GIT_EXCLUDE_RULE}\n")
+    try:
+        rechecked = git_ops.git(
+            "check-ignore", "-q", "--", rel_posix,
+            cwd=checkout, isolated_repository=True, input_data=b"",
+            timeout=10, kill_tree=True, check=False,
+        )
+    except (git_ops.GitError, subprocess.TimeoutExpired, OSError) as exc:
+        raise PromotedFootprintOverlayError(
+            f"Cannot re-verify Git ignore state for {rel_posix} in {checkout}: {exc}"
+        ) from exc
+    if rechecked.returncode != 0:
+        raise PromotedFootprintOverlayError(
+            f"Refusing to write {rel_posix} in {checkout}: path remains unignored "
+            "(for example due to a committed .gitignore negation rule)"
+        )
 
 
 def _read_ledger_entry(ledger_file: Path, entry_key: str) -> dict[str, Any] | None:
@@ -415,24 +430,45 @@ def sync_checkout_overlay(
         marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
         current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
 
-        if (
-            current is not None
-            and not overlay.same_json_value(current, desired)
-            and (prior_value is None or not overlay.same_json_value(current, prior_value))
-        ):
-            if prior is not None:
-                _commit_ledger_entry(ledger_file, entry_key, None)
-            return {
-                "action": "preserved_operator_edit",
-                "checkout": str(checkout),
-                "settings_local": str(settings_path),
-                "changed": False,
-                "trusted": False,
-            }
+        transfer_from_knowledge = False
+        if current is not None:
+            owned_by_ledger = prior_value is not None and overlay.same_json_value(current, prior_value)
+            if not owned_by_ledger:
+                knowledge_marker = existing.get(overlay._OVERLAY_KEY)
+                knowledge_mps = (
+                    knowledge_marker.get("marketplaces")
+                    if isinstance(knowledge_marker, dict)
+                    else None
+                )
+                if (
+                    isinstance(knowledge_mps, dict)
+                    and PROMOTED_MARKETPLACE_NAME in knowledge_mps
+                    and overlay.same_json_value(knowledge_mps[PROMOTED_MARKETPLACE_NAME], current)
+                ):
+                    transfer_from_knowledge = True
+                else:
+                    # Never claim an unowned operator-authored entry (even if its value
+                    # happens to match desired) -- equality does not establish ownership.
+                    if prior is not None:
+                        _commit_ledger_entry(ledger_file, entry_key, None)
+                    return {
+                        "action": "preserved_operator_edit",
+                        "checkout": str(checkout),
+                        "settings_local": str(settings_path),
+                        "changed": False,
+                        "trusted": False,
+                    }
 
         # Run Git probes/exclude updates under checkout-local lock only (never holding ledger lock).
         _ensure_git_ignored(checkout)
         result = dict(existing)
+        if transfer_from_knowledge:
+            marker_copy = dict(result[overlay._OVERLAY_KEY])
+            marker_mps = dict(marker_copy["marketplaces"])
+            marker_mps.pop(PROMOTED_MARKETPLACE_NAME, None)
+            marker_copy["marketplaces"] = marker_mps
+            result[overlay._OVERLAY_KEY] = marker_copy
+            overlay.preserve_guard(result)
         marketplaces[PROMOTED_MARKETPLACE_NAME] = desired
         result["extraKnownMarketplaces"] = marketplaces
         changed = overlay._write_overlay(settings_path, result)
@@ -470,13 +506,55 @@ def sync_checkout_overlay(
     }
 
 
+def _is_local_admitted_record(record: tracking.WorktreeRecord, config: cfg.Config) -> bool:
+    """Validate native execution-space ownership before acting on a tracking record."""
+    if record.status in _TERMINAL_STATUSES:
+        return False
+    if not record.worktree_path:
+        return False
+    from . import execution_spaces, retained_checkout
+
+    try:
+        execution_spaces.require_record_mutation(record, config)
+    except execution_spaces.ExecutionSpaceError:
+        return False
+    if retained_checkout.is_local(record, config):
+        return True
+    actual = cfg.detect_platform()
+    if record.platform != actual or config.platform != actual:
+        return False
+    try:
+        local = execution_spaces.require_owner_identity(record.execution_machine, config)
+    except execution_spaces.ExecutionSpaceError:
+        if record.machine_identity is not None and record._reporting_context is None:
+            return False
+        local = False
+    if local:
+        return True
+    from .legacy_wsl_record_locality import resolve_legacy_wsl_owner_ref
+
+    ref = tracking.parse_claim_ref(
+        tracking.format_claim_ref(record.execution_machine, record.repo, record.worktree_id),
+    )
+    return ref is not None and resolve_legacy_wsl_owner_ref(ref, config) is not None
+
+
 def _collect_managed_checkouts(
     *,
     anchors: bool,
     worktrees: bool,
+    retiring: bool,
     suite_root: Path | None,
 ) -> tuple[list[Path], list[str]]:
-    """Collect deduplicated managed anchor/worktree paths plus ledger keys to prune if absent."""
+    """Collect deduplicated admitted anchor/worktree paths plus stale ledger keys to prune.
+
+    Anchors come exclusively from registered projects (never inventory-only
+    ``repos.list_repos()`` reference checkouts). Worktree records are filtered by
+    native execution-space locality (mirroring ``worktree_trust.ensure_record_trusted``).
+    Ledger-derived checkouts are included only for full retirement (``retiring=True``
+    with both ``anchors`` and ``worktrees`` enabled), never bypassing explicit filters
+    or re-admitting terminal worktrees.
+    """
     candidates: dict[str, Path] = {}
 
     def _add(raw: str | Path | None) -> None:
@@ -488,36 +566,33 @@ def _collect_managed_checkouts(
             return
         candidates.setdefault(_normalize_key(resolved), resolved)
 
+    try:
+        projects = installer.read_projects_registry(strict=False).get("projects", {})
+        project_entries = projects if isinstance(projects, dict) else {}
+    except Exception:
+        project_entries = {}
+
     if anchors:
-        try:
-            for entry in repos.list_repos(strict=False):
-                _add(entry.local_path())
-        except Exception:
-            pass
-        try:
-            projects = installer.read_projects_registry(strict=False).get("projects", {})
-            if isinstance(projects, dict):
-                for meta in projects.values():
-                    if isinstance(meta, dict):
-                        _add(meta.get("anchor"))
-        except Exception:
-            pass
+        for project_name, meta in project_entries.items():
+            anchor = meta.get("anchor") if isinstance(meta, dict) else None
+            if isinstance(anchor, str) and anchor:
+                _add(anchor)
+                continue
+            try:
+                _entry, root = repos.resolve_registered_repo(project_name)
+                _add(root)
+            except Exception:
+                continue
 
     if worktrees:
-        try:
-            projects = installer.read_projects_registry(strict=False).get("projects", {})
-            project_names = list(projects) if isinstance(projects, dict) else []
-        except Exception:
-            project_names = []
-        for project_name in project_names:
+        for project_name in project_entries:
             try:
+                config = cfg.load_config(project=project_name)
                 records = tracking.list_records(cfg.tracking_dir(project_name), copy_records=False)
             except Exception:
                 continue
             for record in records:
-                if record.status in _TERMINAL_STATUSES:
-                    continue
-                if record.worktree_path:
+                if _is_local_admitted_record(record, config):
                     _add(record.worktree_path)
 
     stale_keys: list[str] = []
@@ -530,10 +605,10 @@ def _collect_managed_checkouts(
                 raw_checkout = entry_record.get("checkout") if isinstance(entry_record, dict) else None
                 if isinstance(raw_checkout, str) and raw_checkout:
                     path = Path(raw_checkout)
-                    if path.is_dir():
-                        _add(path)
-                    else:
+                    if not path.is_dir():
                         stale_keys.append(key)
+                    elif retiring and anchors and worktrees:
+                        _add(path)
         except Exception:
             pass
 
@@ -557,7 +632,10 @@ def refresh_managed_overlays(
         targets = [Path(path).resolve() for path in checkouts]
     else:
         targets, stale_keys = _collect_managed_checkouts(
-            anchors=anchors, worktrees=worktrees, suite_root=suite_root,
+            anchors=anchors,
+            worktrees=worktrees,
+            retiring=resolved_override is None,
+            suite_root=suite_root,
         )
 
     results: list[dict[str, Any]] = []
@@ -573,7 +651,13 @@ def refresh_managed_overlays(
                     ensure_trust=ensure_trust,
                 )
             )
-        except (PromotedFootprintOverlayError, PromotedOverrideError, overlay.KnowledgePluginError, OSError) as exc:
+        except (
+            PromotedFootprintOverlayError,
+            PromotedOverrideError,
+            overlay.KnowledgePluginError,
+            permissions.FolderTrustError,
+            OSError,
+        ) as exc:
             errors.append({"checkout": str(target), "error": str(exc)})
 
     pruned = 0
