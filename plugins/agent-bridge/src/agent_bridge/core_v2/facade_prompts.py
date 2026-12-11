@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
 
 log = logging.getLogger("agent-bridge.core-v2.facade")
+# Disjoint public ID namespace for v2_pending_prompts so IDs never collide with
+# legacy sessions.db.pending_prompts rows (1, 2, ...) returned by POST /messages.
+_V2_QUEUE_ID_OFFSET = 1_000_000_000
 
 
 @dataclass
@@ -168,6 +171,13 @@ class _FacadePromptsMixin:
                         )
                         if admitted is None and nxt is None:
                             return
+                        # Honor global FIFO across both stores: if an older managed message is waiting,
+                        # delegate to the managed-message drain rather than jumping ahead of it.
+                        if admitted is None and nxt is not None:
+                            oldest_legacy = facade._oldest_legacy_managed_created_at(session_id)
+                            if oldest_legacy is not None and oldest_legacy <= float(nxt["created_at"]):
+                                facade._schedule_managed_message_drain(session_id)
+                                return
                         actor = await facade._ensure_actor_for_record(record)
                         snap = actor.snapshot()
                         if snap.state is SessionState.RUNNING:
@@ -223,7 +233,7 @@ class _FacadePromptsMixin:
                             continue
                         facade._event_log_for(session_id).append(
                             "prompt_dequeued",
-                            {"queue_id": nxt["id"], "caller_id": nxt["caller_id"]},
+                            {"queue_id": int(nxt["id"]) + _V2_QUEUE_ID_OFFSET, "caller_id": nxt["caller_id"]},
                         )
                         facade._start_turn_task(
                             session_id,
@@ -573,7 +583,7 @@ class _FacadePromptsMixin:
                         facade._schedule_pending_drain(sid)
                     return {
                         "queued": True,
-                        "queue_id": qid,
+                        "queue_id": qid + _V2_QUEUE_ID_OFFSET,
                         "position": pos,
                         "status": STATE_TO_STATUS[snap.state].value,
                         "session_id": sid,
@@ -601,7 +611,7 @@ class _FacadePromptsMixin:
                         facade._schedule_pending_drain(sid, delay=0.25)
                         return {
                             "queued": True,
-                            "queue_id": qid,
+                            "queue_id": qid + _V2_QUEUE_ID_OFFSET,
                             "position": pos,
                             "status": SessionStatus.RUNNING.value,
                             "session_id": sid,
@@ -616,7 +626,7 @@ class _FacadePromptsMixin:
                     )
                     return {
                         "queued": True,
-                        "queue_id": qid,
+                        "queue_id": qid + _V2_QUEUE_ID_OFFSET,
                         "position": pos,
                         "status": STATE_TO_STATUS[actor.snapshot().state].value,
                         "session_id": sid,
@@ -640,17 +650,24 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            v2_items = facade._registry.list_pending_prompts(record.session_id)
+            v2_items = [
+                {**item, "id": int(item["id"]) + _V2_QUEUE_ID_OFFSET}
+                for item in facade._registry.list_pending_prompts(record.session_id)
+            ]
             legacy_items = facade._list_legacy_managed_queue(record.session_id)
-            return [*v2_items, *legacy_items]
+            combined = [*v2_items, *legacy_items]
+            combined.sort(key=lambda item: (float(item.get("created_at", 0.0)), int(item["id"])))
+            return combined
         return list(facade._legacy.list_pending_queue(session_id))
 
     def remove_pending_prompt(self, session_id: str, queue_id: int) -> bool:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            if facade._registry.remove_pending_prompt(record.session_id, queue_id):
-                return True
+            if queue_id > _V2_QUEUE_ID_OFFSET:
+                return facade._registry.remove_pending_prompt(
+                    record.session_id, queue_id - _V2_QUEUE_ID_OFFSET
+                )
             return facade._remove_legacy_managed_prompt(record.session_id, queue_id)
         return bool(facade._legacy.remove_pending_prompt(session_id, queue_id))
 

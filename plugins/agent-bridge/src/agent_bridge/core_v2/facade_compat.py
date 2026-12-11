@@ -61,6 +61,22 @@ class _FacadeCompatMixin:
                     (eff_native, now, session_id),
                 )
 
+    def _oldest_legacy_managed_created_at(self, session_id: str) -> float | None:
+        """Return the ``created_at`` of the oldest queued managed message for ``session_id``."""
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        if db is None:
+            return None
+        try:
+            rows = db.execute_read(
+                "SELECT created_at FROM pending_prompts WHERE session_id = ? "
+                "ORDER BY id ASC LIMIT 1",
+                (session_id,),
+            )
+            return float(rows[0]["created_at"]) if rows else None
+        except Exception:
+            return None
+
     def _list_legacy_managed_queue(self, session_id: str) -> list[dict[str, Any]]:
         """List queued managed-message rows in ``sessions.db`` for a ``core_v2`` session."""
         facade = cast("CoreV2SessionFacade", self)
@@ -125,6 +141,7 @@ class _FacadeCompatMixin:
         if db is None:
             return
         pending = facade._registry.list_pending_receipt_turns(session_id)
+        promoted = False
         for item in pending:
             turn_index = int(item["turn_index"])
             dedup_key = item.get("dedup_key")
@@ -146,10 +163,41 @@ class _FacadeCompatMixin:
                 committed = bool(rows)
             if committed:
                 facade._registry.update_turn_status(session_id, turn_index, "admitted")
+                promoted = True
             else:
                 facade._registry.release_uncommitted_turn(
                     session_id, turn_index, dedup_key if isinstance(dedup_key, str) else None
                 )
+        if promoted:
+            facade._schedule_pending_drain(session_id)
+
+    def heartbeat_work_pending(self) -> bool:
+        """Report whether legacy OR ``core_v2`` sessions have work requiring heartbeat ticks."""
+        facade = cast("CoreV2SessionFacade", self)
+        legacy_fn = getattr(facade._legacy, "heartbeat_work_pending", None)
+        if callable(legacy_fn) and bool(legacy_fn()):
+            return True
+        if facade._registry.list_all():
+            return True
+        db = facade._legacy_db()
+        if db is not None:
+            with contextlib.suppress(Exception):
+                rows = db.execute_read(
+                    "SELECT 1 FROM managed_message_receipts WHERE state = 'queued' LIMIT 1"
+                )
+                if rows:
+                    return True
+        return False
+
+    async def refresh_host_reapable(self) -> None:
+        """Run legacy reapable refresh plus the ``core_v2`` managed-message heartbeat backstop."""
+        from agent_bridge import managed_messages
+
+        facade = cast("CoreV2SessionFacade", self)
+        legacy_fn = getattr(facade._legacy, "refresh_host_reapable", None)
+        if callable(legacy_fn):
+            await legacy_fn()
+        await managed_messages.drain_ready(cast(Any, facade))
 
     def accept_managed_message(
         self,
@@ -169,12 +217,12 @@ class _FacadeCompatMixin:
         if db is None:
             raise RuntimeError("legacy database unavailable for managed message persistence")
         facade._ensure_db_session_row(db, record, sid)
-        fenced: set[str] = getattr(facade, "_exact_end_fenced_v2", set())
+        fence_counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
         receipt = accept(
             db,
             sid,
             req,
-            reject_new=(lambda: sid in fenced),
+            reject_new=(lambda: fence_counts.get(sid, 0) > 0),
         )
         if not receipt.get("duplicate"):
             if background_tasks is not None and hasattr(background_tasks, "add_task"):
@@ -221,17 +269,30 @@ class _FacadeCompatMixin:
 
         facade._active_v2_admissions += 1
         try:
-            async with facade._turn_lock_for(sid):
-                facade._reconcile_pending_receipt_turns(sid)
-                while True:
+            while True:
+                if facade._closed or facade._is_draining():
+                    return
+                if sid in facade._handoffs_in_progress:
+                    next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
+                    facade._schedule_managed_message_drain(sid, delay=next_delay)
+                    return
+
+                gen_before = facade._turn_generations.get(sid, 0)
+                need_recovery = False
+                async with facade._turn_lock_for(sid):
+                    facade._reconcile_pending_receipt_turns(sid)
                     if facade._closed or facade._is_draining():
+                        return
+                    if sid in facade._handoffs_in_progress:
+                        next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
+                        facade._schedule_managed_message_drain(sid, delay=next_delay)
                         return
                     fresh = facade._registry.get(sid)
                     if fresh is None or fresh.state is SessionState.STOPPED:
                         return
                     try:
                         rows = db.execute_read(
-                            "SELECT p.id, p.caller_id, p.prompt, r.native_session_id "
+                            "SELECT p.id, p.caller_id, p.prompt, p.created_at, r.native_session_id "
                             "FROM pending_prompts p "
                             "LEFT JOIN managed_message_receipts r ON r.queue_id = p.id "
                             "WHERE p.session_id = ? ORDER BY p.id ASC LIMIT 1",
@@ -245,23 +306,26 @@ class _FacadeCompatMixin:
                     row = rows[0]
                     queue_id = int(row["id"])
                     prompt = str(row["prompt"])
+                    msg_created = float(row["created_at"])
                     expected_native = row["native_session_id"]
 
-                    # Enforce native-generation binding BEFORE admission so a target-changed
-                    # message can never execute against a different native conversation.
                     if expected_native is not None and expected_native != fresh.acp_session_id:
                         with db._runtime_transaction(write=True, full_sync=True) as conn:
                             consume(conn, sid, queue_id, 0, fresh.acp_session_id)
                             conn.execute("DELETE FROM pending_prompts WHERE id = ?", (queue_id,))
                         continue
 
-                    # Wait while another turn or v2 queued prompt is active; _on_done wakes us.
                     if (
                         facade._has_active_turn_task(sid)
                         or fresh.state is SessionState.RUNNING
                         or facade._registry.peek_next_admitted_turn(sid) is not None
-                        or facade._registry.count_pending_prompts(sid) > 0
                     ):
+                        return
+
+                    # Respect global FIFO order across v2_pending_prompts and managed pending_prompts.
+                    v2_nxt = facade._registry.peek_next_pending_prompt(sid)
+                    if v2_nxt is not None and float(v2_nxt["created_at"]) < msg_created:
+                        facade._schedule_pending_drain(sid)
                         return
 
                     actor = await facade._ensure_actor_for_record(fresh)
@@ -269,33 +333,61 @@ class _FacadeCompatMixin:
                     if snap.state is SessionState.RUNNING:
                         return
                     if snap.state is SessionState.DISCONNECTED or actor.driver is None:
-                        try:
-                            snap = await actor.ensure()
-                            facade._sync_record(snap)
-                            await facade._adopt_if_reattached(
-                                sid, actor, acp_session_id=fresh.acp_session_id
-                            )
-                        except Exception as exc:
-                            log.debug("Deferred managed message %d for %s: %s", queue_id, sid, exc)
-                            next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
-                            facade._schedule_managed_message_drain(sid, delay=next_delay)
-                            return
-                        fresh = facade._registry.get(sid)
-                        if fresh is None or fresh.state is SessionState.STOPPED:
-                            return
-                        if expected_native is not None and expected_native != fresh.acp_session_id:
-                            with db._runtime_transaction(write=True, full_sync=True) as conn:
-                                consume(conn, sid, queue_id, 0, fresh.acp_session_id)
-                                conn.execute("DELETE FROM pending_prompts WHERE id = ?", (queue_id,))
-                            continue
+                        need_recovery = True
+                        rec_acp_sid = fresh.acp_session_id
 
+                # Perform slow host recovery OUTSIDE _turn_lock_for(sid) so concurrent interrupts
+                # can bump _turn_generations immediately, then recheck generation before admission.
+                if need_recovery:
+                    try:
+                        snap = await actor.ensure()
+                        facade._sync_record(snap)
+                        await facade._adopt_if_reattached(
+                            sid, actor, acp_session_id=rec_acp_sid
+                        )
+                    except Exception as exc:
+                        log.debug("Deferred managed message %d for %s: %s", queue_id, sid, exc)
+                        next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
+                        facade._schedule_managed_message_drain(sid, delay=next_delay)
+                        return
+                    if facade._turn_generations.get(sid, 0) != gen_before:
+                        return
+
+                async with facade._turn_lock_for(sid):
+                    if facade._turn_generations.get(sid, 0) != gen_before:
+                        return
+                    if facade._closed or facade._is_draining():
+                        return
+                    if sid in facade._handoffs_in_progress:
+                        next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
+                        facade._schedule_managed_message_drain(sid, delay=next_delay)
+                        return
+                    fresh = facade._registry.get(sid)
+                    if fresh is None or fresh.state is SessionState.STOPPED:
+                        return
+                    if expected_native is not None and expected_native != fresh.acp_session_id:
+                        with db._runtime_transaction(write=True, full_sync=True) as conn:
+                            consume(conn, sid, queue_id, 0, fresh.acp_session_id)
+                            conn.execute("DELETE FROM pending_prompts WHERE id = ?", (queue_id,))
+                        continue
+                    if (
+                        facade._has_active_turn_task(sid)
+                        or fresh.state is SessionState.RUNNING
+                        or facade._registry.peek_next_admitted_turn(sid) is not None
+                    ):
+                        return
+                    actor = await facade._ensure_actor_for_record(fresh)
+                    if actor.driver is None or actor.snapshot().state is SessionState.DISCONNECTED:
+                        continue
                     if await facade._is_adopted_turn_live(sid, actor):
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
                         facade._schedule_managed_message_drain(sid, delay=next_delay)
                         return
-
-                    # Recheck closed/draining and queue presence immediately before durable commit.
-                    if facade._closed or facade._is_draining():
+                    if facade._closed or facade._is_draining() or facade._turn_generations.get(sid, 0) != gen_before:
+                        return
+                    if sid in facade._handoffs_in_progress:
+                        next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
+                        facade._schedule_managed_message_drain(sid, delay=next_delay)
                         return
                     still_queued = db.execute_read(
                         "SELECT 1 FROM pending_prompts WHERE id = ? AND session_id = ?",
@@ -304,8 +396,6 @@ class _FacadeCompatMixin:
                     if not still_queued:
                         continue
 
-                    # Reserve non-executable pending_receipt turn -> commit handoff receipt ->
-                    # promote to admitted only after receipt commit succeeds.
                     dedup_key = f"managed-msg:{queue_id}"
                     turn_index, is_new = facade._registry.allocate_turn_index(
                         sid,
@@ -433,8 +523,8 @@ class _FacadeCompatMixin:
             raise KeyError(session_id)
         sid = record.session_id
 
-        fenced: set[str] = facade.__dict__.setdefault("_exact_end_fenced_v2", set())
-        fenced.add(sid)
+        fence_counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
+        fence_counts[sid] = fence_counts.get(sid, 0) + 1
         try:
             async with facade._turn_lock_for(sid):
                 # Re-validate native identity AFTER acquiring the turn lock so concurrent
@@ -515,7 +605,11 @@ class _FacadeCompatMixin:
                     )
                     facade._retire_ended_session(sid, snap)
         finally:
-            fenced.discard(sid)
+            rem = fence_counts.get(sid, 1) - 1
+            if rem <= 0:
+                fence_counts.pop(sid, None)
+            else:
+                fence_counts[sid] = rem
         return ExactEndResult(session_id=sid, native_session_id=native_session_id)
 
     def read_native_bound_receipt_v2(
@@ -588,7 +682,11 @@ class _FacadeCompatMixin:
         no_resume = bool(getattr(request, "no_resume", False))
         facade._active_v2_admissions += 1
         try:
-            # Perform any permitted cold resume before taking the final locked admission.
+            gen_before = facade._turn_generations.get(sid, 0)
+            if sid in facade._handoffs_in_progress:
+                raise ValueError(f"Session {sid} handoff is in progress")
+            # Perform any permitted cold resume OUTSIDE _turn_lock_for(sid) so concurrent
+            # interrupts can bump _turn_generations before final admission.
             if not no_resume and record.state is SessionState.STOPPED:
                 if record.acp_session_id != request.expected_native_session_id:
                     raise ValueError("expected_native_mismatch")
@@ -599,9 +697,37 @@ class _FacadeCompatMixin:
                 if facade._closed or facade._is_draining():
                     raise DaemonDrainingError("turn")
                 await facade.resume_session(sid, drain=False, allow_recreate=False)
+                if facade._turn_generations.get(sid, 0) != gen_before:
+                    raise ValueError("turn_interrupted_during_recovery")
+
+            # Also perform any permitted disconnected host recovery OUTSIDE _turn_lock_for(sid).
+            if not no_resume:
+                pre_rec = facade._registry.get(sid)
+                if pre_rec is not None and pre_rec.state is not SessionState.STOPPED:
+                    pre_actor = await facade._ensure_actor_for_record(pre_rec)
+                    if pre_actor.driver is None or pre_actor.snapshot().state is SessionState.DISCONNECTED:
+                        if pre_rec.acp_session_id != request.expected_native_session_id:
+                            raise ValueError("expected_native_mismatch")
+                        saved_pre2 = stored_receipt(db, sid, request)
+                        if saved_pre2 is not None:
+                            return saved_pre2
+                        require_unsettled(db, request)
+                        if facade._closed or facade._is_draining():
+                            raise DaemonDrainingError("turn")
+                        snap = await pre_actor.ensure()
+                        facade._sync_record(snap)
+                        await facade._adopt_if_reattached(
+                            sid, pre_actor, acp_session_id=pre_rec.acp_session_id
+                        )
+                        if facade._turn_generations.get(sid, 0) != gen_before:
+                            raise ValueError("turn_interrupted_during_recovery")
 
             async with facade._turn_lock_for(sid):
                 facade._reconcile_pending_receipt_turns(sid)
+                if facade._turn_generations.get(sid, 0) != gen_before:
+                    raise ValueError("turn_interrupted_during_recovery")
+                if sid in facade._handoffs_in_progress:
+                    raise ValueError(f"Session {sid} handoff is in progress")
                 fresh = facade._registry.get(sid)
                 if fresh is None or fresh.acp_session_id != request.expected_native_session_id:
                     raise ValueError("expected_native_mismatch")
@@ -627,14 +753,7 @@ class _FacadeCompatMixin:
                         raise SessionNotRunningError(f"Session {sid} is not connected")
                 else:
                     if actor.driver is None or actor.snapshot().state is SessionState.DISCONNECTED:
-                        snap = await actor.ensure()
-                        facade._sync_record(snap)
-                        await facade._adopt_if_reattached(
-                            sid, actor, acp_session_id=fresh.acp_session_id
-                        )
-                        fresh = facade._registry.get(sid)
-                        if fresh is None or fresh.acp_session_id != request.expected_native_session_id:
-                            raise ValueError("expected_native_mismatch")
+                        raise SessionNotRunningError(f"Session {sid} is not connected")
                     if (
                         fresh.state is SessionState.RUNNING
                         or facade._has_active_turn_task(sid)
@@ -642,9 +761,13 @@ class _FacadeCompatMixin:
                     ):
                         raise ValueError(f"Session {sid} is running, not idle")
 
-                # Recheck closed/draining gate immediately before durable admission.
+                # Recheck closed/draining/handoff/interrupt gates immediately before durable commit.
                 if facade._closed or facade._is_draining():
                     raise DaemonDrainingError("turn")
+                if sid in facade._handoffs_in_progress:
+                    raise ValueError(f"Session {sid} handoff is in progress")
+                if facade._turn_generations.get(sid, 0) != gen_before:
+                    raise ValueError("turn_interrupted_during_recovery")
 
                 # Reserve a non-executable pending_receipt turn -> commit durable receipt ->
                 # promote to admitted only after receipt commit succeeds.

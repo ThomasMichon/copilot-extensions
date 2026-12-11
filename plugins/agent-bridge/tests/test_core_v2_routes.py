@@ -564,6 +564,55 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
                     break
                 await asyncio.sleep(0.02)
             assert any("persisted before restart" in d.prompts for d in drivers2)
+
+            # 4. Disjoint public queue IDs: deleting managed queue_id=1 never deletes v2 prompt!
+            await facade2.stop_session(sid, reap_host=True)
+            v2_qid, _ = reg2.enqueue_pending_prompt(sid, "v2 prompt one", caller_id="c1")
+            managed_rcpt = facade2.accept_managed_message(
+                sid,
+                ManagedMessage(prompt="managed prompt one", idempotency_key="k-disjoint-1"),
+                background_tasks=None,
+            )
+            listed = facade2.list_pending_queue(sid)
+            ids = [item["id"] for item in listed]
+            assert len(ids) == len(set(ids)) == 2
+            assert facade2.remove_pending_prompt(sid, int(managed_rcpt["queue_id"])) is True
+            remaining = facade2.list_pending_queue(sid)
+            assert [item["prompt"] for item in remaining] == ["v2 prompt one"]
+            assert facade2.remove_pending_prompt(sid, v2_qid + 1_000_000_000) is True
+            assert facade2.list_pending_queue(sid) == []
+
+            # 5. Heartbeat backstop reports v2 work pending and drains queued managed messages via refresh_host_reapable.
+            await facade2.resume_session(sid, drain=False)
+            facade2._adopted_hosts.discard(sid)
+            facade2.accept_managed_message(
+                sid,
+                ManagedMessage(prompt="heartbeat backstop msg", idempotency_key="k-hb-1"),
+                background_tasks=None,
+            )
+            assert facade2.heartbeat_work_pending() is True
+            await facade2.refresh_host_reapable()
+            for _ in range(50):
+                if any("heartbeat backstop msg" in d.prompts for d in drivers2):
+                    break
+                await asyncio.sleep(0.02)
+            assert any("heartbeat backstop msg" in d.prompts for d in drivers2)
+
+            # 6. Handoff-in-progress marker blocks native-bound send cleanly.
+            from agent_bridge.native_send_admission import NativeSendPrompt
+            facade2._handoffs_in_progress.add(sid)
+            try:
+                with pytest.raises(ValueError, match="handoff is in progress"):
+                    await facade2.submit_native_bound_prompt_v2(
+                        sid,
+                        NativeSendPrompt(
+                            invocation_key="inv-handoff-blocked",
+                            expected_native_session_id=orig_native,
+                            prompt="blocked by handoff",
+                        ),
+                    )
+            finally:
+                facade2._handoffs_in_progress.discard(sid)
         finally:
             await facade2.shutdown_core_v2()
     finally:
