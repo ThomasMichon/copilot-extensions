@@ -1771,13 +1771,15 @@ def test_delayed_second_project_carries_sweep_mux_snapshot_age_into_collected_fr
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import time
+    from agent_remote_driver import mux_inventory
     from agent_worktrees import psmux_observation, worktrees_producer
 
     wt_root, track_dir, rt, _calls = _setup_project(tmp_path, monkeypatch)
     _make_record(wt_root, track_dir, "wt-1")
     now = [500.0]
     rt._now = lambda: now[0]
-    monkeypatch.setattr(psmux_observation.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path / "psmux"))
     monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
 
@@ -1790,7 +1792,7 @@ def test_delayed_second_project_carries_sweep_mux_snapshot_age_into_collected_fr
 
     monkeypatch.setattr(rt, "publish", spy_publish)
     monkeypatch.setattr(
-        psmux_observation.mux_inventory, "observe_memberships",
+        mux_inventory, "observe_memberships",
         lambda **kw: {"wt-wt-1": ("wt-wt-1", 1, "$1:100")},
     )
     monkeypatch.setattr(

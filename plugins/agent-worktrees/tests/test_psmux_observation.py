@@ -782,7 +782,7 @@ def test_sweep_display_scope_shares_single_membership_observation(
     # Delayed second-project publication: within max-age carries original collection
     # age into last_display_snapshot_age(); past max-age expires and reobserves fresh.
     now = [1000.0]
-    monkeypatch.setattr(adapter.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     delayed_membership: dict[str, tuple[str, int, str]] = {
         "wt-live": ("wt-live", 1, "$1:100"),
     }
