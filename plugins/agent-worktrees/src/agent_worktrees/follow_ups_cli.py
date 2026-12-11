@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Any, cast
 
 from . import config as cfg
-from . import output, tracking, worktree_identity
+from . import output, tracking, tracking_claims, worktree_identity
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = sub.add_parser(
         "follow-ups",
         help="List/add/resolve/dismiss itemized follow-up obligations on a "
@@ -57,21 +58,26 @@ def add_parsers(sub) -> None:
     p.add_argument("--json", action="store_true", help="JSON output mode (stdout is JSON only)")
 
 
-def _parse_follow_up_refs(raw: list[str] | None) -> list[tracking.FollowUpRef]:
+def _parse_follow_up_refs(raw: list[str] | None) -> list[tracking_claims.FollowUpRef]:
     """Parse repeatable ``--ref kind:value`` CLI args into ``FollowUpRef``s."""
     valid_kinds = {"resource-claim", "dispatch-task", "issue", "pull-request", "file", "effort", "other"}
-    refs: list[tracking.FollowUpRef] = []
+    refs: list[tracking_claims.FollowUpRef] = []
     for item in raw or []:
         kind, sep, value = item.partition(":")
         if not sep:
-            refs.append(tracking.FollowUpRef(kind="other", ref=item))
+            refs.append(tracking_claims.FollowUpRef(kind="other", ref=item))
             continue
-        kind = kind.strip() if kind.strip() in valid_kinds else "other"
-        refs.append(tracking.FollowUpRef(kind=kind, ref=value.strip()))
+        parsed_kind = kind.strip() if kind.strip() in valid_kinds else "other"
+        refs.append(
+            tracking_claims.FollowUpRef(
+                kind=cast(tracking_claims.FollowUpRefKind, parsed_kind),
+                ref=value.strip(),
+            )
+        )
     return refs
 
 
-def _follow_up_to_json(fu: tracking.FollowUpRecord) -> dict:
+def _follow_up_to_json(fu: tracking_claims.FollowUpRecord) -> dict[str, Any]:
     return {
         "id": fu.id,
         "summary": fu.summary,
@@ -85,7 +91,46 @@ def _follow_up_to_json(fu: tracking.FollowUpRecord) -> dict:
     }
 
 
-def _dispatch_follow_up(verb: str, verb_args: dict):
+def _last_session_timestamp(rec: tracking.WorktreeRecord) -> str | None:
+    """Return the newest non-empty session or resume timestamp on ``rec``."""
+    stamps: list[str] = []
+    for entry in rec.sessions or ():
+        if entry.ended_at:
+            stamps.append(entry.ended_at)
+        if entry.started_at:
+            stamps.append(entry.started_at)
+    if stamps:
+        return max(stamps)
+    return rec.last_resumed_at or rec.started_at or None
+
+
+def _legacy_follow_up_provenance(
+    rec: tracking.WorktreeRecord,
+    worktree_id: str,
+) -> dict[str, Any]:
+    """Best-available provenance for a legacy boolean ``follow_up=true`` flag."""
+    effort_focus = rec.active_effort.to_dict() if rec.active_effort is not None else None
+    return {
+        "status_note_at": rec.status_note_at or None,
+        "activity": rec.activity or None,
+        "activity_at": rec.activity_at or None,
+        "summary": rec.summary or None,
+        "effort_focus": effort_focus,
+        "last_session_at": _last_session_timestamp(rec),
+        "resolution_commands": {
+            "resolve": (
+                f"agent-worktrees follow-ups resolve legacy --worktree {worktree_id}"
+                " --result-ref <ref>"
+            ),
+            "dismiss": (
+                f"agent-worktrees follow-ups dismiss legacy --worktree {worktree_id}"
+                ' --reason "<why>"'
+            ),
+        },
+    }
+
+
+def _dispatch_follow_up(verb: str, verb_args: dict[str, Any]) -> dict[str, Any]:
     """Dispatch one of the follow-up verbs (``follow_up_add``/``_resolve``/
     ``_dismiss``, see ``tracking_followup_write.py``) through the resident
     daemon's write path when reachable, falling back to the identical
@@ -138,7 +183,7 @@ def cmd_follow_ups(args: argparse.Namespace) -> int:
     return _follow_ups_show(args, worktree_id)
 
 
-def _follow_ups_record_path(args: argparse.Namespace, config: cfg.Config) -> tuple[str, Path]:
+def _follow_ups_record_path(args: argparse.Namespace, config: cfg.Config) -> tuple[str | None, Path]:
     wt_id = worktree_identity._infer_worktree_id(getattr(args, "follow_up_worktree", None), config)
     return wt_id, cfg.tracking_dir() / f"{wt_id}.yaml"
 
@@ -147,7 +192,7 @@ def _follow_ups_show(args: argparse.Namespace, worktree_id: str | None) -> int:
     config = cfg.load_config()
     wt_id = worktree_identity._infer_worktree_id(worktree_id, config)
     rec_path = cfg.tracking_dir() / f"{wt_id}.yaml"
-    if not rec_path.exists():
+    if not wt_id or not rec_path.exists():
         if args.json:
             return output._json_error(f"worktree not found: {wt_id}")
         output.err(f"worktree not found: {wt_id}")
@@ -155,21 +200,41 @@ def _follow_ups_show(args: argparse.Namespace, worktree_id: str | None) -> int:
     rec = tracking.load_record(rec_path)
     items = [_follow_up_to_json(fu) for fu in rec.follow_ups]
     open_count = tracking.effective_open_follow_up_count(rec)
+    legacy_provenance = (
+        _legacy_follow_up_provenance(rec, wt_id)
+        if rec.follow_up and not items
+        else None
+    )
     if args.json:
-        output._json_output(
-            {
-                "worktree_id": wt_id,
-                "follow_ups": items,
-                "open_count": open_count,
-                "legacy_follow_up": rec.follow_up,
-                "legacy_resolution_supported": True,
-            }
-        )
+        payload: dict[str, Any] = {
+            "worktree_id": wt_id,
+            "follow_ups": items,
+            "open_count": open_count,
+            "legacy_follow_up": rec.follow_up,
+            "legacy_resolution_supported": True,
+        }
+        if legacy_provenance is not None:
+            payload["legacy_provenance"] = legacy_provenance
+        output._json_output(payload)
         return 0
     print(f"Follow-ups for {wt_id} -- {open_count} open")
     if not items:
-        if rec.follow_up:
+        if rec.follow_up and legacy_provenance is not None:
             print("  (legacy boolean follow_up=true, no itemized entries)")
+            for field in ("status_note_at", "activity", "activity_at", "summary", "last_session_at"):
+                value = legacy_provenance.get(field)
+                if value:
+                    print(f"    {field}: {value}")
+            effort = legacy_provenance.get("effort_focus")
+            if isinstance(effort, dict):
+                parts = [effort.get("path", ""), effort.get("slice", "")]
+                label = " :: ".join(p for p in parts if p)
+                if label:
+                    print(f"    effort_focus: {label}")
+            cmds = legacy_provenance.get("resolution_commands")
+            if isinstance(cmds, dict):
+                print(f"    resolve: {cmds['resolve']}")
+                print(f"    dismiss: {cmds['dismiss']}")
         else:
             print("  (none)")
         return 0
@@ -332,7 +397,7 @@ def _follow_ups_error(message: str, code: int = 1) -> int:
     return code
 
 
-def _follow_ups_refused(args: argparse.Namespace, result: dict) -> int:
+def _follow_ups_refused(args: argparse.Namespace, result: dict[str, Any]) -> int:
     if args.json:
-        return output._json_error(result["message"])
-    return _follow_ups_error(result["message"])
+        return output._json_error(str(result["message"]))
+    return _follow_ups_error(str(result["message"]))
