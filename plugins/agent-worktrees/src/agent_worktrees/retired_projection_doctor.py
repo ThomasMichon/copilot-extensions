@@ -52,7 +52,7 @@ class CheckoutTarget:
 class _CheckoutAudit:
     target: CheckoutTarget
     root: Path
-    common_dir: Path
+    common_dir: Path | None
     generated_found: int = 0
     generated_removed: int = 0
     context_locals_found: int = 0
@@ -189,6 +189,21 @@ def _read_repos_registry() -> repos.ReposRegistry | None:
         return None
 
 
+def _has_git_marker(path: Path) -> bool:
+    try:
+        return si._lstat(path / ".git") is not None
+    except OSError:
+        return True
+
+
+def _safe_git_directories(path: Path) -> tuple[tuple[Path, Path] | None, str | None]:
+    """Resolve Git directories without raising on unreadable or invalid pointers."""
+    try:
+        return si._git_directories(path), None
+    except (OSError, UnicodeError, ValueError) as exc:
+        return None, f"cannot resolve Git directories: {type(exc).__name__}: {exc}"
+
+
 def discover_checkouts(
     project_names: Sequence[str] = (),
     *,
@@ -199,11 +214,32 @@ def discover_checkouts(
     targets: list[CheckoutTarget] = []
     seen_abs: set[str] = set()
     seen_real: set[str] = set()
+    reference_repos: set[str] = set()
+    reference_paths: set[str] = set()
+    reference_common_dirs: set[str] = set()
+
+    def _is_reference_path(path: Path) -> bool:
+        if _norm_key(path) in reference_paths or _real_key(path) in reference_paths:
+            return True
+        if not reference_common_dirs:
+            return False
+        dirs, _ = _safe_git_directories(path)
+        if dirs is None:
+            return False
+        _, common_dir = dirs
+        return (
+            _norm_key(common_dir) in reference_common_dirs
+            or _real_key(common_dir) in reference_common_dirs
+        )
 
     def _add(target: CheckoutTarget) -> None:
+        if target.repo in reference_repos:
+            return
         if not _is_plain_directory(target.path):
             return
-        if si._git_directories(target.path) is None:
+        if not _has_git_marker(target.path):
+            return
+        if _is_reference_path(target.path):
             return
         abs_key = _norm_key(target.path)
         real_key = _real_key(target.path)
@@ -217,6 +253,29 @@ def discover_checkouts(
     if registry is not None:
         for name in sorted(registry.repos):
             entry = registry.repos[name]
+            if entry.repo_class != "reference":
+                continue
+            reference_repos.add(entry.name)
+            raw_ref = entry.local_path()
+            if not raw_ref:
+                continue
+            ref_path = Path(raw_ref)
+            if not ref_path.is_absolute():
+                continue
+            reference_paths.add(_norm_key(ref_path))
+            if _is_plain_directory(ref_path):
+                reference_paths.add(_real_key(ref_path))
+                dirs, _ = _safe_git_directories(ref_path)
+                if dirs is not None:
+                    _, common_dir = dirs
+                    reference_common_dirs.add(_norm_key(common_dir))
+                    reference_common_dirs.add(_real_key(common_dir))
+                elif bare_anchor_sync.is_bare(ref_path):
+                    reference_common_dirs.add(_norm_key(ref_path))
+                    reference_common_dirs.add(_real_key(ref_path))
+
+        for name in sorted(registry.repos):
+            entry = registry.repos[name]
             if entry.repo_class == "reference":
                 continue
             raw = entry.local_path()
@@ -225,9 +284,11 @@ def discover_checkouts(
             anchor_path = Path(raw)
             if not anchor_path.is_absolute() or not _is_plain_directory(anchor_path):
                 continue
-            has_git = si._git_directories(anchor_path) is not None
-            is_bare = (not has_git) and bare_anchor_sync.is_bare(anchor_path)
-            if has_git:
+            dirs, dir_err = _safe_git_directories(anchor_path)
+            has_git = dirs is not None
+            has_broken_git = dir_err is not None
+            is_bare = (not has_git) and (not has_broken_git) and bare_anchor_sync.is_bare(anchor_path)
+            if has_git or has_broken_git:
                 _add(CheckoutTarget(repo=entry.name, kind="anchor", path=anchor_path))
             if has_git or is_bare:
                 linked = _clone_worktree_paths(anchor_path, deadline=deadline) or []
@@ -246,6 +307,8 @@ def discover_checkouts(
     projects = sorted({*project_names, *([active_project] if active_project else [])})
     current_platform = cfg.detect_platform()
     for pname in projects:
+        if pname in reference_repos:
+            continue
         try:
             tracking_dir = cfg.project_dir(pname) / "worktrees"
         except Exception:  # noqa: BLE001 -- invalid project config must not abort doctor
@@ -255,6 +318,9 @@ def discover_checkouts(
         for record in tracking.list_records(tracking_dir):
             if record.platform and record.platform != current_platform:
                 continue
+            repo_name = record.repo or pname
+            if repo_name in reference_repos:
+                continue
             raw = record.worktree_path
             if not raw:
                 continue
@@ -263,7 +329,7 @@ def discover_checkouts(
                 continue
             _add(
                 CheckoutTarget(
-                    repo=record.repo or pname,
+                    repo=repo_name,
                     kind="worktree",
                     path=wt_path,
                     worktree_id=record.worktree_id,
@@ -623,7 +689,15 @@ def _audit_one_checkout(
     deadline: float | None,
 ) -> _CheckoutAudit | None:
     root = Path(os.path.abspath(str(target.path)))
-    directories = si._git_directories(root)
+    directories, dir_err = _safe_git_directories(root)
+    if dir_err is not None:
+        return _CheckoutAudit(
+            target=target,
+            root=root,
+            common_dir=None,
+            namespace_blocked=True,
+            failures=[dir_err],
+        )
     if directories is None:
         return None
     git_dir, common_dir = directories
@@ -688,12 +762,17 @@ def _audit_shared_excludes(
     """Inspect or clean ``info/exclude`` once per unique Git common directory."""
     groups: dict[str, list[_CheckoutAudit]] = {}
     for audit in audits:
+        if audit.common_dir is None:
+            continue
         groups.setdefault(_norm_key(audit.common_dir), []).append(audit)
 
     for group in groups.values():
         rep = next((a for a in group if a.target.kind == "anchor"), group[0])
+        common_dir = rep.common_dir
+        if common_dir is None:
+            continue
         try:
-            exclude = si._contained_exclude(rep.common_dir)
+            exclude = si._contained_exclude(common_dir)
             if exclude is None:
                 continue
             content = si._read_exclude(exclude)
@@ -713,7 +792,7 @@ def _audit_shared_excludes(
                     )
                     continue
                 rep.exclude_found = True
-                rep.exclude_removed = si._remove_exclude_rule(rep.common_dir)
+                rep.exclude_removed = si._remove_exclude_rule(common_dir)
             else:
                 scanned_by_key = {_norm_key(a.root): a for a in group}
                 worktrees = _clone_worktree_paths(rep.root, deadline=deadline)

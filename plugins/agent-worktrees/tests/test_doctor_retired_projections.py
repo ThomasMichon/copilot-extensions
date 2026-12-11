@@ -397,3 +397,86 @@ def test_cmd_doctor_json_and_render_integration(
     doctor_render.render_retired_projection_report(section_fix, applied=True)
     out_fix = capfd.readouterr().out
     assert "removed 1/1 file(s)" in out_fix
+
+
+def test_historical_tracking_record_does_not_readd_reference_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    plat = cfg.detect_platform()
+
+    ref_anchor = _repo(tmp_path / "ref-anchor")
+    ref_wt = tmp_path / "ref-anchor.worktrees" / "wt-old"
+    ref_wt.parent.mkdir(parents=True)
+    _git(ref_anchor, "worktree", "add", "-q", "--detach", str(ref_wt))
+    anchor_file = _write(ref_anchor / si.NAMESPACE / "keep-anchor.md")
+    wt_file = _write(ref_wt / si.INSTRUCTIONS_NAMESPACE / "keep.local.instructions.md")
+
+    _write_repos_yaml(tmp_path, {
+        "refproj": {"class": "reference", plat: str(ref_anchor)},
+    })
+    # Historical tracking records remain under both the repo's own project dir
+    # and a different project name pointing at the same reference clone.
+    tracking.create_new_record(
+        worktree_id="wt-old",
+        branch="worktree/wt-old",
+        worktree_path=str(ref_wt),
+        repo="refproj",
+        machine="host",
+        platform_name=plat,
+        tracking_path=cfg.project_dir("refproj") / "worktrees",
+    )
+    tracking.create_new_record(
+        worktree_id="wt-alias",
+        branch="worktree/wt-alias",
+        worktree_path=str(ref_wt),
+        repo="otherproj",
+        machine="host",
+        platform_name=plat,
+        tracking_path=cfg.project_dir("otherproj") / "worktrees",
+    )
+
+    fixed = rpd.doctor_report(["refproj", "otherproj"], active_project="refproj", apply=True)
+    assert fixed["checked"] == 0
+    assert fixed["files_found"] == 0
+    assert fixed["files_removed"] == 0
+    assert anchor_file.is_file()
+    assert wt_file.is_file()
+
+
+def test_corrupt_git_pointer_reports_failure_without_aborting_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    plat = cfg.detect_platform()
+
+    broken = tmp_path / "broken-repo"
+    broken.mkdir()
+    # Invalid UTF-8 bytes in .git pointer file.
+    (broken / ".git").write_bytes(b"\xff\xfeinvalid-utf8\n")
+
+    healthy = _repo(tmp_path / "healthy-repo")
+    stale = _write(healthy / si.NAMESPACE / "stale.md")
+
+    _write_repos_yaml(tmp_path, {
+        "aaa-broken": {"class": "worktree", plat: str(broken)},
+        "zzz-healthy": {"class": "worktree", plat: str(healthy)},
+    })
+
+    report = rpd.doctor_report(apply=False)
+    assert report["checked"] == 2
+    assert report["affected"] == 2
+    assert report["files_found"] == 1
+    assert report["failure_count"] == 1
+    items = cast(list[dict[str, object]], report["items"])
+    broken_item = next(i for i in items if i["repo"] == "aaa-broken")
+    assert any("cannot resolve Git directories" in msg for msg in cast(list[str], broken_item["failures"]))
+    assert stale.is_file()
+
+    fixed = rpd.doctor_report(apply=True)
+    assert fixed["checked"] == 2
+    assert fixed["files_removed"] == 1
+    assert fixed["failure_count"] == 1
+    assert not stale.exists()
