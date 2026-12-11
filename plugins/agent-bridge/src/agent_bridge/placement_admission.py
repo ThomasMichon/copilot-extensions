@@ -557,7 +557,8 @@ def assert_placement_free_in_tx(
             "json_extract(target_json, '$.explicit_cwd') AS ecwd, "
             "CASE WHEN json_valid(target_json) = 1 "
             "AND json_extract(target_json, '$.type') = 'local' "
-            "AND COALESCE(json_extract(target_json, '$.project'), '') = '' "
+            "AND (COALESCE(json_extract(target_json, '$.project'), '') = '' "
+            "OR COALESCE(target_dir, '') NOT IN ('', '.')) "
             "THEN 1 ELSE 0 END AS direct_local "
             f"FROM sessions WHERE status != 'ended' AND {_ACTIVE_OR_UNSUPERSEDED_SQL} "
             "AND target_type = 'local' "
@@ -739,6 +740,10 @@ def check_placement_before_start(
                     existing.target.worktree_id is not None
                     or existing.target.explicit_cwd
                     or not existing.target.uses_worktree_owner
+                    or (
+                        isinstance(existing.target.cwd, str)
+                        and existing.target.cwd.strip() not in ("", ".")
+                    )
                 )
                 and bool(existing_dirs & explicit_keys)
             )

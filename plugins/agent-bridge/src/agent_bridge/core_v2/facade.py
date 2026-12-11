@@ -734,36 +734,39 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 self._permission_callbacks[sid] = permission_callback
                 self._registry.merge_metadata(sid, {"requires_manual_permission": True})
                 record = self._require_record(sid)
+            from agent_bridge.placement_resume import v2_resume_placement_guard
+
             actor = await self._ensure_actor_for_record(record)
             self._sync_transport_permission_posture(sid)
             was_connected = actor.driver is not None
-            await actor.ensure()
-            newly_reattached = (not was_connected) and actor.reattached_host
-            driver = actor.driver
-            if permission_callback is not None and driver is not None:
-                rebind = getattr(driver, "set_permission_callback", None)
-                if callable(rebind):
-                    rebind(permission_callback)
-                else:
+            with v2_resume_placement_guard(self, record):
+                await actor.ensure()
+                newly_reattached = (not was_connected) and actor.reattached_host
+                driver = actor.driver
+                if permission_callback is not None and driver is not None:
+                    rebind = getattr(driver, "set_permission_callback", None)
+                    if callable(rebind):
+                        rebind(permission_callback)
+                    else:
+                        client = getattr(driver, "acp_client", None)
+                        if client is not None:
+                            client._on_permission = permission_callback
+                if newly_reattached:
+                    self._adopted_hosts.add(sid)
+                acp_sid = await self._connect_driver_if_supported(
+                    actor,
+                    adopt=bool(record.acp_session_id and newly_reattached),
+                )
+                if newly_reattached and driver is not None:
                     client = getattr(driver, "acp_client", None)
                     if client is not None:
-                        client._on_permission = permission_callback
-            if newly_reattached:
-                self._adopted_hosts.add(sid)
-            acp_sid = await self._connect_driver_if_supported(
-                actor,
-                adopt=bool(record.acp_session_id and newly_reattached),
-            )
-            if newly_reattached and driver is not None:
-                client = getattr(driver, "acp_client", None)
-                if client is not None:
-                    with contextlib.suppress(Exception):
-                        client.adopted_hosted_turn = True
-            self._sync_record(
-                actor.snapshot(),
-                acp_session_id=acp_sid,
-                background_recovery_enabled=True,
-            )
+                        with contextlib.suppress(Exception):
+                            client.adopted_hosted_turn = True
+                self._sync_record(
+                    actor.snapshot(),
+                    acp_session_id=acp_sid,
+                    background_recovery_enabled=True,
+                )
             if drain:
                 self._schedule_pending_drain(sid)
                 self._schedule_managed_message_drain(sid)

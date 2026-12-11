@@ -189,3 +189,180 @@ def test_post_start_git_init_at_ancestor_detected_for_managed_and_live_cli_incum
         )
     assert cli_blocked.value.code == "placement_assigned"
     assert cli_blocked.value.detail()["existing_session_id"] == "cli-sub-2"
+
+
+def test_core_v2_resume_restores_placement_reservation_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core V2 resume checks live CLI conflicts and restores directory reservation in both orders."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    dir_a = tmp_path / "v2-resume-a"
+    dir_b = tmp_path / "v2-resume-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # Order A: stop v2 session -> CLI registers -> resume must refuse placement_assigned!
+        ra = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-res-a", "caller_id": "k-res-a", "target_dir": str(dir_a)},
+        )
+        assert ra.status_code == 200, ra.text
+        sid_a = ra.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_a))
+        assert db.register_live_session(
+            session_id="cli-during-v2-stop-a", machine=host, cwd=str(dir_a),
+            worktree_id=None, repo="example", branch="main", pid=9911, role="worker", now=time.time(),
+        ) == "live"
+        with pytest.raises(PlacementAdmissionError) as resume_blocked:
+            asyncio.run(facade.resume_session(sid_a, drain=False))
+        assert resume_blocked.value.code == "placement_assigned"
+
+        # Order B: stop v2 session -> resume succeeds -> subsequent CLI registration is refused reserved!
+        rb = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-res-b", "caller_id": "k-res-b", "target_dir": str(dir_b)},
+        )
+        assert rb.status_code == 200, rb.text
+        sid_b = rb.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_b))
+        asyncio.run(facade.resume_session(sid_b, drain=False))
+        assert db.register_live_session(
+            session_id="cli-after-v2-resume-b", machine=host, cwd=str(dir_b),
+            worktree_id=None, repo="example", branch="main", pid=9912, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_core_v2_keyed_failed_attachment_and_cancellation_retain_reservation_until_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed attachment or cancellation after Host launch retains placement reservation until explicit end."""
+    import asyncio
+    from typing import Any
+    from test_core_v2_routes import _make_v2_client
+
+    dir_fail = tmp_path / "v2-attach-fail"
+    dir_cancel = tmp_path / "v2-cancel"
+    dir_fail.mkdir()
+    dir_cancel.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # 1. Host launches, but driver attachment fails -> reservation stays held!
+        async def _fail_connect(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("driver attach boom")
+
+        monkeypatch.setattr(facade, "_connect_driver_if_supported", _fail_connect)
+        with pytest.raises(RuntimeError, match="driver attach boom"):
+            asyncio.run(
+                facade.start_keyed_v2_session(
+                    SpawnTarget(type="local", cwd=str(dir_fail), explicit_cwd=True),
+                    creation_key="k-attach-fail",
+                )
+            )
+        assert db.register_live_session(
+            session_id="cli-after-attach-fail", machine=host, cwd=str(dir_fail),
+            worktree_id=None, repo=None, branch=None, pid=9921, role="worker", now=time.time(),
+        ) == "reserved"
+        with pytest.raises(PlacementAdmissionError) as distinct_blocked:
+            asyncio.run(
+                facade.start_keyed_v2_session(
+                    SpawnTarget(type="local", cwd=str(dir_fail), explicit_cwd=True),
+                    creation_key="k-distinct-after-fail",
+                )
+            )
+        assert distinct_blocked.value.code == "placement_assigned"
+
+        # 2. Cancellation during start also retains reservation (never deleted on uncertain launch).
+        async def _cancel_connect(*_a: Any, **_kw: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(facade, "_connect_driver_if_supported", _cancel_connect)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                facade.start_keyed_v2_session(
+                    SpawnTarget(type="local", cwd=str(dir_cancel), explicit_cwd=True),
+                    creation_key="k-cancel",
+                )
+            )
+        assert db.register_live_session(
+            session_id="cli-after-cancel", machine=host, cwd=str(dir_cancel),
+            worktree_id=None, repo=None, branch=None, pid=9922, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_pre_upgrade_singleton_session_retained_by_gc_admitted_and_resumed_both_orders(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Pre-upgrade singleton/base-repo rows (project set, no worktree_id/explicit_cwd/placement_dir) keep full guards."""
+    from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+
+    dir_a = tmp_path / "legacy-singleton-a"
+    dir_b = tmp_path / "legacy-singleton-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    now = time.time()
+    old = now - 10 * 86400
+    host = local_machine_key()
+
+    # Insert pre-upgrade singleton row: project set, worktree_id=None, explicit_cwd=False, config_json=None.
+    for sid, d in (("leg-sing-a", dir_a), ("leg-sing-b", dir_b)):
+        t = SpawnTarget(type="local", project="singleton-proj", cwd=str(d), explicit_cwd=False)
+        assert t.uses_worktree_owner is True and t.worktree_id is None
+        tmp_db.execute_write(
+            "INSERT INTO sessions "
+            "(id, name, agent_name, target_dir, target_type, target_json, config_json, "
+            "status, created_at, updated_at) "
+            "VALUES (?, ?, 'singleton-proj', ?, 'local', ?, NULL, 'stopped', ?, ?)",
+            (sid, sid, str(d), t.to_json(), old, old),
+        )
+
+    # 1. Retained across GC and restart until explicit end.
+    mgr = SessionManager(tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False))
+    assert "leg-sing-a" not in tmp_db.gc_eligible_session_ids(["stopped", "ended"], now)
+    assert "leg-sing-a" not in mgr.gc(now=now)["pruned"]
+    restarted = SessionManager(tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False))
+    assert restarted.get_session("leg-sing-a", exact=True) is not None
+
+    # 2. Blocks new directory-targeted create at dir_a.
+    with pytest.raises(PlacementAdmissionError) as dup_blocked:
+        tmp_db.create_session(
+            "dup-sing", "dup-sing", None, str(dir_a), "local", "starting", now,
+            target_json=SpawnTarget(type="local", cwd=str(dir_a), explicit_cwd=True).to_json(),
+            placement_explicit_dir=norm_path(str(dir_a)),
+        )
+    assert dup_blocked.value.code == "placement_assigned"
+
+    # 3. Resume Order 1: live CLI registered at dir_a blocks resuming leg-sing-a.
+    assert tmp_db.register_live_session(
+        session_id="cli-sing-a", machine=host, cwd=str(dir_a),
+        worktree_id=None, repo="singleton-proj", branch="main", pid=9931, role="worker", now=now,
+    ) == "live"
+    sess_a = restarted.get_session("leg-sing-a", exact=True)
+    assert sess_a is not None
+    with pytest.raises(PlacementAdmissionError) as res_blocked:
+        restore_placement_ownership_for_resume(restarted, sess_a, now=now)
+    assert res_blocked.value.code == "placement_assigned"
+
+    # 4. Resume Order 2: resuming leg-sing-b restores dir reservation and blocks subsequent CLI at dir_b.
+    sess_b = restarted.get_session("leg-sing-b", exact=True)
+    assert sess_b is not None
+    restore_placement_ownership_for_resume(restarted, sess_b, now=now)
+    assert tmp_db.register_live_session(
+        session_id="cli-sing-b", machine=host, cwd=str(dir_b),
+        worktree_id=None, repo="singleton-proj", branch="main", pid=9932, role="worker", now=now,
+    ) == "reserved"
+

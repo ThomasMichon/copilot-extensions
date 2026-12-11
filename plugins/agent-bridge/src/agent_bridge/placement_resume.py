@@ -337,14 +337,18 @@ def restore_placement_ownership_for_resume(
             pass
     worktree_id = getattr(target, "worktree_id", None)
     if placement_dir is None:
+        persisted_dir = row.get("target_dir") if row else None
         if (
             getattr(target, "explicit_cwd", False)
             or (not getattr(target, "uses_worktree_owner", False) and not worktree_id)
         ):
-            placement_dir = target.cwd
+            placement_dir = target.cwd or persisted_dir
         elif worktree_id:
-            persisted_dir = row.get("target_dir") if row else None
             placement_dir = persisted_dir or target.cwd
+        elif isinstance(persisted_dir, str) and persisted_dir.strip() not in ("", "."):
+            placement_dir = persisted_dir
+        elif isinstance(target.cwd, str) and target.cwd.strip() not in ("", "."):
+            placement_dir = target.cwd
     canonical_dir = canonical_placement_dir(placement_dir) if placement_dir else None
     dir_keys = _dir_keys(placement_dir) if placement_dir else frozenset()
     canon_dir_owner = (
@@ -630,11 +634,11 @@ def reserve_v2_local_placement(
     caller_session_id: str | None,
     placement_anchor_dir: str | None,
     allow_additional_anchor: bool,
+    existing_session_id: str | None = None,
 ) -> str:
     """Atomically admit and reserve a local placement for a new keyed ``core_v2`` session."""
     from dataclasses import replace as _replace
 
-    from .core_v2.actor_types import SessionState
     from .placement_admission import (
         PlacementAdmissionError,
         _dir_keys,
@@ -642,11 +646,13 @@ def reserve_v2_local_placement(
         start_placement_kwargs,
     )
 
+    exclude = (existing_session_id,) if existing_session_id else ()
     legacy = getattr(facade, "_legacy", None)
     if legacy is not None:
         check_placement_before_start(
             legacy,
             target,
+            exclude_session_ids=exclude,
             placement_anchor_dir=placement_anchor_dir,
             allow_additional_anchor=allow_additional_anchor,
             agent_name=agent_name,
@@ -654,7 +660,7 @@ def reserve_v2_local_placement(
     target_keys = _dir_keys(placement_anchor_dir or target.cwd)
     if not allow_additional_anchor:
         for rec in facade._registry.list_all():
-            if rec.state is SessionState.ENDED or not str(rec.venue_id).startswith("local"):
+            if rec.session_id in exclude or not str(rec.venue_id).startswith("local"):
                 continue
             rec_keys = _dir_keys(rec.cwd)
             if target_keys and bool(rec_keys & target_keys):
@@ -666,9 +672,9 @@ def reserve_v2_local_placement(
                     existing_session_id=rec.session_id,
                     existing_status=rec.state.value,
                 )
-    sid = f"v2-{_uuid.uuid4().hex[:12]}"
+    sid = existing_session_id or f"v2-{_uuid.uuid4().hex[:12]}"
     db = facade._legacy_db()
-    if db is not None and legacy is not None:
+    if db is not None and legacy is not None and db.get_session(sid) is None:
         venue = dict(target.venue) if isinstance(target.venue, dict) else {}
         venue["_core_v2_owned"] = True
         shadow = _replace(target, venue=venue)
@@ -678,7 +684,7 @@ def reserve_v2_local_placement(
             prepared_local_cwd=target.cwd,
             placement_anchor_dir=placement_anchor_dir,
             allow_additional_anchor=allow_additional_anchor,
-            replace_session_id=None,
+            replace_session_id=existing_session_id,
         )
         db.create_session(
             sid,
@@ -695,6 +701,31 @@ def reserve_v2_local_placement(
             **p_kwargs,
         )
     return sid
+
+
+def v2_resume_placement_guard(facade: Any, record: Any) -> Any:
+    """Context manager checking placement and restoring ownership before Core V2 resume/retry."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from .core_v2.session_view import STATE_TO_STATUS, deserialize_spawn_target
+
+    legacy = getattr(facade, "_legacy", None)
+    db = facade._legacy_db() if hasattr(facade, "_legacy_db") else None
+    if legacy is None or db is None:
+        return contextlib.nullcontext()
+    target = deserialize_spawn_target(record.metadata.get("target"), record.cwd)
+    if getattr(target, "type", None) != "local":
+        return contextlib.nullcontext()
+    facade._ensure_db_session_row(db, record, record.session_id)
+    adapter = SimpleNamespace(
+        session_id=record.session_id,
+        target=target,
+        status=STATE_TO_STATUS[record.state],
+        acp_session_id=record.acp_session_id,
+    )
+    return resume_placement_guard(legacy, adapter)
+
 
 
 

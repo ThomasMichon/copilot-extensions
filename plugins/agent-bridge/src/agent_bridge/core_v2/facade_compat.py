@@ -861,16 +861,33 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 }
             # Prior creation attempt failed before launching a Host: retry reconciliation under the original key.
             if existing_rec is not None:
+                from agent_bridge.placement_resume import v2_resume_placement_guard
+
                 actor = await facade._ensure_actor_for_record(existing_rec)
-                snap = await actor.ensure(dedup_key=creation_key, retry_failed=True)
-                acp_sid = await facade._connect_driver_if_supported(
-                    actor, adopt=bool(actor.reattached_host)
-                )
-                if actor.reattached_host:
-                    facade._adopted_hosts.add(existing_rec.session_id)
-                facade._sync_record(snap, acp_session_id=acp_sid, background_recovery_enabled=True)
+                with v2_resume_placement_guard(facade, existing_rec):
+                    snap = await actor.ensure(dedup_key=creation_key, retry_failed=True)
+                    acp_sid = await facade._connect_driver_if_supported(
+                        actor, adopt=bool(actor.reattached_host)
+                    )
+                    if actor.reattached_host:
+                        facade._adopted_hosts.add(existing_rec.session_id)
+                    facade._sync_record(snap, acp_session_id=acp_sid, background_recovery_enabled=True)
                 session = facade._view_from_record(facade._require_record(existing_rec.session_id), snapshot=snap)
             else:
+                retry_sid: str | None = None
+                if target.type == "local":
+                    from agent_bridge.placement_resume import reserve_v2_local_placement
+
+                    retry_sid = reserve_v2_local_placement(
+                        facade,
+                        target,
+                        agent_name=agent_name,
+                        caller_id=effective_caller,
+                        caller_session_id=caller_session_id,
+                        placement_anchor_dir=placement_anchor_dir,
+                        allow_additional_anchor=allow_additional_anchor,
+                        existing_session_id=existing_id,
+                    )
                 try:
                     session = await facade.start_session(
                         target,
@@ -883,12 +900,16 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         caller_owner_ref=caller_owner_ref,
                         model=model,
                         effort=effort,
+                        session_id=retry_sid,
                         creation_key=creation_key,
                         use_core_v2=True,
                         metadata=prompt_meta,
                     )
                 except (ValueError, OperationConflictError) as exc:
                     raise AcquisitionRefused("creation_conflict", str(exc)) from exc
+                if retry_sid is not None and (db := facade._legacy_db()) is not None:
+                    with contextlib.suppress(Exception):
+                        db.update_session_status(retry_sid, "idle", time.time())
         else:
             reserved_sid: str | None = None
             if target.type == "local":
@@ -921,15 +942,14 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     metadata=prompt_meta,
                 )
             except (ValueError, OperationConflictError) as exc:
-                if reserved_sid is not None and (db := facade._legacy_db()) is not None:
+                if (
+                    reserved_sid is not None
+                    and facade._registry.get(reserved_sid) is None
+                    and (db := facade._legacy_db()) is not None
+                ):
                     with contextlib.suppress(Exception):
                         db.delete_session(reserved_sid, release_ownership=True)
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc
-            except BaseException:
-                if reserved_sid is not None and (db := facade._legacy_db()) is not None:
-                    with contextlib.suppress(Exception):
-                        db.delete_session(reserved_sid, release_ownership=True)
-                raise
             if reserved_sid is not None and (db := facade._legacy_db()) is not None:
                 with contextlib.suppress(Exception):
                     db.update_session_status(reserved_sid, "idle", time.time())
