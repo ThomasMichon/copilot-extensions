@@ -31,9 +31,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from plugin_resolve import (
     PROMOTED_MARKETPLACE_NAME,
@@ -117,14 +120,35 @@ def _verified_promoted_plugins(override: PromotedMarketplaceOverride) -> dict[st
     return verified
 
 
-def _configured_footprint_root() -> Path | None:
+def _configured_footprint_root(env: Mapping[str, str] | None = None) -> Path | None:
     """Best-effort extraction of the configured footprint root even if validation failed."""
-    raw = os.environ.get(PROMOTED_OVERRIDE_ENV)
+    environ = os.environ if env is None else env
+    raw = environ.get(PROMOTED_OVERRIDE_ENV)
     if raw is None or raw == "":
         cfg_file = Path.home() / ".copilot-extensions" / PROMOTED_OVERRIDE_FILE_NAME
         try:
-            parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            info = cfg_file.lstat()
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_size > 65536
+        ):
+            return None
+        try:
+            with cfg_file.open("rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(opened.st_mode)
+                    or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)
+                ):
+                    return None
+                raw_bytes = stream.read(65537)
+            if len(raw_bytes) > 65536:
+                return None
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeError, ValueError):
             return None
         if not isinstance(parsed, dict) or not isinstance(parsed.get("path"), str):
             return None
@@ -139,7 +163,7 @@ def _configured_footprint_root() -> Path | None:
         return None
 
 
-def _promoted_override() -> _PromotedOverrideState:
+def _promoted_override(env: Mapping[str, str] | None = None) -> _PromotedOverrideState:
     """Resolve the machine-local promoted-footprint override snapshot.
 
     When an override is configured but invalid/unreadable, logs a warning and
@@ -149,7 +173,11 @@ def _promoted_override() -> _PromotedOverrideState:
     inside the configured footprint) without disturbing unrelated marketplaces.
     """
     try:
-        override = resolve_promoted_marketplace_override()
+        override = (
+            resolve_promoted_marketplace_override()
+            if env is None
+            else resolve_promoted_marketplace_override(env=env)
+        )
     except (PromotedOverrideError, OSError) as exc:
         log.warning(
             "Configured promoted-footprint marketplace override is invalid -- "
@@ -159,7 +187,7 @@ def _promoted_override() -> _PromotedOverrideState:
         return _PromotedOverrideState(
             configured=True,
             override=None,
-            configured_root=_configured_footprint_root(),
+            configured_root=_configured_footprint_root(env),
             verified_plugins={},
         )
     if override is None:
@@ -196,6 +224,58 @@ def _resolve_promoted_plugin(
     if promoted.override is None:
         return None
     return promoted.verified_plugins.get(name)
+
+
+def apply_promoted_override_to_prepared(
+    prepared: dict[str, str],
+    *,
+    prepared_context: dict[str, Any] | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Apply active promoted-footprint selection to ``prepare_local_plugins()`` output.
+
+    Upgrades stale generation paths inside the configured footprint (as well as
+    ``installed-plugins`` or staged remote cache paths) for ``copilot-extensions``
+    to the live active promoted generation, fails closed if active validation
+    failed, and preserves external operator checkouts outside the footprint root.
+    Zero I/O when no ``copilot-extensions`` plugin is present in ``prepared``.
+    """
+    if not any(split_source(src)[1] == PROMOTED_MARKETPLACE_NAME for src in prepared):
+        return prepared
+    promoted = _promoted_override(env=environment)
+    if not promoted.configured:
+        return prepared
+
+    updated: dict[str, str] = {}
+    for source, raw_dir in prepared.items():
+        name, marketplace = split_source(source)
+        if marketplace != PROMOTED_MARKETPLACE_NAME:
+            updated[source] = raw_dir
+            continue
+        candidate = Path(raw_dir)
+        in_footprint = (
+            promoted.configured_root is not None
+            and _is_within_footprint(candidate, promoted.configured_root)
+        )
+        in_installed = _is_within_footprint(candidate, _INSTALLED)
+        in_venue_staging = "copilot-venue-plugins" in candidate.parts
+        if not (in_footprint or in_installed or in_venue_staging):
+            # External manual operator checkout outside the promoted footprint.
+            updated[source] = raw_dir
+            continue
+        live_dir = _resolve_promoted_plugin(name, promoted)
+        if live_dir is not None:
+            updated[source] = str(live_dir)
+
+    if prepared_context is not None:
+        if isinstance(prepared_context.get("logical_payloads"), dict):
+            prepared_context["logical_payloads"] = dict(updated)
+        if isinstance(prepared_context.get("plugins"), list):
+            prepared_context["plugins"] = [
+                item for item in prepared_context["plugins"]
+                if not isinstance(item, str) or item in updated
+            ]
+    return updated
 
 
 def _installed_dir(name: str, marketplace: str) -> Path | None:

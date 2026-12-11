@@ -103,6 +103,11 @@ async def prepare_local_plugins(
             copilot_command=command, environment=installer_environment, check_cancelled=check_cancelled,
             prepared_context=prepared_context,
         )
+        from .repo_own_plugins import apply_promoted_override_to_prepared
+
+        prepared = apply_promoted_override_to_prepared(
+            prepared, prepared_context=prepared_context, environment=installer_environment,
+        )
         return [arg for directory in prepared.values() for arg in ("--plugin-dir", directory)]
 
     worker = asyncio.create_task(asyncio.to_thread(prepare_checkout))

@@ -401,3 +401,112 @@ def test_repo_plugin_dir_args_skips_promoted_lookup_when_marketplace_unused(
     empty_anchor.mkdir()
     assert repo_plugin_dir_args(empty_anchor) == []
     assert calls == 0
+
+
+def test_fifo_override_file_does_not_block_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from plugin_resolve.promoted_override import OVERRIDE_FILE_NAME
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO unavailable on this platform")
+
+    home = tmp_path / "home"
+    cfg_dir = home / ".copilot-extensions"
+    cfg_dir.mkdir(parents=True)
+    fifo = cfg_dir / OVERRIDE_FILE_NAME
+    os.mkfifo(fifo)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+
+    installed = tmp_path / "installed-plugins"
+    _write_json(installed / "copilot-extensions" / "efforts" / "plugin.json", {"name": "efforts"})
+    _write_json(installed / "other-mp" / "custom" / "plugin.json", {"name": "custom"})
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", installed)
+
+    anchor = tmp_path / "repo"
+    _write_json(
+        anchor / ".github" / "copilot" / "settings.json",
+        {
+            "enabledPlugins": {
+                "efforts@copilot-extensions": True,
+                "custom@other-mp": True,
+            }
+        },
+    )
+
+    assert repo_plugin_dir_args(anchor) == [
+        "--plugin-dir", str(installed / "other-mp" / "custom"),
+    ]
+
+
+def test_prepare_local_plugins_upgrades_stale_gen1_to_active_gen2_in_final_launch_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from plugin_resolve import preparation as pr_prep
+    from agent_bridge import transport, venue_plugins
+
+    footprint = tmp_path / "promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40, plugins=("efforts",))
+    gen2_market = _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40, plugins=("efforts",))
+
+    checkout = tmp_path / "git-checkout"
+    (checkout / ".git").mkdir(parents=True)
+
+    async def fake_local_request(target: Any, workspace: str, env: dict[str, str]) -> dict[str, Any]:
+        return {"repo": workspace, "plugins": [], "local_mode": "reference"}
+
+    def fake_prepare(
+        request: dict[str, Any],
+        *,
+        copilot_command: Any = None,
+        environment: dict[str, str] | None = None,
+        check_cancelled: Any = None,
+        prepared_context: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        stale_dir = str(gen1_market / "plugins" / "efforts")
+        if prepared_context is not None:
+            prepared_context.clear()
+            prepared_context.update({
+                "applicable": True,
+                "cwd": str(checkout),
+                "plugins": ["efforts@copilot-extensions"],
+                "logical_payloads": {"efforts@copilot-extensions": stale_dir},
+            })
+        return {"efforts@copilot-extensions": stale_dir}
+
+    monkeypatch.setattr(venue_plugins, "local_plugin_request", fake_local_request)
+    monkeypatch.setattr(pr_prep, "prepare", fake_prepare)
+    monkeypatch.setattr(transport, "_find_copilot", lambda *_a, **_kw: "/usr/bin/copilot")
+
+    target = SimpleNamespace(
+        uses_worktree_owner=False,
+        copilot_path=None,
+        copilot_args=["--model", "gpt", "--plugin-dir", str(gen1_market / "plugins" / "efforts"), "--extra"],
+        static_plugin_args={
+            "base": ["--model", "gpt"],
+            "automatic": ["--plugin-dir", str(gen1_market / "plugins" / "efforts")],
+        },
+    )
+    prepared_ctx: dict[str, Any] = {}
+    replacement = asyncio.run(
+        venue_plugins.prepare_local_plugins(
+            target,
+            str(checkout),
+            {OVERRIDE_ENV: str(footprint)},
+            prepared_context=prepared_ctx,
+        )
+    )
+    assert replacement == ["--plugin-dir", str(gen2_market / "plugins" / "efforts")]
+    assert prepared_ctx["logical_payloads"] == {
+        "efforts@copilot-extensions": str(gen2_market / "plugins" / "efforts")
+    }
+    final_args = transport._prepared_plugin_args(target, replacement)  # type: ignore[arg-type]
+    assert final_args == [
+        "--model", "gpt",
+        "--plugin-dir", str(gen2_market / "plugins" / "efforts"),
+        "--extra",
+    ]
