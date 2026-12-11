@@ -140,6 +140,7 @@ def _evict_departed_tombstone(
         if not pull["member"]
         and pull["number"] not in protected
         and pull["departed_at"] is not None
+        and not pull.get("error")
         and isinstance(pull.get("facts"), dict)
         and (pull["facts"].get("merged") is True or pull["facts"].get("pr_state") == "closed")
     ]
@@ -194,6 +195,7 @@ class RepositoryProjection:
                 if previous is not None:
                     numbers.update(pull["number"] for pull in previous["pulls"] if (
                         pull["member"] or pull["facts"] is None
+                        or pull.get("error") == "selection_reentry_unconfirmed"
                         or pull["facts"]["pr_state"] == "open" and not pull["facts"]["merged"]
                     ))
                 for number in sorted(numbers)[:MAX_PULLS * 2]:
@@ -259,7 +261,14 @@ class RepositoryProjection:
                     state["repositories"].append(row)
                 initial = row["inventory"]["last_complete_at"] is None and not row["pulls"]
                 if scan is not None:
-                    self._apply_inventory(state, row, key, scan, observed_at, now, initial)
+                    pending = frozenset(
+                        num
+                        for (snap_key, _repo, num), snap in snapshots.items()
+                        if snap_key == key and snap is not None
+                    )
+                    self._apply_inventory(
+                        state, row, key, scan, observed_at, now, initial, protected=pending,
+                    )
                 known = {pull["number"]: pull for pull in row["pulls"]}
                 for number, pull in known.items():
                     selected = (key, identity.repo, number)
@@ -274,7 +283,8 @@ class RepositoryProjection:
                     except (ValueError, TypeError):
                         facts = None
                     if facts is None:
-                        pull["error"] = "snapshot_unavailable"
+                        if pull.get("error") != "selection_reentry_unconfirmed":
+                            pull["error"] = "snapshot_unavailable"
                         continue
                     previous = pull["facts"]
                     event_id = None
@@ -295,7 +305,7 @@ class RepositoryProjection:
 
     def _apply_inventory(
         self, state: dict[str, Any], row: dict[str, Any], key: str, scan: dict[str, Any],
-        observed_at: int, now: int, initial: bool,
+        observed_at: int, now: int, initial: bool, *, protected: frozenset[int] = frozenset(),
     ) -> None:
         coverage = {
             "outcome": scan["outcome"], "observed_at": observed_at, "pages": scan["pages"],
@@ -311,7 +321,7 @@ class RepositoryProjection:
             }, now)
         row["inventory"] = coverage
         known = {pull["number"]: pull for pull in row["pulls"]}
-        incoming = frozenset(scan["numbers"])
+        incoming = frozenset(scan["numbers"]) | protected
         for number in scan["numbers"]:
             if number in known and not known[number]["member"]:
                 known[number].update(

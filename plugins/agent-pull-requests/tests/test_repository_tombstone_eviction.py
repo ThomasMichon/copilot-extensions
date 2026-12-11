@@ -233,3 +233,119 @@ def test_returning_pr_is_never_evicted_before_reentry_regardless_of_scan_order(
         for p in projection.query(identity.key, number=cap + 1, expires_at=now[0] + 60)["pulls"]
     ] == [cap + 1]
 
+
+def test_unconfirmed_reentry_after_failed_refresh_and_departure_is_never_evicted(
+    tmp_path: Path,
+) -> None:
+    _store, identity, projection, now = _setup(tmp_path)
+    cap = MAX_PULLS * 2
+    batch1 = list(range(1, MAX_PULLS + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch1, "pages": 1, "error": ""}},
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1},
+        expires_at=now[0] + 60,
+    )
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        {
+            **{
+                (identity.key, identity.repo, n): _snapshot(
+                    identity, n, pr_state="closed", merged=False,
+                )
+                for n in batch1
+            },
+            **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+        },
+        expires_at=now[0] + 60,
+    )
+    # PR #1 re-enters with a failed snapshot refresh (None), then departs again unresolved.
+    now[0] += 10
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [1, *batch2[1:]], "pages": 1, "error": "",
+            }
+        },
+        {(identity.key, identity.repo, 1): None},
+        expires_at=now[0] + 60,
+    )
+    now[0] += 10
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        {},
+        expires_at=now[0] + 60,
+    )
+    # At capacity, admitting PR #401 must NOT evict PR #1 (still selection_reentry_unconfirmed);
+    # it must evict confirmed-terminal PR #2 instead, and plans() must keep PR #1 eligible.
+    now[0] += 10
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [*batch2[1:], cap + 1],
+                "pages": 1,
+                "error": "",
+            }
+        },
+        {},
+        expires_at=now[0] + 60,
+    )
+    pull1 = projection.query(identity.key, number=1, expires_at=now[0] + 60)["pulls"][0]
+    assert pull1["error"] == "selection_reentry_unconfirmed"
+    assert projection.query(identity.key, number=2, expires_at=now[0] + 60)["pulls"] == []
+    planned = projection.plans(
+        {identity.key: {"outcome": "complete", "numbers": [*batch2[1:], cap + 1]}},
+        expires_at=now[0] + 60,
+    )
+    assert (identity.key, identity.repo, 1) in planned
+
+
+def test_capacity_eviction_preserves_pending_reopening_snapshot_outside_inventory(
+    tmp_path: Path,
+) -> None:
+    _store, identity, projection, now = _setup(tmp_path)
+    cap = MAX_PULLS * 2
+    batch1 = list(range(1, MAX_PULLS + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch1, "pages": 1, "error": ""}},
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1},
+        expires_at=now[0] + 60,
+    )
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": batch2, "pages": 1, "error": ""}},
+        {
+            **{
+                (identity.key, identity.repo, n): _snapshot(
+                    identity, n, pr_state="closed", merged=False,
+                )
+                for n in batch1
+            },
+            **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+        },
+        expires_at=now[0] + 60,
+    )
+    # At capacity: inventory omits PR #1 and admits PR #401, while snapshots carries fresh
+    # reopened facts for PR #1. PR #1 must NOT be evicted and must receive its fresh facts.
+    now[0] += 10
+    reopened = _snapshot(identity, 1, pr_state="open", merged=False)
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [*batch2[1:], cap + 1],
+                "pages": 1,
+                "error": "",
+            }
+        },
+        {(identity.key, identity.repo, 1): reopened},
+        expires_at=now[0] + 60,
+    )
+    pull1 = projection.query(identity.key, number=1, expires_at=now[0] + 60)["pulls"][0]
+    assert pull1["facts"]["pr_state"] == "open"
+    assert projection.query(identity.key, number=2, expires_at=now[0] + 60)["pulls"] == []
+
+
