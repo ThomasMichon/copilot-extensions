@@ -383,6 +383,11 @@ def _make_local_promoted_folder(
         (gen / "marketplace" / "plugins" / "efforts" / "plugin.json").write_text(
             json.dumps({"name": "efforts", "runtimeScope": "none"}), encoding="utf-8",
         )
+        (gen / "marketplace" / "plugins" / "efforts" / "scripts").mkdir(parents=True)
+        helper_sh = gen / "marketplace" / "plugins" / "efforts" / "scripts" / "run.sh"
+        helper_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        if os.name != "nt":
+            helper_sh.chmod(0o755)
     install_source = {
         "schema": "copilot-extensions.install-source",
         "version": 1,
@@ -487,6 +492,10 @@ def test_local_promoted_footprint_consumes_local_wheels_without_github(
         "--deadline", str(time.monotonic() + 60),
     ]) == 0
     assert (tmp_path / "out-market" / "plugins" / "efforts" / "plugin.json").is_file()
+    exported_script = tmp_path / "out-market" / "plugins" / "efforts" / "scripts" / "run.sh"
+    assert exported_script.is_file()
+    if os.name != "nt":
+        assert exported_script.stat().st_mode & 0o111
     assert len(seen_profiles) == 3
 
 

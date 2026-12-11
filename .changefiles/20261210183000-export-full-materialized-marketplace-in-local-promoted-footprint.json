@@ -1,0 +1,13 @@
+{
+  "comment": "Export full materialized marketplace payloads in local-promotion generations, preserve POSIX execute modes on marketplace export, and validate marketplace_dir in promoted_footprint",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

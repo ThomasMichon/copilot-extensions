@@ -238,6 +238,8 @@ def export_local_marketplace(
                 raise ValueError(f"Local promoted marketplace contains a non-ordinary file: {src}")
             with open(src, "rb") as reader, open(dst, "xb") as writer:
                 source.preparation._copy(reader, writer, deadline=deadline)
+            if os.name != "nt":
+                os.chmod(dst, 0o755 if info.st_mode & 0o111 else 0o644)
             return dst
 
         shutil.copytree(tree, output, symlinks=False, copy_function=_copy_regular)
