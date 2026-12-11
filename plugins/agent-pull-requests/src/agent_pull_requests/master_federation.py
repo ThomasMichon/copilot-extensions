@@ -437,7 +437,9 @@ class MasterClient:
         self._cached_auth: str | None = None
         self._auth_expires_at: float = 0.0
 
-    def _authorize(self, *, force_refresh: bool = False) -> str | None:
+    def _authorize(
+        self, *, force_refresh: bool = False, timeout: float | None = None,
+    ) -> str | None:
         if not self.config.credential_command:
             return None
         with self._auth_lock:
@@ -448,11 +450,12 @@ class MasterClient:
                 and now < self._auth_expires_at
             ):
                 return self._cached_auth
+            budget = self.config.timeout_seconds if timeout is None else timeout
+            if budget <= 0:
+                raise MasterUnavailableError("master_timeout", "deadline expired before auth")
             try:
                 if self._credential_runner is not None:
-                    proc = self._credential_runner(
-                        self.config.credential_command, self.config.timeout_seconds,
-                    )
+                    proc = self._credential_runner(self.config.credential_command, budget)
                 else:
                     proc = subprocess.run(  # noqa: S603 - explicit validated absolute argv
                         list(self.config.credential_command),
@@ -461,7 +464,7 @@ class MasterClient:
                         encoding="utf-8",
                         errors="replace",
                         check=False,
-                        timeout=min(10.0, self.config.timeout_seconds),
+                        timeout=min(10.0, budget),
                         **no_window_kwargs(),
                     )
             except (OSError, subprocess.SubprocessError) as exc:
@@ -507,14 +510,39 @@ class MasterClient:
             handlers.append(urllib.request.HTTPSHandler(context=context))
         return urllib.request.build_opener(*handlers)
 
+    def _read_bounded(self, resp: Any, *, deadline: float) -> bytes:
+        chunks = bytearray()
+        raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        while True:
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                raise MasterUnavailableError("master_timeout", "response read deadline expired")
+            if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                raw_sock.settimeout(remaining)
+            chunk = resp.read(4096)
+            if not chunk:
+                break
+            chunks.extend(chunk)
+            if len(chunks) > MAX_RESPONSE_BYTES:
+                raise MasterUnavailableError("master_response_too_large")
+        return bytes(chunks)
+
     def _exchange(
         self, method: str, path: str, body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        deadline = self._monotonic() + self.config.timeout_seconds
+        raw = b""
         for attempt in range(2):
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                raise MasterUnavailableError("master_timeout", "request deadline expired")
             headers = {"Accept": "application/json, application/x-ndjson"}
-            auth_header = self._authorize(force_refresh=attempt > 0)
+            auth_header = self._authorize(force_refresh=attempt > 0, timeout=remaining)
             if auth_header is not None:
                 headers["Authorization"] = auth_header
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                raise MasterUnavailableError("master_timeout", "request deadline expired")
             data: bytes | None = None
             if body is not None:
                 headers["Content-Type"] = "application/json"
@@ -523,11 +551,11 @@ class MasterClient:
                 self.config.url + path, data=data, headers=headers, method=method,
             )
             try:
-                with self._opener().open(req, timeout=self.config.timeout_seconds) as resp:
+                with self._opener().open(req, timeout=remaining) as resp:
                     status = getattr(resp, "status", 200)
                     if status != 200:
                         raise MasterUnavailableError("master_http_error", f"HTTP {status}")
-                    raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                    raw = self._read_bounded(resp, deadline=deadline)
                 break
             except MasterUnavailableError:
                 raise
@@ -542,8 +570,6 @@ class MasterClient:
                 raise MasterUnavailableError("master_http_error", f"HTTP {exc.code}") from None
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 raise MasterUnavailableError("master_unreachable", str(exc)) from None
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise MasterUnavailableError("master_response_too_large")
         try:
             text = raw.decode("utf-8").strip()
             line = text.splitlines()[0] if "\n" in text else text

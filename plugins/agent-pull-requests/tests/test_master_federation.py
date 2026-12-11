@@ -65,6 +65,7 @@ class _FakeRepositoryGatewayServer:
         self.review_decision: str | None = None
         self.redirect_next = False
         self.oversized_next = False
+        self.slow_stream_next = False
         server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -93,6 +94,20 @@ class _FakeRepositoryGatewayServer:
 
             def do_GET(self) -> None:
                 if not self._check_auth():
+                    return
+                if server_ref.slow_stream_next:
+                    server_ref.slow_stream_next = False
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    for _ in range(100):
+                        try:
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        time.sleep(0.08)
                     return
                 if server_ref.redirect_next:
                     server_ref.redirect_next = False
@@ -252,56 +267,33 @@ class _FakeRepositoryGatewayServer:
                     )
                     return
                 if self.path == "/v1/repositories/added-repo/query":
-                    self._send_json(
-                        {
-                            "protocol": REPOSITORY_PROTOCOL,
-                            "namespace": server_ref.namespace,
-                            "repository_key": "2" * 64,
-                            "target": "added-repo",
-                            "result": {
-                                "identity": {
-                                    "namespace": server_ref.namespace,
-                                    "provider": "github",
-                                    "endpoint": "https://api.github.com",
-                                    "account": "reviewer-a",
-                                    "repo": "owner/added",
-                                },
-                                "inventory": {
-                                    "outcome": "complete",
-                                    "observed_at": server_ref.now,
-                                    "pages": 1,
-                                    "error": "",
-                                    "last_complete_at": server_ref.now,
-                                },
-                                "pulls": [
-                                    {
-                                        "number": 9,
-                                        "member": True,
-                                        "observed_at": server_ref.now,
-                                        "error": "",
-                                        "facts": {
-                                            "provider": "github",
-                                            "pr_state": "open",
-                                            "merged": False,
-                                            "head_sha": "d" * 40,
-                                            "base_ref": "main",
-                                            "base_sha": "e" * 40,
-                                            "mergeable": True,
-                                            "checks_state": "success",
-                                            "title": "Added repo PR",
-                                            "draft": False,
-                                            "reviews": [],
-                                            "reviews_complete": True,
-                                            "updated_at": "2026-12-11T08:00:00Z",
-                                        },
-                                    }
-                                ],
-                                "more": False,
-                                "cursor": 1,
-                                "now": server_ref.now,
+                    self._send_json({
+                        "protocol": REPOSITORY_PROTOCOL, "namespace": server_ref.namespace,
+                        "repository_key": "2" * 64, "target": "added-repo",
+                        "result": {
+                            "identity": {
+                                "namespace": server_ref.namespace, "provider": "github",
+                                "endpoint": "https://api.github.com", "account": "reviewer-a",
+                                "repo": "owner/added",
                             },
-                        }
-                    )
+                            "inventory": {
+                                "outcome": "complete", "observed_at": server_ref.now,
+                                "pages": 1, "error": "", "last_complete_at": server_ref.now,
+                            },
+                            "pulls": [{
+                                "number": 9, "member": True, "observed_at": server_ref.now,
+                                "error": "",
+                                "facts": {
+                                    "provider": "github", "pr_state": "open", "merged": False,
+                                    "head_sha": "d" * 40, "base_ref": "main", "base_sha": "e" * 40,
+                                    "mergeable": True, "checks_state": "success",
+                                    "title": "Added repo PR", "draft": False, "reviews": [],
+                                    "reviews_complete": True, "updated_at": "2026-12-11T08:00:00Z",
+                                },
+                            }],
+                            "more": False, "cursor": 1, "now": server_ref.now,
+                        },
+                    })
                     return
                 if self.path == "/v1/repositories/sample-repo/worklists":
                     self._send_json(
@@ -774,6 +766,14 @@ def test_identity_mismatch_closed_unmerged_staleness_and_malformed_discovery() -
         with pytest.raises(MasterUnavailableError) as exc:
             client.query("sample-repo", {"number": 42})
         assert exc.value.code == "master_response_too_large"
+        # Slow-streaming server must hit end-to-end deadline instead of blocking indefinitely.
+        server.slow_stream_next = True
+        fast_client = MasterClient(MasterConfig(url=server.url, timeout_seconds=0.5))
+        started = time.monotonic()
+        with pytest.raises(MasterUnavailableError) as exc:
+            fast_client.health()
+        assert exc.value.code in ("master_timeout", "master_unreachable")
+        assert time.monotonic() - started < 2.0
     finally:
         server.close()
 
