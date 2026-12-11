@@ -349,7 +349,8 @@ class VaultService:
             self.cache.clear()
             self._credential_generations.clear()
         else:
-            for key in [k for k in tuple(self.cache) if k[0] in (kpdb, canonical_kpdb(kpdb))]:
+            targets = (kpdb, canonical_kpdb(kpdb))
+            for key in [k for k in tuple(self.cache) if k[0] in targets]:
                 self.cache.pop(key, None)
                 self._credential_generations.pop(key, None)
         if persistent:

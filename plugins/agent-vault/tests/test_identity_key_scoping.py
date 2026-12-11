@@ -248,3 +248,48 @@ def test_symlink_removal_retargeting_and_expiry_short_circuit(
     # 3. Fresh password deadline short-circuits BEFORE calling has_password()
     monkeypatch.setattr(svc.cli, "has_password", lambda k: (_ for _ in ()).throw(AssertionError("must short-circuit")))
     password_lifetime.expire_passwords(svc)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_cutover_handoff_from_legacy_symlink_canonicalizes_password_and_deadline(
+    tmp_path: Path,
+) -> None:
+    """Adopting a symlink-keyed auth state from an older daemon canonicalizes
+    password and inherited lifetime keys together so expiry still fires after
+    symlink removal."""
+    from agent_vault import cutover, password_lifetime, service
+
+    dir_a = tmp_path / "a"
+    dir_a.mkdir()
+    db_a = dir_a / "shared.kdbx"
+    db_a.write_bytes(b"a")
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(dir_a)
+    link_db = link_dir / "shared.kdbx"
+
+    svc = service.VaultService()
+    svc.password_ttl = 3600
+    now = time.time()
+    payload = {
+        "contract": cutover.AUTH_STATE_CONTRACT,
+        "version": 1,
+        "passwords": {
+            str(link_db): {
+                "password": "inherited-master",
+                "set_at": now - 10.0,
+                "expires_at": now + 30.0,
+            },
+        },
+    }
+    assert cutover.apply_auth_state(svc, payload) == 1
+    assert str(db_a) in svc._password_set_at
+    assert svc._password_handoff_deadlines.get(str(db_a)) == now + 30.0
+    assert svc.cli.has_password(str(db_a)) is True
+
+    # Remove symlink and expire the inherited deadline -> db_a must clear cleanly
+    link_dir.unlink()
+    svc._password_handoff_deadlines[str(db_a)] = now - 1.0
+    password_lifetime.expire_passwords(svc)
+    assert svc.cli.has_password(str(db_a)) is False
+    assert svc._password_set_at == {}
+    assert svc._password_handoff_deadlines == {}
