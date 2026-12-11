@@ -460,3 +460,56 @@ test("a signal run also catches up heads with unread reviews, and survives a fai
   assert.deepEqual(await gate.resolveHeads({ github, context: dispatch, core }), [HEAD]);
   assert.equal(queried, false);
 });
+
+test("a completed CI workflow_run catches up stale heads without re-running clean PRs", async () => {
+  const STALE = "c".repeat(40);
+  const { github } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
+  let restCalled = false;
+  github.rest.pulls.get = async () => { restCalled = true; throw new Error("should not call pulls.get"); };
+  const ciEvent = { ...context, eventName: "workflow_run", payload: { workflow_run: {
+    path: gate.CI_PATH, head_sha: HEAD, pull_requests: [{ number: 7 }],
+  } } };
+  github.graphql = async () => ({ repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{
+    headRefOid: STALE, authorAssociation: "OWNER",
+    reviews: { nodes: [{ submittedAt: "2026-12-11T05:00:00Z", databaseId: "6290000001" }] },
+    commits: { nodes: [{ commit: { oid: STALE, status: { context: { createdAt: "2026-12-11T04:55:00Z",
+      targetUrl: `${RUN}#reviews-through=none` } } } }] },
+  }] } } });
+  assert.deepEqual(await gate.resolveHeads({ github, context: ciEvent, core }), [STALE]);
+  assert.equal(restCalled, false);
+
+  // Unknown workflow_run paths still fail closed.
+  const bogus = { ...context, eventName: "workflow_run", payload: { workflow_run: {
+    path: ".github/workflows/other.yml", head_sha: HEAD, pull_requests: [{ number: 7 }],
+  } } };
+  await assert.rejects(gate.resolveHeads({ github, context: bogus, core }), /Unexpected triggering workflow/);
+});
+
+test("repository_dispatch catches up a webhook-signalled PR or all stale heads and rejects invalid payloads", async () => {
+  const STALE = "c".repeat(40);
+  const { github } = fakeGithub({ prs: [{ number: 7, author: "alice", head: HEAD }] });
+  github.graphql = async () => ({ repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{
+    headRefOid: STALE, authorAssociation: "OWNER",
+    reviews: { nodes: [{ submittedAt: "2026-12-11T05:00:00Z", databaseId: "6290000001" }] },
+    commits: { nodes: [{ commit: { oid: STALE, status: { context: { createdAt: "2026-12-11T04:55:00Z",
+      targetUrl: `${RUN}#reviews-through=none` } } } }] },
+  }] } } });
+
+  const targeted = { ...context, eventName: "repository_dispatch", payload: {
+    action: gate.REVIEW_DISPATCH_EVENT, client_payload: { pull_request_number: 7 },
+  } };
+  assert.deepEqual(await gate.resolveHeads({ github, context: targeted, core }), [HEAD, STALE]);
+
+  const broad = { ...context, eventName: "repository_dispatch", payload: {
+    action: gate.REVIEW_DISPATCH_EVENT, client_payload: {},
+  } };
+  assert.deepEqual(await gate.resolveHeads({ github, context: broad, core }), [STALE]);
+
+  const badAction = { ...context, eventName: "repository_dispatch", payload: { action: "other" } };
+  await assert.rejects(gate.resolveHeads({ github, context: badAction, core }), /Unexpected repository_dispatch/);
+
+  const badNumber = { ...context, eventName: "repository_dispatch", payload: {
+    action: gate.REVIEW_DISPATCH_EVENT, client_payload: { pull_request_number: "abc" },
+  } };
+  await assert.rejects(gate.resolveHeads({ github, context: badNumber, core }), /Invalid pull request number/);
+});
