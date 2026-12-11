@@ -319,10 +319,13 @@ compact head `events.jsonl` starting at the latest `session.context_cleared` or
 verified through `journal_chain`):
 
 ```text
-<agent-logger catalog "session-sync" argv[0]> chunk-events --json
-<agent-logger catalog "session-sync" argv[0]> chunk-events --apply --json
+<agent-logger catalog "session-sync" argv[0]> chunk-events --session <id> --json
+<agent-logger catalog "session-sync" argv[0]> chunk-events --session <id> --apply --json
 <agent-logger catalog "session-sync" argv[0]> chunk-events --restore <backup.zip> --session <id> --apply
 ```
+
+Omit `--session <id>` only for an explicitly authorized source-wide sweep of
+all eligible idle sessions (add `--limit <N>` to bound a sweep).
 
 - **Safe by default:** automatically skips live/locked sessions (`inuse.*`) and
   logs modified within `--min-idle-seconds` (default `1800`), refuses
