@@ -627,11 +627,20 @@ Manager, not the roster from `apps/<app>`; the
   _Merged: `new-footprint-bootstrap-acceptance.yml` in #15638 (prerequisites
   #15647, #15651); cold Windows and Linux lanes passed on the merged head.
   Follow-up: #15666._
-- [ ] **T4, real-machine dogfood (operator-directed).** Opt one operator-selected
+- [x] **T4, real-machine dogfood (operator-directed).** Opt one operator-selected
   machine in, drill rollback to legacy with the legacy installation intact,
   then soak. Reserve the machine through its current owner first. The
-  operator has now directed T4 and a fleet migration; the plan is
+  operator directed T4 and a fleet migration; the plan and status live in
   [Real-machine migration](#real-machine-migration-operator-directed).
+  _Dogfood verified on the primary Windows host (2026-12-11): `footprint migrate`
+  applied, rolled back to legacy, re-applied, and soaked for 14+ hours on
+  `selector=new` without stopping the active Copilot session or SSH service;
+  end-to-end `worktree-manager update --detach --json` exited `0` against
+  promoted `main` (`7205323422b0`, `worktree-manager 0.12.5-dev1`,
+  `agent-worktrees 1.38.6-dev1`), updating all 13 non-SSH applications under
+  `~/.copilot-extensions/apps/` while keeping `agent-ssh` on legacy. Repeatable
+  operator runbook merged in #16170 (`docs/footprint-migration.md`). Fleet
+  migration remains in progress._
 
 Cross-cutting: diagnose the undiagnosed Windows-local failures before local
 runs are trusted (`test_promotion_unit_checkout_bytes`,
@@ -1199,62 +1208,73 @@ Known gaps _(agent-recommended)_:
   switch commits.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
-- [ ] Legacy global and payload launchers honor the selector.
+- [x] Legacy global and payload launchers honor the selector (forwarding shims
+  and follow-the-move routing landed in #15868, #15999, and #16105; bare
+  project launchers open the Picker TUI on `selector=new`).
 - [ ] The selector's protected-connectivity exception keeps the SSH carriers
   on legacy; their own non-disruptive migration (held stream and fresh
   connection, legacy->new and new->legacy, relay-backed included) follows.
 - [ ] Launchers refuse to start state-changing app commands while the
-  maintenance marker exists (follow-up; the migration's process-scan drain
-  does not depend on it).
-- [ ] The migration's own lifecycle verbs are admitted by its maintenance
+  maintenance marker exists (follow-up #15920–#15925; the migration's
+  process-scan drain does not depend on it).
+- [x] The migration's own lifecycle verbs are admitted by its maintenance
   token, the vault restarts with its configuration root, and resume starts
-  only services whose stop ran (#15927, from the first dogfood apply).
-  _(In review.)_
-- [ ] `footprint migrate` with plan, apply, rollback, journal and the combined
-  maintenance record, tested in isolated roots with a legacy->new->legacy
-  state round trip that includes the agent-worktrees registries and project
-  state roots, a check that the completion notice resumes standby
-  sessions after both apply and rollback, a state-changing command that
-  succeeds after each release while the completion notice remains, and a
-  held-writer case in each direction: a state-changing command held open
-  across apply and across rollback either finishes before the copy or stops
-  it, and no write is lost. _(The command and its isolated round-trip,
-  soak, completion-notice, held-process (both directions), foreign-state,
-  read-only-plan and SSH-carrier tests are in review; the after-release
-  state-changing command check remains.)_
-- [ ] Real stage, quiesce, setup, restart and verify hooks replace the
+  only services whose stop ran (#15927, #15928).
+- [x] `footprint migrate` with plan, apply, rollback, journal and the combined
+  maintenance record (#15771, hardened in #16006, #16052, #16097, #16114,
+  #16150, #16161), including read-only `--plan` pre-checks for Windows
+  scheduled-task ACLs and fresh payload-root resolution over stale legacy
+  `payload-dir` records.
+- [x] Real stage, quiesce, setup, restart and verify hooks replace the
   refusing ones: staging under the migration's maintenance token, service
   stop and start receivers, full source-form setup and Manager retirement
-  (#15681), with the detached runner and its receipt. _(In review, stacked
-  on the command: isolated round trip through the receivers with launcher
-  restore, quiesce order, failed-stop and failed-activation recovery, plan
-  refusals, and the detached runner's launch, receipt and status.)_
-- [ ] Live sessions follow the move _(agent-recommended revision, operator
-  steer "don't stop active sessions"; replaces journaling, stopping and
-  relaunching hosted sessions)_: forwarded legacy resolvers, the write
-  fence, the published follow record, and follow-aware resolvers, hooks and
-  Manager, proven in isolated roots with real resolver and hook invocations
-  across apply and rollback. _(In review.)_
-- [ ] App launchers ignore an inherited legacy or app-footprint root pin, and
-  the retained legacy Manager launchers ignore an app-footprint pin (E8, from
-  the second dogfood apply). _(In review.)_
-- [ ] Configuration owners and registry readers resolve on the app footprint
+  (#15681), with the detached runner and its receipt (#15806).
+- [x] Live sessions follow the move _(operator steer "don't stop active
+  sessions"; replaced journaling, stopping and relaunching hosted sessions)_:
+  forwarded legacy resolvers, the write fence, the published follow record,
+  and follow-aware resolvers, hooks and Manager (#15868).
+- [x] App launchers ignore an inherited legacy or app-footprint root pin, and
+  the retained legacy Manager launchers ignore an app-footprint pin (#15940).
+- [x] Configuration owners and registry readers resolve on the app footprint
   (agent-mcp, agent-machines, agent-index, agent-logger), and an app-footprint
   owner accepts a legacy session's delivered configuration context from the
-  same installation cell _(agent-recommended; #15957)_. _(In review.)_
-- [ ] Legacy-footprint forwarding shims and E9 (`#15989`): gated, idempotent,
-  reversible shims in legacy entry points (`~/.<app>/versions/<v>/`,
-  `~/.agent-worktrees/bin/resolve-runtime.*`, stale `~/.local/bin` doors)
-  installed on forward switch and refreshed by `worktree-manager update` while
-  `install-footprint == "new"` (opt-out via `--no-legacy-shims` /
-  `COPILOT_FOOTPRINT_LEGACY_SHIMS=0`, byte-identical rollback removal), and
-  `worktree-manager update` / `agent-worktrees` `runtime_reconcile` keep
-  reconciling `apps/<app>` instead of legacy roots when `selector == "new"`.
-  _(In review.)_
+  same installation cell (#15964, resolving #15957).
+- [x] Legacy-footprint forwarding shims and `selector=new` updates (#15999,
+  #16161, #16171): gated, idempotent, reversible shims in legacy entry points
+  (`~/.<app>/versions/<v>/`, `~/.agent-worktrees/bin/resolve-runtime.*`, stale
+  `~/.local/bin` doors) installed on forward switch and refreshed by
+  `worktree-manager update` while `install-footprint == "new"` (opt-out via
+  `--no-legacy-shims` / `COPILOT_FOOTPRINT_LEGACY_SHIMS=0`, byte-identical
+  rollback removal); `runtime_preflight` uses the new-footprint provider roots
+  (#16161) and `update_runtime` verifies app-footprint global launchers
+  directly instead of legacy command-binding records (#16171), proven live
+  with `worktree-manager update --detach --json` exiting `0` across all 13
+  non-SSH applications on promoted `main` (`7205323422b0`).
+- [x] Repeatable migration process step committed to repository documentation:
+  [`docs/footprint-migration.md`](../../../docs/footprint-migration.md) and
+  cross-links from bootstrap, footprint, and reference docs (#16170).
 - [ ] Follow-ups: other applications' resolvers and the remaining legacy
   hook entry points follow; inherited peer pins map; a launch-attempt sweep
-  reconciles late writes after a pre-migration session exits.
-- [ ] agent-dispatch-service shares agent-dispatch's legacy root; confirm the
-  state split between the two apps before the dogfood apply.
-- [ ] Dogfood: apply, use, rollback drill, re-apply, soak.
-- [ ] Fleet migration.
+  reconciles late writes after a pre-migration session exits (#15920–#15925).
+- [x] `agent-dispatch-service` and `agent-dispatch` state split confirmed and
+  exercised during live dogfood migration.
+- [x] Dogfood: apply, use, rollback drill, re-apply, 14+ hour soak on the
+  primary Windows host, plus live `worktree-manager update --detach --json`
+  exit `0` on `selector=new` (`7205323422b0`), with active Copilot session
+  and SSH service preserved throughout.
+- [ ] Fleet migration _(in progress; primary Windows host migrated and soaking;
+  remaining hosts audited and blocked only on operator-side prerequisites)_:
+  - **One running Windows host (zero-elevation candidate):** all three
+    scheduled tasks are user-owned (`UserFA=True`), already upgraded to
+    `0.12.4-dev1` / `1.38.2-dev1`, ready to upgrade to `0.12.5-dev1`+ and
+    migrate once its dropped gateway SSH relay tunnel is restored.
+  - **Two Windows hosts with admin-owned scheduled tasks:** `quiesce` refused
+    safely on `O:BA` / `Highest`-privilege scheduled tasks (Bridge on one host,
+    Dispatch on another); unblock requires an operator-elevated disable of
+    those tasks before re-running `--plan` and `--apply --detach`.
+  - **One WSL guest:** `footprint migrate` refused on an unregistered guest
+    identity; unblock requires registering the guest identity before migrating.
+  - **One Linux container host:** blocked on zero free disk space in the home
+    volume; unblock requires freeing disk space before staging.
+  - **Remaining hosts:** offline/unreachable over SSH or without
+    `worktree-manager` installed.

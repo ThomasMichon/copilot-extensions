@@ -1309,6 +1309,21 @@ onto one branch.
 
 ## Journal
 
+- 2026-12-11: Phase 3 T4 local dogfood complete and soaking on the primary
+  Windows host, with the repeatable migration runbook committed in #16170
+  (`docs/footprint-migration.md`). All real-machine migration fixes merged and
+  promoted through `main` (`7205323422b0`: #15771, #15806, #15868, #15927,
+  #15928, #15940, #15964, #15983, #15986, #15999, #16006, #16052, #16097,
+  #16105, #16114, #16150, #16161, #16171). Verified live: `footprint migrate`
+  apply, rollback drill, re-apply, 14+ hour soak on `selector=new` without
+  stopping active Copilot sessions or SSH, bare project launchers opening the
+  Picker TUI, and end-to-end `worktree-manager update --detach --json` exiting
+  `0` across all 13 non-SSH applications (`agent-ssh` kept on legacy). F6
+  remains open for the rest of the fleet, where remaining hosts are blocked on
+  operator-side prerequisites (admin-owned Windows scheduled tasks, a dropped
+  SSH relay tunnel, an unregistered WSL guest identity, and full disk on one
+  container host).
+
 - 2026-12-07: The operator directed T4 on their primary machine and a fleet
   migration, allowing every operation except SSH to pause meanwhile (F6).
   Investigation found no state migration or selector-aware launcher routing
