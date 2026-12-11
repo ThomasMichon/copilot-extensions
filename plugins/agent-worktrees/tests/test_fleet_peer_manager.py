@@ -742,6 +742,30 @@ def test_local_machine_alias_resolution_and_windows_shell_quoting() -> None:
     )
     assert [(p.origin_env_id, p.ssh_alias) for p in peers] == [("host-1:wsl", "host-1-wsl")]
 
+    # Normalized Windows/WSL split entries (from load_machines_yaml) must exclude local WSL peer.
+    normalized = {
+        "host": MachineEntry(
+            key="host",
+            display_name="Host",
+            execution_platform="windows",
+            physical_host="host",
+            copilot=True,
+            ssh_ready=True,
+            ssh_environments=[SSHEnvironment(name="windows", alias="host", shell="pwsh")],
+        ),
+        "host-wsl": MachineEntry(
+            key="host-wsl",
+            display_name="Host (WSL)",
+            execution_platform="wsl",
+            physical_host="host",
+            copilot=True,
+            ssh_ready=True,
+            ssh_environments=[SSHEnvironment(name="wsl", alias="host-wsl", shell="bash")],
+        ),
+    }
+    wsl_peers = peers_from_machines(normalized, local_machine="host", local_env="wsl", project="demo")
+    assert [(p.origin_env_id, p.ssh_alias) for p in wsl_peers] == [("host:windows", "host")]
+
     pwsh_peer = PeerSpec(
         origin_env_id="win-1:windows",
         project="demo",

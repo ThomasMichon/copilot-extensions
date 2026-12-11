@@ -116,7 +116,9 @@ def peers_from_machines(
     local_env_norm = local_env.strip().lower()
     resolved_local: MachineEntry | None = None
     try:
-        resolved_local = cfg.find_machine_entry(dict(machines), local_machine)
+        resolved_local = cfg.find_machine_entry(
+            dict(machines), local_machine, execution_platform=local_env_norm or None
+        )
     except ValueError:
         resolved_local = None
     local_machine_norm = (
