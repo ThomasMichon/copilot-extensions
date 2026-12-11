@@ -49,6 +49,10 @@ def migrate_standing_charters(conn: sqlite3.Connection) -> None:
         " WHERE kind='standing-charter'"
     )
     conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_standing_recovery_id ON tasks(id)"
+        " WHERE kind='standing-charter' AND json_extract(standing_charter, '$.recovery') IS NOT NULL"
+    )
+    conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_standing_revision"
         " ON task_events(task_id, json_extract(standing_change, '$.revision'))"
         " WHERE standing_change IS NOT NULL"

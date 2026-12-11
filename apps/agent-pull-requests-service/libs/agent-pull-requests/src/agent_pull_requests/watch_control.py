@@ -75,6 +75,7 @@ class WatchControlOwner:
         notify: Notify = default_notify, poll_interval: float = 30.0,
         instance_id: str | None = None,
         native_fetch: NativeFetch | None = None,
+        master_config: str | None = None,
     ) -> None:
         self.invocation = invocation
         self.instance = invocation.instance(instance_id=instance_id)
@@ -82,6 +83,7 @@ class WatchControlOwner:
         self._control_lock = threading.Lock()
         self._request_context = threading.local()
         self._terminal = threading.Event()
+        self._master_config = master_config
         self.writer = WatchWriter(
             root=invocation.installation.state_root, authorize=self._authorize,
             fetch=fetch, notify=notify, poll_interval=poll_interval,
@@ -137,6 +139,7 @@ class WatchControlOwner:
             **self.writer.compute("health", {}), "instance": self.instance.evidence(),
             "writerHeld": self.writer.writer_held, "readReady": self.writer.read_ready,
             "effectsEnabled": self.writer.daemon.effects_enabled,
+            **({"masterConfig": self._master_config} if self._master_config is not None else {}),
         }
 
     def compute(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:

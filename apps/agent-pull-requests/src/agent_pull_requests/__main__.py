@@ -145,8 +145,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if args.worktrees_command is not None:
         return _cmd_native(args)
     try:
-        status = _github_status(args.repo, args.number)
-    except RuntimeError as exc:
+        from .master_cli import installation_state_root, status_from_args
+        status = status_from_args(args, state_root=installation_state_root(_WATCH_INVOCATION))
+        if status is None:
+            status = _github_status(args.repo, args.number)
+    except (RuntimeError, ValueError, OSError) as exc:
         if args.json:
             print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
         else:
@@ -373,13 +376,30 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 def _cmd_wait(args: argparse.Namespace) -> int:
     if args.worktrees_command is not None:
         return _cmd_native(args)
+    from .master_cli import installation_state_root, resolve_client_for_args, status_from_args
+
     deadline = time.monotonic() + args.timeout
     status: dict[str, Any] | None = None
     timed_out = False
+    try:
+        master_client = resolve_client_for_args(
+            args, state_root=installation_state_root(_WATCH_INVOCATION),
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
+        else:
+            print(f"agent-pull-requests: {exc}", file=sys.stderr)
+        return 1
     while True:
         try:
-            status = _github_status(args.repo, args.number)
-        except RuntimeError as exc:
+            status = (
+                status_from_args(args, client=master_client)
+                if master_client is not None else None
+            )
+            if status is None:
+                status = _github_status(args.repo, args.number)
+        except (RuntimeError, ValueError, OSError) as exc:
             if args.json:
                 print(json.dumps({"error": str(exc), "repo": args.repo, "number": args.number}))
             else:
@@ -568,15 +588,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     it.
     """
     if _WATCH_INVOCATION is not None:
-        from .watch_entry import ensure, serve_passive
+        from .master_cli import serve_governed
 
-        if getattr(args, "passive_instance", None):
-            return serve_passive(
-                _WATCH_INVOCATION, args, fetch=_watch_github_snapshot,
-                native_fetch=_watch_native_snapshot,
-            )
-        ensure(_WATCH_INVOCATION, poll_interval=args.poll_interval)
-        return 0
+        return serve_governed(
+            _WATCH_INVOCATION, args,
+            fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
+        )
     if getattr(args, "passive_instance", None) or getattr(args, "port", 0):
         raise PermissionError("watch passive entry requires an explicit installation context")
     from .watch_daemon import state_dir
@@ -594,17 +611,19 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     from single_instance_lease import AlreadyRunningError, SingleInstance
     from work_coalescing_singleton import CoalescingServer
 
+    from .master_cli import wrap_daemon_fetch
     from .watch_daemon import WatchDaemon, rendezvous_fields, state_dir, write_lock_data
     from .watch_retirement import WatchRetirement
     from .watch_transition_active import preflight_watch_state, serve_active_isolated
     from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
+    fetch = wrap_daemon_fetch(_watch_github_snapshot, state_root=root)
     bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     if mode == "active":
         return serve_active_isolated(
-            root, fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
+            root, fetch=fetch, native_fetch=_watch_native_snapshot,
             poll_interval=args.poll_interval, drain_timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S,
         )
     lease = SingleInstance(root, service="agent-pull-requests-watch")
@@ -617,7 +636,7 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     with WatchRetirement(timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S) as retirement:
         retirement.release = lease.release
         daemon = WatchDaemon(
-            fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
+            fetch=fetch, native_fetch=_watch_native_snapshot,
             poll_interval=args.poll_interval,
         )
         retirement.close_owner = daemon.close
@@ -770,10 +789,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    from . import attention_cli, attribution_cli, report_cli, workspace_cli
+    from . import attention_cli, attribution_cli, master_cli, report_cli, workspace_cli
     cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
     cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
     attention_cli.add_parser(subparsers)
+    master_cli.add_parser(subparsers)
     attribution_cli.add_parser(subparsers, prefix_factory=lambda: _agent_worktrees_prefix() if _WATCH_INVOCATION is not None else None)
 
     status = subparsers.add_parser("status", help="read one pull request by owner/repo + number")
@@ -857,6 +877,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--worktrees-command", type=validate_selector,
             help="absolute attributable Worktrees command for native configured PR operations",
         )
+    for command in (status, wait):
+        command.add_argument("--master-config", default=None, help="master federation JSON path")
 
     from .native_author import add_parsers as add_author_parsers
     add_author_parsers(subparsers, repo_type=_validate_repo_slug, handler=_cmd_native)
@@ -908,9 +930,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve = subparsers.add_parser(
         "serve", help="run the resident PR-watch daemon in the foreground"
     )
-    serve.add_argument(
-        "--poll-interval", type=float, default=30.0, help="seconds between polls per watched PR"
-    )
+    serve.add_argument("--poll-interval", type=float, default=30.0, help="seconds between polls per watched PR")
     serve.add_argument("--passive-instance", help=argparse.SUPPRESS)
     serve.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     serve.set_defaults(handler=_cmd_serve)
@@ -952,6 +972,11 @@ def main(
     if args.command == "report":
         from .report_cli import run
         return cast(Callable[..., int], run)(args, report_host)
+    if args.command == "master":
+        from .master_cli import installation_state_root, run_master_command
+        from .watch_invocation import WatchInvocation
+        inv = WatchInvocation.capture(require_selected=False)
+        return run_master_command(args, state_root=installation_state_root(inv))
     from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
     _WATCH_INVOCATION = WatchInvocation.capture(

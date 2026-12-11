@@ -237,7 +237,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     segment_cache = status_segment_cache_type(cache_ttl)
     presentation_progress = PresentationProgress(interval) if mux == "psmux" else None
     wake_event = threading.Event()
-    roster_cadence = RosterPublishCadence()
+    roster_cadence = RosterPublishCadence(background_interval=max(300.0, 10.0 * interval), full_backstop_interval=max(1800.0, 60.0 * interval))
     installation_context = registry_paths.installation_context()
     repositories_runtime = repository_map.RepositoryMapRuntime(status_monitor_runtime._aw_runtime_home())
     worktrees_runtime = WorktreesRuntime.for_monitor(wake_event, handover.read_admitted, installation_context, interval=interval)
@@ -896,7 +896,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         content_recheck=lambda: core._status_monitor_recheck(governance, "pre-mutation:render-status"),
                         publication_lock=state_lock,
                         publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
-                        allow_incremental=roster_cadence.incremental_allowed(core.cfg.project_name()),
+                        allow_incremental=roster_cadence.incremental_allowed(core.cfg.project_name()), sweep_mode=roster_cadence.sweep_mode(core.cfg.project_name()),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
                     ), was_incremental=worktrees_runtime.last_publish_was_incremental),
                     roster_failure=worktrees_runtime.producer_failed,

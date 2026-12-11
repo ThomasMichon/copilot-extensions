@@ -29,6 +29,54 @@ full verb catalog, see [cli-reference.md](cli-reference.md).
 The [worktree flow diagram](../../../docs/agent-lifecycle/worktree.md#what-moves-and-who-moves-it)
 shows the decisions rather than treating display labels as sequential writes.
 
+## Agent-bound vs. owned/driven worktrees
+
+Two independent axes describe how a worktree participates in work: **session
+binding** (whether the worktree has its own head Copilot session) and
+**upstream ownership** (whether another worktree or session created or drives
+it). Keep them separate during inventory, tracing, finalization, and cleanup:
+
+| | **Root** (no upstream `owner_ref`) | **Owned child** (has `owner_ref` or active `controllers`) |
+|---|---|---|
+| **Agent-bound** (`reciprocal_relation.binding.state` is `bound-here` or `handed-off`) | Owns an objective directly through its own head session (for example, a user-launched worktree). | Hybrid agent-bound child: runs its own head session *and* answers to an upstream owner (for example, a dispatched worker session). |
+| **Owned / driven (headless)** (`reciprocal_relation.binding.state` is `unbound` or `terminal`) | Standalone checkout with no bound agent (for example, a manually allocated workspace). | Companion or child checkout driven indirectly by another worktree or session (for example, a paired knowledge checkout or a cross-repo child checkout). |
+
+- **Identifying agent-bound worktrees:** inspect `reciprocal_relation.binding.state`
+  in `list --json` (`bound-here` or `handed-off` means the worktree has a head
+  session; `unbound` or `terminal` means it does not).
+- **Tracing upstream and outbound claims:** run
+  `claims show --worktree-id <id> --json` to read `owner_ref` (recorded creator)
+  and `outbound` (resources this worktree holds as `active` or `at-rest`
+  claims). Because `claims show` omits controller records and a
+  controller-owned child can have an empty `owner_ref`, also inspect active
+  `controllers` and `controller_findings` in `list --json`, following
+  `controller_ref` or tracing `controller_session_id` (and leaving unresolved
+  responsibility unknown rather than assuming a root). Use
+  `claimant-liveness "<owner_ref>" --json` to check whether the upstream owner
+  is still alive, and `claims transitive --worktree-id <id> --json` to walk
+  nested child worktrees. Close out owned children and paired companions
+  bottom-up before finalizing an agent-bound parent.
+
+### Tracking `status: finalized` vs. closure label `FINAL`
+
+Keep tracking state, durable display state, and fresh removal proof separate:
+
+- **`status: finalized`** records only that `finalize` completed at least once.
+- **`closure.display.label == "FINAL"`** is a durable lifecycle display
+  projection that can survive fetch-free cached polling and settled `at-rest`
+  session claims; it shows completed closeout, not permission to delete storage.
+- **Fresh `closure.closure.final: true`** requires confirmed default-branch
+  containment, zero effective held claims, zero open follow-ups, and a
+  cleanable disposition. Removal always relies on the owning cleanup
+  operation's fresh revalidation checks, never a cached display label.
+
+A worktree whose tracking record says `status: finalized` still renders as
+`MERGED` (not `FINAL`) when lingering self-session claims, unreleased outbound
+claims, or open follow-ups remain. Inventory and closeout workflows must check
+the closure descriptor (`closure.closure.final`, `closure.label`,
+`closure.display.label`, and `cleanup_bucket`) rather than trusting
+`status: finalized` alone.
+
 **Committed ≠ merged ≠ deployed.** A commit lives only on the worktree branch;
 **merged** (via the default-branch landing) makes the change shared and *primes*
 deployment; **deployed** means a running system reflects it (a separate install

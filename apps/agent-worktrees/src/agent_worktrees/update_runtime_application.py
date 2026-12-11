@@ -4,22 +4,124 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import importlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import no_window_kwargs
 
 from .installation_probe import strict_json_object
 
+try:  # tomllib is stdlib on 3.11+; tomli backports it for 3.10.
+    _tomllib = importlib.import_module("tomllib")
+except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
+    _tomllib = importlib.import_module("tomli")
+
 if TYPE_CHECKING:
     from .update_runtime_plan import RuntimeUpdateStep
+
+_PROVIDER_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+_PROVIDER_ROOT_RE = re.compile(
+    rf"({_PROVIDER_NAME})(?:\[({_PROVIDER_NAME}(?:,{_PROVIDER_NAME})*)\])?"
+)
+
+
+def _normalize_provider_name(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", value).lower()
+
+
+def _normalize_provider_roots(roots: object, *, core: str | None = None) -> list[str]:
+    if not isinstance(roots, list) or len(roots) > (256 if core is not None else 32):
+        raise ValueError("Prepared application has invalid provider_roots")
+    selected: dict[str, str] = {}
+    for value in roots:
+        if not isinstance(value, str) or len(value) > 1024:
+            raise ValueError("Prepared application has invalid provider_roots")
+        if core is not None:
+            value = re.sub(r"\s+", "", value)
+        match = _PROVIDER_ROOT_RE.match(value) if core is not None else _PROVIDER_ROOT_RE.fullmatch(value)
+        if not match or (
+            core is not None and value[match.end():] and value[match.end()] not in "<>=!~(;@"
+        ):
+            raise ValueError("Prepared application has invalid provider_roots")
+        name = _normalize_provider_name(match[1])
+        if core is not None and name == _normalize_provider_name(core):
+            continue
+        if name in selected:
+            raise ValueError("Prepared application has duplicate provider_roots")
+        extras = [_normalize_provider_name(extra) for extra in (match[2] or "").split(",") if extra]
+        if len(set(extras)) != len(extras):
+            raise ValueError("Prepared application has duplicate provider_roots extras")
+        selected[name] = name + ("[" + ",".join(sorted(extras)) + "]" if extras else "")
+    return sorted(selected.values())
+
+
+def _provider_roots_from_profile(profile: Mapping[str, Any], *, core: str) -> list[str]:
+    declared = profile.get("roots")
+    if not isinstance(declared, list) or len(declared) > 256:
+        raise ValueError("Prepared application profile has invalid roots")
+    roots: list[str] = []
+    for value in declared:
+        parsed = _normalize_provider_roots([value], core=core)
+        if isinstance(value, str) and ";" not in value:
+            roots.extend(parsed)
+    wheels = profile.get("wheels")
+    if not isinstance(wheels, list):
+        raise ValueError("Prepared application profile has invalid wheels")
+    installed: dict[str, object] = {}
+    for row in wheels:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            raise ValueError("Prepared application profile has invalid wheel entry")
+        installed[_normalize_provider_name(row["name"])] = row.get("selected_extras", [])
+    selected: dict[str, set[str]] = {}
+    for root in roots:
+        match = _PROVIDER_ROOT_RE.fullmatch(root)
+        assert match is not None
+        if match[1] not in installed:
+            continue
+        extras = installed[match[1]]
+        if not isinstance(extras, list) or not all(isinstance(extra, str) for extra in extras):
+            raise ValueError("Prepared application profile has invalid selected_extras")
+        requested = set((match[2] or "").split(",")) - {""}
+        if not requested <= {_normalize_provider_name(extra) for extra in extras}:
+            continue
+        selected.setdefault(match[1], set()).update(requested)
+    return [
+        name + ("[" + ",".join(sorted(extras)) + "]" if extras else "")
+        for name, extras in sorted(selected.items())
+    ]
+
+
+def _core_package_name(payload: Path, component: str) -> str:
+    manifest = payload / "pyproject.toml"
+    if manifest.is_file() and not manifest.is_symlink():
+        parsed = _tomllib.loads(manifest.read_text(encoding="utf-8"))
+        project = parsed.get("project") if isinstance(parsed, dict) else None
+        raw = project.get("name") if isinstance(project, dict) else None
+        if isinstance(raw, str) and raw:
+            return _normalize_provider_name(raw)
+    return _normalize_provider_name(component)
+
+
+def _selection_mismatch_detail(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    differing = sorted(key for key in (set(expected) & set(actual)) if expected[key] != actual[key])
+    if missing:
+        parts.append("missing=" + ",".join(missing))
+    if extra:
+        parts.append("extra=" + ",".join(extra))
+    if differing:
+        parts.append("differing=" + ",".join(differing))
+    return "; ".join(parts)
 
 
 def plan_step(step: RuntimeUpdateStep, *, force: bool) -> RuntimeUpdateStep:
@@ -29,11 +131,15 @@ def plan_step(step: RuntimeUpdateStep, *, force: bool) -> RuntimeUpdateStep:
     try:
         assert step.source is not None and step.source.application is not None
         assert step.runtime_root is not None
+        timeout_fn = cast(
+            Callable[[str, Mapping[str, str], Path], int],
+            getattr(runtime, "_installer_timeout"),
+        )
         return dataclasses.replace(
             step,
             argv=step.source.application.argv(step.runtime_root, repair=force),
             deadline_s=max(
-                600, runtime._installer_timeout(step.name, step.environment, step.artifact)
+                600, timeout_fn(step.name, step.environment, step.artifact)
             ),
         )
     except (OSError, ValueError) as error:
@@ -42,7 +148,7 @@ def plan_step(step: RuntimeUpdateStep, *, force: bool) -> RuntimeUpdateStep:
         )
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path) -> dict[str, Any]:
     info = path.lstat()
     if (
         path.is_symlink()
@@ -204,7 +310,7 @@ class PreparedApplication:
                 or len(set(values)) != len(values)
             ):
                 raise ValueError("Prepared application has invalid construction names")
-        selection = {
+        selection: dict[str, Any] = {
             key: construction[key]
             for key in (
                 "identity",
@@ -215,6 +321,30 @@ class PreparedApplication:
             )
         }
         selection["source_descriptor"] = record.get("source_descriptor")
+        if "provider_roots" in construction:
+            normalized = _normalize_provider_roots(construction["provider_roots"])
+            if normalized != construction["provider_roots"]:
+                raise ValueError("Prepared application has non-canonical provider_roots")
+            selection["provider_roots"] = normalized
+        elif "wheel_inputs" in construction:
+            wheel_inputs = construction["wheel_inputs"]
+            binding = wheel_inputs.get("binding") if isinstance(wheel_inputs, dict) else None
+            if not isinstance(binding, dict):
+                raise ValueError("Prepared application wheel_inputs is missing profile binding")
+            selection["provider_roots"] = _provider_roots_from_profile(
+                binding, core=_core_package_name(payload, self.component),
+            )
+        else:
+            profile_member = project.get("profile")
+            if isinstance(profile_member, str):
+                try:
+                    profile_path = _member(snapshot, profile_member)
+                except FileNotFoundError:
+                    profile_path = None
+                if profile_path is not None and profile_path.is_file():
+                    selection["provider_roots"] = _provider_roots_from_profile(
+                        _read(profile_path), core=_core_package_name(payload, self.component),
+                    )
         object.__setattr__(self, "snapshot", snapshot)
         object.__setattr__(self, "payload", payload)
         object.__setattr__(self, "identity", json.dumps(construction["identity"], sort_keys=True))
@@ -224,7 +354,7 @@ class PreparedApplication:
 
     @property
     def version(self) -> str:
-        return json.loads(self.selection)["runtime_version"]
+        return str(json.loads(self.selection)["runtime_version"])
 
     def validate(self, owner: Path, root: Path, environment: Mapping[str, str]) -> None:
         from .update_runtime_target import application_profile
@@ -282,18 +412,23 @@ class PreparedApplication:
         if result.returncode:
             detail = result.stderr.strip() or result.returncode
             raise ValueError(f"Prepared application validation failed: {detail}")
+        if len(result.stdout.encode("utf-8")) > 4 << 20:
+            raise ValueError("Prepared application validator returned a different selection (over-budget)")
+        actual = json.loads(result.stdout, object_pairs_hook=strict_json_object)
+        if not isinstance(actual, dict):
+            raise ValueError("Prepared application validator returned a different selection (non-object)")
+        expected = json.loads(self.selection)
         if (
-            len(result.stdout.encode("utf-8")) > 4 << 20
-            or json.dumps(
-                json.loads(
-                    result.stdout,
-                    object_pairs_hook=strict_json_object,
-                ),
-                sort_keys=True,
-            )
-            != self.selection
+            "provider_roots" in expected
+            and "provider_roots" not in actual
+            and expected["provider_roots"] == []
+            and not (self.payload / "scripts" / "installer_provider_roots.py").is_file()
         ):
-            raise ValueError("Prepared application validator returned a different selection")
+            expected = {k: v for k, v in expected.items() if k != "provider_roots"}
+        if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            mismatch = _selection_mismatch_detail(expected, actual)
+            suffix = f" ({mismatch})" if mismatch else ""
+            raise ValueError(f"Prepared application validator returned a different selection{suffix}")
 
     def argv(self, root: Path, *, repair: bool) -> tuple[str, ...]:
         uv = shutil.which("uv")

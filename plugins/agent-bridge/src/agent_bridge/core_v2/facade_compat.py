@@ -17,6 +17,7 @@ from .facade_native_compat import _FacadeNativeCompatMixin
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
+    from .session_view import CoreV2SessionRecord
 
 log = logging.getLogger("agent-bridge.core-v2.compat")
 
@@ -170,6 +171,59 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     tool_calls_json=tc_json,
                     completed_at=time.time(),
                 )
+
+    def _sync_transport_permission_posture(self, sid: str) -> None:
+        """Keep a cached local transport's launch-only permission posture synced with current state."""
+        facade = cast("CoreV2SessionFacade", self)
+        transport = facade._transports.get(sid)
+        set_manual = getattr(transport, "set_manual_permissions", None)
+        if callable(set_manual):
+            rec = facade._registry.get(sid)
+            manual = bool(
+                sid in facade._permission_callbacks
+                or (rec is not None and rec.metadata.get("requires_manual_permission"))
+            )
+            set_manual(manual)
+
+    async def _register_prepared_session(
+        self,
+        sid: str,
+        meta: dict[str, Any],
+        effective_cwd: str,
+    ) -> CoreV2SessionRecord:
+        """Prepare a transport before locking, then recheck registration under ``_register_lock``."""
+        from agent_bridge.session_host import far_side_v2
+
+        facade = cast("CoreV2SessionFacade", self)
+        existing = facade._registry.get(sid)
+        if existing is not None:
+            return existing
+        if facade._registry.is_ended(sid):
+            raise ValueError(f"Session {sid!r} has already ended")
+        if facade._legacy.get_session(sid) is not None:
+            raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
+        transport = facade._transport_factory(sid, meta)
+        prepare_fn = getattr(transport, "prepare_launch", None)
+        if callable(prepare_fn):
+            await prepare_fn()
+        async with facade._register_lock:
+            again = facade._registry.get(sid)
+            if again is not None:
+                return again
+            if facade._registry.is_ended(sid):
+                raise ValueError(f"Session {sid!r} has already ended")
+            if facade._legacy.get_session(sid) is not None:
+                raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
+            facade._transports[sid] = transport
+            return facade._registry.upsert(
+                session_id=sid,
+                venue_id=transport.venue_id,
+                secret_hex=far_side_v2.new_launch_secret(),
+                cwd=effective_cwd,
+                state=SessionState.DISCONNECTED,
+                metadata=meta,
+                background_recovery_enabled=True,
+            )
 
     def _subscriber_state_for(self, session_id: str) -> SessionSubscriberState:
         facade = cast("CoreV2SessionFacade", self)

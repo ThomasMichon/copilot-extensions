@@ -65,6 +65,8 @@ class Registration:
     enabled: bool
     running: bool | None = None
     hold_active: bool = False
+    modifiable: bool | None = None
+    unmodifiable_reason: str | None = None
 
     @property
     def key(self) -> str:
@@ -93,11 +95,73 @@ def run_systemctl(arguments: Sequence[str]) -> tuple[int, str]:
 
 _UTF8 = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
 _LIST_TASKS = _UTF8 + r"""$ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$svc = $null
+try {
+    $svc = New-Object -ComObject Schedule.Service
+    $svc.Connect()
+} catch {
+    $svc = $null
+}
 $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' } | ForEach-Object {
+    $task = $_
+    $high = ([string]$task.Principal.RunLevel) -eq 'Highest'
+    $modifiable = $null
+    $reason = $null
+    if ($high -and -not $isAdmin) {
+        $modifiable = $false
+        $reason = 'requires-elevation'
+    } elseif ($null -ne $svc) {
+        $folderPath = if ($task.TaskPath -eq '\') { '\' } else { $task.TaskPath.TrimEnd('\') }
+        try {
+            $sddl = [string]$svc.GetFolder($folderPath).GetTask($task.TaskName).GetSecurityDescriptor(0xF)
+            $sd = [Security.AccessControl.CommonSecurityDescriptor]::new($false, $false, $sddl)
+            $remaining = [int64]0x2
+            $deniedWrite = $false
+            if ($null -eq $sd.DiscretionaryAcl) {
+                $remaining = [int64]0
+            } else {
+                foreach ($ace in $sd.DiscretionaryAcl) {
+                    if ($ace -isnot [Security.AccessControl.CommonAce]) { continue }
+                    if (([int]$ace.AceFlags -band 0x8) -ne 0) { continue }
+                    $mask = ([int64]$ace.AccessMask) -band [int64]0xFFFFFFFF
+                    if (($mask -band 0x10000000) -ne 0) { $mask = $mask -bor 0x001F01FF }
+                    if (($mask -band 0x40000000) -ne 0) { $mask = $mask -bor 0x00120116 }
+                    if (($mask -band $remaining) -eq 0) { continue }
+                    $sid = $ace.SecurityIdentifier
+                    if ($ace.AceType -eq [Security.AccessControl.AceType]::AccessDenied) {
+                        if ($sid -eq $identity.User -or $principal.IsInRole($sid) -or ($identity.Groups -contains $sid)) {
+                            $deniedWrite = $true
+                            break
+                        }
+                    } elseif ($ace.AceType -eq [Security.AccessControl.AceType]::AccessAllowed) {
+                        if ($sid -eq $identity.User -or $principal.IsInRole($sid)) {
+                            $remaining = $remaining -band (-bnot $mask)
+                            if ($remaining -eq 0) { break }
+                        }
+                    }
+                }
+            }
+            $modifiable = (-not $deniedWrite) -and ($remaining -eq 0)
+            if (-not $modifiable) {
+                $reason = if ($isAdmin) { 'access-denied' } else { 'requires-elevation' }
+            }
+        } catch {
+            $msg = [string]$_.Exception.Message
+            if ($msg -match '(?i)denied|0x80070005|unauthorized') {
+                $modifiable = $false
+                $reason = if ($isAdmin) { 'access-denied' } else { 'requires-elevation' }
+            }
+        }
+    }
     [pscustomobject]@{
-        path = [string]$_.TaskPath; name = [string]$_.TaskName; state = [string]$_.State
-        enabled = [bool]$_.Settings.Enabled
-        actions = @($_.Actions | ForEach-Object {
+        path = [string]$task.TaskPath; name = [string]$task.TaskName; state = [string]$task.State
+        enabled = [bool]$task.Settings.Enabled
+        modifiable = $modifiable
+        unmodifiableReason = $reason
+        actions = @($task.Actions | ForEach-Object {
             [pscustomobject]@{
                 execute = [string]$_.Execute; arguments = [string]$_.Arguments
                 directory = [string]$_.WorkingDirectory
@@ -160,6 +224,15 @@ class WindowsBackend:
                     bool(task["enabled"]) if "enabled" in task else task.get("state") != "Disabled"
                 ),
                 running=task.get("state") == "Running",
+                modifiable=(
+                    task["modifiable"] if isinstance(task.get("modifiable"), bool) else None
+                ),
+                unmodifiable_reason=(
+                    task["unmodifiableReason"]
+                    if isinstance(task.get("unmodifiableReason"), str)
+                    and task["unmodifiableReason"]
+                    else None
+                ),
             )
             for task in tasks if isinstance(task, dict)
         ]

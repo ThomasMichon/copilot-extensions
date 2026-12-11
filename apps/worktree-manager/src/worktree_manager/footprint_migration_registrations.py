@@ -168,11 +168,24 @@ def _already_restored(registration: Registration, restore: Mapping[str, Any]) ->
 
 
 def _record(registration: Registration, match: Match) -> dict[str, Any]:
-    return {
+    item: dict[str, Any] = {
         "kind": registration.kind, "name": registration.name, "side": match.side,
         "apps": list(match.apps), "enabled": registration.enabled,
         "running": registration.running, "command": registration.command,
     }
+    if registration.modifiable is not None:
+        item["modifiable"] = registration.modifiable
+    if registration.unmodifiable_reason is not None:
+        item["unmodifiableReason"] = registration.unmodifiable_reason
+    return item
+
+
+def _manual_command(registration: Registration, *, action: str) -> str:
+    if registration.kind == backends.TASK:
+        safe_name = registration.name.replace('"', '""')
+        flag = "/DISABLE" if action == "disable" else "/ENABLE"
+        return f'schtasks /Change /TN "{safe_name}" {flag}'
+    return f"{action} {registration.kind} {registration.name}"
 
 
 class Registrations:
@@ -188,6 +201,89 @@ class Registrations:
             (registration, match) for registration in self.backend.scan()
             if (match := self.matcher.match(registration.command)) is not None
         ]
+
+    @staticmethod
+    def _unmodifiable(
+        matched: list[tuple[Registration, Match]],
+        held: Mapping[str, Mapping[str, Any]],
+        incoming: str,
+    ) -> list[dict[str, Any]]:
+        blocked: list[dict[str, Any]] = []
+        for registration, match in matched:
+            if registration.modifiable is not False:
+                continue
+            if _needs_hold(registration):
+                action = "disable"
+            elif (
+                registration.key in held
+                and held[registration.key].get("restoreOn") == incoming
+                and held[registration.key].get("command") == registration.command
+                and not _already_restored(
+                    registration, held[registration.key].get("restore") or {},
+                )
+            ):
+                action = "enable"
+            else:
+                continue
+            item: dict[str, Any] = {
+                "kind": registration.kind,
+                "name": registration.name,
+                "side": match.side,
+                "apps": list(match.apps),
+                "action": action,
+                "reason": registration.unmodifiable_reason or "access-denied",
+            }
+            if action == "disable":
+                item["command"] = _manual_command(registration, action="disable")
+            blocked.append(item)
+        blocked.sort(key=lambda item: (item["action"], item["name"]))
+        return blocked
+
+    def assess(self, incoming: str) -> tuple[str | None, list[dict[str, Any]]]:
+        """Read-only preflight: single scan returning ``(scan_error, unmodifiable)``."""
+        try:
+            matched = self._matched()
+            held = read_ledger(self.home)
+        except (OSError, ValueError, RegistrationError) as error:
+            return _failure(error), []
+        return None, self._unmodifiable(matched, held, incoming)
+
+    def preflight_refusals(self, incoming: str) -> list[dict[str, Any]]:
+        """Read-only preflight refusal records for scan failures or unmodifiable tasks."""
+        scan_error, blocked = self.assess(incoming)
+        if scan_error is not None:
+            return [{
+                "step": "quiesce", "reason": "registration-scan-failed", "detail": scan_error,
+            }]
+        refusals: list[dict[str, Any]] = []
+        disable_items = [item for item in blocked if item["action"] == "disable"]
+        enable_items = [item for item in blocked if item["action"] == "enable"]
+        if disable_items:
+            cmds = [item["command"] for item in disable_items]
+            refusals.append({
+                "step": "quiesce",
+                "reason": "registration-access-denied",
+                "registrations": [item["name"] for item in disable_items],
+                "commands": cmds,
+                "detail": (
+                    "enabled OS autostart registration(s) cannot be disabled by the current "
+                    "session token; disable them from an elevated prompt before retrying: "
+                    + "; ".join(cmds)
+                ),
+            })
+        if enable_items:
+            names = [item["name"] for item in enable_items]
+            refusals.append({
+                "step": "switch",
+                "reason": "registration-access-denied",
+                "registrations": names,
+                "detail": (
+                    "held OS autostart registration(s) cannot be re-enabled by the current "
+                    "session token during switch; retry this migration from an elevated prompt "
+                    "so restoration runs at switch time: " + ", ".join(names)
+                ),
+            })
+        return refusals
 
     def describe(self) -> dict[str, Any]:
         """Read-only: the matching registrations and the held ones, or why they are unknown."""

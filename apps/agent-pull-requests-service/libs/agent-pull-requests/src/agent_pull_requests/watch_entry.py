@@ -198,8 +198,10 @@ def ensure(
     """Ensure an owner is ready; report whether guarded discovery found one."""
     invocation.require_current()
     installation = invocation.fresh_installation()
+    from .master_cli import effective_master_config_path
     from .watch_transition_fresh import bootstrap_fresh_isolated_root, has_pending_fresh_bootstrap
 
+    effective_master = effective_master_config_path(state_root=installation.state_root)
     if not has_pending_fresh_bootstrap(installation.state_root, installation=installation):
         preflight_watch_state(installation.state_root, installation=installation)
     with installation.transaction(timeout=timeout, environment={}) as guard:
@@ -211,6 +213,12 @@ def ensure(
         preflight_watch_state(installation.state_root, installation=installation, guard=guard)
         owner = incumbent(invocation, guard, timeout=timeout)
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
+            incumbent_master = owner.health(timeout=timeout).get("masterConfig")
+            if incumbent_master != effective_master:
+                raise PermissionError(
+                    "running watch owner uses a different master configuration; "
+                    "run 'agent-pull-requests restart' or stop it first"
+                )
             return True
         manifest = _regular_bytes(installation.plugin_root / "deploy-manifest.json")
         if manifest is None:
@@ -247,6 +255,7 @@ def stop(invocation: WatchInvocation, *, timeout: float = 120.0) -> bool:
 def serve_passive(
     invocation: WatchInvocation, args: argparse.Namespace, *, fetch: Fetch,
     native_fetch: NativeFetch | None = None,
+    master_config: str | None = None,
 ) -> int:
     if not args.passive_instance or not 0 < args.port <= 65535:
         raise PermissionError("watch passive entry requires its reserved instance and port")
@@ -254,6 +263,7 @@ def serve_passive(
         invocation, fetch=fetch, poll_interval=args.poll_interval,
         instance_id=args.passive_instance,
         native_fetch=native_fetch,
+        master_config=master_config,
     )
     writer = owner.writer
     with WatchRetirement(close_owner=lambda: writer.close(timeout=5.0)) as retirement:
