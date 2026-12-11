@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json as _json
+import os as _os
 import time
+import uuid as _uuid
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -13,16 +15,33 @@ if TYPE_CHECKING:
     from .session_manager import SessionManager
 
 
+def _is_descendant_of_any(path_key: str | None, target_keys: frozenset[str]) -> bool:
+    """Pure string check: True if ``path_key`` lies strictly beneath any key in ``target_keys``."""
+    if not path_key or not target_keys:
+        return False
+    sep = _os.sep
+    for root in target_keys:
+        if not root:
+            continue
+        prefix = root if root.endswith(sep) else root + sep
+        if path_key.startswith(prefix):
+            return True
+    return False
+
+
 def prepare_live_session_canonical_cwds(
     db: Any,
     *,
     local_machine: str | None = None,
     foreign_machines: frozenset[str] | None = None,
+    target_keys: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
-    """Resolve canonical paths OUTSIDE DB locks for local live_sessions lacking canonical_cwd."""
+    """Resolve canonical paths OUTSIDE DB locks for local live_sessions lacking canonical_cwd
+    or lying beneath ``target_keys`` (detecting post-registration Git repo initialization)."""
     from .placement_admission import (
         canonical_placement_dir,
         is_local_machine_name,
+        lexical_path_key,
         local_machine_key,
     )
 
@@ -43,17 +62,21 @@ def prepare_live_session_canonical_cwds(
             r[1] if not isinstance(r, Mapping) else r["name"]
             for r in db.execute_read("PRAGMA table_info(live_sessions)")
         }
+        has_canon = "canonical_cwd" in cols
+        canon_col = "canonical_cwd" if has_canon else "NULL AS canonical_cwd"
         where = (
-            "venue IS NULL AND cwd IS NOT NULL AND canonical_cwd IS NULL"
-            if "canonical_cwd" in cols
-            else "venue IS NULL AND cwd IS NOT NULL"
+            "venue IS NULL AND cwd IS NOT NULL"
+            if (target_keys or not has_canon)
+            else "venue IS NULL AND cwd IS NOT NULL AND canonical_cwd IS NULL"
         )
-        rows = db.execute_read(f"SELECT session_id, cwd, machine FROM live_sessions WHERE {where}")
+        rows = db.execute_read(
+            f"SELECT session_id, cwd, {canon_col}, machine FROM live_sessions WHERE {where}"
+        )
     except Exception:
         return {}
     cache: dict[str, tuple[str, str]] = getattr(db, "_legacy_live_cwd_cache", None) or {}
     db._legacy_live_cwd_cache = cache
-    local_ids: set[str] = set()
+    local_uncached_ids: set[str] = set()
     overrides: dict[str, str] = {}
     for row in rows:
         sid = row["session_id"]
@@ -62,9 +85,21 @@ def prepare_live_session_canonical_cwds(
             continue
         if not is_local_machine_name(row["machine"], local_host, foreign_machines=foreign_hosts):
             continue
-        local_ids.add(sid)
+        stored_canon = row["canonical_cwd"]
+        if stored_canon is not None:
+            # Only refresh persisted canonical_cwd when potentially overlapping target_keys.
+            if (
+                _is_descendant_of_any(lexical_path_key(raw_cwd), target_keys)
+                or _is_descendant_of_any(lexical_path_key(stored_canon), target_keys)
+            ):
+                fresh = canonical_placement_dir(raw_cwd)
+                if fresh:
+                    overrides[sid] = fresh
+            continue
+        local_uncached_ids.add(sid)
+        needs_refresh = _is_descendant_of_any(lexical_path_key(raw_cwd), target_keys)
         cached = cache.get(sid)
-        if cached is not None and cached[0] == raw_cwd:
+        if not needs_refresh and cached is not None and cached[0] == raw_cwd:
             canon: str | None = cached[1]
         else:
             canon = canonical_placement_dir(raw_cwd)
@@ -72,14 +107,17 @@ def prepare_live_session_canonical_cwds(
                 cache[sid] = (raw_cwd, canon)
         if canon:
             overrides[sid] = canon
-    for stale_sid in set(cache) - local_ids:
+    for stale_sid in set(cache) - local_uncached_ids:
         cache.pop(stale_sid, None)
     return overrides
 
 
-def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]:
-    """Resolve canonical checkout/realpath keys OUTSIDE DB locks for uncached legacy managed sessions."""
-    from .placement_admission import _dir_keys
+def prepare_managed_session_canonical_dirs(
+    db: Any, *, target_keys: frozenset[str] = frozenset(),
+) -> dict[str, frozenset[str]]:
+    """Resolve canonical checkout/realpath keys OUTSIDE DB locks for uncached legacy managed sessions
+    and any persisted session lying beneath ``target_keys`` (detecting topology changes)."""
+    from .placement_admission import _dir_keys, lexical_path_key
 
     if db is None:
         return {}
@@ -88,9 +126,20 @@ def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]
         if hasattr(db, "_retained_recovery_held_predicate")
         else "0"
     )
+    persisted_filter = (
+        ""
+        if target_keys
+        else (
+            "AND (config_json IS NULL OR json_valid(config_json) != 1 "
+            "OR json_extract(config_json, '$.placement_dir') IS NULL)"
+        )
+    )
     try:
         rows = db.execute_read(
-            "SELECT id, target_dir FROM sessions "
+            "SELECT id, target_dir, "
+            "CASE WHEN json_valid(config_json) = 1 "
+            "THEN json_extract(config_json, '$.placement_dir') ELSE NULL END AS pdir "
+            "FROM sessions "
             "WHERE target_type = 'local' AND target_dir IS NOT NULL "
             "AND ("
             "(status != 'ended' "
@@ -103,8 +152,7 @@ def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]
             "OR EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id "
             "AND turns.runtime_custody_json IS NOT NULL)"
             ") "
-            "AND (config_json IS NULL OR json_valid(config_json) != 1 "
-            "OR json_extract(config_json, '$.placement_dir') IS NULL)",
+            f"{persisted_filter}",
         )
     except Exception:
         return {}
@@ -117,9 +165,20 @@ def prepare_managed_session_canonical_dirs(db: Any) -> dict[str, frozenset[str]]
         raw_dir = row["target_dir"]
         if not sid or not raw_dir:
             continue
+        pdir = row["pdir"]
+        if pdir is not None:
+            if (
+                _is_descendant_of_any(lexical_path_key(raw_dir), target_keys)
+                or _is_descendant_of_any(lexical_path_key(pdir), target_keys)
+            ):
+                fresh_keys = _dir_keys(raw_dir)
+                if fresh_keys:
+                    overrides[sid] = fresh_keys
+            continue
         live_ids.add(sid)
+        needs_refresh = _is_descendant_of_any(lexical_path_key(raw_dir), target_keys)
         cached = cache.get(sid)
-        if cached is not None and cached[0] == raw_dir:
+        if not needs_refresh and cached is not None and cached[0] == raw_dir:
             keys = cached[1]
         else:
             keys = _dir_keys(raw_dir)
@@ -296,7 +355,10 @@ def restore_placement_ownership_for_resume(
     local_host = _manager_local_machine(manager)
     foreign_hosts = _manager_foreign_machines(manager)
     live_overrides = prepare_live_session_canonical_cwds(
-        manager.db, local_machine=local_host, foreign_machines=foreign_hosts,
+        manager.db,
+        local_machine=local_host,
+        foreign_machines=foreign_hosts,
+        target_keys=dir_keys,
     )
     exclude = {
         sid for sid in (session.session_id, getattr(session, "acp_session_id", None))
@@ -557,5 +619,82 @@ def release_or_transfer_worktree_ownership_in_tx(
     else:
         return 0
     return int(cur.rowcount)
+
+
+def reserve_v2_local_placement(
+    facade: Any,
+    target: Any,
+    *,
+    agent_name: str | None,
+    caller_id: str | None,
+    caller_session_id: str | None,
+    placement_anchor_dir: str | None,
+    allow_additional_anchor: bool,
+) -> str:
+    """Atomically admit and reserve a local placement for a new keyed ``core_v2`` session."""
+    from dataclasses import replace as _replace
+
+    from .core_v2.actor_types import SessionState
+    from .placement_admission import (
+        PlacementAdmissionError,
+        _dir_keys,
+        check_placement_before_start,
+        start_placement_kwargs,
+    )
+
+    legacy = getattr(facade, "_legacy", None)
+    if legacy is not None:
+        check_placement_before_start(
+            legacy,
+            target,
+            placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            agent_name=agent_name,
+        )
+    target_keys = _dir_keys(placement_anchor_dir or target.cwd)
+    if not allow_additional_anchor:
+        for rec in facade._registry.list_all():
+            if rec.state is SessionState.ENDED or not str(rec.venue_id).startswith("local"):
+                continue
+            rec_keys = _dir_keys(rec.cwd)
+            if target_keys and bool(rec_keys & target_keys):
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Directory {target.cwd} already has an assigned bridge ({rec.session_id}); "
+                    "resume it or explicitly end it before creating another",
+                    worktree_id=target.worktree_id,
+                    existing_session_id=rec.session_id,
+                    existing_status=rec.state.value,
+                )
+    sid = f"v2-{_uuid.uuid4().hex[:12]}"
+    db = facade._legacy_db()
+    if db is not None and legacy is not None:
+        venue = dict(target.venue) if isinstance(target.venue, dict) else {}
+        venue["_core_v2_owned"] = True
+        shadow = _replace(target, venue=venue)
+        p_kwargs = start_placement_kwargs(
+            legacy,
+            target,
+            prepared_local_cwd=target.cwd,
+            placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            replace_session_id=None,
+        )
+        db.create_session(
+            sid,
+            sid,
+            agent_name,
+            target.cwd or ".",
+            "local",
+            "starting",
+            time.time(),
+            target_json=shadow.to_json(),
+            caller_id=caller_id,
+            caller_session_id=caller_session_id,
+            background_recovery_enabled=True,
+            **p_kwargs,
+        )
+    return sid
+
 
 

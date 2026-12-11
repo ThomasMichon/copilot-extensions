@@ -110,6 +110,7 @@ class _SessionsMixin:
 
             explicit_keys = _dir_keys(placement_explicit_dir) if placement_explicit_dir else frozenset()
             anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
+            target_keys = explicit_keys | anchor_keys
             canonical_owner_dir = canonical_placement_dir(placement_anchor_dir or placement_explicit_dir)
             local_host = (
                 local_machine
@@ -118,9 +119,14 @@ class _SessionsMixin:
             )
             foreign_hosts = frozenset(getattr(self, "_foreign_machine_keys", frozenset()))
             live_overrides = prepare_live_session_canonical_cwds(
-                self, local_machine=local_host, foreign_machines=foreign_hosts,
+                self,
+                local_machine=local_host,
+                foreign_machines=foreign_hosts,
+                target_keys=target_keys,
             )
-            session_overrides = prepare_managed_session_canonical_dirs(self)
+            session_overrides = prepare_managed_session_canonical_dirs(
+                self, target_keys=target_keys,
+            )
             try:
                 cfg_obj = _json.loads(config_json) if config_json else {}
                 if not isinstance(cfg_obj, dict):

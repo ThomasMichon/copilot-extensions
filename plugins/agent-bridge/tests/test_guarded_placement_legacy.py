@@ -16,6 +16,15 @@ from agent_bridge.runtime_custody import RuntimeInstallation, RuntimeProducer
 from agent_bridge.transport import SpawnTarget
 
 
+@pytest.fixture(autouse=True)
+def _stub_host_worktree_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent any stop/handoff test in this module from invoking host agent-worktrees cleanup."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("agent_bridge.session_lifecycle._cleanup_worktree", AsyncMock())
+    monkeypatch.setattr("agent_bridge.session_manager._cleanup_worktree", AsyncMock())
+
+
 @pytest.mark.parametrize("break_glass", ["direct-anchor", "additional-anchor"])
 @pytest.mark.parametrize("legacy_state", ["ended", "stopped-superseded"])
 def test_legacy_subdir_anchor_custody_blocks_both_break_glass_scopes(

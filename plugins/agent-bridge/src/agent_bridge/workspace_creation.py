@@ -79,6 +79,7 @@ async def allocate_workspace(
 async def start_request(
     request: StartSessionRequest, manager: SessionManager, target: SpawnTarget, *,
     agent_name: str | None, env: dict[str, str], source: PreferenceSource,
+    placement_anchor_dir: str | None = None, allow_additional_anchor: bool = False,
 ) -> StartSessionResponse | None:
     """Adapt keyed requests without changing the legacy unkeyed start path."""
     if request.creation_key is None:
@@ -124,6 +125,8 @@ async def start_request(
                 caller_owner_ref=request.caller_owner_ref,
                 model=request.model,
                 effort=request.effort,
+                placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor,
             )
         else:
             session, creation = await start(
@@ -141,6 +144,12 @@ async def start_request(
         raise HTTPException(status_code=409, detail={
             "code": exc.code, "message": str(exc), "effect": exc.effect,
         }) from exc
+    except Exception as exc:
+        from .placement_admission import PlacementAdmissionError
+
+        if isinstance(exc, PlacementAdmissionError):
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
+        raise
     finally:
         manager._active_acquisitions -= 1
     return StartSessionResponse(

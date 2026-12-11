@@ -554,9 +554,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 if isinstance(value, (str, int, float, bool)) or value is None:
                     meta.setdefault(key, value)
 
-            if session_id is not None:
-                sid = session_id
-            elif effective_key is not None:
+            if effective_key is not None:
                 create_payload = {
                     "target": serialized_target,
                     "agent_name": agent_name,
@@ -580,8 +578,10 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                 sid = self._registry.resolve_create_key(
                     effective_key,
                     canonical_payload_hash(create_payload),
-                    f"v2-{uuid.uuid4().hex[:12]}",
+                    session_id or f"v2-{uuid.uuid4().hex[:12]}",
                 )
+            elif session_id is not None:
+                sid = session_id
             else:
                 sid = f"v2-{uuid.uuid4().hex[:12]}"
 
@@ -884,7 +884,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         db = self._legacy_db()
         if db is not None and callable(getattr(db, "delete_session", None)):
             with contextlib.suppress(Exception):
-                db.delete_session(sid)
+                db.delete_session(sid, release_ownership=True)
         return final_view
 
     async def end_session(

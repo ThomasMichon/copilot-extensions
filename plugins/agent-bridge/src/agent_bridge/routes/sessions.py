@@ -717,7 +717,10 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         allow_additional_anchor, placement_anchor_dir = enforce_anchor_policy(req, target, resolver, mgr, agent_name=agent_name)
     except PlacementAdmissionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
-    creation = await start_request(req, mgr, target, agent_name=agent_name, env=request_env, source=source)
+    creation = await start_request(
+        req, mgr, target, agent_name=agent_name, env=request_env, source=source,
+        placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
+    )
     if creation is not None:
         return creation
     try:

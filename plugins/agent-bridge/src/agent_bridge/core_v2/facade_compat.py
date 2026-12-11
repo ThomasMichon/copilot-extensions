@@ -119,6 +119,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if callable(update_status):
             with contextlib.suppress(Exception):
                 update_status(session_id, status, now)
+        if status == "stopped" and callable(getattr(db, "release_worktree_ownership", None)):
+            with contextlib.suppress(Exception):
+                db.release_worktree_ownership(session_id=session_id)
         eff_native = acp_session_id or (record.acp_session_id if record is not None else None)
         if eff_native:
             with contextlib.suppress(Exception):
@@ -765,6 +768,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         caller_owner_ref: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        placement_anchor_dir: str | None = None,
+        allow_additional_anchor: bool = False,
     ) -> tuple[Any, dict[str, Any]]:
         """Idempotently create/reuse a ``core_v2`` session for ``/sessions/workspace-creations``."""
         from agent_bridge.acquisition_contract import AcquisitionRefused
@@ -885,6 +890,19 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 except (ValueError, OperationConflictError) as exc:
                     raise AcquisitionRefused("creation_conflict", str(exc)) from exc
         else:
+            reserved_sid: str | None = None
+            if target.type == "local":
+                from agent_bridge.placement_resume import reserve_v2_local_placement
+
+                reserved_sid = reserve_v2_local_placement(
+                    facade,
+                    target,
+                    agent_name=agent_name,
+                    caller_id=effective_caller,
+                    caller_session_id=caller_session_id,
+                    placement_anchor_dir=placement_anchor_dir,
+                    allow_additional_anchor=allow_additional_anchor,
+                )
             try:
                 session = await facade.start_session(
                     target,
@@ -897,12 +915,24 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     caller_owner_ref=caller_owner_ref,
                     model=model,
                     effort=effort,
+                    session_id=reserved_sid,
                     creation_key=creation_key,
                     use_core_v2=True,
                     metadata=prompt_meta,
                 )
             except (ValueError, OperationConflictError) as exc:
+                if reserved_sid is not None and (db := facade._legacy_db()) is not None:
+                    with contextlib.suppress(Exception):
+                        db.delete_session(reserved_sid, release_ownership=True)
                 raise AcquisitionRefused("creation_conflict", str(exc)) from exc
+            except BaseException:
+                if reserved_sid is not None and (db := facade._legacy_db()) is not None:
+                    with contextlib.suppress(Exception):
+                        db.delete_session(reserved_sid, release_ownership=True)
+                raise
+            if reserved_sid is not None and (db := facade._legacy_db()) is not None:
+                with contextlib.suppress(Exception):
+                    db.update_session_status(reserved_sid, "idle", time.time())
 
         sid = session.session_id
         turn_index = None

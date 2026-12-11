@@ -225,9 +225,8 @@ def start_placement_kwargs(
         if target.explicit_cwd or (not target.uses_worktree_owner and not target.worktree_id):
             resolved_dir = canonical_placement_dir(prepared_local_cwd or target.cwd)
         elif (
-            target.worktree_id
-            and repo_name_from_anchor_key(target.worktree_id) is None
-            and prepared_local_cwd
+            prepared_local_cwd
+            and repo_name_from_anchor_key(target.worktree_id or "") is None
         ):
             resolved_dir = canonical_placement_dir(prepared_local_cwd)
     return {
@@ -717,7 +716,8 @@ def check_placement_before_start(
     if not worktree_id and not explicit_keys and not anchor_keys:
         return
     exclude = {sid for sid in exclude_session_ids if sid}
-    sess_overrides = prepare_managed_session_canonical_dirs(manager.db)
+    target_keys = explicit_keys | anchor_keys
+    sess_overrides = prepare_managed_session_canonical_dirs(manager.db, target_keys=target_keys)
     if not allow_additional_anchor:
         for existing in manager._sessions.values():
             ex_status = existing.status.value
@@ -782,7 +782,10 @@ def check_placement_before_start(
     local_host = _manager_local_machine(manager)
     foreign_hosts = _manager_foreign_machines(manager)
     live_overrides = prepare_live_session_canonical_cwds(
-        manager.db, local_machine=local_host, foreign_machines=foreign_hosts,
+        manager.db,
+        local_machine=local_host,
+        foreign_machines=foreign_hosts,
+        target_keys=target_keys,
     )
     with manager.db._write_lock:
         conn = manager.db._get_conn()

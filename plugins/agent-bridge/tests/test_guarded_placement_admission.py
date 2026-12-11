@@ -123,6 +123,8 @@ def _patch_fake_local_spawn(
         )
 
     monkeypatch.setattr("agent_bridge.local_launch_preparation.prepare", _fake_prepare)
+    monkeypatch.setattr("agent_bridge.session_lifecycle._cleanup_worktree", AsyncMock())
+    monkeypatch.setattr("agent_bridge.session_manager._cleanup_worktree", AsyncMock())
     return created_natives
 
 
