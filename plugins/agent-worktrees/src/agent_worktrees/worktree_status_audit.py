@@ -143,9 +143,7 @@ def read_cache_snapshot(db_path: Path) -> list[dict]:
         # Windows (a bare drive letter/backslash path) and can silently
         # misparse, which would make this degrade to an empty snapshot
         # even though the cache file genuinely exists and is readable.
-        from . import app_footprint
-
-        uri = app_footprint.sqlite_file_uri(db_path, "mode=ro")
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=2)
         conn.row_factory = sqlite3.Row
     except (sqlite3.Error, OSError, ValueError):

@@ -134,11 +134,14 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
     """E17: deep provider paths (>260 chars) and \\\\?\\ anchors use a safe short Windows cwd."""
     from pathlib import PureWindowsPath
 
-    # Verify anchor stripping helper for both plain, \\?\ drive, and \\?\UNC\ paths.
-    monkeypatch.setattr("worktree_manager.runtime_source_prepare.os.name", "nt")
-    assert preparation._windows_safe_cwd(PureWindowsPath(r"\\?\C:\very\long\path\local_install_source.py")) == Path("C:\\")  # type: ignore[arg-type]
-    assert preparation._windows_safe_cwd(PureWindowsPath(r"\\?\UNC\server\share\tools\local_install_source.py")) == Path("\\\\server\\share\\")  # type: ignore[arg-type]
-    monkeypatch.setattr("worktree_manager.runtime_source_prepare.os.name", os.name)
+    # Verify anchor stripping helper for both plain, \\?\ drive, and \\?\UNC\ paths
+    # without mutating the shared os.name attribute.
+    assert preparation._windows_safe_cwd(
+        PureWindowsPath(r"\\?\C:\very\long\path\local_install_source.py"), platform_name="nt",
+    ) == Path("C:\\")
+    assert preparation._windows_safe_cwd(
+        PureWindowsPath(r"\\?\UNC\server\share\tools\local_install_source.py"), platform_name="nt",
+    ) == Path("\\\\server\\share\\")
 
     deep = tmp_path / ("segment_" + "a" * 50) / ("segment_" + "b" * 50) / ("segment_" + "c" * 50) / ("segment_" + "d" * 50) / "tools"
     if os.name == "nt":

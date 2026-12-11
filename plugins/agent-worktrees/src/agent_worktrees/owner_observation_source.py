@@ -8,7 +8,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import app_footprint, owner_observation_contract as c
 from .owner_observation_history import CanonicalObservation
@@ -55,7 +55,7 @@ def compact_change(
     current: CanonicalObservation,
     batch: str,
     journal: str,
-) -> dict:
+) -> dict[str, Any]:
     value = observed_entry(previous, current, batch, journal)
     before = c.utf8(c.encode(previous.facts, c.BODY_BYTES))
     after = c.utf8(c.encode(current.facts, c.BODY_BYTES))
@@ -100,9 +100,9 @@ def authority(
             timeout=0.1,
         )
     ) as conn:
-        return conn.execute(
+        return bool(conn.execute(
             "SELECT generation,writer_id FROM worktrees_projection_owner WHERE singleton=1"
-        ).fetchone() == (store.generation, store._writer_id)
+        ).fetchone() == (store.generation, store._writer_id))
 
 
 def previous_generation(path: Path) -> str | None:

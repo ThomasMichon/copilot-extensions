@@ -7,7 +7,7 @@ import importlib.util
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import shutil
 import subprocess
@@ -22,10 +22,12 @@ from . import promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
 
-def _windows_safe_cwd(path: Path, *, posix_cwd: Path | None = None) -> Path:
+def _windows_safe_cwd(
+    path: PurePath, *, posix_cwd: Path | None = None, platform_name: str | None = None,
+) -> Path:
     """Return a short, non-``\\?\\`` Windows drive/UNC anchor for ``CreateProcess`` cwd."""
-    if os.name != "nt":
-        return path.parent if posix_cwd is None else posix_cwd
+    if (os.name if platform_name is None else platform_name) != "nt":
+        return Path(path.parent) if posix_cwd is None else posix_cwd
     anchor = path.anchor
     if anchor.startswith("\\\\?\\"):
         if anchor[:8].casefold() == "\\\\?\\unc\\":

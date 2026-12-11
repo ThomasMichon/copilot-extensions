@@ -25,7 +25,7 @@ def strip_extended_prefix(path: _PathT) -> _PathT:
 def sqlite_file_uri(
     path: Path | PureWindowsPath, query: str = "", *, resolve: bool = False,
 ) -> str:
-    """Build a SQLite ``file:`` URI without a Windows ``\\?\\`` authority."""
+    """Build a SQLite ``file:`` URI without a Windows ``\\?\\`` or host authority."""
     target: Path | PureWindowsPath
     if isinstance(path, Path):
         target = path.resolve() if resolve else path.absolute()
@@ -33,4 +33,7 @@ def sqlite_file_uri(
         target = path
     clean = strip_extended_prefix(target)
     uri = clean.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        # SQLite rejects non-empty authorities like file://server/share; use empty authority.
+        uri = "file:////" + uri[len("file://"):]
     return f"{uri}?{query}" if query else uri

@@ -176,9 +176,15 @@ def test_e15_sqlite_file_uri_strips_windows_extended_length_prefix(tmp_path: Pat
         "file:///C:/Users/example/.copilot-extensions/apps/agent-worktrees/state/worktrees-current.sqlite3?mode=ro"
     )
     unc = PureWindowsPath(r"\\?\UNC\server\share\apps\agent-worktrees\state\worktrees-current.sqlite3")
-    assert app_footprint.sqlite_file_uri(unc, "mode=ro") == (
-        "file://server/share/apps/agent-worktrees/state/worktrees-current.sqlite3?mode=ro"
+    unc_uri = app_footprint.sqlite_file_uri(unc, "mode=ro")
+    assert unc_uri == (
+        "file:////server/share/apps/agent-worktrees/state/worktrees-current.sqlite3?mode=ro"
     )
+    # SQLite must accept the URI syntax without rejecting the authority (file itself need not exist).
+    try:
+        sqlite3.connect(unc_uri, uri=True, timeout=0.05).close()
+    except sqlite3.Error as exc:
+        assert "invalid uri authority" not in str(exc).lower(), str(exc)
 
     db = tmp_path / "worktrees-current.sqlite3"
     generation = "a" * 32
@@ -231,7 +237,7 @@ def test_e15_app_footprint_normalizes_extended_prefix_and_promote_propagates_err
     monkeypatch.setattr(routing, "restore_previous_if_owner", lambda *a, **k: True)
 
     class _RefusingClient:
-        def __init__(self, *a, **k):
+        def __init__(self, *a: object, **k: object) -> None:
             pass
 
         def health(self) -> dict[str, object]:

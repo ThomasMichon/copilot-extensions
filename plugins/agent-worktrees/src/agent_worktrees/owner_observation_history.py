@@ -10,7 +10,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import app_footprint
 from . import owner_observation_contract as c
 from . import owner_observation_failure as failures
 from . import owner_observation_intent as intents
@@ -108,7 +107,7 @@ class OwnerObservationHistory:
         self._authority(read=not write)
         if not self._active:
             raise c.ObservationError("owner observation index is unready", "unready")
-        uri = app_footprint.sqlite_file_uri(self.path, "mode=rw" if write else "mode=ro")
+        uri = self.path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro")
         conn = sqlite3.connect(uri, uri=True, timeout=0.2)
         conn.row_factory = sqlite3.Row
         return conn
