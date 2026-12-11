@@ -1,0 +1,9 @@
+{
+  "comment": "Reuse thread-local SQLite connections in the resident coordinator and bound pool_publication_history growth on unchanged renewals",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

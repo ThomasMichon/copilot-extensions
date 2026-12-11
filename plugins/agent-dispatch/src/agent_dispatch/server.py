@@ -130,6 +130,7 @@ def build_app(
         Path(cfg.db_path).expanduser(), worker_admission=require_worker_admission,
         relationship_writer=relationship_writer,
         relationship_authority=cfg.relationship_authority,
+        reuse_connections=True,
     )
     if ordinary_local:
         from .assignment_local_ordinary import LocalOrdinaryRelationshipWriter
@@ -430,6 +431,7 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                     "refusing to seize its active route non-passively"
                 )
     try:
+        app = None
         sock = None
         fed_runner = None
         try:
@@ -555,6 +557,8 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                 _pending_discovery = None
                 _clear_routing()
                 clear_endpoint(run_dir(), owner_pid=os.getpid())
+                if app is not None and hasattr(app.state, "queue"):
+                    app.state.queue.close()
                 if sock is not None:
                     sock.close()
 
