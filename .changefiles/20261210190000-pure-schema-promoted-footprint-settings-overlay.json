@@ -1,0 +1,16 @@
+{
+  "comment": "Add shared promoted-footprint marketplace override resolution in plugin_resolve and pure-schema settings.local.json overlay management in agent-worktrees with external ledger, folder trust, and post-update refresh",
+  "changes": [
+    { "plugin": "agent-worktrees", "type": "minor" },
+    { "plugin": "agent-bridge", "type": "patch" },
+    { "plugin": "agent-codespaces", "type": "patch" },
+    { "plugin": "agent-containers", "type": "patch" },
+    { "plugin": "agent-dispatch", "type": "patch" },
+    { "plugin": "agent-logger", "type": "patch" },
+    { "plugin": "agent-machines", "type": "patch" },
+    { "plugin": "agent-remote-driver", "type": "patch" },
+    { "plugin": "agent-ssh", "type": "patch" },
+    { "plugin": "customizing-copilot", "type": "patch" },
+    { "plugin": "worktree-manager", "type": "patch" }
+  ]
+}

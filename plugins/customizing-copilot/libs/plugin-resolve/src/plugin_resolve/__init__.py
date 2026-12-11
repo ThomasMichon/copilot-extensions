@@ -33,6 +33,14 @@ from .marketplace import (
     marketplace_manifest_path,
     plugin_dir,
 )
+from .promoted_override import (
+    MARKETPLACE_NAME as PROMOTED_MARKETPLACE_NAME,
+    OVERRIDE_ENV as PROMOTED_OVERRIDE_ENV,
+    OVERRIDE_FILE_NAME as PROMOTED_OVERRIDE_FILE_NAME,
+    PromotedMarketplaceOverride,
+    PromotedOverrideError,
+    resolve_promoted_marketplace_override,
+)
 from .resolve import ResolvedPlugins, resolve_repo_plugins
 from .settings import (
     RepoPluginSettings,
@@ -46,10 +54,15 @@ from .settings import (
 __all__ = [
     "MARKETPLACE_MANIFEST_RELS",
     "PLUGIN_MANIFEST_RELS",
+    "PROMOTED_MARKETPLACE_NAME",
+    "PROMOTED_OVERRIDE_ENV",
+    "PROMOTED_OVERRIDE_FILE_NAME",
     "SETTINGS_RELS",
     "Marketplace",
     "MarketplacePlugin",
     "MarketplaceSourceKind",
+    "PromotedMarketplaceOverride",
+    "PromotedOverrideError",
     "RepoPluginSettings",
     "ResolvedPlugins",
     "has_plugin_manifest",
@@ -60,6 +73,7 @@ __all__ = [
     "marketplace_source_kind",
     "plugin_dir",
     "read_repo_settings",
+    "resolve_promoted_marketplace_override",
     "resolve_repo_plugins",
     "split_source",
 ]
