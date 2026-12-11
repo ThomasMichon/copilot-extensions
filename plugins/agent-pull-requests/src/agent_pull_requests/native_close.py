@@ -17,6 +17,7 @@ from .native_command import run_command
 CLOSE_SCHEMA = "agent-worktrees.pr-close"
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 _OP_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SUPPORTED_PROVIDERS = frozenset({"github", "gitea", "azure-devops"})
 _COMMENT_STATUSES = frozenset({"skipped", "not-attempted", "confirmed", "failed", "unknown"})
 _CLOSE_STATUSES = frozenset({"not-attempted", "confirmed", "failed", "unknown"})
 
@@ -70,26 +71,22 @@ def _positive_int(value: object) -> bool:
     return type(value) is int and 0 < value <= 2**63 - 1
 
 
-def _validate_receipt(
-    receipt: Any,
-    *,
-    expected_head: str,
-    expect_comment: bool,
-) -> bool:
-    if not isinstance(receipt, dict):
+def _validate_comment_receipt(receipt: dict[str, Any], *, provider: str) -> bool:
+    comment = receipt.get("comment")
+    if not isinstance(comment, dict):
         return False
+    if provider == "azure-devops":
+        return _positive_int(comment.get("thread_id"))
+    if provider in ("github", "gitea"):
+        return _positive_int(comment.get("id"))
+    return False
+
+
+def _validate_close_receipt(receipt: dict[str, Any], *, expected_head: str) -> bool:
     if str(receipt.get("state") or "").strip().lower() != "closed":
         return False
     closed_head = receipt.get("closed_head")
-    if not isinstance(closed_head, str) or closed_head.strip().lower() != expected_head:
-        return False
-    if expect_comment:
-        comment = receipt.get("comment")
-        if not isinstance(comment, dict):
-            return False
-        if not (_positive_int(comment.get("id")) or _positive_int(comment.get("thread_id"))):
-            return False
-    return True
+    return isinstance(closed_head, str) and closed_head.strip().lower() == expected_head
 
 
 def _validate(body: Any, args: Namespace, provider: str, code: int) -> None:
@@ -135,23 +132,22 @@ def _validate(body: Any, args: Namespace, provider: str, code: int) -> None:
         or (not confirmed and (not isinstance(body.get("error"), str) or not body["error"].strip()))
     ):
         raise ValueError("Inconsistent native close response")
-    if confirmed:
+    any_confirmed = comment_status == "confirmed" or close_status == "confirmed"
+    if any_confirmed:
         reconciled = body.get("reconciled")
         if reconciled is not None and type(reconciled) is not bool:
             raise ValueError("Invalid reconciled indicator in native close response")
-        if not reconciled and body.get("observed_head") != args.expected_head:
-            raise ValueError("Fresh native close confirmation lacks matching observed_head")
         actor = body.get("actor")
-        if (
-            not isinstance(actor, str)
-            or not actor.strip()
-            or not _validate_receipt(
-                body.get("receipt"),
-                expected_head=args.expected_head,
-                expect_comment=expect_comment,
-            )
-        ):
-            raise ValueError("Native close confirmation lacks actor or receipt readback evidence")
+        receipt = body.get("receipt")
+        if not isinstance(actor, str) or not actor.strip() or not isinstance(receipt, dict):
+            raise ValueError("Confirmed native close action lacks actor or receipt evidence")
+        if comment_status == "confirmed" and not _validate_comment_receipt(receipt, provider=provider):
+            raise ValueError("Confirmed native close comment lacks provider-matching receipt evidence")
+        if close_status == "confirmed":
+            if not reconciled and body.get("observed_head") != args.expected_head:
+                raise ValueError("Fresh native close confirmation lacks matching observed_head")
+            if not _validate_close_receipt(receipt, expected_head=args.expected_head):
+                raise ValueError("Confirmed native close lacks closed state or candidate head receipt")
 
 
 def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
@@ -184,7 +180,10 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     run_kwargs = claimant_run_kwargs(args)
     has_claimant = bool(run_kwargs)
     support = capability(args, prefix, "pr-close")
-    provider = str(support["provider"])
+    raw_provider = support.get("provider")
+    if not isinstance(raw_provider, str) or raw_provider not in _SUPPORTED_PROVIDERS:
+        raise ValueError("Selected Worktrees runtime did not advertise a supported pr-close provider")
+    provider = raw_provider
 
     argv = [
         *prefix, "pr-author-close", f"--repo={args.repo}", "--json",
@@ -219,7 +218,10 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
             provider=provider,
             close_status="unknown",
         )
-    except (ValueError, TypeError, RecursionError, OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
+    except (
+        KeyboardInterrupt, ValueError, TypeError, RecursionError,
+        OSError, RuntimeError, subprocess.SubprocessError, UnicodeError,
+    ):
         result = failure(
             args,
             "Selected native close response is unconfirmed; retain this operation ID and reconcile before retrying",

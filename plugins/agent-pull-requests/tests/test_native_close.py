@@ -42,7 +42,10 @@ def _ok_close(
         "closed_head": head,
     }
     if with_comment:
-        receipt["comment"] = {"id": 501, "url": f"https://example.test/{REPO}/pull/7#issuecomment-501"}
+        if provider == "azure-devops":
+            receipt["comment"] = {"thread_id": 88}
+        else:
+            receipt["comment"] = {"id": 501, "url": f"https://example.test/{REPO}/pull/7#issuecomment-501"}
     payload: dict[str, Any] = {
         "schema": native_close.CLOSE_SCHEMA,
         "version": 1,
@@ -315,4 +318,85 @@ def test_native_close_preserves_partial_outcome_and_accepts_ado_thread_receipt(
     assert rc_ok == 0
     assert payload_ok["ok"] is True
     assert payload_ok["receipt"]["comment"] == {"thread_id": 88}
+
+
+def test_native_close_validates_partial_confirmations_provider_receipts_and_interrupt(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("agent_pull_requests.native_cli.command_path", lambda _v: "/fake/aw")
+
+    # 1. Missing provider in capability response returns structured refusal instead of KeyError.
+    no_provider_caps = _caps("github")
+    del no_provider_caps["provider"]
+    monkeypatch.setattr(
+        "agent_pull_requests.native_author.run_command",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(no_provider_caps), ""),
+    )
+    rc_np, payload_np = _run_cli([
+        "close", "--repo", REPO, "--number", "7",
+        "--expected-head", HEAD_SHA, "--operation-id", "op-no-prov",
+        "--confirm", "--worktrees-command", "/fake/aw", "--json",
+    ], capsys)
+    assert rc_np == 1
+    assert payload_np["ok"] is False
+    assert payload_np["reason"] == "admission-refused"
+    assert payload_np["actions"]["close"]["status"] == "not-attempted"
+
+    # 2. Partial confirmed comment with null actor/receipt must be rejected as owner-unconfirmed.
+    monkeypatch.setattr(
+        "agent_pull_requests.native_author.run_command",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(_caps("github")), ""),
+    )
+    bad_partial = {
+        "schema": native_close.CLOSE_SCHEMA, "version": 1,
+        "repo": REPO, "number": 7, "operation_id": "op-bad-partial",
+        "expected_head": HEAD_SHA, "observed_head": HEAD_SHA,
+        "provider": "github", "actor": None, "ok": False,
+        "reason": "write-rejected", "error": "Forbidden", "receipt": None,
+        "actions": {"comment": {"status": "confirmed"}, "close": {"status": "failed"}},
+    }
+    monkeypatch.setattr(
+        "agent_pull_requests.native_close.run_command",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps(bad_partial), ""),
+    )
+    rc_bp, payload_bp = _run_cli([
+        "close", "--repo", REPO, "--number", "7",
+        "--expected-head", HEAD_SHA, "--operation-id", "op-bad-partial",
+        "--confirm", "--comment", "hi", "--worktrees-command", "/fake/aw", "--json",
+    ], capsys)
+    assert rc_bp == 1
+    assert payload_bp["reason"] == "owner-unconfirmed"
+    assert payload_bp["actions"] == {"comment": {"status": "unknown"}, "close": {"status": "unknown"}}
+
+    # 3. Wrong-provider comment receipt shape (ADO thread_id on GitHub) must be rejected.
+    wrong_shape = _ok_close(provider="github", actor="octocat", with_comment=True)
+    wrong_shape["receipt"]["comment"] = {"thread_id": 88}
+    monkeypatch.setattr(
+        "agent_pull_requests.native_close.run_command",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(wrong_shape), ""),
+    )
+    rc_ws, payload_ws = _run_cli([
+        "close", "--repo", REPO, "--number", "7",
+        "--expected-head", HEAD_SHA, "--operation-id", "op-close-1",
+        "--confirm", "--comment", "hi", "--worktrees-command", "/fake/aw", "--json",
+    ], capsys)
+    assert rc_ws == 1
+    assert payload_ws["reason"] == "owner-unconfirmed"
+
+    # 4. KeyboardInterrupt after dispatch must emit structured owner-unconfirmed envelope.
+    def _interrupt(_argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("agent_pull_requests.native_close.run_command", _interrupt)
+    rc_ki, payload_ki = _run_cli([
+        "close", "--repo", REPO, "--number", "7",
+        "--expected-head", HEAD_SHA, "--operation-id", "op-interrupt-1",
+        "--confirm", "--comment", "closing", "--worktrees-command", "/fake/aw", "--json",
+    ], capsys)
+    assert rc_ki == 1
+    assert payload_ki["ok"] is False
+    assert payload_ki["reason"] == "owner-unconfirmed"
+    assert payload_ki["operation_id"] == "op-interrupt-1"
+    assert payload_ki["actions"] == {"comment": {"status": "unknown"}, "close": {"status": "unknown"}}
+
 
