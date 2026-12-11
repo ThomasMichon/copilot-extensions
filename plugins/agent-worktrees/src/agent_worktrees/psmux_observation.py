@@ -20,11 +20,13 @@ if TYPE_CHECKING:
 
 _DEFAULT_LIST_PSMUX = mux_observation.list_psmux
 _DEFAULT_OBSERVE_PSMUX_MANY = mux_observation.observe_psmux_many
+SWEEP_SNAPSHOT_MAX_AGE_SECONDS = 5.0
 
 
 @dataclass
 class _SweepDisplayCache:
-    snapshot: tuple[Path, str, dict[str, tuple[str, int, str]]] | None = None
+    snapshot: tuple[Path, str, dict[str, tuple[str, int, str]], float] | None = None
+    last_reuse_collected_at: float | None = None
     bypass: bool = False
 
 
@@ -86,6 +88,7 @@ def list_session_memberships_for_sweep(*, timeout: float = 1.0) -> dict[str, tup
     """List PSMux memberships once and seed the active sweep display cache on success."""
     from agent_remote_driver.mux_observation import _data_dir, _namespace
 
+    collected_at = time.monotonic()
     try:
         root = _data_dir()
         namespace = _namespace()
@@ -95,12 +98,21 @@ def list_session_memberships_for_sweep(*, timeout: float = 1.0) -> dict[str, tup
         return None
     cache = _SWEEP_DISPLAY.get()
     if cache is not None and not cache.bypass:
-        cache.snapshot = (root, namespace, inventory)
+        cache.snapshot = (root, namespace, inventory, collected_at)
+        cache.last_reuse_collected_at = None
     return {
         name: (clients, incarnation)
         for base, (name, clients, incarnation) in inventory.items()
         if base == prefix + name
     }
+
+
+def last_display_snapshot_age() -> float | None:
+    """Return elapsed seconds since the sweep snapshot reused by the last display_status()."""
+    cache = _SWEEP_DISPLAY.get()
+    if cache is None or cache.last_reuse_collected_at is None:
+        return None
+    return max(0.0, time.monotonic() - cache.last_reuse_collected_at)
 
 
 def observe(*, timeout: float = 5) -> dict[str, int]:
@@ -125,43 +137,50 @@ def display_status(worktree_ids: list[str], *, timeout: float = 5) -> dict[str, 
     from .sessions import MuxInfo, mux_session_name
 
     cache = _SWEEP_DISPLAY.get()
+    if cache is not None:
+        cache.last_reuse_collected_at = None
     if (
         cache is not None
         and not cache.bypass
         and cache.snapshot is not None
         and observe_psmux_many is _DEFAULT_OBSERVE_PSMUX_MANY
     ):
-        try:
-            current_root = _data_dir()
-            current_namespace = _namespace()
-        except ValueError:
-            current_root = None
-            current_namespace = None
-        cached_root, cached_namespace, memberships = cache.snapshot
-        if current_root == cached_root and current_namespace == cached_namespace:
-            prefix = cached_namespace + "__" if cached_namespace else ""
-            other_ns_names: set[str] | None = None
-            if not cached_namespace:
-                other_ns_names = {
-                    name
-                    for base, (name, _clients, _incarnation) in memberships.items()
-                    if base != name
-                }
-            result: dict[str, MuxInfo] = {}
-            for wt_id in worktree_ids:
-                session = mux_session_name(wt_id)
-                if not _valid_session_name(session):
-                    result[wt_id] = MuxInfo(observed=False)
-                    continue
-                base = prefix + session
-                entry = memberships.get(base)
-                if entry is not None:
-                    result[wt_id] = MuxInfo(exists=True, clients=entry[1])
-                elif other_ns_names is not None and session in other_ns_names:
-                    result[wt_id] = MuxInfo(observed=False)
-                else:
-                    result[wt_id] = MuxInfo(exists=False, clients=0)
-            return result
+        cached_root, cached_namespace, memberships, collected_at = cache.snapshot
+        age = time.monotonic() - collected_at
+        if age < 0 or age > SWEEP_SNAPSHOT_MAX_AGE_SECONDS:
+            cache.snapshot = None
+        else:
+            try:
+                current_root = _data_dir()
+                current_namespace = _namespace()
+            except ValueError:
+                current_root = None
+                current_namespace = None
+            if current_root == cached_root and current_namespace == cached_namespace:
+                cache.last_reuse_collected_at = collected_at
+                prefix = cached_namespace + "__" if cached_namespace else ""
+                other_ns_names: set[str] | None = None
+                if not cached_namespace:
+                    other_ns_names = {
+                        name
+                        for base, (name, _clients, _incarnation) in memberships.items()
+                        if base != name
+                    }
+                result: dict[str, MuxInfo] = {}
+                for wt_id in worktree_ids:
+                    session = mux_session_name(wt_id)
+                    if not _valid_session_name(session):
+                        result[wt_id] = MuxInfo(observed=False)
+                        continue
+                    base = prefix + session
+                    entry = memberships.get(base)
+                    if entry is not None:
+                        result[wt_id] = MuxInfo(exists=True, clients=entry[1])
+                    elif other_ns_names is not None and session in other_ns_names:
+                        result[wt_id] = MuxInfo(observed=False)
+                    else:
+                        result[wt_id] = MuxInfo(exists=False, clients=0)
+                return result
 
     observations = observe_psmux_many([mux_session_name(wt_id) for wt_id in worktree_ids], timeout=timeout)
     result = {}

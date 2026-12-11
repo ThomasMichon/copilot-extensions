@@ -779,6 +779,45 @@ def test_sweep_display_scope_shares_single_membership_observation(
         assert auth["live"].observed and not auth["live"].exists and auth["live"].clients == 0
         assert authoritative_calls == [["wt-live"]]
 
+    # Delayed second-project publication: within max-age carries original collection
+    # age into last_display_snapshot_age(); past max-age expires and reobserves fresh.
+    now = [1000.0]
+    monkeypatch.setattr(adapter.time, "monotonic", lambda: now[0])
+    delayed_membership: dict[str, tuple[str, int, str]] = {
+        "wt-live": ("wt-live", 1, "$1:100"),
+    }
+    monkeypatch.setattr(reader, "observe_memberships", lambda **kw: dict(delayed_membership))
+    reobserve_calls: list[list[str]] = []
+
+    def delayed_many(names: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+        reobserve_calls.append(list(names))
+        return {
+            name: (
+                Observation("present", clients=delayed_membership[name][1], incarnation=delayed_membership[name][2])
+                if name in delayed_membership
+                else Observation("absent")
+            )
+            for name in names
+        }
+
+    monkeypatch.setattr(mux_observation, "observe_psmux_many", delayed_many)
+    monkeypatch.setattr(adapter, "_DEFAULT_OBSERVE_PSMUX_MANY", delayed_many)
+    with adapter.sweep_display_scope():
+        assert status_monitor_discovery.list_sessions("psmux") == {"wt-live": (1, "$1:100")}
+        # Project 2 runs 2.5s later (still within max age): reuses snapshot and exposes 2.5s age.
+        now[0] = 1002.5
+        proj2_fresh = adapter.display_status(["live"])
+        assert proj2_fresh["live"].exists and proj2_fresh["live"].clients == 1
+        assert adapter.last_display_snapshot_age() == pytest.approx(2.5)
+        assert reobserve_calls == []
+        # After a stall exceeding SWEEP_SNAPSHOT_MAX_AGE_SECONDS, snapshot expires and reobserves.
+        delayed_membership.clear()
+        now[0] = 1000.0 + adapter.SWEEP_SNAPSHOT_MAX_AGE_SECONDS + 0.5
+        proj2_stale = adapter.display_status(["live"])
+        assert proj2_stale["live"].observed and not proj2_stale["live"].exists
+        assert adapter.last_display_snapshot_age() is None
+        assert reobserve_calls == [["wt-live"]]
+
     # Failed membership observation never seeds a stale cache; display_status falls back.
     monkeypatch.setattr(mux_observation, "observe_psmux_many", orig_many)
     monkeypatch.setattr(

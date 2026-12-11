@@ -551,6 +551,10 @@ def _publish_active_project_incremental(
     mux_map, mux_observed, unobserved_mux_ids = _observe_mux_state(
         records, project, runtime, managed_mux_cache, refreshed,
     )
+    from . import psmux_observation
+
+    if (mux_age := psmux_observation.last_display_snapshot_age()) is not None:
+        collected_from = min(collected_from, runtime.clock() - mux_age)
     plan = worktrees_incremental.plan_incremental_dirty_set(
         project=project,
         snapshot=snapshot,
@@ -814,6 +818,10 @@ def _publish_active_project_records(
         mux_map, mux_observed, unobserved_mux_ids = _observe_mux_state(
             records, project, runtime, managed_mux_cache, refreshed,
         )
+        from . import psmux_observation
+
+        if (mux_age := psmux_observation.last_display_snapshot_age()) is not None:
+            collected_from = min(collected_from, runtime.clock() - mux_age)
     refresh_requests = _filter_refresh_requests_for_mux(runtime, refresh_requests, mux_observed, mux_map)
     if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
         bare_orphan_wts, bare_orphan_sessions = (

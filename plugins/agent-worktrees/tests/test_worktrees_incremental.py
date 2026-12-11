@@ -1689,3 +1689,122 @@ def test_sweep_liveness_scope_shares_scandir_uses_bridge_cache_and_preloaded_rec
     assert known == {empty_dir.name, live_sid}
     assert os.path.normcase(str(empty_dir)) in session_dir_cache._empty_bridge_lock_dirs
 
+
+def test_record_lookup_scope_reuses_seeded_records_and_respects_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import controller_lineage
+
+    controller = tracking.WorktreeRecord(
+        worktree_id="parent",
+        branch="worktree/parent",
+        worktree_path=str(tmp_path / "parent"),
+        repo="example",
+        machine="host",
+        platform="windows",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+        sessions=[
+            tracking.SessionEntry("first", "2026-01-01T00:00:00", state="handed-off", successor="second"),
+            tracking.SessionEntry("second", "2026-01-02T00:00:00", predecessor="first"),
+        ],
+    )
+    child = tracking.WorktreeRecord(
+        worktree_id="child",
+        branch="worktree/child",
+        worktree_path=str(tmp_path / "child"),
+        repo="example",
+        machine="host",
+        platform="windows",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+        controllers=[
+            tracking.ControllerRelation(
+                kind="session",
+                source="explicit",
+                relation_revision=1,
+                created_at="2026-01-01T00:00:00",
+                controller_ref="host/example/parent#first",
+                controller_session_id="first",
+            )
+        ],
+    )
+    seeded = {("host", "example", "parent"): controller}
+    load_calls = 0
+
+    def forbidden_load(path: Path, *, copy_result: bool = True) -> tracking.WorktreeRecord:
+        nonlocal load_calls
+        load_calls += 1
+        raise AssertionError(f"unexpected load_record({path}, copy_result={copy_result})")
+
+    monkeypatch.setattr(tracking, "load_record", forbidden_load)
+    with controller_lineage.record_lookup_scope(seeded):
+        findings = controller_lineage.controller_findings(child, local_machine="host")
+    assert load_calls == 0
+    assert findings[0]["status"] == "resolved"
+    assert findings[0]["terminal_session_id"] == "second"
+
+    # Explicit monkeypatch of _default_record_loader bypasses seeded scope.
+    custom_calls: list[tuple[str, str]] = []
+
+    def custom_loader(project: str, worktree_id: str) -> tracking.WorktreeRecord | None:
+        custom_calls.append((project, worktree_id))
+        return None
+
+    monkeypatch.setattr(controller_lineage, "_default_record_loader", custom_loader)
+    with controller_lineage.record_lookup_scope(seeded):
+        findings2 = controller_lineage.controller_findings(child, local_machine="host")
+    assert custom_calls == [("example", "parent")]
+    assert findings2[0]["status"] == "missing-record"
+
+
+def test_delayed_second_project_carries_sweep_mux_snapshot_age_into_collected_from(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import psmux_observation, worktrees_producer
+
+    wt_root, track_dir, rt, _calls = _setup_project(tmp_path, monkeypatch)
+    _make_record(wt_root, track_dir, "wt-1")
+    now = [500.0]
+    rt._now = lambda: now[0]
+    monkeypatch.setattr(psmux_observation.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path / "psmux"))
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+
+    seen_collected_from: list[float | None] = []
+    orig_publish = rt.publish
+
+    def spy_publish(*args: Any, **kwargs: Any) -> None:
+        seen_collected_from.append(kwargs.get("collected_from"))
+        orig_publish(*args, **kwargs)
+
+    monkeypatch.setattr(rt, "publish", spy_publish)
+    monkeypatch.setattr(
+        psmux_observation.mux_inventory, "observe_memberships",
+        lambda **kw: {"wt-wt-1": ("wt-wt-1", 1, "$1:100")},
+    )
+    monkeypatch.setattr(
+        sessions, "mux_status_for_display",
+        lambda ids: psmux_observation.display_status(ids),
+    )
+
+    with psmux_observation.sweep_display_scope():
+        assert psmux_observation.list_session_memberships_for_sweep() == {"wt-wt-1": (1, "$1:100")}
+        # Delay 3.0s (e.g. earlier project work or lifecycle wait) before publishing this project.
+        now[0] = 503.0
+        worktrees_producer.publish_active_project(rt)
+
+    assert len(seen_collected_from) == 1
+    assert seen_collected_from[0] == pytest.approx(500.0)
+
+
