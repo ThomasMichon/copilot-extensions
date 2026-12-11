@@ -480,3 +480,123 @@ def test_corrupt_git_pointer_reports_failure_without_aborting_scan(
     assert fixed["files_removed"] == 1
     assert fixed["failure_count"] == 1
     assert not stale.exists()
+
+
+def test_refuses_metadata_unlink_when_parent_directory_redirected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _repo(tmp_path / "repo")
+    meta_dir = root / ".git" / "agent-worktrees-local-guidance"
+    _write(meta_dir / "owners.json", "{}\n")
+    outside = tmp_path / "outside-meta"
+    keep = _write(outside / "owners.json", "keep\n")
+    original = si._list_retired_metadata
+
+    def redirected_list(git_dir: Path) -> list[Path]:
+        paths = original(git_dir)
+        if paths and meta_dir.is_dir() and not meta_dir.is_symlink():
+            backup = tmp_path / "moved-meta"
+            meta_dir.rename(backup)
+            _link_directory(meta_dir, outside)
+        return paths
+
+    monkeypatch.setattr(si, "_list_retired_metadata", redirected_list)
+
+    target = rpd.CheckoutTarget(repo="demo", kind="anchor", path=root)
+    fixed = rpd.audit_targets([target], apply=True)
+
+    assert fixed["files_removed"] == 0
+    assert keep.read_text(encoding="utf-8") == "keep\n"
+    items = cast(list[dict[str, object]], fixed["items"])
+    assert any(
+        "no longer a plain directory" in msg
+        for msg in cast(list[str], items[0]["skipped"])
+    )
+
+
+def test_preserves_files_below_uninitialized_ancestor_submodule_gitlink(tmp_path: Path) -> None:
+    root = _repo(tmp_path / "repo")
+    head = _git(root, "rev-parse", "HEAD").strip()
+    # Register an uninitialized submodule gitlink on an ancestor of context-locals.
+    _git(root, "update-index", "--add", "--cacheinfo", f"160000,{head},.github/copilot")
+    sub_file = _write(root / si.CONTEXT_LOCALS_NAMESPACE / "from-submodule.md")
+
+    target = rpd.CheckoutTarget(repo="demo", kind="anchor", path=root)
+    before = rpd.audit_targets([target], apply=False)
+    assert before["files_found"] == 0
+    assert before["dirs_found"] == 0
+
+    fixed = rpd.audit_targets([target], apply=True)
+    assert fixed["files_removed"] == 0
+    assert fixed["dirs_removed"] == 0
+    assert sub_file.is_file()
+
+
+def test_audits_and_cleans_obsolete_exclude_in_bare_anchor_without_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    plat = cfg.detect_platform()
+
+    bare = tmp_path / "bare.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare", "-q")
+    exclude = bare / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_bytes(f"*.log\n{si.EXCLUDE_RULE}\n".encode("utf-8"))
+
+    _write_repos_yaml(tmp_path, {
+        "bare-demo": {"class": "worktree", plat: str(bare)},
+    })
+
+    before = rpd.doctor_report(apply=False)
+    assert before["checked"] == 1
+    assert before["affected"] == 1
+    assert before["exclude_rules_found"] == 1
+    assert before["exclude_rules_removed"] == 0
+    assert si.EXCLUDE_RULE.encode("utf-8") in exclude.read_bytes()
+
+    fixed = rpd.doctor_report(apply=True)
+    assert fixed["checked"] == 1
+    assert fixed["exclude_rules_found"] == 1
+    assert fixed["exclude_rules_removed"] == 1
+    assert exclude.read_bytes() == b"*.log\n"
+
+    after = rpd.doctor_report(apply=False)
+    assert after["affected"] == 0
+    assert after["exclude_rules_found"] == 0
+
+
+def test_worktree_discovery_failure_reported_instead_of_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    plat = cfg.detect_platform()
+
+    anchor = _repo(tmp_path / "anchor")
+    _write_repos_yaml(tmp_path, {
+        "demo": {"class": "worktree", plat: str(anchor)},
+    })
+    monkeypatch.setattr(
+        rpd,
+        "_clone_worktree_paths",
+        lambda *_a, **_k: (None, "TimeoutExpired: git worktree list timed out"),
+    )
+
+    report = rpd.doctor_report(apply=False)
+    assert report["checked"] == 1
+    assert report["affected"] == 1
+    assert report["failure_count"] == 1
+    items = cast(list[dict[str, object]], report["items"])
+    assert any(
+        "cannot list linked worktrees" in msg
+        for msg in cast(list[str], items[0]["failures"])
+    )
+
+    doctor_render.render_retired_projection_report(report, applied=False)
+    rendered = capfd.readouterr().out
+    assert "1 failed" in rendered
+    assert "cannot list linked worktrees" in rendered
+    assert "clean (" not in rendered

@@ -40,12 +40,14 @@ from . import (
 
 @dataclass(frozen=True)
 class CheckoutTarget:
-    """One local Git checkout selected for retired-projection inspection."""
+    """One local Git checkout (or bare anchor) selected for inspection."""
 
     repo: str
     kind: str  # "anchor" | "worktree"
     path: Path
     worktree_id: str = ""
+    is_bare: bool = False
+    discovery_error: str = ""
 
 
 @dataclass
@@ -156,12 +158,14 @@ def _is_plain_directory(path: Path) -> bool:
     return info is not None and not si._is_link(info) and stat.S_ISDIR(info.st_mode)
 
 
-def _clone_worktree_paths(root: Path, *, deadline: float | None) -> list[Path] | None:
-    """List non-bare worktree paths of *root*'s Git clone, or None on error."""
+def _clone_worktree_paths(
+    root: Path, *, deadline: float | None,
+) -> tuple[list[Path] | None, str | None]:
+    """List non-bare worktree paths of *root*'s Git clone, or return an error."""
     try:
         listing = si._git(root, "worktree", "list", "--porcelain", "-z", deadline=deadline)
-    except Exception:  # noqa: BLE001 -- doctor must never crash on one broken repo
-        return None
+    except Exception as exc:  # noqa: BLE001 -- doctor must never crash on one broken repo
+        return None, f"{type(exc).__name__}: {exc}"
     paths: list[Path] = []
     current: Path | None = None
     is_bare = False
@@ -178,7 +182,7 @@ def _clone_worktree_paths(root: Path, *, deadline: float | None) -> list[Path] |
             is_bare = True
     if current is not None and not is_bare:
         paths.append(current)
-    return paths
+    return paths, None
 
 
 def _read_repos_registry() -> repos.ReposRegistry | None:
@@ -237,7 +241,7 @@ def discover_checkouts(
             return
         if not _is_plain_directory(target.path):
             return
-        if not _has_git_marker(target.path):
+        if not target.is_bare and not _has_git_marker(target.path):
             return
         if _is_reference_path(target.path):
             return
@@ -288,21 +292,35 @@ def discover_checkouts(
             has_git = dirs is not None
             has_broken_git = dir_err is not None
             is_bare = (not has_git) and (not has_broken_git) and bare_anchor_sync.is_bare(anchor_path)
-            if has_git or has_broken_git:
-                _add(CheckoutTarget(repo=entry.name, kind="anchor", path=anchor_path))
+            linked: list[Path] = []
+            discovery_error = ""
             if has_git or is_bare:
-                linked = _clone_worktree_paths(anchor_path, deadline=deadline) or []
-                for wt_path in linked:
-                    if _norm_key(wt_path) == _norm_key(anchor_path):
-                        continue
-                    _add(
-                        CheckoutTarget(
-                            repo=entry.name,
-                            kind="worktree",
-                            path=wt_path,
-                            worktree_id=wt_path.name,
-                        )
+                listed, list_err = _clone_worktree_paths(anchor_path, deadline=deadline)
+                if listed is None:
+                    discovery_error = f"cannot list linked worktrees: {list_err}"
+                else:
+                    linked = listed
+            if has_git or has_broken_git or is_bare:
+                _add(
+                    CheckoutTarget(
+                        repo=entry.name,
+                        kind="anchor",
+                        path=anchor_path,
+                        is_bare=is_bare,
+                        discovery_error=discovery_error,
                     )
+                )
+            for wt_path in linked:
+                if _norm_key(wt_path) == _norm_key(anchor_path):
+                    continue
+                _add(
+                    CheckoutTarget(
+                        repo=entry.name,
+                        kind="worktree",
+                        path=wt_path,
+                        worktree_id=wt_path.name,
+                    )
+                )
 
     projects = sorted({*project_names, *([active_project] if active_project else [])})
     current_platform = cfg.detect_platform()
@@ -661,16 +679,23 @@ def _audit_metadata(
     git_dir: Path,
     *,
     apply: bool,
+    skipped: list[str],
     failures: list[str],
 ) -> tuple[int, int]:
     """Inspect (and when *apply*, remove) retired local-guidance metadata files."""
+    anchor = os.path.normcase(os.path.realpath(git_dir / si._METADATA_DIRECTORY))
     paths = si._list_retired_metadata(git_dir)
     if not paths or not apply:
         return len(paths), 0
     removed = 0
     for path in paths:
-        info = si._lstat(path)
-        if info is None or si._is_link(info) or not stat.S_ISREG(info.st_mode):
+        if not si._metadata_path_safe(git_dir, path, anchor):
+            if si._lstat(path) is not None:
+                _add_unique(
+                    skipped,
+                    f"left retired metadata {path.name} unchanged because "
+                    f"{si._METADATA_DIRECTORY} is no longer a plain directory",
+                )
             continue
         try:
             path.unlink()
@@ -689,6 +714,14 @@ def _audit_one_checkout(
     deadline: float | None,
 ) -> _CheckoutAudit | None:
     root = Path(os.path.abspath(str(target.path)))
+    initial_failures = [target.discovery_error] if target.discovery_error else []
+    if target.is_bare:
+        return _CheckoutAudit(
+            target=target,
+            root=root,
+            common_dir=root,
+            failures=initial_failures,
+        )
     directories, dir_err = _safe_git_directories(root)
     if dir_err is not None:
         return _CheckoutAudit(
@@ -696,12 +729,14 @@ def _audit_one_checkout(
             root=root,
             common_dir=None,
             namespace_blocked=True,
-            failures=[dir_err],
+            failures=[*initial_failures, dir_err],
         )
     if directories is None:
         return None
     git_dir, common_dir = directories
-    audit = _CheckoutAudit(target=target, root=root, common_dir=common_dir)
+    audit = _CheckoutAudit(
+        target=target, root=root, common_dir=common_dir, failures=initial_failures,
+    )
     try:
         gen_found, gen_removed, gen_dir_found, gen_dirs_removed, gen_blocked = _audit_retired_tree(
             root,
@@ -718,7 +753,9 @@ def _audit_one_checkout(
         audit.retired_dirs_removed += gen_dirs_removed
         audit.namespace_blocked = gen_blocked
 
-        meta_found, meta_removed = _audit_metadata(git_dir, apply=apply, failures=audit.failures)
+        meta_found, meta_removed = _audit_metadata(
+            git_dir, apply=apply, skipped=audit.skipped, failures=audit.failures,
+        )
         audit.metadata_found = meta_found
         audit.metadata_removed = meta_removed
 
@@ -780,9 +817,11 @@ def _audit_shared_excludes(
                 continue
 
             if apply:
+                own_present = (
+                    False if rep.target.is_bare else si._namespace_state(rep.root) != "absent"
+                )
                 still_present = (
-                    si._namespace_state(rep.root) != "absent"
-                    or si._other_worktree_has_namespace(rep.root, deadline=deadline)
+                    own_present or si._other_worktree_has_namespace(rep.root, deadline=deadline)
                 )
                 if still_present:
                     _add_unique(
@@ -794,8 +833,8 @@ def _audit_shared_excludes(
                 rep.exclude_found = True
                 rep.exclude_removed = si._remove_exclude_rule(common_dir)
             else:
-                scanned_by_key = {_norm_key(a.root): a for a in group}
-                worktrees = _clone_worktree_paths(rep.root, deadline=deadline)
+                scanned_by_key = {_norm_key(a.root): a for a in group if not a.target.is_bare}
+                worktrees, _ = _clone_worktree_paths(rep.root, deadline=deadline)
                 if worktrees is None:
                     retained = True
                 else:

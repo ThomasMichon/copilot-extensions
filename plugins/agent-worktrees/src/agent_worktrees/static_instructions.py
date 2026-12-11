@@ -247,8 +247,11 @@ def _namespace_state(root: Path) -> str:
 
 
 def _tracked_under(root: Path, namespace: str, *, deadline: float | None) -> set[str]:
-    # Include staged removals so an in-progress index change is never undone.
-    pathspec = f":(icase){namespace}"
+    # Include staged removals so an in-progress index change is never undone,
+    # and match from the top-level path segment so ancestor gitlinks (such as
+    # an uninitialized submodule at ``.github/copilot``) are always returned.
+    top = namespace.split("/", 1)[0]
+    pathspec = f":(icase){top}"
     output = (
         _git(root, "ls-files", "-z", "--", pathspec, deadline=deadline)
         + _git(
@@ -496,9 +499,31 @@ def _list_retired_metadata(git_dir: Path) -> list[Path]:
     return found
 
 
+def _metadata_path_safe(git_dir: Path, path: Path, anchor: str) -> bool:
+    """Return whether *path* is still a regular file inside a plain metadata dir."""
+    directory = git_dir / _METADATA_DIRECTORY
+    dir_info = _lstat(directory)
+    if dir_info is None or _is_link(dir_info) or not stat.S_ISDIR(dir_info.st_mode):
+        return False
+    try:
+        resolved_dir = os.path.normcase(os.path.realpath(directory))
+        resolved_path = os.path.normcase(os.path.realpath(path))
+        if resolved_dir != anchor or os.path.commonpath([resolved_path, anchor]) != anchor:
+            return False
+    except (OSError, ValueError):
+        return False
+    entry = _lstat(path)
+    return entry is not None and not _is_link(entry) and stat.S_ISREG(entry.st_mode)
+
+
 def _remove_retired_metadata(git_dir: Path) -> None:
-    for path in _list_retired_metadata(git_dir):
-        path.unlink(missing_ok=True)
+    anchor = os.path.normcase(os.path.realpath(git_dir / _METADATA_DIRECTORY))
+    paths = _list_retired_metadata(git_dir)
+    if not paths:
+        return
+    for path in paths:
+        if _metadata_path_safe(git_dir, path, anchor):
+            path.unlink(missing_ok=True)
 
 
 def cleanup(root: str | Path, *, deadline: float | None = None) -> CleanupResult:
