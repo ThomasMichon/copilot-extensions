@@ -235,9 +235,10 @@ def _extract_selected_archive(
     *,
     selected_paths: set[str],
     deadline: float,
-) -> dict[str, str]:
-    """Extract only ``selected_paths`` as ordinary files and return ``{rel: sha256}``."""
+) -> tuple[dict[str, str], list[str]]:
+    """Extract only ``selected_paths`` as ordinary files and return ``({rel: sha256}, executable_files)``."""
     digests: dict[str, str] = {}
+    executable_files: list[str] = []
     created_dirs: set[Path] = set()
     with tarfile.open(archive_path, "r:") as archive:
         for member in archive:
@@ -281,15 +282,18 @@ def _extract_selected_archive(
                     preparation._remaining(deadline)
                     hasher.update(chunk)
                     output.write(chunk)
+            is_executable = bool(member.mode & 0o111)
+            if is_executable:
+                executable_files.append(posix_rel)
             if os.name != "nt":
-                target.chmod(0o755 if member.mode & 0o111 else 0o644)
+                target.chmod(0o755 if is_executable else 0o644)
             digests[posix_rel] = f"sha256:{hasher.hexdigest()}"
     missing = selected_paths - set(digests)
     if missing:
         raise LocalPromotionError(
             f"Promoted marketplace extraction omitted expected file(s): {', '.join(sorted(missing)[:5])}"
         )
-    return digests
+    return digests, sorted(executable_files)
 
 
 def export_marketplace(
@@ -360,7 +364,7 @@ def export_marketplace(
                 composition_tree, "--", *prefixes,
                 deadline=deadline,
             )
-        file_digests = _extract_selected_archive(
+        file_digests, executable_files = _extract_selected_archive(
             archive_path, market_root, selected_paths=selected_paths, deadline=deadline,
         )
     finally:
@@ -374,6 +378,7 @@ def export_marketplace(
         "composition_tree": composition_tree,
         "marketplace_files": manifest_paths,
         "plugins": plugin_records,
+        "executable_files": executable_files,
         "files": dict(sorted(file_digests.items())),
     }
     (staged / MARKETPLACE_MANIFEST_NAME).write_text(
@@ -480,6 +485,14 @@ def verify_marketplace(
         raise LocalPromotionError(
             f"{MARKETPLACE_MANIFEST_NAME} files inventory omits required marketplace/plugin manifests"
         )
+    raw_executables = receipt.get("executable_files")
+    if (
+        not isinstance(raw_executables, list)
+        or any(not isinstance(item, str) or item not in files for item in raw_executables)
+        or len(set(raw_executables)) != len(raw_executables)
+    ):
+        raise LocalPromotionError(f"{MARKETPLACE_MANIFEST_NAME} has invalid executable_files inventory")
+    executable_set = frozenset(raw_executables)
 
     actual_files: set[str] = set()
     for directory, _children, filenames in os.walk(market_root, followlinks=False):
@@ -503,6 +516,13 @@ def verify_marketplace(
         member = _fs.relative_member(market_root, rel, label=f"marketplace {rel}")
         if not member.is_file():
             raise LocalPromotionError(f"Missing promoted marketplace file: {rel}")
+        if os.name != "nt":
+            actual_exec = bool(stat.S_IMODE(member.lstat().st_mode) & 0o111)
+            if actual_exec != (rel in executable_set):
+                raise LocalPromotionError(
+                    f"Promoted marketplace file mode mismatch for {rel}: "
+                    f"executable={actual_exec} != expected={rel in executable_set}"
+                )
         actual_digest = _fs.sha256_file(member, deadline=deadline)
         if actual_digest != expected_digest:
             raise LocalPromotionError(

@@ -861,7 +861,13 @@ def promoted_generation_root(directory: Path, metadata: dict[str, Any]) -> Path:
 
 
 def promoted_marketplace_dir(directory: Path, metadata: dict[str, Any]) -> Path | None:
-    """Return the validated materialized marketplace root for a promoted footprint, or ``None``."""
+    """Return the validated materialized marketplace root for a promoted footprint, or ``None``.
+
+    Local-promotion generations must explicitly declare ``marketplace_dir`` in
+    ``promoted-footprint.json`` (validated into ``metadata["marketplace_root"]``);
+    older generations that only staged manifest JSON stubs under ``marketplace/``
+    without declaring ``marketplace_dir`` return ``None``.
+    """
     marketplace_root = metadata.get("marketplace_root")
     if isinstance(marketplace_root, str) and marketplace_root:
         return Path(marketplace_root)
@@ -873,10 +879,6 @@ def promoted_marketplace_dir(directory: Path, metadata: dict[str, Any]) -> Path 
         ):
             return _validate_marketplace_directory(candidate, content_root=candidate)
         return None
-    gen_root = promoted_generation_root(directory, metadata)
-    fallback = gen_root / "marketplace"
-    if fallback.exists() or fallback.is_symlink():
-        return _validate_marketplace_directory(fallback, content_root=gen_root)
     return None
 
 

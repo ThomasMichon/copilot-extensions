@@ -182,6 +182,18 @@ def test_existing_matches_detects_marketplace_tampering_and_reuses_without_compo
     third_gen = output / rebuilt_extra["manifest"]["generation_dir"]
     assert not (third_gen / "marketplace" / "plugins" / "efforts" / "rogue.txt").exists()
 
+    # 3. On POSIX, stripping execute bits without changing file bytes invalidates reuse and rebuilds.
+    if os.name != "nt":
+        script_path = third_gen / "marketplace" / "plugins" / "demo-app" / "scripts" / "session-start.sh"
+        assert stat.S_IMODE(script_path.stat().st_mode) & 0o111
+        script_path.chmod(0o644)
+        rebuilt_chmod = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+        assert rebuilt_chmod["action"] == "promoted"
+        assert rebuilt_chmod["manifest"]["generation_dir"] != rebuilt_extra["manifest"]["generation_dir"]
+        fourth_gen = output / rebuilt_chmod["manifest"]["generation_dir"]
+        restored = fourth_gen / "marketplace" / "plugins" / "demo-app" / "scripts" / "session-start.sh"
+        assert stat.S_IMODE(restored.stat().st_mode) & 0o111
+
 
 def test_export_marketplace_fails_closed_on_missing_plugin_json_vendor_pointer_and_symlinks(
     tmp_path: Path,

@@ -692,5 +692,21 @@ def test_validate_promoted_directory_validates_marketplace_dir_and_helper(tmp_pa
     with pytest.raises(pf.PromotedFootprintError, match="marketplace directory is missing"):
         pf.validate_promoted_directory(root)
 
+    # 6. Legacy generation with manifest-only marketplace/ and NO marketplace_dir returns None.
+    legacy_root = _make_local_promotion_dir(tmp_path / "legacy-market", gen_id="g0")
+    legacy_market = legacy_root / "generations" / "g0" / "marketplace"
+    (legacy_market / ".github" / "plugin").mkdir(parents=True)
+    (legacy_market / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "./plugins/efforts"}]}),
+        encoding="utf-8",
+    )
+    (legacy_market / "plugins" / "efforts").mkdir(parents=True)
+    (legacy_market / "plugins" / "efforts" / "plugin.json").write_text(
+        json.dumps({"name": "efforts"}), encoding="utf-8",
+    )
+    legacy_validated = pf.validate_promoted_directory(legacy_root)
+    assert "marketplace_root" not in legacy_validated
+    assert pf.promoted_marketplace_dir(legacy_root, legacy_validated) is None
+
 
 
