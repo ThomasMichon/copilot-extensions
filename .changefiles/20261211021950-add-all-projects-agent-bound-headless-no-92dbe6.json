@@ -1,0 +1,9 @@
+{
+  "comment": "Add --all-projects, --agent-bound/--headless, --not-active, --not-final, --sort oldest|newest, and top-level agent_bound/head_session_id fields to list (#16128)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
