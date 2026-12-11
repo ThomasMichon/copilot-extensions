@@ -336,11 +336,11 @@ def read_messages_cached(
     return result
 
 
-def read_lock_pids_cached(
+def read_lock_pids_cached_checked(
     entry: Path,
     loader: Callable[[Path], tuple[list[int], bool]],
-) -> list[int]:
-    """Read lock PIDs via ``loader``, caching settled directories with no locks.
+) -> tuple[list[int], bool]:
+    """Read lock PIDs via ``loader`` and report whether the directory scan succeeded.
 
     Uses ``os.stat(entry)`` directly (never parent ``DirEntry.stat()``), because
     NTFS updates the directory's own ``$STANDARD_INFORMATION`` timestamp on child
@@ -352,14 +352,14 @@ def read_lock_pids_cached(
     if st is None:
         with _lock:
             _empty_lock_dirs.pop(cache_key, None)
-        return []
+        return [], False
     identity = _file_id(st)
     assert identity is not None
     if _is_settled(st, time.time_ns()):
         with _lock:
             if _empty_lock_dirs.get(cache_key) == identity:
                 _empty_lock_dirs.move_to_end(cache_key)
-                return []
+                return [], True
     pids, ok = loader(entry)
     after = _stat_or_none(entry)
     after_id = _file_id(after)
@@ -372,7 +372,15 @@ def read_lock_pids_cached(
     else:
         with _lock:
             _empty_lock_dirs.pop(cache_key, None)
-    return pids
+    return pids, ok
+
+
+def read_lock_pids_cached(
+    entry: Path,
+    loader: Callable[[Path], tuple[list[int], bool]],
+) -> list[int]:
+    """Read lock PIDs via ``loader``, caching settled directories with no locks."""
+    return read_lock_pids_cached_checked(entry, loader)[0]
 
 
 # Bounded tail window (bytes) for coarse rest inference from events.jsonl.

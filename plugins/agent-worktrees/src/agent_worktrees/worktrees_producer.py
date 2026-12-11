@@ -56,32 +56,33 @@ def publish_project_rosters(
 ) -> None:
     from . import __main__ as core, config_cache
 
-    for project in sorted(projects):
-        core._wait_for_lifecycle_priority(lifecycle_priority)
-        with cfg.project_scope(project):
-            try:
-                core._status_monitor_recheck(governance, "pre-mutation:warm-list-cache")
-                with config_cache.project_scope(config_cache_for_project, project):
-                    if roster_publisher is not None:
-                        roster_publisher()
-                    else:
-                        with project_lock if project_lock is not None else contextlib.nullcontext():
-                            warm_list_cache(
-                                interval=interval,
-                                **({"cleanup_owner": segment_cache}
-                                   if segment_cache is not None and git_ops._windows_observation() else {}),
-                            )
-            except core._StatusMonitorGovernanceDeferred:
-                raise
-            except push_timeout.ObservationCleanupError as exc:
-                if segment_cache is None:
+    with worktrees_incremental_liveness.sweep_liveness_scope():
+        for project in sorted(projects):
+            core._wait_for_lifecycle_priority(lifecycle_priority)
+            with cfg.project_scope(project):
+                try:
+                    core._status_monitor_recheck(governance, "pre-mutation:warm-list-cache")
+                    with config_cache.project_scope(config_cache_for_project, project):
+                        if roster_publisher is not None:
+                            roster_publisher()
+                        else:
+                            with project_lock if project_lock is not None else contextlib.nullcontext():
+                                warm_list_cache(
+                                    interval=interval,
+                                    **({"cleanup_owner": segment_cache}
+                                       if segment_cache is not None and git_ops._windows_observation() else {}),
+                                )
+                except core._StatusMonitorGovernanceDeferred:
                     raise
-                segment_cache.retain_unclaimed_cleanup(project, None, exc)
-                if roster_publisher is not None:
-                    print(f"current-roster publication failed for {project}: {exc}", file=sys.stderr)
-            except Exception as exc:
-                if roster_publisher is not None:
-                    print(f"current-roster publication failed for {project}: {exc}", file=sys.stderr)
+                except push_timeout.ObservationCleanupError as exc:
+                    if segment_cache is None:
+                        raise
+                    segment_cache.retain_unclaimed_cleanup(project, None, exc)
+                    if roster_publisher is not None:
+                        print(f"current-roster publication failed for {project}: {exc}", file=sys.stderr)
+                except Exception as exc:
+                    if roster_publisher is not None:
+                        print(f"current-roster publication failed for {project}: {exc}", file=sys.stderr)
 
 
 def publish_active_project(
@@ -813,7 +814,18 @@ def _publish_active_project_records(
     else:
         bare_orphan_wts = reclaim.bare_orphan_worktree_ids()
         bare_orphan_sessions = {}
-    bridge_live_wts = reclaim.live_bridge_worktrees()
+    if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
+        (
+            bridge_live_wts,
+            bridge_live_locks,
+            session_state_dir_mtime_ns,
+            known_bridge_dirs,
+        ) = worktrees_incremental_liveness.collect_bridge_live_observations()
+    else:
+        bridge_live_wts = reclaim.live_bridge_worktrees()
+        bridge_live_locks = {}
+        session_state_dir_mtime_ns = None
+        known_bridge_dirs = frozenset()
     repo = cfg.load_config(cfg.project_dir(project) / "config.yaml", project=project).default_repo
     # Idle records reuse unchanged display observations; point refreshes do not.
     reuse = display_observation_memo.tiers(
@@ -914,16 +926,6 @@ def _publish_active_project_records(
         if hasattr(runtime, "incremental"):
             new_rev = runtime.store.current_revision(project)
             if new_rev is not None:
-                if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
-                    (
-                        bridge_live_locks,
-                        session_state_dir_mtime_ns,
-                        known_bridge_dirs,
-                    ) = worktrees_incremental_liveness.collect_bridge_live_locks(bridge_live_wts)
-                else:
-                    bridge_live_locks = {}
-                    session_state_dir_mtime_ns = None
-                    known_bridge_dirs = frozenset()
                 selection_rows = {row["id"]: _selection_from_row(row) for row in rows}
                 runtime.incremental.put(
                     project,
