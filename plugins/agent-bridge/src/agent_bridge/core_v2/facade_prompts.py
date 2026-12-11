@@ -563,6 +563,7 @@ class _FacadePromptsMixin:
                     and actor.driver is None
                     and snap.state is SessionState.DISCONNECTED
                 )
+                has_managed_backlog = facade._oldest_legacy_managed_created_at(sid) is not None
                 must_queue = (
                     snap.state is SessionState.RUNNING
                     or facade._has_active_turn_task(sid)
@@ -570,6 +571,7 @@ class _FacadePromptsMixin:
                     or disconnected_unverified
                     or sid in facade._handoffs_in_progress
                     or facade._registry.count_pending_prompts(sid) > 0
+                    or has_managed_backlog
                     or facade._is_draining()
                 )
                 if must_queue:
@@ -579,8 +581,15 @@ class _FacadePromptsMixin:
                         caller_id=caller_id,
                         dedup_key=dedup_key,
                     )
-                    if disconnected_unverified:
+                    if snap.state is SessionState.STOPPED and has_managed_backlog and not no_resume and not facade._is_draining():
+                        await facade._check_hosting_policy(fresh, operation="resume")
+                        snap = await actor.ensure()
+                        facade._sync_record(snap, background_recovery_enabled=True)
+                        facade._schedule_managed_message_drain(sid)
+                    elif disconnected_unverified:
                         facade._schedule_pending_drain(sid)
+                    elif has_managed_backlog and snap.state is SessionState.IDLE:
+                        facade._schedule_managed_message_drain(sid)
                     return {
                         "queued": True,
                         "queue_id": qid + _V2_QUEUE_ID_OFFSET,
@@ -668,7 +677,13 @@ class _FacadePromptsMixin:
                 return facade._registry.remove_pending_prompt(
                     record.session_id, queue_id - _V2_QUEUE_ID_OFFSET
                 )
-            return facade._remove_legacy_managed_prompt(record.session_id, queue_id)
+            if facade._remove_legacy_managed_prompt(record.session_id, queue_id):
+                return True
+            # Upgrade compatibility: a pre-offset raw v2 handle is accepted only when that ID
+            # was never issued as a managed-message receipt for this session.
+            if not facade._has_managed_receipt(record.session_id, queue_id):
+                return facade._registry.remove_pending_prompt(record.session_id, queue_id)
+            return False
         return bool(facade._legacy.remove_pending_prompt(session_id, queue_id))
 
     def clear_pending_queue(self, session_id: str) -> None:

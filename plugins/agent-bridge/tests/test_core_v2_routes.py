@@ -217,6 +217,13 @@ def test_managed_message_route_delivers_into_core_v2(
         )
         assert stale_row and stale_row[0]["state"] == "target_changed"
 
+        # Native ACP alias is rejected on canonical-ID endpoints (/messages and /end/exact).
+        r_alias_msg = client.post(
+            f"/api/v1/sessions/acp-{sid}/messages",
+            json={"prompt": "alias rejected", "idempotency_key": "k-alias-1"},
+        )
+        assert r_alias_msg.status_code == 404
+
         # Managed message accepted while stopped is visible via GET /queue and cleared by DELETE /queue.
         r_stop = client.post(f"/api/v1/sessions/{sid}/stop?reap_host=true")
         assert r_stop.status_code == 204
@@ -613,6 +620,9 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
                     )
             finally:
                 facade2._handoffs_in_progress.discard(sid)
+            # 7. Dormant stopped session with background recovery disabled does not keep heartbeat busy.
+            await facade2.stop_session(sid, reap_host=True, allow_background_recovery=False)
+            assert facade2.heartbeat_work_pending() is False
         finally:
             await facade2.shutdown_core_v2()
     finally:
