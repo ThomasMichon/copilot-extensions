@@ -93,7 +93,12 @@ _REGISTER_SQL = (
     "      (json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
     "       AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0) "
     "      OR (json_extract(s.config_json, '$.allow_additional_anchor') = 1 "
-    "          AND json_extract(s.config_json, '$.placement_assigned') = 1)"
+    "          AND json_extract(s.config_json, '$.placement_assigned') = 1 "
+    "          AND NOT EXISTS ("
+    "            SELECT 1 FROM live_sessions ls "
+    "            WHERE ls.session_id = " + CANONICAL_SESSION_SQL + " "
+    "              AND ls.status = 'live' AND ls.registered_at <= s.created_at"
+    "          ))"
     "    ) "
     "    AND ("
     "      (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') = ? AND ? IS NOT NULL) "
@@ -147,7 +152,8 @@ _REGISTER_SQL = (
     "      (json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
     "       AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0) "
     "      OR (json_extract(s.config_json, '$.allow_additional_anchor') = 1 "
-    "          AND json_extract(s.config_json, '$.placement_assigned') = 1)"
+    "          AND json_extract(s.config_json, '$.placement_assigned') = 1 "
+    "          AND NOT (live_sessions.status = 'live' AND live_sessions.registered_at <= s.created_at))"
     "    ) "
     "    AND ("
     "      (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') = ? AND ? IS NOT NULL) "
@@ -375,6 +381,7 @@ def register_live_session_atomic(
                          role, driven_by, venue, process_started_at, origin, now, now,
                          guarded_wt_insert, guarded_wt_insert, legacy_wt_insert, legacy_wt_insert,
                          eff_dir_key, eff_dir_key,
+                         cur_sid, cur_sid,
                          guarded_wt_insert, guarded_wt_insert, eff_dir_key, eff_dir_key,
                          guarded_wt_update, guarded_wt_update, legacy_wt_update, legacy_wt_update,
                          eff_dir_key, eff_dir_key,

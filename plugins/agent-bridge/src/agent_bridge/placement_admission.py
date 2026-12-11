@@ -255,7 +255,7 @@ def _dir_keys(raw: str | None) -> frozenset[str]:
 
 
 def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
-    """Return managed bridge IDs, native ACP IDs, and fresh live CLI IDs known for worktree_id."""
+    """Return managed bridge IDs, native ACP IDs, and unconcluded local CLI IDs known for worktree_id."""
     known: set[str] = set()
     for session in mgr.list_sessions():
         sid = getattr(session, "session_id", None)
@@ -265,16 +265,34 @@ def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
         if acp_id:
             known.add(acp_id)
     db = getattr(mgr, "db", None)
-    list_live = getattr(db, "list_fresh_live_sessions", None)
-    if callable(list_live):
+    if db is not None:
         local_host = _manager_local_machine(mgr)
         foreign_hosts = _manager_foreign_machines(mgr)
-        for live in list_live(worktree_id, now=time.time()):
-            if not _is_local_live_row(live, local_host, foreign_machines=foreign_hosts):
-                continue
-            sid = live.get("session_id")
-            if isinstance(sid, str) and sid:
-                known.add(sid)
+        exec_read = getattr(db, "execute_read", None)
+        if callable(exec_read):
+            try:
+                rows = exec_read(
+                    "SELECT session_id, machine, venue FROM live_sessions "
+                    "WHERE worktree_id = ? AND status != 'taken-over'",
+                    (worktree_id,),
+                )
+            except Exception:
+                rows = []
+            for row in rows:
+                if not _is_local_live_row(dict(row), local_host, foreign_machines=foreign_hosts):
+                    continue
+                sid = row["session_id"]
+                if isinstance(sid, str) and sid:
+                    known.add(sid)
+        else:
+            list_live = getattr(db, "list_fresh_live_sessions", None)
+            if callable(list_live):
+                for live in list_live(worktree_id, now=time.time()):
+                    if not _is_local_live_row(live, local_host, foreign_machines=foreign_hosts):
+                        continue
+                    sid = live.get("session_id")
+                    if isinstance(sid, str) and sid:
+                        known.add(sid)
     return known
 
 
@@ -786,6 +804,29 @@ def check_placement_before_start(
                 )
     local_host = _manager_local_machine(manager)
     foreign_hosts = _manager_foreign_machines(manager)
+    if worktree_id and not allow_additional_anchor:
+        stale_candidates = [
+            row["session_id"]
+            for row in manager.db.execute_read(
+                "SELECT session_id, machine, venue FROM live_sessions "
+                "WHERE worktree_id = ? AND status != 'taken-over'",
+                (worktree_id,),
+            )
+            if row["session_id"] not in exclude
+            and _is_local_live_row(dict(row), local_host, foreign_machines=foreign_hosts)
+        ]
+        if stale_candidates:
+            from .worktree_head import resolve_head
+
+            head = resolve_head(worktree_id)
+            if head.active and head.head_session in stale_candidates:
+                raise PlacementAdmissionError(
+                    "placement_assigned",
+                    f"Workspace {worktree_id} has an unconcluded CLI session ({head.head_session}); "
+                    "attach/resume or explicitly end it before creating another",
+                    worktree_id=worktree_id,
+                    existing_session_id=head.head_session,
+                )
     live_overrides = prepare_live_session_canonical_cwds(
         manager.db,
         local_machine=local_host,

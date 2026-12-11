@@ -716,6 +716,155 @@ def test_primary_and_additional_anchor_can_each_resume_while_other_is_active(
     assert blocked.value.detail()["existing_session_id"] == "unrelated-holder"
 
 
+def test_core_v2_resync_enforces_placement_admission_and_restores_ownership_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core V2 resync_session checks CLI conflicts and restores directory ownership in both orders."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    dir_a = tmp_path / "v2-resync-a"
+    dir_b = tmp_path / "v2-resync-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # Order A: stop A -> CLI registers in dir_a -> resync_session(A) refuses placement_assigned!
+        ra = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-sync-a", "caller_id": "k-sync-a", "target_dir": str(dir_a)},
+        )
+        assert ra.status_code == 200, ra.text
+        sid_a = ra.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_a))
+        assert db.register_live_session(
+            session_id="cli-resync-a", machine=host, cwd=str(dir_a),
+            worktree_id=None, repo="example", branch="main", pid=9991, role="worker", now=time.time(),
+        ) == "live"
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            asyncio.run(facade.resync_session(sid_a))
+        assert blocked.value.code == "placement_assigned"
+
+        # Order B: stop B -> resync_session(B) succeeds and restores ownership -> CLI is refused reserved!
+        rb = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-sync-b", "caller_id": "k-sync-b", "target_dir": str(dir_b)},
+        )
+        assert rb.status_code == 200, rb.text
+        sid_b = rb.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_b))
+        asyncio.run(facade.resync_session(sid_b))
+        assert db.register_live_session(
+            session_id="cli-resync-b", machine=host, cwd=str(dir_b),
+            worktree_id=None, repo="example", branch="main", pid=9992, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_incumbent_cli_heartbeats_succeed_beside_additional_anchor_while_new_cli_refused(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """CLI registration -> additional-anchor creation -> incumbent CLI keeps heartbeating; new CLI refused."""
+    anchor_dir = tmp_path / "anchor-cli-incumbent"
+    anchor_dir.mkdir()
+    anchor_norm = norm_path(str(anchor_dir))
+    assert anchor_norm is not None
+    now = time.time()
+    host = local_machine_key()
+
+    # 1. Incumbent CLI registers at the anchor.
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now,
+    ) == "live"
+
+    # 2. Additional-anchor bridge is admitted beside the incumbent CLI.
+    tmp_db.create_session(
+        "add-bridge", "add-bridge", "example", str(anchor_dir), "local", "idle", now + 1,
+        target_json=SpawnTarget(
+            type="local", cwd=str(anchor_dir), project="example",
+            worktree_id="example@anchor", explicit_cwd=True,
+        ).to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=True,
+    )
+
+    # 3. Incumbent CLI's subsequent heartbeats (both with cwd and ID-only) MUST succeed!
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now + 30,
+    ) == "live"
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=None, cwd=None,
+        worktree_id=None, repo=None, branch=None, pid=9993, role=None, now=now + 60,
+    ) == "live"
+
+    # 4. A brand-new unrelated CLI registration at the same anchor is still refused as reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-newcomer", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9994, role="worker", now=now + 61,
+    ) == "reserved"
+
+
+def test_expired_cli_heartbeat_with_unconcluded_head_blocks_replacement_while_orphan_permitted(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired CLI heartbeat whose native Worktrees head is still active blocks replacement; orphaned head is allowed."""
+    from fastapi import HTTPException
+    from agent_bridge.routes.sessions import _enforce_worktree_head_guard
+    from agent_bridge.worktree_head import HeadInfo
+
+    wt_dir = tmp_path / "wt-expired-cli"
+    wt_dir.mkdir()
+    stale_ts = time.time() - 3600.0
+    host = local_machine_key()
+
+    assert tmp_db.register_live_session(
+        session_id="cli-disconnected-1", machine=host, cwd=str(wt_dir),
+        worktree_id="wt-exp-1", repo="example", branch="main", pid=9995, role="worker", now=stale_ts,
+    ) == "live"
+    tmp_db.execute_write("UPDATE live_sessions SET status='expired' WHERE session_id='cli-disconnected-1'")
+    mgr = SessionManager(tmp_db)
+
+    # 1. Native Worktrees head still points to the disconnected CLI -> BOTH head guard & preflight refuse!
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=True, occupied=True, head_session="cli-disconnected-1", state="active", tracked=True,
+        ),
+    )
+    with pytest.raises(HTTPException) as head_blocked:
+        _enforce_worktree_head_guard("wt-exp-1", mgr)
+    assert head_blocked.value.status_code == 409
+
+    with pytest.raises(PlacementAdmissionError) as preflight_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir), project="example",
+                worktree_id="wt-exp-1", explicit_cwd=True,
+            ),
+        )
+    assert preflight_blocked.value.code == "placement_assigned"
+    assert preflight_blocked.value.detail()["existing_session_id"] == "cli-disconnected-1"
+
+    # 2. Genuinely orphaned head (unknown to Bridge) is still permitted by the head guard.
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=True, occupied=True, head_session="never-known-orphan", state="active", tracked=True,
+        ),
+    )
+    _enforce_worktree_head_guard("wt-exp-1", mgr)
+
+
+
 
 
 
