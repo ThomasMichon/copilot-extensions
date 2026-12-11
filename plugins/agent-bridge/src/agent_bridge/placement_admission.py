@@ -445,6 +445,7 @@ def assert_placement_free_in_tx(
     anchor_dir: str | None = None,
     anchor_dir_keys: frozenset[str] = frozenset(),
     allow_additional_anchor: bool = False,
+    is_handoff_replacement: bool = False,
     require_no_anchor_custody: bool = False,
     exclude_session_ids: tuple[str, ...] = (),
     now: float | None = None,
@@ -496,7 +497,7 @@ def assert_placement_free_in_tx(
         return
 
     if worktree_id:
-        skip_additional = bool(eff_anchor_keys and exclude)
+        skip_additional = bool(eff_anchor_keys and is_handoff_replacement)
         for row in conn.execute(
             "SELECT id, status, "
             "CASE WHEN json_valid(config_json) = 1 "
@@ -639,7 +640,7 @@ def assert_placement_free_in_tx(
             now=ts,
             local_machine=local_host,
             foreign_machines=foreign_machines,
-            skip_additional_coresidents=bool(exclude),
+            skip_additional_coresidents=is_handoff_replacement,
             live_canonical_overrides=overrides,
             session_canonical_overrides=sess_overrides,
         )
@@ -793,6 +794,7 @@ def check_placement_before_start(
             anchor_dir=placement_anchor_dir,
             anchor_dir_keys=anchor_keys,
             allow_additional_anchor=allow_additional_anchor,
+            is_handoff_replacement=bool(exclude),
             require_no_anchor_custody=bool(anchor_keys),
             exclude_session_ids=exclude_session_ids,
             retained_recovery_predicate=manager.db._retained_recovery_held_predicate(conn),

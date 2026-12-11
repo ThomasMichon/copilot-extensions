@@ -89,8 +89,10 @@ def resolve_head(worktree_id: str) -> HeadInfo:
         if worktree_id != writer.request.worktree_id:
             raise AcquisitionRefused("worktree_writer_unconfirmed", "head read changed the original workspace")
         result = _run(
-            ["--project", writer.request.project, "head-session",
-             "--worktree-id", worktree_id, "--json"],
+            [
+                *(["--project", writer.request.project] if writer.request.project else []),
+                "head-session", "--worktree-id", worktree_id, "--json",
+            ],
             cwd=writer.request.worktree_path, owner_prefix=writer.prefix,
         )
         head = parse_head_payload(result.stdout if result else None)

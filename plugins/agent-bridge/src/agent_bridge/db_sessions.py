@@ -162,6 +162,7 @@ class _SessionsMixin:
                     anchor_dir=placement_anchor_dir,
                     anchor_dir_keys=anchor_keys,
                     allow_additional_anchor=allow_additional_anchor,
+                    is_handoff_replacement=bool(replaces),
                     require_no_anchor_custody=bool(anchor_keys),
                     exclude_session_ids=(session_id, *exclude_session_ids),
                     now=now,

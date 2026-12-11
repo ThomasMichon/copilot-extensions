@@ -89,8 +89,12 @@ _REGISTER_SQL = (
     "  WHERE s.target_type = 'local' "
     "    AND s.status IN ('created', 'starting', 'running', 'idle') "
     "    AND json_valid(s.config_json) = 1 "
-    "    AND json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
-    "    AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0 "
+    "    AND ("
+    "      (json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
+    "       AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0) "
+    "      OR (json_extract(s.config_json, '$.allow_additional_anchor') = 1 "
+    "          AND json_extract(s.config_json, '$.placement_assigned') = 1)"
+    "    ) "
     "    AND ("
     "      (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') = ? AND ? IS NOT NULL) "
     "      OR ('dir:' || json_extract(s.config_json, '$.placement_dir') = ? AND ? IS NOT NULL)"
@@ -139,8 +143,12 @@ _REGISTER_SQL = (
     "  WHERE s.target_type = 'local' "
     "    AND s.status IN ('created', 'starting', 'running', 'idle') "
     "    AND json_valid(s.config_json) = 1 "
-    "    AND json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
-    "    AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0 "
+    "    AND ("
+    "      (json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
+    "       AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0) "
+    "      OR (json_extract(s.config_json, '$.allow_additional_anchor') = 1 "
+    "          AND json_extract(s.config_json, '$.placement_assigned') = 1)"
+    "    ) "
     "    AND ("
     "      (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') = ? AND ? IS NOT NULL) "
     "      OR ('dir:' || json_extract(s.config_json, '$.placement_dir') = ? AND ? IS NOT NULL)"
@@ -208,6 +216,23 @@ def register_live_session_atomic(
         else local_machine_key(fallback_machine=getattr(db, "_local_machine", None))
     )
     foreign_hosts = frozenset(getattr(db, "_foreign_machine_keys", frozenset()))
+    from .placement_locality import is_explicitly_foreign_machine
+
+    def _resolve_canon_outside_lock(raw_cwd: str | None) -> str | None:
+        if not raw_cwd:
+            return None
+        cache: dict[str, tuple[float, str]] = getattr(db, "_heartbeat_canon_cache", None) or {}
+        db._heartbeat_canon_cache = cache
+        cached_entry = cache.get(raw_cwd)
+        if cached_entry is not None and (now - cached_entry[0]) < 60.0:
+            return cached_entry[1]
+        resolved = canonical_placement_dir(raw_cwd)
+        if resolved:
+            if len(cache) >= 256:
+                cache.clear()
+            cache[raw_cwd] = (now, resolved)
+        return resolved
+
     prior_row: Any = None
     try:
         prior_rows = db.execute_read(
@@ -225,157 +250,168 @@ def register_live_session_atomic(
         local_host,
         foreign_machines=foreign_hosts,
     )
+    resolved_for_cwd: str | None = None
     canonical_cwd: str | None = None
     if pre_is_local:
         eff_raw_cwd = cwd if cwd is not None else (prior_row["cwd"] if prior_row is not None else None)
         prior_canon = prior_row["canonical_cwd"] if prior_row is not None else None
         prior_raw_cwd = prior_row["cwd"] if prior_row is not None else None
         if prior_canon and eff_raw_cwd is not None and eff_raw_cwd == prior_raw_cwd:
-            # Unchanged heartbeat: reuse stored canonical_cwd with zero filesystem walks.
             canonical_cwd = str(prior_canon)
+            resolved_for_cwd = str(eff_raw_cwd)
         elif eff_raw_cwd:
-            cache: dict[str, tuple[float, str]] = getattr(db, "_heartbeat_canon_cache", None) or {}
-            db._heartbeat_canon_cache = cache
-            cached_entry = cache.get(eff_raw_cwd)
-            if cached_entry is not None and (now - cached_entry[0]) < 60.0:
-                canonical_cwd = cached_entry[1]
-            else:
-                canonical_cwd = canonical_placement_dir(eff_raw_cwd)
-                if canonical_cwd:
-                    if len(cache) >= 256:
-                        cache.clear()
-                    cache[eff_raw_cwd] = (now, canonical_cwd)
-    requested_dir_key = (
-        dir_ownership_key(canonical_cwd) if canonical_cwd else None
-    )
+            canonical_cwd = _resolve_canon_outside_lock(str(eff_raw_cwd))
+            resolved_for_cwd = str(eff_raw_cwd)
+
     conn = db._get_conn()
-    with db._write_lock:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            requested = session_id
-            session_id = db.resolve_live_session_id(session_id)
-            metadata = {
-                "machine": machine, "cwd": cwd, "worktree_id": worktree_id,
-                "repo": repo, "branch": branch, "pid": pid, "role": role,
-                "driven_by": driven_by, "venue": venue,
-                "process_started_at": process_started_at,
-            }
-            existing = conn.execute(
-                "SELECT machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
-                "venue, process_started_at, status, updated_at "
-                "FROM live_sessions WHERE session_id=?", (session_id,),
-            ).fetchone()
-            mismatch = _incarnation_mismatch(
-                existing, machine=machine, pid=pid, process_started_at=process_started_at,
-                aliased=session_id != requested, now=now)
-            if mismatch:
-                conn.rollback()
-                return "incarnation_mismatch"
-            from .dispatch_cli_origin import first_save
-
-            origin = first_save(
-                conn, worktree_id=worktree_id, driven_by=driven_by,
-            ) if existing is None else None
-            membership_changed = (
-                existing is None
-                or existing["status"] != "live"
-                or any(value is not None and value != existing[key]
-                       for key, value in metadata.items())
-                or clear_targeting_metadata
-                and any(existing[key] is not None for key in ("machine", "worktree_id", "repo"))
-            )
-            eff_venue = venue if venue is not None else (existing["venue"] if existing is not None else None)
-            eff_machine = machine if machine is not None else (existing["machine"] if existing is not None else None)
-            eff_machine_str = str(eff_machine) if eff_machine is not None else None
-            from .placement_locality import is_explicitly_foreign_machine
-
-            is_local_eff = eff_venue is None and is_local_machine_name(
-                eff_machine_str,
-                local_host,
-                foreign_machines=foreign_hosts,
-            )
-            is_explicit_foreign = eff_venue is not None or is_explicitly_foreign_machine(
-                eff_machine_str,
-                local_host,
-                foreign_machines=foreign_hosts,
-            )
-            eff_wt = (
-                worktree_id
-                if worktree_id is not None
-                else (existing["worktree_id"] if existing is not None else None)
-            )
-            guarded_wt_insert = worktree_id if is_local_eff else None
-            legacy_wt_insert = None if is_explicit_foreign else worktree_id
-            guarded_wt_update = eff_wt if is_local_eff else None
-            legacy_wt_update = None if is_explicit_foreign else eff_wt
-            existing_canon = (
-                existing["canonical_cwd"] or lexical_path_key(existing["cwd"])
-                if existing is not None
-                else None
-            )
-            eff_dir_key = (
-                (
-                    requested_dir_key
-                    if requested_dir_key is not None
-                    else (dir_ownership_key(existing_canon) if existing_canon else None)
-                )
-                if is_local_eff
-                else None
-            )
-            persisted_canon = canonical_cwd if is_local_eff else None
-            cur = conn.execute(
-                _REGISTER_SQL,
-                (session_id, session_id, machine, cwd, persisted_canon, worktree_id, repo, branch, pid,
-                 role, driven_by, venue, process_started_at, origin, now, now,
-                 guarded_wt_insert, guarded_wt_insert, legacy_wt_insert, legacy_wt_insert,
-                 eff_dir_key, eff_dir_key,
-                 guarded_wt_insert, guarded_wt_insert, eff_dir_key, eff_dir_key,
-                 guarded_wt_update, guarded_wt_update, legacy_wt_update, legacy_wt_update,
-                 eff_dir_key, eff_dir_key,
-                 guarded_wt_update, guarded_wt_update, eff_dir_key, eff_dir_key),
-            )
-            session_id = db.resolve_live_session_id(session_id)  # the id actually written
-            if cur.rowcount != 1:
-                # The 0-row write was the authoritative rejection; derive why.
+    requested = session_id
+    for _attempt in range(3):
+        retry_cwd: str | None = None
+        with db._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur_sid = db.resolve_live_session_id(requested)
+                metadata = {
+                    "machine": machine, "cwd": cwd, "worktree_id": worktree_id,
+                    "repo": repo, "branch": branch, "pid": pid, "role": role,
+                    "driven_by": driven_by, "venue": venue,
+                    "process_started_at": process_started_at,
+                }
                 existing = conn.execute(
-                    "SELECT status FROM live_sessions WHERE session_id=?", (session_id,)
+                    "SELECT machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
+                    "venue, process_started_at, status, updated_at "
+                    "FROM live_sessions WHERE session_id=?", (cur_sid,),
                 ).fetchone()
-                conn.rollback()
-                taken = existing is not None and (existing["status"] or "live") == "taken-over"
-                return "taken-over" if taken else "reserved"
-            if clear_targeting_metadata:
-                # Admission still checks the retained worktree before clearing;
-                # the transaction exposes no stale or partially cleared lineage.
-                conn.execute(
-                    "UPDATE live_sessions SET machine=NULL, worktree_id=NULL, repo=NULL "
-                    "WHERE session_id=?", (session_id,),
+                mismatch = _incarnation_mismatch(
+                    existing, machine=machine, pid=pid, process_started_at=process_started_at,
+                    aliased=cur_sid != requested, now=now)
+                if mismatch:
+                    conn.rollback()
+                    return "incarnation_mismatch"
+                eff_venue = venue if venue is not None else (existing["venue"] if existing is not None else None)
+                eff_machine = machine if machine is not None else (existing["machine"] if existing is not None else None)
+                eff_machine_str = str(eff_machine) if eff_machine is not None else None
+                is_local_eff = eff_venue is None and is_local_machine_name(
+                    eff_machine_str,
+                    local_host,
+                    foreign_machines=foreign_hosts,
                 )
-            if worktree_id is not None:
-                # Bookkeeping, never an admission gate: claim a pending CLI-mode
-                # reservation (its trusted venue too), then fold in a same-process
-                # predecessor (a resume may rename mid-rejoin).
-                if conn.execute(
-                    "UPDATE cli_mode_reservations SET claimed_by_session_id=? "
-                    "WHERE worktree_id=? AND claimed_by_session_id IS NULL AND expires_at > ?",
-                    (session_id, worktree_id, now),
-                ).rowcount == 1:
-                    membership_changed = True
-                    conn.execute(
-                        "UPDATE live_sessions SET cli_mode=1, venue=COALESCE("
-                        "(SELECT venue FROM cli_mode_reservations "
-                        " WHERE worktree_id=? AND claimed_by_session_id=?), venue) "
-                        "WHERE session_id=?",
-                        (worktree_id, session_id, session_id),
+                eff_cwd_in_tx = cwd if cwd is not None else (existing["cwd"] if existing is not None else None)
+                eff_cwd_str = str(eff_cwd_in_tx) if eff_cwd_in_tx is not None else None
+                persisted_canon: str | None = None
+                if is_local_eff and eff_cwd_str:
+                    if existing is not None and existing["canonical_cwd"] and eff_cwd_str == existing["cwd"]:
+                        # Bind strictly to the current persisted cwd inside the tx.
+                        persisted_canon = str(existing["canonical_cwd"])
+                    elif resolved_for_cwd == eff_cwd_str:
+                        persisted_canon = canonical_cwd
+                    elif _attempt < 2:
+                        # Concurrent update changed cwd or locality between pre-read and lock; retry outside lock.
+                        conn.rollback()
+                        retry_cwd = eff_cwd_str
+                    else:
+                        persisted_canon = lexical_path_key(eff_cwd_str)
+                if retry_cwd is not None:
+                    pass
+                else:
+                    from .dispatch_cli_origin import first_save
+
+                    origin = first_save(
+                        conn, worktree_id=worktree_id, driven_by=driven_by,
+                    ) if existing is None else None
+                    membership_changed = (
+                        existing is None
+                        or existing["status"] != "live"
+                        or any(value is not None and value != existing[key]
+                               for key, value in metadata.items())
+                        or clear_targeting_metadata
+                        and any(existing[key] is not None for key in ("machine", "worktree_id", "repo"))
                     )
-                predecessor = _fold_in_predecessor(
-                    conn, worktree_id, session_id, now=now, existing_conversation=existing is not None,
-                )
-                membership_changed = membership_changed or predecessor is not None
-            commit(conn, membership=membership_changed)
-            return "live"
-        except Exception:
-            conn.rollback()
-            raise
+                    is_explicit_foreign = eff_venue is not None or is_explicitly_foreign_machine(
+                        eff_machine_str,
+                        local_host,
+                        foreign_machines=foreign_hosts,
+                    )
+                    eff_wt = (
+                        worktree_id
+                        if worktree_id is not None
+                        else (existing["worktree_id"] if existing is not None else None)
+                    )
+                    guarded_wt_insert = worktree_id if is_local_eff else None
+                    legacy_wt_insert = None if is_explicit_foreign else worktree_id
+                    guarded_wt_update = eff_wt if is_local_eff else None
+                    legacy_wt_update = None if is_explicit_foreign else eff_wt
+                    existing_canon = (
+                        existing["canonical_cwd"] or lexical_path_key(existing["cwd"])
+                        if existing is not None
+                        else None
+                    )
+                    eff_dir_key = (
+                        (
+                            dir_ownership_key(persisted_canon)
+                            if persisted_canon is not None
+                            else (dir_ownership_key(existing_canon) if existing_canon else None)
+                        )
+                        if is_local_eff
+                        else None
+                    )
+                    cur = conn.execute(
+                        _REGISTER_SQL,
+                        (cur_sid, cur_sid, machine, cwd, persisted_canon, worktree_id, repo, branch, pid,
+                         role, driven_by, venue, process_started_at, origin, now, now,
+                         guarded_wt_insert, guarded_wt_insert, legacy_wt_insert, legacy_wt_insert,
+                         eff_dir_key, eff_dir_key,
+                         guarded_wt_insert, guarded_wt_insert, eff_dir_key, eff_dir_key,
+                         guarded_wt_update, guarded_wt_update, legacy_wt_update, legacy_wt_update,
+                         eff_dir_key, eff_dir_key,
+                         guarded_wt_update, guarded_wt_update, eff_dir_key, eff_dir_key),
+                    )
+                    cur_sid = db.resolve_live_session_id(cur_sid)  # the id actually written
+                    if cur.rowcount != 1:
+                        # The 0-row write was the authoritative rejection; derive why.
+                        existing = conn.execute(
+                            "SELECT status FROM live_sessions WHERE session_id=?", (cur_sid,)
+                        ).fetchone()
+                        conn.rollback()
+                        taken = existing is not None and (existing["status"] or "live") == "taken-over"
+                        return "taken-over" if taken else "reserved"
+                    if clear_targeting_metadata:
+                        # Admission still checks the retained worktree before clearing;
+                        # the transaction exposes no stale or partially cleared lineage.
+                        conn.execute(
+                            "UPDATE live_sessions SET machine=NULL, worktree_id=NULL, repo=NULL "
+                            "WHERE session_id=?", (cur_sid,),
+                        )
+                    if worktree_id is not None:
+                        # Bookkeeping, never an admission gate: claim a pending CLI-mode
+                        # reservation (its trusted venue too), then fold in a same-process
+                        # predecessor (a resume may rename mid-rejoin).
+                        if conn.execute(
+                            "UPDATE cli_mode_reservations SET claimed_by_session_id=? "
+                            "WHERE worktree_id=? AND claimed_by_session_id IS NULL AND expires_at > ?",
+                            (cur_sid, worktree_id, now),
+                        ).rowcount == 1:
+                            membership_changed = True
+                            conn.execute(
+                                "UPDATE live_sessions SET cli_mode=1, venue=COALESCE("
+                                "(SELECT venue FROM cli_mode_reservations "
+                                " WHERE worktree_id=? AND claimed_by_session_id=?), venue) "
+                                "WHERE session_id=?",
+                                (worktree_id, cur_sid, cur_sid),
+                            )
+                        predecessor = _fold_in_predecessor(
+                            conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
+                        )
+                        membership_changed = membership_changed or predecessor is not None
+                    commit(conn, membership=membership_changed)
+                    return "live"
+            except Exception:
+                conn.rollback()
+                raise
+        if retry_cwd is not None:
+            canonical_cwd = _resolve_canon_outside_lock(retry_cwd)
+            resolved_for_cwd = retry_cwd
+    return "reserved"
 
 
 def _report_unprovable_legacy_predecessor(conn: Any, worktree_id: str, session_id: str, successor: Any) -> None:

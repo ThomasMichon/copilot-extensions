@@ -772,6 +772,141 @@ def test_direct_anchor_can_handoff_while_additional_anchor_remains_assigned(
     asyncio.run(exercise())
 
 
+def test_id_only_heartbeat_does_not_overwrite_concurrent_cwd_canonical_path(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ID-only heartbeat snapshotting cwd A must not overwrite a concurrently committed cwd B's canonical_cwd."""
+    from agent_bridge import placement_admission as pa
+
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    sub_b = dir_b / "nested"
+    dir_a.mkdir()
+    sub_b.mkdir(parents=True)
+    subprocess.run(["git", "init", str(dir_b)], check=True, capture_output=True)
+    now = time.time()
+    host = pa.local_machine_key()
+    assert tmp_db.register_live_session(
+        session_id="cli-race", machine=host, cwd=str(dir_a),
+        worktree_id="wt-race", repo="example", branch="main", pid=9501, role="worker", now=now,
+    ) == "live"
+
+    real_exec_read = tmp_db.execute_read
+    mutated = False
+
+    def _racy_read(sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+        nonlocal mutated
+        rows = real_exec_read(sql, params)
+        if not mutated and "SELECT cwd, canonical_cwd, machine, venue FROM live_sessions" in sql:
+            mutated = True
+            # Concurrent registration commits sub_b (with canonical root dir_b) after pre-read!
+            tmp_db.execute_write(
+                "UPDATE live_sessions SET cwd=?, canonical_cwd=? WHERE session_id='cli-race'",
+                (str(sub_b), pa.canonical_placement_dir(str(sub_b))),
+            )
+        return rows
+
+    monkeypatch.setattr(tmp_db, "execute_read", _racy_read)
+    assert tmp_db.register_live_session(
+        session_id="cli-race", machine=None, cwd=None,
+        worktree_id=None, repo=None, branch=None, pid=9501, role=None, now=now + 5,
+    ) == "live"
+    row = tmp_db.get_live_session("cli-race")
+    assert row is not None
+    assert row["cwd"] == str(sub_b)
+    assert row["canonical_cwd"] == pa.canonical_placement_dir(str(dir_b))
+
+
+def test_additional_anchor_still_blocks_cli_registration_after_primary_stops_or_ends(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Stopping or ending primary A keeps anchor reserved against CLI registration while additional B is active."""
+    from agent_bridge.placement_admission import local_machine_key
+
+    anchor_dir = tmp_path / "anchor-add-res"
+    anchor_dir.mkdir()
+    anchor_norm = norm_path(str(anchor_dir))
+    assert anchor_norm is not None
+    now = time.time()
+    host = local_machine_key()
+    target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "primary-a", "primary-a", "example", str(anchor_dir), "local", "idle", now,
+        target_json=target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=False,
+    )
+    tmp_db.create_session(
+        "additional-b", "additional-b", "example", str(anchor_dir), "local", "idle", now + 1,
+        target_json=target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=True,
+    )
+
+    # Stopping and releasing primary A must NOT allow CLI into additional B's occupied anchor!
+    tmp_db.update_session_status("primary-a", "stopped", now + 2)
+    tmp_db.release_worktree_ownership(session_id="primary-a")
+    assert tmp_db.register_live_session(
+        session_id="cli-blocked-after-stop", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9601, role="worker", now=now + 3,
+    ) == "reserved"
+    assert tmp_db.register_live_session(
+        session_id="cli-dir-blocked-after-stop", machine=host, cwd=str(anchor_dir),
+        worktree_id=None, repo="example", branch="main", pid=9602, role="worker", now=now + 3,
+    ) == "reserved"
+
+    # Deleting/ending primary A still keeps B blocking CLI registration.
+    tmp_db.delete_session("primary-a", release_ownership=True)
+    assert tmp_db.register_live_session(
+        session_id="cli-blocked-after-end", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9603, role="worker", now=now + 4,
+    ) == "reserved"
+
+    # Once additional B stops, CLI registration is admitted.
+    tmp_db.update_session_status("additional-b", "stopped", now + 5)
+    assert tmp_db.register_live_session(
+        session_id="cli-admitted-after-b-stops", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9604, role="worker", now=now + 6,
+    ) == "live"
+
+
+def test_ordinary_direct_anchor_insert_still_refused_when_sole_incumbent_is_additional_anchor(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Ordinary direct-anchor create_session (no predecessor exclusion) is refused beside an additional-anchor incumbent."""
+    anchor_dir = tmp_path / "anchor-sole-add"
+    anchor_dir.mkdir()
+    anchor_norm = norm_path(str(anchor_dir))
+    assert anchor_norm is not None
+    now = time.time()
+    target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "sole-additional", "sole-additional", "example", str(anchor_dir), "local", "idle", now,
+        target_json=target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=True,
+    )
+    with pytest.raises(PlacementAdmissionError) as refused:
+        tmp_db.create_session(
+            "ordinary-direct", "ordinary-direct", "example", str(anchor_dir), "local", "starting", now + 1,
+            target_json=target.to_json(),
+            placement_worktree_id="example@anchor",
+            placement_anchor_dir=anchor_norm,
+            allow_additional_anchor=False,
+        )
+    assert refused.value.code in {"placement_assigned", "anchor_additional_requires_break_glass"}
+
+
+
 
 
 
