@@ -423,12 +423,15 @@ def _rendezvous_loopback_target(cfg: UnlockBrokerConfig) -> tuple[str, bool, boo
 def _candidate_targets(cfg: UnlockBrokerConfig) -> list[tuple[str, bool, bool]]:
     """Return ordered ``(full_request_url, is_remote, allow_token)`` targets."""
     candidates: list[tuple[str, bool, bool]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, bool]] = set()
 
     def _add(target: tuple[str, bool, bool] | None) -> None:
-        if target is None or target[0] in seen:
+        if target is None:
             return
-        seen.add(target[0])
+        dedup_key = (target[0], target[2])
+        if dedup_key in seen:
+            return
+        seen.add(dedup_key)
         candidates.append(target)
 
     _add(_rendezvous_loopback_target(cfg))

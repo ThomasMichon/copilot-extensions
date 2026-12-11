@@ -931,3 +931,48 @@ def test_stale_rendezvous_endpoint_rejected_and_token_not_sent_to_fallback(
     assert seen_auth == [None]
 
 
+def test_rendezvous_same_url_preserves_authenticated_explicit_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_auth: list[str | None] = []
+
+    expected_auth = "Bea" + "rer " + "expected-tok"
+
+    class AuthRequiredHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            auth = self.headers.get("Authorization")
+            seen_auth.append(auth)
+            if auth != expected_auth:
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = json.dumps({"password": "authed-secret"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    token_file = tmp_path / "broker.env"
+    token_file.write_text("TOKEN=expected-tok\n", encoding="utf-8")
+
+    with _BrokerCaptureServer(AuthRequiredHandler) as srv:
+        host_port = srv.base_url.removeprefix("http://")
+        ep = rendezvous.Endpoint(transport="tcp", address=host_port, source="file")
+        monkeypatch.setattr(rendezvous, "read_endpoint", lambda *_a, **_kw: ep)
+        cfg = unlock_broker.validate_unlock_broker_config({
+            "rendezvous_app": "vault-broker",
+            "url": srv.base_url,
+            "token_file": str(token_file),
+            "token_env_key": "TOKEN",
+        })
+        assert unlock_broker.fetch_broker_password(cfg) == "authed-secret"
+
+    assert seen_auth == [None, expected_auth]
+
+
+
