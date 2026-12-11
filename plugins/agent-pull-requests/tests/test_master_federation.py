@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -9,11 +10,16 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fleet_manager.gateway_service_channel import BODY_BYTES
+from fleet_manager.gateway_service_handler import RequestLifetime
+from fleet_manager.local_service_handler import LocalCallerContext, LocalServiceRequest
 
 from agent_pull_requests import __main__ as cli_main
+from agent_pull_requests import repository_gateway, watch_entry
 from agent_pull_requests.master_federation import (
     SCHEMA,
     MasterClient,
@@ -23,18 +29,31 @@ from agent_pull_requests.master_federation import (
     federated_fetch,
     load_master_config,
 )
+from agent_pull_requests.repository_contract import RepositoryIdentity
+from agent_pull_requests.repository_projection import RepositoryProjection
+from agent_pull_requests.repository_subscriptions import PROTOCOL as REPOSITORY_PROTOCOL
 from agent_pull_requests.watch_contract import PRSnapshot
 from agent_pull_requests.watch_daemon import WatchDaemon
+from agent_pull_requests.watch_gateway import WatchGateway, WatchScopeBinding
+from agent_pull_requests.watch_provider import decode_snapshot
+from agent_pull_requests.watch_replay import ConsumerScope
+from agent_pull_requests.watch_replay_store import ReplayStore
 
 
-class _FakeMasterServer:
-    """In-process loopback master HTTP server implementing agent-pull-requests.master/v1."""
+class _FakeRepositoryGatewayServer:
+    """In-process loopback HTTP server speaking the shipped /v1/repositories/* wire contract."""
 
     def __init__(self, *, required_auth: str | None = None) -> None:
         self.required_auth = required_auth
         self.received_headers: list[dict[str, str]] = []
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
         self.now = int(time.time())
+        self.namespace = "ns-test"
+        self.repo_key = "1" * 64
+        self.identity_repo = "owner/sample"
+        self.extra_repos: list[dict[str, Any]] = []
+        self.malformed_list_next = False
+        self.fail_list_next = False
         self.inventory_outcome = "complete"
         self.inventory_observed_at = self.now
         self.pr_observed_at = self.now
@@ -42,6 +61,7 @@ class _FakeMasterServer:
         self.merged = False
         self.head_sha = "a" * 40
         self.reviews: list[dict[str, Any]] = []
+        self.reviews_complete: bool | None = True
         self.redirect_next = False
         self.oversized_next = False
         server_ref = self
@@ -63,9 +83,9 @@ class _FakeMasterServer:
                 return True
 
             def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
-                body = (json.dumps(payload) + "\n").encode("utf-8")
+                body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
-                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -80,26 +100,72 @@ class _FakeMasterServer:
                     self.end_headers()
                     return
                 server_ref.requests.append(("GET", self.path, None))
-                if self.path == "/v1/master/health":
+                if self.path == "/v1/repositories":
+                    if server_ref.fail_list_next:
+                        server_ref.fail_list_next = False
+                        self._send_json({"error": "unavailable"}, status=503)
+                        return
+                    if server_ref.malformed_list_next:
+                        server_ref.malformed_list_next = False
+                        self._send_json({"error": "not_ready"}, status=200)
+                        return
+                    repos = [
+                        {
+                            "target": "sample-repo",
+                            "identity": {
+                                "namespace": server_ref.namespace,
+                                "provider": "github",
+                                "endpoint": "https://api.github.com",
+                                "account": "reviewer-a",
+                                "repo": server_ref.identity_repo,
+                            },
+                            "inventory": {
+                                "outcome": server_ref.inventory_outcome,
+                                "observed_at": server_ref.inventory_observed_at,
+                            },
+                            "known_members": 1,
+                        },
+                        *server_ref.extra_repos,
+                    ]
                     self._send_json(
                         {
-                            "schema": "agent-pull-requests.master/v1",
-                            "version": 1,
-                            "state": "ready",
-                            "now": server_ref.now,
-                            "repositories": [
-                                {
-                                    "target": "sample-repo",
-                                    "provider": "github",
-                                    "endpoint": "https://api.github.com",
-                                    "repo": "owner/sample",
-                                    "account": "reviewer-a",
-                                    "inventory": {
-                                        "outcome": server_ref.inventory_outcome,
-                                        "observed_at": server_ref.inventory_observed_at,
-                                    },
-                                }
-                            ],
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repositories": repos,
+                        }
+                    )
+                    return
+                if self.path == "/v1/repositories/sample-repo/capabilities":
+                    self._send_json(
+                        {
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": server_ref.repo_key,
+                            "target": "sample-repo",
+                            "identity": {
+                                "namespace": server_ref.namespace,
+                                "provider": "github",
+                                "endpoint": "https://api.github.com",
+                                "account": "reviewer-a",
+                                "repo": server_ref.identity_repo,
+                            },
+                        }
+                    )
+                    return
+                if self.path == "/v1/repositories/added-repo/capabilities":
+                    self._send_json(
+                        {
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": "2" * 64,
+                            "target": "added-repo",
+                            "identity": {
+                                "namespace": server_ref.namespace,
+                                "provider": "github",
+                                "endpoint": "https://api.github.com",
+                                "account": "reviewer-a",
+                                "repo": "owner/added",
+                            },
                         }
                     )
                     return
@@ -120,8 +186,10 @@ class _FakeMasterServer:
                 raw = self.rfile.read(length)
                 body = json.loads(raw.decode("utf-8")) if raw else {}
                 server_ref.requests.append(("POST", self.path, body))
-                if self.path == "/v1/master/query":
-                    req = body.get("request") or {}
+                assert body.get("protocol") == REPOSITORY_PROTOCOL
+                assert body.get("namespace") == server_ref.namespace
+                req = body.get("request") or {}
+                if self.path == "/v1/repositories/sample-repo/query":
                     num = req.get("number", 42)
                     pulls = []
                     if num == 42:
@@ -143,52 +211,133 @@ class _FakeMasterServer:
                                     "title": "Federated sample PR",
                                     "draft": False,
                                     "reviews": list(server_ref.reviews),
+                                    "reviews_complete": server_ref.reviews_complete,
                                     "updated_at": "2026-12-11T08:00:00Z",
                                 },
                             }
                         )
                     self._send_json(
                         {
-                            "identity": {
-                                "namespace": "ns-test",
-                                "provider": "github",
-                                "endpoint": "https://api.github.com",
-                                "account": "reviewer-a",
-                                "repo": "owner/sample",
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": server_ref.repo_key,
+                            "target": "sample-repo",
+                            "result": {
+                                "identity": {
+                                    "namespace": server_ref.namespace,
+                                    "provider": "github",
+                                    "endpoint": "https://api.github.com",
+                                    "account": "reviewer-a",
+                                    "repo": server_ref.identity_repo,
+                                },
+                                "inventory": {
+                                    "outcome": server_ref.inventory_outcome,
+                                    "observed_at": server_ref.inventory_observed_at,
+                                    "pages": 1,
+                                    "error": "",
+                                    "last_complete_at": server_ref.inventory_observed_at,
+                                },
+                                "pulls": pulls,
+                                "more": False,
+                                "cursor": 7,
+                                "now": server_ref.now,
                             },
-                            "inventory": {
-                                "outcome": server_ref.inventory_outcome,
-                                "observed_at": server_ref.inventory_observed_at,
-                                "pages": 1,
-                                "error": "",
-                                "last_complete_at": server_ref.inventory_observed_at,
-                            },
-                            "pulls": pulls,
-                            "more": False,
-                            "cursor": 7,
-                            "now": server_ref.now,
                         }
                     )
                     return
-                if self.path == "/v1/master/worklists":
+                if self.path == "/v1/repositories/added-repo/query":
                     self._send_json(
                         {
-                            "protocol": "agent-pull-requests.repository-worklists/v1",
-                            "counts": {"actionable": 1, "waiting": 0, "unavailable": 0, "none": 0},
-                            "total": 1,
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": "2" * 64,
+                            "target": "added-repo",
+                            "result": {
+                                "identity": {
+                                    "namespace": server_ref.namespace,
+                                    "provider": "github",
+                                    "endpoint": "https://api.github.com",
+                                    "account": "reviewer-a",
+                                    "repo": "owner/added",
+                                },
+                                "inventory": {
+                                    "outcome": "complete",
+                                    "observed_at": server_ref.now,
+                                    "pages": 1,
+                                    "error": "",
+                                    "last_complete_at": server_ref.now,
+                                },
+                                "pulls": [
+                                    {
+                                        "number": 9,
+                                        "member": True,
+                                        "observed_at": server_ref.now,
+                                        "error": "",
+                                        "facts": {
+                                            "provider": "github",
+                                            "pr_state": "open",
+                                            "merged": False,
+                                            "head_sha": "d" * 40,
+                                            "base_ref": "main",
+                                            "base_sha": "e" * 40,
+                                            "mergeable": True,
+                                            "checks_state": "success",
+                                            "title": "Added repo PR",
+                                            "draft": False,
+                                            "reviews": [],
+                                            "reviews_complete": True,
+                                            "updated_at": "2026-12-11T08:00:00Z",
+                                        },
+                                    }
+                                ],
+                                "more": False,
+                                "cursor": 1,
+                                "now": server_ref.now,
+                            },
                         }
                     )
                     return
-                if self.path == "/v1/master/next-actions":
+                if self.path == "/v1/repositories/sample-repo/worklists":
                     self._send_json(
                         {
-                            "protocol": "agent-pull-requests.repository-next-actions/v1",
-                            "actions": [{"pr": 42, "action": "initial_verdict"}],
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": server_ref.repo_key,
+                            "target": "sample-repo",
+                            "result": {
+                                "protocol": "agent-pull-requests.repository-worklists/v1",
+                                "counts": {
+                                    "actionable": 1, "waiting": 0, "unavailable": 0, "none": 0,
+                                },
+                                "total": 1,
+                            },
                         }
                     )
                     return
-                if self.path == "/v1/master/audit":
-                    self._send_json({"pr": 42, "status": "actionable"})
+                if self.path == "/v1/repositories/sample-repo/next-actions":
+                    self._send_json(
+                        {
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": server_ref.repo_key,
+                            "target": "sample-repo",
+                            "result": {
+                                "protocol": "agent-pull-requests.repository-next-actions/v1",
+                                "actions": [{"pr": 42, "action": "initial_verdict"}],
+                            },
+                        }
+                    )
+                    return
+                if self.path == "/v1/repositories/sample-repo/audit":
+                    self._send_json(
+                        {
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": server_ref.repo_key,
+                            "target": "sample-repo",
+                            "result": {"pr": 42, "status": "actionable"},
+                        }
+                    )
                     return
                 self._send_json({"error": "not_found"}, status=404)
 
@@ -210,6 +359,142 @@ def _write_config(path: Path, data: dict[str, Any]) -> Path:
     return path
 
 
+def test_real_shipped_repository_gateway_interoperability(tmp_path: Path) -> None:
+    """MasterClient interoperates end-to-end with the actual shipped WatchGateway handler."""
+    now = int(time.time())
+    store = ReplayStore(
+        tmp_path, "ns-real", clock=lambda: float(now),
+        repository_cache=True, repository_continuing=True, repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "ns-real", "github", "https://api.github.com", "reviewer-a", "owner/real",
+    )
+    projection = RepositoryProjection(store, (identity,))
+    snap = decode_snapshot(
+        {
+            "schema": "agent-worktrees.pr-snapshot",
+            "version": 1,
+            "provider": "github",
+            "api_base": "https://api.github.com",
+            "repo": "owner/real",
+            "pr": 77,
+            "pr_state": "open",
+            "merged": False,
+            "head_sha": "a" * 40,
+            "base_ref": "main",
+            "base_sha": "b" * 40,
+            "mergeable": True,
+            "checks_state": "success",
+            "checks_complete": True,
+            "title": "Real gateway PR",
+            "draft": False,
+            "reviews": [
+                {
+                    "id": 10,
+                    "state": "CHANGES_REQUESTED",
+                    "user": "reviewer-a",
+                    "commit_id": "a" * 40,
+                    "dismissed": False,
+                    "submitted_at": "2026-12-11T08:05:00Z",
+                },
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": "reviewer-a",
+                    "commit_id": "a" * 40,
+                    "dismissed": False,
+                    "submitted_at": "2026-12-11T08:00:00Z",
+                },
+            ],
+            "reviews_complete": True,
+            "updated_at": "2026-12-11T08:05:00Z",
+        },
+        "owner/real",
+        77,
+    )
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": [77], "pages": 1, "error": ""}},
+        {(identity.key, "owner/real", 77): snap},
+        expires_at=now + 60,
+    )
+    gateway = WatchGateway(
+        store,
+        fleet=None,
+        gateway=None,
+        slot=None,
+        local=True,
+        repositories=projection,
+        bindings=(
+            WatchScopeBinding(
+                principal="reader-a",
+                target="real-repo",
+                scope=ConsumerScope("local-reader", identity.key, "owner/real"),
+            ),
+        ),
+    )
+
+    class _GatewayBridge(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _dispatch(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b""
+            headers = tuple((k.lower(), v) for k, v in self.headers.items())
+            req = LocalServiceRequest(
+                method=method,
+                target=self.path,
+                headers=headers,
+                body=body,
+                context=LocalCallerContext(
+                    namespace="ns-real", principal="reader-a", expires_at=now + 60,
+                ),
+                response_limit=BODY_BYTES,
+                lifetime=RequestLifetime(),
+            )
+            resp = asyncio.run(repository_gateway.handle(gateway, req))
+            self.send_response(resp.status)
+            for name, val in resp.headers:
+                self.send_header(name, val)
+            self.send_header("Content-Length", str(len(resp.body)))
+            self.end_headers()
+            self.wfile.write(resp.body)
+
+        def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _GatewayBridge)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = MasterClient(
+            MasterConfig(url=f"http://127.0.0.1:{httpd.server_address[1]}"),
+            clock=lambda: float(now),
+        )
+        listing = client.list_repositories()
+        assert listing["protocol"] == REPOSITORY_PROTOCOL
+        assert listing["repositories"][0]["target"] == "real-repo"
+        snap_out, status_out = client.fetch_pr("owner/real", 77)
+        assert snap_out.head_sha == "a" * 40
+        assert snap_out.review_decision == "CHANGES_REQUESTED"
+        assert status_out["source"] == "master"
+        assert status_out["repo"] == "owner/real"
+        audit_doc = client.audit("real-repo", {"number": 77, "reviewer": "reviewer-a"})
+        assert audit_doc["pull"]["number"] == 77
+        assert client.worklists(
+            "real-repo", {"role": "reviewer", "reviewer": "reviewer-a"},
+        )["total"] == 1
+        assert "next_actions" in client.next_actions("real-repo", {"reviewer": "reviewer-a"})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
 def test_load_master_config_validation(tmp_path: Path) -> None:
     cfg_path = _write_config(
         tmp_path / "master.json",
@@ -219,6 +504,7 @@ def test_load_master_config_validation(tmp_path: Path) -> None:
             "url": "https://gateway.example.test/pr-master/",
             "credential_command": [sys.executable, "-c", "print('tok')"],
             "max_age_seconds": 900,
+            "discovery_ttl_seconds": 60,
             "targets": {"Owner/Sample": "sample-repo"},
         },
     )
@@ -226,8 +512,8 @@ def test_load_master_config_validation(tmp_path: Path) -> None:
     assert cfg.url == "https://gateway.example.test/pr-master"
     assert cfg.targets == {"owner/sample": "sample-repo"}
     assert cfg.max_age_seconds == 900
+    assert cfg.discovery_ttl_seconds == 60
 
-    # HTTPS without credential_command must fail closed.
     bad_https = _write_config(
         tmp_path / "bad.json",
         {"schema": SCHEMA, "version": 1, "url": "https://gateway.example.test/pr-master"},
@@ -235,7 +521,6 @@ def test_load_master_config_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="credential_command"):
         load_master_config(bad_https)
 
-    # Plain HTTP to non-loopback host must fail closed.
     bad_http = _write_config(
         tmp_path / "bad-http.json",
         {"schema": SCHEMA, "version": 1, "url": "http://gateway.example.test/pr-master"},
@@ -243,7 +528,6 @@ def test_load_master_config_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="https://"):
         load_master_config(bad_http)
 
-    # Unknown fields must fail closed.
     bad_extra = _write_config(
         tmp_path / "bad-extra.json",
         {
@@ -262,7 +546,7 @@ def test_authorization_header_constructed_without_masking(tmp_path: Path) -> Non
     expected_value = "fed-fixture-9f31a7b2c4d8"
     expected_scheme = "Bear" + "er "
     expected_header = expected_scheme + expected_value
-    server = _FakeMasterServer(required_auth=expected_header)
+    server = _FakeRepositoryGatewayServer(required_auth=expected_header)
     try:
         cred_script = tmp_path / "emit_tok.py"
         cred_script.write_text(f"print({expected_value!r})\n", encoding="utf-8")
@@ -274,15 +558,15 @@ def test_authorization_header_constructed_without_masking(tmp_path: Path) -> Non
             )
         )
         health = client.health()
-        assert health["state"] == "ready"
+        assert health["protocol"] == REPOSITORY_PROTOCOL
         assert server.received_headers[-1]["authorization"] == expected_header
         assert "*" not in server.received_headers[-1]["authorization"]
     finally:
         server.close()
 
 
-def test_fetch_pr_fail_closed_on_stale_incomplete_redirect_and_oversized() -> None:
-    server = _FakeMasterServer()
+def test_review_ordering_dismissal_and_incomplete_reviews() -> None:
+    server = _FakeRepositoryGatewayServer()
     try:
         client = MasterClient(
             MasterConfig(
@@ -290,46 +574,116 @@ def test_fetch_pr_fail_closed_on_stale_incomplete_redirect_and_oversized() -> No
             ),
             clock=lambda: float(server.now),
         )
+        # Reversed string-ID order: ID 10 (later CHANGES_REQUESTED) precedes ID 9 (APPROVED).
         server.reviews = [
             {
-                "id": 1,
+                "id": 10,
+                "state": "CHANGES_REQUESTED",
+                "user": "reviewer-a",
+                "commit_id": server.head_sha,
+                "dismissed": False,
+                "submitted_at": "2026-12-11T08:10:00Z",
+            },
+            {
+                "id": 9,
+                "state": "APPROVED",
+                "user": "reviewer-a",
+                "commit_id": server.head_sha,
+                "dismissed": False,
+                "submitted_at": "2026-12-11T08:05:00Z",
+            },
+        ]
+        snap, _ = client.fetch_pr("owner/sample", 42)
+        assert snap.review_decision == "CHANGES_REQUESTED"
+
+        # Missing submitted_at -> unknown (empty) rather than guessing by ID string order.
+        server.reviews = [
+            {
+                "id": 10,
                 "state": "APPROVED",
                 "user": "reviewer-a",
                 "commit_id": server.head_sha,
                 "dismissed": False,
             }
         ]
+        snap, _ = client.fetch_pr("owner/sample", 42)
+        assert snap.review_decision == ""
+
+        # Dismissed approval with complete reviews -> REVIEW_REQUIRED (not unknown).
+        server.reviews = [
+            {
+                "id": 11,
+                "state": "APPROVED",
+                "user": "reviewer-a",
+                "commit_id": server.head_sha,
+                "dismissed": True,
+                "submitted_at": "2026-12-11T08:15:00Z",
+            }
+        ]
+        server.reviews_complete = True
+        snap, _ = client.fetch_pr("owner/sample", 42)
+        assert snap.review_decision == "REVIEW_REQUIRED"
+
+        # Incomplete reviews -> empty unknown state.
+        server.reviews = []
+        server.reviews_complete = False
+        snap, _ = client.fetch_pr("owner/sample", 42)
+        assert snap.review_decision == ""
+    finally:
+        server.close()
+
+
+def test_identity_mismatch_closed_unmerged_staleness_and_malformed_discovery() -> None:
+    server = _FakeRepositoryGatewayServer()
+    try:
+        # Mismatched target identity must fail closed.
+        mismatch_client = MasterClient(
+            MasterConfig(
+                url=server.url, max_age_seconds=600, targets={"owner/other": "sample-repo"},
+            ),
+            clock=lambda: float(server.now),
+        )
+        with pytest.raises(MasterUnavailableError) as exc:
+            mismatch_client.fetch_pr("owner/other", 42)
+        assert exc.value.code == "master_identity_mismatch"
+
+        client = MasterClient(
+            MasterConfig(
+                url=server.url, max_age_seconds=600, targets={"owner/sample": "sample-repo"},
+            ),
+            clock=lambda: float(server.now),
+        )
+        # Closed-unmerged stale PR must fail closed (can reopen).
+        server.pr_state = "closed"
+        server.merged = False
+        server.pr_observed_at = server.now - 1200
+        with pytest.raises(MasterUnavailableError) as exc:
+            client.fetch_pr("owner/sample", 42)
+        assert exc.value.code == "master_pr_stale"
+
+        # Merged PR is irreversibly terminal and accepted even with old observed_at.
+        server.merged = True
         snap, status = client.fetch_pr("owner/sample", 42)
-        assert snap.pr_state == "open"
-        assert snap.merged is False
-        assert snap.review_decision == "APPROVED"
-        assert snap.mergeable == "MERGEABLE"
-        assert snap.checks_state == "success"
-        assert status["source"] == "master"
-        assert status["state"] == "OPEN"
-        assert status["url"] == "https://github.com/owner/sample/pull/42"
+        assert snap.merged is True
+        assert status["state"] == "MERGED"
+        server.pr_state = "open"
+        server.merged = False
+        server.pr_observed_at = server.now
 
-        # Incomplete inventory must fail closed.
-        server.inventory_outcome = "unavailable"
+        # Malformed /v1/repositories response must fail closed and never cache empty coverage.
+        disc_client = MasterClient(MasterConfig(url=server.url, auto_discover=True))
+        server.malformed_list_next = True
         with pytest.raises(MasterUnavailableError) as exc:
-            client.fetch_pr("owner/sample", 42)
-        assert exc.value.code == "master_inventory_incomplete"
-        server.inventory_outcome = "complete"
+            disc_client.covers("owner/sample")
+        assert exc.value.code == "master_response_invalid"
+        assert disc_client.covers("owner/sample") is True
 
-        # Stale inventory must fail closed.
-        server.inventory_observed_at = server.now - 1200
-        with pytest.raises(MasterUnavailableError) as exc:
-            client.fetch_pr("owner/sample", 42)
-        assert exc.value.code == "master_inventory_stale"
-        server.inventory_observed_at = server.now
-
-        # Redirects must fail closed.
+        # Redirects and oversized responses still fail closed.
         server.redirect_next = True
         with pytest.raises(MasterUnavailableError) as exc:
             client.health()
         assert exc.value.code == "master_redirect_refused"
 
-        # Oversized responses must fail closed.
         server.oversized_next = True
         with pytest.raises(MasterUnavailableError) as exc:
             client.query("sample-repo", {"number": 42})
@@ -338,8 +692,9 @@ def test_fetch_pr_fail_closed_on_stale_incomplete_redirect_and_oversized() -> No
         server.close()
 
 
-def test_federated_fetch_zero_forge_polling_and_uncovered_passthrough() -> None:
-    server = _FakeMasterServer()
+def test_discovery_ttl_refresh_and_fail_closed_retention() -> None:
+    server = _FakeRepositoryGatewayServer()
+    fake_mono = [100.0]
     direct_calls: list[tuple[str, int]] = []
 
     def _direct(repo: str, number: int) -> PRSnapshot:
@@ -348,33 +703,57 @@ def test_federated_fetch_zero_forge_polling_and_uncovered_passthrough() -> None:
 
     try:
         client = MasterClient(
-            MasterConfig(url=server.url, auto_discover=True),
+            MasterConfig(url=server.url, auto_discover=True, discovery_ttl_seconds=30),
             clock=lambda: float(server.now),
+            monotonic_clock=lambda: fake_mono[0],
         )
         fetch = federated_fetch(client, _direct)
 
-        # Covered repo syncs from master -> zero direct forge calls!
-        snap = fetch("owner/sample", 42)
-        assert snap.head_sha == server.head_sha
-        assert direct_calls == []
+        # Initially owner/added is uncovered -> direct fallback.
+        assert fetch("owner/added", 9).head_sha == "c" * 40
+        assert direct_calls == [("owner/added", 9)]
 
-        # If master goes stale for covered repo, fail closed — NEVER silently call forge!
-        server.inventory_outcome = "unavailable"
+        # Master adds owner/added; after TTL expires, local daemon switches to master!
+        server.extra_repos.append(
+            {
+                "target": "added-repo",
+                "identity": {
+                    "namespace": server.namespace,
+                    "provider": "github",
+                    "endpoint": "https://api.github.com",
+                    "account": "reviewer-a",
+                    "repo": "owner/added",
+                },
+                "inventory": {"outcome": "complete", "observed_at": server.now},
+                "known_members": 1,
+            }
+        )
+        fake_mono[0] += 35.0
+        assert fetch("owner/added", 9).head_sha == "d" * 40
+        assert direct_calls == [("owner/added", 9)]
+
+        # When next TTL refresh fails, previously covered repo fails closed (zero forge calls).
+        fake_mono[0] += 35.0
+        server.fail_list_next = True
         with pytest.raises(MasterUnavailableError):
-            fetch("owner/sample", 42)
-        assert direct_calls == []
-        server.inventory_outcome = "complete"
-
-        # Uncovered repo falls through cleanly to direct fetch.
-        other = fetch("other/untracked", 7)
-        assert other.head_sha == "c" * 40
-        assert direct_calls == [("other/untracked", 7)]
+            fetch("owner/added", 9)
+        assert direct_calls == [("owner/added", 9)]
     finally:
         server.close()
 
 
-def test_watch_daemon_fires_from_master_without_direct_forge_calls() -> None:
-    server = _FakeMasterServer()
+def test_watch_daemon_fires_review_changed_on_dismissal_from_master() -> None:
+    server = _FakeRepositoryGatewayServer()
+    server.reviews = [
+        {
+            "id": 1,
+            "state": "APPROVED",
+            "user": "reviewer-a",
+            "commit_id": server.head_sha,
+            "dismissed": False,
+            "submitted_at": "2026-12-11T08:00:00Z",
+        }
+    ]
     fired_events: list[Any] = []
     fired_signal = threading.Event()
     direct_calls: list[tuple[str, int]] = []
@@ -406,20 +785,27 @@ def test_watch_daemon_fires_from_master_without_direct_forge_calls() -> None:
                 {
                     "repo": "owner/sample",
                     "number": 42,
-                    "subscriber_id": "sub-1",
-                    "until": ["merged"],
+                    "subscriber_id": "sub-dismiss",
+                    "until": ["review_changed"],
                     "notify": {"kind": "command", "argv": [sys.executable, "-c", "pass"]},
                 },
             )
             assert reg.get("registered") is True
             time.sleep(0.15)
             assert not fired_signal.is_set()
-            # Flip PR to merged in the master copy.
-            server.pr_state = "closed"
-            server.merged = True
+            # Dismiss the only approval -> REVIEW_REQUIRED -> fires review_changed!
+            server.reviews = [
+                {
+                    "id": 1,
+                    "state": "APPROVED",
+                    "user": "reviewer-a",
+                    "commit_id": server.head_sha,
+                    "dismissed": True,
+                    "submitted_at": "2026-12-11T08:00:00Z",
+                }
+            ]
             assert fired_signal.wait(timeout=3.0)
-            assert len(fired_events) == 1
-            assert "merged" in fired_events[0].transitions
+            assert "review_changed" in fired_events[0].transitions
             assert direct_calls == []
         finally:
             daemon.close()
@@ -427,13 +813,15 @@ def test_watch_daemon_fires_from_master_without_direct_forge_calls() -> None:
         server.close()
 
 
-def test_cli_master_status_and_wait_commands(
+def test_cli_installation_state_root_and_governed_serve_forwarding(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    server = _FakeMasterServer()
+    server = _FakeRepositoryGatewayServer()
     try:
+        inst_state = tmp_path / "inst-state"
+        inst_state.mkdir(mode=0o700)
         cfg_path = _write_config(
-            tmp_path / "master.json",
+            inst_state / "master.json",
             {
                 "schema": SCHEMA,
                 "version": 1,
@@ -441,52 +829,53 @@ def test_cli_master_status_and_wait_commands(
                 "targets": {"owner/sample": "sample-repo"},
             },
         )
-        assert discover_master_config(state_root=tmp_path) is not None
+        assert discover_master_config(state_root=inst_state) is not None
 
-        # Prevent any accidental gh call during CLI status/wait tests.
+        fake_inv = SimpleNamespace(
+            fresh_installation=lambda: SimpleNamespace(state_root=inst_state),
+        )
         monkeypatch.setattr(
             cli_main,
             "_github_status",
             lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected direct gh call")),
         )
-
-        # `master health`
-        rc = cli_main.main(["master", "health", "--master-config", str(cfg_path), "--json"])
-        assert rc == 0
-        out = json.loads(capsys.readouterr().out)
-        assert out["state"] == "ready"
-
-        # `master worklists` and `master next-actions`
-        rc = cli_main.main(
-            ["master", "worklists", "--target", "sample-repo", "--reviewer", "reviewer-a",
-             "--master-config", str(cfg_path), "--json"]
+        monkeypatch.setattr(
+            "agent_pull_requests.watch_invocation.WatchInvocation.capture",
+            staticmethod(lambda require_selected=True: fake_inv),
         )
-        assert rc == 0
-        assert json.loads(capsys.readouterr().out)["total"] == 1
 
-        rc = cli_main.main(
-            ["master", "next-actions", "--target", "sample-repo", "--reviewer", "reviewer-a",
-             "--master-config", str(cfg_path), "--json"]
-        )
+        # `master health` resolves master.json from installation state_root automatically.
+        rc = cli_main.main(["master", "health", "--json"])
         assert rc == 0
-        assert json.loads(capsys.readouterr().out)["actions"][0]["pr"] == 42
+        assert json.loads(capsys.readouterr().out)["protocol"] == REPOSITORY_PROTOCOL
 
-        # `status --repo owner/sample --number 42 --master-config ...`
-        rc = cli_main.main(
-            ["status", "--repo", "owner/sample", "--number", "42",
-             "--master-config", str(cfg_path), "--json"]
-        )
+        # `status` resolves master.json from installation state_root without --master-config.
+        rc = cli_main.main(["status", "--repo", "owner/sample", "--number", "42", "--json"])
         assert rc == 0
         st = json.loads(capsys.readouterr().out)
         assert st["source"] == "master"
         assert st["state"] == "OPEN"
+
+        # Governed `serve --master-config PATH` forwards master_config to watch_entry.ensure().
+        seen: list[tuple[Any, float, str | None]] = []
+
+        def _fake_ensure(
+            inv: Any, *, poll_interval: float = 30.0, master_config: str | None = None,
+        ) -> bool:
+            seen.append((inv, poll_interval, master_config))
+            return True
+
+        monkeypatch.setattr(watch_entry, "ensure", _fake_ensure)
+        rc = cli_main.main(["serve", "--poll-interval", "15", "--master-config", str(cfg_path)])
+        assert rc == 0
+        assert seen == [(fake_inv, 15.0, str(cfg_path))]
 
         # `wait` returns immediately with exit 0 when master reports MERGED.
         server.pr_state = "closed"
         server.merged = True
         rc = cli_main.main(
             ["wait", "--repo", "owner/sample", "--number", "42", "--interval", "0.1",
-             "--timeout", "2", "--master-config", str(cfg_path), "--json"]
+             "--timeout", "2", "--json"]
         )
         assert rc == 0
         wt = json.loads(capsys.readouterr().out)

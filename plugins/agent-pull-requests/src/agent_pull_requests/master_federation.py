@@ -1,7 +1,8 @@
 """Opt-in upstream-master federation client for local agent-pull-requests daemons and CLIs.
 
 When explicitly configured, local reads and watch subscriptions sync cached PR
-state from a single authoritative PR service exposed through a gateway instead
+state from a single authoritative PR service speaking the shipped repository
+gateway contract (`/v1/repositories` and `/v1/repositories/<target>/*`) instead
 of polling GitHub/Gitea independently from every host. Uncovered repositories
 continue using their existing direct provider path; covered repositories fail
 closed when the master is unreachable, incomplete, or stale rather than
@@ -21,18 +22,21 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from agent_procutil import no_window_kwargs
 
+from .repository_subscriptions import PROTOCOL as REPOSITORY_PROTOCOL
 from .watch_contract import PRSnapshot
 
 SCHEMA = "agent-pull-requests.master-federation/v1"
 VERSION = 1
 DEFAULT_MAX_AGE_SECONDS = 1800
 DEFAULT_TIMEOUT_SECONDS = 15.0
+DEFAULT_DISCOVERY_TTL_SECONDS = 300
 MAX_CONFIG_BYTES = 65_536
 MAX_RESPONSE_BYTES = 1_048_576
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -122,6 +126,7 @@ class MasterConfig:
     ca_file: Path | None = None
     targets: dict[str, str] = field(default_factory=dict)
     auto_discover: bool = True
+    discovery_ttl_seconds: int = DEFAULT_DISCOVERY_TTL_SECONDS
 
     def __post_init__(self) -> None:
         _validate_url(self.url)
@@ -135,6 +140,11 @@ class MasterConfig:
             raise ValueError("timeout_seconds must be between 0.5 and 120.0")
         if type(self.auto_discover) is not bool:
             raise ValueError("auto_discover must be a boolean")
+        if (
+            type(self.discovery_ttl_seconds) is not int
+            or not 1 <= self.discovery_ttl_seconds <= 3600
+        ):
+            raise ValueError("discovery_ttl_seconds must be an integer between 1 and 3600")
 
 
 def load_master_config(path: Path) -> MasterConfig:
@@ -151,7 +161,8 @@ def load_master_config(path: Path) -> MasterConfig:
         raise ValueError("master config must be a JSON object")
     allowed = {
         "schema", "version", "url", "credential_command",
-        "max_age_seconds", "timeout_seconds", "ca_file", "targets", "auto_discover",
+        "max_age_seconds", "timeout_seconds", "ca_file",
+        "targets", "auto_discover", "discovery_ttl_seconds",
     }
     extra = set(data) - allowed
     if extra:
@@ -174,22 +185,30 @@ def load_master_config(path: Path) -> MasterConfig:
         ca_file=ca_file,
         targets=_validate_targets(data.get("targets")),
         auto_discover=data.get("auto_discover", True),
+        discovery_ttl_seconds=data.get("discovery_ttl_seconds", DEFAULT_DISCOVERY_TTL_SECONDS),
     )
+
+
+def resolve_master_config_path(
+    *, explicit: str | Path | None = None, state_root: Path | None = None,
+) -> Path | None:
+    if explicit is not None:
+        return _validate_abs_path(str(explicit), "master config path")
+    env_path = os.environ.get("AGENT_PULL_REQUESTS_MASTER_CONFIG", "").strip()
+    if env_path:
+        return _validate_abs_path(env_path, "AGENT_PULL_REQUESTS_MASTER_CONFIG")
+    if state_root is not None:
+        candidate = state_root / _DEFAULT_FILENAME
+        if candidate.exists() or candidate.is_symlink():
+            return _validate_abs_path(str(candidate), "master config path")
+    return None
 
 
 def discover_master_config(
     *, explicit: str | Path | None = None, state_root: Path | None = None,
 ) -> MasterConfig | None:
-    if explicit is not None:
-        return load_master_config(Path(explicit))
-    env_path = os.environ.get("AGENT_PULL_REQUESTS_MASTER_CONFIG", "").strip()
-    if env_path:
-        return load_master_config(Path(env_path))
-    if state_root is not None:
-        candidate = state_root / _DEFAULT_FILENAME
-        if candidate.exists() or candidate.is_symlink():
-            return load_master_config(candidate)
-    return None
+    path = resolve_master_config_path(explicit=explicit, state_root=state_root)
+    return None if path is None else load_master_config(path)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -199,12 +218,44 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise MasterUnavailableError("master_redirect_refused", f"HTTP {code}")
 
 
+def _parse_iso_timestamp(value: object) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc).timestamp()
+
+
+def _review_id_order(value: object) -> tuple[int, int, str]:
+    if type(value) is int:
+        return (0, value, "")
+    if isinstance(value, str) and value.isdigit():
+        return (0, int(value), value)
+    return (1, 0, str(value or ""))
+
+
 def _derive_review_decision(facts: dict[str, Any]) -> str:
-    reviews = facts.get("reviews")
-    if not isinstance(reviews, list) or not reviews:
+    """Derive a deterministic review decision from complete, chronologically ordered reviews.
+
+    Returns ``""`` only when review evidence is incomplete or lacks authoritative
+    ordering metadata; returns ``"REVIEW_REQUIRED"`` when reviews are complete
+    with zero active verdicts (including after an approval dismissal) so watch
+    transitions can distinguish dismissal from unknown state.
+    """
+    if facts.get("reviews_complete") is not True:
         return ""
-    head_sha = facts.get("head_sha") or ""
-    latest_by_user: dict[str, str] = {}
+    reviews = facts.get("reviews")
+    if not isinstance(reviews, list):
+        return ""
+    head_sha = str(facts.get("head_sha") or "")
+    ordered: list[tuple[float, tuple[int, int, str], str, str]] = []
     for entry in reviews:
         if not isinstance(entry, dict) or entry.get("dismissed") is True:
             continue
@@ -215,14 +266,22 @@ def _derive_review_decision(facts: dict[str, Any]) -> str:
         if head_sha and commit_id and commit_id != head_sha:
             continue
         user = str(entry.get("user") or "").casefold()
-        if user:
-            latest_by_user[user] = state
+        if not user:
+            return ""
+        submitted_ts = _parse_iso_timestamp(entry.get("submitted_at"))
+        if submitted_ts is None:
+            return ""
+        ordered.append((submitted_ts, _review_id_order(entry.get("id")), user, state))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    latest_by_user: dict[str, str] = {}
+    for _, _, user, state in ordered:
+        latest_by_user[user] = state
     states = set(latest_by_user.values())
     if "CHANGES_REQUESTED" in states or "REQUEST_CHANGES" in states:
         return "CHANGES_REQUESTED"
     if "APPROVED" in states:
         return "APPROVED"
-    return ""
+    return "REVIEW_REQUIRED"
 
 
 def _pr_url(identity: dict[str, Any], repo: str, number: int) -> str:
@@ -252,6 +311,11 @@ def _build_snapshot_and_status(
         or not isinstance(pulls, list)
     ):
         raise MasterUnavailableError("master_response_invalid", "missing inventory/identity/pulls")
+    actual_repo = identity.get("repo")
+    if not isinstance(actual_repo, str) or actual_repo.casefold() != repo.casefold():
+        raise MasterUnavailableError(
+            "master_identity_mismatch", f"expected {repo!r}, got {actual_repo!r}",
+        )
     if inventory.get("outcome") != "complete":
         raise MasterUnavailableError(
             "master_inventory_incomplete", str(inventory.get("outcome") or "unknown"),
@@ -281,7 +345,9 @@ def _build_snapshot_and_status(
     pr_observed = entry.get("observed_at")
     pr_state = str(facts.get("pr_state") or "open")
     merged = bool(facts.get("merged", False))
-    if pr_state == "open" and not merged and (
+    # Both open and closed-unmerged PRs can still transition (e.g. reopen);
+    # only merged PRs are irreversibly terminal.
+    if not merged and (
         not isinstance(pr_observed, (int, float))
         or isinstance(pr_observed, bool)
         or ref_now - float(pr_observed) > max_age_seconds
@@ -297,7 +363,7 @@ def _build_snapshot_and_status(
     native_payload = {
         "schema": "agent-worktrees.pr-snapshot",
         "version": 1,
-        "repo": repo,
+        "repo": actual_repo,
         "pr": number,
         "provider": provider,
         "pr_state": pr_state,
@@ -324,7 +390,7 @@ def _build_snapshot_and_status(
         native_snapshot=native_payload,
     )
     status = {
-        "repo": repo,
+        "repo": actual_repo,
         "number": number,
         "state": "MERGED" if merged else ("CLOSED" if pr_state == "closed" else "OPEN"),
         "mergeable": mergeable,
@@ -332,7 +398,7 @@ def _build_snapshot_and_status(
         "checksState": checks_state,
         "isDraft": bool(facts.get("draft", False)),
         "title": str(facts.get("title") or ""),
-        "url": _pr_url(identity, repo, number),
+        "url": _pr_url(identity, actual_repo, number),
         "headSha": head_sha,
         "baseRef": str(facts.get("base_ref") or ""),
         "provider": provider,
@@ -344,22 +410,42 @@ def _build_snapshot_and_status(
     return snapshot, status
 
 
+@dataclass(frozen=True)
+class _TargetBinding:
+    protocol: str
+    namespace: str
+    repository_key: str
+    target: str
+    repo: str
+
+
+def _validate_target_slug(target: str) -> str:
+    if not isinstance(target, str) or not _TARGET_RE.fullmatch(target):
+        raise ValueError(f"invalid master target slug: {target!r}")
+    return target
+
+
 class MasterClient:
-    """Bounded HTTPS/loopback read-only client for an upstream PR master service."""
+    """Bounded HTTPS/loopback read-only client for the shipped repository gateway contract."""
 
     def __init__(
         self,
         config: MasterConfig,
         *,
         clock: Callable[[], float] = time.time,
+        monotonic_clock: Callable[[], float] = time.monotonic,
         credential_runner: (
             Callable[[tuple[str, ...], float], subprocess.CompletedProcess[str]] | None
         ) = None,
     ) -> None:
         self.config = config
         self._clock = clock
+        self._monotonic = monotonic_clock
         self._credential_runner = credential_runner
         self._discovered_targets: dict[str, str] | None = None
+        self._discovered_at: float | None = None
+        self._known_covered: set[str] = set(config.targets.keys())
+        self._bindings: dict[str, _TargetBinding] = {}
 
     def _authorize(self) -> str | None:
         if not self.config.credential_command:
@@ -446,8 +532,107 @@ class MasterClient:
             raise MasterUnavailableError("master_response_invalid", "JSON object required")
         return parsed
 
+    def list_repositories(self) -> dict[str, Any]:
+        payload = self._exchange("GET", "/v1/repositories")
+        repos = payload.get("repositories")
+        if (
+            payload.get("protocol") != REPOSITORY_PROTOCOL
+            or not isinstance(payload.get("namespace"), str)
+            or not payload["namespace"]
+            or not isinstance(repos, list)
+        ):
+            raise MasterUnavailableError(
+                "master_response_invalid", "invalid /v1/repositories contract",
+            )
+        for item in repos:
+            if not isinstance(item, dict):
+                raise MasterUnavailableError("master_response_invalid", "invalid repository item")
+            target = item.get("target")
+            identity = item.get("identity")
+            if (
+                not isinstance(target, str)
+                or not _TARGET_RE.fullmatch(target)
+                or not isinstance(identity, dict)
+                or not isinstance(identity.get("repo"), str)
+                or not _REPO_RE.fullmatch(identity["repo"])
+            ):
+                raise MasterUnavailableError("master_response_invalid", "invalid repository entry")
+        return payload
+
     def health(self) -> dict[str, Any]:
-        return self._exchange("GET", "/v1/master/health")
+        return self.list_repositories()
+
+    def capabilities(self, target: str) -> dict[str, Any]:
+        slug = _validate_target_slug(target)
+        payload = self._exchange("GET", f"/v1/repositories/{slug}/capabilities")
+        identity = payload.get("identity")
+        if (
+            payload.get("protocol") != REPOSITORY_PROTOCOL
+            or payload.get("target") != slug
+            or not isinstance(payload.get("namespace"), str)
+            or not payload["namespace"]
+            or not isinstance(payload.get("repository_key"), str)
+            or not payload["repository_key"]
+            or not isinstance(identity, dict)
+            or not isinstance(identity.get("repo"), str)
+            or not _REPO_RE.fullmatch(identity["repo"])
+        ):
+            raise MasterUnavailableError(
+                "master_response_invalid", f"invalid capabilities for {slug!r}",
+            )
+        self._bindings[slug] = _TargetBinding(
+            protocol=payload["protocol"],
+            namespace=payload["namespace"],
+            repository_key=payload["repository_key"],
+            target=slug,
+            repo=identity["repo"],
+        )
+        return payload
+
+    def _binding(self, target: str) -> _TargetBinding:
+        slug = _validate_target_slug(target)
+        existing = self._bindings.get(slug)
+        if existing is None:
+            self.capabilities(slug)
+            existing = self._bindings[slug]
+        return existing
+
+    def _repository_operation(
+        self, target: str, operation: str, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        binding = self._binding(target)
+        envelope = {
+            "protocol": binding.protocol,
+            "namespace": binding.namespace,
+            "repository_key": binding.repository_key,
+            "request": payload,
+        }
+        response = self._exchange(
+            "POST", f"/v1/repositories/{binding.target}/{operation}", envelope,
+        )
+        if (
+            response.get("protocol") != binding.protocol
+            or response.get("namespace") != binding.namespace
+            or response.get("repository_key") != binding.repository_key
+            or response.get("target") != binding.target
+            or not isinstance(response.get("result"), dict)
+        ):
+            raise MasterUnavailableError(
+                "master_response_invalid", f"invalid {operation} response envelope",
+            )
+        return dict(response["result"])
+
+    def _refresh_discovery(self) -> dict[str, str]:
+        info = self.list_repositories()
+        discovered: dict[str, str] = {}
+        for item in info["repositories"]:
+            key = item["identity"]["repo"].casefold()
+            discovered[key] = item["target"]
+        self._discovered_targets = discovered
+        self._discovered_at = self._monotonic()
+        self._known_covered.update(discovered.keys())
+        self._bindings.clear()
+        return discovered
 
     def resolve_target(self, repo: str) -> str | None:
         key = repo.casefold()
@@ -455,42 +640,41 @@ class MasterClient:
             return self.config.targets[key]
         if not self.config.auto_discover:
             return None
-        if self._discovered_targets is None:
-            info = self.health()
-            discovered: dict[str, str] = {}
-            for item in info.get("repositories") or []:
-                if not isinstance(item, dict):
-                    continue
-                target = item.get("target")
-                item_repo = item.get("repo")
-                if isinstance(target, str) and isinstance(item_repo, str):
-                    discovered[item_repo.casefold()] = target
-            self._discovered_targets = discovered
-        return self._discovered_targets.get(key)
+        now = self._monotonic()
+        stale = (
+            self._discovered_targets is None
+            or self._discovered_at is None
+            or now - self._discovered_at >= self.config.discovery_ttl_seconds
+        )
+        if stale:
+            self._refresh_discovery()
+        discovered = self._discovered_targets
+        return None if discovered is None else discovered.get(key)
 
     def covers(self, repo: str) -> bool:
         return self.resolve_target(repo) is not None
 
     def query(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._exchange("POST", "/v1/master/query", {"target": target, "request": payload})
+        return self._repository_operation(target, "query", payload)
 
     def worklists(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._exchange(
-            "POST", "/v1/master/worklists", {"target": target, "request": payload},
-        )
+        return self._repository_operation(target, "worklists", payload)
 
     def next_actions(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._exchange(
-            "POST", "/v1/master/next-actions", {"target": target, "request": payload},
-        )
+        return self._repository_operation(target, "next-actions", payload)
 
     def audit(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._exchange("POST", "/v1/master/audit", {"target": target, "request": payload})
+        return self._repository_operation(target, "audit", payload)
 
     def fetch_pr(self, repo: str, number: int) -> tuple[PRSnapshot, dict[str, Any]]:
         target = self.resolve_target(repo)
         if target is None:
             raise MasterUnavailableError("master_target_unconfigured", repo)
+        binding = self._binding(target)
+        if binding.repo.casefold() != repo.casefold():
+            raise MasterUnavailableError(
+                "master_identity_mismatch", f"expected {repo!r}, target bound to {binding.repo!r}",
+            )
         response = self.query(target, {"number": number})
         return _build_snapshot_and_status(
             repo=repo,

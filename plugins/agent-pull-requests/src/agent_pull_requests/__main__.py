@@ -146,7 +146,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return _cmd_native(args)
     try:
         from .master_cli import status_from_args
-        status = status_from_args(args)
+        root = None if _WATCH_INVOCATION is None else _WATCH_INVOCATION.fresh_installation().state_root
+        status = status_from_args(args, state_root=root)
         if status is None:
             if args.worktrees_command is not None:
                 return _cmd_native(args)
@@ -384,7 +385,8 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     while True:
         try:
             from .master_cli import status_from_args
-            status = status_from_args(args)
+            root = None if _WATCH_INVOCATION is None else _WATCH_INVOCATION.fresh_installation().state_root
+            status = status_from_args(args, state_root=root)
             if status is None:
                 if args.worktrees_command is not None:
                     return _cmd_native(args)
@@ -578,20 +580,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     it.
     """
     if _WATCH_INVOCATION is not None:
-        from .master_cli import wrap_daemon_fetch
-        from .watch_entry import ensure, serve_passive
+        from .master_cli import serve_governed
 
-        if getattr(args, "passive_instance", None):
-            fetch = wrap_daemon_fetch(
-                _watch_github_snapshot, explicit=getattr(args, "master_config", None),
-                state_root=_WATCH_INVOCATION.fresh_installation().state_root,
-            )
-            return serve_passive(
-                _WATCH_INVOCATION, args, fetch=fetch,
-                native_fetch=_watch_native_snapshot,
-            )
-        ensure(_WATCH_INVOCATION, poll_interval=args.poll_interval)
-        return 0
+        return serve_governed(
+            _WATCH_INVOCATION, args,
+            fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
+        )
     if getattr(args, "passive_instance", None) or getattr(args, "port", 0):
         raise PermissionError("watch passive entry requires an explicit installation context")
     from .watch_daemon import state_dir
@@ -974,7 +968,11 @@ def main(
         from .report_cli import run
         return cast(Callable[..., int], run)(args, report_host)
     if args.command == "master":
-        return cast(Callable[[argparse.Namespace], int], args.handler)(args)
+        from .master_cli import run_master_command
+        from .watch_invocation import WatchInvocation
+        inv = WatchInvocation.capture(require_selected=False)
+        root = None if inv is None else inv.fresh_installation().state_root
+        return run_master_command(args, state_root=root)
     from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
     _WATCH_INVOCATION = WatchInvocation.capture(

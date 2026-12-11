@@ -162,6 +162,7 @@ def incumbent(
 
 def run_target(
     journal: WatchJournal, invocation: WatchInvocation, *, poll_interval: float, timeout: float,
+    master_config: str | None = None,
 ) -> CutoverResult:
     def spawn(port: int, instance_id: str) -> Any:
         invocation.require_current()
@@ -172,12 +173,15 @@ def run_target(
             AGENT_RT_ROOT=str(installation.plugin_root),
             COPILOT_PLUGIN_ROOT=str(installation.payload_root),
         )
+        argv = [
+            sys.executable, "-I", "-m", "agent_pull_requests", "serve",
+            "--passive-instance", instance_id, "--port", str(port),
+            "--poll-interval", str(poll_interval),
+        ]
+        if master_config is not None:
+            argv.extend(["--master-config", master_config])
         return spawn_daemon(
-            [
-                sys.executable, "-I", "-m", "agent_pull_requests", "serve",
-                "--passive-instance", instance_id, "--port", str(port),
-                "--poll-interval", str(poll_interval),
-            ],
+            argv,
             cwd=invocation.runtime.runtime_root,
             instance=DaemonInstanceSpec(
                 "agent-pull-requests", invocation.runtime.runtime_root, Path(__file__).resolve(),
@@ -194,12 +198,17 @@ def run_target(
 def ensure(
     invocation: WatchInvocation, *, restart: bool = False,
     poll_interval: float = 30.0, timeout: float = 120.0,
+    master_config: str | None = None,
 ) -> bool:
     """Ensure an owner is ready; report whether guarded discovery found one."""
     invocation.require_current()
     installation = invocation.fresh_installation()
+    from .master_cli import effective_master_config_path
     from .watch_transition_fresh import bootstrap_fresh_isolated_root, has_pending_fresh_bootstrap
 
+    effective_master = effective_master_config_path(
+        explicit=master_config, state_root=installation.state_root,
+    )
     if not has_pending_fresh_bootstrap(installation.state_root, installation=installation):
         preflight_watch_state(installation.state_root, installation=installation)
     with installation.transaction(timeout=timeout, environment={}) as guard:
@@ -211,6 +220,13 @@ def ensure(
         preflight_watch_state(installation.state_root, installation=installation, guard=guard)
         owner = incumbent(invocation, guard, timeout=timeout)
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
+            if master_config is not None:
+                running_master = owner.health(timeout=timeout).get("masterConfig")
+                if running_master != effective_master:
+                    raise PermissionError(
+                        "running watch owner uses a different master configuration; "
+                        "run 'agent-pull-requests restart' or stop it first"
+                    )
             return True
         manifest = _regular_bytes(installation.plugin_root / "deploy-manifest.json")
         if manifest is None:
@@ -219,7 +235,10 @@ def ensure(
             installation, guard, target=invocation.runtime, target_manifest=manifest,
             predecessor=None if owner is None else owner.instance, environment={},
         )
-        result = run_target(journal, invocation, poll_interval=poll_interval, timeout=timeout)
+        result = run_target(
+            journal, invocation, poll_interval=poll_interval, timeout=timeout,
+            master_config=effective_master,
+        )
         if not result.ok or journal._document["phase"] != "complete":
             raise RuntimeError("watch startup rolled back; no new owner was committed")
         return owner is not None
@@ -247,6 +266,7 @@ def stop(invocation: WatchInvocation, *, timeout: float = 120.0) -> bool:
 def serve_passive(
     invocation: WatchInvocation, args: argparse.Namespace, *, fetch: Fetch,
     native_fetch: NativeFetch | None = None,
+    master_config: str | None = None,
 ) -> int:
     if not args.passive_instance or not 0 < args.port <= 65535:
         raise PermissionError("watch passive entry requires its reserved instance and port")
@@ -254,6 +274,7 @@ def serve_passive(
         invocation, fetch=fetch, poll_interval=args.poll_interval,
         instance_id=args.passive_instance,
         native_fetch=native_fetch,
+        master_config=master_config,
     )
     writer = owner.writer
     with WatchRetirement(close_owner=lambda: writer.close(timeout=5.0)) as retirement:

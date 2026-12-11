@@ -43,14 +43,55 @@ def status_from_master(
     return status
 
 
-def status_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+def status_from_args(
+    args: argparse.Namespace, *, state_root: Path | None = None,
+) -> dict[str, Any] | None:
     from .watch_storage import state_dir
 
     explicit = getattr(args, "master_config", None)
-    return status_from_master(
-        args.repo, args.number, explicit=explicit,
-        state_root=None if explicit is not None else state_dir(),
+    root = None if explicit is not None else (
+        state_root if state_root is not None else state_dir()
     )
+    return status_from_master(
+        args.repo, args.number, explicit=explicit, state_root=root,
+    )
+
+
+def effective_master_config_path(
+    *, explicit: str | Path | None = None, state_root: Path | None = None,
+) -> str | None:
+    from .master_federation import load_master_config, resolve_master_config_path
+
+    path = resolve_master_config_path(explicit=explicit, state_root=state_root)
+    if path is None:
+        return None
+    load_master_config(path)
+    return str(path.resolve())
+
+
+def serve_governed(
+    invocation: Any,
+    args: argparse.Namespace,
+    *,
+    fetch: Callable[[str, int], PRSnapshot],
+    native_fetch: Callable[[str, int, str], PRSnapshot],
+) -> int:
+    from .watch_entry import ensure, serve_passive
+
+    explicit_master = getattr(args, "master_config", None)
+    if getattr(args, "passive_instance", None):
+        fresh_fn = getattr(invocation, "fresh_installation", None)
+        state_root = None if fresh_fn is None else fresh_fn().state_root
+        effective = effective_master_config_path(explicit=explicit_master, state_root=state_root)
+        wrapped = wrap_daemon_fetch(fetch, explicit=explicit_master, state_root=state_root)
+        return serve_passive(
+            invocation, args, fetch=wrapped, native_fetch=native_fetch, master_config=effective,
+        )
+    if explicit_master is not None:
+        ensure(invocation, poll_interval=args.poll_interval, master_config=explicit_master)
+    else:
+        ensure(invocation, poll_interval=args.poll_interval)
+    return 0
 
 
 def wrap_daemon_fetch(
@@ -65,11 +106,15 @@ def wrap_daemon_fetch(
     return federated_fetch(client, fallback_fetch)
 
 
-def _require_client(args: argparse.Namespace) -> MasterClient:
+def _require_client(
+    args: argparse.Namespace, *, state_root: Path | None = None,
+) -> MasterClient:
     from .watch_storage import state_dir
 
     explicit = getattr(args, "master_config", None)
-    root = None if explicit is not None else state_dir()
+    root = None if explicit is not None else (
+        state_root if state_root is not None else state_dir()
+    )
     config: MasterConfig | None = discover_master_config(explicit=explicit, state_root=root)
     if config is None:
         raise MasterUnavailableError(
@@ -89,9 +134,11 @@ def _emit(args: argparse.Namespace, payload: dict[str, Any], *, code: int = 0) -
     return code
 
 
-def _cmd_master(args: argparse.Namespace) -> int:
+def run_master_command(
+    args: argparse.Namespace, *, state_root: Path | None = None,
+) -> int:
     try:
-        client = _require_client(args)
+        client = _require_client(args, state_root=state_root)
         sub = args.master_command
         if sub == "health":
             return _emit(args, client.health())
@@ -131,6 +178,10 @@ def _cmd_master(args: argparse.Namespace) -> int:
         raise MasterUnavailableError("master_unknown_command", str(sub))
     except (MasterUnavailableError, ValueError, OSError) as exc:
         return _emit(args, {"error": str(exc)}, code=2)
+
+
+def _cmd_master(args: argparse.Namespace) -> int:
+    return run_master_command(args)
 
 
 def add_parser(subparsers: Any) -> None:
