@@ -629,7 +629,7 @@ def read_repo_location_layers(
 
     report = configuration_report(Path(repo_root))
     if report is not None:
-        return list(read_registrar_layers(  # type: ignore[no-untyped-call]
+        return list(read_registrar_layers(
             report, owner=owner, directory_reads=directory_reads, document_reads=document_reads,
         ))
     merged: dict[str, ProfileDeclaration] = {}

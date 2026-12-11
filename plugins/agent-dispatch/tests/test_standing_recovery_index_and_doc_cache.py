@@ -89,3 +89,57 @@ def test_registrar_doc_cache_hits_on_unchanged_file_and_invalidates_on_edit(
     with pytest.raises(RegistrarError):
         registrar_discovery.read_declaration_file_set(bad_path)
     assert decode_calls == 4
+
+
+def test_layered_registrar_reader_uses_shared_doc_cache_on_warm_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import configuration_layers_adapter as adapter
+
+    registrar_doc_cache.clear()
+    repo_root = tmp_path / "repo"
+    decl_dir = repo_root / ".copilot-extensions" / "agent-dispatch" / "registrar"
+    decl_dir.mkdir(parents=True)
+    lane_file = decl_dir / "lane.yaml"
+    lane_file.write_text(
+        "name: layered-worker\nkind: supervised-lane\nrepos: owner/repo\nlabels:\n  - layered\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        adapter, "context_from_owner",
+        lambda _report: {
+            "base_root": str(repo_root),
+            "binding": "unbound",
+            "execution_machine": "test-host",
+            "installation_cell": "cell-1",
+            "repository_id": "owner/repo",
+        },
+    )
+    monkeypatch.setattr(
+        adapter, "surface_layers",
+        lambda _report, _surface, observe_sources=False: [(repo_root, decl_dir, "repository", "base")],
+    )
+
+    decode_calls = 0
+    orig_decode = registrar_discovery._decode
+
+    def spy_decode(text: str, suffix: str, *, where: str) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_decode(text, suffix, where=where)
+
+    monkeypatch.setattr(registrar_discovery, "_decode", spy_decode)
+
+    reads1: dict[Path, str | None] = {}
+    out1 = adapter.read_registrar_layers({}, document_reads=reads1)
+    assert len(out1) == 1 and out1[0].name == "layered-worker"
+    assert decode_calls == 1
+    assert lane_file.resolve() in reads1
+
+    # Second warm refresh reuses cached document with zero additional YAML decodes.
+    reads2: dict[Path, str | None] = {}
+    out2 = adapter.read_registrar_layers({}, document_reads=reads2)
+    assert out2 == out1
+    assert decode_calls == 1
+    assert reads2 == reads1
