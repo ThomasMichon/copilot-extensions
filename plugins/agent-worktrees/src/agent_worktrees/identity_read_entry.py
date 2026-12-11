@@ -10,6 +10,10 @@ by the requested field rather than the full lifecycle command dispatcher
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _parse_get_argv(argv: list[str]) -> tuple[str, str | None, str | None] | None:
@@ -133,19 +137,29 @@ def _resolve_lease_origin() -> str:
         return ""
 
 
-def _resolve_project_lightweight(explicit: str | None) -> tuple[str | None, object]:
+def _resolve_project_lightweight(explicit: str | None) -> tuple[str | None, Path | None]:
     """Resolve active project without pulling in the full CLI dispatcher."""
     from . import invocation_project as context
     from .record_config import metadata_project
 
     if explicit:
-        project = explicit
-        anchor = context._anchor_for_project(explicit)
-        return project, anchor
-    project = metadata_project(None)
-    if project:
-        return project, None
-    return context._resolve_active_project(None)
+        anchor_for = cast(Callable[[str], Path | None], context._anchor_for_project)
+        return explicit, anchor_for(explicit)
+    discovered = metadata_project(None)
+    if discovered:
+        return discovered, None
+    resolve_active = cast(
+        Callable[[str | None], tuple[str | None, Path | None]],
+        context._resolve_active_project,
+    )
+    return resolve_active(None)
+
+
+def _cwd_inside_project(anchor: Path) -> bool:
+    from . import invocation_project as context
+
+    checker = cast(Callable[[Path], bool], context._cwd_is_inside_project)
+    return checker(anchor)
 
 
 def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> int:
@@ -158,15 +172,13 @@ def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> 
     os.environ.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
 
     if session_id is None:
-        from . import invocation_project as context
-
         project, assumed = _resolve_project_lightweight(explicit_project)
         if project:
             cfg.set_active_project(project)
             if (
                 explicit_project
                 and isinstance(assumed, Path)
-                and not context._cwd_is_inside_project(assumed)
+                and not _cwd_inside_project(assumed)
             ):
                 try:
                     os.chdir(assumed)
@@ -178,12 +190,10 @@ def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> 
             return cmd_help_unrouted(requested="get")
     else:
         if explicit_project:
-            from . import invocation_project as context
-
             project, assumed = _resolve_project_lightweight(explicit_project)
             if project:
                 cfg.set_active_project(project)
-                if isinstance(assumed, Path) and not context._cwd_is_inside_project(assumed):
+                if isinstance(assumed, Path) and not _cwd_inside_project(assumed):
                     try:
                         os.chdir(assumed)
                     except OSError:
@@ -293,7 +303,7 @@ def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> 
 
     import subprocess
     from agent_procutil import no_window_kwargs
-    from . import git_ops, invocation_project as context, tracking, worktree_identity
+    from . import git_ops, tracking, worktree_identity
 
     wt_id = worktree_identity._infer_worktree_id_from_cwd(config)
     if not wt_id and session_id:
@@ -333,7 +343,7 @@ def _run_get(key: str, explicit_project: str | None, session_id: str | None) -> 
         except Exception:
             session_is_anchor = False
     if not state_scope_id and (
-        context._cwd_is_inside_project(Path(repo.anchor)) or session_is_anchor
+        _cwd_inside_project(Path(repo.anchor)) or session_is_anchor
     ):
         state_scope_id = tracking.ANCHOR_ID
 
