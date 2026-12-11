@@ -1,0 +1,9 @@
+{
+  "comment": "Admit pre-E15 Windows extended-length project binstubs during project-command reconciliation upgrades",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
