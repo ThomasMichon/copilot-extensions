@@ -22,7 +22,7 @@ import test_creation_tail_repair as fixture_source
 
 from agent_worktrees import cleanup_gc_cli, cleanup_reap, context_cli, gc, git_ops
 from agent_worktrees import config as cfg
-from agent_worktrees import launch_admission, launch_seed_state, paired_cleanup, procs
+from agent_worktrees import launch_admission, launch_seed_state, paired_cleanup, paired_cleanup_state, procs
 from agent_worktrees import sessions, tracking, worktree_creation, worktree_lifecycle
 from agent_worktrees import reap_cli
 
@@ -709,7 +709,7 @@ def test_interrupted_joint_cleanup_preserves_records_and_can_retry(
     assert code == 1 and not report["removed"]
     assert report.get("partial_removal") is True
     assert paired_cleanup._admitted.get() == frozenset()
-    assert paired_cleanup._retained.get() is None
+    assert paired_cleanup_state.retained.get() is None
     assert parent.yaml_path.exists() and child.yaml_path.exists()
     assert paired_cleanup.journal_path(parent).exists(), json.dumps(report)
     assert not Path(parent.worktree_path).exists(), json.dumps(report)
@@ -725,7 +725,7 @@ def test_joint_cleanup_resets_context_vars_when_absent_probe_raises_oserror(
 ) -> None:
     parent, child = _finalized_pair(existing)
     remove = git_ops.remove_worktree
-    real_absent = paired_cleanup._absent
+    real_absent = paired_cleanup_state.absent
     failed_once = {"hit": False}
 
     def fail_second(anchor: str | Path, path: str) -> bool:
@@ -745,7 +745,7 @@ def test_joint_cleanup_resets_context_vars_when_absent_probe_raises_oserror(
     assert code == 1 and not report["removed"]
     assert report.get("partial_removal") is True
     assert paired_cleanup._admitted.get() == frozenset()
-    assert paired_cleanup._retained.get() is None
+    assert paired_cleanup_state.retained.get() is None
 
 
 @pytest.mark.parametrize("moved", ["harness", "knowledge"])

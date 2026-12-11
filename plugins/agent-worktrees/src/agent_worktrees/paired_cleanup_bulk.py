@@ -154,7 +154,12 @@ def handle_paired_cleanup(args: argparse.Namespace, worktree_ids: list[str]) -> 
     for item in skipped:
         print(f"  skipped {item['worktree_id']}: {item['reason']}")
     for item in failed:
-        print(f"  failed {item['worktree_id']} (checkouts removed; incomplete): {item['reason']}")
+        stage = (
+            "partial checkout removal; incomplete"
+            if item.get("partial_removal") and not item.get("removed")
+            else "checkouts removed; incomplete"
+        )
+        print(f"  failed {item['worktree_id']} ({stage}): {item['reason']}")
     summary = (
         f"Paired cleanup: {len(removed)} removed, "
         f"{len(already_retired)} already retired, {len(skipped)} skipped"

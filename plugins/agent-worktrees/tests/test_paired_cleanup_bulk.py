@@ -288,3 +288,9 @@ def test_cleanup_clean_paired_reports_one_half_partial_removal_as_failed_and_con
         "reason": "companion checkout removal failed after harness removal",
         "warnings": ["companion busy"],
     }]
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc_text = cleanup_gc_cli.cmd_cleanup(_parse_cleanup("--clean", "--paired"))
+    assert rc_text == 1
+    assert "failed wt-half (partial checkout removal; incomplete)" in buf.getvalue()
