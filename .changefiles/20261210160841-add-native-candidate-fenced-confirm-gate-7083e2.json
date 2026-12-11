@@ -1,0 +1,9 @@
+{
+  "comment": "Add native candidate-fenced, --confirm-gated close command with --claimant-dir support",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
