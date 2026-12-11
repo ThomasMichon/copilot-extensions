@@ -1,0 +1,9 @@
+{
+  "comment": "Read machine-global control-plane-providers.d and resolve app-footprint Worktree Manager root when agent-worktrees runs on selector=new",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
