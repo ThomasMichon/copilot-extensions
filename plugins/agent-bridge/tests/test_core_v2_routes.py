@@ -96,7 +96,11 @@ class _FakeDriver:
     async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
         self.prompts.append(prompt)
         self.last_acked += 1
-        return {"stop_reason": "end_turn", "acp_session_id": self.connected_acp_sid}
+        return {
+            "stop_reason": "end_turn",
+            "acp_session_id": self.connected_acp_sid,
+            "text": f"echo:{prompt}",
+        }
 
     async def interrupt(self) -> None:
         return None
@@ -369,12 +373,19 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
             time.sleep(0.02)
         assert any("native bound hello" in d.prompts for d in drivers)
 
-        # Wait until idle before exact stop/end.
+        # Wait until idle before checking result API and exact stop/end.
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if client.get(f"/api/v1/sessions/{sid}/status").json()["status"] == "idle":
                 break
             time.sleep(0.02)
+
+        # /result API surfaces completed v2 turns cleanly (not 'not_yet_observed').
+        r_res = client.get(f"/api/v1/sessions/{sid}/result")
+        assert r_res.status_code == 200, r_res.text
+        latest = r_res.json().get("latest_result", {})
+        assert latest.get("availability") == "available", r_res.json()
+        assert "echo:native bound hello" in str(latest.get("value", {}).get("text", ""))
 
         # Native-bound settlement returns prior receipt for admitted key and fences unadmitted key.
         r_settle_existing = client.post(

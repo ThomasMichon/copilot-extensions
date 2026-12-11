@@ -124,6 +124,48 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     (eff_native, now, session_id),
                 )
 
+    def _record_v2_turn_start(self, session_id: str, turn_index: int, prompt: str) -> None:
+        """Ensure a shared ``sessions.db.turns`` row exists for a running ``core_v2`` turn."""
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        if db is None:
+            return
+        record = facade._registry.get(session_id)
+        if record is not None:
+            facade._ensure_db_session_row(db, record, session_id)
+        with contextlib.suppress(Exception):
+            db.execute_write(
+                "INSERT OR IGNORE INTO turns (session_id, turn_index, prompt, started_at) "
+                "VALUES (?, ?, ?, ?)",
+                (session_id, int(turn_index), prompt, time.time()),
+            )
+
+    def _record_v2_turn_complete(
+        self,
+        session_id: str,
+        turn_index: int,
+        *,
+        response_text: str,
+        thought_text: str,
+        stop_reason: str,
+    ) -> None:
+        """Persist completed turn output and ``completed_at`` in ``sessions.db.turns`` for result APIs."""
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        if db is None:
+            return
+        update_turn = getattr(db, "update_turn", None)
+        if callable(update_turn):
+            with contextlib.suppress(Exception):
+                update_turn(
+                    session_id,
+                    int(turn_index),
+                    response_text=response_text,
+                    thought_text=thought_text or None,
+                    stop_reason=stop_reason,
+                    completed_at=time.time(),
+                )
+
     def _oldest_legacy_managed_created_at(self, session_id: str) -> float | None:
         """Return the ``created_at`` of the oldest queued managed message for ``session_id``."""
         facade = cast("CoreV2SessionFacade", self)

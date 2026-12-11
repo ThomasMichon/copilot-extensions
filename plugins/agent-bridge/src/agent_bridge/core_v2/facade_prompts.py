@@ -62,6 +62,7 @@ class _FacadePromptsMixin:
             )
             return {"stop_reason": "interrupted", "turn_index": turn_index}
         start_evt = event_log.append("user_message", {"content": prompt, "turn_index": turn_index})
+        facade._record_v2_turn_start(session_id, turn_index, prompt)
         event_log.append(
             "session_state_changed",
             {"status": SessionStatus.RUNNING.value, "turn_index": turn_index},
@@ -88,6 +89,17 @@ class _FacadePromptsMixin:
                     "error",
                     {"message": str(exc), "turn_index": turn_index},
                 )
+            facade._record_v2_turn_complete(
+                session_id,
+                turn_index,
+                response_text="".join(
+                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_message"
+                ),
+                thought_text="".join(
+                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_thought"
+                ),
+                stop_reason="error",
+            )
             event_log.append(
                 "session_state_changed",
                 {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
@@ -108,16 +120,35 @@ class _FacadePromptsMixin:
         # Real AcpClient.send_prompt() already emits canonical turn_complete via
         # _on_acp_event; emit one here only when the driver did not emit one.
         emitted_during_turn = event_log.get_events(start_evt.id)
+        stop_reason = (
+            str(result.get("stop_reason"))
+            if isinstance(result, dict) and result.get("stop_reason")
+            else "end_turn"
+        )
         if not any(evt.event == "turn_complete" for evt in emitted_during_turn):
-            stop_reason = (
-                str(result.get("stop_reason"))
-                if isinstance(result, dict) and result.get("stop_reason")
-                else "end_turn"
-            )
             event_log.append(
                 "turn_complete",
                 {"turn_index": turn_index, "stop_reason": stop_reason},
             )
+        resp_text = "".join(
+            str(evt.data.get("text", ""))
+            for evt in emitted_during_turn
+            if evt.event == "agent_message"
+        )
+        if not resp_text and isinstance(result, dict) and isinstance(result.get("text"), str):
+            resp_text = str(result["text"])
+        thought_text = "".join(
+            str(evt.data.get("text", ""))
+            for evt in emitted_during_turn
+            if evt.event == "agent_thought"
+        )
+        facade._record_v2_turn_complete(
+            session_id,
+            turn_index,
+            response_text=resp_text,
+            thought_text=thought_text,
+            stop_reason=stop_reason,
+        )
         event_log.append(
             "session_state_changed",
             {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
