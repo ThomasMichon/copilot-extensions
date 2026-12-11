@@ -37,6 +37,17 @@ async def accept_managed_message(
     from ..managed_messages import accept
 
     manager: SessionManager = request.app.state.session_manager
+    owns_v2 = getattr(manager, "owns_core_v2_session", None)
+    accept_v2 = getattr(manager, "accept_managed_message", None)
+    if callable(owns_v2) and callable(accept_v2) and owns_v2(session_id):
+        try:
+            return accept_v2(session_id, req, background_tasks)
+        except KeyError as exc:
+            raise HTTPException(404, detail={"code": "session_not_found"}) from exc
+        except ValueError as exc:
+            raise HTTPException(409, detail={"code": str(exc)}) from exc
+        except sqlite3.Error as exc:
+            raise HTTPException(503, detail={"code": "managed_message_write_unconfirmed"}) from exc
     session = manager._sessions.get(session_id)
     try:
         receipt = accept(

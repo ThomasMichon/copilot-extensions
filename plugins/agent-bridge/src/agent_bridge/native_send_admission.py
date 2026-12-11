@@ -44,6 +44,10 @@ async def read_receipt(
     """Observe historical admission without resuming or submitting on a miss."""
     from .native_keyed_admission import stored_receipt, validate_holder
 
+    owns_v2 = getattr(manager, "owns_core_v2_session", None)
+    if callable(owns_v2) and owns_v2(session_id):
+        return manager.read_native_bound_receipt_v2(session_id, request)
+
     session = manager.get_session(session_id)
     if session is None:
         raise KeyError("native_session_unavailable")
@@ -61,6 +65,10 @@ async def submit(
     from .session_manager import DaemonDrainingError
     from .session_prompts import SessionNotRunningError
     from .session_status import SessionStatus
+
+    owns_v2 = getattr(manager, "owns_core_v2_session", None)
+    if callable(owns_v2) and owns_v2(session_id):
+        return await manager.submit_native_bound_prompt_v2(session_id, request)
 
     session = manager.get_session(session_id)
     if session is None:

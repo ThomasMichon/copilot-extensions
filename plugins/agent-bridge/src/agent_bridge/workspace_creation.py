@@ -94,17 +94,43 @@ async def start_request(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
     try:
-        session, creation = await start(
-            manager, target, key=request.creation_key, prompt=request.creation_prompt,
-            provider_instance=request.provider_instance,
-            worktree_writer=request.worktree_writer,
-            agent_name=agent_name, caller_id=request.caller_id,
-            caller_session_id=request.caller_session_id, mcp_servers=request.mcp_servers,
-            copilot_args=request.copilot_args, env_overrides=env or None,
-            caller_owner_ref=request.caller_owner_ref, model=request.model, effort=request.effort,
-            **({"dispatch_origin": request.dispatch_origin.model_dump(mode="json")}
-               if request.dispatch_origin is not None else {}),
-        )
+        from .core_v2.transport_builder import supports_core_v2_target
+
+        start_keyed_v2 = getattr(manager, "start_keyed_v2_session", None)
+        if (
+            callable(start_keyed_v2)
+            and getattr(manager, "core_v2_enabled", False)
+            and not request.provider_instance
+            and request.worktree_writer is None
+            and request.dispatch_origin is None
+            and supports_core_v2_target(target)
+        ):
+            session, creation = await start_keyed_v2(
+                target,
+                creation_key=request.creation_key,
+                creation_prompt=request.creation_prompt,
+                agent_name=agent_name,
+                caller_id=request.caller_id,
+                caller_session_id=request.caller_session_id,
+                mcp_servers=request.mcp_servers,
+                copilot_args=request.copilot_args,
+                env_overrides=env or None,
+                caller_owner_ref=request.caller_owner_ref,
+                model=request.model,
+                effort=request.effort,
+            )
+        else:
+            session, creation = await start(
+                manager, target, key=request.creation_key, prompt=request.creation_prompt,
+                provider_instance=request.provider_instance,
+                worktree_writer=request.worktree_writer,
+                agent_name=agent_name, caller_id=request.caller_id,
+                caller_session_id=request.caller_session_id, mcp_servers=request.mcp_servers,
+                copilot_args=request.copilot_args, env_overrides=env or None,
+                caller_owner_ref=request.caller_owner_ref, model=request.model, effort=request.effort,
+                **({"dispatch_origin": request.dispatch_origin.model_dump(mode="json")}
+                   if request.dispatch_origin is not None else {}),
+            )
     except AcquisitionRefused as exc:
         raise HTTPException(status_code=409, detail={
             "code": exc.code, "message": str(exc), "effect": exc.effect,

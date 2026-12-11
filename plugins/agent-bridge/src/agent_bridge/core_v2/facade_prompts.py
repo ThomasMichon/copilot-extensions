@@ -128,6 +128,7 @@ class _FacadePromptsMixin:
         for rec in facade._registry.list_all():
             if rec.state is not SessionState.STOPPED:
                 facade._schedule_pending_drain(rec.session_id)
+                facade._schedule_managed_message_drain(rec.session_id)
 
     def _schedule_pending_drain(self, session_id: str, *, delay: float = 0.0) -> None:
         facade = cast("CoreV2SessionFacade", self)

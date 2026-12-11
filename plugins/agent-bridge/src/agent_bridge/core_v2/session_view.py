@@ -420,6 +420,15 @@ class SessionRegistryStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    def lookup_create_key(self, dedup_key: str) -> str | None:
+        """Return the ``session_id`` already bound to ``dedup_key``, or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT session_id FROM v2_create_keys WHERE dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            return str(row["session_id"]) if row is not None else None
+
     def resolve_create_key(
         self,
         dedup_key: str,

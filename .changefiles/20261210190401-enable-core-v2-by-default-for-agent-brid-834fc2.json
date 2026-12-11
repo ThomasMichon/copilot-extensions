@@ -1,0 +1,13 @@
+{
+  "comment": "Enable core_v2 by default for agent-bridge and complete managed-message, keyed-creation, exact-lifecycle, and dispatch target_dir compatibility",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

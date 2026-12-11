@@ -1,0 +1,347 @@
+"""HTTP route compatibility tests for ``CoreV2SessionFacade`` default-on switchover."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_bridge import cold_outages, hosting_policy
+from agent_bridge.app import create_app
+from agent_bridge.core_v2.engine import SessionEngine
+from agent_bridge.core_v2.facade import CoreV2SessionFacade
+from agent_bridge.core_v2.reconciler import ConnectedHost, RegistrationReconciler
+from agent_bridge.core_v2.session_view import SessionRegistryStore
+from agent_bridge.core_v2.transports import HostRegistration, TunnelHandle, VenueCapabilities
+from agent_bridge.models import ServiceConfig
+
+
+class _FakeTunnel:
+    def __init__(self, local_port: int) -> None:
+        self.local_host = "127.0.0.1"
+        self.local_port = local_port
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeTransport:
+    def __init__(self, venue_id: str = "local") -> None:
+        self.venue_id = venue_id
+        self.capabilities = VenueCapabilities()
+        self.registrations: dict[str, HostRegistration] = {}
+        self.launch_calls = 0
+        self.stop_calls = 0
+
+    async def list_registrations(self, session_id: str | None = None) -> list[HostRegistration]:
+        if session_id is not None:
+            reg = self.registrations.get(session_id)
+            return [reg] if reg is not None else []
+        return list(self.registrations.values())
+
+    async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
+        return _FakeTunnel(local_port=reg.remote_port)
+
+    async def launch(
+        self,
+        *,
+        session_id: str,
+        launch_id: str,
+        secret_hex: str,
+        env: Mapping[str, str] | None = None,
+    ) -> HostRegistration:
+        self.launch_calls += 1
+        reg = HostRegistration(
+            session_id=session_id,
+            launch_id=launch_id,
+            remote_port=41000 + self.launch_calls,
+            host_pid=50000 + self.launch_calls,
+        )
+        self.registrations[session_id] = reg
+        return reg
+
+    async def stop_host(self, reg: HostRegistration, *, secret_hex: str = "") -> bool:
+        self.stop_calls += 1
+        self.registrations.pop(reg.session_id, None)
+        return True
+
+    async def is_target_awake(self) -> bool:
+        return True
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _FakeDriver:
+    def __init__(self, connected: ConnectedHost, registry: SessionRegistryStore) -> None:
+        self.connected = connected
+        self._registry = registry
+        self.prompts: list[str] = []
+        self.connected_acp_sid = f"acp-{connected.registration.session_id}"
+        self.last_acked = 0
+        self.closed = False
+
+    async def connect(self, *, adopt: bool = False) -> str:
+        self._registry.update_acp_session_id(
+            self.connected.registration.session_id, self.connected_acp_sid
+        )
+        return self.connected_acp_sid
+
+    async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+        self.prompts.append(prompt)
+        self.last_acked += 1
+        return {"stop_reason": "end_turn", "acp_session_id": self.connected_acp_sid}
+
+    async def interrupt(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeRawHostClient:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def detach(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _fake_attach(
+    host: str,
+    port: int,
+    reg: HostRegistration,
+    target: Any,
+) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        client=_FakeRawHostClient(),
+        hello=SimpleNamespace(last_seq=0, child_alive=True, child_exit_code=None),
+        generation="gen-1",
+    )
+
+
+def _make_v2_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[TestClient, CoreV2SessionFacade, _FakeTransport, list[_FakeDriver]]:
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path / "bridge"))
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "none.yaml"))
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "1")
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+
+    cfg = ServiceConfig(
+        port=0,
+        bind="127.0.0.1",
+        db_path=str(tmp_path / "sessions.db"),
+        enable_credential_relay=False,
+    )
+    app = create_app(config=cfg, token="test-token")
+    transport = _FakeTransport()
+    drivers: list[_FakeDriver] = []
+
+    auth_scheme = "Bear" + "er"
+    client = TestClient(app, headers={"Authorization": f"{auth_scheme} test-token"})
+    client.__enter__()
+
+    legacy_or_facade = app.state.session_manager
+    assert isinstance(legacy_or_facade, CoreV2SessionFacade)
+    facade = legacy_or_facade
+    facade._transport_factory = lambda _sid, _meta: transport
+    facade._engine._reconciler = RegistrationReconciler(attach_fn=_fake_attach)
+
+    def _make_driver(conn: ConnectedHost) -> _FakeDriver:
+        drv = _FakeDriver(conn, facade._registry)
+        drivers.append(drv)
+        return drv
+
+    facade._engine._driver_factory = _make_driver
+    app.state.ready = True
+    return client, facade, transport, drivers
+
+
+def test_managed_message_route_delivers_into_core_v2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, facade, _transport, drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        r_create = client.post("/api/v1/sessions", json={"target_dir": str(tmp_path)})
+        assert r_create.status_code == 201, r_create.text
+        sid = r_create.json()["session_id"]
+        assert sid.startswith("v2-")
+
+        msg_body = {"prompt": "hello via managed send", "idempotency_key": "k-msg-1"}
+        r_msg = client.post(f"/api/v1/sessions/{sid}/messages", json=msg_body)
+        assert r_msg.status_code == 202, r_msg.text
+        body = r_msg.json()
+        assert body["queued"] is True and body["duplicate"] is False
+
+        # Wait briefly for background turn completion.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert any("hello via managed send" in d.prompts for d in drivers)
+
+        # Duplicate idempotency_key returns duplicate=True without re-delivering.
+        r_dup = client.post(f"/api/v1/sessions/{sid}/messages", json=msg_body)
+        assert r_dup.status_code == 202 and r_dup.json()["duplicate"] is True
+        assert sum(len(d.prompts) for d in drivers) == 1
+
+        # Conflicting prompt for same idempotency_key returns 409.
+        r_bad = client.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"prompt": "different prompt", "idempotency_key": "k-msg-1"},
+        )
+        assert r_bad.status_code == 409
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_keyed_workspace_creation_route_runs_core_v2_idempotently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _facade, transport, drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        req = {
+            "creation_key": "dispatch-task-42:1",
+            "caller_id": "dispatch-task-42:1",
+            "target_dir": str(tmp_path),
+            "creation_prompt": "run task 42",
+        }
+        r1 = client.post("/api/v1/sessions/workspace-creations", json=req)
+        assert r1.status_code == 200, r1.text
+        j1 = r1.json()
+        sid = j1["session_id"]
+        assert sid.startswith("v2-")
+        assert j1["creation"]["replayed"] is False
+
+        # Replay with identical creation_key returns same session without re-launching.
+        r2 = client.post("/api/v1/sessions/workspace-creations", json=req)
+        assert r2.status_code == 200, r2.text
+        j2 = r2.json()
+        assert j2["session_id"] == sid
+        assert j2["creation"]["replayed"] is True
+        assert transport.launch_calls == 1
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert sum(len(d.prompts) for d in drivers) == 1
+
+        # Conflicting payload for same creation_key returns 409.
+        other_dir = tmp_path / "other"
+        other_dir.mkdir()
+        r_conflict = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={**req, "target_dir": str(other_dir)},
+        )
+        assert r_conflict.status_code == 409
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _facade, _transport, drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        r_create = client.post("/api/v1/sessions", json={"target_dir": str(tmp_path)})
+        assert r_create.status_code == 201
+        sid = r_create.json()["session_id"]
+        native_id = f"acp-{sid}"
+
+        # Native-bound send succeeds and returns idempotent receipt on replay.
+        send_req = {
+            "invocation_key": "inv-v2-1",
+            "expected_native_session_id": native_id,
+            "prompt": "native bound hello",
+        }
+        r_send = client.post(f"/api/v1/sessions/{sid}/turns/native-bound/send", json=send_req)
+        assert r_send.status_code == 200, r_send.text
+        assert r_send.json()["native_session_id"] == native_id
+
+        r_rcpt = client.post(f"/api/v1/sessions/{sid}/turns/native-bound/send/receipt", json=send_req)
+        assert r_rcpt.status_code == 200 and r_rcpt.json() == r_send.json()
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(d.prompts for d in drivers):
+            time.sleep(0.02)
+        assert any("native bound hello" in d.prompts for d in drivers)
+
+        # Wait until idle before exact stop/end.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/v1/sessions/{sid}/status").json()["status"] == "idle":
+                break
+            time.sleep(0.02)
+
+        # Exact stop refuses wrong native ID and succeeds on matching native ID.
+        r_bad_stop = client.post(
+            f"/api/v1/sessions/{sid}/stop/exact",
+            json={"native_session_id": "wrong-native"},
+        )
+        assert r_bad_stop.status_code == 409
+
+        r_stop = client.post(
+            f"/api/v1/sessions/{sid}/stop/exact",
+            json={"native_session_id": native_id},
+        )
+        assert r_stop.status_code == 200, r_stop.text
+        assert r_stop.json()["status"] == "stopped"
+
+        # Exact end refuses wrong native ID and succeeds on matching native ID.
+        r_bad_end = client.post(
+            f"/api/v1/sessions/{sid}/end/exact",
+            json={"native_session_id": "wrong-native"},
+        )
+        assert r_bad_end.status_code == 409
+
+        r_end = client.post(
+            f"/api/v1/sessions/{sid}/end/exact",
+            json={"native_session_id": native_id, "if_idle": True},
+        )
+        assert r_end.status_code == 200, r_end.text
+        assert r_end.json()["status"] == "ended"
+    finally:
+        client.__exit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_cold_outages_recovery_admission_recognizes_facade_and_legacy(
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionManager
+
+    db = Database(tmp_path / "cold.db")
+    db.create_session("sess-1", "sess-1", None, str(tmp_path), "local", "stopped", time.time())
+    legacy = SessionManager(db, defer_rehydrate=True)
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=SessionEngine(tmp_path / "ops.db", driver_factory=lambda _c: None),
+        registry=SessionRegistryStore(tmp_path / "reg.db"),
+        transport_factory=lambda _sid, _meta: _FakeTransport(),
+        enabled=True,
+    )
+    try:
+        with cold_outages.recovery_admission(facade, "sess-1"):
+            # Re-entering through facade._legacy inside the same task must not raise.
+            with cold_outages.recovery_admission(legacy, "sess-1"):
+                assert cold_outages._same_manager(facade, legacy) is True
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()

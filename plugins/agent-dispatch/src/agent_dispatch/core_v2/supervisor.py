@@ -385,6 +385,10 @@ class SupervisorV2:
                 ensure_kwargs: dict[str, Any] = {}
                 if "project" in ensure_params:
                     ensure_kwargs["project"] = workspace_project
+                if "target_dir" in ensure_params:
+                    raw_dir = claimed.payload.get("target_dir") if isinstance(claimed.payload, dict) else None
+                    if isinstance(raw_dir, str) and raw_dir.strip():
+                        ensure_kwargs["target_dir"] = raw_dir.strip()
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,

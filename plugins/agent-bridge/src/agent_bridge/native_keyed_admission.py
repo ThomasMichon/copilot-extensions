@@ -149,6 +149,12 @@ def validate_holder(
 async def submit(
     manager: Any, session_id: str, request: KeyedNativePrompt, *, read_only: bool = False,
 ) -> dict[str, Any] | None:
+    owns_v2 = getattr(manager, "owns_core_v2_session", None)
+    if callable(owns_v2) and owns_v2(session_id):
+        if read_only:
+            return manager.read_native_bound_receipt_v2(session_id, request)
+        return await manager.submit_native_bound_prompt_v2(session_id, request)
+
     session = manager.get_session(session_id)
     if session is None or session.session_id != session_id:
         raise KeyError("native_session_unavailable")

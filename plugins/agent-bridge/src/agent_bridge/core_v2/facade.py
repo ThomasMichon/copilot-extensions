@@ -24,9 +24,11 @@ from agent_bridge.transport import SpawnTarget
 from .acp_driver import AcpDriverConfig
 from .actor import SessionActor, SessionSnapshot, SessionState
 from .engine import SessionEngine
+from .facade_compat import _FacadeCompatMixin
 from .facade_ops import _FacadeOpsMixin
 from .facade_prompts import _FacadePromptsMixin, _TurnHandle
 from .session_view import (
+    STATE_TO_STATUS,
     CoreV2SessionRecord,
     CoreV2SessionView,
     SessionRegistryStore,
@@ -41,18 +43,21 @@ log = logging.getLogger("agent-bridge.core-v2.facade")
 
 CORE_V2_ENV = "AGENT_BRIDGE_CORE_V2"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 TransportFactory = Callable[[str, Mapping[str, Any]], VenueTransport]
 
 
 def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether ``AGENT_BRIDGE_CORE_V2`` opts into ``core_v2`` for new launches."""
+    """Return whether ``AGENT_BRIDGE_CORE_V2`` enables ``core_v2`` for new launches (default True)."""
     env = os.environ if environ is None else environ
-    raw = env.get(CORE_V2_ENV, "")
-    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY
+    raw = env.get(CORE_V2_ENV)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return True
+    return isinstance(raw, str) and raw.strip().lower() not in _FALSY
 
 
-class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
+class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMixin):
     """Adapter exposing the ``SessionManager`` seam over ``SessionEngine`` + legacy fallback."""
 
     def __init__(
@@ -378,6 +383,11 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
             last_acked=snap.last_acked,
             acp_session_id=acp_session_id,
             background_recovery_enabled=background_recovery_enabled,
+        )
+        self._sync_legacy_db_status(
+            snap.session_id,
+            STATE_TO_STATUS[snap.state].value,
+            acp_session_id=acp_session_id,
         )
 
     async def _connect_driver_if_supported(
@@ -796,13 +806,6 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
 
         if expected_native_session_id is not None:
             if (
-                not expected_native_session_id
-                or record.acp_session_id != expected_native_session_id
-            ):
-                raise ValueError(
-                    "expected_native_mismatch: retained native conversation changed"
-                )
-            if (
                 force
                 or reap_host
                 or not cancel_turn
@@ -810,7 +813,7 @@ class CoreV2SessionFacade(_FacadePromptsMixin, _FacadeOpsMixin):
                 or _automatic_reap
             ):
                 raise ValueError("native_stop_options_unsupported")
-            raise ValueError("native_stop_detach_unavailable")
+            return await self.stop_session_exact_v2(sid, expected_native_session_id)
 
         actor = await self._ensure_actor_for_record(record)
         if not force:

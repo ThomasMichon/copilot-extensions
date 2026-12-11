@@ -694,10 +694,11 @@ class _FakeLegacyManager:
 async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_rollback(
     tmp_path: Path,
 ) -> None:
-    assert core_v2_enabled_from_env({}) is False
+    assert core_v2_enabled_from_env({}) is True
     assert core_v2_enabled_from_env({CORE_V2_ENV: "1"}) is True
     assert core_v2_enabled_from_env({CORE_V2_ENV: "true"}) is True
     assert core_v2_enabled_from_env({CORE_V2_ENV: "0"}) is False
+    assert core_v2_enabled_from_env({CORE_V2_ENV: "false"}) is False
 
     ops_db = tmp_path / "ops.db"
     reg_db = tmp_path / "sessions.db"
@@ -1026,12 +1027,11 @@ async def test_facade_native_binding_no_resume_exact_stop_and_durable_pending_qu
         assert facade2.list_pending_queue("v2-q") == []
         assert drivers2[0].prompts == ["queued-1", "queued-2"]
 
-        # Exact-stop with matching native ID refuses cleanly because Host-backed detach is unavailable.
-        with pytest.raises(ValueError, match="native_stop_detach_unavailable"):
-            await facade2.stop_session("v2-q", expected_native_session_id="acp-v2-q")
+        # Exact-stop with matching native ID stops local core_v2 session cleanly.
+        stopped_view = await facade2.stop_session("v2-q", expected_native_session_id="acp-v2-q")
+        assert stopped_view.status == SessionStatus.STOPPED
 
         # no_resume on STOPPED session raises SessionStoppedError.
-        await facade2.stop_session("v2-q", reap_host=False)
         with pytest.raises(SessionStoppedError):
             await facade2.submit_prompt("v2-q", "blocked", no_resume=True)
     finally:
@@ -1150,13 +1150,13 @@ def test_session_manager_from_config_wires_core_v2_on_env_and_rollback(
     cfg = ServiceConfig(db_path=str(db_path))
     db = Database(db_path)
     try:
-        # Default off with no v2 state -> plain legacy SessionManager.
-        monkeypatch.delenv(CORE_V2_ENV, raising=False)
+        # Explicit opt-out (AGENT_BRIDGE_CORE_V2=0) with no v2 state -> plain legacy SessionManager.
+        monkeypatch.setenv(CORE_V2_ENV, "0")
         mgr_off = session_manager_from_config(db, cfg, defer_rehydrate=True)
         assert not isinstance(mgr_off, CoreV2SessionFacade)
 
-        # AGENT_BRIDGE_CORE_V2=1 -> wrapped in CoreV2SessionFacade(enabled=True) (Thread 6).
-        monkeypatch.setenv(CORE_V2_ENV, "1")
+        # Default (env unset) -> wrapped in CoreV2SessionFacade(enabled=True).
+        monkeypatch.delenv(CORE_V2_ENV, raising=False)
         mgr_on = session_manager_from_config(db, cfg, defer_rehydrate=True)
         assert isinstance(mgr_on, CoreV2SessionFacade)
         assert mgr_on.core_v2_enabled is True

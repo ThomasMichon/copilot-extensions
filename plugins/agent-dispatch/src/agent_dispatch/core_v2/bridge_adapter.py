@@ -389,6 +389,7 @@ class HttpKeyedBridgeClient:
         prompt: str,
         task_id: str,
         project: str | None = None,
+        target_dir: str | None = None,
     ) -> BridgeSessionRef:
         """Atomically create/reuse one bridge session via ``/api/v1/sessions/workspace-creations``."""
         if not target and worktree_id:
@@ -402,11 +403,13 @@ class HttpKeyedBridgeClient:
             "creation_key": dedup_key,
             "force_new": False,
         }
-        if target:
+        if target and not (target == "local" and target_dir and not worktree_id):
             qualified_target = (
                 f"{project}@{target}" if project and "@" not in target else target
             )
             payload["agent"] = qualified_target
+        if target_dir:
+            payload["target_dir"] = target_dir
         if worktree_id:
             payload["worktree_id"] = worktree_id
         if prompt and prompt.strip():

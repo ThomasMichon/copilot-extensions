@@ -71,6 +71,7 @@ class _MiniBridgeState:
                 "status": "running" if prompt else "idle",
                 "caller_id": real_caller_id,
                 "agent_name": agent,
+                "target_dir": body.get("target_dir"),
                 "turn_count": 1 if prompt else 0,
                 "creation": {
                     "version": 1,
@@ -665,6 +666,38 @@ def test_runtime_wiring_env_bounded_memory_and_full_supervisor_v2_loop(tmp_path:
         )
         assert ticks >= 3
         assert len(cont_reports) == 1
+    finally:
+        store.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_supervisor_v2_forwards_target_dir_and_omits_local_agent_alias(tmp_path: Path) -> None:
+    tok = "dir-secret"
+    state = _MiniBridgeState(tok)
+    server, base_url = _start_mini_bridge(state)
+    store, sup = create_supervisor_v2(
+        db_path=tmp_path / "dispatch_dir.db",
+        supervisor_id="sup-dir",
+        bridge_base_url=base_url,
+        bridge_token=tok,
+        with_workspaces=False,
+    )
+    try:
+        t = store.create_task(
+            repo="org/repo",
+            prompt="run local dir",
+            target="local",
+            payload={"target_dir": str(tmp_path)},
+            now=100.0,
+        ).task
+        rep = sup.run_cycle(now=100.0)
+        assert rep.dispatched == [t.id]
+        att = store.active_attachment(t.id)
+        assert att is not None
+        sess = state.sessions[att.bridge_session_id]
+        assert sess["target_dir"] == str(tmp_path)
+        assert sess["agent_name"] is None
     finally:
         store.close()
         server.shutdown()
