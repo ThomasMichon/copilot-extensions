@@ -76,7 +76,10 @@ _REGISTER_SQL = (
     "  SELECT 1 FROM worktree_ownership wo "
     "  JOIN sessions s ON s.id = wo.session_id "
     "  WHERE ("
-    "    (wo.worktree_id = ? AND ? IS NOT NULL) "
+    "    (COALESCE(json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_assigned') = 1, 0) = 1 "
+    "     AND wo.worktree_id = ? AND ? IS NOT NULL) "
+    "    OR (COALESCE(json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_assigned') = 1, 0) = 0 "
+    "        AND wo.worktree_id = ? AND ? IS NOT NULL) "
     "    OR (wo.worktree_id = ? AND ? IS NOT NULL)"
     "  ) "
     "    AND s.status IN ('created', 'starting', 'running', 'idle')"
@@ -123,7 +126,10 @@ _REGISTER_SQL = (
     "  SELECT 1 FROM worktree_ownership wo "
     "  JOIN sessions s ON s.id = wo.session_id "
     "  WHERE ("
-    "    wo.worktree_id = COALESCE(excluded.worktree_id, live_sessions.worktree_id) "
+    "    (COALESCE(json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_assigned') = 1, 0) = 1 "
+    "     AND wo.worktree_id = ? AND ? IS NOT NULL) "
+    "    OR (COALESCE(json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_assigned') = 1, 0) = 0 "
+    "        AND wo.worktree_id = ? AND ? IS NOT NULL) "
     "    OR (wo.worktree_id = ? AND ? IS NOT NULL)"
     "  ) "
     "    AND s.status IN ('created', 'starting', 'running', 'idle')"
@@ -136,8 +142,7 @@ _REGISTER_SQL = (
     "    AND json_extract(s.config_json, '$.placement_replaces') IS NOT NULL "
     "    AND COALESCE(json_extract(s.config_json, '$.allow_additional_anchor'), 0) = 0 "
     "    AND ("
-    "      (json_valid(s.target_json) = 1 "
-    "       AND json_extract(s.target_json, '$.worktree_id') = COALESCE(excluded.worktree_id, live_sessions.worktree_id)) "
+    "      (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') = ? AND ? IS NOT NULL) "
     "      OR ('dir:' || json_extract(s.config_json, '$.placement_dir') = ? AND ? IS NOT NULL)"
     "    )"
     ")"
@@ -268,11 +273,28 @@ def register_live_session_atomic(
             )
             eff_venue = venue if venue is not None else (existing["venue"] if existing is not None else None)
             eff_machine = machine if machine is not None else (existing["machine"] if existing is not None else None)
+            eff_machine_str = str(eff_machine) if eff_machine is not None else None
+            from .placement_locality import is_explicitly_foreign_machine
+
             is_local_eff = eff_venue is None and is_local_machine_name(
-                str(eff_machine) if eff_machine is not None else None,
+                eff_machine_str,
                 local_host,
                 foreign_machines=foreign_hosts,
             )
+            is_explicit_foreign = eff_venue is not None or is_explicitly_foreign_machine(
+                eff_machine_str,
+                local_host,
+                foreign_machines=foreign_hosts,
+            )
+            eff_wt = (
+                worktree_id
+                if worktree_id is not None
+                else (existing["worktree_id"] if existing is not None else None)
+            )
+            guarded_wt_insert = worktree_id if is_local_eff else None
+            legacy_wt_insert = None if is_explicit_foreign else worktree_id
+            guarded_wt_update = eff_wt if is_local_eff else None
+            legacy_wt_update = None if is_explicit_foreign else eff_wt
             existing_canon = (
                 existing["canonical_cwd"] or lexical_path_key(existing["cwd"])
                 if existing is not None
@@ -291,9 +313,12 @@ def register_live_session_atomic(
                 _REGISTER_SQL,
                 (session_id, session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid,
                  role, driven_by, venue, process_started_at, origin, now, now,
-                 worktree_id, worktree_id, eff_dir_key, eff_dir_key,
-                 worktree_id, worktree_id, eff_dir_key, eff_dir_key,
-                 eff_dir_key, eff_dir_key, eff_dir_key, eff_dir_key),
+                 guarded_wt_insert, guarded_wt_insert, legacy_wt_insert, legacy_wt_insert,
+                 eff_dir_key, eff_dir_key,
+                 guarded_wt_insert, guarded_wt_insert, eff_dir_key, eff_dir_key,
+                 guarded_wt_update, guarded_wt_update, legacy_wt_update, legacy_wt_update,
+                 eff_dir_key, eff_dir_key,
+                 guarded_wt_update, guarded_wt_update, eff_dir_key, eff_dir_key),
             )
             session_id = db.resolve_live_session_id(session_id)  # the id actually written
             if cur.rowcount != 1:

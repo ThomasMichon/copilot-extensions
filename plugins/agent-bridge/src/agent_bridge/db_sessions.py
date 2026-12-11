@@ -480,31 +480,30 @@ class _SessionsMixin:
         """Record a two-way handoff link between a predecessor and its successor.
 
         Stamps ``successor_id``/``handoff_at`` on the retiring predecessor and
-        ``predecessor_id`` on the fresh successor, so the worktree's session
-        lineage is traversable in either direction after the changeover (and
-        survives a daemon restart).
+        ``predecessor_id`` on the fresh successor, clears ``placement_replaces``
+        on the successor, and transfers ``worktree_ownership`` in one atomic
+        transaction so a partial failure can never strand the placement.
         """
         self = cast("Database", self)
-        self.execute_write(
-            "UPDATE sessions SET successor_id=?, handoff_at=?, "
-            "config_json=CASE WHEN json_valid(config_json)=1 "
-            "THEN json_remove(config_json, '$.placement_reactivated') ELSE config_json END, "
-            "updated_at=? WHERE id=?",
-            (successor_id, now, now, predecessor_id),
-        )
-        self.execute_write(
-            "UPDATE sessions SET predecessor_id=?, "
-            "config_json=CASE WHEN json_valid(config_json)=1 "
-            "THEN json_remove(config_json, '$.placement_replaces') ELSE config_json END, "
-            "updated_at=? WHERE id=?",
-            (predecessor_id, now, successor_id),
-        )
-        # Transfer predecessor's ownership reservations atomically to successor
-        # now that succession has committed (never clobbered during a failed spawn).
-        self.execute_write(
-            "UPDATE worktree_ownership SET session_id=?, updated_at=? WHERE session_id=?",
-            (successor_id, now, predecessor_id),
-        )
+        with self._runtime_transaction(write=True) as conn:
+            conn.execute(
+                "UPDATE sessions SET successor_id=?, handoff_at=?, "
+                "config_json=CASE WHEN json_valid(config_json)=1 "
+                "THEN json_remove(config_json, '$.placement_reactivated') ELSE config_json END, "
+                "updated_at=? WHERE id=?",
+                (successor_id, now, now, predecessor_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET predecessor_id=?, "
+                "config_json=CASE WHEN json_valid(config_json)=1 "
+                "THEN json_remove(config_json, '$.placement_replaces') ELSE config_json END, "
+                "updated_at=? WHERE id=?",
+                (predecessor_id, now, successor_id),
+            )
+            conn.execute(
+                "UPDATE worktree_ownership SET session_id=?, updated_at=? WHERE session_id=?",
+                (successor_id, now, predecessor_id),
+            )
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         self = cast("Database", self)

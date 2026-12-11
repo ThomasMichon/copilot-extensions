@@ -654,12 +654,14 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         )
 
     if agent_name:
-        # Resolve agent via registry
         if not resolver:
-            raise HTTPException(
-                status_code=500,
-                detail="No agent resolver configured -- topology not loaded",
-            )
+            raise HTTPException(status_code=500, detail="No agent resolver configured -- topology not loaded")
+        from ..placement_admission import PlacementAdmissionError
+        from ..placement_locality import preflight_anchor_target_before_resolve
+        try:
+            await preflight_anchor_target_before_resolve(req, agent_name, resolver)
+        except PlacementAdmissionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
         try:
             async with container_fleet_context(agent_name, req):
                 target = await resolver.resolve_async(
@@ -673,18 +675,10 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
-            # A namespace provider (e.g. agent-containers) refused readiness --
-            # "not ready", a stale/mismatched image, a missing fleet config,
-            # etc. This is a real, actionable client-facing condition, not an
-            # unexpected server fault -- previously fell through the bare
-            # `except Exception: raise` below and surfaced as an opaque,
-            # untraceable 500 (#7708).
+            # Provider readiness refusal (e.g. agent-containers not ready, #7708).
             raise HTTPException(status_code=409, detail=str(exc))
         except Exception as exc:
-            # Ambiguous bare name (collision across namespaces): balk with the
-            # enumerated candidates so the caller can disambiguate (#50).
             from ..agent_registry import AmbiguousAgentError
-
             if isinstance(exc, AmbiguousAgentError):
                 raise HTTPException(status_code=409, detail=str(exc))
             raise

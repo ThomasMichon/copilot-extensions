@@ -348,4 +348,196 @@ def test_stop_predecessor_during_handoff_keeps_placement_reserved_until_successo
     asyncio.run(exercise())
 
 
+def test_nonlocal_anchor_request_rejected_before_target_activation(
+    tmp_db: Database,
+) -> None:
+    """POST /api/v1/sessions for codespace:<stopped> --anchor rejects 409 with zero activation calls."""
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from agent_bridge.routes import sessions as sessions_route
+    from agent_bridge.session_manager import SessionManager
+
+    resolve_calls: list[dict[str, Any]] = []
+
+    async def _forbid_resolve(*args: Any, **kwargs: Any) -> Any:
+        resolve_calls.append({"args": args, "kwargs": kwargs})
+        raise AssertionError("resolve_async/activation must not run for nonlocal anchor requests")
+
+    resolver = SimpleNamespace(
+        agents={},
+        _parse_namespaced_agent=lambda name: ("codespace", name.split(":", 1)[1])
+        if name.startswith("codespace:") else None,
+        resolve_async=_forbid_resolve,
+    )
+    app = FastAPI()
+    app.state.session_manager = SessionManager(tmp_db)
+    app.state.resolver = resolver
+    app.state.ready = True
+    app.include_router(sessions_route.router)
+
+    with TestClient(app) as api:
+        resp = api.post(
+            "/api/v1/sessions",
+            json={
+                "agent": "codespace:stopped-venue",
+                "anchor_direct": True,
+                "anchor_break_glass": "direct-anchor",
+            },
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["code"] == "anchor_eligibility_refused"
+    assert resolve_calls == []
+
+
+def test_foreign_execution_space_registration_and_heartbeat_order_independent_with_local_starting_anchor(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local STARTING example@anchor reservation admits foreign registrations & ID-only heartbeats in both orders."""
+    from types import SimpleNamespace
+
+    from agent_bridge.session_manager import SessionManager
+
+    monkeypatch.setattr("agent_bridge.placement_admission.socket.gethostname", lambda: "workstation")
+    anchor_a = tmp_path / "anchor-a"
+    anchor_b = tmp_path / "anchor-b"
+    anchor_a.mkdir()
+    anchor_b.mkdir()
+    now = time.time()
+
+    resolver = SimpleNamespace(
+        _local_machine=SimpleNamespace(key="workstation-wsl"),
+        machines={
+            "workstation": SimpleNamespace(key="workstation"),
+            "workstation-wsl": SimpleNamespace(key="workstation-wsl"),
+        },
+        agents={},
+    )
+    manager = SessionManager(tmp_db)
+    manager.set_resolver(resolver)
+
+    # Order 1: Local STARTING reservation commits FIRST -> foreign registration + ID-only heartbeat succeed!
+    tmp_db.create_session(
+        "wsl-anchor-1", "wsl-anchor-1", "example", str(anchor_a), "local", "starting", now,
+        target_json=SpawnTarget(
+            type="local", cwd=str(anchor_a), project="example",
+            worktree_id="example@anchor", explicit_cwd=True,
+        ).to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=norm_path(str(anchor_a)),
+        local_machine="workstation-wsl",
+    )
+    assert tmp_db.register_live_session(
+        session_id="win-anchor-cli-1",
+        machine="workstation",
+        worktree_id="example@anchor",
+        repo="example",
+        branch="main",
+        cwd=str(anchor_a),
+        pid=9201,
+        role="worker",
+        now=now + 1,
+    ) == "live"
+    # ID-only heartbeat from foreign registration succeeds and preserves foreign metadata!
+    assert tmp_db.register_live_session(
+        session_id="win-anchor-cli-1",
+        machine=None,
+        worktree_id=None,
+        repo=None,
+        branch=None,
+        cwd=None,
+        pid=9201,
+        role=None,
+        now=now + 2,
+    ) == "live"
+    row1 = tmp_db.get_live_session("win-anchor-cli-1")
+    assert row1 is not None
+    assert (row1["machine"], row1["worktree_id"], row1["repo"]) == (
+        "workstation", "example@anchor", "example",
+    )
+
+    # Order 2: Foreign registration commits FIRST -> local STARTING reservation succeeds, then ID-only heartbeat succeeds!
+    assert tmp_db.register_live_session(
+        session_id="win-anchor-cli-2",
+        machine="workstation",
+        worktree_id="other@anchor",
+        repo="other",
+        branch="main",
+        cwd=str(anchor_b),
+        pid=9202,
+        role="worker",
+        now=now,
+    ) == "live"
+    tmp_db.create_session(
+        "wsl-anchor-2", "wsl-anchor-2", "other", str(anchor_b), "local", "starting", now + 1,
+        target_json=SpawnTarget(
+            type="local", cwd=str(anchor_b), project="other",
+            worktree_id="other@anchor", explicit_cwd=True,
+        ).to_json(),
+        placement_worktree_id="other@anchor",
+        placement_anchor_dir=norm_path(str(anchor_b)),
+        local_machine="workstation-wsl",
+    )
+    assert tmp_db.register_live_session(
+        session_id="win-anchor-cli-2",
+        machine=None,
+        worktree_id=None,
+        repo=None,
+        branch=None,
+        cwd=None,
+        pid=9202,
+        role=None,
+        now=now + 2,
+    ) == "live"
+    row2 = tmp_db.get_live_session("win-anchor-cli-2")
+    assert row2 is not None
+    assert (row2["machine"], row2["worktree_id"], row2["repo"]) == (
+        "workstation", "other@anchor", "other",
+    )
+
+
+def test_link_succession_commits_links_marker_and_ownership_atomically(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """If ownership transfer fails during link_succession, placement_replaces and links roll back together."""
+    import json as _json
+    import sqlite3
+
+    wt_dir = tmp_path / "wt-atomic-succ"
+    wt_dir.mkdir()
+    now = time.time()
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example",
+        worktree_id="wt-atomic-succ", explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "pred-a", "pred-a", "example", str(wt_dir), "local", "idle", now,
+        target_json=target.to_json(),
+        placement_worktree_id="wt-atomic-succ",
+        placement_explicit_dir=norm_path(str(wt_dir)),
+    )
+    tmp_db.create_session(
+        "succ-b", "succ-b", "example", str(wt_dir), "local", "starting", now + 1,
+        target_json=target.to_json(),
+        placement_worktree_id="wt-atomic-succ",
+        placement_explicit_dir=norm_path(str(wt_dir)),
+        exclude_session_ids=("pred-a",),
+    )
+    tmp_db.execute_write(
+        "CREATE TRIGGER fail_ownership_transfer BEFORE UPDATE ON worktree_ownership "
+        "BEGIN SELECT RAISE(ABORT, 'injected ownership transfer failure'); END",
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="injected ownership transfer failure"):
+        tmp_db.link_succession("pred-a", "succ-b", now + 2)
+
+    pred_row = tmp_db.get_session("pred-a")
+    succ_row = tmp_db.get_session("succ-b")
+    assert pred_row is not None and pred_row["successor_id"] is None
+    assert succ_row is not None and succ_row["predecessor_id"] is None
+    assert _json.loads(succ_row["config_json"]).get("placement_replaces") == ["pred-a"]
+    assert tmp_db.get_worktree_ownership("wt-atomic-succ")["session_id"] == "pred-a"
+
+
+
 
