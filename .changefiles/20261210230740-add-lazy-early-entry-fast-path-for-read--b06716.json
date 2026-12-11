@@ -1,0 +1,9 @@
+{
+  "comment": "Add lazy early-entry fast path for read-only --version and get identity lookups (#11801)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

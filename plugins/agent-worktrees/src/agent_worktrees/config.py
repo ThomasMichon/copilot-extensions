@@ -794,12 +794,9 @@ def _home() -> Path:
     stomping -- or being stomped by -- the active deployment. This is the seam
     the ``preview-picker`` harness and any isolated test deployment use.
     """
-    override = os.environ.get("AGENT_HOME", "").strip()
-    if override:
-        return Path(os.path.abspath(override))
-    if sys.platform == "win32":
-        return Path(os.environ.get("USERPROFILE", str(Path.home())))
-    return Path.home()
+    from .install_root import home_dir
+
+    return home_dir()
 
 
 def copilot_home(*, fallback_home: Path | None = None) -> Path:
@@ -870,10 +867,9 @@ def legacy_install_dir() -> Path:
 
 def install_dir() -> Path:
     """Control/monitor namespace; suite registries are separate in an app footprint."""
-    from .app_footprint import current
-    if (app := current()) is not None:
-        return app.root
-    return Path(os.path.abspath(registry_paths.registry_root(legacy_install_dir())))
+    from .install_root import install_dir as resolve_install_dir
+
+    return resolve_install_dir()
 
 
 def project_dir(name: str | None = None) -> Path:
