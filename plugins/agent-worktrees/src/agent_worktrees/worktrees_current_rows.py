@@ -2,17 +2,52 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .tracking import WorktreeRecord
 
+from . import claim_kinds_registry as _claim_kinds_registry
 from .worktrees_projection import MAX_TEXT_BYTES
 
 MAX_CURRENT_CLAIM_LINKS = 8
+
+_ORIGINAL_PECKING_ORDER = _claim_kinds_registry.effective_pecking_order
+_ORIGINAL_LABEL_OVERRIDES = _claim_kinds_registry.effective_label_overrides
+
+_CLAIM_DISPLAY_DEFAULTS: contextvars.ContextVar[
+    tuple[dict[str, int], dict[str, str]] | None
+] = contextvars.ContextVar("worktrees_claim_display_defaults", default=None)
+
+
+@contextlib.contextmanager
+def _claim_display_scope() -> Iterator[None]:
+    """Resolve effective claim pecking order and label overrides once per batch."""
+    if (
+        _CLAIM_DISPLAY_DEFAULTS.get() is not None
+        or _claim_kinds_registry.effective_pecking_order is not _ORIGINAL_PECKING_ORDER
+        or _claim_kinds_registry.effective_label_overrides is not _ORIGINAL_LABEL_OVERRIDES
+    ):
+        yield
+        return
+    try:
+        defaults = (
+            _claim_kinds_registry.effective_pecking_order(),
+            _claim_kinds_registry.effective_label_overrides(),
+        )
+    except Exception:
+        yield
+        return
+    token = _CLAIM_DISPLAY_DEFAULTS.set(defaults)
+    try:
+        yield
+    finally:
+        _CLAIM_DISPLAY_DEFAULTS.reset(token)
 
 
 def selection_row(record: Any) -> dict[str, Any]:
@@ -60,14 +95,26 @@ def populate_claims(
             "unresolved_count": len(unresolved),
             "complete": not unresolved,
         }
-    try:
-        pecking_order = claim_kinds_registry.effective_pecking_order()
-        label_overrides = claim_kinds_registry.effective_label_overrides()
-    except Exception:
-        if current_only:
-            raise
-        pecking_order = None
-        label_overrides = None
+    cached_defaults = (
+        _CLAIM_DISPLAY_DEFAULTS.get()
+        if (
+            claim_kinds_registry.effective_pecking_order is _ORIGINAL_PECKING_ORDER
+            and claim_kinds_registry.effective_label_overrides is _ORIGINAL_LABEL_OVERRIDES
+        )
+        else None
+    )
+    if cached_defaults is not None:
+        pecking_order: dict[str, int] | None = cached_defaults[0]
+        label_overrides: dict[str, str] | None = cached_defaults[1]
+    else:
+        try:
+            pecking_order = claim_kinds_registry.effective_pecking_order()
+            label_overrides = claim_kinds_registry.effective_label_overrides()
+        except Exception:
+            if current_only:
+                raise
+            pecking_order = None
+            label_overrides = None
     try:
         entries = claims_rank.claim_entries_for_worktree(
             resources, own_repo=record.repo, limit=None if current_only else 2,
@@ -133,7 +180,7 @@ def materialize(
         }
     from . import controller_lineage
 
-    with controller_lineage.record_lookup_scope(claim_records):
+    with controller_lineage.record_lookup_scope(claim_records), _claim_display_scope():
         for record in records:
             wid = record.worktree_id
             row = serialize(
