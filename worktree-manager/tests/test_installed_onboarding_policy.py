@@ -57,6 +57,11 @@ class InstalledPolicyTest(unittest.TestCase):
             native_vault = root / "machine-vault.json"
             native_vault.write_text('{"enabled":false}', encoding="utf-8")
             observe("agent-vault", "configuration-empty")
+            native_vault.write_text(
+                '{"enabled":true,"unlock_broker":{"url":"http://127.0.0.1:20010"}}',
+                encoding="utf-8",
+            )
+            observe("agent-vault", "configured")
             native_vault.unlink()
             native_index = root / "machine-index.yaml"
             native_index.write_text("indexer:\n  machine: other-host\n", encoding="utf-8")
