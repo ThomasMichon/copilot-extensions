@@ -412,3 +412,184 @@ def test_unattributed_stray_barrier_directory_still_refuses(tmp_path: Path) -> N
         bootstrap_fresh_isolated_root(tmp_path)
     with pytest.raises(ValueError, match="has no journal"):
         preflight_watch_state(tmp_path)
+
+
+def test_watch_boot_and_serve_restart_handle_pending_bootstrap_and_refuse_stray_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+
+    from agent_pull_requests import __main__ as cli
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    # 1) Interrupted marker-only root is accepted by _watch_boot and recovered by serve restart.
+    pending_root = tmp_path / "pending"
+    pending_root.mkdir()
+    paths = watch_state_paths(pending_root)
+    real_write_private = fresh.write_private
+
+    def fail_on_journal(path: Path, data: Any, **kwargs: Any) -> None:
+        if path == paths.journal:
+            raise OSError("simulated interruption before journal")
+        real_write_private(path, data, **kwargs)
+
+    monkeypatch.setattr(fresh, "write_private", fail_on_journal)
+    with pytest.raises(OSError, match="simulated interruption"):
+        bootstrap_fresh_isolated_root(pending_root)
+    monkeypatch.setattr(fresh, "write_private", real_write_private)
+
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(pending_root))
+    spawned: list[Any] = []
+    monkeypatch.setattr(
+        "agent_procutil.spawn_daemon",
+        lambda *args, **kwargs: spawned.append((args, kwargs)),
+    )
+    cli._watch_boot()
+    assert len(spawned) == 1
+
+    # serve restart recovers the marker-only root before probing active writer.lock.
+    real_watch_boot = cli._watch_boot
+    monkeypatch.setattr(cli, "_watch_boot", lambda: spawned.append("booted"))
+    monkeypatch.setattr(cli, "_watch_request", lambda *_a, **_k: {"pid": 12345})
+    assert cli._cmd_serve_restart(argparse.Namespace(json=True)) == 0
+    assert read_transition_phase(pending_root) == "active"
+    assert preflight_watch_state(pending_root) == "active"
+
+    # 2) Unattributed stray directory is still refused by both _watch_boot and _cmd_serve_restart.
+    monkeypatch.setattr(cli, "_watch_boot", real_watch_boot)
+    stray_root = tmp_path / "stray"
+    stray_root.mkdir()
+    watch_state_paths(stray_root).historical_lock.mkdir(mode=0o700)
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(stray_root))
+    with pytest.raises(ValueError, match="has no journal"):
+        cli._watch_boot()
+    with pytest.raises(ValueError, match="has no journal"):
+        cli._cmd_serve_restart(argparse.Namespace(json=True))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX umask/mode check")
+def test_writer_lock_born_0600_under_umask_022_allows_interrupted_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import stat
+
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_write_isolated = fresh._write_isolated_candidate
+
+    def fail_after_lease_and_marker(*_args: Any, **_kwargs: Any) -> bytes:
+        raise OSError("simulated interruption immediately after lease + marker")
+
+    old_umask = os.umask(0o022)
+    try:
+        monkeypatch.setattr(fresh, "_write_isolated_candidate", fail_after_lease_and_marker)
+        with pytest.raises(OSError, match="simulated interruption"):
+            bootstrap_fresh_isolated_root(tmp_path)
+        assert stat.S_IMODE(paths.writer_lock.lstat().st_mode) == 0o600
+        monkeypatch.setattr(fresh, "_write_isolated_candidate", real_write_isolated)
+        assert bootstrap_fresh_isolated_root(tmp_path) is True
+        assert preflight_watch_state(tmp_path) == "active"
+    finally:
+        os.umask(old_umask)
+
+
+def test_hard_linked_marker_staging_tmp_cleaned_up_in_recovery_and_post_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    # Case A: pre-journal interruption with hard-linked .fresh-bootstrap.json.*.tmp present.
+    pre_root = tmp_path / "pre-journal"
+    pre_root.mkdir()
+    pre_paths = watch_state_paths(pre_root)
+    real_write_private = fresh.write_private
+
+    def fail_on_journal(path: Path, data: Any, **kwargs: Any) -> None:
+        if path == pre_paths.journal:
+            raise OSError("simulated interruption before journal")
+        real_write_private(path, data, **kwargs)
+
+    monkeypatch.setattr(fresh, "write_private", fail_on_journal)
+    with pytest.raises(OSError, match="simulated interruption"):
+        bootstrap_fresh_isolated_root(pre_root)
+    monkeypatch.setattr(fresh, "write_private", real_write_private)
+
+    marker = pre_paths.historical_lock / "fresh-bootstrap.json"
+    hardlink = pre_paths.historical_lock / ".fresh-bootstrap.json.99999.tmp"
+    os.link(marker, hardlink)
+    assert bootstrap_fresh_isolated_root(pre_root) is True
+    assert not marker.exists()
+    assert not hardlink.exists()
+    assert preflight_watch_state(pre_root) == "active"
+
+    # Case B: post-journal state with leftover staging tmp cleaned up on startup.
+    post_root = tmp_path / "post-journal"
+    post_root.mkdir()
+    post_paths = watch_state_paths(post_root)
+    assert bootstrap_fresh_isolated_root(post_root) is True
+    leftover = post_paths.historical_lock / ".fresh-bootstrap.json.88888.tmp"
+    leftover.write_bytes(b"{}")
+    if sys.platform != "win32":
+        os.chmod(leftover, 0o600)
+    assert fresh.has_pending_fresh_bootstrap(post_root) is True
+    assert bootstrap_fresh_isolated_root(post_root) is False
+    assert not leftover.exists()
+    assert preflight_watch_state(post_root) == "active"
+
+
+def test_peer_arriving_immediately_after_marker_publication_waits_for_creator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_confirm = fresh.confirm_private
+    marker_visible = threading.Event()
+    release_creator = threading.Event()
+
+    def pause_at_marker_confirm(path: Path) -> None:
+        real_confirm(path)
+        if path == paths.historical_lock / "fresh-bootstrap.json":
+            marker_visible.set()
+            assert release_creator.wait(timeout=5.0)
+
+    monkeypatch.setattr(fresh, "confirm_private", pause_at_marker_confirm)
+    creator_results: list[bool] = []
+    creator_errors: list[BaseException] = []
+
+    def run_creator() -> None:
+        try:
+            creator_results.append(bootstrap_fresh_isolated_root(tmp_path))
+        except BaseException as exc:  # pragma: no cover
+            creator_errors.append(exc)
+
+    creator = threading.Thread(target=run_creator, daemon=True)
+    creator.start()
+    assert marker_visible.wait(timeout=5.0)
+
+    # Peer arrives immediately after marker publication; creator already owns writer.lock.
+    peer_results: list[bool] = []
+    peer_errors: list[BaseException] = []
+
+    def run_peer() -> None:
+        try:
+            peer_results.append(bootstrap_fresh_isolated_root(tmp_path))
+        except BaseException as exc:  # pragma: no cover
+            peer_errors.append(exc)
+
+    peer = threading.Thread(target=run_peer, daemon=True)
+    peer.start()
+    time.sleep(0.1)
+    assert peer.is_alive()
+
+    release_creator.set()
+    creator.join(timeout=5.0)
+    peer.join(timeout=5.0)
+    assert not creator_errors and not peer_errors
+    assert creator_results == [True]
+    assert peer_results == [True]
+    assert preflight_watch_state(tmp_path) == "active"

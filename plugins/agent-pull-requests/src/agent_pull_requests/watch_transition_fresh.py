@@ -27,8 +27,10 @@ from .watch_installation import WatchInstallation
 from .watch_private import (
     _sync_directory,
     _windows_private,
-    confirm_private,
     require_private,
+)
+from .watch_private import (
+    confirm_private as confirm_private,
 )
 from .watch_private import (
     write_private as write_private,
@@ -54,7 +56,9 @@ from .watch_transition_import import (
     _sha256_hex,
     _validate_import_metadata,
     _validate_isolated_subscriptions,
-    _write_isolated_candidate,
+)
+from .watch_transition_import import (
+    _write_isolated_candidate as _write_isolated_candidate,
 )
 from .watch_transition_recovery import _controller_environment, _validate_scope
 
@@ -112,6 +116,40 @@ def _plain_identity(path: Path, *, directory: bool) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
+def _create_private_writer_lock(paths: WatchStatePaths) -> tuple[int, int]:
+    """Ensure ``writer.lock`` exists with owner-private 0600 mode regardless of umask."""
+    created = False
+    try:
+        fd = os.open(
+            paths.writer_lock,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except FileExistsError:
+        pass
+    else:
+        try:
+            if sys.platform != "win32":
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        created = True
+    if created and sys.platform != "win32":
+        _sync_directory(paths.historical_lock)
+    return _plain_identity(paths.writer_lock, directory=False)
+
+
+def _cleanup_marker_staging(paths: WatchStatePaths) -> None:
+    """Remove any validated ``.fresh-bootstrap.json.*.tmp`` hard-link staging files."""
+    removed = False
+    for entry in list(paths.historical_lock.iterdir()):
+        if _is_marker_staging_tmp(paths, entry):
+            entry.unlink()
+            removed = True
+    if removed and sys.platform != "win32":
+        _sync_directory(paths.historical_lock)
+
+
 def validate_fresh_barrier(
     root: Path, document: Document, *, allow_bootstrap_marker: bool = False,
 ) -> None:
@@ -161,9 +199,10 @@ def validate_fresh_barrier(
     if allow_bootstrap_marker:
         allowed.add(_bootstrap_marker_path(paths))
     for entry in paths.historical_lock.iterdir():
-        if entry not in allowed:
-            raise PermissionError("watch fresh active barrier has unexpected entries")
-        _plain_identity(entry, directory=False)
+        if entry in allowed or (allow_bootstrap_marker and _is_marker_staging_tmp(paths, entry)):
+            _plain_identity(entry, directory=False)
+            continue
+        raise PermissionError("watch fresh active barrier has unexpected entries")
 
 
 def acquire_fresh_barrier_lease(
@@ -176,21 +215,7 @@ def acquire_fresh_barrier_lease(
         if lease.lock_path != paths.writer_lock:
             raise PermissionError("watch fresh active lease retains an unexpected path")
     else:
-        created = False
-        try:
-            fd = os.open(
-                paths.writer_lock,
-                os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-        except FileExistsError:
-            pass
-        else:
-            os.close(fd)
-            created = True
-        if created and sys.platform != "win32":
-            _sync_directory(paths.historical_lock)
-        identity = _plain_identity(paths.writer_lock, directory=False)
+        identity = _create_private_writer_lock(paths)
         lease.lock_path = paths.writer_lock
         lease.acquire(expected_file_identity=identity)
     held_identity = _plain_identity(paths.writer_lock, directory=False)
@@ -265,6 +290,17 @@ def _validate_bootstrap_marker(
     return document, barrier
 
 
+def _has_marker_or_staging(paths: WatchStatePaths) -> bool:
+    if os.path.lexists(_bootstrap_marker_path(paths)):
+        return True
+    try:
+        return any(
+            _is_marker_staging_tmp(paths, entry) for entry in paths.historical_lock.iterdir()
+        )
+    except OSError:
+        return False
+
+
 def has_pending_fresh_bootstrap(
     root: Path, *, installation: WatchInstallation | None = None,
 ) -> bool:
@@ -282,7 +318,7 @@ def has_pending_fresh_bootstrap(
         return False
     marker = _bootstrap_marker_path(paths)
     if os.path.lexists(paths.journal):
-        if not os.path.lexists(marker):
+        if not _has_marker_or_staging(paths):
             return False
         try:
             raw = _regular_bytes(paths.journal)
@@ -339,9 +375,8 @@ def _unlink_marker(paths: WatchStatePaths) -> None:
 def _cleanup_leftover_marker(
     canonical: Path, paths: WatchStatePaths,
 ) -> bool:
-    """Clean up a leftover marker if a prior attempt crashed after publishing journal."""
-    marker = _bootstrap_marker_path(paths)
-    if not os.path.lexists(marker):
+    """Clean up a leftover marker/staging file if a prior attempt crashed after journal."""
+    if not _has_marker_or_staging(paths):
         return True
     raw = _regular_bytes(paths.journal)
     if raw is None:
@@ -350,17 +385,19 @@ def _cleanup_leftover_marker(
     if not isinstance(document, dict) or not is_fresh_barrier_document(document):
         return False
     validate_fresh_barrier(canonical, document, allow_bootstrap_marker=True)
+    identity = _create_private_writer_lock(paths)
     lease = single_instance_lease.SingleInstance(paths.historical_lock, service="writer")
     try:
-        lease.acquire()
+        lease.acquire(expected_file_identity=identity)
     except AlreadyRunningError:
         # Peer still holds writer.lock while finishing cleanup; wait briefly.
         deadline = time.monotonic() + _CONCURRENT_BOOTSTRAP_WAIT_S
-        while time.monotonic() < deadline and os.path.lexists(marker):
+        while time.monotonic() < deadline and _has_marker_or_staging(paths):
             time.sleep(_CONCURRENT_BOOTSTRAP_POLL_S)
-        return not os.path.lexists(marker)
+        return not _has_marker_or_staging(paths)
     try:
         _unlink_marker(paths)
+        _cleanup_marker_staging(paths)
         return True
     finally:
         lease.release()
@@ -375,15 +412,14 @@ def _finish_bootstrap_under_lease(
     """Complete isolated-state and active-journal publication while holding writer.lock."""
     if os.path.lexists(paths.journal):
         _unlink_marker(paths)
+        _cleanup_marker_staging(paths)
         return True
     if os.path.lexists(paths.legacy_subscriptions):
         raise PermissionError("watch legacy state appeared during fresh bootstrap")
-    if sys.platform != "win32":
-        os.chmod(paths.writer_lock, 0o600)
-        _sync_directory(paths.historical_lock)
     if _plain_identity(paths.historical_lock, directory=True) != barrier:
         raise PermissionError("watch fresh barrier changed during bootstrap")
 
+    _cleanup_marker_staging(paths)
     _cleanup_abandoned_staging(paths)
     existing_isolated = _inspect_isolated_dir(
         paths, require_present=False, allow_staging_tmp=False, allow_unprotected_empty=True,
@@ -441,6 +477,7 @@ def _finish_bootstrap_under_lease(
     )
     confirm_private(paths.journal)
     _unlink_marker(paths)
+    _cleanup_marker_staging(paths)
     validate_fresh_barrier(canonical, target)
     return True
 
@@ -459,7 +496,7 @@ def _wait_or_recover_existing_barrier(
 
     while True:
         if os.path.lexists(paths.journal):
-            if os.path.lexists(marker):
+            if _has_marker_or_staging(paths):
                 _cleanup_leftover_marker(canonical, paths)
             return read_transition_phase(canonical) == "active"
 
@@ -469,11 +506,12 @@ def _wait_or_recover_existing_barrier(
             )
             if validated is not None:
                 marker_doc, barrier = validated
+                identity = _create_private_writer_lock(paths)
                 lease = single_instance_lease.SingleInstance(
                     paths.historical_lock, service="writer",
                 )
                 try:
-                    lease.acquire()
+                    lease.acquire(expected_file_identity=identity)
                 except AlreadyRunningError:
                     if time.monotonic() >= deadline:
                         raise TimeoutError(
@@ -520,9 +558,9 @@ def bootstrap_fresh_isolated_root(
         raise PermissionError("watch fresh bootstrap installation state root differs")
     paths = watch_state_paths(canonical)
 
-    # Already committed active root (clean up leftover bootstrap marker if present).
+    # Already committed active root (clean up leftover bootstrap marker/staging if present).
     if os.path.lexists(paths.journal):
-        if os.path.lexists(_bootstrap_marker_path(paths)):
+        if _has_marker_or_staging(paths):
             _cleanup_leftover_marker(canonical, paths)
         return False
 
@@ -576,6 +614,7 @@ def bootstrap_fresh_isolated_root(
     if installation is not None:
         binding.update(kind="installation", installation=installation.evidence())
 
+    lease: SingleInstance | None = None
     try:
         if sys.platform == "win32":
             _windows_private(paths.historical_lock, protect=True)
@@ -584,6 +623,19 @@ def bootstrap_fresh_isolated_root(
             _sync_directory(paths.historical_lock)
             _sync_directory(canonical)
         barrier = _plain_identity(paths.historical_lock, directory=True)
+        # Acquire writer.lock BEFORE making fresh-bootstrap.json visible so no
+        # concurrent peer can claim recovery before the creator finishes.
+        identity = _create_private_writer_lock(paths)
+        candidate_lease = single_instance_lease.SingleInstance(
+            paths.historical_lock, service="writer",
+        )
+        try:
+            candidate_lease.acquire(expected_file_identity=identity)
+        except AlreadyRunningError:
+            return _wait_or_recover_existing_barrier(
+                canonical, paths, installation=installation, guard=guard,
+            )
+        lease = candidate_lease
         marker_doc: Document = {
             "schema": _BOOTSTRAP_SCHEMA,
             "version": 1,
@@ -594,22 +646,20 @@ def bootstrap_fresh_isolated_root(
             _bootstrap_marker_path(paths), marker_doc, replace=False, create_parent=False,
         )
         confirm_private(_bootstrap_marker_path(paths))
-        lease = single_instance_lease.SingleInstance(paths.historical_lock, service="writer")
-        lease.acquire()
+        return _finish_bootstrap_under_lease(canonical, paths, binding, barrier)
     except BaseException:
         if (
-            not os.path.lexists(paths.writer_lock)
+            lease is None
             and not os.path.lexists(paths.journal)
             and not os.path.lexists(paths.isolated_subscriptions.parent)
+            and not os.path.lexists(_bootstrap_marker_path(paths))
         ):
-            _unlink_marker(paths)
             try:
+                paths.writer_lock.unlink(missing_ok=True)
                 paths.historical_lock.rmdir()
             except OSError:
                 pass
         raise
-
-    try:
-        return _finish_bootstrap_under_lease(canonical, paths, binding, barrier)
     finally:
-        lease.release()
+        if lease is not None:
+            lease.release()

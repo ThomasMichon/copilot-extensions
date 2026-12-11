@@ -443,9 +443,11 @@ def _watch_boot() -> None:
 
     from .watch_daemon import state_dir
     from .watch_transition_active import preflight_watch_state
+    from .watch_transition_fresh import has_pending_fresh_bootstrap
 
     root = state_dir().resolve()
-    preflight_watch_state(root)
+    if not has_pending_fresh_bootstrap(root):
+        preflight_watch_state(root)
     root.mkdir(parents=True, exist_ok=True)
     # The child runs from ``root``: a relative override would resolve again there.
     home = "AGENT_PULL_REQUESTS_HOME"
@@ -690,8 +692,14 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
     from .watch_daemon import state_dir
     from .watch_storage import WATCH_ENGINE_GENERATION, WATCH_MAP_ENGINE_GENERATION
     from .watch_transition_active import active_lease_probe, preflight_watch_state
+    from .watch_transition_fresh import (
+        bootstrap_fresh_isolated_root,
+        has_pending_fresh_bootstrap,
+    )
 
     root = state_dir()
+    if has_pending_fresh_bootstrap(root):
+        bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     expected_identity: tuple[int, int] | None = None
     lease: SingleInstance | None
