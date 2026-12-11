@@ -19,7 +19,9 @@ for _entry in (str(_TOOLS_DIR), str(_WM_SRC)):
         sys.path.insert(0, _entry)
 
 import _local_promoted_marketplace as marketplace
+import local_install_source
 import local_promoted_footprint as producer
+import prepare_runtime_source as preparation
 import test_local_promoted_footprint as base_tests
 from worktree_manager import promoted_footprint
 
@@ -93,12 +95,49 @@ def _write_full_marketplace(repo: Path) -> str:
     return base_tests._commit(repo, "Add full marketplace with runtime and payload-only plugins")
 
 
+def _make_distinct_composition_tree(repo: Path, commit: str, generated_rel: str, content: str) -> str:
+    """Create a real Git tree distinct from ``commit`` carrying a generated asset absent from ``commit``."""
+    blob = subprocess.check_output(
+        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+        input=content, text=True, creationflags=_CREATION_FLAGS,
+    ).strip()
+    with tempfile.TemporaryDirectory() as idx_dir:
+        idx = Path(idx_dir) / "index"
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_INDEX_FILE=str(idx), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(["git", "-C", str(repo), "read-tree", commit], env=env, check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"100755,{blob},{generated_rel}"],
+            env=env, check=True,
+        )
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "write-tree"], env=env, text=True,
+        ).strip()
+
+
 def test_promote_local_exports_complete_materialized_marketplace_and_validates_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
     dev_commit = _write_full_marketplace(repo)
+    source_tree = base_tests._git(repo, "rev-parse", f"{dev_commit}^{{tree}}")
+    generated_rel = "plugins/demo-app/bin/materialized-wrapper.sh"
+    comp_tree = _make_distinct_composition_tree(
+        repo, dev_commit, generated_rel, "#!/bin/sh\necho materialized\n",
+    )
+    assert comp_tree != source_tree
+
     base_tests._install_fake_pipeline(monkeypatch)
+    real_fake_compose = local_install_source.compose
+
+    def compose_with_distinct_tree(*args: object, **kwargs: object) -> dict[str, object]:
+        record: dict[str, object] = real_fake_compose(*args, **kwargs)  # type: ignore[arg-type]
+        composition = record.get("composition")
+        assert isinstance(composition, dict)
+        composition["tree"] = comp_tree
+        return record
+
+    monkeypatch.setattr(local_install_source, "compose", compose_with_distinct_tree)
     output = tmp_path / "promoted"
 
     result = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
@@ -106,6 +145,7 @@ def test_promote_local_exports_complete_materialized_marketplace_and_validates_m
     root_manifest = result["manifest"]
     gen_rel = root_manifest["generation_dir"]
     assert root_manifest["marketplace_dir"] == f"{gen_rel}/marketplace"
+    assert root_manifest["composition_tree"] == comp_tree
 
     gen_root = output / gen_rel
     gen_manifest = json.loads((gen_root / "promoted-footprint.json").read_text(encoding="utf-8"))
@@ -116,8 +156,10 @@ def test_promote_local_exports_complete_materialized_marketplace_and_validates_m
     assert market_dir == gen_root / "marketplace"
     assert validated["marketplace_root"] == str(market_dir)
 
-    # Full payload for BOTH runtime and payload-only plugins is present.
+    # Full payload for BOTH runtime and payload-only plugins is present, including
+    # the generated asset that exists ONLY in composition_tree (not dev_commit).
     assert (market_dir / ".github" / "plugin" / "marketplace.json").is_file()
+    assert (market_dir / generated_rel).read_text(encoding="utf-8") == "#!/bin/sh\necho materialized\n"
     assert (market_dir / "plugins" / "demo-app" / "plugin.json").is_file()
     assert (market_dir / "plugins" / "demo-app" / "skills" / "worktree" / "SKILL.md").is_file()
     assert (market_dir / "plugins" / "demo-app" / "rules" / "demo.mdc").is_file()
@@ -149,19 +191,46 @@ def test_existing_matches_detects_marketplace_tampering_and_reuses_without_compo
 ) -> None:
     repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
     dev_commit = _write_full_marketplace(repo)
+    comp_tree = _make_distinct_composition_tree(
+        repo, dev_commit, "plugins/efforts/generated.txt", "materialized-only\n",
+    )
     calls: list[str] = []
     base_tests._install_fake_pipeline(monkeypatch, calls=calls)
+    real_fake_compose = local_install_source.compose
+
+    def compose_with_distinct_tree(*args: object, **kwargs: object) -> dict[str, object]:
+        record: dict[str, object] = real_fake_compose(*args, **kwargs)  # type: ignore[arg-type]
+        composition = record.get("composition")
+        assert isinstance(composition, dict)
+        composition["tree"] = comp_tree
+        return record
+
+    monkeypatch.setattr(local_install_source, "compose", compose_with_distinct_tree)
     output = tmp_path / "promoted"
 
     first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert first["action"] == "promoted"
     first_gen = output / first["manifest"]["generation_dir"]
+    assert (first_gen / "marketplace" / "plugins" / "efforts" / "generated.txt").read_text(
+        encoding="utf-8",
+    ) == "materialized-only\n"
     assert len(calls) == 2
 
-    # Reuse succeeds via marketplace-manifest.json without needing composition_tree from git.
-    unchanged = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-    assert unchanged["action"] == "unchanged"
-    assert len(calls) == 2
+    # Reuse succeeds via marketplace-manifest.json even when reading composition_tree from Git fails.
+    real_git = preparation._git
+
+    def forbid_composition_tree_reads(source: Path, *arguments: str, **kwargs: object) -> str:
+        if any(comp_tree in arg for arg in arguments):
+            raise AssertionError(f"Reuse must not read composition_tree from Git: {arguments}")
+        return real_git(source, *arguments, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(preparation, "_git", forbid_composition_tree_reads)
+    try:
+        unchanged = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+        assert unchanged["action"] == "unchanged"
+        assert len(calls) == 2
+    finally:
+        monkeypatch.setattr(preparation, "_git", real_git)
 
     # 1. Modifying a single byte of a skill file invalidates reuse and publishes a fresh generation.
     skill_file = first_gen / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
