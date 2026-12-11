@@ -76,7 +76,6 @@ def test_subscribe_uses_only_owner_and_attributable_callback(tmp_path, monkeypat
     args = calls[0][1]
     assert args[:2] == ["watch", "subscribe"]
     assert args[args.index("--worktrees-command") + 1] == worktrees
-    assert args[args.index("--notify-context") + 1] == "legacy"
     assert "--continuous" in args
     assert "agent_worktrees.pr_watch_owner" in calls[0][2]["input_payload"]["argv"]
     assert not any(arg == "wait" for arg in args)

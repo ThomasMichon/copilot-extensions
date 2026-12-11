@@ -58,9 +58,10 @@ def add_subscribe_parser(
     watch_subscribe.add_argument(
         "--notify-context",
         choices=NOTIFY_CONTEXT_CHOICES,
-        default="caller",
-        help="callback working-directory context (default: 'caller', which captures "
+        default=None,
+        help="callback working-directory context (defaults to 'caller', which captures "
         "the invoking process's absolute cwd and requires subscriber_cwd/v1; "
+        "continuous native subscriptions omit cwd by default until explicitly migrated; "
         "'legacy' omits cwd and is suitable only for cwd-independent callbacks)",
     )
     watch_subscribe.add_argument(
@@ -125,7 +126,13 @@ def subscribe(
     notify: Any = {"argv": args.notify_argv} if args.notify_argv else {}
     acknowledged = bool(getattr(args, "acknowledged_notifications", False))
     callback_timeout = getattr(args, "notify_timeout", None)
-    notify_context = getattr(args, "notify_context", "legacy")
+    continuous = bool(getattr(args, "continuous", False))
+    raw_notify_context = getattr(args, "notify_context", "legacy")
+    notify_context = (
+        ("legacy" if continuous else "caller")
+        if raw_notify_context is None
+        else raw_notify_context
+    )
     try:
         if notify_context not in NOTIFY_CONTEXT_CHOICES:
             raise ValueError("notify context must be 'caller' or 'legacy'")
@@ -174,7 +181,6 @@ def subscribe(
             "until": list(args.until or DEFAULT_UNTIL), "notify": notify, "timeout": args.timeout,
         }
         command = getattr(args, "worktrees_command", None)
-        continuous = bool(getattr(args, "continuous", False))
         if command:
             payload["worktrees_command"] = command_path(command)
         if continuous:

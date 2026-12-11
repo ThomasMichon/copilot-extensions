@@ -98,7 +98,7 @@ def test_parser_notify_context_choices_and_caller_default() -> None:
         "watch", "subscribe", "--repo", "owner/repo", "--number", "7",
         "--subscriber-id", "sub-1", "--notify-argv", "cb",
     ])
-    assert default_args.notify_context == "caller"
+    assert default_args.notify_context is None
 
     caller_args = parser.parse_args([
         "watch", "subscribe", "--repo", "owner/repo", "--number", "7",
