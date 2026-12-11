@@ -284,3 +284,54 @@ def test_all_projects_text_reports_failed_projects_and_fails_when_all_fail(
     combined = captured.out + captured.err
     assert "cannot read p1" in combined and "cannot read p2" in combined
     assert "All project reads failed" in combined
+
+
+def test_cached_not_final_bypasses_closureless_cache_avoids_live_git_and_expires_bound_live(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import finalized_checkout, list_cache, tracking
+
+    # 1. allow_git_probe=False must never call finalized_checkout.matches (no live git status).
+    monkeypatch.setattr(
+        finalized_checkout, "matches",
+        lambda _rec: pytest.fail("cache-only path must not invoke live git status"),
+    )
+    stamped_fin = tracking.WorktreeRecord(
+        worktree_id="wt-fin", branch="worktree/wt-fin", worktree_path="/tmp/fin",
+        repo="p", machine="m", platform="wsl", started_at="2026-09-01T10:00:00",
+        last_resumed_at="2026-09-01T10:00:00", resume_count=0, title=None,
+        status="finalized", completed_at="2026-09-01T11:00:00", git_state="completed",
+        finalized_checkout={"head": "a" * 40, "branch": "worktree/wt-fin"},
+    )
+    row_cached: dict[str, Any] = {"id": "wt-fin", "state": "completed", "dirty": 0}
+    list_inventory.attach_local_closure(row_cached, stamped_fin, allow_git_probe=False)
+    assert list_inventory.apply_filters_and_sort([row_cached], _parse_list("--not-final", "--json")) == []
+
+    # 2. Text --not-active honors 600s freshness on bound_live (expired positive hint is retained).
+    stale_rec = tracking.WorktreeRecord(
+        worktree_id="wt-stale-hint", branch="worktree/wt-stale-hint", worktree_path="/tmp/stale",
+        repo="p", machine="m", platform="wsl", started_at="2026-09-01T10:00:00",
+        last_resumed_at="2026-09-01T10:00:00", resume_count=0, title=None,
+        status="active", completed_at=None, git_state="completed",
+        bound_live=True, bound_live_at="2020-01-01T00:00:00",
+    )
+    kept = list_inventory.filter_and_sort_records([stale_rec], _parse_list("--not-active"))
+    assert [r.worktree_id for r in kept] == ["wt-stale-hint"]
+
+    # 3. Consecutive --not-final calls bypass a closure-less cache entry instead of leaking FINAL rows.
+    monkeypatch.setattr(list_cli, "_status_monitor_enabled", lambda: False)
+    monkeypatch.setattr(cfg, "project_name", lambda: "p")
+    monkeypatch.setattr(list_cache, "note_demand", lambda *a, **k: None)
+    monkeypatch.setattr(list_cache, "write", lambda *a, **k: None)
+    monkeypatch.setattr(list_cache, "read_fresh", lambda _k: {"worktrees": [{"id": "wt-fin", "status": "finalized"}]})
+    monkeypatch.setattr(list_cli, "_list_records_for_args", lambda _a: [stamped_fin])
+    monkeypatch.setattr(
+        list_cli, "_build_list_json_payload",
+        lambda _a, _r: {"worktrees": [{"id": "wt-fin", "status": "finalized", "state": "completed", "dirty": 0}]},
+    )
+    monkeypatch.setattr(finalized_checkout, "matches", lambda _rec: True)
+    args = _parse_list("--json", "--profile-assignment-history", "--not-final")
+    assert list_cli.cmd_list(args) == 0
+    assert json.loads(capfd.readouterr().out)["worktrees"] == []
+    assert list_cli.cmd_list(args) == 0
+    assert json.loads(capfd.readouterr().out)["worktrees"] == []

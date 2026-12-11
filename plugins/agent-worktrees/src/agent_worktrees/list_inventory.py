@@ -92,7 +92,12 @@ def _is_final_row(row: dict[str, Any]) -> bool:
     return fresh_final or label == "FINAL" or display_label == "FINAL"
 
 
-def attach_local_closure(row: dict[str, Any], rec: tracking.WorktreeRecord) -> None:
+def attach_local_closure(
+    row: dict[str, Any],
+    rec: tracking.WorktreeRecord,
+    *,
+    allow_git_probe: bool = True,
+) -> None:
     """Attach a bounded cached closure descriptor to ``row`` when absent."""
     if isinstance(row.get("closure"), dict):
         return
@@ -115,6 +120,13 @@ def attach_local_closure(row: dict[str, Any], rec: tracking.WorktreeRecord) -> N
     turns_val = row.get("turn_count")
     turns = turns_val if isinstance(turns_val, int) else (rec.session_turns or 0)
     disp = prune.cleanup_disposition(rec, info, turn_count=turns)
+    stamp = rec.finalized_checkout
+    has_stamp = isinstance(stamp, dict) and isinstance(stamp.get("head"), str) and bool(stamp["head"])
+    finalized_current = (
+        dirty == 0
+        and git_state in (git_ops.WorktreeState.COMPLETED, git_ops.WorktreeState.ACTIVE)
+        and (finalized_checkout.matches(rec) if allow_git_probe else has_stamp)
+    )
     desc = closure_descriptor.assemble_closure_descriptor(
         rec,
         info,
@@ -124,11 +136,7 @@ def attach_local_closure(row: dict[str, Any], rec: tracking.WorktreeRecord) -> N
         evidence_mode="cached",
         turn_count=turns,
         cross_machine_claims=prune.cross_machine_claim_count(rec),
-        finalized_checkout_current=(
-            dirty == 0
-            and git_state in (git_ops.WorktreeState.COMPLETED, git_ops.WorktreeState.ACTIVE)
-            and finalized_checkout.matches(rec)
-        ),
+        finalized_checkout_current=finalized_current,
         settled_sessions=session_lease.effective_settled_session_count(rec),
     )
     row["closure"] = desc.to_dict()
@@ -228,11 +236,15 @@ def filter_and_sort_records(
         if want_headless and is_bound:
             continue
         if not_active:
+            from . import list_cli
+
             norm = sessions._normalize_path(rec.worktree_path) if rec.worktree_path else ""
+            fresh_hint = getattr(list_cli._core(), "_fresh_bound_live_hint", None)
+            bound_live_fresh = bool(fresh_hint(rec)) if callable(fresh_hint) else False
             if (
                 (active_paths and norm in active_paths)
                 or (rec.git_state or "").lower() == "active"
-                or rec.bound_live is True
+                or bound_live_fresh
             ):
                 continue
         if not_final:
@@ -240,7 +252,7 @@ def filter_and_sort_records(
                 "state": rec.git_state or "",
                 "turn_count": rec.session_turns or 0,
             }
-            attach_local_closure(probe_row, rec)
+            attach_local_closure(probe_row, rec, allow_git_probe=False)
             if _is_final_row(probe_row):
                 continue
         selected.append(rec)
@@ -309,7 +321,7 @@ def _rows_from_tracking_fallback(
             if rec.session_summary and not (raw.get("title") and raw["title"] != "null"):
                 raw["title"] = rec.session_summary
             _overlay_cached_state(raw, rec)
-            attach_local_closure(raw, rec)
+            attach_local_closure(raw, rec, allow_git_probe=False)
             if not raw.get("repo"):
                 raw["repo"] = project
             rows.append(raw)
