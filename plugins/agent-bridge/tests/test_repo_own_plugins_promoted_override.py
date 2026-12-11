@@ -213,3 +213,125 @@ def test_resolve_ref_dir_honors_promoted_override_for_remote_undeclared_and_stal
     assert _resolve_ref_dir("efforts@copilot-extensions", []) == expected
     assert _resolve_ref_dir("only-global@copilot-extensions", [remote_anchor]) is None
     assert _resolve_ref_dir("only-global@copilot-extensions", []) is None
+
+
+def test_unreadable_override_preserves_unrelated_marketplaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_perm() -> Any:
+        raise PermissionError("override file unreadable")
+
+    monkeypatch.setattr(repo_own_plugins, "resolve_promoted_marketplace_override", raise_perm)
+
+    installed = tmp_path / "installed-plugins"
+    _write_json(installed / "copilot-extensions" / "efforts" / "plugin.json", {"name": "efforts"})
+    _write_json(installed / "other-mp" / "custom" / "plugin.json", {"name": "custom"})
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", installed)
+
+    anchor = tmp_path / "repo"
+    _write_json(
+        anchor / ".github" / "copilot" / "settings.json",
+        {
+            "enabledPlugins": {
+                "efforts@copilot-extensions": True,
+                "custom@other-mp": True,
+            }
+        },
+    )
+
+    assert repo_plugin_dir_args(anchor) == [
+        "--plugin-dir", str(installed / "other-mp" / "custom"),
+    ]
+
+
+def test_broken_active_generation_rejects_stale_gen1_but_preserves_external_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    footprint = tmp_path / "promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40, plugins=("efforts",))
+    # Point root manifest at a broken gen-2 (missing plugin.json) while gen-1 still exists on disk.
+    _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40, plugins=("efforts",))
+    (footprint / "generations" / "gen-2" / "marketplace" / "plugins" / "efforts" / "plugin.json").unlink()
+    monkeypatch.setenv(OVERRIDE_ENV, str(footprint))
+    monkeypatch.setattr(repo_own_plugins, "_INSTALLED", tmp_path / "empty-installed")
+
+    stale_anchor = tmp_path / "stale-anchor"
+    _write_json(
+        stale_anchor / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+    _write_json(
+        stale_anchor / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(gen1_market)}}
+            }
+        },
+    )
+    # Stale gen-1 inside the configured footprint fails closed in both resolution paths.
+    assert repo_plugin_dir_args(stale_anchor) == []
+    assert _resolve_ref_dir("efforts@copilot-extensions", [stale_anchor]) is None
+
+    # External operator local checkout outside footprint remains usable.
+    custom_mp = tmp_path / "external-mp"
+    _write_json(
+        custom_mp / ".github" / "plugin" / "marketplace.json",
+        {"name": "copilot-extensions", "plugins": [{"name": "efforts", "source": "plugins/efforts"}]},
+    )
+    _write_json(custom_mp / "plugins" / "efforts" / "plugin.json", {"name": "efforts"})
+    external_anchor = tmp_path / "external-anchor"
+    _write_json(
+        external_anchor / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+    _write_json(
+        external_anchor / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(custom_mp)}}
+            }
+        },
+    )
+    expected_ext = (custom_mp / "plugins" / "efforts").resolve()
+    assert repo_plugin_dir_args(external_anchor) == ["--plugin-dir", str(expected_ext)]
+    assert _resolve_ref_dir("efforts@copilot-extensions", [external_anchor]) == expected_ext
+
+
+def test_related_plugin_dir_args_validates_promoted_override_once_per_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_bridge import related_plugins
+
+    footprint = tmp_path / "promoted"
+    gen1_market = _make_promoted_footprint(
+        footprint, gen_id="gen-1", commit="1" * 40, plugins=("efforts", "visions", "ai-attribution"),
+    )
+    monkeypatch.setenv(OVERRIDE_ENV, str(footprint))
+
+    calls = 0
+    from plugin_resolve import resolve_promoted_marketplace_override as real_resolve
+
+    def counting_resolve(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(repo_own_plugins, "resolve_promoted_marketplace_override", counting_resolve)
+    monkeypatch.setattr(
+        related_plugins,
+        "related_plugins_for_repo",
+        lambda _repo, anchors=None: [
+            SimpleNamespace(source="efforts@copilot-extensions"),
+            SimpleNamespace(source="visions@copilot-extensions"),
+            SimpleNamespace(source="ai-attribution@copilot-extensions"),
+        ],
+    )
+
+    args = repo_own_plugins.related_plugin_dir_args("demo", repo_roots=[])
+    assert calls == 1
+    assert args == [
+        "--plugin-dir", str(gen1_market / "plugins" / "efforts"),
+        "--plugin-dir", str(gen1_market / "plugins" / "visions"),
+        "--plugin-dir", str(gen1_market / "plugins" / "ai-attribution"),
+    ]
