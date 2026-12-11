@@ -1,0 +1,9 @@
+{
+  "comment": "Honor expired active and at-rest self-session claim leases across closure descriptors, cleanup/reap gates, and stale-claim sweeps, and surface exit code and bounded diagnostic detail on inbound dispatch failures (#16132)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

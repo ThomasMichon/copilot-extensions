@@ -564,3 +564,187 @@ def test_lease_scan_normalizes_session_paths_once_and_skips_ineligible(
     # a per-record scan of the whole session map.
     assert len(calls) == len(finalized) + len(sessions_map)
     assert active == {real(str(r.worktree_path)) for r in plain}
+
+
+def test_expired_active_self_session_claim_on_finalized_record_clears_closure_and_sweep(
+    state_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``active`` self-session claim on a finalized record respects the 2h
+    active lease TTL (still held at 31m, cleared past 2h) across closure
+    descriptors, cleanup/retirement gates, and ``claims sweep`` (#16132)."""
+    from agent_worktrees import cleanup_blockers, closure_descriptor
+
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+    rec_path = tdir / "wt.yaml"
+    rec = _finalized_self(tmp_path / "wt", state="active", saved_at=rec_path)
+    info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
+
+    # Unknown activity keeps the claim held.
+    assert not session_lease.expired_finalized_self_claim(rec, rec.resources[0])
+    assert session_lease.effective_held_claim_count(rec) == 1
+    assert not prune.cleanup_disposition(rec, info).cleanable
+
+    # Past 30m finalized grace, still within 2h active lease -> still held.
+    _touch(state_dir, "sess-1", session_lease.FINALIZED_AT_REST_GRACE_S + 60)
+    assert not session_lease.expired_finalized_self_claim(rec, rec.resources[0])
+    assert session_lease.effective_held_claim_count(rec) == 1
+    disp_mid = prune.cleanup_disposition(rec, info)
+    assert not disp_mid.cleanable and disp_mid.bucket == "held-claims"
+
+    # Past 2h active lease -> cleared across effective_held_claims, closure, cleanup, retirement, and sweep.
+    _touch(state_dir, "sess-1", session_lease.ACTIVE_LEASE_TTL_S + 60)
+    assert session_lease.expired_finalized_self_claim(rec, rec.resources[0])
+    assert session_lease.effective_held_claim_count(rec) == 0
+    assert session_lease.effective_settled_session_count(rec) == 0
+    disp_exp = prune.cleanup_disposition(rec, info)
+    assert disp_exp.cleanable and disp_exp.bucket == "clean"
+    assert retirement_safety.retirement_blocker(rec) is None
+    assert cleanup_blockers._closure_blockers(rec, info, disp_exp) == []
+
+    desc = closure_descriptor.assemble_closure_descriptor(
+        rec, info, disp_exp,
+        held_claims=session_lease.effective_held_claim_count(rec),
+        open_follow_ups=0,
+        evidence_mode="refreshed",
+        finalized_checkout_current=True,
+        settled_sessions=session_lease.effective_settled_session_count(rec),
+    )
+    assert desc.final is True
+    assert desc.label == "FINAL"
+    assert desc.blockers == []
+    assert desc.display is not None and desc.display["finalized"] is True
+
+    # Sweep settles it cleanly as ``released`` with ``lease-expired`` history.
+    monkeypatch.setattr(cfg, "load_config", lambda: types.SimpleNamespace())
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tdir)
+    monkeypatch.setattr(execution_spaces, "require_record_mutation", lambda r, c: None)
+    monkeypatch.setattr(sweep, "load_claim_child_record", lambda ref, config: (rec, True))
+    monkeypatch.setattr(sessions, "session_id_is_live", lambda r, sid: False)
+    history: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        claim_history, "record_event",
+        lambda **kw: history.append((str(kw["event"]), str(kw["note"]))))
+    monkeypatch.setattr(activity, "log_event", lambda *a, **kw: None)
+    monkeypatch.setattr(output, "_json_output", lambda payload: None)
+    assert claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True)) == 0
+    assert [c.state for c in tracking.load_record(rec_path).resources] == ["released"]
+    assert history == [("released", "lease-expired")]
+
+
+def test_expired_at_rest_self_session_does_not_mask_live_non_session_claim_in_display(
+    state_dir: Path, tmp_path: Path,
+) -> None:
+    """An expired at-rest self-session claim must not match a separate live
+    worktree claim in ``finalized_display`` (``held_claims == settled_sessions``)."""
+    from agent_worktrees import closure_descriptor
+
+    rec = _finalized_self(tmp_path / "wt", state="at-rest")
+    rec.resources.append(
+        tracking_claims.ResourceClaim(kind="worktree", ref="m/p/child-wt", state="active")
+    )
+    _touch(state_dir, "sess-1", session_lease.FINALIZED_AT_REST_GRACE_S + 60)
+    info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
+    disp = prune.cleanup_disposition(rec, info)
+    assert not disp.cleanable and disp.bucket == "held-claims"
+    assert session_lease.effective_held_claim_count(rec) == 1
+    assert session_lease.effective_settled_session_count(rec) == 0
+    desc = closure_descriptor.assemble_closure_descriptor(
+        rec, info, disp,
+        held_claims=session_lease.effective_held_claim_count(rec),
+        open_follow_ups=0,
+        evidence_mode="refreshed",
+        finalized_checkout_current=True,
+        settled_sessions=session_lease.effective_settled_session_count(rec),
+    )
+    assert desc.final is False
+    assert desc.label == "MERGED"
+    assert desc.display is not None and desc.display["finalized"] is False
+
+
+def test_gc_apply_removes_finalized_managed_worktree_with_expired_self_session_claim(
+    state_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Apply-mode GC's final record-locked recheck must also exclude expired
+    finalized self-session claims instead of skipping as ``recheck-record-changed``."""
+    from agent_worktrees import reap_cli
+
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+    wt_dir = tmp_path / "wt-managed"
+    wt_dir.mkdir()
+    rec_path = tdir / "wt.yaml"
+    rec = _finalized_self(wt_dir, state="active", saved_at=rec_path)
+    rec.kind = "bridge"
+    rec.sessions = [
+        tracking.SessionEntry(
+            session_id="sess-1",
+            started_at="2026-06-01T10:00:00",
+            state="concluded",
+        ),
+    ]
+    rec.last_resumed_at = "2026-06-01T10:00:00"
+    rec.completed_at = "2026-06-01T10:00:00"
+    tracking.save_record(rec, rec_path)
+    _touch(state_dir, "sess-1", session_lease.ACTIVE_LEASE_TTL_S + 60)
+
+    repo = cast(
+        cfg.RepoConfig,
+        types.SimpleNamespace(
+            anchor=str(tmp_path), worktree_root=str(tmp_path),
+            remote="origin", default_branch="dev",
+        ),
+    )
+    config = cast(
+        cfg.Config,
+        types.SimpleNamespace(
+            default_repo=repo,
+            repo_name="p",
+            machine=rec.execution_machine,
+        ),
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a, **k: tdir)
+    monkeypatch.setattr(cfg, "project_dir", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: {})
+    monkeypatch.setattr(
+        sessions, "scan_sessions_fast",
+        lambda records: sessions.SessionContext(active_sessions={}),
+    )
+    monkeypatch.setattr(
+        git_ops, "classify_worktree",
+        lambda *a, **k: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED),
+    )
+    monkeypatch.setattr(git_ops, "current_branch", lambda _p: "worktree/wt")
+    monkeypatch.setattr(m, "_apply_tracking_override", lambda *a, **k: a[1])
+    monkeypatch.setattr(m, "_build_active_paths", lambda *a, **k: set())
+    monkeypatch.setattr(reap_cli, "_iso_epoch", lambda *a, **k: 0.0)
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda *a, **k: {})
+    monkeypatch.setattr("agent_worktrees.checkout_data.preservation_reason", lambda _p: None)
+    monkeypatch.setattr("agent_worktrees.terminal_pair_progress.gc_preservation_reason", lambda _p: None)
+    monkeypatch.setattr("agent_worktrees.execution_spaces.require_cleanup_identity", lambda r, a: None)
+
+    removed_ids: list[str] = []
+
+    def _fake_remove(
+        latest: tracking.WorktreeRecord,
+        _repo: cfg.RepoConfig,
+        _tdir: Path,
+    ) -> tuple[bool, list[str]]:
+        removed_ids.append(latest.worktree_id)
+        return True, []
+
+    monkeypatch.setattr(reap_cli, "_remove_managed_worktree", _fake_remove)
+    monkeypatch.setattr(m, "_remove_managed_worktree", _fake_remove)
+
+    res = reap_cli.sweep_managed_worktrees(
+        dry_run=False,
+        min_idle_secs=0.0,
+        config=config,
+        tracking_path=tdir,
+    )
+    assert removed_ids == ["wt"]
+    assert [r["id"] for r in res["removed"]] == ["wt"]
+    assert res["skipped"] == []
+
+

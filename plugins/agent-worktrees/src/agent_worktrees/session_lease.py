@@ -98,20 +98,57 @@ def expired_finalized_self_claim(
     *,
     now: float | None = None,
 ) -> bool:
-    """True for a finalized record's own at-rest session claim whose lease expired.
+    """True for a finalized record's own session claim whose lease expired.
 
-    Such a claim no longer blocks cleanup or retirement. Only positive
-    expiry evidence counts; non-finalized records, other kinds, claims that
-    are not this record's exact self claim (project, worktree, tracked
-    session and receiving-local owner) and unknown activity keep it held.
+    Covers both ``at-rest`` (30-minute finalized grace) and ``active`` (2-hour
+    active lease TTL) self-session claims on a finalized record, matching
+    :func:`ttl_for` and :func:`idle_finalized`. Such a claim no longer blocks
+    cleanup, closure evaluation, or retirement. Only positive expiry evidence
+    counts; non-finalized records, other kinds, claims that are not this
+    record's exact self claim (project, worktree, tracked session and
+    receiving-local owner) and unknown activity keep it held.
     """
     if record.status != "finalized" or claim.kind != "session" or claim.has_producer:
         return False
-    if not claim.is_live or claim.is_unsettled:
+    if not claim.is_live:
         return False
     if not _is_self_claim(record, claim):
         return False
     return lease_expired(record, claim, now=now) is True
+
+
+def effective_held_claims(
+    record: tracking.WorktreeRecord,
+    *,
+    now: float | None = None,
+) -> list[tracking_claims.ResourceClaim]:
+    """Held claims on ``record`` excluding expired finalized self-session leases."""
+    return [
+        claim for claim in record.resources
+        if (claim.is_live or claim.is_unsettled)
+        and not expired_finalized_self_claim(record, claim, now=now)
+    ]
+
+
+def effective_held_claim_count(
+    record: tracking.WorktreeRecord,
+    *,
+    now: float | None = None,
+) -> int:
+    """Count of held claims excluding expired finalized self-session leases."""
+    return len(effective_held_claims(record, now=now))
+
+
+def effective_settled_session_count(
+    record: tracking.WorktreeRecord,
+    *,
+    now: float | None = None,
+) -> int:
+    """Count of non-expired ``at-rest`` session claims on ``record``."""
+    return sum(
+        1 for claim in effective_held_claims(record, now=now)
+        if claim.kind == "session" and claim.is_at_rest
+    )
 
 
 def _is_self_claim(

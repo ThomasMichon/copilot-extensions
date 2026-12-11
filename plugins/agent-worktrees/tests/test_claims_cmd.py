@@ -106,7 +106,15 @@ def test_inbound_parses_dispatch_output(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
     captured: dict[str, Any] = {}
 
-    def _run(provider: claim_providers.ClaimProviderManifest, *, callback_args: tuple[str, ...], legacy_command: tuple[str, ...], timeout: float, cwd: str | None=None) -> _Proc:
+    def _run(
+        provider: claim_providers.ClaimProviderManifest,
+        *,
+        callback_args: tuple[str, ...],
+        legacy_command: tuple[str, ...],
+        timeout: float,
+        cwd: str | None = None,
+        failure: dict[str, Any] | None = None,
+    ) -> _Proc:
         captured["provider"] = provider.plugin
         captured["callback_args"] = callback_args
         captured["legacy_command"] = legacy_command
@@ -148,7 +156,53 @@ def test_inbound_handles_dispatch_error(monkeypatch: pytest.MonkeyPatch) -> None
         lambda *a, **k: _Proc(),
     )
     res = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
-    assert res["available"] is False and res["reason"] == "boom"
+    assert res == {"available": False, "reason": "boom", "exit_code": 2}
+
+
+def test_inbound_truncates_stderr_and_surfaces_exit_code_when_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import claim_providers as cp
+    provider = cp.ClaimProviderManifest(
+        namespace="dispatch-task", plugin="agent-dispatch@marketplace",
+        plugin_root="/x", status_command=("agent-dispatch",))
+    monkeypatch.setattr(claim_providers, "discover_claim_providers",
+                        lambda *a, **k: ({"dispatch-task": provider}, ()))
+
+    class _EmptyErr:
+        returncode = 3
+        stdout = ""
+        stderr = "   \n "
+
+    monkeypatch.setattr(claim_providers, "_run_provider_process", lambda *a, **k: _EmptyErr())
+    res_empty = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
+    assert res_empty == {"available": False, "reason": "agent-dispatch exited 3", "exit_code": 3}
+
+    class _LongErr:
+        returncode = 1
+        stdout = ""
+        stderr = "error: " + ("x" * 700)
+
+    monkeypatch.setattr(claim_providers, "_run_provider_process", lambda *a, **k: _LongErr())
+    res_long = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
+    assert res_long["available"] is False
+    assert res_long["exit_code"] == 1
+    assert len(res_long["reason"]) <= 512
+    assert res_long["reason"].endswith("...")
+
+    class _BadJson:
+        returncode = 0
+        stdout = "not-json output"
+        stderr = ""
+
+    monkeypatch.setattr(claim_providers, "_run_provider_process", lambda *a, **k: _BadJson())
+    res_bad = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
+    assert res_bad == {
+        "available": False,
+        "reason": "unparseable agent-dispatch output",
+        "exit_code": 0,
+        "detail": "not-json output",
+    }
 
 
 def test_inbound_refuses_unsafe_identity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,7 +217,11 @@ def test_inbound_refuses_unsafe_identity(monkeypatch: pytest.MonkeyPatch) -> Non
     called = {"n": 0}
     monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: called.__setitem__("n", 1))
     res = m._dispatch_assigned_tasks("anomalous-potato&whoami", "wt-a", "")
-    assert res["available"] is False
+    assert res == {
+        "available": False,
+        "reason": "agent-dispatch call failed",
+        "detail": "invalid worktree identity argument",
+    }
     assert called["n"] == 0
 
 
@@ -217,7 +275,46 @@ def test_inbound_refusal_does_not_fallback_to_legacy(monkeypatch: pytest.MonkeyP
     )
     monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: pytest.fail("legacy fallback used"))
     res = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
-    assert res == {"available": False, "reason": "agent-dispatch call failed"}
+    assert res == {"available": False, "reason": "agent-dispatch call failed", "detail": "refused"}
+
+
+def test_claims_show_text_includes_inbound_exit_code_and_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        m,
+        "_dispatch_assigned_tasks",
+        lambda *_a: {"available": False, "reason": "agent-dispatch call failed", "detail": "refused"},
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = m.cmd_claims(
+            argparse.Namespace(
+                target=["show"], claim_worktree_ids=["wt-A"], json=False,
+                dry_run=False, expected_record_nonce=None, expected_claim_nonce=None,
+                expected_kind=None,
+            )
+        )
+    assert rc == 0
+    assert "(unavailable: agent-dispatch call failed (refused))" in buf.getvalue()
+
+    monkeypatch.setattr(
+        m,
+        "_dispatch_assigned_tasks",
+        lambda *_a: {"available": False, "reason": "boom", "exit_code": 2},
+    )
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        rc2 = m.cmd_claims(
+            argparse.Namespace(
+                target=["show"], claim_worktree_ids=["wt-A"], json=False,
+                dry_run=False, expected_record_nonce=None, expected_claim_nonce=None,
+                expected_kind=None,
+            )
+        )
+    assert rc2 == 0
+    assert "(unavailable: boom (exit=2))" in buf2.getvalue()
 
 
 # --- cmd_claims end-to-end --------------------------------------------------
