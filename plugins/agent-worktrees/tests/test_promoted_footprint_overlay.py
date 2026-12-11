@@ -822,3 +822,19 @@ def test_refresh_managed_overlays_skips_discovery_when_inactive(
         "errors": [],
     }
     assert discovery_calls == 0
+
+
+def test_cli_json_handles_permission_error_during_override_resolution(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def raise_perm(**_kwargs: Any) -> Any:
+        raise PermissionError("override file unreadable")
+
+    monkeypatch.setattr(pfo, "resolve_promoted_marketplace_override", raise_perm)
+    rc = pfo.cmd_refresh_promoted_overlays(
+        argparse.Namespace(checkout=[], no_anchors=False, no_worktrees=False, no_trust=True, json=True)
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "override file unreadable" in payload["error"]

@@ -767,7 +767,7 @@ def cmd_refresh_promoted_overlays(args: argparse.Namespace) -> int:
             worktrees=not getattr(args, "no_worktrees", False),
             ensure_trust=not getattr(args, "no_trust", False),
         )
-    except (PromotedOverrideError, PromotedFootprintOverlayError) as exc:
+    except (PromotedOverrideError, PromotedFootprintOverlayError, OSError) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
         else:

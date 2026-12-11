@@ -264,6 +264,8 @@ def _read_override_file(path: Path) -> Path | None:
         path.lstat()
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise PromotedOverrideError(f"Cannot inspect {OVERRIDE_FILE_NAME} at {path}: {exc}") from exc
     parsed = _read_ordinary_json(path, label=OVERRIDE_FILE_NAME, max_bytes=MAX_OVERRIDE_BYTES)
     if (
         parsed.get("schema") != OVERRIDE_SCHEMA
@@ -401,4 +403,7 @@ def resolve_promoted_marketplace_override(
             candidate = _read_override_file(config_root / OVERRIDE_FILE_NAME)
     if candidate is None:
         return None
-    return _validate_footprint(candidate)
+    try:
+        return _validate_footprint(candidate)
+    except OSError as exc:
+        raise PromotedOverrideError(f"Cannot read promoted-footprint override {candidate}: {exc}") from exc
