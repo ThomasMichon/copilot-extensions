@@ -598,14 +598,39 @@ def test_retained_live_rows_marked_stale_while_reconnecting_after_unclean_shutdo
 
 
 def test_ssh_stdout_close_without_process_exit_raises_transport_error() -> None:
-    # Subprocess closes stdout immediately but sleeps >2s so proc.wait(2.0) times out.
-    script = "import sys, time\nsys.stdout.close()\ntime.sleep(5)\n"
+    import io
 
-    def fake_popen(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
-        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+    class _HangingExitProc:
+        def __init__(self, argv: list[str]) -> None:
+            self._argv = argv
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return 0 if self.terminated else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            if not self.terminated:
+                raise subprocess.TimeoutExpired(self._argv, timeout or 2.0)
+            return 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.terminated = True
+
+    created: list[_HangingExitProc] = []
+
+    def fake_popen(argv: list[str], **_kwargs: Any) -> Any:
+        proc = _HangingExitProc(argv)
+        created.append(proc)
+        return proc
 
     adapter = SshFollowTransportAdapter(popen=fake_popen)
     peer = PeerSpec(origin_env_id="peer-hang:linux", project="demo", ssh_alias="peer-hang")
     with pytest.raises(PeerTransportError, match="without exiting"):
         list(adapter.open_stream(peer, after_generation=None, after_revision=None, stop_event=threading.Event()))
+    assert len(created) == 1 and created[0].terminated is True
 
