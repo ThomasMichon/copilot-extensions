@@ -92,8 +92,8 @@ def test_legacy_follow_up_json_includes_provenance_and_commands(
     }
     assert prov["last_session_at"] == "2026-09-10T13:15:00"
     assert prov["resolution_commands"] == {
-        "resolve": "agent-worktrees follow-ups resolve legacy --worktree wt-legacy --result-ref <ref>",
-        "dismiss": 'agent-worktrees follow-ups dismiss legacy --worktree wt-legacy --reason "<why>"',
+        "resolve": "agent-worktrees --project sample-repo follow-ups resolve legacy --worktree wt-legacy --result-ref <ref>",
+        "dismiss": 'agent-worktrees --project sample-repo follow-ups dismiss legacy --worktree wt-legacy --reason "<why>"',
     }
 
 
@@ -122,8 +122,8 @@ def test_legacy_follow_up_text_prints_provenance_and_commands(
     assert "activity: Verify post-merge status" in out
     assert "summary: Legacy flag note" in out
     assert "effort_focus: efforts/active/sample/demo/README.md :: Phase 2" in out
-    assert "agent-worktrees follow-ups resolve legacy --worktree wt-legacy --result-ref <ref>" in out
-    assert 'agent-worktrees follow-ups dismiss legacy --worktree wt-legacy --reason "<why>"' in out
+    assert "agent-worktrees --project sample-repo follow-ups resolve legacy --worktree wt-legacy --result-ref <ref>" in out
+    assert 'agent-worktrees --project sample-repo follow-ups dismiss legacy --worktree wt-legacy --reason "<why>"' in out
 
 
 def test_legacy_provenance_omitted_when_no_legacy_flag_or_when_itemized_entries_exist(
@@ -185,3 +185,34 @@ def test_legacy_provenance_uses_newest_activation_or_resume_timestamp(
     assert follow_ups_cli.cmd_follow_ups(_show_args(json_out=True)) == 0
     payload2 = json.loads(capfd.readouterr().out)
     assert payload2["legacy_provenance"]["last_session_at"] == "2026-09-15T11:45:00"
+
+
+def test_legacy_provenance_compares_offsets_chronologically_and_includes_selected_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import config as cfg
+
+    rec_path = _seed_record(tmp_path, monkeypatch)
+    rec = tracking.load_record(rec_path)
+    rec.follow_up = True
+    # 10:00+02:00 is 08:00Z, whereas 09:00+00:00 is 09:00Z (1 hour newer).
+    rec.started_at = "2026-09-10T10:00:00+02:00"
+    rec.last_resumed_at = "2026-09-10T10:00:00+02:00"
+    rec.sessions = [
+        tracking.SessionEntry(
+            session_id="sess-tz",
+            started_at="2026-09-10T10:00:00+02:00",
+            ended_at="2026-09-10T09:00:00+00:00",
+        ),
+    ]
+    tracking.save_record(rec, rec_path)
+    monkeypatch.setattr(cfg, "active_project", lambda: "alpha")
+
+    assert follow_ups_cli.cmd_follow_ups(_show_args(json_out=True)) == 0
+    payload = json.loads(capfd.readouterr().out)
+    prov = payload["legacy_provenance"]
+    assert prov["last_session_at"] == "2026-09-10T09:00:00+00:00"
+    assert prov["resolution_commands"] == {
+        "resolve": "agent-worktrees --project alpha follow-ups resolve legacy --worktree wt-legacy --result-ref <ref>",
+        "dismiss": 'agent-worktrees --project alpha follow-ups dismiss legacy --worktree wt-legacy --reason "<why>"',
+    }

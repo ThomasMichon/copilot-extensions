@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -91,6 +92,22 @@ def _follow_up_to_json(fu: tracking_claims.FollowUpRecord) -> dict[str, Any]:
     }
 
 
+def _timestamp_sort_key(raw: str) -> tuple[int, datetime, str]:
+    """Parse an ISO timestamp to a UTC-normalized instant for chronological comparison."""
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return (0, datetime.min.replace(tzinfo=timezone.utc), raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return (1, dt, raw)
+
+
 def _last_session_timestamp(rec: tracking.WorktreeRecord) -> str | None:
     """Return the newest non-empty session, activation, or resume timestamp on ``rec``."""
     stamps: list[str] = []
@@ -108,15 +125,19 @@ def _last_session_timestamp(rec: tracking.WorktreeRecord) -> str | None:
         stamps.append(rec.last_resumed_at)
     if rec.started_at:
         stamps.append(rec.started_at)
-    return max(stamps) if stamps else None
+    return max(stamps, key=_timestamp_sort_key) if stamps else None
 
 
 def _legacy_follow_up_provenance(
     rec: tracking.WorktreeRecord,
     worktree_id: str,
+    *,
+    project: str | None = None,
 ) -> dict[str, Any]:
     """Best-available provenance for a legacy boolean ``follow_up=true`` flag."""
     effort_focus = rec.active_effort.to_dict() if rec.active_effort is not None else None
+    selected_project = (project or rec.repo or "").strip()
+    project_prefix = f"--project {selected_project} " if selected_project else ""
     return {
         "status_note_at": rec.status_note_at or None,
         "activity": rec.activity or None,
@@ -126,12 +147,12 @@ def _legacy_follow_up_provenance(
         "last_session_at": _last_session_timestamp(rec),
         "resolution_commands": {
             "resolve": (
-                f"agent-worktrees follow-ups resolve legacy --worktree {worktree_id}"
-                " --result-ref <ref>"
+                f"agent-worktrees {project_prefix}follow-ups resolve legacy"
+                f" --worktree {worktree_id} --result-ref <ref>"
             ),
             "dismiss": (
-                f"agent-worktrees follow-ups dismiss legacy --worktree {worktree_id}"
-                ' --reason "<why>"'
+                f"agent-worktrees {project_prefix}follow-ups dismiss legacy"
+                f' --worktree {worktree_id} --reason "<why>"'
             ),
         },
     }
@@ -208,7 +229,9 @@ def _follow_ups_show(args: argparse.Namespace, worktree_id: str | None) -> int:
     items = [_follow_up_to_json(fu) for fu in rec.follow_ups]
     open_count = tracking.effective_open_follow_up_count(rec)
     legacy_provenance = (
-        _legacy_follow_up_provenance(rec, wt_id)
+        _legacy_follow_up_provenance(
+            rec, wt_id, project=cfg.active_project() or rec.repo,
+        )
         if rec.follow_up and not items
         else None
     )
