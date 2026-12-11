@@ -1,0 +1,9 @@
+{
+  "comment": "Synthesize suite registry/footprint.json during legacy-to-new footprint migration (and clean up on rollback) and remove GIT_* env vars cleanly in bootstrap.ps1",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

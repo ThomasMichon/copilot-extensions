@@ -72,7 +72,7 @@ try {
         'GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_PREFIX','GIT_CEILING_DIRECTORIES','GIT_DISCOVERY_ACROSS_FILESYSTEM',
         'GIT_SHALLOW_FILE','GIT_GRAFT_FILE','GIT_REPLACE_REF_BASE','GIT_CONFIG','GIT_NAMESPACE','GIT_QUARANTINE_PATH')) {
         $savedAuthEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
-        [Environment]::SetEnvironmentVariable($key, $null)
+        Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
     }
     if (-not $ClearTrial) {
         $headless = $env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY -or
@@ -131,7 +131,12 @@ try {
     if ($LASTEXITCODE) { throw "New-footprint bootstrap exited $LASTEXITCODE" }
 } finally {
     foreach ($key in $savedAuthEnvironment.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $savedAuthEnvironment[$key])
+        $value = $savedAuthEnvironment[$key]
+        if ($null -eq $value) {
+            Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($key, $value)
+        }
     }
     if ($temporary -and (Test-Path -LiteralPath $temporary)) {
         Remove-Item -LiteralPath $temporary -Recurse -Force
