@@ -1,0 +1,9 @@
+{
+  "comment": "Scale suite application-preparation timeout budget with portfolio size and align engine repair budget to prevent 600s timeouts on new-footprint updates",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
