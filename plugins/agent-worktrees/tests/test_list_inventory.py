@@ -109,6 +109,8 @@ def test_composable_filters_and_chronological_sort_oldest_and_newest() -> None:
     ("--all-projects", "--stream"),
     ("--all-projects", "--refresh"),
     ("--all-projects", "--glance"),
+    ("--glance", "--headless"),
+    ("--glance", "--sort", "oldest"),
     ("--all-projects", "--codename", "foo-bar"),
 ])
 def test_invalid_inventory_flag_combinations_fail_closed(
@@ -196,3 +198,89 @@ def test_all_projects_discovers_worktree_repos_combines_rows_and_isolates_errors
     assert rc_text == 0
     text = buf.getvalue()
     assert "beta-knowledge" in text and "b-old" in text and "agent-bound" in text
+
+
+def test_unclassified_session_lock_live_excluded_by_not_active() -> None:
+    rows = [
+        {
+            "id": "w-live-unclassified",
+            "session_lock_live": True,
+            "reciprocal_relation": {"version": 1, "binding": {"state": "bound-here", "session_id": "s1"}},
+        },
+        {
+            "id": "w-idle-unclassified",
+            "session_lock_live": False,
+            "reciprocal_relation": {"version": 1, "binding": {"state": "bound-here", "session_id": "s2"}},
+        },
+    ]
+    out = list_inventory.apply_filters_and_sort(rows, _parse_list("--not-active", "--json"))
+    assert [r["id"] for r in out] == ["w-idle-unclassified"]
+
+
+def test_text_and_local_closure_align_for_dirty_finalized_and_settled_session_final(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import finalized_checkout, tracking, tracking_claims
+
+    monkeypatch.setattr(finalized_checkout, "matches", lambda rec: rec.worktree_id == "wt-settled-final")
+
+    # 1. Finalized record whose checkout became DIRTY -> NOT final (must survive --not-final).
+    dirty_fin = tracking.WorktreeRecord(
+        worktree_id="wt-dirty-fin", branch="worktree/wt-dirty-fin", worktree_path="/tmp/dirty",
+        repo="p", machine="m", platform="wsl", started_at="2026-09-01T10:00:00",
+        last_resumed_at="2026-09-01T10:00:00", resume_count=0, title=None,
+        status="finalized", completed_at="2026-09-01T11:00:00", git_state="dirty",
+    )
+    # 2. Finalized record with current finalized_checkout and settled at-rest session claim -> display FINAL (excluded by --not-final).
+    settled_fin = tracking.WorktreeRecord(
+        worktree_id="wt-settled-final", branch="worktree/wt-settled-final", worktree_path="/tmp/fin",
+        repo="p", machine="m", platform="wsl", started_at="2026-09-02T10:00:00",
+        last_resumed_at="2026-09-02T10:00:00", resume_count=0, title=None,
+        status="finalized", completed_at="2026-09-02T11:00:00", git_state="completed",
+        finalized_checkout={"head": "a" * 40, "branch": "worktree/wt-settled-final"},
+        resources=[
+            tracking_claims.ResourceClaim(kind="session", ref="m/p/wt-settled-final#s1", state="at-rest"),
+        ],
+    )
+
+    text_kept = list_inventory.filter_and_sort_records(
+        [dirty_fin, settled_fin], _parse_list("--not-final"),
+    )
+    assert [r.worktree_id for r in text_kept] == ["wt-dirty-fin"]
+
+    # Local closure attachment for JSON fallback produces the exact same verdict.
+    row_dirty: dict[str, Any] = {"id": "wt-dirty-fin", "state": "dirty", "dirty": 1}
+    row_settled: dict[str, Any] = {"id": "wt-settled-final", "state": "completed", "dirty": 0}
+    list_inventory.attach_local_closure(row_dirty, dirty_fin)
+    list_inventory.attach_local_closure(row_settled, settled_fin)
+    json_kept = list_inventory.apply_filters_and_sort(
+        [row_dirty, row_settled], _parse_list("--not-final", "--json"),
+    )
+    assert [r["id"] for r in json_kept] == ["wt-dirty-fin"]
+
+
+def test_legacy_stream_rejects_inventory_transforms(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(list_cli, "_status_monitor_enabled", lambda: False)
+    monkeypatch.setattr(list_cli, "_list_records_for_args", lambda args: [])
+    rc = list_cli.cmd_list(_parse_list("--stream", "--profile-assignment-history", "--agent-bound"))
+    assert rc != 0
+    assert "legacy --stream" in capfd.readouterr().out
+
+
+def test_all_projects_text_reports_failed_projects_and_fails_when_all_fail(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(list_inventory, "discover_worktree_projects", lambda: ["p1", "p2"])
+    monkeypatch.setattr(
+        list_inventory,
+        "_read_project_rows",
+        lambda project, args: (_ for _ in ()).throw(RuntimeError(f"cannot read {project}")),
+    )
+    rc = list_cli.cmd_list(_parse_list("--all-projects"))
+    assert rc == 1
+    captured = capfd.readouterr()
+    combined = captured.out + captured.err
+    assert "cannot read p1" in combined and "cannot read p2" in combined
+    assert "All project reads failed" in combined

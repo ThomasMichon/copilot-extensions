@@ -425,6 +425,11 @@ def cmd_list(args: argparse.Namespace) -> int:
         from .worktrees_client import emit_current
 
         return emit_current(args)
+    if getattr(args, "stream", False) and list_inventory.has_inventory_transforms(args):
+        return _core_helper("_list_error", _list_error)(
+            args,
+            "legacy --stream mode cannot be combined with inventory filter/sort flags",
+        )
     _lc_key = None
     _project = None
     if (
@@ -495,6 +500,11 @@ def cmd_list(args: argparse.Namespace) -> int:
         return list_views_cli.cmd_list_glance(records)
 
     if getattr(args, "stream", False):
+        if list_inventory.has_inventory_transforms(args):
+            return _core_helper("_list_error", _list_error)(
+                args,
+                "legacy --stream mode cannot be combined with inventory filter/sort flags",
+            )
         profile_assignment.maintain()
         return _core_helper("_cmd_list_stream", _cmd_list_stream)(args, records)
 
@@ -529,6 +539,8 @@ def cmd_list(args: argparse.Namespace) -> int:
                     if rec.session_summary and not (raw.get("title") and raw["title"] != "null"):
                         raw["title"] = rec.session_summary
                     _overlay_cached_state(raw, rec)
+                    if getattr(args, "not_final", False):
+                        list_inventory.attach_local_closure(raw, rec)
                     worktrees.append(raw)
             delegate_cli.annotate_delegate_graph(worktrees)
             worktrees = list_inventory.apply_filters_and_sort(worktrees, args)
@@ -545,8 +557,12 @@ def cmd_list(args: argparse.Namespace) -> int:
         ):
             list_cache.write(_lc_key, _payload)
         emitted_payload = dict(_payload)
+        raw_rows = list(_payload["worktrees"])
+        if getattr(args, "not_final", False) and len(raw_rows) == len(records):
+            for row, rec in zip(raw_rows, records):
+                list_inventory.attach_local_closure(row, rec)
         emitted_payload["worktrees"] = list_inventory.apply_filters_and_sort(
-            list(_payload["worktrees"]), args,
+            raw_rows, args,
         )
         output._json_output(emitted_payload)
         return 0
