@@ -640,21 +640,28 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            return facade._registry.list_pending_prompts(record.session_id)
+            v2_items = facade._registry.list_pending_prompts(record.session_id)
+            legacy_items = facade._list_legacy_managed_queue(record.session_id)
+            return [*v2_items, *legacy_items]
         return list(facade._legacy.list_pending_queue(session_id))
 
     def remove_pending_prompt(self, session_id: str, queue_id: int) -> bool:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            return facade._registry.remove_pending_prompt(record.session_id, queue_id)
+            if facade._registry.remove_pending_prompt(record.session_id, queue_id):
+                return True
+            return facade._remove_legacy_managed_prompt(record.session_id, queue_id)
         return bool(facade._legacy.remove_pending_prompt(session_id, queue_id))
 
     def clear_pending_queue(self, session_id: str) -> None:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            cleared = facade._registry.clear_pending_prompts(record.session_id)
+            cleared = (
+                facade._registry.clear_pending_prompts(record.session_id)
+                + facade._clear_legacy_managed_queue(record.session_id)
+            )
             if cleared > 0:
                 facade._event_log_for(record.session_id).append("queue_cleared", {"cleared": cleared})
             return

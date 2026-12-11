@@ -217,9 +217,26 @@ def test_managed_message_route_delivers_into_core_v2(
         )
         assert stale_row and stale_row[0]["state"] == "target_changed"
 
-        # Managed message accepted while stopped drains automatically upon explicit resume.
+        # Managed message accepted while stopped is visible via GET /queue and cleared by DELETE /queue.
         r_stop = client.post(f"/api/v1/sessions/{sid}/stop?reap_host=true")
         assert r_stop.status_code == 204
+        r_to_clear = client.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"prompt": "cancel me before resume", "idempotency_key": "k-msg-cancel"},
+        )
+        assert r_to_clear.status_code == 202
+        q_list = client.get(f"/api/v1/sessions/{sid}/queue")
+        assert q_list.status_code == 200
+        assert any(item["prompt"] == "cancel me before resume" for item in q_list.json()["pending"])
+        r_del_q = client.delete(f"/api/v1/sessions/{sid}/queue")
+        assert r_del_q.status_code == 204
+        assert client.get(f"/api/v1/sessions/{sid}/queue").json()["pending"] == []
+        cancelled_row = facade._legacy.db.execute_read(
+            "SELECT state FROM managed_message_receipts WHERE idempotency_key = ?",
+            ("k-msg-cancel",),
+        )
+        assert cancelled_row and cancelled_row[0]["state"] == "removed"
+
         r_while_stopped = client.post(
             f"/api/v1/sessions/{sid}/messages",
             json={"prompt": "drain after resume", "idempotency_key": "k-msg-after-stop"},
@@ -233,6 +250,7 @@ def test_managed_message_route_delivers_into_core_v2(
         while time.monotonic() < deadline and not any("drain after resume" in d.prompts for d in drivers):
             time.sleep(0.02)
         assert any("drain after resume" in d.prompts for d in drivers)
+        assert all("cancel me before resume" not in d.prompts for d in drivers)
     finally:
         client.__exit__(None, None, None)
 
@@ -435,6 +453,119 @@ async def test_cold_outages_recovery_admission_recognizes_facade_and_legacy(
             # Re-entering through facade._legacy inside the same task must not raise.
             with cold_outages.recovery_admission(legacy, "sess-1"):
                 assert cold_outages._same_manager(facade, legacy) is True
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattach_managed_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from agent_bridge.db import Database
+    from agent_bridge.managed_messages import ManagedMessage
+    from agent_bridge.session_manager import SessionManager
+
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    db = Database(tmp_path / "r2.db")
+    legacy = SessionManager(db, defer_rehydrate=True)
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    transport = _FakeTransport()
+    drivers: list[_FakeDriver] = []
+
+    def _drv(c: ConnectedHost) -> _FakeDriver:
+        d = _FakeDriver(c, reg)
+        drivers.append(d)
+        return d
+
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=SessionEngine(
+            tmp_path / "ops.db",
+            reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+            driver_factory=_drv,
+        ),
+        registry=reg,
+        transport_factory=lambda _sid, _meta: transport,
+        enabled=True,
+    )
+    try:
+        view = await facade.start_session(session_id="v2-r2", cwd=str(tmp_path))
+        sid = view.session_id
+        orig_native = f"acp-{sid}"
+
+        # 1. Uncommitted pending_receipt reservation is NOT executable and gets released on reconcile.
+        ti, is_new = reg.allocate_turn_index(
+            sid, prompt="unreceipted", dedup_key="native-send:v1:lost", payload_hash="h1", initial_status="pending_receipt"
+        )
+        assert is_new and ti == 0
+        assert reg.peek_next_admitted_turn(sid) is None
+        facade._reconcile_pending_receipt_turns(sid)
+        assert reg.list_pending_receipt_turns(sid) == []
+        # Retrying the same key after release allocates cleanly instead of silently returning is_new=False.
+        ti2, is_new2 = reg.allocate_turn_index(
+            sid, prompt="unreceipted", dedup_key="native-send:v1:lost", payload_hash="h1", initial_status="pending_receipt"
+        )
+        assert is_new2 and ti2 == 0
+        facade._reconcile_pending_receipt_turns(sid)
+
+        # 2. Exact end re-validates native ID AFTER acquiring the turn lock (no teardown of replacement).
+        lock = facade._turn_lock_for(sid)
+        await lock.acquire()
+        end_task = asyncio.create_task(facade.end_session_exact_v2(sid, orig_native, if_idle=False))
+        await asyncio.sleep(0.02)
+        # Concurrent recovery replaces native conversation before end acquires lock.
+        reg.update_acp_session_id(sid, "acp-replacement-native")
+        lock.release()
+        with pytest.raises(ValueError, match="expected_native_mismatch"):
+            await end_task
+        rec_after = reg.get(sid)
+        assert rec_after is not None and rec_after.acp_session_id == "acp-replacement-native"
+
+        # 3. Persisted managed message queued before restart wakes during startup reattach_session_hosts().
+        reg.update_acp_session_id(sid, orig_native)
+        facade._sync_legacy_db_status(sid, "idle", acp_session_id=orig_native)
+        facade.accept_managed_message(
+            sid,
+            ManagedMessage(prompt="persisted before restart", idempotency_key="k-restart-1"),
+            background_tasks=None,
+        )
+        # Simulate restart reattachment with a fresh facade sharing the same DBs + transport.
+        await facade.shutdown_core_v2()
+        drivers2: list[_FakeDriver] = []
+        reg2 = SessionRegistryStore(tmp_path / "reg.db")
+
+        def _drv2(c: ConnectedHost) -> _FakeDriver:
+            d = _FakeDriver(c, reg2)
+            drivers2.append(d)
+            return d
+
+        facade2 = CoreV2SessionFacade(
+            legacy_manager=legacy,
+            engine=SessionEngine(
+                tmp_path / "ops.db",
+                reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+                driver_factory=_drv2,
+            ),
+            registry=reg2,
+            transport_factory=lambda _sid, _meta: transport,
+            enabled=True,
+        )
+        try:
+            # Clear adopted mark in fake host attach so drain can run immediately on reattach.
+            await facade2.reattach_session_hosts()
+            facade2._adopted_hosts.discard(sid)
+            await facade2.kick_managed_messages(sid)
+            for _ in range(50):
+                if any("persisted before restart" in d.prompts for d in drivers2):
+                    break
+                await asyncio.sleep(0.02)
+            assert any("persisted before restart" in d.prompts for d in drivers2)
+        finally:
+            await facade2.shutdown_core_v2()
     finally:
         await facade.shutdown_core_v2()
         db.close()

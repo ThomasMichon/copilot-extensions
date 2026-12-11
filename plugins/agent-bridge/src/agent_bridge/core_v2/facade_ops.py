@@ -627,7 +627,9 @@ class _FacadeOpsMixin:
                     with contextlib.suppress(Exception):
                         client.adopted_hosted_turn = True
                 facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
+                facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)
+                facade._schedule_managed_message_drain(sid)
                 return True
             except Exception as exc:
                 log.debug("v2 reattach failed for %s: %s", sid, exc)

@@ -473,6 +473,7 @@ class SessionRegistryStore:
         prompt: str | None = None,
         dedup_key: str | None = None,
         payload_hash: str | None = None,
+        initial_status: str = "admitted",
     ) -> tuple[int, bool]:
         """Atomically allocate a zero-based ``turn_index`` (or return prior index for ``dedup_key``).
 
@@ -514,8 +515,8 @@ class SessionRegistryStore:
                     self._conn.execute(
                         "INSERT INTO v2_turns "
                         "(session_id, turn_index, prompt, dedup_key, status, created_at) "
-                        "VALUES (?, ?, ?, ?, 'admitted', ?)",
-                        (session_id, turn_index, prompt, dedup_key, now),
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (session_id, turn_index, prompt, dedup_key, initial_status, now),
                     )
                 if dedup_key is not None:
                     self._conn.execute(
@@ -538,6 +539,31 @@ class SessionRegistryStore:
                 "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
                 (status, session_id, int(turn_index)),
             )
+
+    def release_uncommitted_turn(self, session_id: str, turn_index: int, dedup_key: str | None) -> None:
+        """Delete a non-executable ``pending_receipt`` turn reservation and its key."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "DELETE FROM v2_turns WHERE session_id = ? AND turn_index = ? AND status = 'pending_receipt'",
+                    (session_id, int(turn_index)),
+                )
+                if cur.rowcount > 0:
+                    if dedup_key is not None:
+                        self._conn.execute("DELETE FROM v2_turn_keys WHERE session_id = ? AND dedup_key = ?", (session_id, dedup_key))
+                    self._conn.execute("UPDATE v2_sessions SET turn_count = turn_count - 1 WHERE session_id = ? AND turn_count = ?", (session_id, int(turn_index) + 1))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def list_pending_receipt_turns(self, session_id: str) -> list[dict[str, Any]]:
+        """Return non-executable ``pending_receipt`` reservations awaiting reconciliation."""
+        with self._lock:
+            rows = self._conn.execute("SELECT turn_index, prompt, dedup_key FROM v2_turns WHERE session_id = ? AND status = 'pending_receipt' ORDER BY turn_index ASC", (session_id,)).fetchall()
+            return [dict(r) for r in rows]
 
     def peek_next_admitted_turn(self, session_id: str) -> dict[str, Any] | None:
         """Return the oldest admitted-but-never-dispatched turn for ``session_id``."""

@@ -692,7 +692,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             if not handle.dispatched:
                 self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
         async with self._turn_lock_for(sid):
-            cleared = self._registry.clear_pending_prompts(sid)
+            cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
             actor = await self._ensure_actor_for_record(record)
@@ -921,7 +921,7 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                     from agent_bridge.session_manager import SessionBusyError
 
                     raise SessionBusyError(sid, bg_tasks)
-            cleared = self._registry.clear_pending_prompts(sid)
+            cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
             await self.stop_session(
