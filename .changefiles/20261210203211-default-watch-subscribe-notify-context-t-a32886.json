@@ -1,0 +1,9 @@
+{
+  "comment": "Default watch subscribe --notify-context to caller after L7 fresh-root qualification",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "dev"
+    }
+  ]
+}
