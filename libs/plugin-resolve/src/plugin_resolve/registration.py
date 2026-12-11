@@ -199,6 +199,7 @@ def register_prepared(
     environment: Mapping[str, str] | None = None,
     prepared_context: dict[str, Any] | None = None,
     omitted_sources: frozenset[str] | set[str] = frozenset(),
+    promoted_marketplaces: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Merge only unclaimed or unchanged owned keys; return effective directories.
 
@@ -220,6 +221,11 @@ def register_prepared(
         data = _settings_document(path)
         receipt = strict_json(receipt_path)
         operator = _operator_settings(repo, receipt)
+        if promoted_marketplaces:
+            operator = RepoPluginSettings(
+                enabled=dict(operator.enabled),
+                marketplaces={**operator.marketplaces, **promoted_marketplaces},
+            )
         plugins = data.setdefault("enabledPlugins", {})
         marketplaces = data.setdefault("extraKnownMarketplaces", {})
         operator_marketplaces = dict(marketplaces)
@@ -379,7 +385,12 @@ def register_prepared(
                 isinstance(current, dict)
                 and current.get("source", {}).get("source") in REMOTE_MARKETPLACE_SOURCE_KINDS
             )
-            if native_remote and marketplace not in owned_marketplaces and details.get("marketplace") != current:
+            if (
+                native_remote
+                and marketplace not in owned_marketplaces
+                and not (promoted_marketplaces and marketplace in promoted_marketplaces)
+                and details.get("marketplace") != current
+            ):
                 raise ValueError(f"Explicit target-native remote origin was not prepared: {marketplace}")
             if marketplace not in reconciled_marketplaces:
                 if remote is not None:
@@ -437,7 +448,11 @@ def register_prepared(
             inventory_sources.pop(source, None)
         effective = RepoPluginSettings(
             enabled={**operator.enabled, **plugins},
-            marketplaces={**operator.marketplaces, **marketplaces},
+            marketplaces={
+                **operator.marketplaces,
+                **marketplaces,
+                **(promoted_marketplaces or {}),
+            },
         )
         resolved = {}
         for source in effective.enabled_sources():

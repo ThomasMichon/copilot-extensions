@@ -441,47 +441,59 @@ def test_fifo_override_file_does_not_block_and_fails_closed(
     ]
 
 
-def test_prepare_local_plugins_upgrades_stale_gen1_to_active_gen2_in_final_launch_args(
+def test_prepare_local_plugins_selects_promoted_gen2_before_old_source_or_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Exercise REAL unmocked plugin_resolve.preparation.prepare() through prepare_local_plugins()."""
     import asyncio
+    import shutil
+    import subprocess
     from types import SimpleNamespace
-    from plugin_resolve import preparation as pr_prep
     from agent_bridge import transport, venue_plugins
+    from plugin_resolve import PromotedOverrideError
 
     footprint = tmp_path / "promoted"
     gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40, plugins=("efforts",))
+    _write_json(gen1_market / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "0.1.0"})
     gen2_market = _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40, plugins=("efforts",))
+    _write_json(gen2_market / "plugins" / "efforts" / "plugin.json", {"name": "efforts", "version": "0.2.0"})
 
-    checkout = tmp_path / "git-checkout"
-    (checkout / ".git").mkdir(parents=True)
+    # Delete gen-1 completely from disk so any attempt to validate gen-1 fails!
+    shutil.rmtree(footprint / "generations" / "gen-1")
+
+    def _init_checkout(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(path), "init", "-b", "main"], check=True, capture_output=True)
+        (path / "README.md").write_text("# repo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(path), "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-m", "init"],
+            check=True, capture_output=True,
+        )
+        return path
+
+    monkeypatch.setattr(transport, "_find_copilot", lambda *_a, **_kw: "/nonexistent/copilot-never-called")
+
+    # Case 1: Checkout stamped to DELETED gen-1 -> real prepare() selects active gen-2
+    # with dictionary-shaped prepared_context["plugins"] reflecting gen-2 metadata!
+    stale_checkout = _init_checkout(tmp_path / "stale-git-checkout")
+    _write_json(
+        stale_checkout / ".github" / "copilot" / "settings.json",
+        {"enabledPlugins": {"efforts@copilot-extensions": True}},
+    )
+    _write_json(
+        stale_checkout / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {"source": {"source": "directory", "path": str(gen1_market)}}
+            }
+        },
+    )
 
     async def fake_local_request(target: Any, workspace: str, env: dict[str, str]) -> dict[str, Any]:
-        return {"repo": workspace, "plugins": [], "local_mode": "reference"}
-
-    def fake_prepare(
-        request: dict[str, Any],
-        *,
-        copilot_command: Any = None,
-        environment: dict[str, str] | None = None,
-        check_cancelled: Any = None,
-        prepared_context: dict[str, Any] | None = None,
-    ) -> dict[str, str]:
-        stale_dir = str(gen1_market / "plugins" / "efforts")
-        if prepared_context is not None:
-            prepared_context.clear()
-            prepared_context.update({
-                "applicable": True,
-                "cwd": str(checkout),
-                "plugins": ["efforts@copilot-extensions"],
-                "logical_payloads": {"efforts@copilot-extensions": stale_dir},
-            })
-        return {"efforts@copilot-extensions": stale_dir}
+        return {"repo": workspace, "plugins": [], "marketplaces": {}, "local_mode": "reference"}
 
     monkeypatch.setattr(venue_plugins, "local_plugin_request", fake_local_request)
-    monkeypatch.setattr(pr_prep, "prepare", fake_prepare)
-    monkeypatch.setattr(transport, "_find_copilot", lambda *_a, **_kw: "/usr/bin/copilot")
-
     target = SimpleNamespace(
         uses_worktree_owner=False,
         copilot_path=None,
@@ -495,18 +507,71 @@ def test_prepare_local_plugins_upgrades_stale_gen1_to_active_gen2_in_final_launc
     replacement = asyncio.run(
         venue_plugins.prepare_local_plugins(
             target,
-            str(checkout),
+            str(stale_checkout),
             {OVERRIDE_ENV: str(footprint)},
             prepared_context=prepared_ctx,
         )
     )
-    assert replacement == ["--plugin-dir", str(gen2_market / "plugins" / "efforts")]
-    assert prepared_ctx["logical_payloads"] == {
-        "efforts@copilot-extensions": str(gen2_market / "plugins" / "efforts")
-    }
+    expected_gen2 = str(gen2_market / "plugins" / "efforts")
+    assert replacement == ["--plugin-dir", expected_gen2]
+    assert prepared_ctx["logical_payloads"] == {"efforts@copilot-extensions": expected_gen2}
+    assert isinstance(prepared_ctx["plugins"], list) and len(prepared_ctx["plugins"]) == 1
+    plugin_row = prepared_ctx["plugins"][0]
+    assert isinstance(plugin_row, dict)
+    assert plugin_row["logical_source"] == "efforts@copilot-extensions"
+    assert plugin_row["projected_source"] == "efforts@copilot-extensions"
+    assert plugin_row["version"] == "0.2.0"
     final_args = transport._prepared_plugin_args(target, replacement)  # type: ignore[arg-type]
-    assert final_args == [
-        "--model", "gpt",
-        "--plugin-dir", str(gen2_market / "plugins" / "efforts"),
-        "--extra",
-    ]
+    assert final_args == ["--model", "gpt", "--plugin-dir", expected_gen2, "--extra"]
+
+    # Case 2: Unstamped GitHub remote declaration + nondefault COPILOT_HOME/COPILOT_CACHE_HOME
+    # populated with stale plugins -> real prepare() selects gen-2 without calling copilot or caches!
+    remote_checkout = _init_checkout(tmp_path / "remote-git-checkout")
+    _write_json(
+        remote_checkout / ".github" / "copilot" / "settings.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}
+                }
+            },
+            "enabledPlugins": {"efforts@copilot-extensions": True},
+        },
+    )
+    custom_home = tmp_path / "custom-copilot-home"
+    _write_json(custom_home / "installed-plugins" / "copilot-extensions" / "efforts" / "plugin.json",
+                {"name": "efforts", "version": "0.0.1"})
+    custom_cache = tmp_path / "custom-cache-home"
+    _write_json(custom_cache / "marketplaces" / "copilot-extensions" / "plugins" / "efforts" / "plugin.json",
+                {"name": "efforts", "version": "0.0.1"})
+    remote_ctx: dict[str, Any] = {}
+    remote_replacement = asyncio.run(
+        venue_plugins.prepare_local_plugins(
+            target,
+            str(remote_checkout),
+            {
+                OVERRIDE_ENV: str(footprint),
+                "COPILOT_HOME": str(custom_home),
+                "COPILOT_CACHE_HOME": str(custom_cache),
+            },
+            prepared_context=remote_ctx,
+        )
+    )
+    assert remote_replacement == ["--plugin-dir", expected_gen2]
+    assert remote_ctx["plugins"][0]["version"] == "0.2.0"
+
+    # Case 3: Broken active gen-2 fails closed with PromotedOverrideError instead of reusing stale paths.
+    (gen2_market / "plugins" / "efforts" / "plugin.json").unlink()
+    with pytest.raises(PromotedOverrideError):
+        asyncio.run(
+            venue_plugins.prepare_local_plugins(
+                target,
+                str(remote_checkout),
+                {
+                    OVERRIDE_ENV: str(footprint),
+                    "COPILOT_HOME": str(custom_home),
+                    "COPILOT_CACHE_HOME": str(custom_cache),
+                },
+                prepared_context={},
+            )
+        )
