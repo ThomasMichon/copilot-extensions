@@ -495,6 +495,12 @@ def _finish_bootstrap_under_lease(
         paths, require_present=False, allow_staging_tmp=False, allow_unprotected_empty=True,
     )
     if existing_isolated is not None:
+        confirm_private(paths.isolated_subscriptions)
+        existing_isolated = _inspect_isolated_dir(
+            paths, require_present=True, allow_staging_tmp=False, allow_unprotected_empty=False,
+        )
+        if existing_isolated is None:
+            raise PermissionError("watch fresh isolated candidate disappeared during confirmation")
         parsed = _validate_isolated_subscriptions(existing_isolated)
         if parsed.get("activeStateVersion") != 1 or _subscription_entries(parsed) != []:
             raise PermissionError(

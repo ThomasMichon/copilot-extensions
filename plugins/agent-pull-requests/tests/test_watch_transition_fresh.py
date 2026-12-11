@@ -763,3 +763,35 @@ def test_peer_racing_between_absence_checks_and_phase_read_converges_to_active(
     assert peer_results == [True]
     assert caller_results == [True]
     assert preflight_watch_state(tmp_path) == "active"
+
+
+def test_reused_candidate_after_interrupted_sync_confirms_durability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_transition_fresh as fresh
+
+    paths = watch_state_paths(tmp_path)
+    real_write_private = fresh.write_private
+    real_confirm = fresh.confirm_private
+
+    # Interrupt after watch-state/subscriptions.json exists, before journal publication.
+    def fail_on_journal(path: Path, data: Any, **kwargs: Any) -> None:
+        if path == paths.journal:
+            raise OSError("simulated interruption after candidate write")
+        real_write_private(path, data, **kwargs)
+
+    monkeypatch.setattr(fresh, "write_private", fail_on_journal)
+    with pytest.raises(OSError, match="simulated interruption"):
+        bootstrap_fresh_isolated_root(tmp_path)
+    monkeypatch.setattr(fresh, "write_private", real_write_private)
+
+    confirmed: list[Path] = []
+
+    def track_confirm(path: Path) -> None:
+        confirmed.append(path)
+        real_confirm(path)
+
+    monkeypatch.setattr(fresh, "confirm_private", track_confirm)
+    assert bootstrap_fresh_isolated_root(tmp_path) is True
+    assert paths.isolated_subscriptions in confirmed
+    assert preflight_watch_state(tmp_path) == "active"
