@@ -492,3 +492,131 @@ def test_control_server_read_apply_and_reactive_feed_wakeup(tmp_path: Path) -> N
         assert any(f.get("type") == "going-away" and f.get("reason") == "draining" for f in received)
     finally:
         server.close()
+
+
+def test_stale_same_generation_snapshot_and_staged_commit_rejected(tmp_path: Path) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3", now=lambda: 7000.0)
+    store.apply_snapshot(
+        "peer-a:linux", "demo", generation="gen-1", revision=2, observed_at=6990.0, rows=[_sample_row("wt-2")]
+    )
+    store.apply_delta(
+        "peer-a:linux",
+        "demo",
+        generation="gen-1",
+        base_revision=2,
+        revision=3,
+        observed_at=6995.0,
+        upserts=[_sample_row("wt-3", summary="newest")],
+    )
+
+    with pytest.raises(FleetMirrorError) as exc_direct:
+        store.apply_snapshot(
+            "peer-a:linux", "demo", generation="gen-1", revision=2, observed_at=6991.0, rows=[_sample_row("wt-old")]
+        )
+    assert exc_direct.value.code == "stale-snapshot"
+
+    store.stage_snapshot_begin(
+        "stage-stale",
+        "peer-a:linux",
+        "demo",
+        generation="gen-1",
+        revision=2,
+        observed_at=6991.0,
+        expected_count=1,
+    )
+    store.stage_snapshot_chunk("stage-stale", [_sample_row("wt-old")])
+    with pytest.raises(FleetMirrorError) as exc_staged:
+        store.stage_snapshot_commit("stage-stale")
+    assert exc_staged.value.code == "stale-snapshot"
+
+    cur = store.cursor("peer-a:linux", "demo")
+    assert cur is not None and cur["origin_revision"] == 3
+    assert [w["wt"]["id"] for w in store.read_fleet()["worktrees"]] == ["wt-2", "wt-3"]
+
+
+def test_corrupt_mirror_db_degrades_cleanly_without_aborting_activation(tmp_path: Path) -> None:
+    bad_db = tmp_path / "worktrees-fleet-mirror.sqlite3"
+    bad_db.write_bytes(b"not a valid sqlite database file at all")
+    runtime = FleetMirrorRuntime(bad_db)
+
+    assert runtime.activate(generation="gen-bad") is False
+    resp = runtime.handle(READ_ACTION, {"contract_version": 1})
+    assert resp["ok"] is False
+    assert resp["error"]["code"] == "unavailable"
+
+
+def test_abandoned_stages_reclaimed_by_ttl_and_explicit_abort(tmp_path: Path) -> None:
+    clock = [1000.0]
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3", now=lambda: clock[0])
+    for idx in range(16):
+        store.stage_snapshot_begin(
+            f"abandoned-{idx}",
+            "peer-a:linux",
+            "demo",
+            generation="gen-1",
+            revision=1,
+            observed_at=999.0,
+            expected_count=1,
+        )
+    with pytest.raises(FleetMirrorError) as cap_exc:
+        store.stage_snapshot_begin(
+            "stage-17", "peer-a:linux", "demo", generation="gen-1", revision=1, observed_at=999.0, expected_count=1
+        )
+    assert cap_exc.value.code == "capacity-exceeded"
+
+    # Explicit abort frees a slot immediately.
+    assert store.stage_snapshot_abort("abandoned-0") is True
+    store.stage_snapshot_begin(
+        "stage-17", "peer-a:linux", "demo", generation="gen-1", revision=1, observed_at=999.0, expected_count=1
+    )
+
+    # Advancing clock past STAGE_TTL_SECONDS reclaims all expired stages automatically.
+    clock[0] += 301.0
+    store.stage_snapshot_begin(
+        "stage-fresh", "peer-a:linux", "demo", generation="gen-1", revision=1, observed_at=1300.0, expected_count=1
+    )
+    store.stage_snapshot_chunk("stage-fresh", [_sample_row("wt-ok")])
+    assert store.stage_snapshot_commit("stage-fresh") == 1
+
+
+def test_idempotent_chunk_retry_and_conflicting_payload_rejection(tmp_path: Path) -> None:
+    store = FleetMirrorStore(tmp_path / "mirror.sqlite3", now=lambda: 8000.0)
+    store.stage_snapshot_begin(
+        "stage-retry",
+        "peer-a:linux",
+        "demo",
+        generation="gen-1",
+        revision=1,
+        observed_at=7990.0,
+        expected_count=2,
+    )
+    chunk = [_sample_row("wt-1", summary="same"), _sample_row("wt-2", summary="same")]
+    assert store.stage_snapshot_chunk("stage-retry", chunk) == 2
+    # Lost acknowledgement replay of identical chunk must succeed idempotently.
+    assert store.stage_snapshot_chunk("stage-retry", chunk) == 2
+    # Conflicting payload for an already-staged identity must still fail.
+    with pytest.raises(FleetMirrorError, match="conflicting payload"):
+        store.stage_snapshot_chunk("stage-retry", [_sample_row("wt-1", summary="different")])
+    assert store.stage_snapshot_commit("stage-retry") == 1
+
+
+def test_going_away_reports_last_delivered_sequence_not_undelivered_commits(tmp_path: Path) -> None:
+    runtime = FleetMirrorRuntime(tmp_path / "mirror.sqlite3")
+    runtime.activate(generation="gen-seq")
+    runtime.store.apply_snapshot(
+        "peer-a:linux", "demo", generation="g1", revision=1, observed_at=100.0, rows=[_sample_row("wt-1")]
+    )
+    gen = runtime.stream({"contract_version": 1, "after_seq": 0}, lambda: False)
+    first = next(gen)
+    assert first["type"] == "snapshot"
+    assert first["mirror_seq"] == 1
+
+    # Commit seq 2 and immediately close before subscriber consumes seq 2; going-away must report 1 (delivered).
+    runtime.store.apply_snapshot(
+        "peer-a:linux", "demo", generation="g1", revision=2, observed_at=105.0, rows=[_sample_row("wt-2")]
+    )
+    runtime.close("draining")
+    closing_frame = next(gen)
+    assert closing_frame["type"] == "going-away"
+    assert closing_frame["mirror_seq"] == 1
+

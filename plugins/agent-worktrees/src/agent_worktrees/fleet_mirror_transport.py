@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 import threading
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -38,6 +39,7 @@ _APPLY_OPS = frozenset({
     "snapshot",
     "snapshot_begin",
     "snapshot_chunk",
+    "snapshot_abort",
     "snapshot_commit",
     "delta",
     "feed_transaction",
@@ -138,6 +140,7 @@ class FleetMirrorRuntime:
         self._condition = threading.Condition()
         self._subscribers: dict[object, dict[str, Any]] = {}
         self._closed: str | None = "unready"
+        self._init_error: str | None = None
         self._read_elected = read_elected
         self.store = FleetMirrorStore(db_path, on_change=self._on_store_change)
 
@@ -150,12 +153,24 @@ class FleetMirrorRuntime:
         *,
         generation: str | None = None,
         authority_check: Callable[[], bool] | None = None,
-    ) -> None:
-        if generation is not None:
-            self.store.activate(generation=generation, authority_check=authority_check)
+    ) -> bool:
+        """Activate mirror admission; isolate DB errors so monitor startup never aborts."""
+        try:
+            if generation is not None:
+                self.store.activate(generation=generation, authority_check=authority_check)
+        except (sqlite3.Error, OSError, FleetMirrorError) as exc:
+            with self._condition:
+                self._closed = "unavailable"
+                self._init_error = str(exc)
+                for subscriber in self._subscribers.values():
+                    subscriber["closed"] = "unavailable"
+                self._condition.notify_all()
+            return False
         with self._condition:
             self._closed = None
+            self._init_error = None
             self._condition.notify_all()
+        return True
 
     def close(self, reason: str) -> None:
         with self._condition:
@@ -243,6 +258,16 @@ class FleetMirrorRuntime:
                 "contract_version": CONTRACT_VERSION,
                 "stage_id": stage_id,
                 "staged_count": staged_count,
+            }
+
+        if op == "snapshot_abort":
+            stage_id = validate_stage_id(_require_str(payload, "stage_id"))
+            removed = self.store.stage_snapshot_abort(stage_id)
+            return {
+                "ok": True,
+                "contract_version": CONTRACT_VERSION,
+                "stage_id": stage_id,
+                "removed": removed,
             }
 
         if op == "snapshot_commit":
@@ -338,6 +363,7 @@ class FleetMirrorRuntime:
             yield {"type": "error", **error_envelope(reason, "fleet-mirror feed admission closed")}
             return
 
+        delivered_seq: int | None = None if raw_after is None else int(raw_after)
         last_sent_seq = -1 if raw_after is None else int(raw_after)
         try:
             while True:
@@ -352,13 +378,14 @@ class FleetMirrorRuntime:
                         "type": "going-away",
                         "contract_version": CONTRACT_VERSION,
                         "reason": closed,
-                        "mirror_seq": self.store.current_seq(),
+                        "mirror_seq": delivered_seq,
                     }
                     return
                 current_seq = self.store.current_seq()
                 if current_seq > last_sent_seq or (raw_after is None and last_sent_seq < 0):
                     data = self.store.read_fleet(project=project, origin_env_id=origin)
                     last_sent_seq = int(data["mirror_seq"])
+                    delivered_seq = last_sent_seq
                     yield {
                         "type": "snapshot",
                         "contract_version": CONTRACT_VERSION,
@@ -379,7 +406,7 @@ class FleetMirrorRuntime:
                     yield {
                         "type": "heartbeat",
                         "contract_version": CONTRACT_VERSION,
-                        "mirror_seq": self.store.current_seq(),
+                        "mirror_seq": delivered_seq,
                     }
         finally:
             with self._condition:

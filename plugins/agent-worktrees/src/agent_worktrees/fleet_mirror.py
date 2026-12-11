@@ -356,6 +356,25 @@ class FleetMirrorStore:
                     "row_count": int(row[6]),
                 }
 
+    def _reject_stale_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        origin_env_id: str,
+        project: str,
+        generation: str,
+        revision: int,
+    ) -> None:
+        existing = conn.execute(
+            "SELECT origin_generation, origin_revision FROM fleet_mirror_peer "
+            "WHERE origin_env_id = ? AND project = ?",
+            (origin_env_id, project),
+        ).fetchone()
+        if existing is not None and str(existing[0]) == generation and int(existing[1]) > revision:
+            raise FleetMirrorError(
+                f"stale snapshot rejected (stored={generation}@{existing[1]}, incoming={generation}@{revision})",
+                code="stale-snapshot",
+            )
+
     def apply_snapshot(
         self,
         origin_env_id: str,
@@ -394,6 +413,7 @@ class FleetMirrorStore:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     self._assert_writer_authority(conn)
+                    self._reject_stale_snapshot(conn, origin_env_id, project, generation, revision)
                     self._enforce_peer_capacity(conn, origin_env_id, project)
                     conn.execute(
                         "DELETE FROM fleet_mirror_row WHERE origin_env_id = ? AND project = ?",
@@ -438,162 +458,40 @@ class FleetMirrorStore:
         revision: int,
         observed_at: float,
         expected_count: int,
+        ttl_seconds: float | None = None,
     ) -> None:
         """Start a bounded multi-chunk snapshot staging transaction for large rosters."""
-        stage_id = validate_stage_id(stage_id)
-        origin_env_id = validate_origin_env_id(origin_env_id)
-        project = validate_project(project)
-        generation = _validate_generation(generation)
-        revision = _validate_revision(revision)
-        observed_at = _validate_timestamp(observed_at, name="observed_at")
-        expected_count = _validate_count(expected_count, name="expected_count")
-        now_ts = float(self._now())
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    self._assert_writer_authority(conn)
-                    self._enforce_peer_capacity(conn, origin_env_id, project)
-                    existing = conn.execute(
-                        "SELECT 1 FROM fleet_mirror_stage WHERE stage_id = ?", (stage_id,)
-                    ).fetchone()
-                    if existing is None:
-                        cnt = conn.execute("SELECT COUNT(*) FROM fleet_mirror_stage").fetchone()
-                        if cnt is not None and int(cnt[0]) >= MAX_STAGES:
-                            raise FleetMirrorError("snapshot staging limit reached", code="capacity-exceeded")
-                    conn.execute("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", (stage_id,))
-                    conn.execute(
-                        "INSERT INTO fleet_mirror_stage "
-                        "(stage_id, origin_env_id, project, origin_generation, origin_revision, "
-                        "observed_at, expected_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
-                        "ON CONFLICT(stage_id) DO UPDATE SET "
-                        "origin_env_id = excluded.origin_env_id, project = excluded.project, "
-                        "origin_generation = excluded.origin_generation, "
-                        "origin_revision = excluded.origin_revision, "
-                        "observed_at = excluded.observed_at, "
-                        "expected_count = excluded.expected_count, "
-                        "created_at = excluded.created_at",
-                        (stage_id, origin_env_id, project, generation, revision, observed_at, expected_count, now_ts),
-                    )
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
+        from . import fleet_mirror_staging as staging
+
+        staging.stage_snapshot_begin(
+            self,
+            stage_id,
+            origin_env_id,
+            project,
+            generation=generation,
+            revision=revision,
+            observed_at=observed_at,
+            expected_count=expected_count,
+            ttl_seconds=staging.STAGE_TTL_SECONDS if ttl_seconds is None else ttl_seconds,
+        )
 
     def stage_snapshot_chunk(self, stage_id: str, rows: Iterable[dict[str, Any]]) -> int:
         """Append one bounded batch of rows to an active snapshot stage."""
-        stage_id = validate_stage_id(stage_id)
-        encoded_rows: dict[str, str] = {}
-        for item in rows:
-            wid, payload = _encode_checked_row(item)
-            if wid in encoded_rows:
-                raise FleetMirrorError(f"duplicate worktree id in snapshot chunk: {wid}")
-            encoded_rows[wid] = payload
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    self._assert_writer_authority(conn)
-                    stage = conn.execute(
-                        "SELECT expected_count FROM fleet_mirror_stage WHERE stage_id = ?",
-                        (stage_id,),
-                    ).fetchone()
-                    if stage is None:
-                        raise FleetMirrorError("unknown snapshot stage_id")
-                    expected = int(stage[0])
-                    if encoded_rows:
-                        existing_ids = {
-                            str(r[0])
-                            for r in conn.execute(
-                                "SELECT worktree_id FROM fleet_mirror_stage_row WHERE stage_id = ?",
-                                (stage_id,),
-                            ).fetchall()
-                        }
-                        overlap = existing_ids.intersection(encoded_rows)
-                        if overlap:
-                            raise FleetMirrorError(
-                                f"duplicate worktree id across snapshot chunks: {sorted(overlap)[0]}"
-                            )
-                        if len(existing_ids) + len(encoded_rows) > min(expected, MAX_ROWS_PER_PEER):
-                            raise FleetMirrorError("staged row count exceeds declared expected_count")
-                        conn.executemany(
-                            "INSERT INTO fleet_mirror_stage_row (stage_id, worktree_id, payload) "
-                            "VALUES (?, ?, ?)",
-                            [(stage_id, wid, payload) for wid, payload in encoded_rows.items()],
-                        )
-                    count_row = conn.execute(
-                        "SELECT COUNT(*) FROM fleet_mirror_stage_row WHERE stage_id = ?",
-                        (stage_id,),
-                    ).fetchone()
-                    staged_count = int(count_row[0]) if count_row is not None else 0
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
-        return staged_count
+        from . import fleet_mirror_staging as staging
+
+        return staging.stage_snapshot_chunk(self, stage_id, rows)
+
+    def stage_snapshot_abort(self, stage_id: str) -> bool:
+        """Explicitly abort and reclaim one staged snapshot."""
+        from . import fleet_mirror_staging as staging
+
+        return staging.stage_snapshot_abort(self, stage_id)
 
     def stage_snapshot_commit(self, stage_id: str) -> int:
         """Atomically promote a complete staged snapshot into the live mirror tables."""
-        stage_id = validate_stage_id(stage_id)
-        seen_at = float(self._now())
-        with self._lock:
-            with closing(self._connect()) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    self._assert_writer_authority(conn)
-                    stage = conn.execute(
-                        "SELECT origin_env_id, project, origin_generation, origin_revision, "
-                        "observed_at, expected_count FROM fleet_mirror_stage WHERE stage_id = ?",
-                        (stage_id,),
-                    ).fetchone()
-                    if stage is None:
-                        raise FleetMirrorError("unknown snapshot stage_id")
-                    origin_env_id, project, generation, revision, observed_at, expected_count = (
-                        str(stage[0]), str(stage[1]), str(stage[2]), int(stage[3]), float(stage[4]), int(stage[5]),
-                    )
-                    staged = conn.execute(
-                        "SELECT worktree_id, payload FROM fleet_mirror_stage_row WHERE stage_id = ?",
-                        (stage_id,),
-                    ).fetchall()
-                    if len(staged) != expected_count:
-                        raise FleetMirrorError(
-                            f"incomplete staged snapshot: expected {expected_count} rows, staged {len(staged)}"
-                        )
-                    self._enforce_peer_capacity(conn, origin_env_id, project)
-                    conn.execute(
-                        "DELETE FROM fleet_mirror_row WHERE origin_env_id = ? AND project = ?",
-                        (origin_env_id, project),
-                    )
-                    if staged:
-                        conn.executemany(
-                            "INSERT INTO fleet_mirror_row "
-                            "(origin_env_id, project, worktree_id, payload) VALUES (?, ?, ?, ?)",
-                            [(origin_env_id, project, str(wid), str(payload)) for wid, payload in staged],
-                        )
-                    conn.execute(
-                        "INSERT INTO fleet_mirror_peer "
-                        "(origin_env_id, project, origin_generation, origin_revision, conn_state, "
-                        "observed_at, last_seen_at, last_error, row_count) "
-                        "VALUES (?, ?, ?, ?, 'live', ?, ?, NULL, ?) "
-                        "ON CONFLICT(origin_env_id, project) DO UPDATE SET "
-                        "origin_generation = excluded.origin_generation, "
-                        "origin_revision = excluded.origin_revision, "
-                        "conn_state = 'live', "
-                        "observed_at = excluded.observed_at, "
-                        "last_seen_at = excluded.last_seen_at, "
-                        "last_error = NULL, "
-                        "row_count = excluded.row_count",
-                        (origin_env_id, project, generation, revision, observed_at, seen_at, len(staged)),
-                    )
-                    conn.execute("DELETE FROM fleet_mirror_stage_row WHERE stage_id = ?", (stage_id,))
-                    conn.execute("DELETE FROM fleet_mirror_stage WHERE stage_id = ?", (stage_id,))
-                    seq = self._bump_seq(conn)
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
-        self._notify(seq)
-        return seq
+        from . import fleet_mirror_staging as staging
+
+        return staging.stage_snapshot_commit(self, stage_id, reject_stale=self._reject_stale_snapshot)
 
     def apply_delta(
         self,
