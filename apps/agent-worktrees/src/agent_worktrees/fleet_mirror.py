@@ -412,6 +412,8 @@ class FleetMirrorStore:
         observed_at: float,
         rows: Iterable[dict[str, Any]],
         expected_count: int | None = None,
+        conn_state: str = "live",
+        error: str | None = None,
     ) -> int:
         """Atomically replace one peer environment's mirrored project roster."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -419,6 +421,8 @@ class FleetMirrorStore:
         generation = _validate_generation(generation)
         revision = _validate_revision(revision)
         observed_at = _validate_timestamp(observed_at, name="observed_at")
+        clean_conn_state = _validate_conn_state(conn_state)
+        clean_error = _validate_error(error)
         checked_expected = (
             None if expected_count is None else _validate_count(expected_count, name="expected_count")
         )
@@ -457,16 +461,19 @@ class FleetMirrorStore:
                         "INSERT INTO fleet_mirror_peer "
                         "(origin_env_id, project, origin_generation, origin_revision, conn_state, "
                         "observed_at, last_seen_at, last_error, row_count) "
-                        "VALUES (?, ?, ?, ?, 'live', ?, ?, NULL, ?) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT(origin_env_id, project) DO UPDATE SET "
                         "origin_generation = excluded.origin_generation, "
                         "origin_revision = excluded.origin_revision, "
-                        "conn_state = 'live', "
+                        "conn_state = excluded.conn_state, "
                         "observed_at = excluded.observed_at, "
                         "last_seen_at = excluded.last_seen_at, "
-                        "last_error = NULL, "
+                        "last_error = excluded.last_error, "
                         "row_count = excluded.row_count",
-                        (origin_env_id, project, generation, revision, observed_at, seen_at, len(encoded_rows)),
+                        (
+                            origin_env_id, project, generation, revision, clean_conn_state,
+                            observed_at, seen_at, clean_error, len(encoded_rows),
+                        ),
                     )
                     seq = self._bump_seq(conn)
                     conn.execute("COMMIT")
@@ -534,6 +541,8 @@ class FleetMirrorStore:
         deletes: Iterable[str] = (),
         expected_count: int | None = None,
         expected_ids: set[str] | None = None,
+        conn_state: str = "live",
+        error: str | None = None,
     ) -> int:
         """Apply a cursor-checked incremental delta to one peer's mirrored roster."""
         origin_env_id = validate_origin_env_id(origin_env_id)
@@ -544,6 +553,8 @@ class FleetMirrorStore:
         if revision < base_revision:
             raise FleetMirrorError("delta revision must be >= base_revision")
         observed_at = _validate_timestamp(observed_at, name="observed_at")
+        clean_conn_state = _validate_conn_state(conn_state)
+        clean_error = _validate_error(error)
         checked_expected = (
             None if expected_count is None else _validate_count(expected_count, name="expected_count")
         )
@@ -614,10 +625,13 @@ class FleetMirrorStore:
                     if expected_ids is not None and final_ids != expected_ids:
                         raise FleetMirrorError("delta resulting row identities do not match declared order")
                     conn.execute(
-                        "UPDATE fleet_mirror_peer SET origin_revision = ?, conn_state = 'live', "
-                        "observed_at = ?, last_seen_at = ?, last_error = NULL, row_count = ? "
+                        "UPDATE fleet_mirror_peer SET origin_revision = ?, conn_state = ?, "
+                        "observed_at = ?, last_seen_at = ?, last_error = ?, row_count = ? "
                         "WHERE origin_env_id = ? AND project = ?",
-                        (revision, observed_at, seen_at, row_count, origin_env_id, project),
+                        (
+                            revision, clean_conn_state, observed_at, seen_at,
+                            clean_error, row_count, origin_env_id, project,
+                        ),
                     )
                     seq = self._bump_seq(conn)
                     conn.execute("COMMIT")
@@ -705,6 +719,15 @@ class FleetMirrorStore:
             raise FleetMirrorError(
                 f"order frames declare {len(order_ids)} ids, expected selected_count={selected_count}"
             )
+        tx_conn_state = "live"
+        tx_error: str | None = None
+        raw_avail = head_frame.get("availability")
+        if isinstance(raw_avail, Mapping):
+            avail_status = raw_avail.get("status")
+            if isinstance(avail_status, str) and avail_status in {"stale", "degraded", "unavailable"}:
+                tx_conn_state = "stale"
+                raw_reason = raw_avail.get("reason")
+                tx_error = raw_reason if isinstance(raw_reason, str) and raw_reason else f"peer availability {avail_status}"
         if kind == "begin":
             if deletes:
                 raise FleetMirrorError("snapshot ('begin') transaction cannot contain delete frames")
@@ -716,6 +739,8 @@ class FleetMirrorStore:
                 observed_at=observed_at,
                 rows=upserts,
                 expected_count=selected_count,
+                conn_state=tx_conn_state,
+                error=tx_error,
             )
         base_cursor = head_frame.get("base_cursor")
         if type(base_cursor) is not int:
@@ -731,6 +756,8 @@ class FleetMirrorStore:
             deletes=deletes,
             expected_count=selected_count,
             expected_ids=seen_order_ids if saw_order else None,
+            conn_state=tx_conn_state,
+            error=tx_error,
         )
 
     def set_connection_state(
@@ -741,12 +768,13 @@ class FleetMirrorStore:
         *,
         error: str | None = None,
     ) -> int:
-        """Update peer liveness state without discarding retained last-good rows."""
+        """Update peer liveness state without discarding retained last-good rows (no-op if unchanged)."""
         origin_env_id = validate_origin_env_id(origin_env_id)
         project = validate_project(project)
         conn_state = _validate_conn_state(conn_state)
         clean_error = _validate_error(error)
         now_ts = float(self._now())
+        changed = False
         with self._lock:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -754,7 +782,8 @@ class FleetMirrorStore:
                     self._assert_writer_authority(conn)
                     self._enforce_peer_capacity(conn, origin_env_id, project)
                     existing = conn.execute(
-                        "SELECT 1 FROM fleet_mirror_peer WHERE origin_env_id = ? AND project = ?",
+                        "SELECT conn_state, last_error FROM fleet_mirror_peer "
+                        "WHERE origin_env_id = ? AND project = ?",
                         (origin_env_id, project),
                     ).fetchone()
                     if existing is None:
@@ -765,6 +794,13 @@ class FleetMirrorStore:
                             "VALUES (?, ?, '', 0, ?, 0.0, ?, ?, 0)",
                             (origin_env_id, project, conn_state, now_ts, clean_error),
                         )
+                        seq = self._bump_seq(conn)
+                        changed = True
+                    elif str(existing[0]) == conn_state and existing[1] == clean_error:
+                        meta = conn.execute(
+                            "SELECT mirror_seq FROM fleet_mirror_meta WHERE singleton = 1"
+                        ).fetchone()
+                        seq = int(meta[0]) if meta is not None else 0
                     else:
                         conn.execute(
                             "UPDATE fleet_mirror_peer SET conn_state = ?, last_error = ?, "
@@ -772,12 +808,14 @@ class FleetMirrorStore:
                             "WHERE origin_env_id = ? AND project = ?",
                             (conn_state, clean_error, conn_state, now_ts, origin_env_id, project),
                         )
-                    seq = self._bump_seq(conn)
+                        seq = self._bump_seq(conn)
+                        changed = True
                     conn.execute("COMMIT")
                 except BaseException:
                     conn.execute("ROLLBACK")
                     raise
-        self._notify(seq)
+        if changed:
+            self._notify(seq)
         return seq
 
     def remove_peer(self, origin_env_id: str, project: str) -> int:

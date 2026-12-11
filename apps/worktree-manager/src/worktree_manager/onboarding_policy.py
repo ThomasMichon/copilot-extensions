@@ -60,7 +60,7 @@ def observe(app: str, root: Path, project: str, anchor: Path, companion: Path | 
         repository = document["values"] if document else {}
         validate = vault_config._validate_config_data
         validate(repository, "repository vault configuration")
-        validate(data, "machine vault configuration")
+        validate(data, "machine vault configuration", allow_native_only=True)
         result = vault.explicit_preferences(anchor, context, str(local), repository, data, {}, anchor, machine_path.parent)
         return "configured" if result["values"]["enabled"] else "configuration-empty"
     raise ValueError("Unsupported activation reader")

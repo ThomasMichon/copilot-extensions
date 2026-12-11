@@ -23,6 +23,7 @@ from typing import Any
 from .service_cache import get_cache
 from .cache import PersistentCache
 from .cache_warm import CacheWarmQueue, CacheWarmRuntime as CacheWarmRuntime
+from .unlock_broker import provide_unlock_with_broker
 from . import cache_warm_selection
 from .credential_fields import canonical_field
 from . import __version__ as _PROCESS_VERSION
@@ -427,7 +428,7 @@ class VaultService:
             # of the providers, so a single dismissed/failed prompt suppressed the
             # broker provider for the whole cooldown window, and a freshly-deposited
             # master password went unused until it lapsed.)
-            provided = get_registry().provide_unlock(
+            provided = provide_unlock_with_broker(
                 UnlockContext(kpdb=kpdb, vault_name=vault_name, reason=reason),
                 lambda candidate: self.cli.verify_password(kpdb, candidate),
             )

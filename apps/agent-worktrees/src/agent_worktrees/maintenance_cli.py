@@ -509,7 +509,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception:
         runtime_lag = []
 
-    from . import config_dropins, daemon_health
+    from . import config_dropins, daemon_health, retired_projection_doctor
     from .picker_support import pivots as pivot_registry
 
     scan_pivots: Callable[..., Any] = pivot_registry.scan_pivot_registry
@@ -598,6 +598,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         },
         "config_d": config_d_report.to_dict(),
         "daemon_health": daemon_health.doctor_report(apply=apply_daemon_health),
+        "retired_instruction_projections": retired_projection_doctor.doctor_report(
+            project_names, active_project=proj_name, apply=apply,
+        ),
         "python_cache": python_cache_diagnostics.report(),
     }
 
@@ -828,6 +831,9 @@ def _render_doctor_report(
                 "run `doctor --fix --prune-pivots` to remove them"
             )
     doctor_render.render_dropin_registry_report("Project config.d", report.get("config_d") or {})
+    doctor_render.render_retired_projection_report(
+        report.get("retired_instruction_projections"), applied=applied,
+    )
 
 
 def cmd_reconcile_binstubs(args: argparse.Namespace) -> int:

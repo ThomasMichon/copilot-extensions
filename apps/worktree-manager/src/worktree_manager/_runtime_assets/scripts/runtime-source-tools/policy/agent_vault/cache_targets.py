@@ -89,7 +89,9 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
     for label, data in (
         ("global", machine), ("repository", repository), ("extension", extension),
     ):
-        config._validate_config_data(data, f"{label} vault configuration")
+        config._validate_config_data(
+            data, f"{label} vault configuration", allow_native_only=(label == "global"),
+        )
     directory = path.parent if path is not None else root
     composed: Any = None
 

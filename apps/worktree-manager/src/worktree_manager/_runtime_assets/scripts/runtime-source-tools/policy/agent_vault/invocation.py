@@ -115,6 +115,7 @@ def invocation_contract() -> InvocationContract:
             "service-cache-maintenance-v1",
             "native-password-lifetime-policy-v1",
             "native-password-lifetime-ensure-default-v1",
+            "native-unlock-broker-v1",
         ],
     }
     contract["capabilities"].append("native-default-owner-v1")

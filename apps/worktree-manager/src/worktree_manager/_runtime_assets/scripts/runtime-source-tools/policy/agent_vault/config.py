@@ -401,7 +401,9 @@ def _vault_registry(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {str(name): cfg for name, cfg in raw.items() if isinstance(cfg, dict)}
 
 
-def _validate_config_data(data: dict[str, Any], label: str) -> None:
+def _validate_config_data(
+    data: dict[str, Any], label: str, *, allow_native_only: bool = False,
+) -> None:
     cache_maintenance_owner(data, label)
     if any(
         key in data and not (isinstance(data[key], list) and not data[key])
@@ -410,6 +412,17 @@ def _validate_config_data(data: dict[str, Any], label: str) -> None:
         from .cache_targets import validate_configuration
 
         validate_configuration(data, label)
+    if "unlock_broker" in data and data["unlock_broker"] is not None:
+        if not allow_native_only:
+            raise RuntimeError(
+                f"{label}: unlock_broker is only allowed in native global vault configuration",
+            )
+        from .unlock_broker import UnlockBrokerConfigError, validate_unlock_broker_config
+
+        try:
+            validate_unlock_broker_config(data["unlock_broker"], label=label)
+        except UnlockBrokerConfigError as exc:
+            raise RuntimeError(str(exc)) from exc
     if "windows_scheduled_task" in data and data["windows_scheduled_task"] not in (
         "preserve", "enabled", "absent",
     ):
@@ -572,7 +585,7 @@ def resolve_context(
         )
     global_data = load_global_config(strict=True) if strict else load_global_config()
     if strict:
-        _validate_config_data(global_data, "global vault configuration")
+        _validate_config_data(global_data, "global vault configuration", allow_native_only=True)
     registry = _vault_registry(global_data)
     legacy = _legacy_flat_config(global_data)
     repo_path, repo_data = (
