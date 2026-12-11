@@ -16,6 +16,7 @@ from typing import cast
 from urllib.parse import unquote, urlsplit
 
 from . import harness_state, registered_suite, runtime_source_repository, source_config
+from .config_write_lock import config_write_lock, retained_sidecar_lock
 from .footprint_migration_copy import write_private
 from .git_routing import checkout_environment
 
@@ -217,9 +218,9 @@ def _registry_publication_lock(root: Path, registry: Path, *, timeout: float = 1
     with ExitStack() as stack:
         aw_root = root / "apps" / "agent-worktrees"
         if aw_root.is_dir() and not aw_root.is_symlink():
-            stack.enter_context(
-                _sidecar_lock(aw_root / "pr-rewrite-authority.lock", timeout=timeout)
-            )
+            authority_lock = aw_root / "pr-rewrite-authority.lock"
+            runtime_source_repository._ordinary(authority_lock)
+            stack.enter_context(retained_sidecar_lock(authority_lock, timeout=timeout))
         stack.enter_context(_sidecar_lock(registry / "repos.lock", timeout=timeout))
         yield
 
@@ -251,12 +252,18 @@ def _check_migrated_target(
     existing_repos: dict[str, object],
 ) -> tuple[str, Path]:
     inputs = harness_state.ProfileInputRoots(registry, {})
+    docs: dict[Path, dict[str, object]] = {
+        registry / "projects.yaml": {"projects": existing_projects},
+        registry / "repos.yaml": {"repos": existing_repos},
+    }
     if existing_projects:
         target_name = name
         if target_name not in existing_projects and remote is None:
             matches: list[tuple[str, Path]] = []
             for candidate in sorted(existing_projects):
-                sel = harness_state.project_anchor_selection(str(candidate), input_roots=inputs)
+                sel = harness_state.project_anchor_selection(
+                    str(candidate), input_roots=inputs, reader=docs.__getitem__,
+                )
                 anchor = _expand_anchor(sel.anchor)
                 if anchor is not None and anchor.samefile(checkout):
                     matches.append((str(candidate), anchor))
@@ -264,7 +271,9 @@ def _check_migrated_target(
                 return matches[0]
         if target_name not in existing_projects:
             raise ValueError("Existing registry requires an explicit registration update")
-        selected = harness_state.project_anchor_selection(target_name, input_roots=inputs)
+        selected = harness_state.project_anchor_selection(
+            target_name, input_roots=inputs, reader=docs.__getitem__,
+        )
         registered = _expand_anchor(selected.anchor)
         if registered is None:
             raise ValueError(f"Registered harness {target_name} has no available anchor")
@@ -316,12 +325,21 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
 
     if existing and has_receipt:
         default, anchors = registered_suite.registrations(root)
-        if name != default or name not in anchors:
+        if default not in anchors:
             raise ValueError("Existing registry requires an explicit registration update")
-        registered = anchors[name]
-        if remote is None and not registered.samefile(checkout):
-            raise ValueError("Existing harness name refers to another checkout")
-        checkout = registered
+        if remote is None:
+            registered = anchors[default]
+            if name == default:
+                if not registered.samefile(checkout):
+                    raise ValueError("Existing harness name refers to another checkout")
+            elif not registered.samefile(checkout):
+                raise ValueError("Existing registry requires an explicit registration update")
+            name = default
+            checkout = registered
+        else:
+            if name != default:
+                raise ValueError("Existing registry requires an explicit registration update")
+            checkout = anchors[default]
     elif existing:
         runtime_source_repository._ordinary(registry)
         if not registry.is_dir():
@@ -354,10 +372,14 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
         # Serialize migrated-registry publication under Worktrees' lock order
         # (checkout acquisition stays outside the locks), re-reading inputs and
         # writing owner-only files with footprint.json last so retries resume cleanly.
-        with _registry_publication_lock(root, registry):
+        with _registry_publication_lock(root, registry), config_write_lock(registry / "repos.yaml"):
             if (registry / "footprint.json").exists() or (registry / "footprint.json").is_symlink():
                 default, anchors = registered_suite.registrations(root)
-                if name != default or name not in anchors:
+                if default not in anchors:
+                    raise ValueError("Existing registry requires an explicit registration update")
+                if remote is None and anchors[default].samefile(refreshed_checkout):
+                    return anchors[default]
+                if name != default:
                     raise ValueError("Existing registry requires an explicit registration update")
                 if not anchors[name].samefile(refreshed_checkout):
                     raise ValueError("Registered harness anchor changed during refresh; retry bootstrap")
@@ -402,14 +424,9 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
 
 def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> Path:
     default, anchors = registered_suite.registrations(root)
-    repos_path = root / "registry" / "repos.yaml"
-    rows = (
-        harness_state.repos_registry(
-            strict=True, input_roots=harness_state.ProfileInputRoots(root / "registry", {}),
-        )["repos"]
-        if repos_path.is_file()
-        else {}
-    )
+    rows = harness_state.repos_registry(
+        strict=True, input_roots=harness_state.ProfileInputRoots(root / "registry", {}),
+    ).get("repos", {})
     for name, anchor in anchors.items():
         if name == default and repository:
             # first_registration refreshed a remote request; a local request

@@ -160,10 +160,21 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         config.RuntimeSource("dev", allow_dev=True), tmp_path / "checkout",
         "a" * 40, "b" * 40, "c" * 40, "d" * 40,
     )
-    output = tmp_path / "deep-out" / ("dir_" + "x" * 60) / ("dir_" + "y" * 60) / "applications" / "prepared"
+    output = (
+        tmp_path
+        / "deep-out"
+        / ("dir_" + "x" * 60)
+        / ("dir_" + "y" * 60)
+        / ("dir_" + "z" * 60)
+        / ("dir_" + "w" * 60)
+        / "applications"
+        / "prepared"
+    )
+    assert len(str(output.parent)) > 260
     deadline = time.monotonic() + 30
     captured_command: list[str] = []
     captured_cwd: list[Path] = []
+    pre_child_state: list[tuple[bool, bool]] = []
 
     def fake_native(path: Path) -> str:
         text = str(path)
@@ -172,6 +183,9 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         return text
 
     def run(command: list[str], **options: Any) -> SimpleNamespace:
+        parent_target = Path(fake_native(output.parent))
+        output_target = Path(fake_native(output))
+        pre_child_state.append((parent_target.is_dir(), output_target.exists()))
         captured_command[:] = command
         captured_cwd.append(options["cwd"])
         return SimpleNamespace(stdout=json.dumps({
@@ -188,6 +202,7 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         tool, resolved, ("agent-worktrees",), output, deadline=deadline,
     )
     assert "agent-worktrees" in result
+    assert pre_child_state == [(True, False)]
     assert len(captured_cwd) == 1
     cwd = captured_cwd[0]
     assert isinstance(cwd, Path)

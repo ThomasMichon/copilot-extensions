@@ -973,6 +973,80 @@ def test_e20_receipt_edge_cases_repo_name_ambiguity_bare_anchor_edits_and_empty_
     assert res is not None and res.get("preserved") is True
     assert json.loads((retry_reg / "footprint.json").read_text(encoding="utf-8"))["srcroot"] == str(tmp_path / "custom-src")
 
+    # 8. Retrying local --repo whose basename differs from its custom registry key succeeds after receipt creation.
+    alias_suite = tmp_path / "alias-suite"
+    alias_reg = alias_suite / "registry"
+    write(alias_reg / "projects.yaml", "projects:\n  custom-key: {}\n")
+    write(alias_reg / "repos.yaml", f"repos:\n  custom-key:\n    {platform_key}: {json.dumps(str(anchor_b))}\n")
+    first_alias = bootstrap_harness.first_registration(alias_suite, tmp_path / "src", str(anchor_b))
+    assert first_alias.samefile(anchor_b)
+    assert json.loads((alias_reg / "footprint.json").read_text(encoding="utf-8"))["default_project"] == "custom-key"
+    second_alias = bootstrap_harness.first_registration(alias_suite, tmp_path / "src", str(anchor_b))
+    assert second_alias.samefile(anchor_b)
+
+    # 9. Repeated failed receipt cleanup carries originMigrationId + digest across apply/rollback instead of preserving.
+    carry_home = tmp_path / "carry-home"
+    carry_suite = states.suite_root(carry_home)
+    carry_reg = carry_suite / "registry"
+    write(carry_reg / "projects.yaml", "projects:\n  alpha: {}\n")
+    write(carry_reg / "repos.yaml", f"repos:\n  alpha:\n    {platform_key}: {json.dumps(str(anchor_a))}\n")
+    mid1 = "20261210T210001Z-apply001"
+    j1: dict[str, object] = {"migrationId": mid1, "direction": "legacy-to-new", "state": "applied"}
+    rec1 = receipts.ensure_suite_footprint_receipt(
+        carry_home, carry_suite, states.migration_dir(carry_home, mid1), j1, persist=lambda: None,
+    )
+    assert rec1 is not None and rec1["state"] == "written"
+    rb1: dict[str, object] = {
+        "migrationId": "20261210T210002Z-rollb001", "direction": "new-to-legacy",
+        "state": "rolled-back", "revertsMigrationId": mid1,
+        "suiteFootprintReceiptError": "PermissionError: locked during rb1",
+    }
+    mid2 = "20261210T210003Z-apply002"
+    j2: dict[str, object] = {"migrationId": mid2, "direction": "legacy-to-new", "state": "applied"}
+    real_restore = receipts.restore_suite_footprint_receipt
+
+    def fail_once(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError("still locked during apply #2")
+
+    monkeypatch.setattr(receipts, "restore_suite_footprint_receipt", fail_once)
+    rec2 = receipts.ensure_suite_footprint_receipt(
+        carry_home, carry_suite, states.migration_dir(carry_home, mid2), j2, persist=lambda: None,
+        prior_journals=[j1, rb1], folder_for=lambda mid: states.migration_dir(carry_home, mid),
+    )
+    monkeypatch.setattr(receipts, "restore_suite_footprint_receipt", real_restore)
+    assert rec2 is not None and rec2["state"] == "carried" and rec2.get("preserved") is not True
+    assert rec2["originMigrationId"] == mid1 and rec2["sha256After"] == rec1["sha256After"]
+    assert j2.get("priorReceiptCleanupErrors")
+    rb2: dict[str, object] = {"migrationId": "20261210T210004Z-rollb002", "direction": "new-to-legacy"}
+    states.restore_receipt_for(carry_home, j2, rb2)
+    assert "suiteFootprintReceiptError" not in rb2
+    assert not (carry_reg / "footprint.json").exists()
+
+    # 10. register_companion holds Worktrees' repos.lock and sentinel-aware pr-rewrite-authority.lock.
+    lock_suite = tmp_path / "lock-suite"
+    (lock_suite / "apps" / "agent-worktrees").mkdir(parents=True)
+    (lock_suite / "registry").mkdir(parents=True)
+    lock_companion = tmp_path / "src" / "lock-dotfiles"
+    lock_companion.mkdir(parents=True)
+    with bootstrap_harness._sidecar_lock(lock_suite / "registry" / "repos.lock", timeout=0.2):
+        orig_pub = bootstrap_harness._registry_publication_lock
+        monkeypatch.setattr(
+            bootstrap_harness, "_registry_publication_lock",
+            lambda r, reg, *, timeout=10.0: orig_pub(r, reg, timeout=0.05),
+        )
+        with pytest.raises(TimeoutError):
+            harness_onboarding.register_companion(
+                lock_suite, "lock-dotfiles", "https://github.com/example/lock-dotfiles", lock_companion,
+            )
+        monkeypatch.setattr(bootstrap_harness, "_registry_publication_lock", orig_pub)
+    harness_onboarding.register_companion(
+        lock_suite, "lock-dotfiles", "https://github.com/example/lock-dotfiles", lock_companion,
+    )
+    auth_lock = lock_suite / "apps" / "agent-worktrees" / "pr-rewrite-authority.lock"
+    assert auth_lock.exists()
+    if os.name == "nt":
+        assert auth_lock.stat().st_size >= 1
+
 
 
 

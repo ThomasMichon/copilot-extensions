@@ -40,8 +40,9 @@ def _asset(directory: Path, name: str) -> ModuleType:
 def register_companion(root: Path, name: str, remote: str, checkout: Path) -> None:
     path = root / "registry" / "repos.yaml"
     runtime_source_repository._ordinary(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     platform_key = harness_state._platform_key()
-    with config_write_lock(path):
+    with boot._registry_publication_lock(root, path.parent), config_write_lock(path):
         if path.exists():
             state = harness_state.repos_registry(
                 strict=True, input_roots=harness_state.ProfileInputRoots(path.parent, {}),

@@ -682,6 +682,7 @@ def restore_receipt_for(
     if isinstance(mid, str) and mid:
         safe_restore_suite_footprint_receipt(
             home, suite_root(home), migration_dir(home, mid), source_journal, target_journal,
+            folder_for=lambda oid: migration_dir(home, oid),
         )
 
 
