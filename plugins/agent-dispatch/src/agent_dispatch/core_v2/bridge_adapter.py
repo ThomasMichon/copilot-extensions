@@ -71,6 +71,7 @@ class _CachedConnection:
     endpoint_mtime_ns: int | None
     expires_at: float
     creation_supported: bool = False
+    directory_creation_supported: bool = False
 
 
 def resolve_bridge_config_dir(
@@ -346,10 +347,12 @@ class HttpKeyedBridgeClient:
         self._clear_settled_absent(path)
         return status, _decode_json_optional(raw)
 
-    def _require_workspace_creation_protocol(self) -> None:
-        """Verify the running Bridge daemon advertises protocol >= 34 before keyed creation."""
+    def _require_workspace_creation_protocol(self, *, require_directory_creation: bool = False) -> None:
+        """Verify the running Bridge daemon advertises protocol >= 34 (and directory creation if needed)."""
         conn = self._connection()
-        if conn.creation_supported:
+        if conn.creation_supported and (
+            not require_directory_creation or conn.directory_creation_supported
+        ):
             return
         _code, health = self._request_json("GET", "/health")
         if not isinstance(health, dict):
@@ -368,6 +371,8 @@ class HttpKeyedBridgeClient:
                 f"agent-bridge protocol {WORKSPACE_CREATION_PROTOCOL_VERSION} is required for "
                 f"keyed workspace creation (daemon advertises {raw_min}-{raw_ver})"
             )
+        caps = health.get("capabilities")
+        dir_ok = isinstance(caps, dict) and caps.get("directory_keyed_creation") == 1
         with self._conn_lock:
             if self._cached_conn is conn:
                 self._cached_conn = _CachedConnection(
@@ -378,7 +383,17 @@ class HttpKeyedBridgeClient:
                     endpoint_mtime_ns=conn.endpoint_mtime_ns,
                     expires_at=conn.expires_at,
                     creation_supported=True,
+                    directory_creation_supported=dir_ok,
                 )
+        if require_directory_creation and not dir_ok:
+            raise BridgeAdapterError(
+                "agent-bridge daemon does not advertise directory_keyed_creation capability; "
+                "refusing directory-only keyed creation"
+            )
+
+    def require_directory_creation_support(self) -> None:
+        """Fail before launch admission if the running Bridge lacks directory_keyed_creation."""
+        self._require_workspace_creation_protocol(require_directory_creation=True)
 
     def ensure_session(
         self,
@@ -397,19 +412,22 @@ class HttpKeyedBridgeClient:
                 f"Cannot bind worktree_id={worktree_id!r} without a target agent "
                 f"(task={task_id}): anonymous agent-bridge sessions ignore worktree_id"
             )
-        self._require_workspace_creation_protocol()
+        effective_dir = target_dir if (target_dir and not worktree_id) else None
+        self._require_workspace_creation_protocol(
+            require_directory_creation=bool(effective_dir),
+        )
         payload: dict[str, Any] = {
             "caller_id": dedup_key,
             "creation_key": dedup_key,
             "force_new": False,
         }
-        if target and not (target == "local" and target_dir and not worktree_id):
+        if target and not (target == "local" and effective_dir):
             qualified_target = (
                 f"{project}@{target}" if project and "@" not in target else target
             )
             payload["agent"] = qualified_target
-        if target_dir:
-            payload["target_dir"] = target_dir
+        if effective_dir:
+            payload["target_dir"] = effective_dir
         if worktree_id:
             payload["worktree_id"] = worktree_id
         if prompt and prompt.strip():

@@ -953,39 +953,45 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
         sid = record.session_id
         if force:
             return await self.end_session(sid, force=True, dedup_key=dedup_key)
-        async with self._turn_lock_for(sid):
-            fresh = self._require_record(sid)
-            actor = await self._ensure_actor_for_record(fresh)
-            if actor.driver is None and (
-                fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
-            ):
-                reattached = await actor.try_reattach(passive=True)
-                if reattached is not None:
-                    self._adopted_hosts.add(sid)
-                elif actor.snapshot().state is not SessionState.STOPPED:
+        with self._exact_end_fence_scope(sid):
+            async with self._turn_lock_for(sid):
+                fresh = self._require_record(sid)
+                actor = await self._ensure_actor_for_record(fresh)
+                if actor.driver is None and (
+                    fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
+                ):
+                    reattached = await actor.try_reattach(passive=True)
+                    if reattached is not None:
+                        self._adopted_hosts.add(sid)
+                    elif actor.snapshot().state is not SessionState.STOPPED:
+                        from agent_bridge.session_manager import SessionBusyError
+
+                        raise SessionBusyError(sid, [])
+                bg_tasks = self._active_background_tasks(actor)
+                if bg_tasks:
+                    from agent_bridge.session_manager import SessionBusyError
+
+                    raise SessionBusyError(sid, bg_tasks)
+                if (
+                    await self._is_adopted_turn_live(sid, actor)
+                    or self._oldest_legacy_managed_created_at(sid) is not None
+                    or self._registry.peek_next_admitted_turn(sid) is not None
+                ):
                     from agent_bridge.session_manager import SessionBusyError
 
                     raise SessionBusyError(sid, [])
-            bg_tasks = self._active_background_tasks(actor)
-            if bg_tasks:
-                from agent_bridge.session_manager import SessionBusyError
-
-                raise SessionBusyError(sid, bg_tasks)
-            adopted_live = await self._is_adopted_turn_live(sid, actor)
-            if adopted_live:
-                from agent_bridge.session_manager import SessionBusyError
-
-                raise SessionBusyError(sid, [])
-            snap = await actor.stop_if_idle(
-                dedup_key=dedup_key,
-                extra_busy_check=lambda: (
-                    self._has_active_turn_task(sid)
-                    or self._registry.count_pending_prompts(sid) > 0
-                    or bool(self._active_background_tasks(actor))
-                    or sid in self._adopted_hosts
-                ),
-            )
-            return self._retire_ended_session(sid, snap)
+                snap = await actor.stop_if_idle(
+                    dedup_key=dedup_key,
+                    extra_busy_check=lambda: (
+                        self._has_active_turn_task(sid)
+                        or self._registry.count_pending_prompts(sid) > 0
+                        or self._oldest_legacy_managed_created_at(sid) is not None
+                        or self._registry.peek_next_admitted_turn(sid) is not None
+                        or bool(self._active_background_tasks(actor))
+                        or sid in self._adopted_hosts
+                    ),
+                )
+                return self._retire_ended_session(sid, snap)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

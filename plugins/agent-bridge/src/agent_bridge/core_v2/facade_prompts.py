@@ -585,6 +585,9 @@ class _FacadePromptsMixin:
                         await facade._check_hosting_policy(fresh, operation="resume")
                         snap = await actor.ensure()
                         facade._sync_record(snap, background_recovery_enabled=True)
+                        await facade._adopt_if_reattached(
+                            sid, actor, acp_session_id=fresh.acp_session_id
+                        )
                         facade._schedule_managed_message_drain(sid)
                     elif disconnected_unverified:
                         facade._schedule_pending_drain(sid)
@@ -677,11 +680,21 @@ class _FacadePromptsMixin:
                 return facade._registry.remove_pending_prompt(
                     record.session_id, queue_id - _V2_QUEUE_ID_OFFSET
                 )
-            if facade._remove_legacy_managed_prompt(record.session_id, queue_id):
-                return True
-            # Upgrade compatibility: a pre-offset raw v2 handle is accepted only when that ID
-            # was never issued as a managed-message receipt for this session.
-            if not facade._has_managed_receipt(record.session_id, queue_id):
+            in_v2 = any(
+                int(item["id"]) == queue_id
+                for item in facade._registry.list_pending_prompts(record.session_id)
+            )
+            in_legacy = any(
+                int(item["id"]) == queue_id
+                for item in facade._list_legacy_managed_queue(record.session_id)
+            )
+            # Refuse ambiguous pre-upgrade raw IDs present in both queues so neither is
+            # deleted by mistake; callers delete v2 prompts via their offset public ID.
+            if in_v2 and in_legacy:
+                return False
+            if in_legacy:
+                return facade._remove_legacy_managed_prompt(record.session_id, queue_id)
+            if in_v2 and not facade._has_managed_receipt(record.session_id, queue_id):
                 return facade._registry.remove_pending_prompt(record.session_id, queue_id)
             return False
         return bool(facade._legacy.remove_pending_prompt(session_id, queue_id))

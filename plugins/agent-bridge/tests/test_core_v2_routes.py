@@ -589,7 +589,7 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
                 await asyncio.sleep(0.02)
             assert any("persisted before restart" in d.prompts for d in drivers2)
 
-            # 4. Disjoint public queue IDs: deleting managed queue_id=1 never deletes v2 prompt!
+            # 4. Disjoint public queue IDs & ambiguous pre-upgrade raw ID refusal + end_session_if_idle busy check!
             await facade2.stop_session(sid, reap_host=True)
             v2_qid, _ = reg2.enqueue_pending_prompt(sid, "v2 prompt one", caller_id="c1")
             managed_rcpt = facade2.accept_managed_message(
@@ -600,11 +600,24 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
             listed = facade2.list_pending_queue(sid)
             ids = [item["id"] for item in listed]
             assert len(ids) == len(set(ids)) == 2
-            assert facade2.remove_pending_prompt(sid, int(managed_rcpt["queue_id"])) is True
-            remaining = facade2.list_pending_queue(sid)
-            assert [item["prompt"] for item in remaining] == ["v2 prompt one"]
+            # Conditional idle teardown must refuse while a managed message is queued!
+            from agent_bridge.session_manager import SessionBusyError
+            with pytest.raises(SessionBusyError):
+                await facade2.end_session_if_idle(sid)
+            # If raw queue ID exists in BOTH queues (e.g. pre-upgrade collision), raw delete refuses ambiguously;
+            # deleting via offset v2 ID works unambiguously and then deleting managed ID works cleanly!
+            m_qid = int(managed_rcpt["queue_id"])
+            if m_qid == v2_qid:
+                assert facade2.remove_pending_prompt(sid, m_qid) is False
             assert facade2.remove_pending_prompt(sid, v2_qid + 1_000_000_000) is True
+            assert facade2.remove_pending_prompt(sid, m_qid) is True
             assert facade2.list_pending_queue(sid) == []
+
+            # 4b. Acquisition accounting forwards through facade to legacy manager for drain()!
+            facade2._active_acquisitions += 1
+            assert legacy._active_acquisitions == 1
+            facade2._active_acquisitions -= 1
+            assert legacy._active_acquisitions == 0
 
             # 5. Heartbeat backstop reports v2 work pending and drains queued managed messages via refresh_host_reapable.
             await facade2.resume_session(sid, drain=False)

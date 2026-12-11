@@ -374,6 +374,22 @@ class SupervisorV2:
                     resolve_fn = getattr(self._workspaces, "resolve_project", None)
                     if callable(resolve_fn):
                         workspace_project = str(resolve_fn(claimed.repo))
+                ensure_params = inspect.signature(self._bridge.ensure_session).parameters
+                ensure_kwargs: dict[str, Any] = {}
+                if "project" in ensure_params:
+                    ensure_kwargs["project"] = workspace_project
+                target_dir_override: str | None = None
+                if worktree_id is None and "target_dir" in ensure_params:
+                    raw_dir = claimed.payload.get("target_dir") if isinstance(claimed.payload, dict) else None
+                    if isinstance(raw_dir, str) and raw_dir.strip():
+                        target_dir_override = raw_dir.strip()
+                        ensure_kwargs["target_dir"] = target_dir_override
+                # Negotiate directory-keyed creation capability BEFORE recording a potentially
+                # accepted launch so unsupported peers do not retain a concurrency slot.
+                if target_dir_override is not None:
+                    check_dir = getattr(self._bridge, "require_directory_creation_support", None)
+                    if callable(check_dir):
+                        check_dir()
                 self._store.record_pending_launch_attempted(
                     claimed.id,
                     self._supervisor_id,
@@ -381,14 +397,6 @@ class SupervisorV2:
                     now=ts,
                 )
                 launch_attempted = True
-                ensure_params = inspect.signature(self._bridge.ensure_session).parameters
-                ensure_kwargs: dict[str, Any] = {}
-                if "project" in ensure_params:
-                    ensure_kwargs["project"] = workspace_project
-                if "target_dir" in ensure_params:
-                    raw_dir = claimed.payload.get("target_dir") if isinstance(claimed.payload, dict) else None
-                    if isinstance(raw_dir, str) and raw_dir.strip():
-                        ensure_kwargs["target_dir"] = raw_dir.strip()
                 ref = self._bridge.ensure_session(
                     dedup_key=dedup_key,
                     target=claimed.target or self._target,

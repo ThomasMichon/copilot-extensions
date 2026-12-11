@@ -22,6 +22,30 @@ log = logging.getLogger("agent-bridge.core-v2.compat")
 class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     """Bridges managed-message, keyed-creation, exact stop/end, and native-send routes to ``core_v2``."""
 
+    @property
+    def _active_acquisitions(self) -> int:
+        facade = cast("CoreV2SessionFacade", self)
+        return int(getattr(facade._legacy, "_active_acquisitions", 0))
+
+    @_active_acquisitions.setter
+    def _active_acquisitions(self, value: int) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        facade._legacy._active_acquisitions = int(value)
+
+    @contextlib.contextmanager
+    def _exact_end_fence_scope(self, session_id: str) -> Any:
+        facade = cast("CoreV2SessionFacade", self)
+        counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
+        counts[session_id] = counts.get(session_id, 0) + 1
+        try:
+            yield
+        finally:
+            rem = counts.get(session_id, 1) - 1
+            if rem <= 0:
+                counts.pop(session_id, None)
+            else:
+                counts[session_id] = rem
+
     def owns_core_v2_session(self, session_id: str) -> bool:
         """Return whether canonical Bridge ``session_id`` is managed by ``core_v2`` (no native aliases)."""
         facade = cast("CoreV2SessionFacade", self)
