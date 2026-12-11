@@ -10,8 +10,9 @@ selected authentic release and preserved operator configuration**, not factory
 reset or a custom layout. The
 [authoritative replacement contract](install-contract.md#authoritative-replacement-and-completion)
 owns success and preservation. The
-[architecture adoption boundary](architecture.md#replacement-lifecycle-target-and-current-adoption)
-and [application migration guide](patterns/fast-application-install-and-cutover.md)
+[architecture adoption boundary](architecture.md#replacement-lifecycle-target-and-current-adoption),
+[application migration guide](patterns/fast-application-install-and-cutover.md),
+and [legacy-to-new machine migration runbook](footprint-migration.md)
 distinguish that target from current implementation; this inventory does not
 claim that all installers already realize it.
 
