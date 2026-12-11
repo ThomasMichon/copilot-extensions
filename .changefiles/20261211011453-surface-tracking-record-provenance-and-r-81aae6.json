@@ -1,0 +1,9 @@
+{
+  "comment": "Surface tracking-record provenance and resolution commands in follow-ups when legacy_follow_up is true with an empty itemized list (#16131)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
