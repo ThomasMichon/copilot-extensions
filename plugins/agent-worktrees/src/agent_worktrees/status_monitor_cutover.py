@@ -771,7 +771,8 @@ def activate_after_update(
             def guarded_activate_successor(endpoint: routing.Endpoint) -> None:
                 nonlocal published_successor
                 if (
-                    guarded_recovery.active_endpoint(routing_dir()) != endpoint
+                    endpoint.pid is None
+                    or guarded_recovery.active_endpoint(routing_dir()) != endpoint
                     or locks.process_start_time(endpoint.pid) != endpoint.process_start_time
                 ):
                     raise guarded_recovery.RecoveryUnavailable("successor-publication-changed")
