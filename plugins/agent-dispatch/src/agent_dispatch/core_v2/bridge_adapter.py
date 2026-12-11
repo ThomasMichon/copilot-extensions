@@ -74,6 +74,7 @@ class _CachedConnection:
     directory_creation_supported: bool = False
     remote_directory_creation_supported: bool = False
     directory_replay_supported: bool = False
+    managed_messages_supported: bool = False
 
 
 def resolve_bridge_config_dir(
@@ -391,6 +392,7 @@ class HttpKeyedBridgeClient:
         replay_ok = dir_ok or remote_dir_ok or (
             isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
         )
+        managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
         with self._conn_lock:
             if self._cached_conn is conn:
                 self._cached_conn = _CachedConnection(
@@ -404,6 +406,7 @@ class HttpKeyedBridgeClient:
                     directory_creation_supported=dir_ok,
                     remote_directory_creation_supported=remote_dir_ok,
                     directory_replay_supported=replay_ok,
+                    managed_messages_supported=managed_msg_ok,
                 )
         if require_directory_creation:
             satisfied = (
@@ -558,6 +561,39 @@ class HttpKeyedBridgeClient:
         resolved_wt = _extract_created_worktree_id(body)
         return BridgeSessionRef(session_id=resolved_sid, worktree_id=resolved_wt)
 
+    def _require_managed_messages_capability(self) -> None:
+        """Verify the Bridge daemon advertises receiver-deduplicated ``durable_managed_messages``."""
+        conn = self._connection()
+        if conn.managed_messages_supported:
+            return
+        _code, health = self._request_json("GET", "/health")
+        if not isinstance(health, dict):
+            raise BridgeAdapterError(
+                "agent-bridge /health returned invalid payload; refusing idempotent prompt delivery"
+            )
+        caps = health.get("capabilities")
+        managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
+        with self._conn_lock:
+            if self._cached_conn is conn:
+                self._cached_conn = _CachedConnection(
+                    base_url=conn.base_url,
+                    token=conn.token,
+                    config_dir=conn.config_dir,
+                    auth_mtime_ns=conn.auth_mtime_ns,
+                    endpoint_mtime_ns=conn.endpoint_mtime_ns,
+                    expires_at=conn.expires_at,
+                    creation_supported=conn.creation_supported,
+                    directory_creation_supported=conn.directory_creation_supported,
+                    remote_directory_creation_supported=conn.remote_directory_creation_supported,
+                    directory_replay_supported=conn.directory_replay_supported,
+                    managed_messages_supported=managed_msg_ok,
+                )
+        if not managed_msg_ok:
+            raise BridgeAdapterError(
+                "agent-bridge daemon does not advertise durable_managed_messages capability; "
+                "refusing non-idempotent prompt delivery"
+            )
+
     def submit_prompt(
         self,
         bridge_session_id: str,
@@ -565,9 +601,40 @@ class HttpKeyedBridgeClient:
         *,
         queue: bool = True,
         caller_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Submit or FIFO-queue a follow-up prompt to an existing Bridge session."""
+        """Submit or FIFO-queue a follow-up prompt to an existing Bridge session.
+
+        When ``idempotency_key`` is supplied, requires ``durable_managed_messages``
+        and submits to ``POST /api/v1/sessions/{id}/messages`` so lost responses
+        retry without duplicating execution or triggering successor handoff.
+        """
         quoted = urllib.parse.quote(bridge_session_id, safe="")
+        if idempotency_key is not None:
+            self._require_managed_messages_capability()
+            msg_payload: dict[str, Any] = {
+                "prompt": prompt,
+                "idempotency_key": idempotency_key,
+            }
+            if caller_id:
+                msg_payload["caller_id"] = caller_id
+            code, body = self._request_json(
+                "POST",
+                f"/api/v1/sessions/{quoted}/messages",
+                body=msg_payload,
+                allow_statuses=frozenset({404}),
+                settle_404_on_discovered=True,
+            )
+            if code == 404:
+                raise BridgeSessionNotFoundError(
+                    f"agent-bridge session {bridge_session_id!r} not found for message delivery"
+                )
+            if not isinstance(body, dict):
+                raise BridgeAdapterError(
+                    f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/messages returned invalid payload"
+                )
+            return body
+
         payload: dict[str, Any] = {"prompt": prompt, "queue": bool(queue)}
         if caller_id:
             payload["caller_id"] = caller_id

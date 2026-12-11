@@ -104,9 +104,12 @@ class _StoreAttachmentsMixin:
         target: str | None = None,
         labels: Sequence[str] | None = None,
     ) -> int:
-        """Exact SQL count of held tasks owned by ``owner`` plus unresolved queued launches in scope."""
+        """Exact SQL count of held tasks, unresolved queued launches, and pending session teardowns."""
         store = cast("TaskStoreV2", self)
         label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        cleanup_label_sql, cleanup_label_params = build_label_filter_sql(
+            labels, table_alias="t", require_task_row=True
+        )
         with store._lock:
             row = store._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tasks "
@@ -119,7 +122,26 @@ class _StoreAttachmentsMixin:
                 f"{label_sql}",
                 (repo, repo, target, target, owner, *label_params),
             ).fetchone()
-            return int(row["cnt"]) if row is not None else 0
+            task_slots = int(row["cnt"]) if row is not None else 0
+            cleanup_row = store._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM v2_session_cleanups sc "
+                "LEFT JOIN tasks t ON t.id = sc.task_id "
+                "WHERE sc.blocks_claim = 1 "
+                "AND (? IS NULL OR COALESCE(sc.repo, t.repo) = ?) "
+                "AND (? IS NULL OR COALESCE(sc.target, t.target) IS NULL "
+                "     OR COALESCE(sc.target, t.target) = ?) "
+                "AND ("
+                "  t.id IS NULL OR NOT ("
+                "    (t.status IN ('claimed', 'started') AND t.owner = ?) "
+                "    OR (t.status = 'queued' AND t.pending_dedup_key IS NOT NULL "
+                "        AND t.pending_launch_attempted = 1)"
+                "  )"
+                ")"
+                f"{cleanup_label_sql}",
+                (repo, repo, target, target, owner, *cleanup_label_params),
+            ).fetchone()
+            cleanup_slots = int(cleanup_row["cnt"]) if cleanup_row is not None else 0
+            return task_slots + cleanup_slots
 
     def yield_claimed_attempt(
         self,
@@ -152,7 +174,7 @@ class _StoreAttachmentsMixin:
                 if preserve_pending:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "not_before = ?, "
+                        "claimed_at = NULL, not_before = ?, "
                         "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
                         "updated_at = ? WHERE id = ?",
                         (not_before, 1 if launch_attempted else 0, ts, task_id),
@@ -160,8 +182,11 @@ class _StoreAttachmentsMixin:
                 else:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "not_before = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, execution_key = NULL, updated_at = ? WHERE id = ?",
+                        "claimed_at = NULL, not_before = ?, pending_dedup_key = NULL, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
+                        "pending_delivery_inbox_ids = NULL, execution_key = NULL, updated_at = ? "
+                        "WHERE id = ?",
                         (not_before, ts, task_id),
                     )
                 store._audit(
@@ -403,9 +428,10 @@ class _StoreAttachmentsMixin:
                 )
                 if task.status is TaskStatusV2.CLAIMED:
                     store._conn.execute(
-                        "UPDATE tasks SET status = 'started', round_started_at = ?, "
-                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                        "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                        "UPDATE tasks SET status = 'started', claimed_at = NULL, "
+                        "round_started_at = ?, pending_dedup_key = NULL, "
+                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "updated_at = ? WHERE id = ?",
                         (ts, ts, task_id),
                     )
                     store._audit(
@@ -756,7 +782,10 @@ class _StoreAttachmentsMixin:
                 )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "claimed_at = NULL, round_started_at = NULL, not_before = 0.0, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (ts, task_id),
                 )

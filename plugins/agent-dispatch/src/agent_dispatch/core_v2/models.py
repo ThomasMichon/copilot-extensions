@@ -103,6 +103,10 @@ class TaskRecordV2:
     suspended_at: float | None = None
     round_started_at: float | None = None
     suspend_reason: str | None = None
+    claimed_at: float | None = None
+    pending_delivery_key: str | None = None
+    pending_delivery_prompt: str | None = None
+    pending_delivery_inbox_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -212,6 +216,26 @@ def parse_json_str_tuple(raw: Any) -> tuple[str, ...]:
         return normalize_labels([str(item) for item in parsed if isinstance(item, str)])
     if isinstance(raw, (list, tuple)):
         return normalize_labels([item for item in raw if isinstance(item, str)])
+    return ()
+
+
+def parse_json_int_tuple(raw: Any) -> tuple[int, ...]:
+    """Parse a JSON list column or sequence of ints into a tuple of ints."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return ()
+        if not isinstance(parsed, list):
+            return ()
+        return tuple(int(item) for item in parsed if isinstance(item, int) and not isinstance(item, bool))
+    if isinstance(raw, (list, tuple)):
+        return tuple(int(item) for item in raw if isinstance(item, int) and not isinstance(item, bool))
     return ()
 
 

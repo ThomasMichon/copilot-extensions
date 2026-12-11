@@ -43,6 +43,7 @@ from .models import (
     build_label_filter_sql,
     normalize_labels,
     parse_json_dict,
+    parse_json_int_tuple,
     parse_json_str_tuple,
     parse_optional_json_dict,
     payload_hash,
@@ -77,7 +78,9 @@ _TASK_SELECT_COLS = (
     "id, repo, dedup_key, status, prompt, payload, result, target, "
     "owner, lease_until, require_verification, attempt, created_at, updated_at, "
     "not_before, pending_dedup_key, pending_worktree_id, pending_launch_attempted, execution_key, "
-    "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, suspend_reason"
+    "title, labels, source, exclusive_key, evaluator_ref, suspended_at, round_started_at, "
+    "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
+    "pending_delivery_inbox_ids"
 )
 
 
@@ -186,6 +189,20 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             suspend_reason=(
                 str(row["suspend_reason"]) if row["suspend_reason"] is not None else None
             ),
+            claimed_at=(
+                float(row["claimed_at"]) if row["claimed_at"] is not None else None
+            ),
+            pending_delivery_key=(
+                str(row["pending_delivery_key"])
+                if row["pending_delivery_key"] is not None
+                else None
+            ),
+            pending_delivery_prompt=(
+                str(row["pending_delivery_prompt"])
+                if row["pending_delivery_prompt"] is not None
+                else None
+            ),
+            pending_delivery_inbox_ids=parse_json_int_tuple(row["pending_delivery_inbox_ids"]),
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
@@ -258,7 +275,7 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
         ts = time.time() if now is None else float(now)
         payload_dict = dict(payload or {})
         norm_labels = normalize_labels(labels)
-        req_hash = payload_hash({
+        hash_payload: dict[str, Any] = {
             "repo": repo,
             "prompt": prompt,
             "dedup_key": dedup_key,
@@ -266,12 +283,18 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
             "target": target,
             "require_verification": bool(require_verification),
             "status": status.value,
-            "title": title,
-            "labels": list(norm_labels),
-            "source": source,
-            "exclusive_key": exclusive_key,
-            "evaluator_ref": evaluator_ref,
-        })
+        }
+        if title:
+            hash_payload["title"] = title
+        if norm_labels:
+            hash_payload["labels"] = list(norm_labels)
+        if source is not None:
+            hash_payload["source"] = source
+        if exclusive_key is not None:
+            hash_payload["exclusive_key"] = exclusive_key
+        if evaluator_ref is not None:
+            hash_payload["evaluator_ref"] = evaluator_ref
+        req_hash = payload_hash(hash_payload)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -433,11 +456,23 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     "AND (not_before IS NULL OR not_before <= ?) "
                     "AND (? IS NULL OR repo = ?) "
                     "AND (? IS NULL OR target IS NULL OR target = ?) "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM v2_session_cleanups sc "
+                    "  WHERE sc.task_id = tasks.id AND sc.blocks_claim = 1"
+                    ") "
                     "AND (exclusive_key IS NULL OR NOT EXISTS ("
                     "  SELECT 1 FROM tasks other "
                     "  WHERE other.id != tasks.id "
                     "    AND other.exclusive_key = tasks.exclusive_key "
-                    "    AND other.status IN ('claimed', 'started')"
+                    "    AND ("
+                    "      other.status IN ('claimed', 'started') "
+                    "      OR (other.status = 'queued' AND other.pending_dedup_key IS NOT NULL "
+                    "          AND other.pending_launch_attempted = 1) "
+                    "      OR EXISTS ("
+                    "        SELECT 1 FROM v2_session_cleanups sc "
+                    "        WHERE sc.task_id = other.id AND sc.blocks_claim = 1"
+                    "      )"
+                    "    )"
                     ")) "
                     f"{pending_clause}"
                     f"{label_sql} "
@@ -457,9 +492,9 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                 )
                 self._conn.execute(
                     "UPDATE tasks SET status = 'claimed', owner = ?, lease_until = ?, "
-                    "attempt = ?, pending_dedup_key = ?, execution_key = ?, "
+                    "claimed_at = ?, attempt = ?, pending_dedup_key = ?, execution_key = ?, "
                     "target = COALESCE(target, ?), not_before = 0.0, updated_at = ? WHERE id = ?",
-                    (worker, lease_until, next_attempt, dedup_key, dedup_key, target, ts, task_id),
+                    (worker, lease_until, ts, next_attempt, dedup_key, dedup_key, target, ts, task_id),
                 )
                 self._audit(
                     task_id,
@@ -614,7 +649,8 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                     tid = str(row["id"])
                     self._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, "
-                        "lease_until = NULL, round_started_at = NULL, updated_at = ? WHERE id = ?",
+                        "lease_until = NULL, claimed_at = NULL, round_started_at = NULL, "
+                        "updated_at = ? WHERE id = ?",
                         (ts, tid),
                     )
                     self._audit(
@@ -659,8 +695,8 @@ class TaskStoreV2(_StoreRoundsMixin, _StoreLifecycleMixin, _StoreAttachmentsMixi
                         f"Cannot start task {task_id!r} from status {task.status.value!r}"
                     )
                 self._conn.execute(
-                    "UPDATE tasks SET status = 'started', round_started_at = ?, updated_at = ? "
-                    "WHERE id = ?",
+                    "UPDATE tasks SET status = 'started', claimed_at = NULL, "
+                    "round_started_at = ?, updated_at = ? WHERE id = ?",
                     (ts, ts, task_id),
                 )
                 self._audit(

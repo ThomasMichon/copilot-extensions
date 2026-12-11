@@ -55,7 +55,8 @@ class _StoreLifecycleMixin:
                 if preserve_pending:
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "round_started_at = NULL, not_before = ?, updated_at = ? WHERE id = ?",
+                        "claimed_at = NULL, round_started_at = NULL, not_before = ?, "
+                        "updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
                 else:
@@ -122,8 +123,10 @@ class _StoreLifecycleMixin:
                                 )
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                        "round_started_at = NULL, not_before = ?, pending_dedup_key = NULL, "
-                        "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                        "claimed_at = NULL, round_started_at = NULL, not_before = ?, "
+                        "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                        "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                        "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                         "execution_key = NULL, updated_at = ? WHERE id = ?",
                         (not_before, ts, task_id),
                     )
@@ -193,11 +196,36 @@ class _StoreLifecycleMixin:
                         f"Stale execution key {expected_execution_key!r} for task {task_id!r} "
                         f"(current {task.execution_key!r})"
                     )
+                has_active_att = store._conn.execute(
+                    "SELECT 1 FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    has_active_att is None
+                    or task.pending_launch_attempted
+                    or task.pending_worktree_id is not None
+                ):
+                    raise TaskStoreError(
+                        f"Cannot suspend task {task_id!r} without a bound active attachment "
+                        "or while launch resources are pending"
+                    )
+                has_pending_inbox = store._conn.execute(
+                    "SELECT 1 FROM task_inbox "
+                    "WHERE task_id = ? AND consumed_at IS NULL LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if has_pending_inbox is not None or task.pending_delivery_key is not None:
+                    raise TaskStoreError(
+                        f"Cannot suspend task {task_id!r} while unconsumed inbox messages are pending"
+                    )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'suspended', owner = NULL, lease_until = NULL, "
-                    "round_started_at = NULL, suspended_at = ?, suspend_reason = ?, "
-                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                    "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                    "claimed_at = NULL, round_started_at = NULL, suspended_at = ?, "
+                    "suspend_reason = ?, not_before = 0.0, pending_dedup_key = NULL, "
+                    "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                    "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
+                    "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                     (ts, reason, ts, task_id),
                 )
                 store._audit(
@@ -430,9 +458,11 @@ class _StoreLifecycleMixin:
                 next_pending_wt = task.pending_worktree_id if awaiting_verification else None
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, result = ?, lease_until = NULL, "
-                    "round_started_at = NULL, suspended_at = NULL, suspend_reason = NULL, "
-                    "not_before = 0.0, pending_dedup_key = NULL, pending_worktree_id = ?, "
-                    "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                    "claimed_at = NULL, round_started_at = NULL, suspended_at = NULL, "
+                    "suspend_reason = NULL, not_before = 0.0, pending_dedup_key = NULL, "
+                    "pending_worktree_id = ?, pending_launch_attempted = 0, "
+                    "pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
+                    "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
                     (target_status.value, result_json, next_pending_wt, ts, task_id),
                 )
                 store._audit(

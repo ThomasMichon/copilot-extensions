@@ -17,6 +17,7 @@ from .models import (
     LeaseOwnershipError,
     TaskRecordV2,
     TaskStatusV2,
+    TaskStoreError,
     WakeOrUpdateOutcome,
     normalize_labels,
 )
@@ -95,6 +96,156 @@ class _StoreRoundsMixin:
                     store._conn.execute("ROLLBACK")
                 raise
 
+    def record_pending_delivery(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        delivery_key: str,
+        delivery_prompt: str,
+        inbox_ids: Sequence[int] = (),
+        mark_launch_attempted: bool = False,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Persist a frozen idempotent delivery key & prompt BEFORE calling Bridge.
+
+        If a delivery key is already persisted on ``task_id``, preserves it intact so
+        retries after a lost HTTP response replay the exact same key and payload.
+        """
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        ids_json = json.dumps([int(eid) for eid in inbox_ids], separators=(",", ":"))
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if (
+                    task.status not in HELD_STATUSES
+                    or task.owner != worker
+                    or task.attempt != expected_attempt
+                ):
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} ownership changed before delivery persistence"
+                    )
+                if task.pending_delivery_key is not None:
+                    if mark_launch_attempted and not task.pending_launch_attempted:
+                        store._conn.execute(
+                            "UPDATE tasks SET pending_launch_attempted = 1, updated_at = ? WHERE id = ?",
+                            (ts, task_id),
+                        )
+                        task = store._select_task(task_id)
+                        if task is None:
+                            raise KeyError(f"Task {task_id!r} not found")
+                    store._conn.execute("COMMIT")
+                    return task
+                store._conn.execute(
+                    "UPDATE tasks SET pending_delivery_key = ?, pending_delivery_prompt = ?, "
+                    "pending_delivery_inbox_ids = ?, "
+                    "pending_launch_attempted = CASE WHEN ? THEN 1 ELSE pending_launch_attempted END, "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        delivery_key,
+                        delivery_prompt,
+                        ids_json,
+                        1 if mark_launch_attempted else 0,
+                        ts,
+                        task_id,
+                    ),
+                )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def complete_pending_delivery(
+        self,
+        task_id: str,
+        worker: str,
+        *,
+        expected_attempt: int,
+        expected_delivery_key: str,
+        expected_attachment_id: int | None = None,
+        next_bridge_session_id: str | None = None,
+        now: float | None = None,
+    ) -> TaskRecordV2:
+        """Atomically consume the persisted delivery's inbox IDs and transfer attachment if handed off."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if (
+                    task.status not in HELD_STATUSES
+                    or task.owner != worker
+                    or task.attempt != expected_attempt
+                ):
+                    raise LeaseOwnershipError(
+                        f"Task {task_id!r} ownership changed before completing delivery"
+                    )
+                if task.pending_delivery_key != expected_delivery_key:
+                    raise LeaseOwnershipError(
+                        f"Delivery key mismatch for task {task_id!r}: "
+                        f"{task.pending_delivery_key!r} != {expected_delivery_key!r}"
+                    )
+                if expected_attachment_id is not None:
+                    att_row = store._conn.execute(
+                        "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                        "WHERE id = ? AND task_id = ? AND detached_at IS NULL",
+                        (expected_attachment_id, task_id),
+                    ).fetchone()
+                    if att_row is None:
+                        raise LeaseOwnershipError(
+                            f"Active attachment {expected_attachment_id} missing for task {task_id!r}"
+                        )
+                    if (
+                        next_bridge_session_id
+                        and next_bridge_session_id != str(att_row["bridge_session_id"] or "")
+                    ):
+                        store._insert_attachment_locked(
+                            task_id,
+                            bridge_session_id=next_bridge_session_id,
+                            worktree_id=(
+                                str(att_row["worktree_id"])
+                                if att_row["worktree_id"] is not None
+                                else None
+                            ),
+                            detach_reason="handoff_successor",
+                            ts=ts,
+                        )
+                ids = list(task.pending_delivery_inbox_ids)
+                if ids:
+                    placeholders = ",".join("?" for _ in ids)
+                    store._conn.execute(
+                        f"UPDATE task_inbox SET consumed_at = ?, consumed_by = ? "  # noqa: S608
+                        f"WHERE task_id = ? AND consumed_at IS NULL AND id IN ({placeholders})",
+                        [ts, worker, task_id, *ids],
+                    )
+                store._conn.execute(
+                    "UPDATE tasks SET pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
+                    "pending_delivery_inbox_ids = NULL, updated_at = ? WHERE id = ?",
+                    (ts, task_id),
+                )
+                updated = store._select_task(task_id)
+                store._conn.execute("COMMIT")
+                if updated is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                return updated
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def start_resumed_task(
         self,
         task_id: str,
@@ -103,6 +254,7 @@ class _StoreRoundsMixin:
         expected_attempt: int,
         expected_attachment_id: int,
         consumed_inbox_ids: Sequence[int] = (),
+        next_bridge_session_id: str | None = None,
         now: float | None = None,
     ) -> tuple[TaskRecordV2, AttachmentV2]:
         """Atomically start a claimed task on its existing attachment and consume delivered inbox items."""
@@ -134,6 +286,23 @@ class _StoreRoundsMixin:
                     raise LeaseOwnershipError(
                         f"Active attachment {expected_attachment_id} missing for task {task_id!r}"
                     )
+                if (
+                    next_bridge_session_id
+                    and next_bridge_session_id != str(att_row["bridge_session_id"] or "")
+                ):
+                    att = store._insert_attachment_locked(
+                        task_id,
+                        bridge_session_id=next_bridge_session_id,
+                        worktree_id=(
+                            str(att_row["worktree_id"])
+                            if att_row["worktree_id"] is not None
+                            else None
+                        ),
+                        detach_reason="handoff_successor",
+                        ts=ts,
+                    )
+                else:
+                    att = store._row_to_attachment(att_row)
                 if ids:
                     placeholders = ",".join("?" for _ in ids)
                     store._conn.execute(
@@ -143,9 +312,11 @@ class _StoreRoundsMixin:
                     )
                 from_status = task.status.value
                 store._conn.execute(
-                    "UPDATE tasks SET status = 'started', round_started_at = ?, "
-                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
-                    "pending_launch_attempted = 0, updated_at = ? WHERE id = ?",
+                    "UPDATE tasks SET status = 'started', claimed_at = NULL, "
+                    "round_started_at = ?, pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
+                    "updated_at = ? WHERE id = ?",
                     (ts, ts, task_id),
                 )
                 if from_status == TaskStatusV2.CLAIMED.value:
@@ -158,7 +329,6 @@ class _StoreRoundsMixin:
                         note="resume_start",
                     )
                 updated = store._select_task(task_id)
-                att = store._row_to_attachment(att_row)
                 store._conn.execute("COMMIT")
                 if updated is None:
                     raise KeyError(f"Task {task_id!r} not found")
@@ -200,14 +370,19 @@ class _StoreRoundsMixin:
                     store._conn.execute("COMMIT")
                     return WakeOrUpdateOutcome(task=task, action="unchanged")
 
-                next_prompt = prompt if prompt is not None else task.prompt
-                next_payload = dict(payload) if payload is not None else dict(task.payload)
-                next_title = title if title is not None else task.title
-                next_labels = normalize_labels(labels) if labels is not None else task.labels
-                next_evaluator = evaluator_ref if evaluator_ref is not None else task.evaluator_ref
-                next_exclusive = exclusive_key if exclusive_key is not None else task.exclusive_key
-                payload_json = json.dumps(next_payload, sort_keys=True, separators=(",", ":"))
-                labels_json = json.dumps(list(next_labels), separators=(",", ":"))
+                in_flight_active = task.status in HELD_STATUSES or (
+                    task.status is TaskStatusV2.QUEUED
+                    and task.pending_dedup_key is not None
+                    and task.pending_launch_attempted
+                )
+                if (
+                    exclusive_key is not None
+                    and exclusive_key != task.exclusive_key
+                    and in_flight_active
+                ):
+                    raise TaskStoreError(
+                        f"Cannot change exclusive_key on active or in-flight task {task.id!r}"
+                    )
 
                 active_att = store._conn.execute(
                     "SELECT bridge_session_id FROM task_attachments "
@@ -219,6 +394,27 @@ class _StoreRoundsMixin:
                     if active_att is not None and active_att["bridge_session_id"]
                     else None
                 )
+
+                # Preserve the immutable creation_prompt while an unattached keyed
+                # launch is in flight or backing off for replay, and queue the update
+                # in task_inbox for delivery once the attachment binds.
+                preserve_creation_prompt = (
+                    att_sid is None
+                    and task.pending_dedup_key is not None
+                    and (task.status in HELD_STATUSES or task.pending_launch_attempted)
+                )
+                next_prompt = (
+                    task.prompt
+                    if preserve_creation_prompt
+                    else (prompt if prompt is not None else task.prompt)
+                )
+                next_payload = dict(payload) if payload is not None else dict(task.payload)
+                next_title = title if title is not None else task.title
+                next_labels = normalize_labels(labels) if labels is not None else task.labels
+                next_evaluator = evaluator_ref if evaluator_ref is not None else task.evaluator_ref
+                next_exclusive = exclusive_key if exclusive_key is not None else task.exclusive_key
+                payload_json = json.dumps(next_payload, sort_keys=True, separators=(",", ":"))
+                labels_json = json.dumps(list(next_labels), separators=(",", ":"))
 
                 inbox_entry: InboxEntryV2 | None = None
                 effective_steer = steer_body if steer_body is not None else prompt
@@ -238,7 +434,7 @@ class _StoreRoundsMixin:
                             task.id,
                         ),
                     )
-                    if att_sid is not None and effective_steer:
+                    if (att_sid is not None or preserve_creation_prompt) and effective_steer:
                         cur = store._conn.execute(
                             "INSERT INTO task_inbox (task_id, kind, sender, body, created_at) "
                             "VALUES (?, 'head_update', ?, ?, ?)",
@@ -614,8 +810,10 @@ class _StoreRoundsMixin:
                 )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
-                    "round_started_at = NULL, not_before = ?, pending_dedup_key = NULL, "
-                    "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                    "claimed_at = NULL, round_started_at = NULL, not_before = ?, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (not_before, ts, task_id),
                 )
@@ -682,8 +880,8 @@ class _StoreRoundsMixin:
                 if expected_bridge_session_id:
                     store._conn.execute(
                         "INSERT OR IGNORE INTO v2_session_cleanups "
-                        "(dedup_key, task_id, bridge_session_id, repo, target, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        "(dedup_key, task_id, bridge_session_id, repo, target, created_at, blocks_claim) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 1)",
                         (
                             f"timeout-stop:{task_id}:{expected_bridge_session_id}",
                             task_id,
@@ -710,8 +908,10 @@ class _StoreRoundsMixin:
                 not_before = 0.0 if exhausted else (ts + max(0.0, float(retry_after)))
                 store._conn.execute(
                     "UPDATE tasks SET status = ?, owner = NULL, lease_until = NULL, "
-                    "round_started_at = NULL, not_before = ?, pending_dedup_key = NULL, "
-                    "pending_worktree_id = NULL, pending_launch_attempted = 0, "
+                    "claimed_at = NULL, round_started_at = NULL, not_before = ?, "
+                    "pending_dedup_key = NULL, pending_worktree_id = NULL, "
+                    "pending_launch_attempted = 0, pending_delivery_key = NULL, "
+                    "pending_delivery_prompt = NULL, pending_delivery_inbox_ids = NULL, "
                     "execution_key = NULL, updated_at = ? WHERE id = ?",
                     (next_status.value, not_before, ts, task_id),
                 )

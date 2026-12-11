@@ -1,0 +1,539 @@
+"""Hardening regression tests covering core_v2 lifecycle concurrency, upgrade, and crash-recovery invariants."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_dispatch.core_v2 import (
+    BridgeAdapterError,
+    BridgeSessionRef,
+    BridgeSessionStatus,
+    HttpKeyedBridgeClient,
+    SupervisorV2,
+    TaskStatusV2,
+    TaskStoreError,
+    TaskStoreV2,
+)
+from agent_dispatch.core_v2.models import payload_hash
+
+
+class _HardeningFakeBridge:
+    """Fake bridge supporting idempotency_key deduplication, lost responses, handoff, and probe hooks."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, str] = {}
+        self.by_key: dict[str, str] = {}
+        self.creation_prompts: dict[str, str] = {}
+        self.accepted_messages: dict[tuple[str, str], str] = {}
+        self.delivered_executions: list[tuple[str, str, str | None]] = []
+        self.park_calls: list[str] = []
+        self.resume_calls: list[str] = []
+        self.stop_calls: list[str] = []
+        self.fail_stop = False
+        self.drop_next_prompt_response = False
+        self.drop_next_ensure_response = False
+        self.handoff_successor_sid: str | None = None
+        self.on_status_probe: Callable[[str], None] | None = None
+        self._seq = 0
+
+    def ensure_session(
+        self,
+        *,
+        dedup_key: str,
+        target: str | None,
+        worktree_id: str | None,
+        prompt: str,
+        task_id: str,
+    ) -> BridgeSessionRef:
+        _ = (target, task_id)
+        if dedup_key in self.by_key:
+            if self.creation_prompts[dedup_key] != prompt:
+                raise BridgeAdapterError("creation_conflict: prompt changed on replay")
+            sid = self.by_key[dedup_key]
+            return BridgeSessionRef(session_id=sid, worktree_id=worktree_id)
+        self._seq += 1
+        sid = f"v2-h-{self._seq}"
+        self.by_key[dedup_key] = sid
+        self.creation_prompts[dedup_key] = prompt
+        self.sessions[sid] = "running"
+        if self.drop_next_ensure_response:
+            self.drop_next_ensure_response = False
+            raise BridgeAdapterError("simulated timeout after ensure_session accepted")
+        return BridgeSessionRef(session_id=sid, worktree_id=worktree_id)
+
+    def get_session_status(self, bridge_session_id: str) -> BridgeSessionStatus | None:
+        if self.on_status_probe is not None:
+            self.on_status_probe(bridge_session_id)
+        state = self.sessions.get(bridge_session_id)
+        if state is None:
+            return None
+        return BridgeSessionStatus(session_id=bridge_session_id, state=state)
+
+    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        _ = dedup_key
+        self.park_calls.append(bridge_session_id)
+        if bridge_session_id in self.sessions:
+            self.sessions[bridge_session_id] = "stopped"
+
+    def resume_session(self, bridge_session_id: str) -> BridgeSessionRef:
+        self.resume_calls.append(bridge_session_id)
+        self.sessions[bridge_session_id] = "idle"
+        return BridgeSessionRef(session_id=bridge_session_id)
+
+    def submit_prompt(
+        self,
+        bridge_session_id: str,
+        prompt: str,
+        *,
+        queue: bool = True,
+        caller_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        _ = (queue, caller_id)
+        assert idempotency_key is not None, "SupervisorV2 must supply idempotency_key"
+        dedup_pair = (bridge_session_id, idempotency_key)
+        duplicate = False
+        if dedup_pair in self.accepted_messages:
+            if self.accepted_messages[dedup_pair] != prompt:
+                raise BridgeAdapterError("managed_message_key_conflict")
+            duplicate = True
+        else:
+            self.accepted_messages[dedup_pair] = prompt
+            self.delivered_executions.append((bridge_session_id, prompt, idempotency_key))
+        target_sid = bridge_session_id
+        if self.handoff_successor_sid is not None:
+            target_sid = self.handoff_successor_sid
+            self.sessions[target_sid] = "running"
+            self.handoff_successor_sid = None
+        else:
+            self.sessions[bridge_session_id] = "running"
+        if self.drop_next_prompt_response:
+            self.drop_next_prompt_response = False
+            raise BridgeAdapterError("simulated lost response after Bridge accepted message")
+        return {"queued": True, "duplicate": duplicate, "session_id": target_sid}
+
+    def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        _ = dedup_key
+        self.stop_calls.append(bridge_session_id)
+        if self.fail_stop:
+            raise BridgeAdapterError("stop temporarily unavailable")
+        self.sessions.pop(bridge_session_id, None)
+
+    def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:
+        sid = self.by_key.get(dedup_key)
+        if sid is None:
+            return True
+        self.stop_session(sid, dedup_key=stop_dedup_key)
+        return True
+
+
+class _FakeHttpResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def close(self) -> None:
+        return None
+
+
+def test_lost_response_on_resume_and_steer_deduplicates_and_holds_slot_and_exclusive_key(
+    tmp_path: Path,
+) -> None:
+    """Covers Findings [1] and [10]: lost response replays identical key without duplicate execution
+    and preserves concurrency slot + exclusive_key during backoff."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        max_concurrent=1,
+    )
+
+    t1 = store.create_task(
+        repo="org/repo", dedup_key="pr:1", prompt="r1", exclusive_key="pr:1", now=10.0
+    ).task
+    sup.run_cycle(now=15.0)
+    store.suspend_task(t1.id, "sup-1", now=20.0)
+    sup.run_cycle(now=25.0)
+    # Wake t1 first, then enqueue t2 sharing exclusive_key while dropping response to t1's resume submit!
+    store.update_or_wake_task(
+        repo="org/repo", dedup_key="pr:1", steer_body="round-2-delta", now=30.0
+    )
+    t2 = store.create_task(
+        repo="org/repo", dedup_key="pr:2", prompt="r2", exclusive_key="pr:1", now=31.0
+    ).task
+    bridge.drop_next_prompt_response = True
+    r_lost = sup.run_cycle(now=35.0)
+    assert any(err.startswith(f"resume:{t1.id}:") for err in r_lost.errors)
+    # Slot and exclusive_key MUST stay reserved during backoff so t2 cannot start!
+    assert store.get_task(t2.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 1
+    assert len(bridge.delivered_executions) == 1
+
+    # Even if a second steer arrives before retry, retry replays the frozen key/prompt first!
+    store.update_or_wake_task(
+        repo="org/repo", dedup_key="pr:1", steer_body="round-2-extra", now=40.0
+    )
+    r_retry = sup.run_cycle(now=200.0)
+    assert r_retry.resumed_tasks == [t1.id]
+    # Still only ONE execution of "round-2-delta" (Bridge deduplicated the retry!).
+    assert [p for _, p, _ in bridge.delivered_executions] == ["round-2-delta"]
+
+    # Next cycle delivers the newly arrived "round-2-extra" via live steer (also deduplicated on lost response).
+    bridge.drop_next_prompt_response = True
+    sup.run_cycle(now=205.0)
+    assert [p for _, p, _ in bridge.delivered_executions] == ["round-2-delta", "round-2-extra"]
+    r_steer_retry = sup.run_cycle(now=210.0)
+    assert r_steer_retry.delivered_steers == [t1.id]
+    assert [p for _, p, _ in bridge.delivered_executions] == ["round-2-delta", "round-2-extra"]
+    assert store.peek_unconsumed_inbox(t1.id) == []
+    store.close()
+
+
+def test_http_client_idempotent_submit_requires_durable_managed_messages() -> None:
+    """Covers Finding [1] on HttpKeyedBridgeClient: uses /messages when supported, fails closed otherwise."""
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def opener_supported(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        body = json.loads(req.data.decode("utf-8")) if isinstance(req.data, bytes) else None
+        calls.append((req.get_method(), req.full_url, body))
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(
+                200, json.dumps({"capabilities": {"durable_managed_messages": 1}}).encode()
+            )
+        if req.full_url.endswith("/messages"):
+            return _FakeHttpResponse(
+                202, json.dumps({"session_id": "v2-s1", "queued": True, "duplicate": False}).encode()
+            )
+        raise AssertionError(f"unexpected {req.full_url}")
+
+    client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_supported
+    )
+    res = client.submit_prompt("v2-s1", "hello", idempotency_key="key-1", caller_id="c1")
+    assert res["queued"] is True
+    assert calls[1] == (
+        "POST",
+        "http://127.0.0.1:45865/api/v1/sessions/v2-s1/messages",
+        {"prompt": "hello", "idempotency_key": "key-1", "caller_id": "c1"},
+    )
+
+    def opener_unsupported(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHttpResponse(200, json.dumps({"capabilities": {}}).encode())
+        raise AssertionError("must fail closed before posting")
+
+    legacy_client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=opener_unsupported
+    )
+    with pytest.raises(BridgeAdapterError, match="durable_managed_messages"):
+        legacy_client.submit_prompt("v2-s1", "hello", idempotency_key="key-1")
+
+
+def test_pre_upgrade_idempotency_replay_preserves_legacy_hash(tmp_path: Path) -> None:
+    """Covers Finding [2]: retained pre-upgrade create request_id replays cleanly with default fields."""
+    db_path = tmp_path / "upgrade.db"
+    store = TaskStoreV2(db_path)
+    legacy_hash = payload_hash({
+        "repo": "org/repo",
+        "prompt": "do work",
+        "dedup_key": "k1",
+        "payload": {"a": 1},
+        "target": None,
+        "require_verification": False,
+        "status": "queued",
+    })
+    store._conn.execute(
+        "INSERT INTO tasks (id, repo, dedup_key, status, prompt, payload, require_verification, "
+        "attempt, created_at, updated_at) VALUES ('t-legacy', 'org/repo', 'k1', 'queued', "
+        "'do work', '{\"a\":1}', 0, 0, 10.0, 10.0)"
+    )
+    store._conn.execute(
+        "INSERT INTO v2_request_idempotency (scope, request_id, payload_hash, task_id, "
+        "response_json, created_at) VALUES ('create', 'req-pre-upgrade', ?, 't-legacy', '{}', 10.0)",
+        (legacy_hash,),
+    )
+
+    replayed = store.create_task(
+        repo="org/repo",
+        prompt="do work",
+        dedup_key="k1",
+        payload={"a": 1},
+        request_id="req-pre-upgrade",
+    )
+    assert replayed.created is False
+    assert replayed.deduplicated_by == "request_idempotency"
+    assert replayed.task.id == "t-legacy"
+    store.close()
+
+
+def test_unresolved_initial_launch_blocks_exclusive_key_and_preserves_creation_prompt(
+    tmp_path: Path,
+) -> None:
+    """Covers Findings [3] and [5]: lost ensure_session response preserves exclusive_key
+    and keeps creation_prompt immutable across emitter head updates."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(
+        store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo", max_concurrent=2
+    )
+
+    t1 = store.create_task(
+        repo="org/repo", dedup_key="pr:1", prompt="initial-prompt", exclusive_key="res:1", now=10.0
+    ).task
+    t2 = store.create_task(
+        repo="org/repo", dedup_key="pr:2", prompt="other-prompt", exclusive_key="res:1", now=11.0
+    ).task
+
+    bridge.drop_next_ensure_response = True
+    sup.run_cycle(now=15.0)
+    # t1 is queued with pending_launch_attempted=1; t2 MUST NOT claim res:1!
+    assert store.get_task(t2.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+
+    # Emitter head update arrives during backoff -> must NOT mutate creation_prompt; queues steer!
+    upd = store.update_or_wake_task(
+        repo="org/repo",
+        dedup_key="pr:1",
+        prompt="updated-head-prompt",
+        steer_body="head-2-update",
+        now=20.0,
+    )
+    assert upd is not None
+    assert upd.task.prompt == "initial-prompt"
+    assert upd.inbox_entry is not None
+
+    # Replay succeeds with original creation_prompt (no creation_conflict!) and next cycle delivers steer.
+    r_replay = sup.run_cycle(now=200.0)
+    assert r_replay.dispatched == [t1.id]
+    r_steer = sup.run_cycle(now=205.0)
+    assert r_steer.delivered_steers == [t1.id]
+    assert bridge.delivered_executions[-1][1] == "head-2-update"
+    store.close()
+
+
+def test_suspend_rejects_unattached_claim_and_unconsumed_inbox_and_active_exclusive_key_change(
+    tmp_path: Path,
+) -> None:
+    """Covers Findings [4], [6], and [13]."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    t1 = store.create_task(
+        repo="org/repo", dedup_key="pr:1", prompt="p1", exclusive_key="key-A", now=10.0
+    ).task
+    claimed = store.claim_next("sup-1", repo="org/repo", now=12.0)
+    assert claimed is not None
+    store.record_pending_workspace(t1.id, "sup-1", expected_attempt=claimed.attempt, worktree_id="wt-1", now=13.0)
+
+    # Finding [4]: unattached CLAIMED task cannot be suspended (would discard pending_worktree_id).
+    with pytest.raises(TaskStoreError, match="bound active attachment"):
+        store.suspend_task(t1.id, "sup-1", now=14.0)
+    assert store.get_task(t1.id).pending_worktree_id == "wt-1"  # type: ignore[union-attr]
+
+    # Bind and start, then check Finding [6] (exclusive_key change refused while held).
+    store.bind_attachment_and_start(
+        t1.id, "sup-1", expected_attempt=claimed.attempt, bridge_session_id="v2-s1", worktree_id="wt-1", now=15.0
+    )
+    with pytest.raises(TaskStoreError, match="Cannot change exclusive_key"):
+        store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", exclusive_key="key-B", now=16.0)
+
+    # Finding [13]: unconsumed inbox message atomically blocks suspension!
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="urgent-update", now=17.0)
+    with pytest.raises(TaskStoreError, match="unconsumed inbox"):
+        store.suspend_task(t1.id, "sup-1", now=18.0)
+    assert store.get_task(t1.id).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+    store.close()
+
+
+def test_failed_teardown_holds_slot_and_blocks_replacement_until_stop_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Covers Finding [7]: unresolved v2_session_cleanups blocks replacement and holds slot."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        max_concurrent=1,
+        review_timeout_seconds=100.0,
+    )
+
+    t1 = store.create_task(
+        repo="org/repo", dedup_key="pr:1", prompt="p1", exclusive_key="ex:1", now=10.0
+    ).task
+    t2 = store.create_task(
+        repo="org/repo", dedup_key="pr:2", prompt="p2", exclusive_key="ex:1", now=11.0
+    ).task
+    sup.run_cycle(now=10.0)
+
+    # Timeout t1 while Bridge stop fails -> slot AND exclusive_key stay held!
+    bridge.fail_stop = True
+    r_to = sup.run_cycle(now=200.0)
+    assert r_to.timed_out_rounds == [t1.id]
+
+    r_blocked = sup.run_cycle(now=300.0)
+    assert r_blocked.dispatched == []
+    assert store.get_task(t1.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+    assert store.get_task(t2.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+    assert store.count_active_slots(owner="sup-1", repo="org/repo") == 1
+
+    # Once stop succeeds, cleanup clears and t1 retries cleanly!
+    bridge.fail_stop = False
+    r_ok = sup.run_cycle(now=310.0)
+    assert r_ok.dispatched == [t1.id]
+    store.close()
+
+
+def test_stale_probe_does_not_park_resumed_task_and_handoff_transfers_attachment(
+    tmp_path: Path,
+) -> None:
+    """Covers Findings [8] and [9]: wake/resume racing a probe is never parked, and
+    prompt-driven handoff transfers active attachment to the returned successor."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-1", repo="org/repo")
+
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="p1", now=10.0).task
+    sup.run_cycle(now=10.0)
+    store.suspend_task(t1.id, "sup-1", now=20.0)
+
+    # Simulate an emitter waking the task WHILE get_session_status is in flight!
+    woke_once = False
+
+    def _wake_during_probe(_sid: str) -> None:
+        nonlocal woke_once
+        if not woke_once:
+            woke_once = True
+            store.update_or_wake_task(
+                repo="org/repo", dedup_key="pr:1", steer_body="r2-race", now=22.0
+            )
+
+    bridge.on_status_probe = _wake_during_probe
+    bridge.handoff_successor_sid = "v2-successor-99"
+    r = sup.run_cycle(now=25.0)
+    # Must NOT have parked the woken task!
+    assert bridge.park_calls == []
+    assert r.parked_sessions == []
+    # And Step 4 resumed it and transferred attachment to the handoff successor!
+    assert r.resumed_tasks == [t1.id]
+    att = store.active_attachment(t1.id)
+    assert att is not None
+    assert att.bridge_session_id == "v2-successor-99"
+    store.close()
+
+
+def test_restart_recovery_of_claimed_resume_before_and_after_bridge_call(tmp_path: Path) -> None:
+    """Covers Finding [11]: restart while task is CLAIMED with retained attachment recovers cleanly."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _HardeningFakeBridge()
+    sup1 = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-old", repo="org/repo", lease_seconds=60.0)
+    sup2 = SupervisorV2(store=store, bridge=bridge, supervisor_id="sup-new", repo="org/repo", lease_seconds=60.0)
+
+    t1 = store.create_task(repo="org/repo", dedup_key="pr:1", prompt="r1", now=10.0).task
+    sup1.run_cycle(now=10.0)
+    store.suspend_task(t1.id, "sup-old", now=20.0)
+    sup1.run_cycle(now=25.0)  # parks v2-h-1 -> stopped
+    assert bridge.sessions["v2-h-1"] == "stopped"
+
+    # Wake t1 and simulate sup-old claiming t1, then crashing BEFORE calling Bridge!
+    store.update_or_wake_task(repo="org/repo", dedup_key="pr:1", steer_body="r2-after-crash", now=30.0)
+    claimed = store.claim_next("sup-old", repo="org/repo", lease_seconds=60.0, now=35.0)
+    assert claimed is not None
+    assert claimed.status is TaskStatusV2.CLAIMED
+
+    # sup-new starts after lease expiry -> adopts CLAIMED attachment, resumes stopped session, starts task!
+    r_rec = sup2.run_cycle(now=120.0)
+    assert r_rec.resumed_tasks == [t1.id]
+    assert r_rec.requeued_lost_sessions == []
+    task_after = store.get_task(t1.id)
+    assert task_after is not None
+    assert task_after.status is TaskStatusV2.STARTED
+    assert task_after.owner == "sup-new"
+    assert store.peek_unconsumed_inbox(t1.id) == []
+    assert [p for _, p, _ in bridge.delivered_executions] == ["r2-after-crash"]
+    store.close()
+
+
+def test_pre_upgrade_started_timeout_and_claimed_pickup_timeout_survives_lease_renewals(
+    tmp_path: Path,
+) -> None:
+    """Covers Findings [12] and [14]."""
+    db_path = tmp_path / "pre_upgrade.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, repo TEXT, dedup_key TEXT, status TEXT, "
+        "prompt TEXT, payload TEXT, owner TEXT, lease_until REAL, attempt INTEGER, "
+        "created_at REAL, updated_at REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE task_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, "
+        "bridge_session_id TEXT, worktree_id TEXT, attached_at REAL, detached_at REAL)"
+    )
+    conn.execute(
+        "INSERT INTO tasks VALUES ('t-pre', 'org/repo', 'pr:pre', 'started', 'p', '{}', "
+        "'sup-1', 5000.0, 1, 100.0, 100.0)"
+    )
+    conn.execute(
+        "INSERT INTO task_attachments (task_id, bridge_session_id, worktree_id, attached_at) "
+        "VALUES ('t-pre', 'v2-pre', NULL, 100.0)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = TaskStoreV2(db_path)
+    pre = store.get_task("t-pre")
+    assert pre is not None
+    assert pre.round_started_at == 100.0  # Finding [12]: backfilled on migration!
+
+    bridge = _HardeningFakeBridge()
+    bridge.sessions["v2-pre"] = "running"
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        pickup_timeout_seconds=10.0,
+        review_timeout_seconds=50.0,
+    )
+    r_pre = sup.run_cycle(now=200.0)
+    assert r_pre.timed_out_rounds == ["t-pre"]
+
+    # Finding [14]: CLAIMED attachment polled every 5s (renewing lease) still hits 10s pickup timeout!
+    class _NoSubmitBridge(_HardeningFakeBridge):
+        submit_prompt = None  # type: ignore[assignment]
+
+    no_sub = _NoSubmitBridge()
+    no_sub.sessions["v2-stuck"] = "idle"
+    sup_claim = SupervisorV2(
+        store=store,
+        bridge=no_sub,
+        supervisor_id="sup-c",
+        repo="org/repo",
+        pickup_timeout_seconds=10.0,
+    )
+    t_c = store.create_task(repo="org/repo", dedup_key="pr:stuck", prompt="p", now=1000.0).task
+    claimed = store.claim_next("sup-c", repo="org/repo", now=1000.0)
+    assert claimed is not None
+    store.attach_session(t_c.id, bridge_session_id="v2-stuck", now=1000.0)
+
+    # Poll at t=1005 (renews lease -> updates updated_at=1005, must NOT reset claimed_at=1000!).
+    r5 = sup_claim.run_cycle(now=1005.0)
+    assert r5.timed_out_rounds == []
+    assert store.get_task(t_c.id).claimed_at == 1000.0  # type: ignore[union-attr]
+
+    # Poll at t=1010 -> 10s elapsed since claimed_at=1000 -> pickup_timeout fires!
+    r10 = sup_claim.run_cycle(now=1010.0)
+    assert r10.timed_out_rounds == [t_c.id]
+    store.close()
