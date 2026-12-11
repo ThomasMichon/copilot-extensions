@@ -52,8 +52,6 @@ def supports_core_v2_target(
         return False
     if target.uses_worktree_owner:
         return False
-    if target.type == "local" and target.local_plugin_preparation:
-        return False
     if target.type == "ssh" and not target.host:
         return False
     if isinstance(target.codespace, dict) and target.codespace.get("name"):
@@ -208,10 +206,27 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             ),
         )
 
+    raw_extra = metadata.get("copilot_args")
+    request_copilot_args = (
+        tuple(str(item) for item in raw_extra) if isinstance(raw_extra, list) else ()
+    )
+    prepare_target = (
+        target
+        if (
+            target.type == "local"
+            and target.local_plugin_preparation
+            and not target.spawn_command
+            and not target.codespace
+            and not target.container
+        )
+        else None
+    )
     return LocalDriverVenueTransport(
         child_argv=_local_child_argv(target, metadata),
         venue_id="local",
         cwd=target.cwd,
         policy_context=policy_context,
         base_env=merged_env or None,
+        prepare_target=prepare_target,
+        request_copilot_args=request_copilot_args,
     )

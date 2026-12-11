@@ -68,25 +68,41 @@ def _extract_last_json_object(text: str) -> dict[str, Any] | None:
 KeyedLookup = Callable[[str, str], str | None]
 
 
-def _normalize_remote_slug(remote: str) -> str | None:
-    """Extract normalized ``owner/repo`` from a git remote URL, or ``None``."""
+def _normalize_remote_host_and_slug(remote: str) -> tuple[str | None, str | None]:
+    """Extract normalized ``(host, owner/repo)`` from a git remote URL or host-prefixed slug."""
     raw = remote.strip().rstrip("/")
     if not raw:
-        return None
+        return None, None
     if raw.endswith(".git"):
         raw = raw[:-4]
     if "://" in raw:
-        path = raw.split("://", 1)[1].split("/", 1)
-        if len(path) == 2 and path[1]:
-            parts = [p for p in path[1].split("/") if p]
-            if len(parts) >= 2:
-                return f"{parts[-2]}/{parts[-1]}".lower()
-    elif ":" in raw:
-        path_part = raw.split(":", 1)[1].strip("/")
+        rest = raw.split("://", 1)[1]
+        authority, _, path_part = rest.partition("/")
+        host_port = authority.rsplit("@", 1)[-1]
+        host = host_port.split(":", 1)[0].strip().lower() or None
         parts = [p for p in path_part.split("/") if p]
         if len(parts) >= 2:
-            return f"{parts[-2]}/{parts[-1]}".lower()
-    return None
+            return host, f"{parts[-2]}/{parts[-1]}".lower()
+        return host, None
+    if ":" in raw and "/" in raw.split(":", 1)[1]:
+        host_part, path_part = raw.split(":", 1)
+        host = host_part.rsplit("@", 1)[-1].strip().lower() or None
+        parts = [p for p in path_part.strip("/").split("/") if p]
+        if len(parts) >= 2:
+            return host, f"{parts[-2]}/{parts[-1]}".lower()
+        return host, None
+    parts = [p for p in raw.strip("/").split("/") if p]
+    if len(parts) == 2:
+        return None, f"{parts[0]}/{parts[1]}".lower()
+    if len(parts) >= 3 and ("." in parts[0] or parts[0].lower() == "localhost"):
+        host = parts[0].split(":", 1)[0].strip().lower() or None
+        return host, f"{parts[-2]}/{parts[-1]}".lower()
+    return None, None
+
+
+def _normalize_remote_slug(remote: str) -> str | None:
+    """Extract normalized ``owner/repo`` from a git remote URL, or ``None``."""
+    return _normalize_remote_host_and_slug(remote)[1]
 
 
 class WorktreesWorkspaceAuthority:
@@ -146,7 +162,9 @@ class WorktreesWorkspaceAuthority:
             raise WorkspaceAdapterError(
                 f"agent-worktrees repos list returned no repos array while resolving {key!r}"
             )
-        target_slug = key.lower()
+        target_host, parsed_slug = _normalize_remote_host_and_slug(key)
+        target_slug = parsed_slug or key.lower()
+        key_lower = key.lower()
         matches: list[str] = []
         for entry in repos:
             if not isinstance(entry, dict):
@@ -154,12 +172,16 @@ class WorktreesWorkspaceAuthority:
             name = entry.get("name")
             if not isinstance(name, str) or not name.strip() or "/" in name:
                 continue
-            if name.lower() == target_slug:
+            if name.lower() == key_lower:
                 matches.append(name)
                 continue
             remote = entry.get("remote")
-            if isinstance(remote, str) and _normalize_remote_slug(remote) == target_slug:
-                matches.append(name)
+            if isinstance(remote, str):
+                rem_host, rem_slug = _normalize_remote_host_and_slug(remote)
+                if rem_slug == target_slug and (
+                    target_host is None or rem_host == target_host
+                ):
+                    matches.append(name)
         unique = list(dict.fromkeys(matches))
         if len(unique) != 1:
             raise WorkspaceAdapterError(

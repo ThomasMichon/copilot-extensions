@@ -553,6 +553,30 @@ def test_worktrees_workspace_authority_project_mapping_finalize_contract_and_key
     with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
         failing_auth.ensure_workspace(repo="unknown/repo", task_id="t3", dedup_key="dk-3")
 
+    # Host-prefixed slugs (e.g. Gitea emitter format 'forge.example.test/org/repo') resolve cleanly
+    # and disambiguate identical owner/repo across different hosts.
+    def _multi_host_runner(argv: Sequence[str], _t: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(argv),
+            0,
+            json.dumps({
+                "version": 1,
+                "repos": [
+                    {"name": "gh-repo", "remote": "https://github.com/org/repo.git"},
+                    {"name": "gt-repo", "remote": "https://gitea.example.test/org/repo.git"},
+                ],
+            }),
+            "",
+        )
+
+    multi_auth = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"], runner=_multi_host_runner
+    )
+    assert multi_auth.resolve_project("gitea.example.test/org/repo") == "gt-repo"
+    assert multi_auth.resolve_project("github.com/org/repo") == "gh-repo"
+    with pytest.raises(WorkspaceAdapterError, match="did not resolve uniquely"):
+        multi_auth.resolve_project("org/repo")
+
 
 def test_runtime_wiring_env_bounded_memory_and_full_supervisor_v2_loop(tmp_path: Path) -> None:
     assert core_v2_enabled_from_env({}) is False

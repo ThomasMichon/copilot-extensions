@@ -15,12 +15,17 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 
 from agent_bridge.session_host import far_side_client, far_side_v2
+
+if TYPE_CHECKING:
+    from agent_bridge.transport import SpawnTarget
 
 from .driver_transport import (
     _LAUNCH_REFUSAL_CODES,
@@ -186,6 +191,8 @@ class LocalDriverVenueTransport:
         launch_timeout_s: float = 90.0,
         terminate_timeout_s: float = far_side_client.TERMINATE_TIMEOUT_S,
         local_stop_wait_s: float = 5.0,
+        prepare_target: SpawnTarget | None = None,
+        request_copilot_args: Sequence[str] = (),
     ) -> None:
         if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
             raise ValueError("child_argv must be a non-empty sequence of non-empty strings")
@@ -207,6 +214,8 @@ class LocalDriverVenueTransport:
         self._launch_timeout_s = launch_timeout_s
         self._terminate_timeout_s = terminate_timeout_s
         self._local_stop_wait_s = local_stop_wait_s
+        self._prepare_target = prepare_target
+        self._request_copilot_args = tuple(str(arg) for arg in request_copilot_args)
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
 
@@ -337,6 +346,42 @@ class LocalDriverVenueTransport:
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel(local_host=reg.host or "127.0.0.1", local_port=reg.remote_port)
 
+    async def _resolve_launch_inputs(
+        self,
+        env: Mapping[str, str] | None,
+    ) -> tuple[tuple[str, ...], dict[str, str] | None]:
+        """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
+        if self._prepare_target is None:
+            return self._child_argv, (dict(env) if env is not None else None)
+        from agent_bridge.hosting_policy import require_path_hosting
+        from agent_bridge.local_launch_env import apply_local_launch_env_defaults
+        from agent_bridge.transport import _prepared_plugin_args
+        from agent_bridge.venue_plugins import prepare_local_plugins
+
+        target = replace(self._prepare_target, prepared_plugins=None)
+        work_dir = self._cwd or target.cwd or os.getcwd()
+        require_path_hosting(work_dir)
+        base_env = self._subprocess_env(None)
+        launch_env = self._subprocess_env(env)
+        prepared_context: dict[str, Any] = {}
+        replacement = await prepare_local_plugins(
+            target, work_dir, launch_env, prepared_context=prepared_context
+        )
+        native_args = (
+            _prepared_plugin_args(target, replacement)
+            if replacement is not None
+            else list(target.copilot_args)
+        )
+        full_args = [*native_args, *self._request_copilot_args]
+        apply_local_launch_env_defaults(launch_env, work_dir, plugin_args=full_args)
+        base_cmd = [str(target.copilot_path), "--acp"] if target.copilot_path else ["copilot", "--acp"]
+        resolved_argv = tuple([*base_cmd, *full_args])
+        env_overrides = dict(env) if env is not None else {}
+        for key, value in launch_env.items():
+            if base_env.get(key) != value:
+                env_overrides[key] = value
+        return resolved_argv, (env_overrides or None)
+
     async def launch(
         self,
         *,
@@ -351,11 +396,13 @@ class LocalDriverVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
         _validate_env_overrides(env)
+        child_argv, launch_env = await self._resolve_launch_inputs(env)
+        _validate_env_overrides(launch_env)
 
         rc, out, _err = await self._run_bundle(
             ["--prepare-launch", f"--session={session_id}"],
             timeout=self._prepare_timeout_s,
-            env=env,
+            env=launch_env,
         )
         try:
             prepared = far_side_v2.parse_prepare(rc, out, session_id=session_id)
@@ -372,7 +419,7 @@ class LocalDriverVenueTransport:
                 session_id,
                 launch_id,
                 prepared.instance,
-                self._child_argv,
+                child_argv,
                 cwd=self._cwd,
                 policy_context=self._policy_context,
             )
@@ -393,7 +440,7 @@ class LocalDriverVenueTransport:
             args.append(f"--cwd={self._cwd}")
         if self._policy_context is not None:
             args.append(f"--repository-policy-context={self._policy_context}")
-        args.extend(["--", *self._child_argv])
+        args.extend(["--", *child_argv])
 
         # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
         self._secrets[(session_id, launch_id)] = secret_hex
@@ -401,7 +448,7 @@ class LocalDriverVenueTransport:
             args,
             timeout=self._launch_timeout_s,
             input_bytes=stdin,
-            env=env,
+            env=launch_env,
         )
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)

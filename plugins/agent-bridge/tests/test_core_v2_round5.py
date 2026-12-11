@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -466,10 +467,50 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
         monkeypatch.setattr("agent_bridge.hosting_policy.marketplace_id", lambda: "")
 
         # R5 #14, #15, #16, #17, #18: transport_builder delegation & forwarding!
+        prep_target = SpawnTarget(
+            type="local",
+            cwd=str(ws),
+            local_plugin_preparation=True,
+            static_plugin_args={"base": ["--allow-all"], "automatic": ["--plugin-dir", "/old"]},
+            copilot_args=["--allow-all", "--plugin-dir", "/old"],
+        )
+        assert supports_core_v2_target(prep_target, platform="linux") is True
+        assert supports_core_v2_target(prep_target, platform="win32") is False
         assert supports_core_v2_target(
-            SpawnTarget(type="local", cwd=str(ws), local_plugin_preparation=True),
+            SpawnTarget(type="local", cwd=str(ws), local_plugin_preparation=True, elevated=True),
             platform="linux",
         ) is False
+        prep_tr = build_venue_transport(
+            "s-prep",
+            {
+                "target": json.loads(prep_target.to_json()),
+                "cwd": str(ws),
+                "copilot_args": ["--model", "model-a"],
+            },
+        )
+        assert isinstance(prep_tr, LocalDriverVenueTransport)
+        assert prep_tr._prepare_target is not None
+        seen_prep_args: list[str] = []
+
+        async def _fake_prepare(target_arg: Any, work_dir: str, env_arg: dict[str, str], *, prepared_context: dict[str, Any]) -> list[str]:
+            seen_prep_args.append(work_dir)
+            env_arg["PREPARED_PLUGIN_TEST"] = "1"
+            prepared_context["applicable"] = True
+            return ["--plugin-dir", "/prepared-new"]
+
+        monkeypatch.setattr("agent_bridge.venue_plugins.prepare_local_plugins", _fake_prepare)
+        resolved_argv, resolved_env = await prep_tr._resolve_launch_inputs(None)
+        assert seen_prep_args == [str(ws)]
+        assert resolved_argv == (
+            "copilot",
+            "--acp",
+            "--allow-all",
+            "--plugin-dir",
+            "/prepared-new",
+            "--model",
+            "model-a",
+        )
+        assert resolved_env is not None and resolved_env.get("PREPARED_PLUGIN_TEST") == "1"
         assert supports_core_v2_target(
             SpawnTarget(
                 type="ssh",
